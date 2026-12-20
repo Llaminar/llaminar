@@ -19,6 +19,11 @@
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
 #include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
 
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+#include "CUDADeepSeekV4HopperDecodeExperts.cuh"
+#include "CUDADeepSeekV4HopperDecodeRouting.cuh"
+#endif
+
 namespace llaminar2::deepseek4::cuda
 {
 namespace
@@ -54,11 +59,141 @@ namespace
         cuda_detail::HCReadScratch hc;
         float routerWarpSums[32];
         pa::ScoredPostAttentionScratch<1024, 16, kThreads> routing;
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+        pa::decode256::Team team;
+        shared_fp8::diagonal::Partials diagonal;
+        pa::HopperDecodeScratch experts;
+#else
         pa::PackedDecodeScratch experts;
+#endif
         pa::FloatingSharedGateScratch floatingSharedGate;
         pa::HostedTicketScratch<kThreads> ticket;
     };
 
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+    // Pair whole router rows. The FP32 HC collapse produces no router weights:
+    // all non-owner CTAs can read two immutable BF16 rows during that collapse.
+    // Never form a pointer to a missing odd tail or a nonparticipating CTA.
+    struct PairedGate
+    {
+        float left[16], right[16];
+        __device__ __forceinline__ void load(const __nv_bfloat16 *w, unsigned first, unsigned count)
+        {
+            if (first >= count) return;
+            const auto *base = w + static_cast<std::size_t>(first) * 4096u;
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+            {
+                const unsigned k = threadIdx.x + 256 * j;
+                left[j] = __bfloat162float(base[k]);
+                if (first + 1u < count) right[j] = __bfloat162float(base[k + 4096]);
+            }
+        }
+        // Router arithmetic is not the floating-projection tree: eight
+        // independent 32-lane folds precede the zero-extended warp fold.
+        __device__ __forceinline__ void publish(const float *hidden, float *logits, unsigned first, unsigned count,
+                                                float (&warpSums)[32]) const
+        {
+            float lo = 0.f, hi = 0.f;
+            const bool both = first + 1u < count;
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+            {
+                const float v = hidden[threadIdx.x + 256 * j];
+                lo += v * left[j];
+                if (both) hi += v * right[j];
+            }
+            const auto fold = [](float sum) {
+#pragma unroll
+                for (int d = 16; d; d >>= 1)
+                    sum += __shfl_down_sync(0xffffffffu, sum, d);
+                return sum;
+            };
+            lo = fold(lo);
+            if (both) hi = fold(hi);
+            const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+            if (!lane)
+            {
+                warpSums[warp] = lo;
+                if (both) warpSums[8 + warp] = hi;
+            }
+            __syncthreads();
+            if (warp < unsigned(1u + both))
+            {
+                const float out = fold(lane < 8 ? warpSums[8 * warp + lane] : 0.f);
+                if (!lane) logits[first + warp] = out;
+            }
+            __syncthreads();
+        }
+    };
+
+    /** @brief Overlap immutable router weights with the collapse, then publish both activation encodings. */
+    __device__ __forceinline__ void joinHiddenAndProject(const PackedDecodePostArguments &a,
+                                                         PackedDecodePostScratch &scratch,
+                                                         cooperative_groups::grid_group grid)
+    {
+        static_assert(kThreads == 256);
+        const unsigned count = static_cast<unsigned>(a.routes.selection.experts);
+        const unsigned pairs = (count + 1u) / 2u;
+        // Dedicate at most the four CTAs of real activation work. On narrower
+        // grids the first few CTAs also own a pair, after their local packing.
+        const unsigned reserved = gridDim.x > pairs ? min(4u, gridDim.x - pairs) : 0u;
+        const unsigned workers = gridDim.x - reserved;
+        const unsigned first = blockIdx.x >= reserved ? 2u * (blockIdx.x - reserved) : count;
+        PairedGate gates;
+        gates.load(a.routerGate, first, count);
+        grid.sync(); // Only here is a.read.output ready; never hoist that row.
+        shared_fp8::quantizeDecodeRow(a.read.output, 4096, reinterpret_cast<unsigned char *>(a.experts.routed.codes),
+                                      a.experts.routed.scales, nullptr, a.experts.hiddenCodes, a.experts.hiddenScales);
+        for (unsigned e = first; e < count; e += 2u * workers)
+        {
+            if (e != first) gates.load(a.routerGate, e, count);
+            gates.publish(a.read.output, a.routes.logits, e, count, scratch.routerWarpSums);
+        }
+    }
+
+    /** @brief Produce the exact original dense M1 FFN mix and normalized HC row before routing. */
+    __device__ __forceinline__ void publishDecodeFFNRead(const PackedDecodePostArguments &a,
+                                                         PackedDecodePostScratch &scratch,
+                                                         cooperative_groups::grid_group grid)
+    {
+        if (a.mix.packed())
+        {
+            const auto lane = threadIdx.x & 31u;
+            const auto first = (blockIdx.x * kThreads + threadIdx.x) >> 5u;
+            for (auto k = first; k < a.mix.native.blocks_per_row; k += gridDim.x * (kThreads / 32u))
+                native_projection::quantizeDenseK32Warp(a.read.trunk[k * 32u + lane], a.mixCodes + k * 32u,
+                                                        a.mixScales + k, lane);
+            grid.sync();
+        }
+        // The already published trunk is immutable through this wave. CTA 0
+        // computes the original RMS numerator while peers project the same
+        // trunk. Retain the exact 64 FP32 leaves across the grid join, not a
+        // rounded stream replica. Only the collapse depends on the mixer.
+        const bool four = a.read.hc == 4 && a.read.hidden == 4096 && !a.read.head;
+        const unsigned scan = unsigned(four && gridDim.x > 1u);
+        cuda_detail::RetainedTrunk row;
+        if (blockIdx.x < scan)
+            cuda_detail::scanFour(a.read, scratch.hc, row);
+        else
+            for (auto tile = blockIdx.x - scan; tile < a.mix.tiles; tile += gridDim.x - scan)
+                native_projection::publishDecodeTile<true>(a.mix, a.read.trunk, a.mixCodes, a.mixScales, tile,
+                                                           scratch.mix);
+        grid.sync();
+        if (blockIdx.x == 0u)
+        {
+            if (four)
+            {
+                if (!scan) cuda_detail::scanFour(a.read, scratch.hc, row);
+                cuda_detail::collapseFour(a.read, scratch.hc, row);
+            }
+            else
+                cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell,
+                                              cuda_detail::HCReadSchedule::GroupedCellSum>(a.read, 0, scratch.hc);
+        }
+        joinHiddenAndProject(a, scratch, grid);
+    }
+#else
     /** @brief Produce the exact original dense M1 FFN mix and normalized HC row before routing. */
     __device__ __forceinline__ void publishDecodeFFNRead(const PackedDecodePostArguments &a,
         PackedDecodePostScratch &scratch, cooperative_groups::grid_group grid)
@@ -101,6 +236,7 @@ namespace
         if constexpr (Hosted) pa::publishHostedTicket(a.ticket.outbound, scratch.ticket, grid);
         else grid.sync();
     }
+#endif
 
     /** @brief One participant-local compute owner; CPU progress never waits for this kernel's completion. */
     template<Program Output, bool Hosted, bool FloatingRoutes,
@@ -118,25 +254,75 @@ namespace
         }
         else pa::publishResidentAttentionHC(a.output.hc, 1u, grid);
         publishDecodeFFNRead(a, scratch, grid);
-        publishDecodeRoutes<Hosted>(a, scratch, grid);
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
-        if (a.sharedFloating.output)
+        // Separate from the phase union: this binding survives scratch reuse
+        // from shared activation quantization through the last Down panel.
+        __shared__ pa::BoundSlots bound;
+        if (!a.sharedFloating.output) __trap();
         {
-            // FP8 borrows the as-yet unwritten routed SwiGLU planes (4096 codes,
-            // 32 scales). Its final grid join retires the last reads before
-            // routed Gate/Up overwrites those planes. The routed input pack has
-            // independent storage and is published by the same frontier.
-            pa::packDecodeExpertHidden(a.experts);
-            shared_fp8::publishDecodeWave({a.read.output, a.sharedFP8.gate.codes, a.sharedFP8.gate.scales,
-                a.sharedFP8.down.codes, a.sharedFP8.down.scales,
-                reinterpret_cast<unsigned char *>(a.experts.routed.codes), a.experts.routed.scales,
-                a.sharedFloating.gateScratch, a.sharedFloating.upScratch, a.sharedFloating.output,
-                a.sharedFloating.operandLimit}, grid);
+            const auto count = static_cast<unsigned>(a.routes.selection.experts);
+            const bool four = a.read.hc == 4 && a.read.hidden == 4096 && !a.read.head;
+            // Publish the paired scores, Q8 hidden and FP8 activation together.
+            grid.sync();
+            const auto route = [&] {
+                const auto &r = a.routes;
+                if (count == 256u && r.selection.topK == 6 && !r.selection.hashTable)
+                {
+                    pa::decode256::selectTeam(r, scratch.team);
+                }
+                else
+                {
+                    auto &s = scratch.routing;
+                    pa::routing::transformScoredRouterRow<pa::routing::ScoredRouterRanking::WarpTournament>(
+                        r.logits, 0, r.selection, s.scored);
+                    __syncthreads();
+                    pa::routing::publishOriginalRouterTopKRow(
+                        r.logits, r.selection.experts, r.selection.topK, true, s.selected,
+                        [&](int k, int expert, float probability) {
+                            r.ids[k] = static_cast<float>(expert);
+                            r.weights[k] = r.routeScale == 1.f ? probability : __fmul_rn(probability, r.routeScale);
+                        });
+                }
+                __syncthreads();
+                rank_experts::publishResidentDecodeRoutePlan(a.experts.routes);
+                __syncthreads();
+            };
+            const auto bind = [&] {
+                const auto &r = a.experts.routes;
+                const int t = threadIdx.x;
+                if (r.topK <= 0 || r.topK > 16) __trap();
+                if (t < 32)
+                {
+                    const unsigned mask = rank_experts::residentDecodeLocalSlots(r);
+                    if (!t) bound.mask = mask;
+                }
+                if (t < r.topK * 3)
+                {
+                    const auto projection = static_cast<rank_experts::ResidentDecodeProjection>(t % 3);
+                    bound.desc[t / 3][t % 3] = rank_experts::residentDecodeLocalProjection(r, t / 3, projection);
+                }
+                __syncwarp();
+                if (t < 32) pa::bindRelay(a.experts, bound);
+            };
+            const auto matrix = [&] { cuda_detail::finishFour(a.read); };
+            const shared_fp8::DecodeWave wave{a.read.output,
+                                              a.sharedFP8.gate.codes,
+                                              a.sharedFP8.gate.scales,
+                                              a.sharedFP8.down.codes,
+                                              a.sharedFP8.down.scales,
+                                              reinterpret_cast<unsigned char *>(a.experts.routed.codes),
+                                              a.experts.routed.scales,
+                                              a.sharedFloating.gateScratch,
+                                              a.sharedFloating.upScratch,
+                                              a.sharedFloating.output,
+                                              a.sharedFloating.operandLimit};
+            shared_fp8::publishDecodeWave(route, bind, matrix, four, wave, scratch.diagonal, grid);
+            static_assert(!Hosted && !FloatingRoutes);
+            const auto joined = [&] { shared_fp8::commitSharedDown(wave, 16u, scratch.diagonal); };
+            pa::publishHopperDecodeExperts(a.experts, a.terminal, scratch.experts, grid, bound, joined);
         }
-        static_assert(!Hosted && !FloatingRoutes);
-        pa::publishPackedDecodeExperts<false, true, pa::DecodeHiddenPublication::SharedGateFrontier>(
-            a.experts, a.terminal, scratch.experts, grid);
 #else
+        publishDecodeRoutes<Hosted>(a, scratch, grid);
         if constexpr (!Hosted && !Mapped && !FloatingRoutes)
         {
             if (a.sharedFloating.output)
@@ -188,6 +374,87 @@ extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept
             case Program::BF16: return reinterpret_cast<const void *>(&packedDecodePostAttentionKernel<Program::BF16, Hosted, FloatingRoutes>);
         }
         throw std::invalid_argument("DeepSeek-V4 decode post-attention requires a known output encoding");
+    }
+
+    /** @brief Validate original live roles before the Hopper shared/routed hand-off.
+     *
+     * Shared FP8 input temporarily borrows the routed activation planes. After the
+     * Gate/Up frontier those planes hold routed K32 data and Gate holds shared
+     * Down input. Each lifetime transition is internal to one role. Distinct
+     * starts alone cannot prove that the two writers or later readers are safe.
+     * Use live M1 extents, not parent arena capacities. No stream work here.
+     */
+    void admitSharedDecodeExtents(const PackedDecodePostAttentionBinding &b)
+    {
+        using G = ::llaminar2::deepseek4::SharedFP8Geometry;
+        const auto &s = std::get<FloatingDecodeSharedExpertBinding>(*b.shared);
+        const auto &r = std::get<PackedDecodeExpertWorkspace>(b.routedScratch);
+        const auto &h = b.ffnRead;
+        const auto &p = s.preparedFP8->planes;
+        const auto slots = static_cast<std::size_t>(b.router.topK);
+        const auto cells = slots * r.intermediate;
+        const auto hc = static_cast<std::size_t>(h.hc);
+        constexpr auto H = G::hidden;
+        constexpr auto F = G::intermediate;
+        constexpr auto gu = G::pairedGateUpPlane();
+        constexpr auto down = G::weightPlane(H, F);
+        if (p.gateUpCodes.size() != gu.codes || p.gateUpScales.size() != gu.scales ||
+            p.downCodes.size() != down.codes || p.downScales.size() != down.scales)
+            throw std::invalid_argument("DeepSeek-V4 shared decode has incomplete FP8 weight planes");
+
+        struct Range
+        {
+            const char *role;
+            std::uintptr_t start;
+            std::size_t bytes;
+        };
+        const auto view = []<class T>(const char *role, T *data, std::size_t count,
+                                      std::size_t extraAlignment = 1) -> Range {
+            const auto alignment = extraAlignment > alignof(T) ? extraAlignment : alignof(T);
+            const auto start = reinterpret_cast<std::uintptr_t>(data);
+            if (!start || start % alignment || !count || count > (UINTPTR_MAX - start) / sizeof(T))
+                throw std::invalid_argument(std::string("DeepSeek-V4 shared decode invalid extent: ") + role);
+            return {role, start, count * sizeof(T)};
+        };
+        // FP32 Gate/Up bases need only natural alignment. The Down borrower
+        // rounds its own vector view inside Gate after retiring all FP32 reads.
+        const Range ranges[] = {
+            view("shared Gate", s.gateScratch.data(), F),
+            view("shared Up", s.upScratch.data(), F),
+            view("shared output", s.output.data(), H),
+            view("routed output", b.routed.data(), H),
+            view("combined output", b.combined.data(), H),
+            view("normalized", h.output, H),
+            view("hidden codes", b.hiddenCodes.data(), H, 16),
+            view("hidden scales", b.hiddenScales.data(), H / 32),
+            view("routed codes", r.codes.data(), cells, 16),
+            view("routed scales", r.scales.data(), cells / 32),
+            view("router logits", b.router.logits.data(), b.router.experts),
+            view("router IDs", b.router.ids.data(), slots),
+            view("router weights", b.router.weights.data(), slots),
+            view("HC trunk", h.trunk, hc * H),
+            view("HC post", h.post, hc),
+            view("HC combination", h.comb, hc * hc),
+            view("HC mixes", h.mixes, (hc + 2) * hc),
+            view("Gate/Up payload", p.gateUpCodes.data(), gu.codes, 16),
+            view("Gate/Up exponents", p.gateUpScales.data(), gu.scales),
+            view("Down payload", p.downCodes.data(), down.codes, 16),
+            view("Down exponents", p.downScales.data(), down.scales),
+            view("router gate", b.router.gate.data(), static_cast<std::size_t>(b.router.experts) * H)};
+        const auto distinct = [](Range a, Range other) {
+            if (a.start < other.start ? other.start - a.start < a.bytes : a.start - other.start < other.bytes)
+                throw std::invalid_argument(std::string("DeepSeek-V4 shared decode overlapping extents: ") + a.role +
+                                            " and " + other.role);
+        };
+        // A TP shard has no local terminal HC destination. Replicas may
+        // update the trunk exactly in place, never through a shifted subview.
+        for (const auto &current : ranges)
+        {
+            for (const auto *prior = ranges; prior != &current; ++prior)
+                distinct(*prior, current);
+            if (b.terminal.output && b.terminal.output != h.trunk)
+                distinct(current, view("terminal trunk", b.terminal.output, hc * H));
+        }
     }
 
     /** @brief Check exact reserved K32 spans and alignment, then bind original slot scratch. */
@@ -416,18 +683,25 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         const auto swigluCells = static_cast<std::size_t>(routedPacked.intermediate) * topK;
         if (swigluCells < static_cast<std::size_t>(width) || !routedPacked.scales)
             throw std::invalid_argument("DeepSeek-V4 shared FP8 decode needs a complete, retired routed SwiGLU bank");
+        admitSharedDecodeExtents(b);
         fn = llaminarSharedFP8DecodeHopperEntry();
 #else
         throw std::invalid_argument("DeepSeek-V4 shared FP8 decode Hopper entry was not built");
 #endif
     }
     const auto admitted = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
-    // Every submitted CTA owns an actual output, mix or BF16 router tile.
+    // Every submitted CTA owns a live tile or a dedicated routing/matrix role.
     // Expert work follows the acquired live local mask, not top-k capacity.
     constexpr auto columnsPerCTA = device_moe_floating_warp::columns_per_block;
     const auto sharedColumns = sharedFloating.output ? static_cast<unsigned>(std::max(sharedFloating.gate.n, sharedFloating.down.n)) : 0u;
     const auto sharedWork = sharedColumns / columnsPerCTA + (sharedColumns % columnsPerCTA != 0u);
-    const auto work = std::max({static_cast<unsigned>(experts), output.usefulTiles, mix.tiles, sharedWork});
+    // Prepared Hopper GU has two F projections with eight outputs per
+    // block. Its independent router and optional HC matrix own one CTA
+    // each. Do not charge the generic floating Down tile to this entry.
+    const bool matrix = h.hc == 4 && h.hidden == 4096 && !h.head;
+    const auto preparedWork = 2u * static_cast<unsigned>(sharedFloating.gate.n) / 8u + 1u + unsigned(matrix);
+    const auto work = fp8Owner ? preparedWork :
+        std::max({static_cast<unsigned>(experts), output.usefulTiles, mix.tiles, sharedWork});
     return PackedDecodePostAttentionProgram(std::make_shared<Impl>(Impl{admitted, args, std::min(work, admitted.maximumGrid()), std::move(fp8Owner)}));
 }
 

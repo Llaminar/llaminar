@@ -1,9 +1,9 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 20
 
-**Status:** The branch includes the paired LL64 receiver (`ceb9598a7`). The best measured
-**development build** combines that receiver with a fused pre-sum and a revised Hopper post.
-Its 10.696 ms/token is **not** a measurement of the receiver alone or a release result for
-this branch. It reaches 23.16% of the provisional useful-work roofline, short of the 90% goal.
+**Status:** The branch includes the paired LL64 receiver and the Hopper post below.
+The best measured **development build** also includes a fused pre-sum that is not yet
+on the branch. Its 10.696 ms/token is **not** a branch-head or component measurement.
+It reaches 23.16% of the provisional useful-work roofline, short of the 90% goal.
 The [prefill](DEEPSEEK_V4_PREFILL.md) and [answer](DEEPSEEK_V4_ACCURACY.md) results for
 `de90071e7` (TC8) remain scoped to that build.
 
@@ -25,6 +25,27 @@ slot reuse, abort cadence, bulk transport, payload accounting or graph size.
   and an altered abort cadence. SM90 and SM90a disassembly shows adjacent independent
   `LDG.E.64.STRONG.SYS` reads before the two tag comparisons. Recompiling the committed
   TU with the Release spill guard reproduced the tested SM90 instructions.
+
+## Hopper post-attention checkpoint
+
+The SM90a reduced-HC path with prepared shared FP8 weights and local packed routes
+loads router weight pairs while the HC row is formed. It overlaps route selection,
+the remaining HC matrix and shared Gate/Up. After the grid join, each CTA binds its
+route descriptors once. The same CTA owns shared Down and the routed 16-column
+stripe, so the final FP32 fold needs no additional grid join. The cold binding checks
+live scratch ranges, including the Gate bank temporarily reused for aligned FP8 bytes.
+Hosted and mapped ticket paths are unchanged.
+
+- Regional replay vs TC8: 23 formats × four intermediate widths (256–1024), 368
+  frames including reset, 117,082,880 identical bytes per arm (`7f64419bb1188990`).
+  H100 admission changed from 134 to 128 registers and one to two resident CTAs/SM
+  **maximum**, not measured occupancy. With one SM reserved the new grid was 258 × 256.
+- Both CUDA TUs compiled with the Release spill guard. An isolated SM90a link matched
+  all eight code sections of the tested entry and helpers (498,688 bytes, 17 calls,
+  zero stack/local storage). The new `HopperPostReplay` preflight compiled against
+  branch headers and passed on the ABI-matched Width89 build (`5dff77f19d22b78b`).
+  It checks shifted FP32 buffers, rejected overlaps, tie ordering, six- and seven-route
+  panels, standalone routed arithmetic, shared one-hot weights and repeated capture replay.
 
 ## Exclusive timing: development result, not a component attribution
 
