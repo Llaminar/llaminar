@@ -3,9 +3,9 @@
  * @brief Bind declarative DeepSeek-V4 variants to prepared participant-local storage.
  *
  * Constructor-created operand descriptors are the single extent authority for
- * type/capacity checks, buffer contracts, estimates and dumps (the Qwen4Exp
- * primitive-stage discipline). GPU execution never reads a host count or
- * repairs coherence; persistent state banks are ordinary admitted arena views.
+ * type/capacity checks, buffer contracts, estimates and dumps. GPU execution
+ * never reads a host count or repairs coherence; persistent state banks are
+ * ordinary admitted arena views.
  */
 #include "DeepSeekV4PrimitiveStage.h"
 #include "../../../../kernels/KernelFactory.h"
@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -520,6 +521,166 @@ StageBufferContract DeepSeekV4PrimitiveStage::bufferContract() const
     }
     for (const auto &weight : weights_) contract.addWeight(const_cast<TensorBase *>(weight.tensor));
     return contract;
+}
+
+std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
+{
+    std::uint64_t h = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    const auto mixPtr = [&](const void *p) { mix(reinterpret_cast<std::uintptr_t>(p)); };
+    const auto mixFloat = [&](float v) { mix(std::bit_cast<std::uint32_t>(v)); };
+    const auto mixRope = [&](const deepseek4::RopePolicy &r) {
+        mix(static_cast<std::uint64_t>(r.ropeDim));
+        mix(r.yarn ? 1u : 0u);
+        mixFloat(r.base);
+        mixFloat(r.factor);
+        mixFloat(r.rampLow);
+        mixFloat(r.rampHigh);
+    };
+    const auto mixCompGeom = [&](const deepseek4::CompressorGeometry &g) {
+        mix(static_cast<std::uint64_t>(g.ratio));
+        mix(static_cast<std::uint64_t>(g.headDim));
+        mix(static_cast<std::uint64_t>(g.poolRows));
+        mix(static_cast<std::uint64_t>(g.stream));
+        mix(static_cast<std::uint64_t>(g.ropeDim));
+    };
+
+    mix(0x445356345052494Dull);
+    mix(static_cast<std::uint64_t>(device().type));
+    mix(static_cast<std::uint64_t>(device().ordinal));
+    mix(static_cast<std::uint64_t>(params_.rows.capacity));
+    mix(params_.rows.liveRows.has_value() ? 1u : 0u);
+    mix(static_cast<std::uint64_t>(params_.hcWork));
+    mix(static_cast<std::uint64_t>(params_.operation.index()));
+
+    for (const auto &operand : operands_)
+    {
+        mixPtr(operand.tensor);
+        mix(static_cast<std::uint64_t>(operand.buffer));
+        mix(static_cast<std::uint64_t>(operand.dtype));
+        mix(operand.byteOffset);
+        mix(operand.rows);
+        mix(operand.columns);
+        mix(static_cast<std::uint64_t>(operand.access));
+        mix(static_cast<std::uint64_t>(operand.alias));
+    }
+    for (const auto &weight : weights_)
+    {
+        mixPtr(weight.tensor);
+        mix(static_cast<std::uint64_t>(weight.tensor->native_type()));
+        mix(weight.tensor->size_bytes());
+    }
+    for (const auto &input : native_inputs_)
+    {
+        mix(static_cast<std::uint64_t>(input.owner.type));
+        mix(static_cast<std::uint64_t>(input.owner.ordinal));
+        mixPtr(input.data);
+        mix(input.capacity);
+    }
+
+    std::visit(Overload{
+        [&](const HCRead &a) {
+            mix(static_cast<std::uint64_t>(a.hc));
+            mix(static_cast<std::uint64_t>(a.hidden));
+            mix(a.head ? 1u : 0u);
+            mix(static_cast<std::uint64_t>(a.sinkhornIters));
+            mixFloat(a.normEps);
+            mixFloat(a.hcEps);
+            mixFloat(a.outputEps);
+            mix(a.gain.has_value() ? 1u : 0u);
+            mix(a.mixed.has_value() ? 1u : 0u);
+            mix(a.post.has_value() ? 1u : 0u);
+            mix(a.comb.has_value() ? 1u : 0u);
+        },
+        [&](const HCWrite &a) {
+            mix(static_cast<std::uint64_t>(a.hc));
+            mix(static_cast<std::uint64_t>(a.hidden));
+        },
+        [&](const HCExpand &a) {
+            mix(static_cast<std::uint64_t>(a.hc));
+            mix(static_cast<std::uint64_t>(a.hidden));
+            mix(a.image.has_value() ? 1u : 0u);
+            if (const auto &image = a.image)
+            {
+                mix(static_cast<std::uint64_t>(image->bankRows));
+                mix(static_cast<std::uint64_t>(image->mapRows));
+                mix(static_cast<std::uint64_t>(image->ids.base));
+                mix(static_cast<std::uint64_t>(image->ids.count));
+            }
+        },
+        [&](const HeadNormRope &a) {
+            mix(static_cast<std::uint64_t>(a.heads));
+            mix(static_cast<std::uint64_t>(a.headDim));
+            mix(a.normalize ? 1u : 0u);
+            mixFloat(a.eps);
+            mix(a.gain.has_value() ? 1u : 0u);
+            mixRope(a.rope);
+            mix(a.inverse ? 1u : 0u);
+            mix(static_cast<std::uint64_t>(a.quant));
+            mix(a.positions.has_value() ? 1u : 0u);
+        },
+        [&](const CompressorStore &a) {
+            mixCompGeom(a.geometry);
+        },
+        [&](const CompressorPool &a) {
+            mixCompGeom(a.geometry);
+            mixFloat(a.eps);
+            mixRope(a.rope);
+            mix(static_cast<std::uint64_t>(a.carry));
+        },
+        [&](const RawStore &a) {
+            mix(static_cast<std::uint64_t>(a.format.headDim));
+            mix(static_cast<std::uint64_t>(a.format.ropeDim));
+            mix(static_cast<std::uint64_t>(a.window));
+        },
+        [&](const IndexerTopK &a) {
+            mix(static_cast<std::uint64_t>(a.heads));
+            mix(static_cast<std::uint64_t>(a.format.headDim));
+            mix(static_cast<std::uint64_t>(a.ratio));
+            mix(static_cast<std::uint64_t>(a.topK));
+            mix(static_cast<std::uint64_t>(a.poolRows));
+            mix(static_cast<std::uint64_t>(a.scoreRows));
+            mixFloat(a.weightScale);
+            mix(static_cast<std::uint64_t>(a.admittedContext));
+            mix(a.scores.has_value() ? 1u : 0u);
+        },
+        [&](const SparseAttention &a) {
+            mix(static_cast<std::uint64_t>(a.heads));
+            mix(static_cast<std::uint64_t>(a.format.headDim));
+            mix(static_cast<std::uint64_t>(a.format.ropeDim));
+            mix(static_cast<std::uint64_t>(a.window));
+            mix(static_cast<std::uint64_t>(a.ratio));
+            mix(static_cast<std::uint64_t>(a.topK));
+            mix(static_cast<std::uint64_t>(a.poolRows));
+            mix(static_cast<std::uint64_t>(a.access));
+            mixFloat(a.scale);
+            mixRope(a.rope);
+            mix(a.pool.has_value() ? 1u : 0u);
+            mix(a.selected.has_value() ? 1u : 0u);
+            mix(a.splitDecodePartial.has_value() ? 1u : 0u);
+            mix(a.tokens.has_value() ? 1u : 0u);
+            mix(static_cast<std::uint64_t>(a.imageIds.base));
+            mix(static_cast<std::uint64_t>(a.imageIds.count));
+        },
+        [&](const AdvanceSequenceFrontier &a) {
+            mixPtr(a.cache);
+            mix(static_cast<std::uint64_t>(a.layer));
+        },
+        [&](const GroupedProjection &a) {
+            mix(static_cast<std::uint64_t>(a.groups));
+            mix(static_cast<std::uint64_t>(a.rank));
+            mix(static_cast<std::uint64_t>(a.groupWidth));
+        },
+        [&](const Route &a) {
+            mix(static_cast<std::uint64_t>(a.experts));
+            mix(static_cast<std::uint64_t>(a.topK));
+            mixFloat(a.routeScale);
+            mix(a.bias.has_value() ? 1u : 0u);
+            mix(a.hashTable.has_value() ? 1u : 0u);
+            mix(a.tokens.has_value() ? 1u : 0u);
+        }}, params_.operation);
+
+    return h ? h : 1ull;
 }
 
 StageDumpInfo DeepSeekV4PrimitiveStage::buildDumpInfoImpl() const

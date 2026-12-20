@@ -17,6 +17,7 @@
 #include "transfer/TransferEngine.h"
 #endif
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 
@@ -109,6 +110,7 @@ public:
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
         mix(ringOffset_);
+        mix(std::bit_cast<std::uint32_t>(scale_));
         for (const auto *t : roots())
         {
             mix(reinterpret_cast<std::uintptr_t>(t));

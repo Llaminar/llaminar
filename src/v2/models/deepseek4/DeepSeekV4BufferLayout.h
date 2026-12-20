@@ -3,7 +3,7 @@
  * @brief One declaration of DeepSeek-V4 arena identities, geometry, lifetimes and persistent-state sizes.
  *
  * Schema allocation, resolver formulas, graph lookup and memory admission
- * consume the same typed inventory (the Qwen4Exp buffer-layout discipline):
+ * consume the same typed inventory:
  * deepSeekV4ArenaExtensionBytes() is the sum of exactly the declarations below
  * resolved through the formulas applyDeepSeekV4BufferGeometry() publishes, so
  * the planner can neither double count nor omit a DeepSeek-V4 bank.

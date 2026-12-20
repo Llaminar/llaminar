@@ -2,8 +2,8 @@
  * @file NemoChonkSchema.h
  * @brief Declarative placement, TP sharding, and snapshot contracts for NemoChonk.
  *
- * Implements ISchemaFactory directly over model-neutral schema services (zero
- * inheritance from Qwen2SchemaFactory and zero 1x1 / 1-col dead placeholder
+ * Implements ISchemaFactory directly over model-neutral schema services (standalone
+ * schema factory without cross-model inheritance and zero 1x1 / 1-col dead placeholder
  * buffers — NemoChonk declares only the live megakernel and MTP buffers it
  * actually binds).
  *

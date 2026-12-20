@@ -24,6 +24,8 @@
 #include "models/nemochonk/NemoChonkGraphConfigBuilder.h"
 #include "models/nemochonk/NemoChonkSchema.h"
 #include "models/qwen/Qwen2Schema.h"
+#include "models/qwen/QwenGraphBase.h"
+#include "models/qwen/QwenStandardGraphConfigBuilder.h"
 #include "models/qwen35moe/Qwen35MoEGraph.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -36,12 +38,17 @@
 #include "unit/models/deepseek4/DeepSeekV4MetadataFixture.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace llaminar2::test
@@ -390,6 +397,262 @@ TEST(ModelGraphDecouplingBaseline, Qwen35MoESchemaAndResolverUnchanged)
     graph_builder.appendPrefixCacheFingerprintMaterial(fp);
     EXPECT_TRUE(fp.topology.empty());
     EXPECT_TRUE(fp.runtime.empty());
+}
+
+// Compile-time non-inheritance proofs: DeepSeek-V4 and NemoChonk own their
+// graphs, schemas, and config builders directly on neutral services.
+static_assert(std::is_base_of_v<IGraphBuilder, DeepSeekV4Graph>);
+static_assert(!std::is_base_of_v<QwenGraphBase, DeepSeekV4Graph>);
+static_assert(!std::is_base_of_v<Qwen35MoEGraph, DeepSeekV4Graph>);
+static_assert(std::is_base_of_v<ISchemaFactory, DeepSeekV4SchemaFactory>);
+static_assert(!std::is_base_of_v<Qwen2SchemaFactory, DeepSeekV4SchemaFactory>);
+static_assert(!std::is_base_of_v<Qwen35MoESchemaFactory, DeepSeekV4SchemaFactory>);
+static_assert(std::is_base_of_v<IGraphConfigBuilder, DeepSeekV4GraphConfigBuilder>);
+static_assert(!std::is_base_of_v<QwenStandardGraphConfigBuilder, DeepSeekV4GraphConfigBuilder>);
+
+static_assert(std::is_base_of_v<IGraphBuilder, NemoChonkGraph>);
+static_assert(!std::is_base_of_v<QwenGraphBase, NemoChonkGraph>);
+static_assert(!std::is_base_of_v<Qwen35MoEGraph, NemoChonkGraph>);
+static_assert(std::is_base_of_v<ISchemaFactory, NemoChonkSchemaFactory>);
+static_assert(!std::is_base_of_v<Qwen2SchemaFactory, NemoChonkSchemaFactory>);
+static_assert(!std::is_base_of_v<Qwen35MoESchemaFactory, NemoChonkSchemaFactory>);
+static_assert(std::is_base_of_v<IGraphConfigBuilder, NemoChonkGraphConfigBuilder>);
+static_assert(!std::is_base_of_v<QwenStandardGraphConfigBuilder, NemoChonkGraphConfigBuilder>);
+
+TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalarsAndRoots)
+{
+    constexpr int rows = 4;
+    constexpr int hc = 4;
+    constexpr int hidden = 32;
+    constexpr int mix_width = (2 + hc) * hc;
+
+    FP32Tensor trunk({rows + 1, hc * hidden});
+    FP32Tensor mixes({rows, mix_width});
+    FP32Tensor output({rows, hidden});
+    FP32Tensor post({rows, hc});
+    FP32Tensor comb({rows, hc * hc});
+    FP32Tensor scale_a({3});
+    FP32Tensor scale_b({3});
+    FP32Tensor base({mix_width});
+    FP32Tensor gain({hidden});
+
+    auto makeHCRead = [&](int sinkhorn_iters, float norm_eps, float hc_eps, float output_eps,
+                          std::size_t trunk_byte_offset, const TensorBase &scale_tensor, int capacity) {
+        return DeepSeekV4PrimitiveStage(DeepSeekV4PrimitiveStage::Params{
+            .device_id = DeviceId::cpu(),
+            .rows = StageRows{capacity, std::nullopt},
+            .operation = DeepSeekV4PrimitiveStage::HCRead{
+                .hc = hc,
+                .hidden = hidden,
+                .head = false,
+                .normEps = norm_eps,
+                .hcEps = hc_eps,
+                .outputEps = output_eps,
+                .sinkhornIters = sinkhorn_iters,
+                .trunk = FloatBinding{trunk, BufferId::HIDDEN_STATE, trunk_byte_offset},
+                .mixes = FloatBinding{mixes, BufferId::DSV4_HC_MIXES},
+                .scale = ImmutableWeightBinding{scale_tensor},
+                .base = ImmutableWeightBinding{base},
+                .gain = ImmutableWeightBinding{gain},
+                .mixed = std::nullopt,
+                .output = FloatBinding{output, BufferId::NORMALIZED},
+                .post = FloatBinding{post, BufferId::DSV4_HC_POST},
+                .comb = FloatBinding{comb, BufferId::DSV4_HC_COMB},
+            },
+        });
+    };
+
+    const auto base_stage = makeHCRead(20, 1e-6f, 1e-6f, 1e-6f, 0, scale_a, rows);
+    const auto identical_stage = makeHCRead(20, 1e-6f, 1e-6f, 1e-6f, 0, scale_a, rows);
+    const auto base_sig = base_stage.graphCaptureVariantSignature();
+    EXPECT_NE(base_sig, 0ull);
+    EXPECT_EQ(base_sig, identical_stage.graphCaptureVariantSignature());
+
+    EXPECT_NE(base_sig, makeHCRead(21, 1e-6f, 1e-6f, 1e-6f, 0, scale_a, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 2e-6f, 1e-6f, 1e-6f, 0, scale_a, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 1e-6f, 2e-6f, 1e-6f, 0, scale_a, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 1e-6f, 1e-6f, 2e-6f, 0, scale_a, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 1e-6f, 1e-6f, 1e-6f, 4, scale_a, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 1e-6f, 1e-6f, 1e-6f, 0, scale_b, rows).graphCaptureVariantSignature());
+    EXPECT_NE(base_sig, makeHCRead(20, 1e-6f, 1e-6f, 1e-6f, 0, scale_a, rows - 1).graphCaptureVariantSignature());
+
+    // HeadNormRope: RoPE/YaRN/QAT/eps/normalize/inverse scalars all affect capture identity.
+    // Use headDim=128, ropeDim=64 (nopeDim=64, one FP8 block) so FP8NopeBF16Rope is representable.
+    FP32Tensor head_data({rows, 2 * 128});
+    FP32Tensor head_gain({128});
+    INT32Tensor positions({rows});
+    auto makeHead = [&](bool normalize, float eps, bool inverse, deepseek4::ActivationQuant quant,
+                        deepseek4::RopePolicy rope) {
+        return DeepSeekV4PrimitiveStage(DeepSeekV4PrimitiveStage::Params{
+            .device_id = DeviceId::cpu(),
+            .rows = StageRows{rows, std::nullopt},
+            .operation = DeepSeekV4PrimitiveStage::HeadNormRope{
+                .heads = 2,
+                .headDim = 128,
+                .normalize = normalize,
+                .eps = eps,
+                .gain = ImmutableWeightBinding{head_gain},
+                .rope = rope,
+                .inverse = inverse,
+                .quant = quant,
+                .positions = IntInput{IntBinding{positions, BufferId::REQUEST_POSITION_IDS}},
+                .data = FloatBinding{head_data, BufferId::DSV4_Q},
+            },
+        });
+    };
+    const deepseek4::RopePolicy rope_a{64, 10000.0f, false, 1.0f, 0.0f, 1.0f};
+    const deepseek4::RopePolicy rope_b{64, 500000.0f, false, 1.0f, 0.0f, 1.0f};
+    const deepseek4::RopePolicy rope_yarn{64, 10000.0f, true, 4.0f, 1.0f, 8.0f};
+    const auto head_base = makeHead(true, 1e-6f, false, deepseek4::ActivationQuant::None, rope_a).graphCaptureVariantSignature();
+    EXPECT_NE(head_base, 0ull);
+    EXPECT_NE(head_base, makeHead(false, 1e-6f, false, deepseek4::ActivationQuant::None, rope_a).graphCaptureVariantSignature());
+    EXPECT_NE(head_base, makeHead(true, 1e-5f, false, deepseek4::ActivationQuant::None, rope_a).graphCaptureVariantSignature());
+    EXPECT_NE(head_base, makeHead(true, 1e-6f, true, deepseek4::ActivationQuant::None, rope_a).graphCaptureVariantSignature());
+    EXPECT_NE(head_base, makeHead(true, 1e-6f, false, deepseek4::ActivationQuant::FP8NopeBF16Rope, rope_a).graphCaptureVariantSignature());
+    EXPECT_NE(head_base, makeHead(true, 1e-6f, false, deepseek4::ActivationQuant::None, rope_b).graphCaptureVariantSignature());
+    EXPECT_NE(head_base, makeHead(true, 1e-6f, false, deepseek4::ActivationQuant::None, rope_yarn).graphCaptureVariantSignature());
+
+    // Route: routeScale affects capture identity.
+    FP32Tensor route_logits({rows, 8});
+    FP32Tensor route_bias({8});
+    INT32Tensor route_ids({rows, 2});
+    FP32Tensor route_weights({rows, 2});
+    auto makeRoute = [&](float route_scale) {
+        return DeepSeekV4PrimitiveStage(DeepSeekV4PrimitiveStage::Params{
+            .device_id = DeviceId::cpu(),
+            .rows = StageRows{rows, std::nullopt},
+            .operation = DeepSeekV4PrimitiveStage::Route{
+                .experts = 8,
+                .topK = 2,
+                .routeScale = route_scale,
+                .logits = FloatBinding{route_logits, BufferId::MOE_ROUTER_LOGITS},
+                .bias = ImmutableWeightBinding{route_bias},
+                .hashTable = std::nullopt,
+                .tokens = std::nullopt,
+                .ids = IntBinding{route_ids, BufferId::MOE_EXPERT_INDICES},
+                .weights = FloatBinding{route_weights, BufferId::MOE_EXPERT_WEIGHTS},
+            },
+        });
+    };
+    const auto route_sig = makeRoute(2.5f).graphCaptureVariantSignature();
+    EXPECT_NE(route_sig, 0ull);
+    EXPECT_NE(route_sig, makeRoute(1.0f).graphCaptureVariantSignature());
+}
+
+TEST(ModelGraphDecouplingBaseline, BidirectionalModelDecouplingSourcePolicy)
+{
+    namespace fs = std::filesystem;
+    const fs::path this_file(__FILE__);
+    // tests/v2/unit/models/Test__ModelGraphDecouplingBaseline.cpp -> repo root
+    const fs::path repo_root = this_file.parent_path().parent_path().parent_path().parent_path().parent_path();
+    const fs::path src_v2 = repo_root / "src" / "v2";
+    ASSERT_TRUE(fs::exists(src_v2 / "models" / "common" / "ParticipantGraphCore.h"))
+        << "Expected repo root at " << repo_root.string();
+
+    const auto readText = [](const fs::path &path) {
+        std::ifstream in(path);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    const auto toLower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    const auto isSource = [](const fs::path &p) {
+        const auto ext = p.extension().string();
+        return ext == ".h" || ext == ".hpp" || ext == ".cpp" || ext == ".cu" || ext == ".hip";
+    };
+
+    // 1. Qwen model directories must carry zero DeepSeek-V4 or NemoChonk references.
+    for (const char *dir : {"models/qwen", "models/qwen35", "models/qwen35moe", "models/qwen4exp"})
+    {
+        const fs::path root = src_v2 / dir;
+        ASSERT_TRUE(fs::exists(root));
+        for (const auto &entry : fs::recursive_directory_iterator(root))
+        {
+            if (!entry.is_regular_file() || !isSource(entry.path())) continue;
+            const std::string lower = toLower(readText(entry.path()));
+            EXPECT_EQ(lower.find("deepseek"), std::string::npos)
+                << "Qwen source must not reference DeepSeek: " << entry.path().string();
+            EXPECT_EQ(lower.find("nemochonk"), std::string::npos)
+                << "Qwen source must not reference NemoChonk: " << entry.path().string();
+        }
+    }
+
+    // 2. DeepSeek-V4 and NemoChonk sources must never include or inherit from Qwen.
+    for (const char *dir : {"models/deepseek4", "execution/compute_stages/stages/deepseek4",
+                            "models/nemochonk", "execution/compute_stages/stages/nemochonk"})
+    {
+        const fs::path root = src_v2 / dir;
+        ASSERT_TRUE(fs::exists(root));
+        for (const auto &entry : fs::recursive_directory_iterator(root))
+        {
+            if (!entry.is_regular_file() || !isSource(entry.path())) continue;
+            std::ifstream in(entry.path());
+            std::string line;
+            int line_no = 0;
+            while (std::getline(in, line))
+            {
+                ++line_no;
+                const std::string lower = toLower(line);
+                if (lower.find("#include") != std::string::npos)
+                {
+                    EXPECT_EQ(lower.find("qwen"), std::string::npos)
+                        << entry.path().string() << ":" << line_no << " includes a Qwen header: " << line;
+                }
+                for (const char *forbidden_symbol : {"QwenGraphBase", "Qwen35MoEGraph", "Qwen35Graph",
+                                                     "Qwen2SchemaFactory", "Qwen35MoESchemaFactory",
+                                                     "QwenStandardGraphConfigBuilder", "Qwen4Exp"})
+                {
+                    EXPECT_EQ(line.find(forbidden_symbol), std::string::npos)
+                        << entry.path().string() << ":" << line_no << " references Qwen type " << forbidden_symbol;
+                }
+            }
+        }
+    }
+
+    // 3. Neutral common services must not include concrete model graph/schema headers.
+    {
+        const fs::path root = src_v2 / "models" / "common";
+        ASSERT_TRUE(fs::exists(root));
+        for (const auto &entry : fs::recursive_directory_iterator(root))
+        {
+            if (!entry.is_regular_file() || !isSource(entry.path())) continue;
+            std::ifstream in(entry.path());
+            std::string line;
+            int line_no = 0;
+            while (std::getline(in, line))
+            {
+                ++line_no;
+                const std::string lower = toLower(line);
+                if (lower.find("#include") != std::string::npos)
+                {
+                    for (const char *forbidden : {"models/qwen/", "models/qwen35/", "models/qwen35moe/",
+                                                  "models/deepseek", "models/nemochonk"})
+                    {
+                        EXPECT_EQ(lower.find(forbidden), std::string::npos)
+                            << entry.path().string() << ":" << line_no << " includes model-specific header " << forbidden;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. DeviceGraphOrchestrator must use typed IGraphBuilder interfaces, never dynamic_cast<Qwen*>.
+    {
+        const fs::path root = src_v2 / "execution" / "local_execution" / "orchestrators";
+        ASSERT_TRUE(fs::exists(root));
+        for (const auto &entry : fs::recursive_directory_iterator(root))
+        {
+            if (!entry.is_regular_file() || !isSource(entry.path())) continue;
+            const std::string text = readText(entry.path());
+            EXPECT_EQ(text.find("dynamic_cast<const Qwen35MoEGraph"), std::string::npos)
+                << "Orchestrator must not dynamic_cast to Qwen35MoEGraph: " << entry.path().string();
+            EXPECT_EQ(text.find("dynamic_cast<Qwen35MoEGraph"), std::string::npos)
+                << "Orchestrator must not dynamic_cast to Qwen35MoEGraph: " << entry.path().string();
+        }
+    }
 }
 
 } // namespace llaminar2::test

@@ -476,6 +476,22 @@ namespace
             if (program_) verify(stream_);
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            const auto mixFloat = [&](float value) { mix(std::bit_cast<std::uint32_t>(value)); };
+            const auto mixRope = [&](const RopePolicy &r) {
+                mix(static_cast<std::uint64_t>(r.ropeDim));
+                mix(r.yarn ? 1u : 0u);
+                for (auto value : {r.base, r.factor, r.rampLow, r.rampHigh}) mixFloat(value);
+            };
+            const auto mixHead = [&](const Head &hd) {
+                mix(static_cast<std::uint64_t>(hd.heads));
+                mix(static_cast<std::uint64_t>(hd.headDim));
+                mix(hd.normalize ? 1u : 0u);
+                mixFloat(hd.eps);
+                mix(reinterpret_cast<std::uintptr_t>(hd.gain ? hd.gain->tensor : nullptr));
+                mixRope(hd.rope);
+                mix(hd.inverse ? 1u : 0u);
+                mix(static_cast<std::uint64_t>(hd.quant));
+            };
             mix(rows_.index());
             mix(reinterpret_cast<std::uintptr_t>(positions()));
             if (const auto *p = prefill())
@@ -494,6 +510,36 @@ namespace
             }
             else if (const auto *v = verifier()) mix(v->width);
             else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
+            // Authenticate every frozen HC read, head-norm/RoPE/QAT, and optional
+            // folded prior-FFN scalar and weight root into the capture variant.
+            mix(static_cast<std::uint64_t>(decl_.read.hc));
+            mix(static_cast<std::uint64_t>(decl_.read.hidden));
+            mix(decl_.read.head ? 1u : 0u);
+            mix(static_cast<std::uint64_t>(decl_.read.sinkhornIters));
+            mixFloat(decl_.read.normEps);
+            mixFloat(decl_.read.hcEps);
+            mixFloat(decl_.read.outputEps);
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.scale.tensor));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.base.tensor));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.gain ? decl_.read.gain->tensor : nullptr));
+            mixHead(decl_.bottleneck);
+            mixHead(decl_.queryFinish);
+            mixHead(decl_.rawFinish);
+            mix(decl_.compressor.has_value() ? 1u : 0u);
+            mix(decl_.indexer.has_value() ? 1u : 0u);
+            if (decl_.indexer) mixHead(decl_.indexer->finish);
+            mix(decl_.priorFFN.has_value() ? 1u : 0u);
+            if (decl_.priorFFN)
+            {
+                mix(static_cast<std::uint64_t>(decl_.priorFFN->hc));
+                mix(static_cast<std::uint64_t>(decl_.priorFFN->hidden));
+                for (const auto &b : {decl_.priorFFN->block, decl_.priorFFN->post, decl_.priorFFN->comb,
+                                      decl_.priorFFN->trunk, decl_.priorFFN->output})
+                {
+                    mix(reinterpret_cast<std::uintptr_t>(b.tensor));
+                    mix(b.byteOffset);
+                }
+            }
             for (const auto &v : views_)
             {
                 mix(reinterpret_cast<std::uintptr_t>(v.binding.tensor));
@@ -503,6 +549,12 @@ namespace
             {
                 mix(reinterpret_cast<std::uintptr_t>(p.binding.tensor));
                 mix(p.binding.byteOffset); mix(p.bytes);
+            }
+            for (const auto &w : weights_)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(w.source));
+                mix(static_cast<std::uint64_t>(w.source->native_type()));
+                mix(w.source->size_bytes());
             }
             // Same physical sizes can encode different ratios and RoPE.
             // Every policy scalar is frozen into the device argument image.
@@ -515,16 +567,14 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(state->ape.tensor));
                 const auto &g = state->geometry;
                 mix(g.ratio); mix(g.headDim); mix(g.poolRows); mix(static_cast<unsigned>(g.stream)); mix(g.ropeDim);
-                const auto &r = state->rope;
-                mix(r.ropeDim); mix(r.yarn);
-                for (auto value : {state->eps, r.base, r.factor, r.rampLow, r.rampHigh})
-                    mix(std::bit_cast<std::uint32_t>(value));
+                mixFloat(state->eps);
+                mixRope(state->rope);
             }
             for (const auto &e : engines_)
             {
                 mix(e.original->prepared_ref->binding_id); mix(e.original->n); mix(e.original->k);
             }
-            return h;
+            return h ? h : 1ull;
         }
         /** @brief Retire every original physical borrow after the capture owner retires. */
         void invalidateKernelDynamicState() override
@@ -754,7 +804,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
     const int capacity = declaration.seq_len;
     // The maximum prefill declaration predates *chunk* publication, not the
     // allocation of its permanent request-length address. Authenticate that
-    // address as QwenGraphBase::modelExtensionRows supplied it, without reading
+    // address as ParticipantGraphCore::modelExtensionRows supplied it, without reading
     // its contents or making it executable as a DeviceRowRange.
     require(graph.isWorkspaceDeclaration() &&
         declaration.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&

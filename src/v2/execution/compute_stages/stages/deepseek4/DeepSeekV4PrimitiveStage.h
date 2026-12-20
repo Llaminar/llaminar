@@ -4,8 +4,8 @@
  *
  * One closed operation variant per DeepSeek-V4 primitive. The binding
  * vocabulary (typed arena views, borrowed execution-owner INT32 inputs,
- * immutable FP32 model weights and row extents) is shared with the Qwen4Exp
- * primitive stages so both hyper-connection families compose through the same
+ * immutable FP32 model weights and row extents) comes from the model-neutral
+ * StageValueBindings contract so every architecture composes through the same
  * graph contracts. Projections and ordinary norms stay in their existing
  * prepared GEMM/RMSNorm stages; this stage owns only model-specific arithmetic
  * and position-indexed state banks (raw window ring, compressor rings and
@@ -249,6 +249,13 @@ public:
     StageBufferRequirements getBufferRequirements() const override { return {}; }
     /** @brief Complete read/write arena contracts and immutable weights. */
     StageBufferContract bufferContract() const override;
+    /**
+     * @brief Immutable capture-variant fingerprint of all sealed operands, weights and policy scalars.
+     * @details Authenticates every GGUF-derived scalar (including @c sinkhornIters, @c hcEps,
+     *          @c normEps, @c outputEps, RoPE/YaRN parameters, QAT mode, and geometry) plus exact
+     *          operand/weight roots without reading any live device value.
+     */
+    std::uint64_t graphCaptureVariantSignature() const override;
     /** @brief Sealed configuration. */
     const Params &getParams() const noexcept { return params_; }
 

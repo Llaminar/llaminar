@@ -3,7 +3,7 @@
  * @brief Declarative DeepSeek-V4 placement and native-weight contracts.
  *
  * Implements ISchemaFactory directly over model-neutral schema services
- * (zero inheritance from Qwen35MoESchemaFactory). Routed/shared experts and
+ * (standalone schema factory without cross-model inheritance). Routed/shared experts and
  * the router compose the shared neutral MoE schema roles; a dense participant
  * owns only its whole output groups and their query heads, while latent,
  * compressor, indexer, and hyper-connection operands are replicated.

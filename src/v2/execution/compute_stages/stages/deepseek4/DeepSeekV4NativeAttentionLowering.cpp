@@ -373,7 +373,12 @@ namespace
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }
-            return h;
+            if (rows_.publishesRaw())
+            {
+                mix(raw_.format.headDim); mix(raw_.format.ropeDim); mix(raw_.window);
+                operand(raw_.kv); operand(raw_.ring);
+            }
+            return h ? h : 1ull;
         }
         /** @brief Drop captured physical leases only after the native owner retires. */
         void invalidateKernelDynamicState() override
