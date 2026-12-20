@@ -8,6 +8,7 @@ Load the relevant skill before executing operational, build, testing, or tuning 
 
 | When your task involves… | Read this skill |
 |---|---|
+| Adding or certifying a new model architecture (ROCm/CUDA/CPU prefill & decode megakernels, blessed topologies `4×MI50`/`2×CUDA`/`2×CUDA+2×CPU`/`4×ROCm+2×CPU`, Unsloth quant & 2K→64K roofline tuning, PyTorch/HF KLD panel, 10-stage OpenCode signoff) | `.agents/new-model-onboarding/SKILL.md` |
 | Configuring/compiling (`Debug`/`Release`/`Integration`/CPU/ARM64), Ninja, GPU spill guard, ROCm/CUDA SDKs, RCCL/NCCL/HIP graph runtime closures, or `corpora/` submodule | `.agents/llaminar-build/SKILL.md` |
 | Running `llaminar2` (`plan`, `serve`, `oneshot`, `benchmark`), auto vs explicit TP/PP/ExpertOverlay placement, dynamic MoE residency, MPI clusters, MTP/KV defaults, HTTP `/stats`, or Release benchmarks | `.agents/llaminar-run-and-configure/SKILL.md` |
 | Unit/host PR checks, `ProductionTestPreflight`, release certification gates, PyTorch/HF frozen-history KLD accuracy panels, OpenCode stress, branch/PR/release workflow, `ctest`, or parity/`StageDumper` diagnostics | `.agents/llaminar-testing/SKILL.md` |

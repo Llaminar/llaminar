@@ -86,11 +86,11 @@ ordinals never enter the bytes). Changing a member makes old keys miss; unaffect
 bytes. Covered by `V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily` and the DeepSeek-V4 cases in
 the prefix-cache unit suites.
 
-Build capability: CUDA ≥ 13 with an `sm_90` target compiles the decoded sparse path; CUTLASS at or above the
-project minimum additionally builds the `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output,
-split ingress, FP8 indexer, grouped BF16 post). Without them, admission refuses DeepSeek-V4 on capability
-9.0 devices (the Docker image until #96; see `DEEPSEEK_V4.md`). Non-Hopper devices keep the original FP32 members. An invalid binding
-fails admission; there is no runtime switch between forms.
+An `sm_90` target requires CUDA ≥ 13 and CUTLASS ≥ 3.6 at configure time. It builds the decoded sparse
+path and `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output, split ingress, FP8 indexer,
+grouped BF16 post). Builds without an `sm_90` target omit these objects and reject DeepSeek-V4 on
+capability 9.0 devices. Non-Hopper devices keep the original FP32 members. An invalid binding fails
+admission; there is no runtime switch between forms.
 
 Historical Dec 18 Hopper TP2 fields (counted main prefill, local intermediate shard). **Do not infer
 current physical operand widths from these names.** See the resident arithmetic changes below.

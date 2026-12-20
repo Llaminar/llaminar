@@ -1,0 +1,158 @@
+---
+name: new-model-onboarding
+description: End-to-end onboarding, megakernel implementation, roofline tuning, KLD accuracy certification, and 10-stage OpenCode signoff checklist for adding any new model architecture to Llaminar V2 across all blessed topologies (4xMI50, 2xCUDA, 2xCUDA+2xCPU, 4xROCm+2xCPU) and admitted Unsloth GGUF quants.
+---
+
+# New Model Onboarding & Certification Checklist
+
+Follow this checklist whenever adding a new model architecture or model family
+to Llaminar V2. A model is **not** merge-ready or release-certified until every
+applicable gate below passes on the real optimized production path.
+
+> **No shortcuts, no silent omissions, no fallbacks.** Every supported mode is
+> a first-class implementation. If a quant or topology cannot be admitted due
+> to genuine hardware VRAM/RAM limits, record the exact admission rejection
+> (bytes required vs. bytes available) — never silently omit a blessed topology.
+
+## 1. Blessed Topologies
+
+All four **blessed topologies** are mandatory certification targets for every
+new model. None may be omitted unless the model/quant genuinely fails
+`PhysicalMemoryAuthority` admission on that hardware:
+
+| Blessed Topology | Execution Mode | Required Coverage |
+|---|---|---|
+| `4×MI50` | ROCm TP4 (resident GPU) | Highest admitted quant(s) + all smaller admitted Unsloth quants |
+| `2×CUDA` | CUDA TP2 (resident GPU, e.g., 2×RTX 3090) | Highest admitted quant(s) + all smaller admitted Unsloth quants |
+| `2×CUDA + 2×CPU` | CUDA + CPU ExpertOverlay (heterogeneous MoE / capacity tier) | Admitted quants exceeding 2×CUDA resident VRAM (and matched baseline where applicable) |
+| `4×ROCm + 2×CPU` | ROCm + CPU ExpertOverlay (heterogeneous MoE / capacity tier) | Admitted quants exceeding 4×MI50 resident VRAM (and matched baseline where applicable) |
+
+For non-MoE (dense) models or quants that fit fully resident on GPU, verify
+each GPU-resident topology (`4×MI50`, `2×CUDA`) and any supported capacity/PP
+placement on the heterogeneous topologies as applicable.
+
+## 2. Declarative Graph & Persistent Megakernel Implementation
+
+Implement the target architecture directly across **all three backends: ROCm,
+CUDA, and CPU** (never ship a fragmented per-op GPU chain as a "first pass"):
+
+- **Declarative model wiring:** Register via `GraphBuilderRegistry` and
+  `SchemaFactoryRegistry`, keeping graphs per-device and symmetric with
+  explicit graph collectives and `PhysicalMemoryAuthority` admission.
+- **Persistent cooperative per-layer megakernels for BOTH prefill and decode:**
+  - **Decode:** Pre-attention megakernel + post-attention / FFN / MoE
+    megakernel around attention/collective boundaries, including grouped MTP
+    verification with serial-row byte equivalence where MTP is supported.
+  - **Prefill:** Chunked live-row persistent per-layer megakernels (fusing
+    self-contained recurrent/linear layers through output projection, and
+    pre-attention / post-attention FFN/MoE around attention stages), using
+    tensor cores / matrix instructions on supported GPUs and physical-core /
+    NUMA / SIMD locality on CPU.
+- **Complete codebook coverage:** Support **all** Llaminar NativeQuantised
+  codebooks plus applicable floating weight encodings — never hardcode only
+  one quant's weight mix. Compile-time specializations may accelerate hot
+  codebook pairs, backed by a complete general entry point (never an
+  automatic fallback to unfused stages).
+- **Capture-safe, live-work, zero-spill, TU-clean:**
+  - Complete captured-graph execution on exact non-null streams, pre-bound
+    persistent arena workspace, device-read live row counts, live-work grid
+    sizing, fixed-order deterministic reductions, zero non-terminal GPU D2H.
+  - `0 B` memory register spills on every shipping GPU target
+    (`cmake/GpuSpillGuard.cmake`).
+  - Every compiled translation unit under `src/v2/` stays strictly below the
+    7,000-line ceiling (aim for `<= 6,000` lines along cohesive boundaries).
+  - Static architecture policies green (`V2_Unit_Static_NoDefaultStreamInGPUCode`,
+    banned sync/alloc/coherence scans).
+
+## 3. Unsloth Quant Sweep & Roofline Tuning (Prefill + Decode, 2K → 64K)
+
+Fetch all published Unsloth GGUF quants for the model and verify admission on
+every blessed topology (`4×MI50`, `2×CUDA`, `2×CUDA+2×CPU`, `4×ROCm+2×CPU`):
+
+- **Admission proof:** Confirm exact admission (or clean, diagnostic
+  `PhysicalMemoryAuthority` rejection when genuinely oversized) for every
+  Unsloth quant × blessed topology.
+- **Hardware roofline tuning (Release binary, quiet host):**
+  - Tune **BOTH prefill and decode** to the hardware roofline target (default
+    **>= 85%** of theoretical hardware bandwidth/compute roofline) on every
+    admitted blessed topology and quant. Follow `.agents/rocm-tuning/SKILL.md`,
+    `.agents/cuda-tuning/SKILL.md`, `.agents/cpu-tuning/SKILL.md`, and
+    `.agents/nativequantised-gemm-tuning/SKILL.md`.
+  - **64K linear context scaling:** Measure and certify the full scaling ladder
+    (`2K → 8K → 16K → 32K → 62K/64K` with `--no-prefix-cache`) for **both**
+    prefill (`tok/s` retention) and decode (`ms/tok` latency) on every
+    admitted blessed topology. Investigate and eliminate any non-linear
+    long-context slowdown before signoff.
+  - **Dynamic MTP (where supported by the model):** Benchmark and certify
+    both `--no-mtp` and Dynamic MTP on **prose** and **code** prompts (clearly
+    labeled), verifying `0/N` serial-vs-grouped verifier equivalence.
+  - **Reset/replay & PerfStats proof:** Confirm `PerfStats` counters show full
+    graph capture, zero non-terminal GPU D2H, live-extent communication, and
+    byte-identical reset replay.
+
+## 4. PyTorch / HuggingFace Golden Accuracy Reference (KLD Panel)
+
+Certify numerical parity against an independent exact-GGUF CPU/FP32 PyTorch/HF
+reference using Llaminar's multi-prompt frozen-history final-logit KLD panel
+(see `.agents/llaminar-testing/SKILL.md` and
+`.agents/llaminar-testing/references/accuracy-panels.md`):
+
+- **Wire the model into the canonical panel framework:**
+  - `scripts/ci/release_accuracy_panels.py`
+  - `scripts/ci/release_accuracy_prompts.json`
+  - `scripts/ci/full_vocabulary_metrics.py`
+  - `tests/v2/integration/parity/AccuracyPanelHistory.h` (and model-specific
+    PyTorch/HF exact-GGUF reference loader under `tests/v2/integration/parity/`)
+- **Full-vocabulary FP64 scoring:** Score complete FP32 vocabulary logits in
+  FP64 at temperature 1.0 with separate **prefill** and **decode** mean KL,
+  top-1 agreement, top-5 overlap, tail/single-row guards, and byte-identical
+  reset replay.
+- **Per-topology & per-quant certification:** Run and pass the KLD panel across
+  every admitted blessed topology (`4×MI50`, `2×CUDA`, `2×CUDA+2×CPU`,
+  `4×ROCm+2×CPU`) and admitted quant. Never accept short token-ID smoke checks
+  as a substitute for KLD certification.
+
+## 5. Unit, Integration & Replay Regressions
+
+- Add focused device-free Unit tests (schema, config/admission, graph wiring,
+  static policies) and GPU/CPU **replay** tests covering every new megakernel
+  (preserving policy, geometry, precision, ordering, reset, partial work, and
+  repeated replay).
+- Register all production replay regressions explicitly in
+  `ProductionTestPreflight` and verify every discovered defect has a dedicated
+  regression test.
+
+## 6. Final Signoff: 10-Stage OpenCode Stress Certification
+
+Before declaring a new model complete or release-ready, run the full **10-stage
+OpenCode tool-use stress test** against a Release `llaminar2 serve` instance on
+**every admitted blessed topology** (testing the largest admitted quant on each
+topology at full target context, e.g., `65536`):
+
+```bash
+python3 tests/v2/e2e/server/opencode_tool_stress.py \
+  --base-url http://127.0.0.1:<port> \
+  --model <model-name> \
+  --opencode /usr/local/bin/opencode \
+  --context-length 65536 \
+  --max-tokens 32768 \
+  --webapp-phases 10 \
+  --gate stress \
+  --measure-prefix-reuse \
+  --output <artifact-dir>
+```
+
+Require `10/10` webapp phases passing cleanly with zero server crashes, hangs,
+graph/coherence errors, or corrupted tool calls.
+
+## 7. Signoff Matrix Summary (Include in PR Description)
+
+Every new-model PR must include a complete certification matrix covering all
+four blessed topologies:
+
+| Blessed Topology | Admitted Quants (Rejected + Reason) | Prefill & Decode Roofline (2K → 64K) | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress |
+|---|---|---|---|---|
+| `4×MI50` | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) |
+| `2×CUDA` | … | … | PASS | PASS (10/10) |
+| `2×CUDA + 2×CPU` | … | … | PASS | PASS (10/10) |
+| `4×ROCm + 2×CPU` | … | … | PASS | PASS (10/10) |
