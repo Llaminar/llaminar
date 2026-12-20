@@ -56,6 +56,14 @@ namespace llaminar2::test_support
                 "OrchestrationRunnerOverlay.cpp",
                 "OrchestrationRunnerRuntime.cpp",
             }},
+            {"QwenGraphBase.cpp", {
+                "../common/ParticipantGraphCore.h",
+                "../common/ParticipantGraphCore.cpp",
+                "../common/ParticipantGraphCoreCollectives.cpp",
+                "../common/ParticipantGraphCoreForward.cpp",
+                "QwenGraphBase.cpp",
+                "QwenGraphBaseResidual.cpp",
+            }},
             {"Qwen35MoEGraph.cpp", {
                 "Qwen35MoEGraphInternal.h",
                 "Qwen35MoEGraph.cpp",

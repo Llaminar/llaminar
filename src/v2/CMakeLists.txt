@@ -2232,6 +2232,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Model registrations and neutral graph/config services
     models/GraphTypes.cpp
     models/GraphConfigBuilderRegistry.cpp
+    models/common/ParticipantGraphCore.cpp
+    models/common/ParticipantGraphCoreCollectives.cpp
+    models/common/ParticipantGraphCoreForward.cpp
     models/common/RankPlanGraphConfigProjector.cpp
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
