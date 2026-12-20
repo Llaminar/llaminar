@@ -542,9 +542,29 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalars
 TEST(ModelGraphDecouplingBaseline, BidirectionalModelDecouplingSourcePolicy)
 {
     namespace fs = std::filesystem;
-    const fs::path this_file(__FILE__);
-    // tests/v2/unit/models/Test__ModelGraphDecouplingBaseline.cpp -> repo root
-    const fs::path repo_root = this_file.parent_path().parent_path().parent_path().parent_path().parent_path();
+    const auto findRepoRoot = []() -> fs::path {
+        std::vector<fs::path> starts;
+#ifdef LLAMINAR_REPO_ROOT
+        starts.push_back(fs::path(LLAMINAR_REPO_ROOT));
+#endif
+        starts.push_back(fs::current_path());
+        starts.push_back(fs::path(__FILE__));
+        for (auto start : starts)
+        {
+            if (fs::is_regular_file(start)) start = start.parent_path();
+            for (fs::path candidate = start; !candidate.empty(); candidate = candidate.parent_path())
+            {
+                if (fs::exists(candidate / "src" / "v2" / "models" / "common" / "ParticipantGraphCore.h") &&
+                    fs::exists(candidate / "tests" / "v2" / "CMakeLists.txt"))
+                {
+                    return candidate;
+                }
+                if (candidate == candidate.root_path()) break;
+            }
+        }
+        return fs::current_path();
+    };
+    const fs::path repo_root = findRepoRoot();
     const fs::path src_v2 = repo_root / "src" / "v2";
     ASSERT_TRUE(fs::exists(src_v2 / "models" / "common" / "ParticipantGraphCore.h"))
         << "Expected repo root at " << repo_root.string();
