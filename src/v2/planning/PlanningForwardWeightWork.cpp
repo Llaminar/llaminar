@@ -44,6 +44,7 @@ namespace llaminar2
         case WeightRole::GDNSsmParam: case WeightRole::SharedExpertInputGate:
         case WeightRole::HyperConnectionNorm: case WeightRole::SparseIndexerNorm:
         case WeightRole::PerLayerEmbeddingNorm: case WeightRole::PerLayerEmbeddingConvolution:
+        case WeightRole::DeepSeekV4Operator:
             return PlanningOrdinaryWeightKind::NonProjection;
         default: return PlanningOrdinaryWeightKind::Unclassified;
         }
@@ -424,6 +425,8 @@ namespace llaminar2
             }
             for (auto &[layer, triplet] : experts)
             {
+                if (!triplet[0] && profile.architecture == "nemochonk" && triplet[1])
+                    triplet[0] = triplet[1];
                 if (!triplet[0] || !triplet[1] || !triplet[2])
                     throw std::invalid_argument("Incomplete routed FFN at layer " + std::to_string(layer));
                 const auto &gate = *triplet[0]->geometry.matrix();
@@ -632,6 +635,8 @@ namespace llaminar2
             }
             for (auto &[layer, triplet] : experts)
             {
+                if (!triplet[0] && profile.architecture == "nemochonk" && triplet[1])
+                    triplet[0] = triplet[1];
                 if (!triplet[0] || !triplet[1] || !triplet[2])
                     throw std::invalid_argument("Incomplete MTP routed FFN at layer " + std::to_string(layer));
                 const auto &gate = *triplet[0]->geometry.matrix();

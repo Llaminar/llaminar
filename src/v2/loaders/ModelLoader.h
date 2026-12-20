@@ -52,6 +52,7 @@ namespace llaminar2
     class IMPIContext;
     class Qwen4ExpSidecarManifest;
     namespace deepseek4 { class DeepSeekV4DSparkManifest; }
+    class NemoChonkSidecarManifest;
 
     // =============================================================================
     // GGUF TYPE DEFINITIONS
@@ -389,6 +390,8 @@ namespace llaminar2
 
         /** @return Recurrent Qwen4Exp predictor manifest, or nullptr. */
         const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override;
+        /** @return Authenticated NemoChonk MTP sidecar manifest, or nullptr. */
+        const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept override;
 
         /** @return Authenticated DSpark pair, including for metadata-only binding, or nullptr. */
         const deepseek4::DeepSeekV4DSparkManifest *dsparkManifest() const noexcept;
@@ -712,6 +715,7 @@ namespace llaminar2
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
         struct DSparkSource;
         std::unique_ptr<DSparkSource> dspark_source_; ///< Separate namespace, not routed by main tensor name.
+        std::unique_ptr<NemoChonkSidecarManifest> nemochonk_predictor_manifest_;
 
         /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */
         std::shared_ptr<TensorBase> maybeRepackQ8ToQ4_0(

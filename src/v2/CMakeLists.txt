@@ -492,6 +492,11 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
+        # NemoChonk (Mistral 5 Nano/Flash) persistent cooperative megakernels
+        kernels/cuda/nemochonk/CUDANemoChonkGDP.cu
+        kernels/cuda/nemochonk/CUDANemoChonkMQADSA.cu
+        kernels/cuda/nemochonk/CUDANemoChonkFFNMoE.cu
+        kernels/cuda/nemochonk/CUDANemoChonkHeadMTP.cu
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
@@ -882,6 +887,11 @@ if(HAVE_ROCM)
         kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        # NemoChonk (Mistral 5 Nano/Flash) persistent cooperative megakernels
+        kernels/rocm/nemochonk/ROCmNemoChonkGDP.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkMQADSA.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkFFNMoE.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkHeadMTP.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6Out.hip
@@ -2236,6 +2246,14 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
     # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
     models/qwen4exp/Qwen4ExpConfig.cpp
+    # NemoChonk (Mistral 5 Nano/Flash) architecture metadata, sidecar manifest, graph, stages, and CPU megakernels.
+    models/nemochonk/NemoChonkConfig.cpp
+    models/nemochonk/NemoChonkSidecarManifest.cpp
+    models/nemochonk/NemoChonkBufferLayout.cpp
+    models/nemochonk/NemoChonkGraphConfigBuilder.cpp
+    models/nemochonk/NemoChonkGraph.cpp
+    execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.cpp
+    kernels/cpu/nemochonk/CPUNemoChonkMegakernels.cpp
     models/qwen4exp/Qwen4ExpSidecarManifest.cpp
     models/qwen4exp/Qwen4ExpGraph.cpp
     models/qwen4exp/Qwen4ExpFixedHeadShards.cpp
@@ -2314,6 +2332,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
     models/deepseek4/DeepSeekV4Graph.cpp
     models/deepseek4/DeepSeekV4AuxiliaryState.cpp
+    models/nemochonk/NemoChonkAuxiliaryState.cpp
+    models/nemochonk/NemoChonkStageResidency.cpp
     kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp

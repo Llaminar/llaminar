@@ -5660,3 +5660,42 @@ TEST_F(Test__ChatCompletionHandler, DeepSeekV4ToolSectionInsideReasoningIsExecut
         EXPECT_EQ(finish, "tool_calls");
     }
 }
+
+TEST(Test__StreamingThinkSplitter, MistralV15OptionalOpenThinkAndDirectContent)
+{
+    // Case 1: Model opens with [THINK]...[/THINK] then emits [TOOL_CALLS]
+    {
+        StreamingThinkSplitter splitter("[/THINK]", {"[TOOL_CALLS]"}, "[THINK]");
+        std::string reasoning, content;
+        auto push = [&](const std::string &piece) {
+            auto r = splitter.process(piece);
+            if (r.field == "reasoning_content") reasoning += r.text;
+            else content += r.text;
+        };
+        for (const std::string &tok : {"[TH", "INK]", "plan ", "step 1", "[/", "THINK]", "[TOOL_CALLS]read[ARGS]{}"})
+            push(tok);
+        auto tail = splitter.flush();
+        if (tail.field == "reasoning_content") reasoning += tail.text;
+        else content += tail.text;
+        EXPECT_EQ(reasoning, "plan step 1");
+        EXPECT_EQ(content, "[TOOL_CALLS]read[ARGS]{}");
+    }
+
+    // Case 2: Model skips [THINK] completely and answers directly -> must NOT be trapped in reasoning_content!
+    {
+        StreamingThinkSplitter splitter("[/THINK]", {"[TOOL_CALLS]"}, "[THINK]");
+        std::string reasoning, content;
+        auto push = [&](const std::string &piece) {
+            auto r = splitter.process(piece);
+            if (r.field == "reasoning_content") reasoning += r.text;
+            else content += r.text;
+        };
+        for (const std::string &tok : {"[TOOL", "_CALLS]read[ARGS]{\"path\":\"a\"}"})
+            push(tok);
+        auto tail = splitter.flush();
+        if (tail.field == "reasoning_content") reasoning += tail.text;
+        else content += tail.text;
+        EXPECT_TRUE(reasoning.empty());
+        EXPECT_EQ(content, "[TOOL_CALLS]read[ARGS]{\"path\":\"a\"}");
+    }
+}

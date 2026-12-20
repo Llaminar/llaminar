@@ -59,6 +59,8 @@ namespace llaminar2
             return "Mistral v3";
         case ChatTemplateType::MISTRAL_V7:
             return "Mistral v7";
+        case ChatTemplateType::MISTRAL_V15:
+            return "Mistral v15 (native)";
         case ChatTemplateType::PHI3:
             return "Phi-3";
         case ChatTemplateType::PHI4:
@@ -117,6 +119,13 @@ namespace llaminar2
             is_thinking_model_ = true;
             thinking_start_tag_ = deepseek4::kThinkStart;
             thinking_end_tag_ = deepseek4::kThinkEnd;
+            return;
+        }
+        if (type_ == ChatTemplateType::MISTRAL_V15)
+        {
+            is_thinking_model_ = true;
+            thinking_start_tag_ = "[THINK]";
+            thinking_end_tag_ = "[/THINK]";
             return;
         }
 
@@ -586,6 +595,10 @@ namespace llaminar2
             {
                 return ChatTemplateType::LLAMA2;
             }
+            if (contains("[MODEL_SETTINGS]"))
+            {
+                return ChatTemplateType::MISTRAL_V15;
+            }
             if (contains("[SYSTEM_PROMPT]"))
             {
                 return ChatTemplateType::MISTRAL_V7;
@@ -707,10 +720,170 @@ namespace llaminar2
             options.add_generation_prompt);
     }
 
+    std::string ChatTemplate::renderMistralV15(const std::vector<ChatMessage> &messages,
+                                               const ChatEncodingOptions &options) const
+    {
+        using ojson = nlohmann::ordered_json;
+
+        // Resolve Mistral V15 reasoning_effort setting ("none", "low", "high", "max").
+        std::string effort = "low";
+        if (!options.enable_thinking ||
+            (options.reasoning_effort && *options.reasoning_effort == "none"))
+        {
+            effort = "none";
+        }
+        else if (options.reasoning_effort)
+        {
+            const std::string &req = *options.reasoning_effort;
+            if (req == "max" || req == "xhigh")
+                effort = "max";
+            else if (req == "high" || req == "medium")
+                effort = "high";
+            else
+                effort = "low";
+        }
+
+        // Prepare sanitized [AVAILABLE_TOOLS] JSON (preserving client schema key order
+        // and stripping OpenAI's "strict" key just as mistral-common InstructTokenizerV13/V15 does).
+        std::string sanitized_tools;
+        if (!options.tools_json.empty())
+        {
+            ojson tools = ojson::parse(options.tools_json, nullptr, false);
+            if (tools.is_discarded() || !tools.is_array())
+                throw std::invalid_argument("Mistral V15 encoder: tools must be a JSON array");
+            if (!tools.empty())
+            {
+                for (auto &entry : tools)
+                {
+                    if (entry.is_object() && entry.contains("function") && entry["function"].is_object())
+                        entry["function"].erase("strict");
+                }
+                sanitized_tools = tools.dump();
+            }
+        }
+
+        std::string out;
+        out.reserve(4096);
+        out += "<s>";
+
+        bool emitted_first_user_preamble = false;
+        const auto emit_first_user_preamble = [&]()
+        {
+            if (emitted_first_user_preamble)
+                return;
+            emitted_first_user_preamble = true;
+            if (!sanitized_tools.empty())
+            {
+                out += "[AVAILABLE_TOOLS]";
+                out += sanitized_tools;
+                out += "[/AVAILABLE_TOOLS]";
+            }
+            out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"";
+            out += effort;
+            out += "\"}[/MODEL_SETTINGS]";
+        };
+
+        for (size_t i = 0; i < messages.size(); ++i)
+        {
+            const auto &msg = messages[i];
+            if (msg.role == "system" || msg.role == "developer")
+            {
+                // Merge consecutive system/developer messages into one [SYSTEM_PROMPT] block.
+                std::string combined = msg.content;
+                while (i + 1 < messages.size() &&
+                       (messages[i + 1].role == "system" || messages[i + 1].role == "developer"))
+                {
+                    ++i;
+                    if (!messages[i].content.empty())
+                    {
+                        if (!combined.empty())
+                            combined += "\n\n";
+                        combined += messages[i].content;
+                    }
+                }
+                out += "[SYSTEM_PROMPT]";
+                out += combined;
+                out += "[/SYSTEM_PROMPT]";
+            }
+            else if (msg.role == "user")
+            {
+                // InstructTokenizerV15 uses UserMessagePosition.first so tools + settings sit
+                // at a stable prefix position before the first user turn (maximizing KV prefix reuse).
+                emit_first_user_preamble();
+                out += "[INST]";
+                out += msg.content;
+                out += "[/INST]";
+            }
+            else if (msg.role == "assistant")
+            {
+                if (msg.reasoning_content && !msg.reasoning_content->empty())
+                {
+                    out += "[THINK]";
+                    out += *msg.reasoning_content;
+                    out += "[/THINK]";
+                }
+                if (!msg.content.empty())
+                {
+                    out += msg.content;
+                }
+                for (const auto &tc_json_str : msg.tool_calls)
+                {
+                    const ojson tc = ojson::parse(tc_json_str, nullptr, false);
+                    if (tc.is_discarded() || !tc.is_object())
+                        throw std::invalid_argument("Mistral V15 encoder: invalid tool_call JSON in assistant message");
+                    const ojson &fn = tc.contains("function") && tc["function"].is_object() ? tc["function"] : tc;
+                    if (!fn.contains("name") || !fn["name"].is_string())
+                        throw std::invalid_argument("Mistral V15 encoder: tool_call missing function.name");
+                    const std::string name = fn["name"].get<std::string>();
+                    std::string args_str = "{}";
+                    if (fn.contains("arguments"))
+                    {
+                        if (fn["arguments"].is_string())
+                        {
+                            const std::string raw_args = fn["arguments"].get<std::string>();
+                            if (!raw_args.empty())
+                            {
+                                const ojson parsed_args = ojson::parse(raw_args, nullptr, false);
+                                args_str = parsed_args.is_discarded() ? raw_args : parsed_args.dump();
+                            }
+                        }
+                        else if (!fn["arguments"].is_null())
+                        {
+                            args_str = fn["arguments"].dump();
+                        }
+                    }
+                    out += "[TOOL_CALLS]";
+                    out += name;
+                    out += "[ARGS]";
+                    out += args_str;
+                }
+                if (options.add_generation_prompt || i + 1 < messages.size())
+                    out += "</s>";
+            }
+            else if (msg.role == "tool")
+            {
+                out += "[TOOL_RESULTS]";
+                out += msg.content;
+                out += "[/TOOL_RESULTS]";
+            }
+            else
+            {
+                throw std::invalid_argument("Mistral V15 encoder: unsupported message role '" + msg.role + "'");
+            }
+        }
+
+        if (!emitted_first_user_preamble)
+            emit_first_user_preamble();
+
+        return out;
+    }
+
     std::string ChatTemplate::apply(const std::vector<ChatMessage> &messages, const ChatEncodingOptions &options) const
     {
         if (type_ == ChatTemplateType::DEEPSEEK_V4)
             return renderDeepSeekV4(messages, options);
+        if (type_ == ChatTemplateType::MISTRAL_V15)
+            return renderMistralV15(messages, options);
 
         const bool add_generation_prompt = options.add_generation_prompt;
         // Primary path: Jinja2 rendering
@@ -766,6 +939,8 @@ namespace llaminar2
             return applyCommandR(messages, add_generation_prompt);
         case ChatTemplateType::DEEPSEEK_V4:
             throw std::logic_error("DeepSeek-V4 has no fallback renderer; apply() owns its native encoder");
+        case ChatTemplateType::MISTRAL_V15:
+            throw std::logic_error("Mistral V15 has no fallback renderer; apply() owns its native encoder");
         case ChatTemplateType::UNKNOWN:
         default:
             return applyUnknown(messages, add_generation_prompt);

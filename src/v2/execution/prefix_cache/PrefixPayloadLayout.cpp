@@ -9,6 +9,7 @@
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
 #include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
+#include "models/nemochonk/NemoChonkAuxiliaryState.h"
 
 #include "kernels/IHybridKVCache.h"
 #include "kernels/IKVCache.h"
@@ -33,7 +34,9 @@ namespace llaminar2
     size_t PrefixAuxiliaryPayloadLayout::blockBytes() const
     {
         if ((!kind && (block_bytes || endpoint_bytes || includes_endpoint)) ||
-            (kind && *kind != CacheAuxiliaryStateKind::QwenFlashNext && *kind != CacheAuxiliaryStateKind::DeepSeekV4))
+            (kind && *kind != CacheAuxiliaryStateKind::QwenFlashNext &&
+             *kind != CacheAuxiliaryStateKind::DeepSeekV4 &&
+             *kind != CacheAuxiliaryStateKind::NemoChonk))
             throw std::invalid_argument("prefix auxiliary section requires its exact supported model identity");
         return block_bytes;
     }
@@ -478,6 +481,21 @@ namespace llaminar2
             if (!dsv4 || mtp)
                 throw std::invalid_argument("DeepSeek-V4 prefix capacity requires its typed owner and no predictor cache");
             return deepSeekV4PrefixCapacityLayout(base, dsv4->archiveGeometry());
+        }
+        if (const auto *owner = main.auxiliaryState();
+            owner && owner->kind() == CacheAuxiliaryStateKind::NemoChonk)
+        {
+            const auto *nc = dynamic_cast<const NemoChonkAuxiliaryState *>(owner);
+            if (!nc)
+                throw std::invalid_argument("NemoChonk prefix capacity requires its typed owner");
+            PrefixPayloadLayout maximum = base;
+            maximum.main_auxiliary = {CacheAuxiliaryStateKind::NemoChonk,
+                                      nc->maximumBlockBytes(base.block_size),
+                                      nc->endpointBytes(),
+                                      true};
+            maximum.mtp_auxiliary = {};
+            (void)maximum.totalBytes();
+            return maximum;
         }
         const auto project = [](const IKVCache &cache)
         {

@@ -10,6 +10,7 @@
  * The pinned official Qwen3.8 template proves default reasoning and historical
  * thinking retention survive startup even though its graph architecture is qwen35.
  */
+#include "models/ModelCapabilities.h"
 #include "models/ModelGenerationPolicy.h"
 #include "../../mocks/MockModelLoader.h"
 #include "../../mocks/MockTokenizer.h"
@@ -275,4 +276,21 @@ TEST(Test__ModelGenerationPolicy, TemplateSelectionIsRevisionOwnedAndExplicitOve
         EXPECT_CALL(tokenizer, setChatTemplate).Times(0);
         ModelGenerationPolicy::fromMetadata(loader).applyChatTemplate(tokenizer);
     }
+}
+
+/** @test NemoChonk capabilities truthfully declare its native chat/MoE contract and PP guard. */
+TEST(Test__ModelGenerationPolicy, NemoChonkCapabilitiesDeclarePPGuardAndNativeContract)
+{
+    constexpr auto caps = modelCapabilitiesOf(kNemoChonkArchitecture);
+    static_assert(caps.compute.cpu && caps.compute.cuda && caps.compute.rocm);
+    static_assert(caps.chat_template == ModelChatTemplateSource::MistralV15Native);
+    static_assert(caps.nongated_routed_experts);
+    static_assert(!caps.pipeline_parallel);
+    EXPECT_FALSE(caps.pipeline_parallel_message.empty());
+    EXPECT_NE(caps.pipeline_parallel_message.find("NemoChonk"), std::string_view::npos);
+    EXPECT_NE(caps.pipeline_parallel_message.find("pipeline parallelism"), std::string_view::npos);
+
+    constexpr auto qwen = modelCapabilitiesOf("qwen35moe");
+    static_assert(qwen.pipeline_parallel);
+    static_assert(!qwen.nongated_routed_experts);
 }

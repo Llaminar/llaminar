@@ -127,6 +127,9 @@ namespace llaminar2
         /** @brief DeepSeek-V4 DSML state machine (multiple openers, per-invoke emission). */
         std::vector<Event> drainDeepSeekV4(bool terminal);
 
+        /** @brief Mistral V15 state machine ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>). */
+        std::vector<Event> drainMistralV15(bool terminal);
+
         ToolCallFormat format_{ToolCallFormat::NONE};
         nlohmann::json tools_; ///< Request-owned schemas outlive every buffered parameter.
         std::string open_marker_;

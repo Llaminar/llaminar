@@ -43,8 +43,11 @@ namespace llaminar2
             result.largest_source_bytes = std::max(result.largest_source_bytes, bytes);
         }
         const auto &[gate, up, down] = result.matrices;
+        const bool nongated_up_alias =
+            request.gate.tensor_name == request.up.tensor_name &&
+            request.up.tensor_name.ends_with(".ffn_up_exps.weight");
         if (gate.n != up.n || gate.k != up.k || down.n != gate.k || down.k != gate.n ||
-            request.gate.tensor_name == request.up.tensor_name ||
+            (!nongated_up_alias && request.gate.tensor_name == request.up.tensor_name) ||
             request.gate.tensor_name == request.down.tensor_name || request.up.tensor_name == request.down.tensor_name)
             throw std::invalid_argument("Expert sample requires three distinct, compatible FFN projections");
         return result;

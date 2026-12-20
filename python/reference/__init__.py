@@ -48,6 +48,7 @@ try:
     from . import qwen35
     from . import qwen35_moe
     from . import qwen4exp
+    from . import nemochonk
     
     _torch_available = True
 except ImportError as e:

@@ -74,6 +74,8 @@ namespace llaminar2
         const GGUFModel *ggufPredictorDirectory() const noexcept override { return loader_.ggufPredictorDirectory(); }
         /** @brief Borrow the loader-owned immutable source manifest. */
         const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override { return loader_.predictorManifest(); }
+        /** @brief Borrow the loader-owned NemoChonk sidecar manifest. */
+        const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept override { return loader_.nemoChonkPredictorManifest(); }
 
         std::shared_ptr<TensorBase> loadTensor(
             const std::string &name,

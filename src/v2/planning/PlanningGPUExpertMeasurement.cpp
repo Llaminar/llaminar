@@ -93,6 +93,13 @@ namespace llaminar2
             return sizeof(float) * size_t(rows) * (2 * width + 2);
         }
 
+        std::string samplePoolName(const std::array<const PlanningModelSampleRequest *, 3> &inputs, size_t i)
+        {
+            if (i == 0 && inputs[0]->tensor_name == inputs[1]->tensor_name)
+                return inputs[0]->tensor_name + "#gate";
+            return inputs[i]->tensor_name;
+        }
+
         /** @brief Populate a logical pool using its own exact aligned allocation arithmetic. */
         void planWeights(LoadOrchestrator &pool, DeviceId device,
             const PlanningExpertSampleRequest &request, const PlanningExpertSampleDescription &description)
@@ -103,8 +110,9 @@ namespace llaminar2
             {
                 const auto &matrix = description.matrices[i];
                 const auto *format = native_quantised_formats::forQuantType(description.formats[i]);
+                const std::string pool_name = samplePoolName(inputs, i);
                 if (format)
-                    pool.planWeightForOwner(device.gpu_ordinal(), inputs[i]->tensor_name,
+                    pool.planWeightForOwner(device.gpu_ordinal(), pool_name,
                         matrix.n, matrix.k, format->payload_bytes, canonicalDeviceVnniFormat(*format).is_asymmetric,
                         format->has_emins, nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(*format)),
                         matrix.source_bytes, kWeightOwner, {0},
@@ -112,7 +120,7 @@ namespace llaminar2
                         gpuPreparedWeightCodedDeclaration(*format, GPUPreparedWeightPoolLayout::SourceNative, device));
                 else if (description.formats[i] == "F32" || description.formats[i] == "F16" ||
                          description.formats[i] == "BF16")
-                    pool.planRawWeightForOwner(device.gpu_ordinal(), inputs[i]->tensor_name,
+                    pool.planRawWeightForOwner(device.gpu_ordinal(), pool_name,
                         matrix.n, matrix.k, matrix.source_bytes, kWeightOwner);
                 else throw std::invalid_argument("GPU expert sample has an unsupported native source format");
             }
@@ -178,9 +186,18 @@ namespace llaminar2
             profile.expert_count = profile.expert_used_count = 1;
             const auto inputs = request.projections();
             for (size_t i = 0; i < inputs.size(); ++i)
-                profile.tensors.push_back({inputs[i]->tensor_name, description.matrices[i].source_bytes,
+            {
+                // Architectures without a distinct gate tensor (e.g., NemoChonk ReLU^2 MoE)
+                // alias inputs[0] to ffn_up_exps; give WorkspaceMemoryEstimator its expected
+                // gate-anchor name so all 3 startup-calibration projections are priced.
+                const std::string est_name =
+                    (i == 0 && inputs[0]->tensor_name == inputs[1]->tensor_name)
+                        ? ("blk." + std::to_string(description.layer) + ".ffn_gate_exps.weight")
+                        : inputs[i]->tensor_name;
+                profile.tensors.push_back({est_name, description.matrices[i].source_bytes,
                     description.formats[i], description.matrices[i].n * description.matrices[i].k,
                     description.matrices[i].k, description.layer});
+            }
             return WorkspaceMemoryEstimator::estimateStartupExpertService(profile,
                 {.device = device, .resident_graph_rows = maximumRows(),
                  .first_layer = description.layer, .last_layer = description.layer,
@@ -739,7 +756,7 @@ namespace llaminar2
             const auto repack = format ? codebookIdToRepackFormat(format->codebook_id, format->is_superblock) :
                 std::optional<RepackFormat>(RepackFormat::RAW_FP);
             require(repack.has_value(), "source format has no native GPU repacker");
-            pool->addWeightJob(device.gpu_ordinal(), {.name = inputs[i]->tensor_name,
+            pool->addWeightJob(device.gpu_ordinal(), {.name = samplePoolName(inputs, i),
                 .host_raw_data = sample.tensor(i).raw_data(), .raw_bytes = description.matrices[i].source_bytes,
                 .format = *repack, .N = int(description.matrices[i].n), .K = int(description.matrices[i].k),
                 .is_asymmetric = format && canonicalDeviceVnniFormat(*format).is_asymmetric});
@@ -749,7 +766,7 @@ namespace llaminar2
         std::array<std::shared_ptr<ITensorGemm>, 3> engines;
         for (size_t i = 0; i < engines.size(); ++i)
             engines[i] = llaminar::v2::kernels::KernelFactory::createGemmFromGPUWeightPool(
-                sample.tensor(i), device, pool, inputs[i]->tensor_name);
+                sample.tensor(i), device, pool, samplePoolName(inputs, i));
         const MoEOverlayPreparedExpertPayload payload{engines[0], engines[1], engines[2]};
         // One phase owns the body, two clock fragments and the timed parent.
         // The phases retire serially; family growth proof still sums both.

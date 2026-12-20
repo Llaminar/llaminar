@@ -199,9 +199,14 @@ namespace llaminar2
          *        begin answer text verbatim (DeepSeek-V4 may open a DSML tool
          *        section before "</think>"). The marker is not consumed: it is
          *        the first byte of content so the tool parser sees it.
+         * @param start_tag Optional opening marker emitted by the model itself
+         *        (e.g. Mistral V15 "[THINK]"). When non-empty, reasoning starts
+         *        only if the response begins with @p start_tag; otherwise output
+         *        goes directly to content without buffering into reasoning.
          */
         explicit StreamingThinkSplitter(const std::string &end_tag,
-                                        std::vector<std::string> reasoning_exits = {});
+                                        std::vector<std::string> reasoning_exits = {},
+                                        std::string start_tag = {});
 
         /// Construct a no-op splitter (no thinking support)
         StreamingThinkSplitter();
@@ -226,6 +231,7 @@ namespace llaminar2
         /** @brief The same reasoning/answer lifecycle governs HTTP and SSE output. */
         enum class Phase
         {
+            PreThink,       ///< Waiting to see whether output opens with start_tag_.
             Reasoning,      ///< Before the first complete close marker.
             AwaitingAnswer, ///< Closed reasoning, but no visible answer yet.
             Content,        ///< Answer text has begun (or reasoning is disabled).
@@ -238,6 +244,7 @@ namespace llaminar2
          */
         SplitResult drainContent(bool terminal);
 
+        std::string start_tag_;
         std::string end_tag_;
         std::vector<std::string> reasoning_exits_; ///< Content-opening markers accepted while reasoning.
         Phase phase_{Phase::Reasoning}; ///< Single authority for output transitions.

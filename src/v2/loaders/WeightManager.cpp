@@ -1694,6 +1694,62 @@ namespace llaminar2
             if (layer_idx < 0)
                 throw std::runtime_error(
                     "[WeightManager] Cannot derive a layer index for routed-expert weight " + name);
+            const bool nemochonk_tensor_sharded =
+                loader_.architecture() == "nemochonk" &&
+                world_size > 1 &&
+                ((name.ends_with(".ffn_up_exps.weight") && ne1 % static_cast<size_t>(world_size) == 0u &&
+                  (ne1 / static_cast<size_t>(world_size)) % 256u == 0u) ||
+                 (name.ends_with(".ffn_down_exps.weight") && ne0 % static_cast<size_t>(world_size) == 0u &&
+                  (ne0 / static_cast<size_t>(world_size)) % 256u == 0u));
+
+            if (nemochonk_tensor_sharded)
+            {
+                std::vector<int> all_experts(ne2);
+                for (size_t e = 0; e < ne2; ++e)
+                    all_experts[e] = static_cast<int>(e);
+                recordRoutedExpertWeightSelection(
+                    all_experts,
+                    routed_expert_assignment_.owner_order,
+                    rank,
+                    layer_idx,
+                    device);
+
+                WeightSliceSpec expert_slice;
+                expert_slice.source_rows = ne0;
+                expert_slice.source_cols = ne1;
+                if (name.ends_with(".ffn_up_exps.weight"))
+                {
+                    const size_t local_n = ne1 / static_cast<size_t>(world_size);
+                    expert_slice.row_start = 0;
+                    expert_slice.row_count = ne0;
+                    expert_slice.col_start = static_cast<size_t>(rank) * local_n;
+                    expert_slice.col_count = local_n;
+                }
+                else
+                {
+                    const size_t local_k = ne0 / static_cast<size_t>(world_size);
+                    expert_slice.row_start = static_cast<size_t>(rank) * local_k;
+                    expert_slice.row_count = local_k;
+                    expert_slice.col_start = 0;
+                    expert_slice.col_count = ne1;
+                }
+                expert_slice.expert_start = 0;
+                expert_slice.expert_count = ne2;
+                expert_slice.expert_ids = all_experts;
+                expert_slice.inner_is_presliced = false;
+
+                auto slice_tensor = loader_.loadTensorExpertProjectionSlice(
+                    name,
+                    expert_slice,
+                    device,
+                    WeightPrecision::NATIVE);
+                if (!slice_tensor)
+                    throw std::runtime_error("[WeightManager] Rank " + std::to_string(rank) +
+                                             " failed to load F-sharded NemoChonk expert slice for: " + name);
+                registerDerivedMetadata(name, slice_tensor, WeightDerivationKind::ExpertSlice, expert_slice, device);
+                return slice_tensor;
+            }
+
             const std::vector<int> selected_experts =
                 routed_expert_ownership::expertIdsForParticipant(
                     static_cast<int>(ne2),

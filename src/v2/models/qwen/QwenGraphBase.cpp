@@ -2452,6 +2452,28 @@ namespace llaminar2
             total_tokens,
             device);
 
+        bool terminal_layer_trimmed = false;
+        TensorBase *lm_head_input = buffers_.layer_buffers.normalized;
+        std::string lm_head_dependency;
+        if (auto custom_trunk_terminal = buildCustomMegakernelTrunkAndFinalNorm(
+                graph, input, embed_output, prev_node, total_tokens, device))
+        {
+            prev_node = *custom_trunk_terminal;
+            lm_head_dependency = prev_node;
+            lm_head_input = maybeAddLMHeadRowSelect(
+                graph,
+                prev_node,
+                buffers_.layer_buffers.normalized,
+                total_tokens,
+                input.real_seq_len,
+                input.bucket_seq_len,
+                device,
+                lm_head_dependency,
+                input.sequence_lengths_device,
+                input.seq_len);
+        }
+        else
+        {
         prev_node = addEmbeddingTrunkExpansion(graph, embed_output,
             buffers_.current_hidden, prev_node, total_tokens, device);
 
@@ -2518,7 +2540,6 @@ namespace llaminar2
             buffers_.layer_buffers.normalized != nullptr &&
             buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
             (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
-        bool terminal_layer_trimmed = false;
 
         // Build complete graphs for each layer
         for (int layer = 0; layer < config_.n_layers; ++layer)
@@ -2726,8 +2747,6 @@ namespace llaminar2
 
         // A trimmed terminal layer already reduced its FFN to the one live row.
         // Normalize only that row; every other terminal uses the shared helper.
-        TensorBase *lm_head_input = nullptr;
-        std::string lm_head_dependency;
         if (terminal_layer_trimmed)
         {
             TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
@@ -2770,6 +2789,7 @@ namespace llaminar2
             lm_head_input = head.rows;
             lm_head_dependency = std::move(head.producer);
         }
+        } // end else (standard Qwen trunk + final norm)
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)
