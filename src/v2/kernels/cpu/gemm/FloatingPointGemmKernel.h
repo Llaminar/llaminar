@@ -998,6 +998,10 @@ namespace llaminar2
             return true;
         }
 
+        // Forward-declared here; defined after the 256-lane SIMD tree helpers below so
+        // transposed FP16/BF16 weights execute the exact fixed-256-lane AVX-512 / AVX2 /
+        // Scalar tree (including 16x16 L1d-blocked prefill and 4x4 micro-tiles) with
+        // 0-ULP serial-row byte equivalence.
         inline bool run_fp32xfp16_skinny_matmul(const float *A,
                                                 const uint16_t *B,
                                                 float *C,
@@ -1007,17 +1011,7 @@ namespace llaminar2
                                                 bool transpose_B,
                                                 float alpha = 1.0f,
                                                 float beta = 0.0f,
-                                                const FloatingProjectionRows *selection = nullptr)
-        {
-            return run_fp32x16_skinny_matmul(
-                A, B, C, M, N, K, transpose_B,
-                [](uint16_t value)
-                {
-                    return fp16_to_fp32(value);
-                },
-                alpha,
-                beta, selection);
-        }
+                                                const FloatingProjectionRows *selection = nullptr);
 
         inline bool run_fp32xbf16_skinny_matmul(const float *A,
                                                 const uint16_t *B,
@@ -1029,18 +1023,7 @@ namespace llaminar2
                                                 float alpha = 1.0f,
                                                 float beta = 0.0f,
                                                 const FloatingProjectionRows *selection = nullptr,
-                                                bool decode_equivalent = false)
-        {
-            (void)decode_equivalent;
-            return run_fp32x16_skinny_matmul(
-                A, B, C, M, N, K, transpose_B,
-                [](uint16_t value)
-                {
-                    return simd::bf16_to_fp32(value);
-                },
-                alpha,
-                beta, selection);
-        }
+                                                bool decode_equivalent = false);
 
         /**
          * @brief Round one scalar FP32 operand through IEEE binary16 RNE.
@@ -2026,7 +2009,7 @@ namespace llaminar2
         }
 #endif
 
-        template <TensorType WeightType, ISALevel ISA, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, ISALevel ISA, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul_isa(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2036,7 +2019,8 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *explicit_selection = nullptr)
         {
             static_assert(
                 WeightType == TensorType::FP32 ||
@@ -2065,7 +2049,16 @@ namespace llaminar2
                 return false;
             }
 
-            const auto selection=cpuFloatingProjectionRows(M);
+            const auto scoped_selection = cpuFloatingProjectionRows(M);
+            const FloatingProjectionRows *selection = explicit_selection
+                                                          ? explicit_selection
+                                                          : (scoped_selection ? &*scoped_selection : nullptr);
+            if (selection)
+            {
+                if (selection->physicalRows() != M)
+                    throw std::invalid_argument("Floating projection selection exceeds matrix rows");
+                selection->validateHostPublications();
+            }
             constexpr int kRowTile = 4;
             constexpr int kLanes =
                 floating_expert_numerical_contract::kReductionLanes;
@@ -2296,7 +2289,7 @@ namespace llaminar2
                                 static_cast<std::size_t>(
                                     first_row + tile_row) * N +
                                 static_cast<std::size_t>(column);
-                            if constexpr (HalfRNE)
+                            if constexpr (HalfRNE || SkinnyEpilogue)
                             {
                                 C[output_index] = completeSkinnyMatmulValue(
                                     reduced[static_cast<std::size_t>(tile_row)], alpha, beta,
@@ -2312,15 +2305,14 @@ namespace llaminar2
                         }
             };
 
-            // For large M (prefill) and wide N (e.g. 512-expert FP16 router), use exact 2D
-            // 16x16 per-lane_offset L1d-resident blocking: for each 16-lane slice of the
-            // 256-lane GPU tree, pack 16 rows of A (FP32->FP16RNE->FP32) and 16 cols of B
-            // (FP16->FP32) once into ~20 KiB of L1d stack panels, then compute all 16 4x4
-            // ZMM micro-tiles purely from L1d into L2-hot partials[16][16][256].
-            // Cuts both A and B bandwidth and conversions by 16x with zero heap allocation
-            // and 100% bit-identical 256-lane GPU tree arithmetic.
+            // For large M (prefill) and wide N (e.g. BF16 PLE/QSA/UD-Q8_K_XL projections
+            // and 512-expert FP16 routers), use exact 2D 16x16 per-lane_offset L1d-resident
+            // blocking: pack 16 rows of A and 16 cols of B once per 16-lane slice of the
+            // 256-lane tree into L1d stack panels, then compute all 16 4x4 ZMM micro-tiles
+            // purely from L1d into partials[16][16][256]. Zero heap allocation, 16x fewer
+            // weight/activation loads & conversions, 100% bit-identical 256-lane tree!
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-            if constexpr (ISA == ISALevel::AVX512 && HalfRNE && !HalfStorage && WeightType == TensorType::FP16)
+            if constexpr (ISA == ISALevel::AVX512 && !HalfStorage)
             {
                 constexpr int kMaxStackRoundedK = 4096;
                 constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
@@ -2334,7 +2326,6 @@ namespace llaminar2
                     const int total_tiles = m_tiles * n_tiles;
                     const int k_steps = K / kLanes;
                     const std::size_t k_stride = static_cast<std::size_t>(K);
-                    const auto *b_u16 = static_cast<const std::uint16_t *>(B);
                     const int full_m = m_tiles * kMTile;
                     const int full_n = n_tiles * kNTile;
                     auto prefill_2d_work = [&]()
@@ -2353,28 +2344,48 @@ namespace llaminar2
 
                             for (int lane_offset = 0; lane_offset < kLanes; lane_offset += 16)
                             {
-                                // Pack 16 rows of A for this 16-lane slice (10 KiB for K=2560).
                                 for (int r = 0; r < kMTile; ++r)
                                 {
                                     const float *ar = A + static_cast<std::size_t>(row0 + r) * k_stride +
                                                       static_cast<std::size_t>(lane_offset);
                                     for (int step = 0; step < k_steps; ++step)
                                     {
-                                        const __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
-                                        const __m512 rounded = _mm512_cvtph_ps(
-                                            _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                                        _mm512_store_ps(a_lane[r][step], rounded);
+                                        __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
+                                        if constexpr (HalfRNE)
+                                        {
+                                            v = _mm512_cvtph_ps(
+                                                _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                                        }
+                                        _mm512_store_ps(a_lane[r][step], v);
                                     }
                                 }
-                                // Pack 16 cols of B for this 16-lane slice (10 KiB for K=2560).
                                 for (int c = 0; c < kNTile; ++c)
                                 {
-                                    const std::uint16_t *bc = b_u16 + static_cast<std::size_t>(col0 + c) * k_stride +
-                                                              static_cast<std::size_t>(lane_offset);
+                                    const std::size_t col_base =
+                                        static_cast<std::size_t>(col0 + c) * k_stride +
+                                        static_cast<std::size_t>(lane_offset);
                                     for (int step = 0; step < k_steps; ++step)
                                     {
-                                        const __m512 w = _mm512_cvtph_ps(_mm256_loadu_si256(
-                                            reinterpret_cast<const __m256i *>(bc + static_cast<std::size_t>(step) * kLanes)));
+                                        const std::size_t idx = col_base + static_cast<std::size_t>(step) * kLanes;
+                                        __m512 w;
+                                        if constexpr (WeightType == TensorType::FP32)
+                                        {
+                                            w = _mm512_loadu_ps(static_cast<const float *>(B) + idx);
+                                        }
+                                        else if constexpr (WeightType == TensorType::FP16)
+                                        {
+                                            w = _mm512_cvtph_ps(_mm256_loadu_si256(
+                                                reinterpret_cast<const __m256i *>(
+                                                    static_cast<const std::uint16_t *>(B) + idx)));
+                                        }
+                                        else
+                                        {
+                                            w = _mm512_castsi512_ps(_mm512_slli_epi32(
+                                                _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                                    reinterpret_cast<const __m256i *>(
+                                                        static_cast<const std::uint16_t *>(B) + idx))),
+                                                16));
+                                        }
                                         _mm512_store_ps(b_lane[c][step], w);
                                     }
                                 }
@@ -2425,8 +2436,18 @@ namespace llaminar2
                                     const std::size_t out_idx = row_out + static_cast<std::size_t>(cc);
                                     const float reduced =
                                         reduce_gpu_aligned_expert_partials_avx512(partials[r][c]);
-                                    C[out_idx] = completeSkinnyMatmulValue(
-                                        reduced, alpha, beta, C + out_idx, bias ? bias + cc : nullptr);
+                                    if constexpr (HalfRNE || SkinnyEpilogue)
+                                    {
+                                        C[out_idx] = completeSkinnyMatmulValue(
+                                            reduced, alpha, beta, C + out_idx, bias ? bias + cc : nullptr);
+                                    }
+                                    else
+                                    {
+                                        float value = alpha * reduced;
+                                        value += bias ? bias[cc] : 0.0f;
+                                        if (beta != 0.0f) value += beta * C[out_idx];
+                                        C[out_idx] = value;
+                                    }
                                 }
                             }
                         }
@@ -2487,7 +2508,7 @@ namespace llaminar2
                                 {
                                     const int col = column + c;
                                     const std::size_t output_index = row_out + static_cast<std::size_t>(col);
-                                    if constexpr (HalfRNE)
+                                    if constexpr (HalfRNE || SkinnyEpilogue)
                                     {
                                         C[output_index] = completeSkinnyMatmulValue(
                                             reduced4x4[r][c], alpha, beta,
@@ -2562,7 +2583,7 @@ namespace llaminar2
         * @tparam HalfRNE Round FP32 A to half in registers, preserving the fixed FP32 tree.
         * @tparam HalfStorage A already has physical half storage; no conversion needed.
         */
-        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul_neon(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2572,15 +2593,16 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *selection = nullptr)
         {
             return run_gpu_aligned_expert_fp32_matmul_isa<
-                WeightType, ISALevel::NEONDotProd, HalfRNE, HalfStorage>(
-                A, B, C, M, N, K, alpha, beta, bias);
+                WeightType, ISALevel::NEONDotProd, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                A, B, C, M, N, K, alpha, beta, bias, selection);
         }
 #endif
 
-        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul_scalar(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2590,11 +2612,12 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *selection = nullptr)
         {
             return run_gpu_aligned_expert_fp32_matmul_isa<
-                WeightType, ISALevel::Scalar, HalfRNE, HalfStorage>(
-                A, B, C, M, N, K, alpha, beta, bias);
+                WeightType, ISALevel::Scalar, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                A, B, C, M, N, K, alpha, beta, bias, selection);
         }
 
 #if defined(__AVX2__)
@@ -2604,7 +2627,7 @@ namespace llaminar2
          * @tparam HalfRNE Round FP32 A to half in registers, preserving the fixed FP32 tree.
          * @tparam HalfStorage A already has physical half storage; widen exact words.
          */
-        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul_avx2(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2614,11 +2637,12 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *selection = nullptr)
         {
             return run_gpu_aligned_expert_fp32_matmul_isa<
-                WeightType, ISALevel::AVX2, HalfRNE, HalfStorage>(
-                A, B, C, M, N, K, alpha, beta, bias);
+                WeightType, ISALevel::AVX2, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                A, B, C, M, N, K, alpha, beta, bias, selection);
         }
 #endif
 
@@ -2629,7 +2653,7 @@ namespace llaminar2
          * @tparam HalfRNE Round FP32 A to half in registers, preserving the fixed FP32 tree.
          * @tparam HalfStorage A already has physical half storage; widen exact words.
          */
-        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul_avx512(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2639,11 +2663,12 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *selection = nullptr)
         {
             return run_gpu_aligned_expert_fp32_matmul_isa<
-                WeightType, ISALevel::AVX512, HalfRNE, HalfStorage>(
-                A, B, C, M, N, K, alpha, beta, bias);
+                WeightType, ISALevel::AVX512, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                A, B, C, M, N, K, alpha, beta, bias, selection);
         }
 #endif
 
@@ -2660,7 +2685,7 @@ namespace llaminar2
          * @tparam HalfStorage A already has physical half storage; widen exact words.
          * @return True after the selected exact-tree implementation completes.
          */
-        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false, bool SkinnyEpilogue = false>
         inline bool run_gpu_aligned_expert_fp32_matmul(
             const std::conditional_t<HalfStorage, uint16_t, float> *A,
             const void *B,
@@ -2670,7 +2695,8 @@ namespace llaminar2
             int K,
             float alpha = 1.0f,
             float beta = 0.0f,
-            const float *bias = nullptr)
+            const float *bias = nullptr,
+            const FloatingProjectionRows *selection = nullptr)
         {
             switch (activeISALevel())
             {
@@ -2685,24 +2711,78 @@ namespace llaminar2
                 // is actually selected for admitted live work (see the isa
                 // body), never here on the pre-validation path.
                 cpu::ARMCPUCapabilities::native().require(cpu::ARMCPUFeature::FP16FML);
-                return run_gpu_aligned_expert_fp32_matmul_neon<WeightType, HalfRNE, HalfStorage>(
-                    A, B, C, M, N, K, alpha, beta, bias);
+                return run_gpu_aligned_expert_fp32_matmul_neon<WeightType, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                    A, B, C, M, N, K, alpha, beta, bias, selection);
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             case ISALevel::AVX512:
-                return run_gpu_aligned_expert_fp32_matmul_avx512<WeightType, HalfRNE, HalfStorage>(
-                    A, B, C, M, N, K, alpha, beta, bias);
+                return run_gpu_aligned_expert_fp32_matmul_avx512<WeightType, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                    A, B, C, M, N, K, alpha, beta, bias, selection);
 #endif
 #if defined(__AVX2__)
             case ISALevel::AVX2:
-                return run_gpu_aligned_expert_fp32_matmul_avx2<WeightType, HalfRNE, HalfStorage>(
-                    A, B, C, M, N, K, alpha, beta, bias);
+                return run_gpu_aligned_expert_fp32_matmul_avx2<WeightType, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                    A, B, C, M, N, K, alpha, beta, bias, selection);
 #endif
             case ISALevel::Scalar:
             default:
-                return run_gpu_aligned_expert_fp32_matmul_scalar<WeightType, HalfRNE, HalfStorage>(
-                    A, B, C, M, N, K, alpha, beta, bias);
+                return run_gpu_aligned_expert_fp32_matmul_scalar<WeightType, HalfRNE, HalfStorage, SkinnyEpilogue>(
+                    A, B, C, M, N, K, alpha, beta, bias, selection);
             }
+        }
+
+        inline bool run_fp32xfp16_skinny_matmul(const float *A,
+                                                const uint16_t *B,
+                                                float *C,
+                                                int M,
+                                                int N,
+                                                int K,
+                                                bool transpose_B,
+                                                float alpha,
+                                                float beta,
+                                                const FloatingProjectionRows *selection)
+        {
+            if (transpose_B && K > 0)
+            {
+                return run_gpu_aligned_expert_fp32_matmul<TensorType::FP16, false, false, true>(
+                    A, B, C, M, N, K, alpha, beta, nullptr, selection);
+            }
+            return run_fp32x16_skinny_matmul(
+                A, B, C, M, N, K, transpose_B,
+                [](uint16_t value)
+                {
+                    return fp16_to_fp32(value);
+                },
+                alpha,
+                beta, selection);
+        }
+
+        inline bool run_fp32xbf16_skinny_matmul(const float *A,
+                                                const uint16_t *B,
+                                                float *C,
+                                                int M,
+                                                int N,
+                                                int K,
+                                                bool transpose_B,
+                                                float alpha,
+                                                float beta,
+                                                const FloatingProjectionRows *selection,
+                                                bool decode_equivalent)
+        {
+            (void)decode_equivalent;
+            if (transpose_B && K > 0)
+            {
+                return run_gpu_aligned_expert_fp32_matmul<TensorType::BF16, false, false, true>(
+                    A, B, C, M, N, K, alpha, beta, nullptr, selection);
+            }
+            return run_fp32x16_skinny_matmul(
+                A, B, C, M, N, K, transpose_B,
+                [](uint16_t value)
+                {
+                    return simd::bf16_to_fp32(value);
+                },
+                alpha,
+                beta, selection);
         }
 
         /**

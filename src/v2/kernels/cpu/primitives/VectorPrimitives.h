@@ -43,6 +43,19 @@ namespace llaminar2::primitives
                            std::size_t output_stride);
 
     /**
+     * @brief Eight independent dot products (4 rows x 2 adjacent weight rows) sharing loads.
+     *
+     * Reuses each weight load across 4 activation rows and each activation load across
+     * 2 weight rows while preserving the active ISA's exact serial vec_dot reduction chains
+     * and horizontal fold (0-ULP bit-identical to serial vec_dot across Scalar/AVX2/AVX-512/NEON).
+     */
+    void vec_dot_four_rows_two_weights(const float *w0, const float *w1,
+                                       const float *rows, int n,
+                                       std::size_t row_stride,
+                                       float *output,
+                                       std::size_t output_stride);
+
+    /**
      * @brief Accumulate y[i] += alpha * x[i], with native FMA on SIMD paths.
      * @param y n-element in/out vector; may exactly alias x.
      * @param x n-element input vector.

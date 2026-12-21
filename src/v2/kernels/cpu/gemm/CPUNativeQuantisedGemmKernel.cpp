@@ -2237,4 +2237,125 @@ namespace llaminar2::cpu::native_quantised
 #endif
     }
 
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    namespace
+    {
+        template <CPUProjectionNumericalPolicy Policy>
+        inline void gemm_6row_unsigned_int8_2z_direct_impl(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const Q8_1Block *a0_row, const Q8_1Block *a1_row, const Q8_1Block *a2_row,
+            const Q8_1Block *a3_row, const Q8_1Block *a4_row, const Q8_1Block *a5_row,
+            float *out0, float *out1, float *out2,
+            float *out3, float *out4, float *out5,
+            int chunk, int kb_start, int kb_end, int columns) noexcept
+        {
+            const uint8_t *const base = packed.interleavedBase();
+            const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
+            const size_t chunk_origin = static_cast<size_t>(chunk) * static_cast<size_t>(packed.blocks_per_row);
+
+            for (int zbase = 0; zbase < 4; zbase += 2)
+            {
+                if (zbase * 16 >= columns)
+                    break;
+                __m512 fp0_0 = _mm512_setzero_ps(), fp0_1 = _mm512_setzero_ps();
+                __m512 fp1_0 = _mm512_setzero_ps(), fp1_1 = _mm512_setzero_ps();
+                __m512 fp2_0 = _mm512_setzero_ps(), fp2_1 = _mm512_setzero_ps();
+                __m512 fp3_0 = _mm512_setzero_ps(), fp3_1 = _mm512_setzero_ps();
+                __m512 fp4_0 = _mm512_setzero_ps(), fp4_1 = _mm512_setzero_ps();
+                __m512 fp5_0 = _mm512_setzero_ps(), fp5_1 = _mm512_setzero_ps();
+
+                for (int kb = kb_start; kb < kb_end; ++kb)
+                {
+                    const Q8_1Block &a0 = a0_row[kb], &a1 = a1_row[kb], &a2 = a2_row[kb];
+                    const Q8_1Block &a3 = a3_row[kb], &a4 = a4_row[kb], &a5 = a5_row[kb];
+                    const uint8_t *const unit = base + (chunk_origin + static_cast<size_t>(kb)) * block_stride;
+
+                    __m512i i0_0 = _mm512_setzero_si512(), i0_1 = _mm512_setzero_si512();
+                    __m512i i1_0 = _mm512_setzero_si512(), i1_1 = _mm512_setzero_si512();
+                    __m512i i2_0 = _mm512_setzero_si512(), i2_1 = _mm512_setzero_si512();
+                    __m512i i3_0 = _mm512_setzero_si512(), i3_1 = _mm512_setzero_si512();
+                    __m512i i4_0 = _mm512_setzero_si512(), i4_1 = _mm512_setzero_si512();
+                    __m512i i5_0 = _mm512_setzero_si512(), i5_1 = _mm512_setzero_si512();
+
+                    const __m512i sign_bit = _mm512_set1_epi8(-128);
+                    for (int g = 0; g < 8; ++g)
+                    {
+                        int32_t w0, w1, w2, w3, w4, w5;
+                        std::memcpy(&w0, a0.qs + g * 4, 4); std::memcpy(&w1, a1.qs + g * 4, 4);
+                        std::memcpy(&w2, a2.qs + g * 4, 4); std::memcpy(&w3, a3.qs + g * 4, 4);
+                        std::memcpy(&w4, a4.qs + g * 4, 4); std::memcpy(&w5, a5.qs + g * 4, 4);
+                        const __m512i a0_bc = _mm512_set1_epi32(w0), a1_bc = _mm512_set1_epi32(w1);
+                        const __m512i a2_bc = _mm512_set1_epi32(w2), a3_bc = _mm512_set1_epi32(w3);
+                        const __m512i a4_bc = _mm512_set1_epi32(w4), a5_bc = _mm512_set1_epi32(w5);
+                        const uint8_t *const gp = unit + static_cast<size_t>(g) * 256u + static_cast<size_t>(zbase) * 64u;
+                        const __m512i b0 = _mm512_xor_si512(_mm512_load_si512(gp), sign_bit);
+                        i0_0 = _mm512_dpbusd_epi32(i0_0, b0, a0_bc); i1_0 = _mm512_dpbusd_epi32(i1_0, b0, a1_bc);
+                        i2_0 = _mm512_dpbusd_epi32(i2_0, b0, a2_bc); i3_0 = _mm512_dpbusd_epi32(i3_0, b0, a3_bc);
+                        i4_0 = _mm512_dpbusd_epi32(i4_0, b0, a4_bc); i5_0 = _mm512_dpbusd_epi32(i5_0, b0, a5_bc);
+                        const __m512i b1 = _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit);
+                        i0_1 = _mm512_dpbusd_epi32(i0_1, b1, a0_bc); i1_1 = _mm512_dpbusd_epi32(i1_1, b1, a1_bc);
+                        i2_1 = _mm512_dpbusd_epi32(i2_1, b1, a2_bc); i3_1 = _mm512_dpbusd_epi32(i3_1, b1, a3_bc);
+                        i4_1 = _mm512_dpbusd_epi32(i4_1, b1, a4_bc); i5_1 = _mm512_dpbusd_epi32(i5_1, b1, a5_bc);
+                    }
+                    const __m512i u0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
+                    const __m512i u1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
+                    const __m512i u2 = _mm512_set1_epi32(static_cast<int32_t>(a2.sum_qs) * 128);
+                    const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
+                    const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
+                    const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
+                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const __m512 sc0 = loadScales512(packed, sc_ptr);
+                    const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
+                    const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
+                    const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d), d3 = nativeQuantisedFP16ScaleToFP32(a3.d);
+                    const float d4 = nativeQuantisedFP16ScaleToFP32(a4.d), d5 = nativeQuantisedFP16ScaleToFP32(a5.d);
+
+                    fp0_0 = accumulateSingleScaleBlockAVX512(fp0_0, _mm512_sub_epi32(i0_0, u0), sc0, d0, Policy);
+                    fp0_1 = accumulateSingleScaleBlockAVX512(fp0_1, _mm512_sub_epi32(i0_1, u0), sc1, d0, Policy);
+                    fp1_0 = accumulateSingleScaleBlockAVX512(fp1_0, _mm512_sub_epi32(i1_0, u1), sc0, d1, Policy);
+                    fp1_1 = accumulateSingleScaleBlockAVX512(fp1_1, _mm512_sub_epi32(i1_1, u1), sc1, d1, Policy);
+                    fp2_0 = accumulateSingleScaleBlockAVX512(fp2_0, _mm512_sub_epi32(i2_0, u2), sc0, d2, Policy);
+                    fp2_1 = accumulateSingleScaleBlockAVX512(fp2_1, _mm512_sub_epi32(i2_1, u2), sc1, d2, Policy);
+                    fp3_0 = accumulateSingleScaleBlockAVX512(fp3_0, _mm512_sub_epi32(i3_0, u3), sc0, d3, Policy);
+                    fp3_1 = accumulateSingleScaleBlockAVX512(fp3_1, _mm512_sub_epi32(i3_1, u3), sc1, d3, Policy);
+                    fp4_0 = accumulateSingleScaleBlockAVX512(fp4_0, _mm512_sub_epi32(i4_0, u4), sc0, d4, Policy);
+                    fp4_1 = accumulateSingleScaleBlockAVX512(fp4_1, _mm512_sub_epi32(i4_1, u4), sc1, d4, Policy);
+                    fp5_0 = accumulateSingleScaleBlockAVX512(fp5_0, _mm512_sub_epi32(i5_0, u5), sc0, d5, Policy);
+                    fp5_1 = accumulateSingleScaleBlockAVX512(fp5_1, _mm512_sub_epi32(i5_1, u5), sc1, d5, Policy);
+                }
+                const int col0 = zbase * 16;
+                const int col1 = (zbase + 1) * 16;
+                _mm512_storeu_ps(out0 + col0, fp0_0); _mm512_storeu_ps(out0 + col1, fp0_1);
+                _mm512_storeu_ps(out1 + col0, fp1_0); _mm512_storeu_ps(out1 + col1, fp1_1);
+                _mm512_storeu_ps(out2 + col0, fp2_0); _mm512_storeu_ps(out2 + col1, fp2_1);
+                _mm512_storeu_ps(out3 + col0, fp3_0); _mm512_storeu_ps(out3 + col1, fp3_1);
+                _mm512_storeu_ps(out4 + col0, fp4_0); _mm512_storeu_ps(out4 + col1, fp4_1);
+                _mm512_storeu_ps(out5 + col0, fp5_0); _mm512_storeu_ps(out5 + col1, fp5_1);
+            }
+        }
+    } // namespace
+#endif
+
+    void gemm_6row_unsigned_int8_2z_direct(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *r0, const Q8_1Block *r1, const Q8_1Block *r2,
+        const Q8_1Block *r3, const Q8_1Block *r4, const Q8_1Block *r5,
+        float *out0, float *out1, float *out2,
+        float *out3, float *out4, float *out5,
+        int chunk, int kb_start, int kb_end, int columns) noexcept
+    {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            gemm_6row_unsigned_int8_2z_direct_impl<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
+                packed, r0, r1, r2, r3, r4, r5, out0, out1, out2, out3, out4, out5, chunk, kb_start, kb_end, columns);
+        else
+            gemm_6row_unsigned_int8_2z_direct_impl<CPUProjectionNumericalPolicy::BackendNative>(
+                packed, r0, r1, r2, r3, r4, r5, out0, out1, out2, out3, out4, out5, chunk, kb_start, kb_end, columns);
+#else
+        (void)packed; (void)r0; (void)r1; (void)r2; (void)r3; (void)r4; (void)r5;
+        (void)out0; (void)out1; (void)out2; (void)out3; (void)out4; (void)out5;
+        (void)chunk; (void)kb_start; (void)kb_end; (void)columns;
+#endif
+    }
+
 } // namespace llaminar2::cpu::native_quantised

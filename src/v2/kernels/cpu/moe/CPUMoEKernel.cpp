@@ -977,6 +977,41 @@ namespace llaminar2
         return true;
     }
 
+    Q8_1Block *CPUMoEKernel::routerQ8HiddenDestination(
+        int rows,
+        int d_model) noexcept
+    {
+        if (rows < 1 || d_model <= 0 || !router_q8_hidden_)
+            return nullptr;
+        const int blocks_per_row =
+            (d_model + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const size_t required_blocks =
+            static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row);
+        if (required_blocks > router_q8_hidden_->size())
+            return nullptr;
+        return router_q8_hidden_->data();
+    }
+
+    void CPUMoEKernel::markRouterQ8HiddenPublished(
+        const float *source,
+        int rows,
+        int d_model) noexcept
+    {
+        router_q8_hidden_source_ = source;
+        router_q8_hidden_rows_ = rows;
+        router_q8_hidden_d_model_ = d_model;
+        router_q8_hidden_valid_ = (source != nullptr && rows >= 1 && d_model > 0);
+        if (router_q8_hidden_valid_ && PerfStatsCollector::isDomainEnabled("kernel"))
+            PerfStatsCollector::addCounter(
+                "kernel",
+                "cpu_moe_router_q8_hidden_publication_calls",
+                1.0,
+                "moe",
+                "cpu",
+                {{"rows", std::to_string(rows)},
+                 {"d_model", std::to_string(d_model)}});
+    }
+
     std::optional<CPUMoEKernel::RouterQ8ExpertMajorSchedule>
     CPUMoEKernel::RouterQ8ExpertMajorSchedule::fromOriginalRoutes(
         std::span<const int> source_rows,
@@ -1327,35 +1362,97 @@ namespace llaminar2
         {
             if (gate_type == TensorType::FP32)
             {
-#pragma omp for collapse(2) schedule(static)
-            for (int tile = 0; tile < row_tiles; ++tile)
-            {
-                for (int expert = 0; expert < num_experts; ++expert)
+                const float *const gate_fp32 = static_cast<const float *>(gate_weights);
+                // For prefill/grouped M >= 8, block experts into L2-resident 8-expert groups
+                // as the outer workshare loop and evaluate 4 rows x 2 experts (16 ZMM chains)
+                // so weights stay in private L2 across all rows instead of streaming from L3/DRAM.
+                constexpr int kExpertBlock = 8;
+                const int expert_blocks = (num_experts + kExpertBlock - 1) / kExpertBlock;
+                const int active_workers = std::max(1, omp_get_num_threads());
+                if (seq_len >= 4 && expert_blocks >= active_workers)
                 {
-                    const int first_row = tile * 4;
-                    const float *weights = static_cast<const float *>(gate_weights) +
-                        static_cast<size_t>(expert) * d_model;
-                    if (seq_len - first_row >= 4)
+#pragma omp for schedule(static)
+                    for (int eb = 0; eb < expert_blocks; ++eb)
                     {
-                        primitives::vec_dot_four_rows(
-                            weights,
-                            hidden + static_cast<size_t>(first_row) * d_model,
-                            d_model, static_cast<size_t>(d_model),
-                            result.router_logits.data() +
-                                static_cast<size_t>(first_row) * num_experts + expert,
-                            static_cast<size_t>(num_experts));
-                    }
-                    else
-                    {
-                        for (int row = first_row; row < seq_len; ++row)
-                            result.router_logits[
-                                static_cast<size_t>(row) * num_experts + expert] =
-                                primitives::vec_dot(weights,
-                                    hidden + static_cast<size_t>(row) * d_model,
-                                    d_model);
+                        const int e_begin = eb * kExpertBlock;
+                        const int e_end = std::min(e_begin + kExpertBlock, num_experts);
+                        for (int tile = 0; tile < row_tiles; ++tile)
+                        {
+                            const int first_row = tile * 4;
+                            const bool full4 = (seq_len - first_row >= 4);
+                            int expert = e_begin;
+                            if (full4)
+                            {
+                                for (; expert + 2 <= e_end; expert += 2)
+                                {
+                                    primitives::vec_dot_four_rows_two_weights(
+                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                        gate_fp32 + static_cast<size_t>(expert + 1) * d_model,
+                                        hidden + static_cast<size_t>(first_row) * d_model,
+                                        d_model, static_cast<size_t>(d_model),
+                                        result.router_logits.data() +
+                                            static_cast<size_t>(first_row) * num_experts + expert,
+                                        static_cast<size_t>(num_experts));
+                                }
+                                for (; expert < e_end; ++expert)
+                                {
+                                    primitives::vec_dot_four_rows(
+                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                        hidden + static_cast<size_t>(first_row) * d_model,
+                                        d_model, static_cast<size_t>(d_model),
+                                        result.router_logits.data() +
+                                            static_cast<size_t>(first_row) * num_experts + expert,
+                                        static_cast<size_t>(num_experts));
+                                }
+                            }
+                            else
+                            {
+                                for (; expert < e_end; ++expert)
+                                {
+                                    const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
+                                    for (int row = first_row; row < seq_len; ++row)
+                                        result.router_logits[
+                                            static_cast<size_t>(row) * num_experts + expert] =
+                                            primitives::vec_dot(weights,
+                                                hidden + static_cast<size_t>(row) * d_model,
+                                                d_model);
+                                }
+                            }
+                        }
                     }
                 }
-            }
+                else
+                {
+#pragma omp for collapse(2) schedule(static)
+                    for (int tile = 0; tile < row_tiles; ++tile)
+                    {
+                        for (int expert = 0; expert < num_experts; ++expert)
+                        {
+                            const int first_row = tile * 4;
+                            const float *weights = gate_fp32 +
+                                static_cast<size_t>(expert) * d_model;
+                            if (seq_len - first_row >= 4)
+                            {
+                                primitives::vec_dot_four_rows(
+                                    weights,
+                                    hidden + static_cast<size_t>(first_row) * d_model,
+                                    d_model, static_cast<size_t>(d_model),
+                                    result.router_logits.data() +
+                                        static_cast<size_t>(first_row) * num_experts + expert,
+                                    static_cast<size_t>(num_experts));
+                            }
+                            else
+                            {
+                                for (int row = first_row; row < seq_len; ++row)
+                                    result.router_logits[
+                                        static_cast<size_t>(row) * num_experts + expert] =
+                                        primitives::vec_dot(weights,
+                                            hidden + static_cast<size_t>(row) * d_model,
+                                            d_model);
+                            }
+                        }
+                    }
+                }
             }
 
 #pragma omp for schedule(static)

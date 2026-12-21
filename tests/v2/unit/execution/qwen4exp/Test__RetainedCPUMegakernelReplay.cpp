@@ -43,6 +43,7 @@
 #include "kernels/cpu/moe/CPUMoEKernel.h"
 #include "kernels/cpu/primitives/RMSNormPrimitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
+#include "kernels/cpu/primitives/VectorPrimitives.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
 #include "mocks/MockRankOrchestrator.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
@@ -1852,6 +1853,266 @@ TEST(RetainedCPUMegakernelReplay, TwoTermQ8PrimaryReuseAndSharedFailureEpochBitE
                     &shared_failed_epoch, tag_ok2);
             });
             EXPECT_EQ(std::memcmp(ep_out.data(), ref_qkv_out.data(), n_qkv * sizeof(float)), 0);
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 1-5: 16x16 L1d-blocked BF16/FP16 skinny GEMM and 4x2 FP32 router
+ *       primitives match exact single-row / scalar oracles across shapes and ISAs.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4SkinnyBF16FP16AndFourRowRouterReplay)
+{
+    const auto isa = activeISALevel();
+    // 1. 4x2 FP32 router dot primitive matches exact per-row vec_dot across K={256, 2048}.
+    for (const int k : {256, 2048})
+    {
+        const auto a = makeDeterministicFloats(static_cast<size_t>(4 * k), 301 + k);
+        const auto b = makeDeterministicFloats(static_cast<size_t>(2 * k), 401 + k);
+        float out[8] = {};
+        primitives::vec_dot_four_rows_two_weights(
+            b.data(), b.data() + k, a.data(), k, static_cast<size_t>(k), out, 2u);
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int w = 0; w < 2; ++w)
+            {
+                const float ref = primitives::vec_dot(a.data() + r * k, b.data() + w * k, k);
+                EXPECT_NEAR(out[r * 2 + w], ref, 1.0e-4f) << "k=" << k << " r=" << r << " w=" << w;
+            }
+        }
+    }
+
+    // 2. Generalized 16x16 L1d-blocked BF16/FP16 skinny GEMM vs exact dot_gpu_aligned_expert_one_row.
+    for (const int m : {1, 7, 19, 35})
+    {
+        for (const int n : {16, 128})
+        {
+            constexpr int k = 256;
+            const auto a = makeDeterministicFloats(static_cast<size_t>(m * k), 500 + m * 17 + n);
+            const auto wf = makeDeterministicFloats(static_cast<size_t>(n * k), 700 + m * 13 + n);
+            std::vector<uint16_t> w_bf16(wf.size()), w_fp16(wf.size());
+            for (size_t i = 0; i < wf.size(); ++i)
+            {
+                w_bf16[i] = simd::fp32_to_bf16(wf[i]);
+                w_fp16[i] = fp32_to_fp16(wf[i]);
+            }
+            std::vector<float> out_bf16(static_cast<size_t>(m * n), -1.0f);
+            std::vector<float> out_fp16(static_cast<size_t>(m * n), -1.0f);
+            ASSERT_TRUE(gemm::run_fp32xbf16_skinny_matmul(a.data(), w_bf16.data(), out_bf16.data(), m, n, k, true, 1.0f, 0.0f));
+            ASSERT_TRUE(gemm::run_fp32xfp16_skinny_matmul(a.data(), w_fp16.data(), out_fp16.data(), m, n, k, true, 1.0f, 0.0f));
+            for (int r = 0; r < m; ++r)
+            {
+                for (int c = 0; c < n; ++c)
+                {
+                    const float ref_bf = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                        a.data() + static_cast<size_t>(r) * k, w_bf16.data(),
+                        static_cast<size_t>(c) * k, k, isa);
+                    const float ref_fp = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                        a.data() + static_cast<size_t>(r) * k, w_fp16.data(),
+                        static_cast<size_t>(c) * k, k, isa);
+                    EXPECT_NEAR(out_bf16[static_cast<size_t>(r) * n + c], ref_bf, 2.0e-4f)
+                        << "BF16 m=" << m << " n=" << n << " r=" << r << " c=" << c;
+                    EXPECT_NEAR(out_fp16[static_cast<size_t>(r) * n + c], ref_fp, 2.0e-4f)
+                        << "FP16 m=" << m << " n=" << n << " r=" << r << " c=" << c;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 1-5: GroupedMoE indexed strip panels (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL) and
+ *       M=1 EP=2 standalone split-K fused-fold + coalesced subchunk Down match exact 0-ULP oracle.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4GroupedMoEIndexedPanelAndM1StandaloneSubchunkReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    constexpr int hidden = 256;
+    constexpr int inter = 128;
+    constexpr int h_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    constexpr int i_blocks = inter / Q8_1Block::BLOCK_SIZE;
+    const auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+
+    const auto &all_formats = quantizedMoEVerifierFormats();
+    for (size_t fi = 0; fi < all_formats.size(); ++fi)
+    {
+        const auto &fmt = all_formats[fi];
+        if (fmt.tensor_type != TensorType::Q4_K &&
+            fmt.tensor_type != TensorType::Q5_K &&
+            fmt.tensor_type != TensorType::Q6_K &&
+            fmt.tensor_type != TensorType::Q8_0 &&
+            fmt.tensor_type != TensorType::IQ4_NL)
+            continue;
+        SCOPED_TRACE(::testing::Message() << "fmt=" << fmt.label);
+        // Build 5 distinct experts to test E in {1, 3, 4, 5} M=1 EP=2 wave tails AND M=18 prefill strips.
+        constexpr size_t kMaxE = 5;
+        std::vector<std::unique_ptr<TensorBase>> wg, wu, wd;
+        std::vector<std::unique_ptr<Kernel>> kg, ku, kd;
+        for (size_t e = 0; e < kMaxE; ++e)
+        {
+            wg.push_back(fmt.create({static_cast<size_t>(inter), static_cast<size_t>(hidden)}, 9001u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            wu.push_back(fmt.create({static_cast<size_t>(inter), static_cast<size_t>(hidden)}, 9002u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            wd.push_back(fmt.create({static_cast<size_t>(hidden), static_cast<size_t>(inter)}, 9003u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            kg.push_back(std::make_unique<Kernel>(wg.back().get(), 0, -1, policy));
+            ku.push_back(std::make_unique<Kernel>(wu.back().get(), 0, -1, policy));
+            kd.push_back(std::make_unique<Kernel>(wd.back().get(), 0, -1, policy));
+            ASSERT_TRUE(kg.back()->isValid() && ku.back()->isValid() && kd.back()->isValid());
+        }
+
+        // (a) M=1 EP=2 standalone split-K + fused fold/SwiGLU + coalesced Down subchunks across E={1,3,4,5} & P={1,4,28}
+        const auto x_m1 = makeDeterministicFloats(hidden, 611);
+        std::vector<Q8_1Block> x_m1_q8(h_blocks);
+        for (int p = 0; p < h_blocks / 2; ++p)
+            cpu::native_quantised::quantizeTwoActivationBlocks(x_m1.data() + p * 64, x_m1_q8[p * 2], x_m1_q8[p * 2 + 1], policy);
+
+        for (const size_t n_exp : {size_t{1}, size_t{3}, size_t{4}, size_t{5}})
+        {
+            std::vector<float> ref_out(n_exp * hidden, -9.0f);
+            {
+                llaminar::v2::ThreadCountGuard single(1);
+                for (size_t e = 0; e < n_exp; ++e)
+                {
+                    std::vector<float> g_out(inter), u_out(inter), sw(inter);
+                    NativeQuantisedTestPartialStorage pg(kg[e]->packedWeights(), 1);
+                    NativeQuantisedTestPartialStorage pu(ku[e]->packedWeights(), 1);
+                    NativeQuantisedTestPartialStorage pd(kd[e]->packedWeights(), 1);
+                    runGemvOracle(kg[e]->packedWeights(), x_m1_q8.data(), g_out.data(), pg.span(), 1);
+                    runGemvOracle(ku[e]->packedWeights(), x_m1_q8.data(), u_out.data(), pu.span(), 1);
+                    primitives::compute_swiglu_gpu_aligned_expert_serial(g_out.data(), u_out.data(), sw.data(), inter);
+                    std::vector<Q8_1Block> sw_q8(i_blocks);
+                    for (int p = 0; p < i_blocks / 2; ++p)
+                        cpu::native_quantised::quantizeTwoActivationBlocks(sw.data() + p * 64, sw_q8[p * 2], sw_q8[p * 2 + 1], policy);
+                    runGemvOracle(kd[e]->packedWeights(), sw_q8.data(), ref_out.data() + e * hidden, pd.span(), 1);
+                }
+            }
+
+            for (const int threads : {1, 4, 28})
+            {
+                llaminar::v2::ThreadCountGuard team(threads);
+                std::vector<Desc> gu_descs(2 * n_exp);
+                std::vector<Desc> d_descs(n_exp);
+                std::vector<int> row_idx(n_exp, 0);
+                std::vector<float> g_buf(n_exp * inter), u_buf(n_exp * inter);
+                std::vector<Q8_1Block> act_q8(n_exp * i_blocks);
+                std::vector<float> got_out(n_exp * hidden, -7.0f);
+                for (size_t e = 0; e < n_exp; ++e)
+                {
+                    gu_descs[2 * e] = {.kernel = kg[e].get(), .input_q8 = x_m1_q8.data(), .output = g_buf.data() + e * inter, .rows = 1, .n = inter, .ldc = inter};
+                    gu_descs[2 * e + 1] = {.kernel = ku[e].get(), .input_q8 = x_m1_q8.data(), .output = u_buf.data() + e * inter, .rows = 1, .n = inter, .ldc = inter};
+                    d_descs[e] = {.kernel = kd[e].get(), .input_q8 = act_q8.data() + e * i_blocks, .output = got_out.data() + e * hidden, .rows = 1, .n = hidden, .ldc = hidden};
+                }
+                ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(
+                    gu_descs, x_m1_q8.data(), 1, h_blocks, row_idx,
+                    hidden, act_q8.data(), static_cast<int>(n_exp), inter, i_blocks, d_descs));
+                EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), n_exp * hidden * sizeof(float)), 0)
+                    << "M=1 EP=2 mismatch n_exp=" << n_exp << " threads=" << threads;
+            }
+        }
+
+        // (b) Prefill indexed strip panel (18 rows on 2 experts -> exercises Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL panels)
+        constexpr int n_pf_rows = 18;
+        const auto x_pf = makeDeterministicFloats(static_cast<size_t>(n_pf_rows * hidden), 733);
+        std::vector<Q8_1Block> x_pf_q8(static_cast<size_t>(n_pf_rows * h_blocks));
+        for (int r = 0; r < n_pf_rows; ++r)
+            for (int p = 0; p < h_blocks / 2; ++p)
+                cpu::native_quantised::quantizeTwoActivationBlocks(
+                    x_pf.data() + static_cast<size_t>(r) * hidden + p * 64,
+                    x_pf_q8[static_cast<size_t>(r) * h_blocks + p * 2],
+                    x_pf_q8[static_cast<size_t>(r) * h_blocks + p * 2 + 1], policy);
+
+        std::vector<int> pf_idx = {0, 2, 5, 7, 9, 11, 13, 15, 17, 1, 3, 4, 6, 8, 10, 12, 14, 16};
+        std::vector<float> ref_pf(static_cast<size_t>(n_pf_rows * hidden), 0.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            for (int r = 0; r < n_pf_rows; ++r)
+            {
+                const size_t e = (r < 9) ? 0u : 1u;
+                const Q8_1Block *in_row = x_pf_q8.data() + static_cast<size_t>(pf_idx[static_cast<size_t>(r)]) * h_blocks;
+                std::vector<float> g_out(inter), u_out(inter), sw(inter);
+                NativeQuantisedTestPartialStorage pg(kg[e]->packedWeights(), 1);
+                NativeQuantisedTestPartialStorage pu(ku[e]->packedWeights(), 1);
+                NativeQuantisedTestPartialStorage pd(kd[e]->packedWeights(), 1);
+                runGemvOracle(kg[e]->packedWeights(), in_row, g_out.data(), pg.span(), 1);
+                runGemvOracle(ku[e]->packedWeights(), in_row, u_out.data(), pu.span(), 1);
+                primitives::compute_swiglu_gpu_aligned_expert_serial(g_out.data(), u_out.data(), sw.data(), inter);
+                std::vector<Q8_1Block> sw_q8(i_blocks);
+                for (int p = 0; p < i_blocks / 2; ++p)
+                    cpu::native_quantised::quantizeTwoActivationBlocks(sw.data() + p * 64, sw_q8[p * 2], sw_q8[p * 2 + 1], policy);
+                runGemvOracle(kd[e]->packedWeights(), sw_q8.data(), ref_pf.data() + static_cast<size_t>(r) * hidden, pd.span(), 1);
+            }
+        }
+        {
+            llaminar::v2::ThreadCountGuard team(8);
+            std::vector<float> g_buf(static_cast<size_t>(n_pf_rows * inter));
+            std::vector<float> u_buf(static_cast<size_t>(n_pf_rows * inter));
+            std::vector<Q8_1Block> act_q8(static_cast<size_t>(n_pf_rows * i_blocks));
+            std::vector<float> got_pf(static_cast<size_t>(n_pf_rows * hidden), -3.0f);
+            std::array<Desc, 4> gu_descs{{
+                {.kernel = kg[0].get(), .input_q8 = x_pf_q8.data(), .output = g_buf.data(), .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = ku[0].get(), .input_q8 = x_pf_q8.data(), .output = u_buf.data(), .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = kg[1].get(), .input_q8 = x_pf_q8.data(), .output = g_buf.data() + 9 * inter, .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = ku[1].get(), .input_q8 = x_pf_q8.data(), .output = u_buf.data() + 9 * inter, .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+            }};
+            std::array<Desc, 2> d_descs{{
+                {.kernel = kd[0].get(), .input_q8 = act_q8.data(), .output = got_pf.data(), .rows = 9, .n = hidden, .ldc = hidden, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = kd[1].get(), .input_q8 = act_q8.data() + 9 * i_blocks, .output = got_pf.data() + 9 * hidden, .rows = 9, .n = hidden, .ldc = hidden, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+            }};
+            ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(
+                gu_descs, x_pf_q8.data(), n_pf_rows, h_blocks, pf_idx,
+                hidden, act_q8.data(), n_pf_rows, inter, i_blocks, d_descs));
+            EXPECT_EQ(std::memcmp(got_pf.data(), ref_pf.data(), static_cast<size_t>(n_pf_rows * hidden) * sizeof(float)), 0)
+                << "Prefill indexed strip panel mismatch";
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 2-5: 6-row direct Q8_0 prefill (including N=260 partial tail & K-par)
+ *       and coalesced halfchunk Q8_0 GEMV/TwoTermQ8 match exact serial oracles bit-for-bit.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4CoalescedQ8HalfchunkAndSixRowDirectReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    constexpr int k = 1024;
+    constexpr int bpr = k / Q8_1Block::BLOCK_SIZE;
+    constexpr int m = 17;
+
+    for (const int n : {260, 512})
+    {
+        auto w = TestTensorFactory::createQ8_0Random({static_cast<size_t>(n), static_cast<size_t>(k)}, 8100u + static_cast<uint32_t>(n));
+        Kernel gemm(w.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(gemm.isValid());
+        const auto &packed = gemm.packedWeights();
+
+        const auto x = makeDeterministicFloats(static_cast<size_t>(m * k), 8200 + n);
+        std::vector<Q8_1Block> x_q8(static_cast<size_t>(m * bpr));
+        for (int r = 0; r < m; ++r)
+            for (int p = 0; p < bpr / 2; ++p)
+                cpu::native_quantised::quantizeTwoActivationBlocks(
+                    x.data() + static_cast<size_t>(r) * k + p * 64,
+                    x_q8[static_cast<size_t>(r) * bpr + p * 2],
+                    x_q8[static_cast<size_t>(r) * bpr + p * 2 + 1],
+                    CPUProjectionNumericalPolicy::BackendNative);
+
+        std::vector<float> ref_out(static_cast<size_t>(m * n), -11.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            NativeQuantisedTestPartialStorage partials(packed, 1);
+            for (int r = 0; r < m; ++r)
+                runGemvOracle(packed, x_q8.data() + static_cast<size_t>(r) * bpr,
+                              ref_out.data() + static_cast<size_t>(r) * n, partials.span(), 1);
+        }
+
+        for (const int threads : {1, 8})
+        {
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> got_out(static_cast<size_t>(m * n), -5.0f);
+            NativeQuantisedTestPartialStorage partials(packed, m);
+            cpu::native_quantised::gemm_native_quantised_preq(
+                packed, x_q8.data(), got_out.data(), partials.span(), m, n);
+            EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), static_cast<size_t>(m * n) * sizeof(float)), 0)
+                << "6-row Q8_0 prefill mismatch n=" << n << " threads=" << threads;
         }
     }
 }

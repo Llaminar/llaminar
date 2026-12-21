@@ -229,33 +229,67 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
   residual_base = local_residual;
  }
 #if !defined(__aarch64__)
- // For narrow single-row Q8_0 projections (e.g. QFN hc_down N=320 -> 5 chunks on 28 cores),
- // split each 64-column chunk into its four independent 16-column ZMM sub-chunks so 20+
- // cores saturate all DDR4 memory channels with bitwise-identical K-reduction order.
+ // For single-row Q8_0 projections whose 64-col chunk count leaves a worker wave tail
+ // (e.g. Qwen4-35B gdn_qkv N=4096 -> 64 chunks = 1.31x wave tail on 28 cores; hc_up N=8192 -> 128),
+ // split each 64-column chunk into its four independent 16-column ZMM sub-chunks so all
+ // cores saturate DDR4 bandwidth evenly with bitwise-identical K-reduction order.
  const bool is_q8_0_direct =
      packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
      !packed.is_superblock && !packed.is_asymmetric &&
      packed.usesSignedInt8SingleScale();
- if (live == 1 && is_q8_0_direct && chunks * 2 <= omp_get_num_threads())
+ const int team_threads = std::max(1, omp_get_num_threads());
+ if (live == 1 && is_q8_0_direct && team_threads > 1 &&
+     (chunks * 2 <= team_threads || (chunks < 6 * team_threads && (chunks % team_threads) != 0)))
  {
+  // Coalesced chunk-major static workshare: partition 16-col subchunks evenly
+  // across workers (<= 1.09x wave tail), then coalesce aligned 4-subchunk runs
+  // into full contiguous 64-col 4-ZMM chunks and 2-subchunk runs into 32-col
+  // 2-ZMM halfchunks so 85-95% of DRAM traffic streams contiguously.
   const std::int64_t subchunks = chunks * 4;
-#pragma omp for schedule(static)
-  for (std::int64_t task = 0; task < subchunks; ++task)
+  const int tid = omp_get_thread_num();
+  const int nt = std::max(1, omp_get_num_threads());
+  const std::int64_t base = subchunks / nt;
+  const std::int64_t rem = subchunks % nt;
+  const std::int64_t t_begin = static_cast<std::int64_t>(tid) * base + std::min<std::int64_t>(tid, rem);
+  const std::int64_t t_end = t_begin + base + (tid < rem ? 1 : 0);
+  for (std::int64_t task = t_begin; task < t_end;)
   {
    const int chunk = static_cast<int>(task / 4);
    const int z = static_cast<int>(task % 4);
    if (chunk * 64 + z * 16 >= n)
+   {
+    ++task;
     continue;
+   }
    float *destination = output + chunk * 64;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
    if (avx512)
+   {
+    if (z == 0 && task + 4 <= t_end && chunk * 64 + 64 <= n)
+    {
+     gemm_2row_non_nibble_chunk<true>(packed, primary_base, residual_base,
+      destination, nullptr, chunk, 0, bpr, false, 64, -1);
+     task += 4;
+     continue;
+    }
+    if ((z == 0 || z == 2) && task + 2 <= t_end && chunk * 64 + (z + 2) * 16 <= n)
+    {
+     gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
+      destination, nullptr, chunk, z / 2, 0, bpr, false);
+     task += 2;
+     continue;
+    }
     gemm_2row_q8_subchunk_avx512<true>(packed, primary_base, residual_base,
      destination, nullptr, chunk, z, 0, bpr, false);
-   else
+    ++task;
+    continue;
+   }
 #endif
-    gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
-     destination, nullptr, chunk, z, 0, bpr, false);
+   gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
+    destination, nullptr, chunk, z, 0, bpr, false);
+   ++task;
   }
+#pragma omp barrier
   return;
  }
 #endif

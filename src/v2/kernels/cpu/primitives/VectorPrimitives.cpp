@@ -82,6 +82,14 @@ namespace llaminar2::primitives
         vec_dot_neon_rows<4>(weights, rows, n, row_stride, output, output_stride);
     }
 
+    void vec_dot_four_rows_two_weights(
+        const float *w0, const float *w1, const float *rows, int n,
+        std::size_t row_stride, float *output, std::size_t output_stride)
+    {
+        vec_dot_neon_rows<4>(w0, rows, n, row_stride, output, output_stride);
+        vec_dot_neon_rows<4>(w1, rows, n, row_stride, output + 1, output_stride);
+    }
+
     void vec_axpy(float *y, const float *x, float alpha, int n)
     {
         const float32x4_t multiplier = vdupq_n_f32(alpha);
@@ -315,6 +323,106 @@ namespace llaminar2::primitives
         std::size_t row_stride, float *output, std::size_t output_stride)
     {
         ISA_DISPATCH_VOID(vec_dot_four_rows, weights, rows, n,
+                          row_stride, output, output_stride);
+    }
+
+    static void vec_dot_four_rows_two_weights_scalar(
+        const float *w0, const float *w1, const float *rows, int n,
+        std::size_t row_stride, float *output, std::size_t output_stride)
+    {
+        vec_dot_four_rows_scalar(w0, rows, n, row_stride, output, output_stride);
+        vec_dot_four_rows_scalar(w1, rows, n, row_stride, output + 1, output_stride);
+    }
+
+#if defined(__AVX2__)
+    static void vec_dot_four_rows_two_weights_avx2(
+        const float *w0, const float *w1, const float *rows, int n,
+        std::size_t row_stride, float *output, std::size_t output_stride)
+    {
+        vec_dot_four_rows_avx2(w0, rows, n, row_stride, output, output_stride);
+        vec_dot_four_rows_avx2(w1, rows, n, row_stride, output + 1, output_stride);
+    }
+#endif
+
+#if defined(__AVX512F__)
+    /** @brief AVX-512 4-row x 2-weight dot (16 ZMM accumulators, 0 spills, bit-identical to vec_dot_avx512). */
+    static void vec_dot_four_rows_two_weights_avx512(
+        const float *w0, const float *w1, const float *rows, int n,
+        std::size_t row_stride, float *output, std::size_t output_stride)
+    {
+        __m512 a00 = _mm512_setzero_ps(), b00 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), b10 = _mm512_setzero_ps();
+        __m512 a20 = _mm512_setzero_ps(), b20 = _mm512_setzero_ps();
+        __m512 a30 = _mm512_setzero_ps(), b30 = _mm512_setzero_ps();
+        __m512 a01 = _mm512_setzero_ps(), b01 = _mm512_setzero_ps();
+        __m512 a11 = _mm512_setzero_ps(), b11 = _mm512_setzero_ps();
+        __m512 a21 = _mm512_setzero_ps(), b21 = _mm512_setzero_ps();
+        __m512 a31 = _mm512_setzero_ps(), b31 = _mm512_setzero_ps();
+        const float *r1 = rows + row_stride;
+        const float *r2 = r1 + row_stride;
+        const float *r3 = r2 + row_stride;
+        int i = 0;
+        for (; i < (n & ~31); i += 32)
+        {
+            const __m512 x0 = _mm512_loadu_ps(rows + i);
+            const __m512 x1 = _mm512_loadu_ps(r1 + i);
+            const __m512 x2 = _mm512_loadu_ps(r2 + i);
+            const __m512 x3 = _mm512_loadu_ps(r3 + i);
+            const __m512 u0 = _mm512_loadu_ps(w0 + i);
+            const __m512 u1 = _mm512_loadu_ps(w1 + i);
+            a00 = _mm512_fmadd_ps(u0, x0, a00);
+            a10 = _mm512_fmadd_ps(u0, x1, a10);
+            a20 = _mm512_fmadd_ps(u0, x2, a20);
+            a30 = _mm512_fmadd_ps(u0, x3, a30);
+            a01 = _mm512_fmadd_ps(u1, x0, a01);
+            a11 = _mm512_fmadd_ps(u1, x1, a11);
+            a21 = _mm512_fmadd_ps(u1, x2, a21);
+            a31 = _mm512_fmadd_ps(u1, x3, a31);
+
+            const __m512 y0 = _mm512_loadu_ps(rows + i + 16);
+            const __m512 y1 = _mm512_loadu_ps(r1 + i + 16);
+            const __m512 y2 = _mm512_loadu_ps(r2 + i + 16);
+            const __m512 y3 = _mm512_loadu_ps(r3 + i + 16);
+            const __m512 v0 = _mm512_loadu_ps(w0 + i + 16);
+            const __m512 v1 = _mm512_loadu_ps(w1 + i + 16);
+            b00 = _mm512_fmadd_ps(v0, y0, b00);
+            b10 = _mm512_fmadd_ps(v0, y1, b10);
+            b20 = _mm512_fmadd_ps(v0, y2, b20);
+            b30 = _mm512_fmadd_ps(v0, y3, b30);
+            b01 = _mm512_fmadd_ps(v1, y0, b01);
+            b11 = _mm512_fmadd_ps(v1, y1, b11);
+            b21 = _mm512_fmadd_ps(v1, y2, b21);
+            b31 = _mm512_fmadd_ps(v1, y3, b31);
+        }
+        float v0_out[4] = {
+            _mm512_reduce_add_ps(_mm512_add_ps(a00, b00)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a10, b10)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a20, b20)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a30, b30))};
+        float v1_out[4] = {
+            _mm512_reduce_add_ps(_mm512_add_ps(a01, b01)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a11, b11)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a21, b21)),
+            _mm512_reduce_add_ps(_mm512_add_ps(a31, b31))};
+        for (int row = 0; row < 4; ++row)
+        {
+            for (int tail = i; tail < n; ++tail)
+            {
+                const float x = rows[row * row_stride + tail];
+                v0_out[row] += w0[tail] * x;
+                v1_out[row] += w1[tail] * x;
+            }
+            output[row * output_stride] = v0_out[row];
+            output[row * output_stride + 1] = v1_out[row];
+        }
+    }
+#endif
+
+    void vec_dot_four_rows_two_weights(
+        const float *w0, const float *w1, const float *rows, int n,
+        std::size_t row_stride, float *output, std::size_t output_stride)
+    {
+        ISA_DISPATCH_VOID(vec_dot_four_rows_two_weights, w0, w1, rows, n,
                           row_stride, output, output_stride);
     }
 

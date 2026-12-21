@@ -1508,7 +1508,12 @@ namespace llaminar2
                 (d_v % 64) == 0;
             if (use_v_slice_parallel)
             {
-                const int cols_per_slice = cpu_gdn_epoch::kMaxValueSliceCols;
+                // Use 32-column slices (16 KiB in L1d, 64 tasks for 16 heads on 28 cores)
+                // when 64-column slices would leave a heavy second-wave tail (e.g. 32 tasks on 28 cores = 1.75x).
+                const int cols_per_slice =
+                    ((d_v % 32) == 0 && n_heads * (d_v / cpu_gdn_epoch::kMaxValueSliceCols) < active_or_requested_workers * 2)
+                        ? 32
+                        : cpu_gdn_epoch::kMaxValueSliceCols;
                 const int v_slices = d_v / cols_per_slice;
                 const int total_tasks = n_heads * v_slices;
                 auto run_slice = [&](int task) -> CPUFixedEpochObservations
