@@ -16,7 +16,8 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/TensorParallelSourceDeclaration.h"
-#include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
+#include "planning/DeepSeekV4DenseTPAdmission.h"
+#include "planning/WeightShardGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/ModelCapabilities.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
@@ -130,6 +131,42 @@ namespace llaminar2
             }
             return foundDown;
         }
+    }
+
+    deepseek4::DenseTPAdmission deepseek4::DenseTPAdmission::bind(const MoERoutedExpertPlacementPlan &plan,
+        const PlanningModelMetadata &model, const OrchestrationConfig &config, int batchSize, const MTPRuntimeConfig &mtp)
+    {
+        const auto &profile = model.memoryProfile();
+        const auto &original = profile.deepseek_v4.value();
+        const auto bound = DenseCUDADomain::bind(plan, original);
+        if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(plan, profile))
+            throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
+        if (batchSize != 1 || retainsMTPGraphCapacity(mtp) || config.tp_allreduce_precision_override != "fp32")
+            throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
+        const bool images = !config.mmproj_path.empty();
+        if (images && original.image_bank_rows == 0)
+            throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
+        if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
+            throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
+        const auto degree = static_cast<int>(bound.domain().participants.size());
+        if (!supportsOriginalRoutedIntermediateShardDegree(model, degree, true))
+            throw std::invalid_argument("DeepSeek-V4 dense TP expert partition cuts original routed Down source blocks");
+        std::vector<DeviceId> devices;
+        for (const auto &member : bound.domain().participants) devices.push_back(member.toLocalDeviceId());
+        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(original, degree);
+        const auto assignment = geometry.bindParticipants(devices, profile.d_ff, profile.vocab_size);
+        // Nonempty groups alone do not guarantee a legal native Wo-B column
+        // cut. Ask the same source-window resolver as PMA before the visitor
+        // accepts a proposal; a split codebook block is not capacity exhaustion.
+        const auto schema = SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture);
+        std::vector<WeightShardGeometryResolver> members;
+        for (const auto &part : assignment.assignments())
+            members.emplace_back(profile, part.device, part.local_rank, degree, part);
+        for (const auto &tensor : profile.tensors)
+            if (isDeepSeekV4AttentionShardDimension(schema.getDimensionType(tensor.name)))
+                for (const auto &member : members) (void)member.resolve(tensor);
+        return {bound, bindOriginalSharedExpertTP(profile, mtp, assignment).withPromptEmbeddingPublication(
+            images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None)};
     }
 
     GPUExpertIntermediateTiling selectGPUExpertIntermediateTiling(
@@ -795,36 +832,17 @@ namespace llaminar2
         {
             // Other declared expert policies do not acquire a dense assignment;
             // topology admission rejects them instead of reinterpreting them.
-            const auto bound = deepseek4::DenseCUDADomain::bind(*overlay, *profile.deepseek_v4);
-            if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(*overlay, profile))
-                throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
-            if (rank_plan.runtime.batch_size != 1 ||
-                retainsMTPGraphCapacity(rank_plan.runtime.mtp) || config.tp_allreduce_precision_override != "fp32")
-                throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
-            const bool images = !config.mmproj_path.empty();
-            if (images && profile.deepseek_v4->image_bank_rows == 0)
-                throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
-            if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
-                throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
-            if (!supportsOriginalRoutedIntermediateShardDegree(model, static_cast<int>(bound.domain().participants.size()), true))
-                throw std::invalid_argument("DeepSeek-V4 dense TP expert partition cuts original routed Down source blocks");
+            auto [bound, assignment] = deepseek4::DenseTPAdmission::bind(*overlay, model, config,
+                rank_plan.runtime.batch_size, rank_plan.runtime.mtp);
             if (rank_plan.local_tp_backend != CollectiveBackendType::NCCL || rank_plan.usesGlobalTP() ||
                 rank_plan.usesLocalPP() || rank_plan.usesPipelineParallel() || rank_plan.first_layer != 0 ||
                 (rank_plan.last_layer >= 0 && rank_plan.last_layer != profile.mainLayerCount() - 1) ||
                 bound.domain().owner_rank != rank || bound.domain().participants != rank_plan.local_tp_devices)
                 throw std::invalid_argument("DeepSeek-V4 dense TP requires the complete original CUDA continuation roster");
-            std::vector<DeviceId> devices;
-            for (const auto &member : rank_plan.local_tp_devices) devices.push_back(member.toLocalDeviceId());
-            const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, static_cast<int>(devices.size()));
-            auto assignment = geometry.bindParticipants(devices, profile.d_ff, profile.vocab_size);
-            // `--mmproj` seals rooted image publication on every member. The
-            // single tower is charged on, and loaded by, the effective primary
-            // device, which must be the first original member (the root).
-            if (images && rank_plan.primary_device != rank_plan.local_tp_devices.front())
+            // The tower is charged on, and loaded by, the first original member.
+            if (!config.mmproj_path.empty() && rank_plan.primary_device != rank_plan.local_tp_devices.front())
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
-            rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(
-                bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment).withPromptEmbeddingPublication(
-                    images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None));
+            rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
         if (dspark && (rank_plan.primary_device.device_type != dspark_backend || rank_plan.usesLocalTP() ||
             rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution ||

@@ -143,13 +143,9 @@ namespace llaminar2
             return PhysicalMemoryAuthority::admissionCapacity(inventory_available, limit);
         }
 
-        /** @brief Return the rank's admitted CPU workers or the GPU's physical SM/CU count. */
-        [[nodiscard]] int inventoryComputeUnits(
-            const RankInventory &inventory,
-            DeviceId device)
+        /** @brief Bind compute width and architecture to the same original inventory entry. */
+        const DeviceInfo &inventoryGPU(const RankInventory &inventory, DeviceId device)
         {
-            if (device.is_cpu())
-                return inventory.cpuWorkerThreads();
             const auto found = std::find_if(
                 inventory.gpus.begin(), inventory.gpus.end(),
                 [&](const auto &gpu)
@@ -163,7 +159,13 @@ namespace llaminar2
                     "ExpertOverlay inventory has no compute geometry for " +
                     device.toString());
             }
-            return found->compute_units;
+            return *found;
+        }
+
+        /** @brief Return the rank's admitted CPU workers or the GPU's physical SM/CU count. */
+        [[nodiscard]] int inventoryComputeUnits(const RankInventory &inventory, DeviceId device)
+        {
+            return device.is_cpu() ? inventory.cpuWorkerThreads() : inventoryGPU(inventory, device).compute_units;
         }
 
         [[nodiscard]] bool containsDevice(
@@ -737,17 +739,21 @@ namespace llaminar2
                     };
                     config.ordinary_weight_load_geometry = load_geometry;
                 }
-                config.device_compute_units =
-                    inventoryComputeUnits(inventory, device);
-                if (device.is_cpu()) config.cpu_execution = inventory.cpu_execution;
-                /*
-                 * Overlay capacity is resolved only after each rank has created
-                 * its production backend contexts.  Local CUDA admission can
-                 * therefore ask the kernel's dispatch authority for the exact
-                 * NativeQuantised scratch envelope instead of relying on the older
-                 * device-free graph-family floor.  Remote ranks perform the same
-                 * calculation against their own local devices.
-                 */
+                if (device.is_cpu())
+                {
+                    config.device_compute_units = inventory.cpuWorkerThreads();
+                    config.cpu_execution = inventory.cpu_execution;
+                }
+                else
+                {
+                    const auto &gpu = inventoryGPU(inventory, device);
+                    config.device_compute_units = gpu.compute_units;
+                    if (profile.deepseek_v4 && device.is_cuda() && total_shards > 1)
+                        config.observed_cuda = ObservedCUDAArchitecture{device,
+                            gpu.compute_capability_major, gpu.compute_capability_minor};
+                }
+                // Overlay pricing needs exact dispatch geometry, including for a
+                // remote original rank whose architecture is supplied above.
                 config.runtime_device_policy_available = device.is_gpu();
                 if (device.is_gpu())
                 {
@@ -1274,13 +1280,10 @@ namespace llaminar2
                     return indexed == geometry.csa_layers && compressed == geometry.csa_layers + geometry.hca_layers;
                 };
                 const auto supportsGrouped = [&](const DevicePlanConfig &cfg) {
-                    const auto observed = std::find_if(inventory.gpus.begin(), inventory.gpus.end(), [&](const auto &gpu) {
-                        return gpu.type == cfg.device.type && gpu.local_device_id == cfg.device.ordinal;
-                    });
-                    if (observed == inventory.gpus.end())
-                        throw std::logic_error("Grouped routed admission lost its original CUDA inventory member");
+                    const auto &observed = cfg.observed_cuda.value();
+                    observed.require(cfg.device);
                     return deepseek4::hasGroupedRoutedPost(deepseek4::deepSeekV4CountedRoutedPost({.cuda = true,
-                        .sm_major = observed->compute_capability_major, .sm_minor = observed->compute_capability_minor,
+                        .sm_major = observed.sm_major, .sm_minor = observed.sm_minor,
                         .boundary = deepseek4::PostAttentionBoundary::LocalIntermediateShard,
                         .routed_arithmetic = grouped}));
                 };

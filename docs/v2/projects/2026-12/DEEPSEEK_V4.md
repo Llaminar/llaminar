@@ -90,7 +90,12 @@ applying the route weight once; CPU returns are already weighted. The cooperativ
 ticket handling, ordered folding and gating without changing the 1,024-compute-node limit. The mapped
 path retains exact prefill widths, including a one-row tail distinct from serial decode.
 
-Automatic planning proposes single-continuation placements only; dense TP must be authored as above.
+Automatic planning considers full-depth, rank-local CUDA dense TP alongside single-device
+continuations and their expert overlays. Each TP candidate uses one `main` NCCL tier with
+tensor-sharded routed and shared experts. Whole output groups are balanced, not necessarily
+equal: 8 groups on 3 GPUs split 3/3/2. The original source cuts must also fit. PMA checks
+capacity before the request cost model ranks candidates; TP is not preferred unconditionally.
+The two-tier mapped CUDA/CPU dense example above still requires authored placement.
 
 The topology contract is `src/v2/models/deepseek4/DeepSeekV4TopologySupport.h`,
 `DeepSeekV4DenseCUDADomain.h` and `DeepSeekV4MappedShardDomain.h`; `TPPPValidator` applies it to the canonical ExpertOverlay membership (a MoE
@@ -331,10 +336,9 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   measuring host.
 - DSpark committed-Q8 projection ownership remains with #94 in `CUDANativeQuantisedPrefillShard7.cu`.
   The [standalone graph](DEEPSEEK_V4_ROOFLINE.md#graph-integration-check) no longer inherits from Qwen.
-- Automatic planning ([#100](https://github.com/Llaminar/llaminar/issues/100)) does not propose DeepSeek-V4 dense TP; on 2×H100 it selects a single-GPU continuation
-  with routed experts spread across the GPUs. Dense TP is authored (command above). The follow-up must
-  generate only `DenseCUDADomain`-valid proposals, because one non-capacity rejection aborts the whole
-  planning run; it is split from the standalone graph work.
+- [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): compare the unconstrained
+  two-H100 `plan` result with the authored TP2 example under the same runtime policy and repeat
+  the #84 frozen-history panel. Device-free selection tests are not hardware evidence.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
   sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an
   eight-image GPU-tower workspace.

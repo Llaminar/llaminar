@@ -33652,6 +33652,14 @@ add_v2_test(V2_Integration_AutomaticMoEProjectionWorkCost
     LABELS "V2;Integration;ProductionTestPreflight;Planning;MoE;Projection;CUDA;ROCm;AllFormats;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_AutomaticMoEProjectionWorkCost)
+if(HAVE_CUDA)
+    add_v2_test(V2_Integration_DeepSeekV4AutomaticDenseTPCost
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=PlanningRequestCostModel.DeepSeekV4DenseTPCompetesWithSingletonAndOverlay
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MoE;TP;Planning;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4AutomaticDenseTPCost)
+endif()
 add_v2_test(V2_Integration_AutomaticTensorShardedExpertWorkCost
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
         --gtest_filter=PlanningRequestCostModel.TensorShardedGPUUsesAdmittedFragmentsAndOneFFNSum:PlanningRequestCostModel.MovableTensorShardedGpuCpuCohortsUseOriginalQuotas

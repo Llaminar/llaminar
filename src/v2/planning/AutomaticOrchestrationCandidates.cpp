@@ -14,11 +14,13 @@
  * Pipeline width constraints select complete ordered stage groups with one
  * cardinal main-layer partition; routed stages use the shared typed authority
  * normalizer rather than excluding MoE models from automatic PP discovery.
- * DeepSeek-V4 admits only single-participant dense owners and no pipeline
- * split (DeepSeekV4TopologySupport.h); its proposals are single devices and
- * ExpertOverlays whose continuation is one device.
+ * DeepSeek-V4 full-depth CUDA TP uses the authored domain and original-source
+ * admission contract, not equal head splitting. Single-device continuations
+ * and their expert-only tiers compete independently. No pipeline split.
  */
 #include "planning/AutomaticOrchestrationCandidates.h"
+#include "planning/DeepSeekV4DenseTPAdmission.h"
+#include "config/OrchestrationStartupPolicy.h"
 #include "config/GDNHeadAssignment.h"
 #include "models/ModelCapabilities.h"
 #include "config/TensorParallelConfig.h"
@@ -265,7 +267,7 @@ namespace llaminar2
                 const auto classified = model.classifiedTensor(i);
                 const auto &tensor = classified.tensor();
                 const auto role = classified.role();
-                if (tensor.layer_index < 0 && planningTerminalWeight(role, tensor.layer_index))
+                if (tensor.layer_index < 0 && planningTerminalWeight(role, tensor.layer_index, tensor.name))
                 {
                     const bool replicated = role != WeightRole::LMHead || full_head;
                     add(tensor.native_bytes, replicated ? width : 1u);
@@ -645,9 +647,9 @@ namespace llaminar2
          * @param single_domain Whether this is a complete local main-model domain.
          * @return True when every participant has positive Q/KV/FFN/vocabulary
          *         slices and every present GDN slice has integral key-head boundaries.
-         *         Always false for a multi-participant DeepSeek-V4 pool: automatic
-         *         planning does not generate DeepSeek-V4 dense TP yet (#100); authored
-         *         dense TP is admitted by DenseCUDADomain.
+         *         DeepSeek-V4 defers whole-group validation to DenseTPAdmission
+         *         once the full-depth tier has its original rank and participants.
+         *         Never reinterpret a multi-tier proposal as that unified tier.
          * @throws std::invalid_argument for incomplete or invalid GDN geometry.
          */
         bool preservesModelShardOwnership(const ModelMemoryProfile &profile, const Pool &pool,
@@ -657,7 +659,7 @@ namespace llaminar2
             if (pool.size() <= 1)
                 return true;
             if (profile.deepseek_v4)
-                return false;
+                return single_domain && dense == DenseParallelPolicy::TensorParallel;
             const bool has_gdn = profile.gdn_group_count != 0 || profile.gdn_time_step_rank != 0;
             if (has_gdn && (profile.gdn_group_count <= 0 || profile.gdn_time_step_rank <= 0))
             {
@@ -871,16 +873,30 @@ namespace llaminar2
                 : MoEContinuationDensePolicyIntent::Automatic;
             if (dense_policy)
                 overlay->continuation_domain_spec.setDensePolicy(*dense_policy);
+            const bool whole_groups = profile.deepseek_v4 && pools.size() == 1;
+            if (whole_groups)
+            {
+                // Match the explicit `main=...;expert_compute=tensor-sharded` tier.
+                // Only this tier owns dense, shared and routed work in both phases.
+                overlay->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Explicit;
+                overlay->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+            }
             for (size_t index = 0; index < pools.size(); ++index)
             {
-                const auto name = "domain_" + std::to_string(index);
+                const auto name = whole_groups ? "main" : "domain_" + std::to_string(index);
                 auto domain = domainFor(pools[index], membership, name);
                 // Preserve public compute intent, including Automatic. Physical
                 // ownership is sealed only after inventory binding knows the
                 // exact scope/tier count; explicit modes remain immutable.
                 domain.routed_compute_policy = request.routed_expert_compute_policy;
+                if (whole_groups)
+                {
+                    domain.backend = CollectiveBackendType::NCCL;
+                    if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic)
+                        domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+                }
                 overlay->domains.push_back(RoutedExpertDomain::fromExecutionDomainDefinition(domain));
-                overlay->routed_tiers.push_back({.name = "tier_" + std::to_string(index),
+                overlay->routed_tiers.push_back({.name = whole_groups ? name : "tier_" + std::to_string(index),
                     .domain = name, .priority = static_cast<int>(index)});
             }
             config.moe_routed_expert_plan = std::move(overlay);
@@ -893,7 +909,7 @@ namespace llaminar2
                 for (const auto &error : errors) message += "\n  - " + error;
                 throw std::invalid_argument(message);
             }
-            selectAutomaticIntermediateShardLayout(config, profile, pools);
+            if (!whole_groups) selectAutomaticIntermediateShardLayout(config, profile, pools);
             return config;
         }
     }
@@ -949,6 +965,21 @@ namespace llaminar2
                                         ExecutionRankMembership membership) {
             auto default_config = overlayConfig(request, domains, membership, model.memoryProfile());
             const auto &placement = *default_config.moe_routed_expert_plan;
+            if (model.memoryProfile().deepseek_v4 && domains.size() == 1)
+            {
+                if (!supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;
+                resolveModelCollectiveStartupPolicy(default_config, model.memoryProfile());
+                // Filter only unsupported optional geometries. Never catch a visitor,
+                // PMA or cost-model failure as an ordinary topology rejection.
+                try
+                {
+                    (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
+                        default_config.batch_size, default_config.mtp);
+                }
+                catch (const std::invalid_argument &) { return; }
+                publish({strategy, std::move(membership), std::move(default_config)});
+                return;
+            }
             for (const auto &domain : placement.domains)
             {
                 // Resolve the same topology rule that installation will seal,
@@ -1319,7 +1350,8 @@ namespace llaminar2
                 if (overlaps(first, second)) continue;
                 const std::vector<Pool> domains{first, second};
                 if (first.front().address.device_type == DeviceType::CPU) continue;
-                if (!preservesModelShardOwnership(model.memoryProfile(), first,request.mtp)) continue;
+                if (!preservesModelShardOwnership(model.memoryProfile(), first, request.mtp,
+                        DenseParallelPolicy::TensorParallel, false)) continue;
                 emitOverlay(domains);
             }
 
@@ -1339,7 +1371,8 @@ namespace llaminar2
                 if (selected.empty())
                 {
                     if (next.front().address.isCPU() ||
-                        !preservesModelShardOwnership(model.memoryProfile(), next,request.mtp))
+                        !preservesModelShardOwnership(model.memoryProfile(), next, request.mtp,
+                            DenseParallelPolicy::TensorParallel, false))
                         continue;
                 }
                 else if (std::any_of(selected.begin(), selected.end(),

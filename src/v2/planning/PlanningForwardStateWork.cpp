@@ -50,7 +50,7 @@ namespace llaminar2
          * raw record and their completed compressed/indexer blocks.
          */
         PlanningAttentionStateWork deepSeekV4SparseAttentionWork(const ModelMemoryProfile &profile,
-                                                                 const PlanningForwardInvocation &invocation)
+            const PlanningForwardInvocation &invocation, int query_heads)
         {
             const auto &g = *profile.deepseek_v4;
             const double rows = invocation.rows();
@@ -62,12 +62,14 @@ namespace llaminar2
             const double indexed = csa * std::floor(position / 4.0);
             const double kv_bytes = g.kvFormat().entryBytes(), index_bytes = g.indexerFormat().entryBytes();
             const double pairs = rows * keys;
-            const double operations = g.heads * pairs * (4.0 * g.head_dim + 5.0) +
+            // Only Q and its output shrink with whole-group ownership. Every
+            // participant still reads the latent and runs the original indexer.
+            const double operations = query_heads * pairs * (4.0 * g.head_dim + 5.0) +
                 rows * indexed * g.index_heads * (2.0 * g.index_head_dim + 3.0);
-            return {static_cast<int>(g.heads), 1, static_cast<int>(g.head_dim), pairs, operations,
+            return {query_heads, 1, static_cast<int>(g.head_dim), pairs, operations,
                 rows * (keys * kv_bytes + indexed * index_bytes),
                 rows * kv_bytes + rows * (csa / 4.0 + hca / 128.0) * kv_bytes + rows * csa / 4.0 * index_bytes,
-                sizeof(float) * rows * (2.0 * g.heads * g.head_dim + 2.0 * g.head_dim)};
+                sizeof(float) * rows * (2.0 * query_heads * g.head_dim + 2.0 * g.head_dim)};
         }
     } // namespace
 
@@ -133,7 +135,7 @@ namespace llaminar2
             const auto kind = PersistentStateMemoryEstimator::layerStateKind(profile, layer);
             if (kind == LayerStateKind::ModelOwned)
             {
-                result.push_back({layer, invocation.rows(), deepSeekV4SparseAttentionWork(profile, invocation)});
+                result.push_back({layer, invocation.rows(), deepSeekV4SparseAttentionWork(profile, invocation, query_heads)});
                 continue;
             }
             if (kind == LayerStateKind::FullAttention)

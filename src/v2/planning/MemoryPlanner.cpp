@@ -1820,6 +1820,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 
         auto weight_source_policy = PlanningWeightSourcePolicy::current();
         weight_source_policy.deepseek_v4_family = cfg.deepseek_v4_resolved_routed_prefill_arithmetic;
+        weight_source_policy.observed_cuda = cfg.observed_cuda;
         weight_source_policy.source_tensor_index = cfg.source_tensor_index
             ? cfg.source_tensor_index : PlanningMemoryQuoteReuse::sourceIndex(profile);
         // Weight estimation
@@ -2454,6 +2455,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .source_tensor_index = cfg.source_tensor_index ? cfg.source_tensor_index : PlanningMemoryQuoteReuse::sourceIndex(profile),
                     .device = cfg.device,
                     .device_compute_units = cfg.device_compute_units,
+                    .observed_cuda = cfg.observed_cuda,
                     .cpu_execution = cfg.cpu_execution,
                     .batch_size = cfg.batch_size,
                     .gate_up_publication = cfg.gate_up_publication,
@@ -2555,6 +2557,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const WorkspaceMemoryGeometry invocation_geometry{
                     .device = cfg.device,
                     .device_compute_units = cfg.device_compute_units,
+                    .observed_cuda = cfg.observed_cuda,
                     .cpu_execution = cfg.cpu_execution,
                     .batch_size = cfg.batch_size,
                     .gate_up_publication = cfg.gate_up_publication,
@@ -2997,7 +3000,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             host_builder.add(
                 PhysicalMemoryOwner::WeightLoadStaging,
                 checkedAdd(cfg.weight_load_staging.host_bytes,
-                    deepseek4::resolveSharedArithmetic(cfg.device, profile.architecture, weight_source_policy.deepseek_v4_family) ==
+                    weight_source_policy.sharedArithmetic(cfg.device, profile) ==
                         deepseek4::SharedArithmetic::HopperFP8K128V2
                         ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
                             deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))

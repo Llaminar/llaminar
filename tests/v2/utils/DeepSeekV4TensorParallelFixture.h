@@ -135,6 +135,9 @@ private:
                          .array_element_type = GGUFValueType::STRING};
         for (size_t i = 0; i < model_.vocab_size; ++i) tokens.string_array_value.push_back(std::to_string(i));
         model_.metadata["tokenizer.ggml.tokens"] = std::move(tokens);
+        // PMA prices the original hash table, even when the sparse file only
+        // materializes attention operands. Its entries are expert IDs, not floats.
+        model_.findTensor("blk.0.ffn_gate_tid2eid.weight")->type = GGUFTensorType::I32;
         for (const auto &operand : operands) model_.findTensor(std::string(operand.name))->type = operand.type;
         size_t extent = 0;
         for (auto &tensor : model_.tensors)

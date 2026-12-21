@@ -1,9 +1,9 @@
 /**
  * @file Test__DeepSeekV4TopologyAdmission.cpp
- * @brief Device-free regressions for the DeepSeek-V4 single-dense-owner admission contract.
+ * @brief Device-free regressions for DeepSeek-V4 dense ownership and automatic search.
  *
- * DeepSeekV4Graph has no dense tensor-parallel and no pipeline-stage form
- * (DeepSeekV4TopologySupport.h). The original admission rule rejected only
+ * DeepSeekV4Graph admits original-source CUDA TP but no pipeline split.
+ * The original admission rule rejected only
  * `tp_degree > 1 || pp_degree > 1`. A MoE request is canonicalized into a
  * single-domain ExpertOverlay before TPPPValidator runs, and that installation
  * retires the simple TP selectors (tp_degree becomes 1). The defect: every
@@ -18,11 +18,9 @@
  *  - automatic candidates: auto proposed multi-device continuations and
  *    pipeline splits for DeepSeek-V4 without consulting validation.
  *
- * Every test runs the real parser/compiler on observed inventory fixtures and
- * first proves, as a negative control, that the original rule accepts the
- * canonical configuration. The supported topology (one continuation device
- * plus any number of routed-expert tiers, including multi-participant ones)
- * stays admitted.
+ * Negative controls lack original source ownership. Positive controls use a
+ * complete directory, compare authored and automatic TP and preserve the
+ * independently admitted singleton and expert-only alternatives.
  */
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
@@ -320,13 +318,13 @@ TEST(DeepSeekV4TopologyAdmission, GlobalPipelineStagesAreRejected)
 }
 
 /**
- * @test Automatic search proposes only single-participant DeepSeek-V4 continuations, all admitted.
+ * @test Without original expert sources, only single-device continuations are executable.
  *
  * The control enumerates the identical geometry without the DeepSeek-V4
  * identity: the search space then contains multi-device continuations and
  * pipeline splits, which the original rule admitted for DeepSeek-V4.
  */
-TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesOfferOnlyAdmittedSingleDeviceContinuations)
+TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesRequireOriginalSourcesForDenseTP)
 {
     const auto model = deepSeekV4Model();
     for (const int gpus : {2, 3})
@@ -377,6 +375,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesOfferOnlyAdmittedSingleDevi
 }
 
 #include "DeepSeekV4DenseCUDADomainContract.inc"
+#include "DeepSeekV4AutomaticTPContract.inc"
 
 namespace
 {

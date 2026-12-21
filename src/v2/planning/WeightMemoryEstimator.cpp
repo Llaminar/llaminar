@@ -48,6 +48,15 @@
 
 namespace llaminar2
 {
+    deepseek4::SharedArithmetic PlanningWeightSourcePolicy::sharedArithmetic(
+        DeviceId device, const ModelMemoryProfile &profile) const
+    {
+        if (!observed_cuda) return deepseek4::resolveSharedArithmetic(device, profile.architecture, deepseek_v4_family);
+        observed_cuda->require(device);
+        return deepseek4::resolveSharedArithmetic(device, profile.architecture, deepseek_v4_family,
+            observed_cuda->sm_major, observed_cuda->sm_minor);
+    }
+
     PlanningWeightSourcePolicy PlanningWeightSourcePolicy::current() {
         return {{},debugEnv().gemm.gdn_projection_arithmetic,debugEnv().gemm.moe_router_arithmetic};
     }
@@ -447,8 +456,7 @@ namespace llaminar2
         CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
-        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture,
-            source_policy.deepseek_v4_family);
+        const auto shared_arithmetic = source_policy.sharedArithmetic(device, profile);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;

@@ -20,6 +20,7 @@
 #include "utils/DebugEnv.h"
 #include "execution/moe/MoEOverlayCPUServiceMeasurement.h"
 #include "../../utils/PlanningGGUFFixture.h"
+#include "../../utils/DeepSeekV4TensorParallelFixture.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "../../utils/PlanningHostServiceFixture.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
@@ -1326,6 +1327,70 @@ TEST(PlanningRequestCostModel, MappedOverlayDoesNotSubstituteNativePeerMeasureme
 // constructs GPU-native objects that do not exist in a CPU-only build.
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
 /** @brief Auto admission preserves Dynamic policy for every floating source family. */
+#ifdef HAVE_CUDA
+/** @test Real request pricing consumes admitted TP shards and FP32 links, not the
+ * local CUDA runtime. The receipts are synthetic; no hardware speed is asserted. */
+TEST(PlanningRequestCostModel, DeepSeekV4DenseTPCompetesWithSingletonAndOverlay)
+{
+    auto cluster = requestInventory(true);
+    cluster.world_size = 1;
+    cluster.ranks.resize(1);
+    auto &rank = cluster.ranks.front();
+    std::erase_if(rank.gpus, [](const auto &gpu) { return gpu.type != DeviceType::CUDA; });
+    rank.p2p_rocm.clear();
+    rank.p2p_rocm_count = 0;
+    for (auto &gpu : rank.gpus)
+    {
+        gpu.compute_capability_major = 8;
+        gpu.compute_capability_minor = 6;
+    }
+    cluster.buildNodeAggregations();
+    DeepSeekV4TensorParallelFile file({.hidden = 256, .heads = 8, .groups = 4, .o_rank = 32,
+        .expert_intermediate = 384}, {});
+    PlanningModelSource source(file.path());
+    OrchestrationConfig config;
+    config.model_path = source.path();
+    config.max_seq_len = 512;
+    config.prefill_max_bucket_size = 64;
+    config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+    config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+    for (const auto *name : {"output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight"})
+    {
+        const auto role = inferWeightRole(name);
+        EXPECT_TRUE(planningTerminalWeight(role, -1, name));
+        EXPECT_EQ(planningWeightInvocationRows(role, 64, name), 1);
+    }
+    EXPECT_EQ(planningOrdinaryWeightKind(WeightRole::Other, "blk.1.hc_attn_fn.weight"),
+              PlanningOrdinaryWeightKind::Projection);
+    EXPECT_EQ(planningOrdinaryWeightKind(WeightRole::Other, "blk.1.unknown.weight"),
+              PlanningOrdinaryWeightKind::Unclassified);
+    const auto plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{},
+        source.metadata().memoryProfile().d_model, 64, std::array{PlanningAllreducePrecision::FP32},
+        config.routed_expert_compute_policy);
+    const auto encoded = nativeReceipts(plan, cluster.world_size);
+    const auto observations = PlanningCommunicationService::acceptLocal(plan, cluster.world_size, borrow(encoded));
+    const PlanningRequestCostModel costs(source.metadata(), cluster, requestWeights(source, cluster),
+        requestArithmetic(cluster), PlanningCommunicationCost(cluster, observations.native, {}, observations.host_device));
+    std::set<OrchestrationStrategy> priced;
+    const auto result = AutomaticOrchestrationPlanner::select(config, source, cluster,
+        {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8,
+         .retained_host_services = planningHostServiceBudgets(1),
+         .native_graph_objects = NativeGraphObjectGeometryRecordedAccess::uniform()}, {64, 16},
+        [&](const auto &candidate, const auto &work) {
+            auto estimate = costs.evaluate(candidate, work);
+            EXPECT_TRUE(candidate.physicalAdmission().plan().fits());
+            EXPECT_GT(estimate.requestSeconds(), 0);
+            if (candidate.strategy() == OrchestrationStrategy::TensorParallel)
+                EXPECT_NE(estimate.evidence().find("tensor-shard FFN uses one live FP32 sum"), std::string::npos);
+            priced.insert(candidate.strategy());
+            return estimate;
+        });
+    EXPECT_EQ(priced, (std::set{OrchestrationStrategy::SingleDevice,
+        OrchestrationStrategy::TensorParallel, OrchestrationStrategy::ExpertOverlay}));
+    EXPECT_TRUE(priced.contains(result.candidate().strategy()));
+}
+#endif
+
 TEST(PlanningRequestCostModel, FloatingHomogeneousMoETPAdmitsDynamicWithoutChangingPolicy)
 {
     const auto cluster = requestInventory(true);

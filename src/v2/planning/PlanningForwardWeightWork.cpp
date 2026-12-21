@@ -14,6 +14,7 @@
  */
 #include "utils/DebugEnv.h"
 #include "planning/PlanningForwardWeightWork.h"
+#include "loaders/HyperConnectionControl.h"
 #include "planning/OrchestrationCandidateAdmission.h"
 #include "execution/moe/MoEOverlayCapacityAdmission.h"
 #include <algorithm>
@@ -25,13 +26,27 @@
 
 namespace llaminar2
 {
-    PlanningOrdinaryWeightKind planningOrdinaryWeightKind(WeightRole role) noexcept
+    PlanningOrdinaryWeightKind planningOrdinaryWeightKind(WeightRole role, std::string_view source) noexcept
     {
+        // These model-owned matrices use ordinary storage (Other) but execute
+        // real projections. Do not change their loading/packing identity or
+        // guess from rank: APE, gains and the integer routing table are not GEMMs.
+        if (role == WeightRole::Other)
+        {
+            const auto stem = weightOperandStem(source);
+            if (stem == "output_hc_fn.weight" || stem == "hc_attn_fn.weight" || stem == "hc_ffn_fn.weight" ||
+                stem == "attn_q_a.weight" || stem == "attn_q_b.weight" || stem == "attn_kv.weight" ||
+                stem == "attn_output_b.weight" || stem == "attn_compressor_kv.weight" ||
+                stem == "attn_compressor_gate.weight" || stem == "indexer_compressor_kv.weight" ||
+                stem == "indexer_compressor_gate.weight")
+                return PlanningOrdinaryWeightKind::Projection;
+        }
         switch (role)
         {
         case WeightRole::Embedding: return PlanningOrdinaryWeightKind::Embedding;
         case WeightRole::ImmutableRowTable: return PlanningOrdinaryWeightKind::ExternalLookup;
         case WeightRole::MoERouter: return PlanningOrdinaryWeightKind::Router;
+        case WeightRole::DeepSeekV4NativeProjection:
         case WeightRole::LMHead: case WeightRole::AttentionQ: case WeightRole::AttentionK:
         case WeightRole::AttentionV: case WeightRole::AttentionWO: case WeightRole::FusedQKV:
         case WeightRole::GDNProjection: case WeightRole::GDNAlphaBetaProjection:
@@ -44,24 +59,28 @@ namespace llaminar2
         case WeightRole::GDNSsmParam: case WeightRole::SharedExpertInputGate:
         case WeightRole::HyperConnectionNorm: case WeightRole::SparseIndexerNorm:
         case WeightRole::PerLayerEmbeddingNorm: case WeightRole::PerLayerEmbeddingConvolution:
-        case WeightRole::DeepSeekV4Operator:
+        case WeightRole::DeepSeekV4HashTable: case WeightRole::DeepSeekV4Operator:
             return PlanningOrdinaryWeightKind::NonProjection;
         default: return PlanningOrdinaryWeightKind::Unclassified;
         }
     }
 
-    bool planningTerminalWeight(WeightRole role, int layer) noexcept
+    /** @brief The V4 mixer runs on selected hidden rows, unlike QFN's pre-selection HC read. */
+    static bool selectedHeadMixer(std::string_view source) noexcept
     {
-        return role == WeightRole::LMHead || role == WeightRole::OutputNorm ||
+        return source == "output_hc_fn.weight" || source == "output_hc_base.weight" || source == "output_hc_scale.weight";
+    }
+
+    bool planningTerminalWeight(WeightRole role, int layer, std::string_view source) noexcept
+    {
+        return role == WeightRole::LMHead || role == WeightRole::OutputNorm || selectedHeadMixer(source) ||
             (layer < 0 && (role == WeightRole::HyperConnectionProjection || role == WeightRole::HyperConnectionNorm));
     }
 
-    int planningWeightInvocationRows(WeightRole role, int rows)
+    int planningWeightInvocationRows(WeightRole role, int rows, std::string_view source)
     {
         if (rows <= 0) throw std::invalid_argument("Planning weight work requires positive live rows");
-        // QFN's terminal HC read runs before maybeAddLMHeadRowSelect, over
-        // every live row. Only the ordinary output norm/head use compact rows.
-        return role == WeightRole::LMHead || role == WeightRole::OutputNorm ? 1 : rows;
+        return role == WeightRole::LMHead || role == WeightRole::OutputNorm || selectedHeadMixer(source) ? 1 : rows;
     }
 
     PlanningExpertExecutionShare::PlanningExpertExecutionShare(
@@ -273,7 +292,7 @@ namespace llaminar2
         /** @return Ordinary arithmetic category, with unknown roles retained explicitly. */
         PlanningOrdinaryWeightWork classify(PlanningWeightOperand weight)
         {
-            switch (planningOrdinaryWeightKind(weight.role))
+            switch (planningOrdinaryWeightKind(weight.role, weight.source_name))
             {
             case PlanningOrdinaryWeightKind::Embedding:
                 requireMatrix(weight);
@@ -401,7 +420,7 @@ namespace llaminar2
                 }
                 if (!continuation) return;
                 if (role == WeightRole::Embedding && !device.owns_embedding) return;
-                if (planningTerminalWeight(role, tensor.layer_index) && !head) return;
+                if (planningTerminalWeight(role, tensor.layer_index, tensor.name) && !head) return;
                 // Static F-shard graphs bind the original shared triplet
                 // from their TP partition, including when dense decode uses
                 // full replicas for the other operands.
