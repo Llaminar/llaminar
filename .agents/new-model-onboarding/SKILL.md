@@ -1,6 +1,6 @@
 ---
 name: new-model-onboarding
-description: End-to-end onboarding, megakernel implementation, roofline tuning, KLD accuracy certification, and 10-stage OpenCode signoff checklist for adding any new model architecture to Llaminar V2 across all blessed topologies (4xMI50, 2xCUDA, 2xCUDA+2xCPU, 4xROCm+2xCPU) and admitted Unsloth GGUF quants.
+description: End-to-end onboarding, megakernel implementation, roofline tuning, KLD accuracy certification, 10-stage OpenCode signoff, release CI/CD integration, and README model-support sync checklist for adding any new model architecture to Llaminar V2 across all blessed topologies (4xMI50, 2xCUDA, 2xCUDA+2xCPU, 4xROCm+2xCPU) and admitted Unsloth GGUF quants.
 ---
 
 # New Model Onboarding & Certification Checklist
@@ -246,15 +246,62 @@ python3 tests/v2/e2e/server/opencode_tool_stress.py \
 Require `10/10` webapp phases passing cleanly with zero server crashes, hangs,
 graph/coherence errors, or corrupted tool calls.
 
-## 7. Signoff Matrix Summary (Include in PR Description)
+## 7. Release CI/CD Integration (`KLD` + `Benchmarks` + `10-Phase OpenCode`)
+
+Every newly onboarded model must be wired into Llaminar's automated release
+certification pipeline before signoff so every vetted RC release continuously
+proves the model across its admitted blessed topologies:
+
+- **Wire the blessed topologies into release certification:**
+  - `scripts/ci/rc_release_contract.py` — register the model's blessed release
+    lanes (quant, topology, NUMA/device placement, KLD bounds, and schema
+    validation).
+  - `scripts/ci/run_rc_qfn_certification.py` (or the shared release
+    certification runner invoked by `.github/workflows/release-certification.yml`)
+    — execute all three mandatory gates per blessed topology against the
+    already-published GHCR runtime image:
+    1. **PyTorch/HF full-vocabulary FP64 KLD panel** (`release_accuracy_panels.py`),
+    2. **Production benchmarks** (`MTP Off` + `Dynamic MTP` prose & code, where
+       MTP is supported), and
+    3. **10-phase OpenCode tool-use stress** (`opencode_tool_stress.py`).
+  - `.github/workflows/release-certification.yml`,
+    `scripts/ci/promote_rc_release.py`, and
+    `scripts/ci/publish_release_readme.py` — retain compact JSON/CSV/SVG
+    certificates, validate every blessed lane before promoting GHCR release
+    tags, and publish the certified results to the release notes, docs, and
+    `README.md` release table.
+- **Unit-test the release contract:** Add or extend device-free Python tests
+  under `tests/v2/unit/scripts/` proving lane discovery, certificate schema
+  verification, failure rejection, and README/report rendering for the new
+  model's blessed lanes.
+
+## 8. `README.md` Model Support & Documentation Sync
+
+Keep `README.md` synchronized with every newly supported model in the same PR
+(never leave a merged model undocumented):
+
+- Add the new model family to `README.md` under `## Supported Models` with its
+  architecture summary, persistent megakernel coverage (ROCm/CUDA/CPU),
+  certified NativeQuantised quant spectrum, speculative decode (MTP) / KV /
+  engram capabilities, and certified blessed topologies.
+- Add or update matching usage examples under `## Tested Auto Recipes` (and
+  link the committed roofline dashboard under `docs/v2/projects/YYYY-MM/` where
+  helpful) without hand-editing the machine-managed
+  `<!-- latest-release:begin -->` … `<!-- latest-release:end -->` block.
+
+## 9. Signoff Matrix Summary (Include in PR Description)
 
 Every new-model or topology-tuning PR must include a complete certification
 matrix covering all applicable blessed topologies, linked to a committed tuning
-dashboard under `docs/v2/projects/YYYY-MM/` (`<= 15,000` UTF-8 bytes):
+dashboard under `docs/v2/projects/YYYY-MM/` (`<= 15,000` UTF-8 bytes), plus
+explicit confirmation of `README.md` and release CI/CD integration:
 
-| Blessed Topology | Admitted Quants & Split (`avg_tier0_cap` / Rejected + Reason) | Prefill `512t` (% Actual-Split Roof) | Decode `M=1` Cold & Hot-Prior (% Regime-Matched Roof) | Dynamic MTP (`code` / `prose` + `0/N` Parity) | `2K → 64K` Scaling | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress |
-|---|---|---|---|---|---|---|---|
-| `4×MI50` | … | … | … | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) |
-| `2×CUDA` | … | … | … | … | … | PASS | PASS (10/10) |
-| `2×CUDA + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) |
-| `4×ROCm + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) |
+| Blessed Topology | Admitted Quants & Split (`avg_tier0_cap` / Rejected + Reason) | Prefill `512t` (% Actual-Split Roof) | Decode `M=1` Cold & Hot-Prior (% Regime-Matched Roof) | Dynamic MTP (`code` / `prose` + `0/N` Parity) | `2K → 64K` Scaling | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress | Release CI/CD Lane |
+|---|---|---|---|---|---|---|---|---|
+| `4×MI50` | … | … | … | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) | Wired / PASS |
+| `2×CUDA` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
+| `2×CUDA + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
+| `4×ROCm + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
+
+- **`README.md` updated:** `Supported Models` (and recipes where applicable) updated in this PR (`YES` / link).
+- **Release CI/CD wired:** `rc_release_contract.py` / `release-certification.yml` + script unit tests cover KLD, benchmarks, and 10-phase OpenCode for blessed topologies (`YES` / test command).
