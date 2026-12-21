@@ -468,8 +468,15 @@ The native occupancy query reports a resource ceiling, not achieved occupancy.
 materialization, after arrival-site validation. The fragment distinguishes the
 real-token key, participant, layer range, placement epoch, topology and domain.
 It describes the retained definition, not the live grid selected on replay.
-Other parents require their own publication point. A missing family is not proof
-of absent execution. Never report these counts as executed launches.
+`ordinary_native_parent` covers the composed ordinary conditional executable,
+including its sampled and guarded bodies. Do not add a separately inventoried
+forward template to that parent. For the compute-node budget, inspect
+`fragment_peak_compute_nodes.sequence_maximum_words[0]` on each device and
+fragment: the peak accounts for exclusive IF branches and separate WHILE
+scopes. `fragment_native_nodes` counts roots and `fragment_kernel_nodes` counts
+all nested definitions. Neither substitutes for the peak. Other parents require
+their own publication point. A missing family is not proof of absent execution.
+Never report these counts as executed launches.
 
 For ordinary DeepSeek-V4 dense CUDA TP, the inventory switch also binds the
 controller's model-specific observation words to the two layer grids. This is a

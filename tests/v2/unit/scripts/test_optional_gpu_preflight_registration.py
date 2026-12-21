@@ -133,6 +133,36 @@ set(Python3_EXECUTABLE "{sys.executable}")
                     self.assertEqual(tests & cuda_tests, cuda_tests if cuda == 'ON' else set())
                     self.assertEqual(tests & rocm_tests, rocm_tests if rocm == 'ON' else set())
 
+    def test_deepseek4_portable_and_general_replays_follow_original_ordinal(self):
+        """Only the portable prefill fixture is incompatible with the split SM90 path."""
+        source = (SOURCE / 'tests/v2/CMakeLists.txt').read_text()
+        prefix = 'V2_Integration_CUDA_DeepSeekV4'
+        portable = prefix + 'PortablePreSumReplay'
+        general = (prefix + 'GeneralPreSumReplay', prefix + 'GeneralCompressedPreSumReplay')
+        start = source.index(f'    add_v2_test({portable}\n')
+        definitions = source[start:source.index(')', start) + 1]
+        start = source.index('foreach(replay IN ITEMS GeneralPreSumReplay GeneralCompressedPreSumReplay)')
+        definitions += '\n' + source[start:source.index('endforeach()', start) + len('endforeach()')]
+        tests = self.configure('Integration', ('v2_test_deepseek4_cuda_kernels',), definitions)
+        names = (*general, portable)
+        focused = [row for row in tests if row['name'] in names]
+        self.assertCountEqual([row['name'] for row in focused], names)
+        registrations = []
+        for index, row in enumerate(focused, 1):
+            props = {prop['name']: prop['value'] for prop in row['properties']}
+            self.assertIn('ProductionTestPreflight', props['LABELS'])
+            self.assertNotIn('SKIP_REGULAR_EXPRESSION', props)
+            self.assertIn('--gtest_filter=DeepSeekV4CUDAKernels.' + row['name'].removeprefix(prefix), row['command'])
+            registrations.append(PreflightRegistration(row['name'], frozenset(props['LABELS']), None,
+                                                       PreflightExecutionLane.EXCLUSIVE, index))
+        requirements = preflight_optional_hardware_requirements(registrations)
+        for isa, selected in (('sm_90', general), ('sm_86', names), ('sm_121', names)):
+            with self.subTest(isa=isa):
+                hardware = {'qfn_source_hardware_schema': 2, 'scope': 'local-host-all-ranks', 'devices': [
+                    {'backend': 'cuda', 'ordinal': 0, 'numa_node': -1, 'uuid': 'zero', 'native_isa': isa}]}
+                result = preflight_hardware_qualification(names, requirements, hardware)
+                self.assertEqual(result['selected'], list(selected))
+
     def test_wmma_verifier_replays_require_gfx1100_at_original_ordinal_zero(self):
         """Prove the real CTest filters and pre-launch qualification for mixed ROCm ISAs."""
         source = (SOURCE / 'tests/v2/CMakeLists.txt').read_text()

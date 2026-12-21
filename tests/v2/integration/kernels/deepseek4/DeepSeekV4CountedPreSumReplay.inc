@@ -399,7 +399,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         if (fp32Sum) oracle->record(Role::Projection, stream_, generation);
         oracle->record(Role::Post, stream_, generation);
         ASSERT_TRUE(separate.endCapture());
-        EXPECT_EQ(separate.loweredLiveLaunchSiteCount(), 3u + unsigned(csa) + unsigned(fp32Sum));
+        // Recording only retains definitions. No executable owns update bindings yet.
+        EXPECT_EQ(separate.loweredLiveLaunchSiteCount(), 0u);
     }
     else
     {
@@ -408,6 +409,10 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         ASSERT_TRUE(separate.endCapture());
     }
     ASSERT_TRUE(separate.instantiate());
+    // The oracle has standalone ingress, attention and post plus optional
+    // selection and projection. The ingress-only oracle submits Wo directly.
+    ASSERT_EQ(separate.loweredLiveLaunchSiteCount(),
+        fullReference ? 3u + unsigned(csa) + unsigned(fp32Sum) : 1u);
     ASSERT_TRUE(joined.beginCapture());
     grid.record(Role::Attention, stream_, generation);
     grid.record(Role::Post, stream_, generation);

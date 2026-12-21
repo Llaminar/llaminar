@@ -4,6 +4,7 @@
  */
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PriorFFN.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4ResidentPostBufferContract.h"
 #include "tensors/Tensors.h"
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "kernels/deepseek4/DeepSeekV4FusedWoAOperandLayout.h"
@@ -35,6 +36,31 @@
 
 namespace llaminar2::deepseek4
 {
+/** @test The first 16K bucket has no prior attention allocation to borrow.
+ * The private BF16 stripe must be prepared once, never joined as an FP32 input. */
+TEST(DeepSeekV4PrefillImages, ColdFusedWoRetainsSparseWrite)
+{
+    using B = BufferId;
+    auto region = StageBufferContract::build().addOutput(B::DSV4_Q).addOutput(B::K_PROJ);
+    GraphArenaDependencyTracker external;
+    (void)external.observeStage(region);
+    appendResidentAttentionStage(region, external, StageBufferContract::build()
+        .addInput(B::DSV4_Q).addInput(B::K_PROJ).addInput(B::DSV4_RAW_RING)
+        .addOutput(B::DSV4_ATTN, "FP32"));
+    appendResidentAttentionStage(region, external, StageBufferContract::build()
+        .addInput(B::DSV4_ATTN).addInput(B::K_PROJ).addPreallocatedOutput(B::DSV4_RAW_RING)
+        .addOutput(B::DSV4_OA).addOutput(B::ATTN_PROJ));
+    const auto reads = region.allArenaReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads.front().id, B::DSV4_RAW_RING);
+    const auto writes = region.writesRequiringPrepare();
+    ASSERT_EQ(writes.size(), 5u);
+    EXPECT_EQ(std::count_if(writes.begin(), writes.end(), [](const auto &w) { return w.id == B::DSV4_ATTN; }), 1);
+    EXPECT_EQ(writes[2].id, B::DSV4_ATTN);
+    EXPECT_EQ(writes[2].access, BufferAccess::WRITE);
+    EXPECT_STREQ(writes[2].dtype, "FP32"); // Storage type, not the internal tile encoding.
+}
+
 /** @test Bound every group to its own physical row interval, not the next
  * M64 multiple. Include one-row, odd and multi-tile captures and tight K tails. */
 TEST(DeepSeekV4PrefillImages, CompactWoGroupBounds)

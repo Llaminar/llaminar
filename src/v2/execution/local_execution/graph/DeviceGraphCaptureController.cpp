@@ -131,6 +131,13 @@ namespace llaminar2
             "graph_setup",
             device.toString(),
             summary_tags);
+        // The budget counts the worst IF branch and budgets each WHILE
+        // body independently. Neither the number of root nodes nor the sum
+        // of all definitions is this peak. Keep extrema across materializations.
+        const auto peak = capture.computeNodeCount();
+        PerfStatsCollector::addCounterWithSequence(
+            "gpu_graph_inventory", "fragment_peak_compute_nodes",
+            static_cast<double>(peak), {peak}, "graph_setup", device.toString(), summary_tags);
         return true;
     }
 

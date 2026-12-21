@@ -5,13 +5,13 @@ Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
 
 ## Fixed-row TP decode checkpoint
 
-General216, **offline**: [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
+General216: [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
 contracts ingress through Wo-B outside the Hopper BF16 specialization too.
 SM80 spilled 252 B stores/256 B loads in the sparse loop. The joined grid
 now lends one dead score row to the 16 key indices between two CTA barriers
 on SM80 only. SM80/86/89/90/121: 208/240/240/226/164 registers/thread,
 zero stack/local. Linked SM90a: 732,160 B, at most one CTA/SM by registers.
-No timing or GPU replay yet.
+Stripe227: H100 general replays passed. 215 pairs/GPU per five commits. Untimed.
 
 Fold215: mixed M1 sums raw GPU slots. Next HC write or terminal head weights,
 folds and broadcasts before adding the shared sum. SM90a pre-sums: 80 registers;

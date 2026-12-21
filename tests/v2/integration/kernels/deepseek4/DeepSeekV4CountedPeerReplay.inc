@@ -8,7 +8,15 @@
 TEST_F(DeepSeekV4CUDAKernels, CountedPeerCSAReplay)
 {
     using namespace llaminar2;
-    if (const auto mpi = MPIContextFactory::global()) (void)mpi->clusterInventory();
+    // This standalone preflight owns a single rank with two local GPUs.
+    // The test launcher owns the process tree, not MPI_Init. Retain the
+    // original WORLD inventory through worker and communicator retirement.
+    int argc = 0;
+    char **argv = nullptr;
+    auto session = MPIProcessSession::initialize(argc, argv);
+    const auto mpi = MPIContextFactory::global();
+    ASSERT_EQ(mpi->world_size(), 1);
+    (void)mpi->clusterInventory();
     initializeCUDAHardwareMetadata();
     int devices = 0;
     CUDA_OK(cudaGetDeviceCount(&devices));

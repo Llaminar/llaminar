@@ -383,6 +383,16 @@ TEST_F(Test__CUDAGraphCapture, FirstArrivalReplayAfterRequestResetUsesNewGrid)
                     {DeviceGenerationPolicy::ordinary(), state->generation, kDeviceGenerationControlCount, 1},
                     program, error)) << error;
             }
+            // Validate the final parent, not the child capture. The outer
+            // predicate and the WHILE iteration are separate budget scopes,
+            // but inspection must include both, including the guarded work.
+            std::vector<GPUGraphKernelNodeInfo> definitions;
+            ASSERT_TRUE(parent->inspectKernelNodes(definitions, &error)) << error;
+            EXPECT_GT(parent->computeNodeCount(), 0u);
+            EXPECT_LT(parent->computeNodeCount(), definitions.size());
+            EXPECT_TRUE(std::any_of(definitions.begin(), definitions.end(), [](const auto &node) {
+                return node.valid() && node.nesting_depth >= 2u;
+            }));
             const auto executable = dynamic_cast<CUDAGraphCapture &>(*parent).executable();
             for (unsigned live : {23u, 0u, 17u, 3u, 0u, 7u})
             {

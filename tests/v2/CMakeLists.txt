@@ -1357,7 +1357,7 @@ if(HAVE_CUDA)
             add_v2_test(V2_Integration_CUDA_DeepSeekV4${replay}
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                     --gtest_filter=DeepSeekV4CUDAKernels.${replay}
-                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression;LocalHostOrdinal0"
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression"
                 ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
                 CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4${replay})
@@ -1601,7 +1601,8 @@ if(HAVE_CUDA)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.PortablePreSumReplay
-        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;Regression"
+        # Capability 9.0 selects split arithmetic, never the portable grid.
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;Regression;NativeISAExcept-sm_90;LocalHostOrdinal0"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay)

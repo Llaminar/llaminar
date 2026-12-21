@@ -84,7 +84,7 @@ def validate_optional_native_cohort_requirement(requirement: dict) -> None:
             raise ValueError("invalid optional mixed-family preflight geometry")
         return
     required = {"backend", "degree", "locality"}
-    optional = {"native_isa", "stage_sizes", "rank_sizes", "mpi_ranks", "peer_access", "maximum_context_case", "capacity_basis", "requires_host_native_atomics", "ordinal"}
+    optional = {"native_isa", "excluded_cuda_capability", "stage_sizes", "rank_sizes", "mpi_ranks", "peer_access", "maximum_context_case", "capacity_basis", "requires_host_native_atomics", "ordinal"}
     if (not isinstance(requirement, dict) or not required <= requirement.keys()
             or not requirement.keys() <= required | optional):
         raise ValueError("invalid optional preflight requirement")
@@ -93,6 +93,16 @@ def validate_optional_native_cohort_requirement(requirement: dict) -> None:
             or locality not in ("local-host", "original-numa-local-rank", "two-distinct-numa-local-ranks")
             or (locality == "two-distinct-numa-local-ranks" and degree != 2 and "rank_sizes" not in requirement)):
         raise ValueError("unsupported optional preflight geometry")
+    if "excluded_cuda_capability" in requirement:
+        # Portable CUDA programs dispatch by major/minor, not a closed list of
+        # known GPU names. Only ordinal-zero, single-device fixtures use this.
+        excluded = requirement["excluded_cuda_capability"]
+        if (set(requirement) != required | {"ordinal", "excluded_cuda_capability"}
+                or (backend, locality, degree) != ("cuda", "local-host", 1)
+                or type(requirement["ordinal"]) is not int or requirement["ordinal"] != 0
+                or not isinstance(excluded, str) or not re.fullmatch(r"sm_[1-9][0-9]+", excluded)):
+            raise ValueError("invalid excluded CUDA capability requirement")
+        return
     if "native_isa" in requirement:
         isa = requirement["native_isa"]
         syntax = r"gfx[0-9][0-9a-f]*" if backend == "rocm" else r"sm_?[0-9]+[a-z]?"
@@ -182,6 +192,15 @@ def optional_native_cohort_absence(requirement: dict, hardware: dict) -> dict | 
                 if device and (not isinstance(target, str) or not target):
                     raise ValueError("missing original ordinal native ISA observation")
                 observed_isa = target.partition(":")[0] if target else None
+                if "excluded_cuda_capability" in requirement:
+                    if device is None:
+                        return {**absence, "observed_ordinal_native_isa": None}
+                    capability = re.fullmatch(r"sm_?([1-9][0-9]+)[a-z]?", observed_isa)
+                    if not capability:
+                        raise ValueError("malformed original ordinal CUDA capability")
+                    if "sm_" + capability[1] != requirement["excluded_cuda_capability"]:
+                        return None
+                    return {**absence, "observed_ordinal_native_isa": observed_isa}
                 if observed_isa != isa:
                     return {**absence, "observed_ordinal_native_isa": observed_isa}
                 return None

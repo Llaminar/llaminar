@@ -104,13 +104,33 @@ The two-tier mapped CUDA/CPU dense example above still requires authored placeme
 
 For #100, device-free selection with the original 43-layer GGUF directory and synthetic
 SM90 services matched authored TP2 documents and required memory at 33,024 and 1,048,576
-positions, maintenance off and dynamic. This is not a two-H100 run. For the hardware gate,
-compare automatic and authored plans on the same build, then compare both against #84's
-archived TP2 logits (33,024 context, 4,096 bucket and segment, no MTP or prefix restore,
-maintenance off, FP32 sums). These are different comparisons: the archived Window191 run
-at 12,288 rows and #84 at 4,096 used the same histories (`2371b998749c3506` SHA-256 prefix)
-and agreed on all ten winners, but none of the three FP32 banks matched byte for byte.
-Neither run exercised this planner change.
+positions, maintenance off and dynamic. The separate **two-H100 Stripe227 run** used
+33,024 context, a 4,096 bucket and segment, no MTP or prefix restore, maintenance off,
+FP32 sums, one local MPI process and no backend, device-count or strategy filter.
+`plan` and direct automatic startup both chose TP: three of six proposals fit. The
+ranking horizon was 4,096 prefill + 1,024 generated tokens, not a timing trial.
+
+- Automatic and authored runs matched on the prepared and actual rank plans, loaded tiers,
+  all 108 physical owner attestations, 86,981,611,216 B admitted per GPU and every FP32
+  logit including reset. The only runtime configuration difference was the saved discovery
+  selection `[0]` versus implicit all ranks. The saved plan precedes runtime expert placement.
+  Its local collective quote was 4 B/GPU versus 4,227,108 B/GPU at startup. Do not treat
+  plan-time and runtime reservations as identical.
+- **The #84 byte gate failed.** Against #84, both runs changed all 1,292,800 FP32 words
+  across the ten rows, maximum absolute difference 5.18443. All winners agreed. Switching
+  planners cannot explain this. SHA-256 prefixes: plan `b1d705004b909925`, authored
+  `7aa992e8ad2bb8ec`, automatic `13184ee94c88dcdf`, comparison `0877b7f4aa0e05b2`.
+
+**Historical arithmetic check, not current-build qualification.** Re-read the three short
+[panel](DEEPSEEK_V4_ACCURACY.md) banks and resets at 4,096 rows (descriptor SHA-256 prefix
+`2371b998749c3506`). TC1 and TC2 defaults reproduced #84 exactly. On the same TC2 Release
+core (`030e3d5efeb9`), the historical combination of FP8 indexing, FP8 shared expert,
+grouped BF16 routing and compensated HC changed 1,292,798 of 1,292,800 FP32 words across
+all ten rows. All winners still matched. TC3, TC4 and TC5 defaults reproduced those changed
+banks. The rank plans and configurations matched after resolving the two paths to the same
+five GGUF files. This comparison removes bucket size as an explanation for that difference;
+it does not isolate a single arithmetic operation. `a160cec45` changed the admitted Hopper
+TP arithmetic before #100. None of these archived runs tested automatic TP selection.
 
 The topology contract is `src/v2/models/deepseek4/DeepSeekV4TopologySupport.h`,
 `DeepSeekV4DenseCUDADomain.h` and `DeepSeekV4MappedShardDomain.h`; `TPPPValidator` applies it to the canonical ExpertOverlay membership (a MoE
@@ -205,11 +225,17 @@ See [the prefill reader layouts](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-
 The TP output owner lends its Wo operands and raw-ring publication to the pre-sum. It has no
 independent work handle. `V2_Integration_CUDA_DeepSeekV4ScratchCaptureIdentityReplay` checks
 that relocating its split bank changes capture identity and retirement invalidates the cut.
+The private Wo-A BF16 stripe still writes the original `DSV4_ATTN` scratch. Contraction
+removes its external read, not the arena preparation or event publication. Removing the
+write left the first 16K bucket without storage on both H100s; the isolated projection
+fixture already had storage. `DeepSeekV4PrefillImages.ColdFusedWoRetainsSparseWrite`
+checks the contracted frontier without a prebound output.
 
 For a diagnostic run only, enable `LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1` and export both
 PerfStats domains. `gpu_graph_inventory` describes definitions: `prefill:<bucket>/…` after
 native work-handle validation, every registered conditional branch and one copy of each loop
-body. An untaken branch or disabled node does not count as an execution.
+body. The device-timeline path publishes `prefill_bucket/full/…` instead of a monolithic
+cache key. An untaken branch or disabled node does not count as an execution.
 
 `gpu_graph_execution` reports actual visits from block zero of the ordinary dense TP grids,
 including mapped CUDA participants. Each phase has an ordered cursor in the participant's
@@ -298,6 +324,50 @@ image + answer + next-question extension diverged cold-versus-cached at the tent
 
 ## Validation
 
+### Stripe227: H100 TP2 execution audit (Dec 21)
+
+Release `3bda6eee6c2174c5`, UD-Q8_K_XL, 1,048,576 positions, no MTP, maintenance off,
+32,768 identical input IDs twice, 16,384-row maximum and tiered prefix storage. Each request
+returned the same six completion IDs. The second restored every input token. Admission
+required 98,294,497,040 B/GPU. Separate short, stripe-edge and long frozen-history panels
+matched TC8 on 104 full-vocabulary FP32 rows including resets (`af500c24b2abc717`).
+The inventory run is **not** a timing trial or a full-logit comparison. SHA-256 prefixes: service
+`5d29c2c4473c67f9`, execution census `4dbd7fcc84cb07ae`, classification `04d4551ac55b8c5e`.
+
+| On each original CUDA participant | Forwards | Live rows | Pre-sum / post grids | Pre-sum / post CTAs |
+|---|---:|---:|---:|---:|
+| Cold prefill | 2 | 32,768 | 86 / 86 | 22,704 / 11,352 |
+| Full prefix hit | 0 | 0 | 0 / 0 | 0 / 0 |
+| Decode, each request | 5 | 5 | 215 / 215 | 85,140 / 55,470 |
+
+Both controller sequences matched the two chunk ranges and ten ordinary state commits,
+including order and zero visits after restore. Each sweep traversed 43 ordered pairs.
+The independent inventory resolved all 32 symbols. The prefill tally covers seven full
+single-executable device-timeline definitions together (1,589 kernels, peak 227), plus
+one separately keyed 64-row graph (227). The seven share a fragment label; do not infer
+per-bucket dispatch from that aggregate. The executed 16K bucket had one compilation unit,
+one native executable, no service stages and 182 roots. Its legacy replay counter said
+`heterogeneous_segments` despite the full capture. Use the actual setup and replay receipts.
+
+- Across eight prefill graphs: 344 pre-sums (168 selected, 176 unindexed), 344 posts,
+  696 NCCL sums, 360 sizing selectors, eight chunk preparations and eight sets of the
+  model-edge and protocol work below. No separate layer projection or indexer entry.
+- The final ordinary parent had four roots, 192 kernel definitions and peak 186, not
+  the sum of the forward templates and parent. It included 21 CSA and 22 window/HCA
+  pre-sums, 43 packed posts, 87 peer sums, one position snapshot, four loop/branch
+  controls and two three-kernel sampling paths. Each forward template had 182 definitions.
+- Each forward also had embedding lookup, HC expansion, terminal HC ingress and vocabulary
+  projection outside the layers, plus projection pointer setup, epoch acquire/release and
+  KV sequence advance. These are not free work. No extrapolation to mixed TP or other models.
+
+Parent226 and Stripe227 each passed **43 focused replay cases** from 39 CTest registrations
+on the H100 pair (`5730102ae16032a7`, `4a96a16b9c8e1c56`, no skips or driver findings).
+The non-Hopper portable case remains hardware-unqualified. The separate oracle now checks
+lowered bindings after instantiation, not after recording. Peer CSA initializes MPI before
+WORLD discovery and retains it through communicator retirement. The graph test inspects
+the composed native parent, including guarded work inside its WHILE body. Neither the
+replay count nor the number of captured definitions measures executed model grids.
+
 Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 
 | Area | Tests |
@@ -306,12 +376,12 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | CUDA compact KV | `V2_Integration_CUDA_DeepSeekV4CompactKV`: byte-exact QAT and packing against the CPU, chunking invariance, bit-identical indexer scores (including subnormal results under FTZ), bounded score grid, split decode attention, frontier advance once per forward, captured replays over full, partial and zero live rows equal to one eager execution, reset |
 | Admission | `V2_Integration_DeepSeekV4ArenaAdmission` (planned and live extents byte-identical, roots equal the actual graph inventory), `V2_Integration_DeepSeekV4DenseTopologyAdmission`, `V2_Integration_ExpertOnlyTierHeadGeometryAdmission`, `V2_Integration_CUDAArrivalOwnerMemoryAdmission`, `V2_Integration_MoEOverlayHostDemandAdmission`, `V2_Integration_MoEInitialGpuSlotAdoption`, `V2_Integration_DeepSeekV4UDVariantWeightDensity` |
 | Dense TP | `V2_Integration_DeepSeekV4TensorParallelGeometry`, `V2_Integration_DeepSeekV4TensorParallelWeights`, `V2_Integration_CUDA_DeepSeekV4ShardReplay` |
-| Counted TP prefill with original weights | `V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay` (non-Hopper codebooks and compact keys), `V2_Integration_CUDA_DeepSeekV4CountedGeneralWindowReplay` (Hopper packed HC), `…CountedGeneralHCAReplay` (IQ2_XS Q-A), `…CountedGeneralCSAReplay` (FP16 raw KV). `…CountedNativeWo{Window,HCA,CSA}Replay` crosses hot and general ingress with direct and pipelined Wo-A, including FP32 stripes, fixed-K BF16, IQ3_S, FP16 and FP32 Wo-B. `…CountedGroupedWo{Window,HCA,CSA}Replay` checks both readers with a grouped residual, local E4M3 selection on CSA and FP32 Wo sums. `…CountedVariable{Window,HCA,CSA}Replay` covers 320-channel heads, split and original Wo and a 32×64 top-257 index. Each compares joined and separate CUDA programs, then checks the selector’s submitted grids in a private capture. GPU execution pending. |
-| Fixed-row TP decode | `V2_Integration_DeepSeekV4DecodePreSumContract` (device-free selection), `V2_Integration_CUDA_DeepSeekV4GeneralPreSumReplay` (original codebooks, shared K32 views and floating projections), `V2_Integration_CUDA_DeepSeekV4GeneralCompressedPreSumReplay` (1M carry and score history), `V2_Integration_CUDA_DeepSeekV4HopperPreSumReplay` (Hopper strip). The new general replays have not run on a GPU. |
+| Counted TP prefill with original weights | `V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay` (non-Hopper codebooks and compact keys), `V2_Integration_CUDA_DeepSeekV4CountedGeneralWindowReplay` (Hopper packed HC), `…CountedGeneralHCAReplay` (IQ2_XS Q-A), `…CountedGeneralCSAReplay` (FP16 raw KV). `…CountedNativeWo{Window,HCA,CSA}Replay` crosses hot and general ingress with direct and pipelined Wo-A, including FP32 stripes, fixed-K BF16, IQ3_S, FP16 and FP32 Wo-B. `…CountedGroupedWo{Window,HCA,CSA}Replay` checks both readers with a grouped residual, local E4M3 selection on CSA and FP32 Wo sums. `…CountedVariable{Window,HCA,CSA}Replay` covers 320-channel heads, split and original Wo and a 32×64 top-257 index. Each compares joined and separate CUDA programs, then checks the selector’s submitted grids in a private capture. All listed Hopper cases passed on H100. |
+| Fixed-row TP decode | `V2_Integration_DeepSeekV4DecodePreSumContract` (device-free selection), `V2_Integration_CUDA_DeepSeekV4GeneralPreSumReplay` (original codebooks, shared K32 views and floating projections), `V2_Integration_CUDA_DeepSeekV4GeneralCompressedPreSumReplay` (1M carry and score history), `V2_Integration_CUDA_DeepSeekV4HopperPreSumReplay` (Hopper strip). Both general replays and the Hopper strip passed on H100. |
 | Prefix cache | `V2_Integration_DeepSeekV4PrefixArchive` (scrambled-bank restore equals uninterrupted inference at nine frontier classes), `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`, `V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily` |
 | Vision | `V2_Unit_DeepSeekV4ImagePreprocess`, `V2_Integration_PromptEmbeddingMapLifecycle` |
 | Expert clamp | `V2_Integration_CUDA_MoEClampedExpertArithmetic_Limit{7,10}`, `V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit{7,10}Group{0,1,2}` (22 source formats), `V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats` |
-| CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Fold215 moves mixed slot weighting and rooted publication into these consumers. `HeadIngressReplay`, `CountedPeerCSAReplay` and `CUDAMappedOverlayPrefillHCFFNReplay` cover the new endpoints and transfer. GPU execution pending ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
+| CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Fold215 moves mixed slot weighting and rooted publication into these consumers. `HeadIngressReplay`, `CountedPeerCSAReplay` and `CUDAMappedOverlayPrefillHCFFNReplay` cover the new endpoints and transfer. These endpoint replays passed on H100 ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
 | CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier and verifier bank publication |
 | CUDA DSpark (real-model lane) | `V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference`, `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` on the tiny pair below: greedy DSpark windows equal serial greedy decode, with accepted multi-row commits, and replay identically after a request reset |
 | Accuracy tooling | `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay`, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |
@@ -393,9 +463,9 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   measuring host.
 - DSpark committed-Q8 projection ownership remains with #94 in `CUDANativeQuantisedPrefillShard7.cu`.
   The [standalone graph](DEEPSEEK_V4_ROOFLINE.md#graph-integration-check) no longer inherits from Qwen.
-- [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): compare the unconstrained
-  two-H100 `plan` result with the authored TP2 example under the same runtime policy and repeat
-  the #84 frozen-history panel. Device-free selection tests are not hardware evidence.
+- [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): reconcile the
+  pre-startup collective quote and the #84 byte mismatch above. Matching the current
+  authored run does not satisfy the historical arithmetic gate.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
   sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an
   eight-image GPU-tower workspace.

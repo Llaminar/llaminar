@@ -163,10 +163,7 @@ namespace
             for (const auto *stage : {indexer, &attention, rows_.publishesRaw() ? &raw : nullptr})
             {
                 if (!stage) continue;
-                const auto source = stage->bufferContract();
-                for (const auto &read : external.observeStage(source)) contract_.inputs.push_back(read);
-                appendResidentPostWrites(contract_, source);
-                contract_.weight_tensors.insert(contract_.weight_tensors.end(), source.weight_tensors.begin(), source.weight_tensors.end());
+                appendResidentAttentionStage(contract_, external, stage->bufferContract());
                 flops_ += stage->estimatedFlops();
             }
             if (fused_)
@@ -177,16 +174,8 @@ namespace
                      (attention_.ratio == 128 && attention_.access == CompressedAccess::All));
                 checkAttention(ingress_ || ((window || compressed) && rows_.denseGrid && !rows_.publishesRaw()),
                     "DeepSeek-V4 fused Wo requires counted window or decoded compressed attention and exclusive raw retirement");
-                const auto source = fused_->bufferContract();
-                for (const auto &read : external.observeStage(source)) contract_.inputs.push_back(read);
-                appendResidentPostWrites(contract_, source);
-                contract_.weight_tensors.insert(contract_.weight_tensors.end(), source.weight_tensors.begin(), source.weight_tensors.end());
-                contract_.prepared_weights.insert(contract_.prepared_weights.end(), source.prepared_weights.begin(), source.prepared_weights.end());
+                appendResidentAttentionStage(contract_, external, fused_->bufferContract());
                 flops_ += fused_->estimatedFlops();
-                // The original arena allocation survives, but its internal BF16
-                // stripe is not an FP32 result and has no external consumer.
-                if (rows_.counted() && !rows_.originalPreSum())
-                    std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
             }
             if (visit_)
             {
@@ -291,7 +280,7 @@ namespace
                     view<float>(a.query), view<float>(a.chunkKV), view<std::uint8_t>(a.rawRing),
                     a.pool ? view<std::uint8_t>(*a.pool) : nullptr,
                     a.selected ? view<std::int32_t>(*a.selected) : nullptr,
-                    reinterpret_cast<const float *>(storage(a.sinks.tensor)), view<float>(a.output),
+                    reinterpret_cast<const float *>(storage(a.sinks.tensor, "attention sinks")), view<float>(a.output),
                     a.splitDecodePartial ? view<float>(*a.splitDecodePartial) : nullptr,
                     a.splitDecodePartial ? kDeepSeekV4SparseAttentionChunks : 1,
                     a.tokens ? coordinate(*a.tokens) : nullptr, a.imageIds},
@@ -398,7 +387,7 @@ namespace
                 exec.requirePreparedOutput(indexer_->scores->tensor);
                 exec.requirePreparedOutput(indexer_->selected.tensor);
             }
-            if (!fused_ || !rows_.counted() || rows_.originalPreSum()) exec.requirePreparedOutput(attention_.output.tensor);
+            exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
@@ -411,7 +400,8 @@ namespace
                 exec.publish(indexer_->scores->tensor);
                 exec.publish(indexer_->selected.tensor);
             }
-            if (!fused_ || !rows_.counted() || rows_.originalPreSum()) exec.publish(attention_.output.tensor);
+            // Publish the physical write, not a dumpable FP32 intermediate.
+            exec.publish(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.publish(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.publish(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.publish(root);
@@ -514,16 +504,18 @@ namespace
             return v->data;
         }
         /** @return Original GPU allocation, never a new workspace allocation. */
-        std::byte *storage(const TensorBase *t)
+        std::byte *storage(const TensorBase *t, const char *role)
         {
-            checkAttention(t && t->gpu_data_ptr(), "DeepSeek-V4 prefill attention operand storage was not materialized");
+            if (!t || !t->gpu_data_ptr())
+                throw std::invalid_argument(std::string("DeepSeek-V4 attention operand not materialized: ") +
+                    role + " on " + device().toString());
             if (std::none_of(leases_.begin(), leases_.end(), [&](const auto &v) { return v.source == t; }))
                 leases_.push_back({t, TransferEngine::instance().retainCapturedDeviceStorage(*t, device(), t->size_bytes())});
             return static_cast<std::byte *>(const_cast<void *>(t->gpu_data_ptr()));
         }
         /** @return Retained original arena subview, validated by the original primitive declaration. */
         template<class T, class Binding> T *view(Binding b)
-        { return reinterpret_cast<T *>(storage(b.tensor) + b.byteOffset); }
+        { return reinterpret_cast<T *>(storage(b.tensor, bufferIdName(b.buffer)) + b.byteOffset); }
         /** @brief Check the original participant order, including ranks with no wire work. */
         void requirePeerMembership() const
         {

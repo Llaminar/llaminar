@@ -17,10 +17,11 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
-Visits225: [grid observations](DEEPSEEK_V4.md). **Offline** Release `bc06789ed361b7c3`,
-audits `8a453ccb582826d5` / `47d83ba466edebe2`. 24 linked SM90a variable pre-sums:
+Stripe227: [TP2 execution audit](DEEPSEEK_V4.md#stripe227-h100-tp2-execution-audit-dec-21).
+Release `3bda6eee6c2174c5`. 24 linked variable pre-sums:
 167–250 registers, ≤694,272 B. 18 post entries: ≤255 registers, ≤617,344 B.
-Zero stack/local. 33 CUDA tests listed, not run. No new timing or measured visits.
+Zero stack/local. 43 H100 replays passed; 43 grid pairs per sweep per GPU.
+Portable unqualified. Untimed.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode

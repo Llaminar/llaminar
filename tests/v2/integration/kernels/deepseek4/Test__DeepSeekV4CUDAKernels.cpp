@@ -64,6 +64,7 @@
 #include "collective/LocalTPContext.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
 #include "planning/CollectiveMemoryEstimator.h"
+#include "app/MPIProcessSession.h"
 #include "utils/MPIContext.h"
 #include <barrier>
 #include <thread>

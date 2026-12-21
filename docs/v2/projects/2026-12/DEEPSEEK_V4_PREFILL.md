@@ -7,7 +7,8 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
 at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers and passed GPU checks. Later candidates are offline only.
+window layers. Stripe227 passed 43 focused CUDA replays on the H100 pair
+(`4a96a16b9c8e1c56`), including two-party CSA, staged Wo and mapped return.
 No matched timing after Join188.
 
 ## Historical vLLM comparison
@@ -159,7 +160,8 @@ and both Wo stages before the sum. Empty chunks submit no compute.
 Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
 partial. It shares K32 scratch across projections and reads compact keys directly.
 SM80 stages all three Q terms after the key rows; SM86/89/121 keep Q in registers.
-`PortablePreSumReplay` checks arithmetic and submitted dimensions (not run).
+`PortablePreSumReplay` requires a non-Hopper ordinal zero. The SM90 pair is
+unqualified: capability 9.0 selects split arithmetic, not this grid.
 SM80/86/89/90/121: 247/241/241/255/254 registers, no spills, ≤911,616 B text
 against a 917,504 B limit. One CTA per SM is a performance risk.
 
@@ -169,9 +171,9 @@ and adds the shared sum. The head grid owns the last write before selection.
 CPU-only chunks use protocol CTAs. Eight linked SM90a pre-sums: 127–128 registers,
 ≤560,128 B text, zero stack/local.
 
-Earlier instrumentation recorded 43 ingress/post pairs per GPU per chunk and
-decode step. These counted owners, **not** all compute launches. Grouped post
-uses 200,704 B dynamic shared per CTA.
+[Stripe227](DEEPSEEK_V4.md#stripe227-h100-tp2-execution-audit-dec-21): each GPU
+issued 86 pre-sums and 86 posts over two 16K chunks, none on full prefix restore.
+Grouped post uses 200,704 B dynamic shared per CTA.
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 

@@ -23,6 +23,7 @@
 #include "backends/GPUGraphComputeNodeBudget.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/local_execution/graph/DeviceGraphCaptureController.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
 #include "execution/moe/MoEOverlayResidencyAuthority.h"
@@ -1097,6 +1098,13 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
                  .iteration = std::span<const DeviceControlledLoopFragment>(iteration.data(), native_cadence ? iteration.size() : 2u),
                  .terminal=retainedStorageTerminalFragments()},
                 detail))
+            return fail(detail);
+
+        // The retained forward alone omits both samplers, the loop predicate,
+        // cadence and terminal work. Inspect the final executable's definition
+        // once, after composition and before it can enter the reuse cache.
+        if (!DeviceGraphCaptureController::publishKernelInventory(*loop.capture,
+                "ordinary_native_parent", std::nullopt, state_.device_id, detail))
             return fail(detail);
     }
     else if (hosted_overlay)

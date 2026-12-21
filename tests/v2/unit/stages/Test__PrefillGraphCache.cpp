@@ -221,6 +221,7 @@ public:
     bool hasExecutable() const override { return executable_; }
     [[nodiscard]] std::size_t residentMemoryBytes() const noexcept override { return 0u; }
     size_t nodeCount() const override { return 1; }
+    size_t computeNodeCount() const override { return 2; } // Both kernels in the retained child.
     void reset() override { executable_ = false; }
     const char *backendName() const override { return "Fake"; }
 
@@ -2170,6 +2171,14 @@ TEST(Test__PrefillGraphCache, KernelInventoryTracksAdmittedDefinitionsOnly)
         ASSERT_TRUE(cache.launch(key));
     }
     EXPECT_EQ(probe.inspections, 4);
+    const auto peaks = PerfStatsCollector::snapshot({"gpu_graph_inventory.fragment_peak_compute_nodes"});
+    ASSERT_EQ(peaks.size(), 2u);
+    for (const auto &peak : peaks)
+    {
+        EXPECT_EQ(peak.count, 1u); // One materialization, not two replays.
+        EXPECT_EQ(peak.value, 2.0); // Two kernels, not one root node.
+        EXPECT_EQ(peak.sequence_maximum_words, std::vector<uint64_t>{2});
+    }
     const auto records = PerfStatsCollector::snapshot({"gpu_graph_inventory.kernel_nodes"});
     ASSERT_EQ(records.size(), 2u);
     EXPECT_NE(records[0].tags.at("fragment"), records[1].tags.at("fragment"));

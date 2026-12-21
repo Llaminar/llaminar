@@ -45,4 +45,22 @@ namespace llaminar2::deepseek4
             }
         }
     }
+
+    /** @brief Contract ordered attention operands without dropping private arena writes.
+     *
+     * Only reads can disappear at an internal edge. In particular the split
+     * Wo-A stripe reuses the original sparse output allocation. It has no
+     * external FP32 consumer, but the first captured bucket still needs a
+     * write-only destination before either stage can retain that address.
+     */
+    inline void appendResidentAttentionStage(StageBufferContract &destination,
+        GraphArenaDependencyTracker &external, const StageBufferContract &source)
+    {
+        for (const auto &read : external.observeStage(source)) destination.inputs.push_back(read);
+        appendResidentPostWrites(destination, source);
+        destination.weight_tensors.insert(destination.weight_tensors.end(),
+            source.weight_tensors.begin(), source.weight_tensors.end());
+        destination.prepared_weights.insert(destination.prepared_weights.end(),
+            source.prepared_weights.begin(), source.prepared_weights.end());
+    }
 }
