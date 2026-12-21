@@ -2,7 +2,7 @@
  * @brief Device-free payload, capture and rank-strided ownership checks for counted prefill.
  * These tests exercise the production encoders and geometry, never a CUDA runtime.
  */
-#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PriorFFN.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
 #include "tensors/Tensors.h"
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
@@ -59,6 +59,57 @@ TEST(DeepSeekV4PrefillImages, CompactWoGroupBounds)
         EXPECT_EQ(prefillOutputSplitBytes(cap, groups, reduction - 1, 129), layout.bytes());
         EXPECT_EQ(prefillOutputSplitBytes(cap, groups, reduction, groups * reduction + 1),
             (words + cap * 64u) * sizeof(std::uint16_t));
+    }
+}
+
+/** @test The shared sum and the ordered routed broadcast remain distinct until
+ * the first HC write. A detached or multiply-consumed add cannot be erased. */
+TEST(DeepSeekV4PrefillImages, MappedPriorFFN)
+{
+    using Stage = DeepSeekV4PrimitiveStage;
+    using B = BufferId;
+    const auto device = DeviceId::cpu();
+    for (const int rows : {1, 7})
+    {
+        constexpr int width = 32, copies = 4;
+        FP32Tensor shared({rows, width}), routes({rows, width}), sum({rows, width}), trunk({rows, copies * width});
+        FP32Tensor post({rows, copies}), comb({rows, copies * copies});
+        int counts[2] = {-1, -1}; // Address identity only; no host access to live state.
+        StageRows owner{rows, std::nullopt};
+        if (rows > 1) owner.liveRows = NativeIntInput{device, counts, 1};
+        const RowExtent expected{rows, rows > 1 ? counts : nullptr};
+        Stage::HCWrite write{copies, width, {sum, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
+            {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}};
+        const auto hc = [&] {
+            return std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = owner, .operation = write});
+        };
+        ResidualAddStage::Params add;
+        add.device_id = device;
+        add.input = &shared;
+        add.residual = &routes;
+        add.output = &sum;
+        add.num_elements = rows * width;
+        add.input_buffer_id = B::MOE_SHARED_EXPERT_OUTPUT;
+        add.residual_buffer_id = B::MOE_COMBINED_OUTPUT;
+        add.output_buffer_id = B::ATTN_PROJ;
+        ComputeGraph graph;
+        GraphComposer composer(graph);
+        const auto first = composer.add({"shared", hc(), device});
+        const auto second = composer.add({"routed", hc(), device});
+        const auto combine = composer.add({"combine", std::make_unique<ResidualAddStage>(add), device, {first, second}});
+        const auto prior = composer.add({"prior", hc(), device, {combine}});
+        const auto publication = PriorFFN::bind(graph, device, expected, prior, combine);
+        EXPECT_EQ(publication.write.block.tensor, &shared);
+        EXPECT_EQ(publication.write.block.buffer, B::MOE_SHARED_EXPERT_OUTPUT);
+        ASSERT_TRUE(publication.routed);
+        EXPECT_EQ(publication.routed->tensor, &routes);
+        EXPECT_EQ(publication.routed->buffer, B::MOE_COMBINED_OUTPUT);
+        EXPECT_EQ(publication.write.output.tensor, &trunk);
+        EXPECT_THROW((void)PriorFFN::bind(graph, device, {rows, counts + 1}, prior, combine), std::invalid_argument);
+        EXPECT_THROW((void)PriorFFN::bind(graph, device, expected, prior, {}), std::invalid_argument);
+        EXPECT_THROW((void)PriorFFN::bind(graph, device, expected, prior, second), std::invalid_argument);
+        (void)composer.add({"other", hc(), device, {combine}});
+        EXPECT_THROW((void)PriorFFN::bind(graph, device, expected, prior, combine), std::invalid_argument);
     }
 }
 

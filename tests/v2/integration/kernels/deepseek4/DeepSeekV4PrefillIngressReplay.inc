@@ -218,9 +218,9 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
         binding.queryArithmetic = ::llaminar2::deepseek4::PrefillQueryArithmetic::CountedHopperFixedKDouble;
         if (prior)
         {
-            binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+            binding.priorFFN = backend::IngressFFN{{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data}};
             auto foreignPrior = binding;
-            foreignPrior.priorFFN->extent.liveRows = count.data;
+            foreignPrior.priorFFN->write.extent.liveRows = count.data;
             EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
         }
         std::optional<CompactArchive> compressedReference, indexerReference;
@@ -357,7 +357,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
                 oracle.rawFinish.extent = fixed;
                 if (binding.priorFFN)
                 {
-                    auto hc = *binding.priorFFN;
+                    auto hc = binding.priorFFN->write;
                     hc.extent = fixed;
                     gpu_->hcWrite(hc, stream_);
                 }

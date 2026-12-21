@@ -42,7 +42,7 @@ namespace llaminar2::deepseek4::cuda
                 // Rotate the 24 mixers past the 16 trunk publishers. Prologue weights
                 // are immutable; no read of trunk or recycled HC banks before the join.
                 static_assert(cuda_detail::kThreads == 256);
-                const unsigned rotate = args.priorFFN.output ? min(16u, gridDim.x) : 0u;
+                const unsigned rotate = args.priorFFN.write.output ? min(16u, gridDim.x) : 0u;
                 const unsigned first = (blockIdx.x + gridDim.x - rotate) % gridDim.x;
                 const auto *weights = static_cast<const float *>(mix.floatingWeights);
                 float lead[16];
@@ -52,12 +52,12 @@ namespace llaminar2::deepseek4::cuda
                     for (unsigned k = 0; k < 16; ++k)
                         lead[k] = weights[first * 16384u + k * 256u + threadIdx.x];
                 }
-                if (args.priorFFN.output)
+                if (args.priorFFN.write.output)
                 {
                     for (auto col = blockIdx.x * blockDim.x + threadIdx.x;
-                         col < static_cast<unsigned>(args.priorFFN.hidden); col += gridDim.x * blockDim.x)
-                        cuda_detail::publishHCColumn(args.priorFFN, 0u, static_cast<int>(col),
-                                                     args.priorFFN.block[col]);
+                         col < static_cast<unsigned>(args.priorFFN.write.hidden); col += gridDim.x * blockDim.x)
+                        cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col),
+                                                     args.priorFFN.column(col));
                     grid.sync();
                 }
                 if (blockIdx.x == gridDim.x - 1)

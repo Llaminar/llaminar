@@ -43,7 +43,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         wave::ResidentDenseK32Bank bank;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
-        HCWriteArgs priorFFN;
+        IngressFFN priorFFN;
     };
 
     /** @return Two warpgroup tile widths; partial rows use narrow tiles without changing the order. */
@@ -269,15 +269,15 @@ namespace llaminar2::deepseek4::cuda::ingress
     __device__ __forceinline__ void publishPriorFFN(const PrefillIngressArgs &a, unsigned rows,
         cooperative_groups::grid_group grid)
     {
-        if (a.priorFFN.output)
+        if (a.priorFFN.write.output)
         {
             // Every HC output column is independent, including in-place trunk.
-            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
+            const auto width = static_cast<unsigned>(a.priorFFN.write.hidden);
             // Keep the same work mapping and arithmetic. Expose shift/mask
             // indexing for the checkpoint's 4096 columns.
             const auto writeColumns = [&](unsigned columns) {
                 for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * columns; i += gridDim.x * blockDim.x)
-                    cuda_detail::publishHCColumn(a.priorFFN, i / columns, static_cast<int>(i % columns), a.priorFFN.block[i]);
+                    cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), a.priorFFN.column(i));
             };
             if (width == 4096u) writeColumns(4096u);
             else writeColumns(width);

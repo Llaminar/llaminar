@@ -50,7 +50,7 @@ namespace
         HeadNormRopeArgs indexFinish;
         std::int8_t *codes = nullptr;
         float *scales = nullptr;
-        HCWriteArgs priorFFN;
+        IngressFFN priorFFN;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         hca_seam::QueryBPrefixLoan hcaSeam;
     };
@@ -132,11 +132,11 @@ namespace
     {
         __shared__ IngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
-        if (args.priorFFN.output)
+        if (args.priorFFN.write.output)
         {
-            for (auto col = blockIdx.x * blockDim.x + threadIdx.x; col < static_cast<unsigned>(args.priorFFN.hidden);
+            for (auto col = blockIdx.x * blockDim.x + threadIdx.x; col < static_cast<unsigned>(args.priorFFN.write.hidden);
                  col += gridDim.x * blockDim.x)
-                cuda_detail::publishHCColumn(args.priorFFN, 0u, static_cast<int>(col), args.priorFFN.block[col]);
+                cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), args.priorFFN.column(col));
             grid.sync();
         }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);
@@ -277,11 +277,11 @@ IngressOperands prepareIngressOperands(DeviceId device, const DecodeIngressBindi
     args.read = h;
     if (inv.priorFFN)
     {
-        const auto &p = *inv.priorFFN;
-        if (!fixedIngress(p.extent) || p.hc != h.hc || p.hidden != h.hidden || !p.block || !p.post || !p.comb ||
+        const auto &p = inv.priorFFN->write;
+        if (!fixedIngress(p.extent) || p.hc != h.hc || p.hidden != h.hidden || !inv.priorFFN->validSources() || !p.post || !p.comb ||
             !p.trunk || p.output != p.trunk || p.output != h.trunk)
             throw std::invalid_argument("DeepSeek-V4 decode ingress cannot consume a foreign reduced FFN publication");
-        args.priorFFN = p;
+        args.priorFFN = *inv.priorFFN;
     }
     args.queryBottleneck = inv.queryBottleneck;
     args.rawFinish = inv.rawFinish;

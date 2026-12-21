@@ -26,7 +26,7 @@ namespace llaminar2::deepseek4::cuda
         DecodeIngressBinding operators; ///< Same physical roles; extent is the original prefill prefix, not M1.
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
-        std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
+        std::optional<IngressFFN> priorFFN; ///< Original FFN publications at this ingress boundary.
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.

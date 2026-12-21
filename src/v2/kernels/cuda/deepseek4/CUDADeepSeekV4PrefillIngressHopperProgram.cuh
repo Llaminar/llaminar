@@ -710,15 +710,16 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     // The projected query and the HC trunk are selected by the same graph
     // cohort. Specialize that lifetime here; neither member carries code
     // or live temporaries for an image it can never receive.
+    const auto &prior = a.priorFFN.write;
     const bool packPrior = !PackedQuery && Member == IngressMember::HopperBF16 &&
-        a.priorFFN.output && a.priorFFN.output == a.mix.input &&
-        a.priorFFN.hc == 4 && a.priorFFN.hidden == 4096 && a.mix.reduction == 16384u && live == rows;
+        prior.output && prior.output == a.mix.input &&
+        prior.hc == 4 && prior.hidden == 4096 && a.mix.reduction == 16384u && live == rows;
     if constexpr (PackedQuery)
     {
         // The first layer has no preceding FFN and still reads the FP32 embedding.
         if (!hc_row::admits(a.read) || a.mix.reduction != 16384u || a.mix.input != a.read.trunk ||
-            (a.priorFFN.output && a.priorFFN.output != a.mix.input)) cuda_detail::invalidDeviceState();
-        if (a.priorFFN.output) hc_row::writeBF16(a.priorFFN, rows, true);
+            (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
+        if (prior.output) hc_row::writeBF16(prior, rows, true);
     }
     else if (packPrior)
     {
@@ -726,7 +727,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         for (auto i = blockIdx.x * Threads + threadIdx.x; i < rows * Width; i += gridDim.x * Threads)
         {
             const unsigned row = i / Width, col = i % Width;
-            cuda_detail::publishHCColumn(a.priorFFN, row, col, a.priorFFN.block[i], [&](int stream, float y) {
+            cuda_detail::publishHCColumn(prior, row, col, a.priorFFN.column(i), [&](int stream, float y) {
                 maps.activation[static_cast<std::size_t>(row) * Trunk + stream * Width + col] =
                     static_cast<std::uint16_t>(pairRNE(y, y));
             });
@@ -738,7 +739,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);
         const auto packMixer = [&]<unsigned Reduction> {
-            if (!packPrior && !(PackedQuery && a.priorFFN.output))
+            if (!packPrior && !(PackedQuery && prior.output))
                 producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
             // Unlike the stored BF16 projection weights below, this HC B
             // operand originates in FP32 and is rounded once for this member.
@@ -748,7 +749,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         if (a.mix.reduction == 16384u) packMixer.template operator()<16384u>();
         else packMixer.template operator()<0u>();
         joinSplit(grid);
-        Ring<kIngressMixTileN>::project(PackedQuery && a.priorFFN.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
+        Ring<kIngressMixTileN>::project(PackedQuery && prior.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
             mix.output,rows,mix.columns,a.mix.reduction,ring,ready);
     };
     if constexpr (Member == IngressMember::HopperBF16) roundMixer();
@@ -776,7 +777,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     if constexpr (Member == IngressMember::HopperBF16)
     {
         static_assert(sizeof(hc_row::RowBank<3>) <= kHopperIngressDynamicShared);
-        if (fusedRead() && PackedQuery && a.priorFFN.output) // warp-owned rows over bulk-delivered images
+        if (fusedRead() && PackedQuery && prior.output) // warp-owned rows over bulk-delivered images
             hc_row::publishRowsBF16<3>(a.read, rows, *reinterpret_cast<hc_row::RowBank<3> *>(alignedStorage),
                 maps.activation);
         else if (fusedRead())

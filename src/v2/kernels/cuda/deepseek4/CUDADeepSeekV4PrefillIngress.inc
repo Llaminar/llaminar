@@ -389,11 +389,12 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     }
     if (inv.priorFFN)
     {
-        const auto &h = *inv.priorFFN;
-        if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !h.block || !h.post || !h.comb ||
+        const auto &h = inv.priorFFN->write;
+        if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !inv.priorFFN->validSources() ||
+            (inv.bf16Trunk && inv.priorFFN->routed) || !h.post || !h.comb ||
             !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
-        a.priorFFN = h;
+        a.priorFFN = *inv.priorFFN;
     }
     auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
         reinterpret_cast<const void *>(prefillAttentionIngressKernel);

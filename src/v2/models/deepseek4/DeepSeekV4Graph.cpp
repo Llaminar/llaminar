@@ -1704,7 +1704,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         }
         if (layer.layer > core_.config().pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
-                composer.ref(recorded.q_norm_rope_node));
+                composer.ref(recorded.q_norm_rope_node),
+                mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{});
         if (prefill && prefill->denseGrid->joinsIngress())
         {
             // Preserve the original Wo sum as the collective boundary. The local

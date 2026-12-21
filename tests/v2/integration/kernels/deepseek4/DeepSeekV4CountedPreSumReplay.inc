@@ -163,6 +163,23 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             ixGate.data, ixApe.data, ixCarry.data, ixCarryScores.data, kvGain.data, 1e-6f, rope, ixPool.data},
             ixCarry.data, ixCarryScores.data};
     }
+    // A mapped cohort publishes two independent operands. Compare the fused
+    // first HC write with a pre-added FP32 block on the separate graph.
+    DeviceBuffer<float> priorShared(exact ? capacity * hidden : 0), priorRoutes(priorShared.count), priorSum(priorShared.count);
+    if (exact)
+    {
+        auto shared = randomVector(priorShared.count, 730, 0.125f);
+        const auto routes = randomVector(priorRoutes.count, 731, 0.0625f);
+        stage(priorShared, shared);
+        stage(priorRoutes, routes);
+        for (std::size_t i = 0; i < shared.size(); ++i) shared[i] += routes[i];
+        stage(priorSum, shared);
+        source.priorFFN = backend::IngressFFN{
+            {extent, copies, hidden, priorShared.data, factors.data, comb.data, trunk.data, trunk.data}, priorRoutes.data};
+        auto bad = source;
+        bad.priorFFN->routed = trunk.data;
+        EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+    }
     const auto ingress = backend::PrefillIngressProgram::prepare(device, source, generation, reserve);
     const RawStoreArgs raw{extent, format, window, positions.data, rawKV.data, ring.data};
     const auto cut = std::make_shared<wo::FusedWoOutputCut>(wo::FusedWoOutputCut{
@@ -265,7 +282,15 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             oracle->bind(projection, stream_, generation);
         }
         oracle->bind(post, stream_, generation);
-        oracle->bind(ingress, stream_, generation);
+        if (exact)
+        {
+            auto splitSource = source;
+            splitSource.priorFFN->write.block = priorSum.data;
+            splitSource.priorFFN->routed = nullptr;
+            const auto prior = backend::PrefillIngressProgram::prepare(device, splitSource, generation, reserve);
+            oracle->bind(prior, stream_, generation);
+        }
+        else oracle->bind(ingress, stream_, generation);
         oracle->bind(split, stream_, generation);
         ASSERT_TRUE(separate.beginCapture());
         oracle->record(Role::Ingress, stream_, generation);
@@ -334,6 +359,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     for (int pass = 0; pass < 3; ++pass)
     {
         for (auto *b : {&carry, &carryScores, &factors, &comb, &partial}) stage(*b, std::vector<float>(b->count));
+        if (exact) stage(factors, std::vector<float>(factors.count, 0.375f));
         for (auto *b : {&ring, &pool}) stage(*b, std::vector<std::uint8_t>(b->count));
         if (csa)
         {

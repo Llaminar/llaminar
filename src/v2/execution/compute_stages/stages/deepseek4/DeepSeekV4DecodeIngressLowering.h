@@ -104,8 +104,10 @@ namespace llaminar2::deepseek4
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);
 
-    /** @brief Fold an adjacent completed FFN's original HC publication into the next native ingress. */
-    void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);
+    /** @brief Consume the preceding FFN at the next ingress. For mapped layers
+     * retain both collective dependencies and fold the local FP32 combine into HC. */
+    void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
+        const GraphNodeRef &mappedCombine);
 
     /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
     [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(

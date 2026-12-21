@@ -181,12 +181,24 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                                      indexerCarry ? &*indexerCarry : nullptr};
             for (auto *carry : carries)
                 if (carry) upload(carry->bias, randomVector(carry->bias.count, 1115, 0.125f));
-            DeviceBuffer<float> reducedFFN(hidden);
+            DeviceBuffer<float> reducedFFN(hidden), routedFFN(hidden), combinedFFN(hidden);
             if (ratio != 0)
             {
-                upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
-                inv.priorFFN =
-                    HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+                auto shared = randomVector(hidden, 1114, 0.125f);
+                upload(reducedFFN, shared);
+                const bool mapped = storage == IndexerStorage::MXFP4;
+                if (mapped)
+                {
+                    const auto routes = randomVector(hidden, 1115, 0.0625f);
+                    upload(routedFFN, routes);
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    for (int i = 0; i < hidden; ++i) shared[i] += routes[i];
+                    upload(combinedFFN, shared);
+                }
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                inv.priorFFN = backend::IngressFFN{
+                    {row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data},
+                    mapped ? routedFFN.data : nullptr};
             }
             constexpr int window = 128, topK = 512, context = 1048576;
             const int scoreRows = guard == 1 ? 1 : 2;
@@ -333,7 +345,14 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, params.func, 256, params.sharedMemBytes));
             ASSERT_GE(blocks, 3);
             ASSERT_EQ(params.gridDim.x, std::min(512u, (sms - reserved) * blocks));
-            auto start = backend::DecodeIngressProgram::prepare(device, inv, 9u, reserve);
+            // The independent graph consumes the original pre-added FP32 block.
+            auto referenceIngress = inv;
+            if (referenceIngress.priorFFN && referenceIngress.priorFFN->routed)
+            {
+                referenceIngress.priorFFN->write.block = combinedFFN.data;
+                referenceIngress.priorFFN->routed = nullptr;
+            }
+            auto start = backend::DecodeIngressProgram::prepare(device, referenceIngress, 9u, reserve);
             auto middle = backend::NativeAttentionProgram::prepare(device, sparse, 9u, reserve);
             auto finish = backend::DecodeOutputProgram::preparePartial(device, output, 9u, reserve);
             llaminar2::CUDAGraphCapture independent(stream_, ordinal);
