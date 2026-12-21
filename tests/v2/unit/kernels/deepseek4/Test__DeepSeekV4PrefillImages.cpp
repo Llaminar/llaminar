@@ -523,6 +523,20 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     const Grid csa(device, rows, positions.data(), true, Cut::JoinedExactDecoded, exact);
     const Grid separate(device, rows, positions.data(), true, Cut::FusedSparse, exact);
     EXPECT_FALSE(separate.joinedIngress());
+    const Grid portable(device, rows, positions.data(), false, Cut::JoinedOriginal, exact);
+    const Grid portableCSA(device, rows, positions.data(), true, Cut::JoinedOriginal, exact);
+    for (const auto *grid : {&portable, &portableCSA})
+    {
+        EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Original);
+        EXPECT_TRUE(grid->fusesProjection());
+        EXPECT_FALSE(grid->exchangesShortlist());
+        EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
+        EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
+        EXPECT_EQ(grid->indexerArithmetic(), IndexerArithmetic::Exact);
+    }
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedOriginal, grouped), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedOriginal, exact,
+        IndexQueryImage::SwizzledE4M3), std::invalid_argument);
     for (const auto *grid : {&window, &hca, &csa})
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Exact);
@@ -537,6 +551,9 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         EXPECT_NE(window.captureSignature(role), hca.captureSignature(role));
         EXPECT_NE(hca.captureSignature(role), csa.captureSignature(role));
         EXPECT_NE(csa.captureSignature(role), separate.captureSignature(role));
+        EXPECT_NE(portable.captureSignature(role), portableCSA.captureSignature(role));
+        EXPECT_NE(portable.captureSignature(role), window.captureSignature(role));
+        EXPECT_NE(portableCSA.captureSignature(role), csa.captureSignature(role));
     }
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedExactWindow, exact), std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedExactDecoded, grouped), std::invalid_argument);

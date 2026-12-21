@@ -453,6 +453,8 @@ namespace
                         {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16AttentionBlock};
                     fusedCut_ = std::make_shared<const FusedWoOutputCut>(FusedWoOutputCut{args,layout,stripe});
                 }
+                else if (capture_ == Capture::PreSum)
+                    preSum_.emplace(binding); // The parent admits the complete cooperative grid.
                 else if (p)
                 {
                     const auto placement = scope_ == Scope::PartialBeforeSum ? PrefillWoPlacement::LocalTensorParallel
@@ -463,7 +465,7 @@ namespace
                 }
                 else if (std::holds_alternative<int>(rows_))
                     program_.emplace(backend::PrefillAttentionPartialProgram::prepareExact(device(), e.rows, binding, generation_));
-                else preSum_.emplace(binding);
+                else throw std::logic_error("DeepSeek-V4 fixed projection must be owned by its pre-sum");
             }
             verify(stream);
             return true;
@@ -478,7 +480,7 @@ namespace
         const backend::AttentionOutputPartialBinding &preSumCut(void *stream) const override
         {
             verify(stream);
-            requirePost(preSum_.has_value(), "DeepSeek-V4 pre-sum lost its fixed projection image");
+            requirePost(preSum_.has_value(), "DeepSeek-V4 pre-sum lost its original projection image");
             return *preSum_;
         }
         std::array<TensorBase *, 3> fusedOutputRoots() const noexcept override
@@ -1576,8 +1578,9 @@ std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph 
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
         rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
     requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
+    const bool original = rows.denseGrid && rows.denseGrid->joinedIngress() == backend::pre_attention::Ingress::Original;
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
-        RetainedOutputProjection::Capture::Fused);
+        original ? RetainedOutputProjection::Capture::PreSum : RetainedOutputProjection::Capture::Fused);
 }
 
 std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph,

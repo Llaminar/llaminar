@@ -68,6 +68,9 @@ namespace
         bool counted() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
             phase == cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
             phase == cuda::NativeAttentionPhase::CountedTensorParallelPrefill; }
+        /** @return Whether the counted pre-sum consumes the native FP32 sparse output rather than a split stripe. */
+        bool originalPreSum() const noexcept
+        { return denseGrid && denseGrid->joinedIngress() == cuda::pre_attention::Ingress::Original; }
         bool publishesRaw() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
             phase == cuda::NativeAttentionPhase::FixedDecodePosition; }
     };
@@ -140,7 +143,8 @@ namespace
             if (ingress_)
             {
                 const bool counted = rows_.counted() && rows_.denseGrid && rows_.denseGrid->joinsIngress() &&
-                    ((decoded_ && attention_.access == CompressedAccess::Selected && indexer_) ||
+                    ((rows_.originalPreSum() && !decoded_) ||
+                     (decoded_ && attention_.access == CompressedAccess::Selected && indexer_) ||
                      (decoded_ && attention_.access == CompressedAccess::All && !indexer_) ||
                      (!decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None && !indexer_));
                 checkAttention(fused_ && !rows_.publishesRaw() && (counted || (!rows_.counted() && !decoded_)),
@@ -181,7 +185,8 @@ namespace
                 flops_ += fused_->estimatedFlops();
                 // The original arena allocation survives, but its internal BF16
                 // stripe is not an FP32 result and has no external consumer.
-                if (!ingress_ || rows_.counted()) std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
+                if (rows_.counted() && !rows_.originalPreSum())
+                    std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
             }
         }
 
@@ -327,7 +332,8 @@ namespace
             {
                 checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
                 if (ingress_) checkAttention(ingress_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 pre-sum ingress binding failed");
-                if (!ingress_ || rows_.counted()) binding.fusedWo = fused_->fusedCut(stream);
+                if (rows_.originalPreSum()) binding.originalWo = &fused_->preSumCut(stream);
+                else if (rows_.counted()) binding.fusedWo = fused_->fusedCut(stream);
             }
             if (rows_.denseGrid)
             {
@@ -383,7 +389,7 @@ namespace
                 exec.requirePreparedOutput(indexer_->scores->tensor);
                 exec.requirePreparedOutput(indexer_->selected.tensor);
             }
-            if (!fused_ || (ingress_ && !rows_.counted())) exec.requirePreparedOutput(attention_.output.tensor);
+            if (!fused_ || !rows_.counted() || rows_.originalPreSum()) exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
@@ -395,7 +401,7 @@ namespace
                 exec.publish(indexer_->scores->tensor);
                 exec.publish(indexer_->selected.tensor);
             }
-            if (!fused_ || (ingress_ && !rows_.counted())) exec.publish(attention_.output.tensor);
+            if (!fused_ || !rows_.counted() || rows_.originalPreSum()) exec.publish(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.publish(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.publish(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.publish(root);
@@ -417,7 +423,7 @@ namespace
             // dynamic-state retirement. Never hash program_ or its presence here.
             if (!rows_.counted())
                 h = admittedSpreadGeometry().captureIdentity(h, static_cast<unsigned>(admittedDecodeMode()));
-            if (rows_.decodeLayout == DecodeAttentionLayout::GeneralPreSum && workspace_)
+            if ((rows_.decodeLayout == DecodeAttentionLayout::GeneralPreSum || rows_.originalPreSum()) && workspace_)
             {
                 // The two pack leases can have different lengths and share
                 // their bases. Use the bound layout, not preparation state.
@@ -548,6 +554,7 @@ namespace
                 (void)ingress_->operands(stream);
                 (void)fused_->preSumCut(stream);
             }
+            else if (rows_.originalPreSum()) (void)fused_->preSumCut(stream);
             else if (fused_) (void)fused_->fusedCut(stream);
             for (const auto &v : leases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*v.lease, *v.source, device(), v.source->size_bytes());

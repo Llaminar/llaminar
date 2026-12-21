@@ -176,7 +176,8 @@ struct SparseFP32Publication
 /** @brief Participant-local sparse recurrence with a typed epilogue owner.
  * CTA-owned async work is retired before return. A caller that reuses the
  * operand bank across CTAs still owns the extra grid rendezvous. */
-template<bool NativeLive, class AttentionArgs, class Publication, bool ResidentWindow = false, bool Joined = false>
+template<bool NativeLive, class AttentionArgs, class Publication, bool ResidentWindow = false, bool Joined = false,
+    bool JoinedPacked = false, bool StagePackedQuery = false>
 __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publication publish)
 {
     constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
@@ -185,6 +186,8 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     static_assert(!Joined || ResidentWindow || predecoded);
     static_assert(!predecoded || NativeLive);
     static_assert(!ResidentWindow || (NativeLive && std::is_same_v<AttentionArgs, SparseAttentionArgs>));
+    static_assert(!JoinedPacked || (ResidentWindow && !Joined));
+    static_assert(!StagePackedQuery || JoinedPacked);
     constexpr bool strided = predecoded || ResidentWindow;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 900
     if constexpr (predecoded) { invalidDeviceState(); return; }
@@ -194,7 +197,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     // The decoded single-term operand fits in registers at the unchanged
     // two-CTA quote. Packed prefill/draft keep their original low-term bank.
     constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2 && !roundedQP;
-    constexpr bool sharedQTail = draftBlock || countedQTail;
+    constexpr bool sharedQTail = draftBlock || countedQTail || StagePackedQuery;
     // Avoid keeping launch coordinates live across the ingress and sparse phases.
     const auto launchBlock = [] {
         if constexpr (Joined) return Publication::block();
@@ -226,6 +229,12 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                 // beyond the final row return to the caller's cooperative join.
                 if (a.access != CompressedAccess::None || a.ratio || a.format.headDim != 512 ||
                     a.format.ropeDim != 64 || a.rope.ropeDim != 64) invalidDeviceState();
+                if (launchBlock() >= static_cast<unsigned>(live) * groups) return;
+            }
+            else if constexpr (JoinedPacked)
+            {
+                // The portable projection wave can be wider than the sparse
+                // wave. Its extra producers rejoin before raw retirement.
                 if (launchBlock() >= static_cast<unsigned>(live) * groups) return;
             }
             else if (launchStride() > static_cast<unsigned>(live) * groups) invalidDeviceState();
@@ -353,12 +362,22 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     // The original draft tail and the measured Hopper prefill tail are
     // bank-striped by lane. Each thread reads only what it stored, at its
     // original K-step/term position, so moving Q needs no additional join.
-    constexpr int firstTailStep = countedQTail ? 1 : kSteps / 2;
+    constexpr int firstTailStep = StagePackedQuery ? 0 : countedQTail ? 1 : kSteps / 2;
+    constexpr int firstTailTerm = StagePackedQuery ? 0 : kAttentionSplitTerms - 1;
+    const auto tailBase = [](int ks, int k) {
+        return (ks - firstTailStep + kSteps * (kAttentionSplitTerms - 1 - k)) * 4;
+    };
     std::uint32_t *tail = nullptr;
     if constexpr (JoinedWindow)
     {
         extern __shared__ __align__(16) std::uint8_t sparsePackedRecords[];
         tail = reinterpret_cast<WindowBank *>(sparsePackedRecords)->query;
+    }
+    else if constexpr (StagePackedQuery)
+    {
+        // The large shared-memory member keeps all three Q terms directly
+        // after the warp key rows. The CTA retires the slab before Wo-A.
+        tail = reinterpret_cast<std::uint32_t *>(keys + kWarps);
     }
     else if constexpr (sharedQTail)
     {
@@ -391,9 +410,9 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                     continue;
                 }
                 else if constexpr (sharedQTail)
-                    if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
+                    if (k >= firstTailTerm && ks >= firstTailStep)
                     {
-                        tail[((ks - firstTailStep) * 4 + i) * kThreads + launchThread()] = terms[k];
+                        tail[(tailBase(ks, k) + i) * kThreads + launchThread()] = terms[k];
                         continue;
                     }
                 qf[ks][k][i] = terms[k];
@@ -666,12 +685,12 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                     for (int k = 0; k < kAttentionSplitTerms; ++k)
                     {
                         if constexpr (sharedQTail)
-                            if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
+                            if (k >= firstTailTerm && ks >= firstTailStep)
                             {
                                 std::uint32_t fragment[4];
 #pragma unroll
                                 for (int i = 0; i < 4; ++i)
-                                    fragment[i] = tail[((ks - firstTailStep) * 4 + i) * kThreads + launchThread()];
+                                    fragment[i] = tail[(tailBase(ks, k) + i) * kThreads + launchThread()];
                                 mmaBF16(s[nt], fragment, b0, b1);
                                 continue;
                             }

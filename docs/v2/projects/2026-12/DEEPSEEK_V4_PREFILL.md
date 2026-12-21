@@ -7,8 +7,8 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
 at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers and passed GPU checks. Compact210 through Fold215 have only
-offline checks. No matched timing after Join188.
+window layers and passed GPU checks. Later candidates are offline only.
+No matched timing after Join188.
 
 ## Historical vLLM comparison
 
@@ -149,15 +149,20 @@ has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
   uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
   Wo maps bound each group to physical rows, not an M64-rounded allocation.
 
-Fold215: peers publish live GPU slots. The root assigns tiles by GPU slot ordinal;
-CPU-only chunks use protocol CTAs. After tickets and participant-ordered reduction,
+Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
+partial. It shares K32 scratch across projections and reads compact keys directly.
+SM80 stages all three Q terms after the key rows; SM86/89/121 keep Q in registers.
+`PortablePreSumReplay` compares the two grids against separate CUDA components
+and checks submitted dimensions. Not run. This does not change H100 arithmetic.
+Release SM80/86/89/90/121: 247/241/241/255/254 registers per thread, no spills,
+≤911,616 B text against a 917,504 B limit. The large code footprint and single
+resident CTA per SM are risks, not evidence of speed.
+
+Fold215: peers send live GPU slots. After tickets and participant-ordered reduction,
 the next HC write weights GPU slots, folds with preweighted CPU slots, broadcasts
-and adds the shared sum. The
-separate head grid performs this last write for every live row before selection,
-mixing and normalization. No query copy. CUDA replays **not run**: separate grid
-probes check submission shapes; full graphs check bytes, epochs and dirty tails.
-Eight linked SM90a pre-sums: 127–128 registers/thread, ≤560,128 B text, zero
-stack/local. The peer payload uses 39 registers, the return grid 73.
+and adds the shared sum. The head grid owns the last write before selection.
+CPU-only chunks use protocol CTAs. Eight linked SM90a pre-sums: 127–128 registers,
+≤560,128 B text, zero stack/local.
 
 Before the Down change, instrumentation recorded 43 ordered ingress/post pairs per GPU
 per chunk and decode step: 301 on TP2, 1,978 per mixed run. These counted owners, **not**
@@ -178,13 +183,12 @@ rank with peer push, 645,120 without. Extra work earns no roofline credit.
 
 ## Ordered FFN HC mixer delivery
 
-On original-weight owners, `hc_ffn_fn` (K = 16,384, N = 24) keeps the FP32 arithmetic of `originalBlockDot`: 256 ascending-K chains, one FFMA.FTZ per term from +0, then the original
-128/64/32 pairing, shuffle tree. `CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major:
-thread t holds chain t of every cell of a row pass in registers, and the tree folds 24 cells per round through
-the 24 KiB `ResidentProjectionScratch` member. Exact, inline and paired-shared posts (255 registers) use 4-row
-passes with lookahead 2 (8-row passes spill); shared-FP8 and grouped BF16 posts use 8 rows, lookahead 1. The exact
-owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per step to 160 (64 FFMA), zero spills.
-Floating-tile replay passed on H100. This path is not used by the compensated mixer.
+`CUDAResidentPositionMajorFloatingTile.cuh` keeps `hc_ffn_fn` (K16384, N24) in 256
+ascending-K FFMA.FTZ chains with the original 128/64/32 reduction and shuffle tree.
+Exact, inline and paired-shared posts use four-row passes with lookahead two; shared-FP8
+and grouped BF16 posts use eight rows, lookahead one. The exact mixer loop dropped
+from 376 to 160 instructions per step, zero spills. Floating-tile replay passed on H100.
+This path is not used by the compensated mixer.
 
 ## Routed MXFP4 power-of-two fold
 
@@ -207,7 +211,7 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- Mixed root weighting still runs separately. Fuse it, account for the head grid,
+- Join remaining Hopper layouts. Verify mixed weighting, account for the head grid,
   count launches and time both phases on both topologies.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).

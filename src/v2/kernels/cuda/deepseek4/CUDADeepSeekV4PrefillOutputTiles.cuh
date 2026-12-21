@@ -177,8 +177,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param scratch CTA-exclusive scratch through the final output tile.
      * @param grid Parent cooperative group; joins order the FP32/K32 publications.
      */
-    template<tiles::ResidentBK64TileDomain Domain>
-    __device__ __forceinline__ void publishPrefillAttentionProjection(const PrefillProjectionTiles &a, unsigned rows,
+    __device__ __forceinline__ void publishPrefillLowRank(const PrefillProjectionTiles &a, unsigned rows,
         PrefillOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(cuda_detail::kThreads == wave::kResidentProjectionThreads);
@@ -222,6 +221,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // All low-rank rows are materialized (in FP32) before the resident wave
         // reuses the CTA scratch and touches the shared dense activation bank.
         grid.sync();
+    }
+
+    /** @brief Publish Wo-A and its dependent Wo-B when there is no shared dense wave loop. */
+    template<tiles::ResidentBK64TileDomain Domain>
+    __device__ __forceinline__ void publishPrefillAttentionProjection(const PrefillProjectionTiles &a, unsigned rows,
+        PrefillOutputScratch &scratch, cooperative_groups::grid_group grid)
+    {
+        publishPrefillLowRank(a, rows, scratch, grid);
         if (a.fullReader == PrefillOutputFullReader::CountedFixedKDouble)
         {
             const auto &w = a.output.projections[0];

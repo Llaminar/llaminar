@@ -44,6 +44,17 @@ namespace
         setAttentionWork(postNode, post::countedPostBlocks(a.postArgs, rows, a.postResident));
     }
 
+    /** @brief The original counted pre-sum and post each use their own live peak
+     * and loaded occupancy. Both reads precede any writes to the shared banks. */
+    __global__ void selectPortablePrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
+        const __grid_constant__ DensePrefillGridImage a)
+    {
+        const unsigned rows = a.attention.rows.activeRows();
+        setAttentionWork(pre, portablePreSumBlocks(a.ingress, a.attention, a.shortlist,
+            a.projection.projection, a.ingressResident));
+        setAttentionWork(postNode, rows ? post::countedPostBlocks(a.postArgs, rows, a.postResident) : 0u);
+    }
+
     __global__ void selectDensePrefillWindowLayer(cudaGraphDeviceNode_t ingress, cudaGraphDeviceNode_t sparse,
         cudaGraphDeviceNode_t projection, cudaGraphDeviceNode_t post, const __grid_constant__ DensePrefillGridImage a)
     {
@@ -178,7 +189,7 @@ struct DenseTPPrefillGridControl::Impl
     /** @return Whether a single cooperative body owns ingress through Wo. */
     static constexpr bool joined(WoCut cut, bool indexed) noexcept
     {
-        return joinedWindow(cut) || cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedDecoded ||
+        return joinedWindow(cut) || cut == WoCut::JoinedOriginal || cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedDecoded ||
             cut == WoCut::JoinedInteriorDecoded || cut == WoCut::JoinedIndexed || cut == WoCut::JoinedStriped ||
             (!indexed && cut == WoCut::FusedTransposed);
     }
@@ -217,7 +228,7 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
     if (!device.is_cuda() || !rows.countOwner() || !positions)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
     impl_->family = family;
-    const bool exact = wo == WoCut::JoinedExactWindow || wo == WoCut::JoinedExactDecoded;
+    const bool exact = wo == WoCut::JoinedExactWindow || wo == WoCut::JoinedExactDecoded || wo == WoCut::JoinedOriginal;
     if ((Impl::joinedWindow(wo) && selected) ||
         ((wo == WoCut::JoinedIndexed || wo == WoCut::JoinedStriped) && !selected) ||
         (joinsIngress() && selected && !exact && image != IndexQueryImage::SwizzledE4M3) ||
@@ -235,6 +246,7 @@ std::optional<pre_attention::Ingress> DenseTPPrefillGridControl::joinedIngress()
 {
     using Contract = pre_attention::Ingress;
     if (!joinsIngress()) return std::nullopt;
+    if (impl_->wo == WoCut::JoinedOriginal) return Contract::Original;
     if (impl_->family == CountedRoutedArithmetic::ExactQ8) return Contract::Exact;
     return impl_->wo == WoCut::JoinedDecoded || impl_->wo == WoCut::JoinedTerminalWindow
         ? Contract::GroupedTerminal : Contract::GroupedInterior;
@@ -263,6 +275,8 @@ DenseTPPrefillGridControl::~DenseTPPrefillGridControl() = default;
 void DenseTPPrefillGridControl::bind(const PrefillIngressProgram &p, void *stream, std::uint64_t generation)
 {
     if (!p.impl_ || p.impl_->native.device() != impl_->device || p.impl_->native.generation() != generation ||
+        (impl_->wo == WoCut::JoinedOriginal && (p.impl_->arguments.member != ingress::IngressMember::Original ||
+            p.impl_->arguments.query.fixedKDouble || p.impl_->arguments.mix.fixedKDouble || p.impl_->arguments.normalized.fixedKDouble)) ||
         p.impl_->arguments.queryFinish.positions != impl_->positions ||
         p.impl_->arguments.indexerArithmetic != indexerArithmetic() ||
         p.impl_->arguments.fusedSparseQuery != (sparseImage() == SparseQueryImage::TransposedBF16) ||
@@ -280,7 +294,8 @@ void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stre
         p.impl_->queryImage != queryImage() || p.impl_->sparseImage != sparseImage() ||
         !p.impl_->countedSparse || p.impl_->countedSparse->device() != impl_->device ||
         p.impl_->joined != joinedIngress() ||
-        p.impl_->fusedWo.has_value() != fusesProjection() ||
+        p.impl_->originalWo.has_value() != (impl_->wo == WoCut::JoinedOriginal) ||
+        p.impl_->fusedWo.has_value() != (fusesProjection() && impl_->wo != WoCut::JoinedOriginal) ||
         p.impl_->indexed.has_value() != impl_->selected || p.impl_->exchange.has_value() != exchangesShortlist() ||
         p.impl_->cooperative.has_value() != (impl_->selected && !joinsIngress()) ||
         (p.impl_->cooperative && p.impl_->cooperative->device() != impl_->device) ||
@@ -312,7 +327,7 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
     {
         using Contract = pre_attention::Ingress;
         if (a.prefix.attentionBlock16 != (*joined == Contract::GroupedInterior) ||
-            (a.prefix.hcTrunk == post::PrefillHCTrunk::FP32) != (*joined == Contract::Exact))
+            (a.prefix.hcTrunk == post::PrefillHCTrunk::FP32) != (*joined == Contract::Exact || *joined == Contract::Original))
             throw std::invalid_argument("DeepSeek-V4 joined post requires matching residual and attention sum formats");
     }
     const bool mapped = a.ownership.ownership == ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::MappedIntermediateShard;
@@ -363,6 +378,36 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     const auto native = static_cast<cudaStream_t>(stream);
     const auto roles = p.group->roles;
     cudaError_t status = cudaErrorInvalidValue;
+    if (p.wo == WoCut::JoinedOriginal && role != Role::Post)
+    {
+        const auto &a = p.ingress->arguments;
+        const auto &s = p.attention->attention;
+        const auto &admission = *p.attention->countedSparse;
+        const auto *index = p.selected ? &p.attention->indexed->indexer : nullptr;
+        constexpr auto weights = static_cast<unsigned>(ingress::NormalizedRole::IndexWeight);
+        if (role != Role::Attention || roles != 2u || a.bf16Trunk || a.fusedSparseQuery ||
+            a.queryOwner != ingress::QueryFinishOwner::CountedWarp || a.rawFinish.data != s.chunkKV ||
+            a.rawFinish.positions != s.positions || a.queryFinish.heads != s.heads || a.queryFinish.headDim != s.format.headDim ||
+            a.query.count != (index ? 2u : 1u) || a.compressedAttention.pool.pool != s.pool ||
+            (s.pool && a.compressedAttention.pool.geometry.ratio != s.ratio) ||
+            (index ? a.compressedIndexer.pool.pool != index->pool || a.normalized.count <= weights ||
+                a.normalized.projections[weights].output != index->weights || a.indexFinish.positions != index->positions ||
+                a.indexFinish.heads != index->heads || a.indexFinish.headDim != index->format.headDim :
+                a.compressedIndexer.pool.pool != nullptr))
+            throw std::invalid_argument("DeepSeek-V4 portable pre-sum requires the original projection and compact state publishers");
+        DensePrefillGridImage image{a, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
+            {a.rows, *p.attention->originalWo, p.attention->raw}, p.post->program.args,
+            admission.maximumGrid(), 0u, 0u, p.post->program.admission.maximumGrid()};
+        cudaGraphDeviceNode_t handles[2]{};
+        void *selectArgs[]{&handles[0], &handles[1], &image};
+        const cudaKernelNodeParams control{.func = reinterpret_cast<void *>(selectPortablePrefillLayer),
+            .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = selectArgs};
+        auto sparse = s;
+        void *args[]{&image.ingress, &sparse, &image.shortlist, &image.projection.raw, &image.projection.projection};
+        const auto work = denseCooperativeWork(admission, args);
+        status = appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, std::size(selectArgs), {&work, 1});
+    }
+    else
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
     if (joinsIngress() && role != Role::Post)
     {

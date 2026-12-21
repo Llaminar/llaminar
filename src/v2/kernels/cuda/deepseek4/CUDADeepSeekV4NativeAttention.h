@@ -47,6 +47,7 @@ namespace llaminar2::deepseek4::cuda
         PrefillDecodedKVLayout layout;
     };
 
+    struct AttentionOutputPartialBinding;
     /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
     struct NativeAttentionBinding
     {
@@ -63,6 +64,7 @@ namespace llaminar2::deepseek4::cuda
         SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
         std::optional<pre_attention::Ingress> joinedIngress; ///< Original dense roster owns the trunk and partial precision.
         std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
+        const AttentionOutputPartialBinding *originalWo = nullptr; ///< Cold borrow only; prepared tiles retain the original arena operands.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread };
@@ -86,7 +88,6 @@ namespace llaminar2::deepseek4::cuda
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */
     struct DecodeIngressBinding;
-    struct AttentionOutputPartialBinding;
     class NativeAttentionProgram final
     {
     public:

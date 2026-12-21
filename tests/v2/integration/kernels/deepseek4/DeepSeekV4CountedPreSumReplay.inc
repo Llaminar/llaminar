@@ -521,46 +521,13 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     grid.record(Role::Post, stream_, generation);
     ASSERT_TRUE(witness.endCapture());
     DeviceBuffer<unsigned> submitted(12);
-    unsigned selectors = 0, pres = 0, posts = 0;
-    const auto observe = [&](auto &&self, cudaGraph_t graph) -> void {
-        std::size_t n = 0;
-        CUDA_OK(cudaGraphGetNodes(graph, nullptr, &n));
-        std::vector<cudaGraphNode_t> nodes(n);
-        CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &n));
-        for (auto node : nodes)
-        {
-            cudaGraphNodeType type{};
-            CUDA_OK(cudaGraphNodeGetType(node, &type));
-            if (type == cudaGraphNodeTypeGraph)
-            {
-                cudaGraph_t child{};
-                CUDA_OK(cudaGraphChildGraphNodeGetGraph(node, &child));
-                self(self, child);
-            }
-            if (type != cudaGraphNodeTypeKernel) continue;
-            cudaKernelNodeParams params{};
-            CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
-            const char *entryName = nullptr;
-            CUDA_OK(cudaFuncGetName(&entryName, params.func));
-            const std::string_view name(entryName);
-            if (name.contains(exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer")) { ++selectors; continue; }
-            const bool pre = name.contains(csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention");
-            const bool postEntry = exact ? (name.contains("nativePrefillPairedSharedPostAttentionKernel") ||
+    ASSERT_NO_FATAL_FAILURE(backend::test_detail::installPreSumWitness(witness.graph(), submitted.data,
+        exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
+        csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention",
+        [exact](std::string_view name) {
+            return exact ? (name.contains("nativePrefillPairedSharedPostAttentionKernel") ||
                 name.contains("nativePrefillInlinePostAttentionKernel")) : name.contains("groupedBF16SharedFP8Post");
-            ASSERT_TRUE(pre || postEntry) << name;
-            if (pre) ++pres; else ++posts;
-            auto *slot = submitted.data + (pre ? 0 : 6);
-            void *argsForProbe[]{&slot};
-            params.func = backend::test_detail::submittedGridProbeEntry();
-            params.sharedMemBytes = 0;
-            params.kernelParams = argsForProbe;
-            CUDA_OK(cudaGraphKernelNodeSetParams(node, &params));
-        }
-    };
-    ASSERT_NO_FATAL_FAILURE(observe(observe, witness.graph()));
-    ASSERT_EQ(selectors, 1u);
-    ASSERT_EQ(pres, 1u);
-    ASSERT_EQ(posts, 1u);
+        }));
     ASSERT_TRUE(witness.instantiate());
     for (int count : {capacity, 1, 0, std::min(7, capacity), capacity})
     {

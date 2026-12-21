@@ -40,7 +40,8 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     constexpr int groups = 2, hc = 4, mixWidth = (2 + hc) * hc;
     const int width = mxShape ? mxShape->hidden : routerExperts ? 288 : 256;
     const int intermediate = mxShape ? mxShape->intermediate : scheduleOnly ? 256 : 1024;
-    const int rank = scheduleOnly ? 17 : 129, groupWidth = scheduleOnly ? 256 : 768;
+    const bool portable = mode == PackedPostReplay::PortablePreSum;
+    const int rank = portable ? width / groups : scheduleOnly ? 17 : 129, groupWidth = scheduleOnly ? 256 : 768;
     const int experts = routerExperts ? routerExperts : hashedRoutes ? 4 : 3;
     const int topK = std::min(experts, 2), slots = capacity * topK;
     const auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
@@ -55,6 +56,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
+    if (portable && hopper) GTEST_SKIP() << "SM90 owns the split arithmetic replays";
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     const auto span = []<class T>(DeviceBuffer<T> &b) { return std::span<T>{b.data, b.count}; };
@@ -502,6 +504,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         ASSERT_TRUE(suffixGraph.instantiate());
         EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
 
+#include "DeepSeekV4PortablePreSumReplay.inc"
 #include "DeepSeekV4JoinedPrefillGridReplay.inc"
 
         if (mode == PackedPostReplay::JoinedGrid) return;
@@ -975,6 +978,11 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
 }
 
 /** @test A single packed expert binding witnesses the four-role joined TP grid. */
+TEST_F(DeepSeekV4CUDAKernels, PortablePreSumReplay)
+{
+    replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::PortablePreSum);
+}
+
 TEST_F(DeepSeekV4CUDAKernels, JoinedPrefillGridReplay)
 {
     replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::JoinedGrid);

@@ -158,7 +158,7 @@ protected:
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
     void replayHeadIngress(HeadReplay transport);
-    enum class PackedPostReplay { Arithmetic, JoinedGrid };
+    enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
@@ -917,6 +917,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillIngressReplay.inc"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "DeepSeekV4NativeAttentionReplay.inc"
+#include "DeepSeekV4PreSumGridWitness.h"
 #include "DeepSeekV4HeadIngressReplay.inc"
 #include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"

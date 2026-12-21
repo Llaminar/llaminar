@@ -101,15 +101,17 @@ namespace
         return peak < resident ? static_cast<unsigned>(peak) : resident;
     }
 
-    /** @brief Resident row-group × key-range scoring and original ordered radix selection. */
-    __global__ __launch_bounds__(counted_indexer::kCompileThreads, 1) void competitiveShortlistKernel(
-        const __grid_constant__ CompetitiveShortlist s, unsigned resident)
+    /** @brief Resident row-group × key-range scoring and original ordered radix selection.
+     * A joined projection can have more work than a score pass. Its caller
+     * owns both grid sizing and the final barrier before sparse consumption. */
+    template<bool Joined>
+    __device__ __forceinline__ void publishCompetitiveShortlist(const CompetitiveShortlist &s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(backend::liveRows(s.indexer.extent));
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
         const auto pass = countedScorePass(s, start, rows);
-        if (blockDim.x != s.tile.threads() || gridDim.x != countedScoreBlocks(s, start, rows, pass, resident))
+        if (blockDim.x != s.tile.threads() || (!Joined && gridDim.x != countedScoreBlocks(s, start, rows, pass, resident)))
             backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         extern __shared__ __align__(16) std::uint8_t scoreShared[];
@@ -125,8 +127,12 @@ namespace
                 const auto row = range.group * s.tile.rows;
                 const auto owners = counted_indexer::scoreRowsForGroup(base, span.skipped + row,
                     min(s.tile.rows, span.rows - row));
-                counted_indexer::scoreRows(s.indexer, s.tile, start, owners, pass.pitch,
-                    range.firstTile, range.pastTile, scoreShared);
+                if constexpr (Joined)
+                    counted_indexer::scoreRowsGeneral(s.indexer, s.tile, start, owners, pass.pitch,
+                        range.firstTile, range.pastTile, scoreShared);
+                else
+                    counted_indexer::scoreRows(s.indexer, s.tile, start, owners, pass.pitch,
+                        range.firstTile, range.pastTile, scoreShared);
             }
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
@@ -146,7 +152,7 @@ namespace
                 }
             };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-            if (counted_indexer::usesFixedScoreLayout(s.indexer, s.tile))
+            if (!Joined && counted_indexer::usesFixedScoreLayout(s.indexer, s.tile))
                 select.template operator()<counted_indexer::kMaxThreads>();
             else
 #endif
@@ -154,6 +160,13 @@ namespace
             base += count;
             if (base < rows && span.rows) grid.sync(); // Last readers release reusable score storage.
         }
+    }
+
+    /** @brief Independent counted scorer for a standalone attention program. */
+    __global__ __launch_bounds__(counted_indexer::kCompileThreads, 1) void competitiveShortlistKernel(
+        const __grid_constant__ CompetitiveShortlist s, unsigned resident)
+    {
+        publishCompetitiveShortlist<false>(s, resident);
     }
 
     /** @brief Pack just the suffix that survives in the original raw window, after all readers. */
@@ -354,6 +367,7 @@ namespace
 } // namespace llaminar2::deepseek4::cuda
 #include "CUDADeepSeekV4DecodePreSum.inc"
 #include "CUDADeepSeekV4GeneralPreSum.inc"
+#include "CUDADeepSeekV4PortablePreSum.inc"
 namespace llaminar2::deepseek4::cuda {
 struct NativeAttentionProgram::PreSumCut {
     const DecodeIngressBinding &ingress;
@@ -379,6 +393,7 @@ struct NativeAttentionProgram::Impl
         split_output::Descriptors maps;
     };
     std::optional<FusedWo> fusedWo;
+    std::optional<post_attention::PrefillProjectionTiles> originalWo;
     std::uint64_t generation;
     NativeAttentionPhase phase;
     IndexQueryImage queryImage = IndexQueryImage::FloatHeads;
@@ -500,6 +515,11 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
     p.joined = b.joinedIngress;
+    const bool original = p.joined == pre_attention::Ingress::Original;
+    if (original != (b.originalWo != nullptr) || (original && (b.fusedWo || predecode || transposed ||
+        b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || b.indexerArithmetic != IndexerArithmetic::Exact ||
+        b.queryImage != IndexQueryImage::FloatHeads)))
+        throw std::invalid_argument("DeepSeek-V4 original counted pre-sum requires a portable TP projection and compact keys");
     const bool exact = p.joined == pre_attention::Ingress::Exact;
     const bool packedSum = p.joined == pre_attention::Ingress::GroupedInterior;
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
@@ -511,7 +531,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             (transposed || decoded) && b.queryImage == IndexQueryImage::SwizzledE4M3 &&
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
     if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
-        (p.joined && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
+        (p.joined && !original && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
             a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
     if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
@@ -541,7 +561,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             std::size_t(m) * out.full.columns * sizeof(float));
     }
 #endif
-    if (prefill)
+    if (prefill && !original)
     {
 #if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE)
         if (predecode)
@@ -663,7 +683,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                     throw std::invalid_argument("DeepSeek-V4 peer prefix lost its communicator or exact rank-major banks");
             }
         }
-        else if (prefill)
+        else if (prefill && !original)
         {
             if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 counted indexer requires cold shared-memory admission");
             const auto check = [](cudaError_t status, const char *operation) {
@@ -709,6 +729,18 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             p.cooperative.emplace(Native::prepare(device, entry, p.indexed->tile.threads(), bytes, generation,
                 NativeResidentLaunchPolicy::Cooperative, reserve));
         }
+    }
+    if (original)
+    {
+        const auto &output = *b.originalWo;
+        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->kv != raw.kv ||
+            output.raw->window != raw.window || output.raw->positions != raw.positions ||
+            output.raw->format.headDim != raw.format.headDim || output.raw->format.ropeDim != raw.format.ropeDim ||
+            !output.splitPlanes.empty() || output.lowRank.input != a.output ||
+            std::int64_t(output.lowRank.groups) * output.lowRank.groupWidth != std::int64_t(a.heads) * a.format.headDim)
+            throw std::invalid_argument("DeepSeek-V4 portable pre-sum lost its raw or attention-to-Wo edge");
+        p.originalWo.emplace(post_attention::preparePrefillProjectionTiles(device, b.rows, output));
+        p.countedSparse.emplace(preparePortablePreSum(device, a, p.indexed, generation, reserve));
     }
     if (!prefill)
     {

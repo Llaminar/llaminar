@@ -1275,11 +1275,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
     using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
-    const bool splitWo = tp && prefill_rows && !workspace_declaration &&
-        deepseek4::kDeepSeekV4HopperSplitCompiled &&
+    const bool countedTP = tp && prefill_rows && !workspace_declaration && device.is_cuda();
+    const bool splitIngress = countedTP && deepseek4::deepSeekV4SplitIngressSelected(
+        deepseek4::PrefillQueryArithmetic::CountedDenseTensorParallel,
+        cudaHardwareMetadata().at(device.ordinal).sm_major, cudaHardwareMetadata().at(device.ordinal).sm_minor);
+    const bool splitWo = splitIngress &&
         deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
-        (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) && device.is_cuda() &&
-        cudaHardwareMetadata().at(device.ordinal).sm_major == 9 && cudaHardwareMetadata().at(device.ordinal).sm_minor == 0 &&
+        (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) &&
         w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
         deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
                                       deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
@@ -1318,6 +1320,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16;
         const auto cut = [&] {
             using Cut = GridControl::WoCut;
+            // Original arithmetic is selected by the same hardware policy as
+            // the projection binder, never by failure to admit a split image.
+            if (countedTP && !splitIngress) return Cut::JoinedOriginal;
             if (exact) return policy.ratio ? Cut::JoinedExactDecoded : Cut::JoinedExactWindow;
             if (groupedFloat)
             {
