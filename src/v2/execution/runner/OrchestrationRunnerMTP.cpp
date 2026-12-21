@@ -1879,6 +1879,17 @@ namespace llaminar2
                                 active_sampling_params_);
                         }
                     }
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t coordinated_first =
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? first_token
+                                : 0;
+                        mpi_ctx_->broadcast_int32(
+                            &coordinated_first, 1, mpi_coordinated_root_rank_);
+                        first_token = coordinated_first;
+                    }
                     PerfStatsCollector::addCounter("mtp", "first_token_stochastic_samples", 1.0, "decode");
                 }
             }
@@ -3341,6 +3352,25 @@ namespace llaminar2
                 }
                 PerfStatsCollector::addCounter("mtp", "mtp_token_device_samples", 1.0, "decode");
             }
+            const bool coordinate_cpu_mtp_mpi_scalars =
+                !runner_->primaryDeviceId().is_gpu() &&
+                mtpRankRequiresModelCollectives(mtpRankParticipation());
+            if (coordinate_cpu_mtp_mpi_scalars)
+            {
+                // Coordinate root-sampled draft token and logit-margin
+                // confidence across CPU MPI ranks so every rank executes the
+                // exact same sidecar chain and per-hop stopping depth.
+                int32_t hop_payload[2] = {
+                    mpi_ctx_->rank() == mpi_coordinated_root_rank_ ? mtp_token : 0,
+                    mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                        ? mtp2::floatToWord(last_host_draft_confidence_q)
+                        : 0,
+                };
+                mpi_ctx_->broadcast_int32(
+                    hop_payload, 2, mpi_coordinated_root_rank_);
+                mtp_token = hop_payload[0];
+                last_host_draft_confidence_q = mtp2::wordToFloat(hop_payload[1]);
+            }
             draft_tokens.push_back(mtp_token);
             if ((stochastic_verify || use_sampling_penalties) &&
                 mtp_token != kDeferredMTPDraftTokenShadow)
@@ -3352,8 +3382,18 @@ namespace llaminar2
             PerfStatsCollector::addCounter("mtp", "draft_steps", 1.0, "decode");
             if (cpu_mtp2_capture_confidence)
             {
-                const bool should_continue = mtp_depth_controller_->afterDraftHop(
+                bool should_continue = mtp_depth_controller_->afterDraftHop(
                     draft_idx, last_host_draft_confidence_q);
+                if (cpu_mtp2_per_hop_stopping && coordinate_cpu_mtp_mpi_scalars)
+                {
+                    int32_t cont_flag =
+                        mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                            ? (should_continue ? 1 : 0)
+                            : 0;
+                    mpi_ctx_->broadcast_int32(
+                        &cont_flag, 1, mpi_coordinated_root_rank_);
+                    should_continue = (cont_flag != 0);
+                }
                 if (cpu_mtp2_per_hop_stopping && !should_continue)
                     break;
             }
@@ -4048,6 +4088,22 @@ namespace llaminar2
                             std::string("All-position stochastic MTP verifier row failed: ") +
                             row_result.error);
                     }
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t ver_payload[2] = {
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? (row_result.accepted ? 1 : 0)
+                                : 0,
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? row_result.token
+                                : 0,
+                        };
+                        mpi_ctx_->broadcast_int32(
+                            ver_payload, 2, mpi_coordinated_root_rank_);
+                        row_result.accepted = (ver_payload[0] != 0);
+                        row_result.token = ver_payload[1];
+                    }
 
                     ++mtp_stats_.stochastic_accept_tests;
                     PerfStatsCollector::addCounterWithSequence(
@@ -4156,13 +4212,24 @@ namespace llaminar2
                         return fail_after_checkpoint(
                             "All-position stochastic MTP bonus distribution build failed");
                     }
-                    const int32_t ready_token =
+                    int32_t ready_token =
                         sampleMTPDistributionWithThreshold(
                             host_target_distribution,
                             sample_threshold_for_position(
                                 sampler_,
                                 transaction_base_cached_tokens +
                                     static_cast<int>(draft_tokens.size())));
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t coordinated_bonus =
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? ready_token
+                                : 0;
+                        mpi_ctx_->broadcast_int32(
+                            &coordinated_bonus, 1, mpi_coordinated_root_rank_);
+                        ready_token = coordinated_bonus;
+                    }
                     if (ready_token < 0)
                     {
                         return fail_after_checkpoint(

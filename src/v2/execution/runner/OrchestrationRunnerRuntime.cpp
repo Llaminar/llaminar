@@ -8,6 +8,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include <chrono>
+#include <random>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1588,20 +1589,33 @@ namespace llaminar2
         if (runner_)
             requireSupportedMTPSamplingRequest(runner_->primaryDeviceId(), activeMTPRequestConfig(), params);
 
+        SamplingParams effective = params;
         // Broadcast to worker ranks
         if (mpi_coordinated_mode_ && mpi_ctx_ &&
             mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
             mpi_ctx_->world_size() > 1)
         {
+            // Unseeded stochastic requests (seed == 0, temperature > 0) must
+            // resolve fresh per-request entropy ONCE on root so every MPI rank
+            // installs the identical non-zero seed instead of independently
+            // seeding Sampler(0) from std::random_device and diverging on draft
+            // tokens / per-hop stopping depths. Keep the resolved seed within
+            // 23-bit exact float range so params_buf[3] is lossless.
+            if (!effective.is_greedy() && effective.seed == 0)
+            {
+                std::random_device rd;
+                const uint32_t resolved = 1u + (static_cast<uint32_t>(rd()) & 0x7FFFFFu);
+                effective.seed = static_cast<uint64_t>(resolved);
+            }
             broadcastCommand(MPICommand::SET_SAMPLING);
             float params_buf[7] = {
-                params.temperature,
-                params.top_p,
-                static_cast<float>(params.top_k),
-                static_cast<float>(params.seed),
-                params.presence_penalty,
-                params.frequency_penalty,
-                params.repetition_penalty};
+                effective.temperature,
+                effective.top_p,
+                static_cast<float>(effective.top_k),
+                static_cast<float>(effective.seed),
+                effective.presence_penalty,
+                effective.frequency_penalty,
+                effective.repetition_penalty};
             mpi_ctx_->broadcast(
                 params_buf, 7, mpi_coordinated_root_rank_);
         }
@@ -1609,18 +1623,18 @@ namespace llaminar2
         // Depth observations belong to one sampling law. A long-lived service
         // may alternate stochastic and argmax requests over the same retained
         // graph family; the new specialization must not reuse the old controller.
-        if (active_sampling_params_.is_greedy() != params.is_greedy())
+        if (active_sampling_params_.is_greedy() != effective.is_greedy())
             mtp_depth_controller_.reset();
-        active_sampling_params_ = params;
+        active_sampling_params_ = effective;
         generation_request_seeds_.reset();
         // Reset token history and deterministic RNG for a new conversation/request.
-        sampler_ = Sampler(params.seed);
+        sampler_ = Sampler(effective.seed);
         if (runner_ &&
             !runner_->configureMTPRequestPenaltyPolicy(
                 MTPRequestPenaltyPolicy{
-                    .presence_penalty = params.presence_penalty,
-                    .frequency_penalty = params.frequency_penalty,
-                    .repetition_penalty = params.repetition_penalty,
+                    .presence_penalty = effective.presence_penalty,
+                    .frequency_penalty = effective.frequency_penalty,
+                    .repetition_penalty = effective.repetition_penalty,
                 }))
         {
             throw std::runtime_error(

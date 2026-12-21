@@ -28738,7 +28738,7 @@ add_v2_test(V2_Unit_MPICoordinatedMode
 )
 add_v2_test(V2_Integration_MPIRepetitionPolicy
     COMMAND $<TARGET_FILE:v2_unit_mpi_coordinated_mode>
-        --gtest_filter=Test__MPICoordinatedMode.SetSamplingParamsBroadcastsCommandAndParams:Test__MPICoordinatedMode.WorkerLoopDispatchesSetSampling
+        --gtest_filter=Test__MPICoordinatedMode.SetSamplingParamsBroadcastsCommandAndParams:Test__MPICoordinatedMode.SetSamplingResolvesUnseededStochasticEntropyOnceOnRoot:Test__MPICoordinatedMode.WorkerLoopDispatchesSetSampling
     LABELS "V2;Integration;ProductionTestPreflight;MPI;Sampling;Repetition;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30
 )
