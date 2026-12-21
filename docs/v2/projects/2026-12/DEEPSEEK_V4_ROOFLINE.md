@@ -1,4 +1,4 @@
-# DeepSeek-V4 CUDA performance targets — Dec 20
+# DeepSeek-V4 CUDA performance targets — Dec 21
 
 Two H100 NVLs, local TP2, `UD-Q8_K_XL`, text only, 1,048,576 positions, no MTP.
 The [prefill](DEEPSEEK_V4_PREFILL.md) and [ordinary decode](DEEPSEEK_V4_DECODE.md)
@@ -6,19 +6,43 @@ targets are independent. For each phase divide the useful resource time by the m
 exclusive Release wall time. Neither phase is at 90%. The tensor and HBM rates behind
 these bounds are burst rates; see [held for 15–30 s](#the-same-resources-held-for-1530-s).
 
-| Phase | Useful time | 90% requires | Pairs1601 | Fraction |
+| Phase | Useful time | 90% requires | Merge186 | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,988.989 ms | 21.81% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.64249 ms/step | 23.28% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,990.047 ms | 21.80% |
+| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.64184 ms/step | 23.28% |
 
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
 
+## Graph integration check
+
+`48bd0e14a` integrates #123. DeepSeek now owns its activation schema and composes
+`ParticipantGraphCore` and `MoERoutedFFNService`. Mapped execution exports the actual
+local fragments, shared partial, ordered return, combine and sum producers. Admission
+uses the same model roots. Only exact HC controls bypass packing: treating every
+`hc_attn_*` and `hc_ffn_*` as a control lost 86 learned GEMMs and failed admission.
+The corrected Release loaded 555 GEMM weights and 687 direct bindings per card.
+
+- 25 device-free checks and four guarded Hopper replays passed. The joined-grid replay
+  checks launch control, not joined attention arithmetic. Across the two Release cores,
+  300 selected SM90a text sections matched, including relocation targets and resources
+  after normalizing TU names. The complete cubin containers differ.
+- 2×CUDA: all 104 FP32 vocabulary rows including resets matched TC8 byte-for-byte.
+  Prefill reported 316 compute nodes and the decode WHILE transaction 188 nodes.
+- 2×CUDA + 2×CPU, 192/64 expert placement, 33,024 context: 38 static observer rows
+  including resets matched TC8 exactly. Dynamic placement reproduced 32K → 307 twice,
+  retiring 101 promotions and 101 demotions in 17 waves (1,212 physical pieces,
+  2,700,607,488 bytes). Largest retained parents: 1,010 prefill / 536 decode native
+  nodes. These are graph counts, not execution counts or proof of net migration savings.
+
+Release core `1d1c71db5294ab48`, section comparison `3dddcb2efd2c00c6`, TP2 proof
+`4741ff7df1afffd4`, mixed history `4650ad301f284dec`, mixed observer `4d97de3c95520a4f`.
+
 ## Why the gap is large
 
 The ratios measure useful work per elapsed second, **not GPU busy time**. The build
-must remove 1,507.0 ms of prefill and 7.889 ms per ordinary forward to reach 90%.
+must remove 1,508.0 ms of prefill and 7.889 ms per ordinary forward to reach 90%.
 The matrix reference uses large regular products. Selection, uneven expert batches,
 packing, deterministic folds and grid joins consume time without adding useful FLOPs.
 The decode reference assumes one streaming read per useful operand. Reading a mirrored
@@ -90,10 +114,12 @@ can differ. Report full decode span divided by 255, not the restored slope above
 |---|---:|---:|---:|
 | TC8, four-service median | 2.045981 | 19.914519 | 50.21 |
 | Shards1381, four-service median | 2.042624 | 10.658460 | 93.82 |
-| Pairs1601, four-service median | 2.007354 | 10.666574 | 93.75 |
+| Pairs1601, prior trial | 2.007354 | 10.666574 | 93.75 |
+| Pairs1601, graph comparison | 2.015651 | 10.664514 | 93.77 |
+| Merge186, graph comparison | 2.012560 | 10.668421 | 93.73 |
 | vLLM 0.34.0, one archived request | 2.004840 | 8.330262 | 120.04 |
 
-Pairs1601 decode took 28.05% longer per interval; its cold prefill was +0.13% against vLLM. Llaminar measures prefill
+Merge186 decode took 28.07% longer per interval; its cold prefill was +0.39% against vLLM. Llaminar measures prefill
 return to decode completion, including initial sampling. vLLM measures scheduled
 to first token, then first to last token. Its safetensors deployment used a 4,096-token
 batch budget and different arithmetic. This is not a simultaneous A/B or a claim
@@ -135,9 +161,9 @@ power setting touched) shows that the tensor and HBM figures are burst rates:
 The first tensor batches reproduce the burst figures (796 and 1,575 TFLOP/s). With the
 same useful work divided by the rates a run of that length can hold, the bounds become:
 
-| Phase | Useful time | 90% requires | Pairs1601 fraction |
+| Phase | Useful time | 90% requires | Merge186 fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.38% |
+| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.36% |
 | Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.39% |
 
 The headline table keeps the burst-rate bounds, which are the stricter target; the

@@ -1,4 +1,4 @@
-# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 20
+# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 21
 
 Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
 [answer panel](DEEPSEEK_V4_ACCURACY.md) applies only to `de90071e7`.
@@ -64,7 +64,7 @@ Hosted and mapped ticket paths are unchanged.
 
 UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
 blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
-`ABBABAAB` (A = TC8, B = Pairs1601). Each served three 32K prompts. Requests
+`ABBABAAB` (A = Pairs1601, B = Merge186). Each served three 32K prompts. Requests
 1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
 matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
 
@@ -72,16 +72,19 @@ Per server subtract median two-ID decode time (requests 12 and 15) from median
 130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
 Report medians across four servers per arm. No profiling or device timestamps.
 
-| Metric | TC8 | Pairs1601 |
+| Metric | Pairs1601 | Merge186 |
 |---|---:|---:|
-| Sustained ms/token | 19.784484 | 10.642493 |
-| Ordinary forwards/s | 50.54 | 93.96 |
-| Useful bound / sustained | 12.52% | 23.28% |
-| Cold prefill, short / trail (s) | 2.0187 / 2.0271 | 1.9890 / 1.9941 |
-| HTTP TTFT, short / trail (s) | 2.1639 / 4.6136 | 2.0820 / 3.4016 |
+| Sustained ms/token | 10.642194 | 10.641841 |
+| Ordinary forwards/s | 93.97 | 93.97 |
+| Useful bound / sustained | 23.28% | 23.28% |
+| Cold prefill, short / trail (s) | 1.9961 / 2.0028 | 1.9900 / 1.9956 |
+| HTTP TTFT, short / trail (s) | 2.0897 / 3.4059 | 2.0815 / 3.3981 |
 
-Sustained latency fell 46.21%. This compares complete builds, not individual
-changes. The earlier Shards1381 trial measured 10.633998 ms/token and 2.0224 s. Non-streaming HTTP first observes a token after the device returns the
+The graph merge preserved performance: paired decode differences ranged from
+−0.0057 to +0.0052 ms/token. Neither the 6 ms prefill difference nor the decode
+median establishes a speedup. In the previous TC8 vs Pairs1601 trial, sustained
+latency fell 46.21% (19.784484 → 10.642493 ms/token).
+Non-streaming HTTP first observes a token after the device returns the
 batch. Admission stayed at 98,804,104,720 bytes/card. This tests 32K at 1M capacity,
 not full-context performance. See [request 18 vs vLLM](DEEPSEEK_V4_ROOFLINE.md).
 Neither the full answer panel nor two-body execution is certified for this build.
@@ -89,13 +92,13 @@ Neither the full answer panel nor two-body execution is certified for this build
 ## Machine calibration and useful-work model
 
 Separate exclusive calibration runs, both cards submitted, no clock or power changes.
-Use the slower of the two best sustained medians across grid sizes. For HBM, scalar FP32
+Use the slower of the two best burst medians across grid sizes. For HBM, scalar FP32
 and DP4A use nine repetitions per geometry (2, 4, 8, 16 blocks/SM); for tensor throughput
 use fifteen 8192³ multiplies with FP32 accumulation. One FMA counts as two operations.
 Opposing peer copies used 128 MiB and 1 GiB, eleven repetitions per size. The latency
 proxy halves a dependent word round trip, including polling, with directions reversed.
 
-| Resource | Sustained per card | Useful work per card per forward | Time (ms) |
+| Resource | Burst per card | Useful work per card per forward | Time (ms) |
 |---|---:|---:|---:|
 | HBM (8 GiB streaming reads) | 3.588 TB/s | 8.891 GB | 2.47777 |
 | Scalar FP32 | 54.61 TFLOP/s | 6.522 GFLOP | 0.11943 |
@@ -193,3 +196,4 @@ stalls or application HBM traffic. Those require a separately qualified profilin
 Evidence identifiers (SHA-256 prefixes): TC8 attribution `72db5416293365de`, layer ledger
 `376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Pairs1601
 exclusive results `39ebeeaec4ca1ccd`, driver windows `20c9ef31de2ae793`.
+Merge186 comparison `1da581631e11df36`, driver windows `a0806f5744b561b1`.

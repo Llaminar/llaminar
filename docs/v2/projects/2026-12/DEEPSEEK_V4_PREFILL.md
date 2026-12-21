@@ -6,9 +6,9 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Pairs1601 reached 21.81% (1,988.989 ms). Its only change is the shared Down
-epilogue, which stores column pairs. The roofline page attributes the rest by
-phase. Counted prefill still runs separate ingress, shortlist and attention kernels.
+at 90%. Merge186 reached 21.80% (1,990.047 ms) vs 1,996.060 ms before the graph merge.
+Both use paired shared Down stores. Counted prefill still runs separate ingress,
+shortlist and attention kernels.
 
 ## Historical vLLM comparison
 
