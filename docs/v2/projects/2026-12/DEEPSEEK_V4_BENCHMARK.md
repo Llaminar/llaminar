@@ -58,6 +58,27 @@ hot distribution. Grade each onboarding regime against **85% of its theoretical
 roof**, not the isolated measured rates. No credit for padded, duplicate or inactive
 work. An unmeasured split or missing roof input leaves the cell ungraded.
 
+## 512-token admission and execution proof (Cache279)
+
+At 1M context the initial TP2 run stopped before inference. The serial workspace
+requested 699,035,652 bytes against a 628,939,776-byte budget on each GPU. The two
+expert projection stages requested an immutable Q8 gate cache even though neither
+runs the router. They now leave that decision to the router, which still declares
+weights and scales for a Q8-enabled FP32 gate. The BF16-gate run allocated and
+released **548,040,708 bytes per GPU**, exactly 144 MiB less, without increasing the
+budget. The router-cache preflight regression and workspace estimator passed.
+
+The independent Release core `141fbdc66be041a0` admitted 88,970,119,056 bytes per
+H100 NVL and 755,121,664 host bytes. All 330 full-vocabulary FP32 rows including reset
+matched across 512 and 16,384 chunks and against the earlier 16,384-chunk control.
+The original failed 512 run produced no reference rows. In a separate no-cache
+service, the five lengths above ran in increasing then decreasing order, each with
+130 completion IDs and 129 ordinary forwards. IDs matched on repeat. Each GPU
+processed 249,856 prompt tokens in 488 chunks and committed 1,290 decode forwards.
+Device counters recorded 20,984 pre-sum and 20,984 post grids in prefill, then
+55,470 of each in decode. Recount `1162afcc7db92abd`. These are **untimed**
+correctness checks, not a clean benchmark, an all-format result or a mixed run.
+
 ## Evidence matrix
 
 The installed text workload is `UD-Q8_K_XL`. Other quants are **untested**, not
@@ -67,7 +88,7 @@ is a passing speculative benchmark. ROCm is outside this CUDA change, not a PMA 
 
 | Placement | Placement evidence | Clean 512 / M=1 and 2K–64K | Numerical / stress status |
 |---|---|---|---|
-| 2×CUDA | H100 NVL TP2, fully resident, 1M admitted | Pending; no CPU tier or routing-prior advantage | [Paired diagnostics and answers](DEEPSEEK_V4_ACCURACY.md), not shared KLD or 10-stage signoff |
+| 2×CUDA | H100 NVL TP2, fully resident, 1M admitted | Execution proof passed; clean timing pending. No CPU tier or routing-prior advantage | [Paired diagnostics and answers](DEEPSEEK_V4_ACCURACY.md), not shared KLD or 10-stage signoff |
 | 2×CUDA + 2×CPU | [Dynamic 192/64 at 33,024](DEEPSEEK_V4.md#evidence234-mixed-execution-audit-dec-21) | Pending; re-admit for 64K, no net saving claimed | Static paired rows only, not shared KLD or stress signoff |
 | 4×MI50 | ROCm not implemented | Untested | Untested |
 | 4×ROCm + 2×CPU | ROCm not implemented | Untested | Untested |

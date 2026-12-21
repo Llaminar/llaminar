@@ -757,8 +757,11 @@ namespace
         {
             const auto &p = binding_->params;
             const int rows = std::max(m, p.rows), h = binding_->original.modelColumns(), f = binding_->original.localIntermediateColumns();
+            // This stage consumes routes, never the router gate. Only the routing
+            // stage can establish that a prepared FP32 gate needs a Q8 cache.
             return binding_->device().is_cuda()
-                ? MoEWorkspaceBuffers::cudaMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k)
+                ? MoEWorkspaceBuffers::cudaMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k,
+                    MoEWorkspaceBuffers::CUDARouterGateCache::None)
                 : MoEWorkspaceBuffers::rocmMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k,p.gate_up_publication,p.down_publication);
         }
         /** @brief Borrow the executor's admitted workspace. */

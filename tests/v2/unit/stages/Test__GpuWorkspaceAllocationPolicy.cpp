@@ -961,8 +961,29 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RouterQ8GateCacheIsDeclaredOnlyForFP32G
     EXPECT_GE(q8.total_bytes_with_alignment() - none.total_bytes_with_alignment(), 144ull << 20);
     // The hidden-row Q8 scratch still exists for both: grouped decode uses it.
     EXPECT_NE(none.find(moe::DECODE_HIDDEN_INT8), nullptr);
-    const auto expert = moe::cudaMoE(512, 4096, 2048, 256, 6, CUDARouterGateCache::None);
-    EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+    // At 512 rows / 1M context a default-Q8 projection declaration pushed the
+    // TP2 serial family over its admitted BF16-router budget. Check both real
+    // stage declarations, not just the factory with a hand-picked cache mode.
+    const auto stages = repoRoot() / "src/v2/execution/compute_stages/stages";
+    for (const auto *file : {"MoEIntermediateShardPipeline.cpp", "MoEProjectionPipeline.cpp"})
+    {
+        SCOPED_TRACE(file);
+        const auto stage = stripCommentsAndStringLiterals(readFile(stages / file));
+        const auto declaration = sliceBetween(stage, "MoEWorkspaceBuffers::cudaMoE(", "MoEWorkspaceBuffers::rocmMoE(");
+        EXPECT_NE(declaration.find("MoEWorkspaceBuffers::CUDARouterGateCache::None"), std::string::npos);
+    }
+    for (const int rows : {512, 16384})
+    {
+        auto expert = moe::cudaMoE(rows, 4096, 1024, 256, 6, CUDARouterGateCache::None);
+        expert.merge(moe::cudaRouting(rows, 4096, 256, CUDARouterGateCache::None));
+        EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+        EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_SCALES), nullptr);
+        EXPECT_NE(expert.find(moe::CUDA_GROUPED_DOWN_DESC_TABLES), nullptr);
+        EXPECT_NE(expert.find(moe::DECODE_HIDDEN_INT8), nullptr);
+        const auto nativeBytes = expert.total_bytes_with_alignment();
+        expert.merge(moe::cudaRouting(rows, 4096, 256, CUDARouterGateCache::Q8));
+        EXPECT_EQ(expert.total_bytes_with_alignment() - nativeBytes, 144ull << 20);
+    }
 }
 
 TEST(Test__GpuWorkspaceAllocationPolicy, MoEWorkspaceActiveExpertIdsCoversAllExperts)
