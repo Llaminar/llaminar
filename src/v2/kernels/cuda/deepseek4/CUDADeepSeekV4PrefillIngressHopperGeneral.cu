@@ -30,48 +30,54 @@ namespace
      * per SM. Its ingress and output rings align their own shared views;
      * radix selection needs the unshifted base for its dynamic word count.
      */
-    template<CompressedAccess Access>
+    template<CompressedAccess Access, class Operands>
     __global__ __launch_bounds__(256, 1) void countedGeneralPreAttention(
         const __grid_constant__ ingress::PrefillIngressArgs a,
-        const __grid_constant__ ingress::HopperGeneralIngressOperands op,
+        const __grid_constant__ Operands op,
         const __grid_constant__ split_output::FusedWoArguments f,
         const __grid_constant__ split_output::Descriptors out,
-        const __grid_constant__ IndexerTopKArgs index)
+        const __grid_constant__ counted_indexer::JoinedScoreWork score)
     {
         constexpr bool selected = Access == CompressedAccess::Selected;
-        constexpr auto region = selected ? ingress::IngressRegion::JoinedIndexed : ingress::IngressRegion::JoinedUnindexed;
+        constexpr auto region = selected ? ingress::IngressRegion::VariableIndexed : ingress::IngressRegion::VariableUnindexed;
+        constexpr auto member = std::is_same_v<Operands, ingress::HopperIngressMaps> ?
+            ingress::IngressMember::HopperBF16 : ingress::IngressMember::HopperGeneral;
         constexpr auto reader = Access == CompressedAccess::None ? split_output::FusedWoMember::Window :
             split_output::FusedWoMember::Decoded;
         static_assert(ingress::kHopperGeneralIngressDynamicShared <= kGeneralDynamicBytes &&
             split_output::kFusedWoDynamicShared <= kGeneralDynamicBytes);
-        if (a.member != ingress::IngressMember::HopperGeneral || a.bf16Trunk || a.stripeDegree ||
+        if (a.member != member || a.bf16Trunk || a.stripeDegree ||
             blockDim.x != ingress::Threads || gridDim.x > f.resident || f.sparse.access != Access ||
-            a.query.count != (selected ? 2u : 1u) || (selected && (a.indexFinish.heads != 64 ||
-                a.indexFinish.headDim != 128 || a.indexerArithmetic != IndexerArithmetic::Exact)))
+            a.query.count != (selected ? 2u : 1u) || (selected && a.indexerArithmetic != IndexerArithmetic::Exact))
             cuda_detail::invalidDeviceState();
         extern __shared__ __align__(16) unsigned char rdcStorage[];
-        ingress::countedIngressPhase<ingress::IngressMember::HopperGeneral, ingress::HopperGeneralIngressOperands,
-            false, region>(a, gridDim.x, op, rdcStorage);
+        auto *aligned = rdcStorage + ingress::hopperIngressSharedPadding(ingress::sharedAddress(rdcStorage));
+        ingress::countedIngressPhase<member, Operands, false, region>(a, gridDim.x, op, aligned);
         cooperative_groups::this_grid().sync();
-        if constexpr (selected) exact_index::publish(index, rdcStorage);
+        if constexpr (selected)
+            exact_index::publish<true>(score.indexer, rdcStorage, score.tile, score.firstCompetitivePosition);
         split_output::fusedWoPhase<reader, true, true>(f, out, rdcStorage);
     }
 }
 
 static const void *admitGeneralEntry(const void *entry);
 
-const void *prepareGeneralJoined(CompressedAccess access)
+const void *prepareGeneralJoined(CompressedAccess access, Ingress contract)
 {
-    const auto *entry = [access]() -> const void * {
+    const auto entry = [access]<class Operands>() -> const void * {
         switch (access)
         {
-        case CompressedAccess::None: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::None>);
-        case CompressedAccess::All: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::All>);
-        case CompressedAccess::Selected: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::Selected>);
+        case CompressedAccess::None: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::None, Operands>);
+        case CompressedAccess::All: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::All, Operands>);
+        case CompressedAccess::Selected: return reinterpret_cast<const void *>(countedGeneralPreAttention<CompressedAccess::Selected, Operands>);
         }
         throw std::invalid_argument("DeepSeek-V4 general pre-sum requires a known key source");
-    }();
-    return admitGeneralEntry(entry);
+    };
+    if (contract == Ingress::HopperVariable)
+        return admitGeneralEntry(entry.template operator()<ingress::HopperIngressMaps>());
+    if (contract == Ingress::HopperGeneral)
+        return admitGeneralEntry(entry.template operator()<ingress::HopperGeneralIngressOperands>());
+    throw std::invalid_argument("DeepSeek-V4 variable split Wo requires its original ingress maps");
 }
 
 /** @brief Both split and original Wo members require the RDC alignment envelope. */

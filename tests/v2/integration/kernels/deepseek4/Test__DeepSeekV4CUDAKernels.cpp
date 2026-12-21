@@ -74,6 +74,7 @@ using namespace llaminar2::deepseek4;
 namespace llaminar2::test
 {
     struct QuantizedVerifierFormatCase;
+    cudaError_t recordDeepSeekV4VariableIndexQueryCut(const deepseek4::HeadNormRopeArgs &, cudaStream_t);
     cudaError_t recordDeepSeekV4IndexKeyCut(const float *, unsigned, std::uint8_t *, cudaStream_t);
     cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream,
         deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
@@ -137,7 +138,13 @@ protected:
     };
     const PeerReplay *peer_ = nullptr;
     enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
-        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA };
+        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
+        VariableWindow, VariableHCA, VariableCSA };
+    static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::VariableWindow || scenario == GroupedReplay::VariableHCA ||
+            scenario == GroupedReplay::VariableCSA;
+    }
     static constexpr bool usesGeneralIngress(GroupedReplay scenario) noexcept
     {
         return scenario == GroupedReplay::GeneralWindow || scenario == GroupedReplay::GeneralHCA ||
@@ -150,7 +157,7 @@ protected:
     }
     static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
     {
-        return usesGeneralIngress(scenario) || scenario == GroupedReplay::ExactWindow ||
+        return usesGeneralIngress(scenario) || usesVariableHeads(scenario) || scenario == GroupedReplay::ExactWindow ||
             scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
     }
     enum class WoReplay { Split, NativeDirect, NativeQ8 };
@@ -272,7 +279,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
         values[6 * width] = qat::floatOf(0x7f800000u);
         values[7 * width] = qat::floatOf(0xff800000u);
         values[8 * width] = qat::floatOf(0x7fc00100u);
-        DeviceBuffer<float> ref(input.size()), candidate(input.size());
+        DeviceBuffer<float> ref(input.size()), candidate(input.size()), variable(input.size());
         for (const auto mode : {IndexerArithmetic::Exact, IndexerArithmetic::HopperDirectQuery})
         for (const int rotary : {0, 2, width / 2 + 2, width})
         {
@@ -290,6 +297,13 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
             llaminar2::CUDAGraphCapture graph(stream_, device);
             ASSERT_TRUE(graph.beginCapture());
             CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_, mode));
+            if (!direct)
+            {
+                auto rolled = a;
+                rolled.data = variable.data + 1;
+                if (!rotary) rolled.positions = nullptr;
+                CUDA_OK(llaminar2::test::recordDeepSeekV4VariableIndexQueryCut(rolled, stream_));
+            }
             if (direct) CUDA_OK(llaminar2::test::recordDeepSeekV4IndexKeyCut(a.data, rows * heads, keys.data + 4, stream_));
             ASSERT_TRUE(graph.endCapture());
             ASSERT_TRUE(graph.instantiate());
@@ -307,6 +321,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
                 input.front() = input.back() = guard;
                 upload(ref, input);
                 upload(candidate, input);
+                if (!direct) upload(variable, input);
                 std::vector<std::uint8_t> packed(keys.count, guard < 0.f ? 0x59 : 0xba);
                 if (direct) upload(keys, packed);
                 gpu_->headNormRope(original, stream_);
@@ -321,6 +336,11 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
                         qat::packIndexerKey(kHopperIndexerFormat, head, packed.data() + 4 + h * 132);
                     }
                     ASSERT_EQ(download(keys), packed);
+                }
+                if (!direct)
+                {
+                    const auto rolled = download(variable);
+                    ASSERT_EQ(std::memcmp(expected.data(), rolled.data(), expected.size() * sizeof(float)), 0);
                 }
                 const auto actual = download(candidate);
                 ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
@@ -350,17 +370,23 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
     HeadNormRopeArgs a{{1, nullptr}, 1, 128, false, 1.e-6f, nullptr, rope, false, ActivationQuant::HadamardFP4,
                       positions.data, upload(tieReference, tie)};
     gpu_->headNormRope(a, stream_);
+    DeviceBuffer<float> tieVariable(tie.size());
+    auto rolled = a;
+    rolled.data = upload(tieVariable, tie);
     a.data = upload(tieCandidate, tie);
     int device = -1;
     CUDA_OK(cudaGetDevice(&device));
     llaminar2::CUDAGraphCapture graph(stream_, device);
     ASSERT_TRUE(graph.beginCapture());
     CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4VariableIndexQueryCut(rolled, stream_));
     ASSERT_TRUE(graph.endCapture());
     ASSERT_TRUE(graph.instantiate());
     ASSERT_TRUE(graph.launch());
     const auto expected = download(tieReference), actual = download(tieCandidate);
     ASSERT_EQ(qat::bitsOf(expected[112]), qat::bitsOf(0.25f));
+    const auto variable = download(tieVariable);
+    ASSERT_EQ(std::memcmp(expected.data(), variable.data(), expected.size() * sizeof(float)), 0);
     ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
 }
 

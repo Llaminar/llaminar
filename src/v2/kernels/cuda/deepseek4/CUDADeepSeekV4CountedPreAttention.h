@@ -16,7 +16,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention
      */
     enum class Ingress : std::uint8_t
     {
-        Exact, GroupedInterior, GroupedTerminal, Original, HopperGeneral,
+        Exact, GroupedInterior, GroupedTerminal, Original, HopperGeneral, HopperVariable,
         HopperNativeHot, HopperNativeGeneral, HopperNativeGrouped ///< FP32 attention followed by original Wo-A/B readers.
     };
 
@@ -36,7 +36,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention
     /** @brief RDC can place the dynamic bank between 1 KiB boundaries. */
     inline constexpr unsigned kGeneralDynamicBytes = kDynamicBytes + 1023u;
     /** @return The device-linked, single-CTA-per-SM original-weight projection member. */
-    const void *prepareGeneralJoined(CompressedAccess access);
+    const void *prepareGeneralJoined(CompressedAccess access, Ingress contract);
     /** @return The device-linked grid selected by the original low-rank stripe reader. */
     const void *prepareNativeWoJoined(CompressedAccess access, Ingress member, post_attention::PrefillOutputStripeReader reader);
 

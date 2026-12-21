@@ -219,10 +219,8 @@ namespace
         /** @return Native handles (not selectors) for the original sparse/raw and optional CSA work. */
         std::size_t cudaLiveArrivalSites() const noexcept override
         {
-            // The pre-sum has a fully live fixed row. Its one cooperative
-            // node has no device-mutable launch handle or selector.
-            if (ingress_) return rows_.counted() ? 1u : 0u;
             const auto phase = rows_.counted() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition;
+            if (ingress_) return preSumCUDAArrivalSites(phase);
             const auto attention = indexer_ ? CUDAArrivalAttention::Selected : CUDAArrivalAttention::WindowOrExhaustive;
             return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.counted() && !rows_.publishesRaw() ? 1u : 0u);
         }

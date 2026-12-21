@@ -173,16 +173,22 @@ struct SparseFP32Publication
     { *reinterpret_cast<float2 *>(head_output + d) = y; }
 };
 
+/** @brief Device-linked projections retain arbitrary admitted head and rotary widths. */
+enum class JoinedHeadLayout { Fixed512Rotary64, Original };
+
 /** @brief Participant-local sparse recurrence with a typed epilogue owner.
  * CTA-owned async work is retired before return. A caller that reuses the
  * operand bank across CTAs still owns the extra grid rendezvous. */
 template<bool NativeLive, class AttentionArgs, class Publication, bool ResidentWindow = false, bool Joined = false,
-    bool JoinedPacked = false, bool StagePackedQuery = false>
+    bool JoinedPacked = false, bool StagePackedQuery = false,
+    JoinedHeadLayout Layout = JoinedHeadLayout::Fixed512Rotary64>
 __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publication publish)
 {
     constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
     constexpr bool predecoded = std::is_same_v<AttentionArgs, CountedPredecodedSparseArgs>;
     constexpr bool JoinedWindow = Joined && ResidentWindow;
+    constexpr bool fixedHead = Joined && Layout == JoinedHeadLayout::Fixed512Rotary64;
+    static_assert(!JoinedWindow || fixedHead); // The fixed record slab is not a variable-width key bank.
     static_assert(!Joined || ResidentWindow || predecoded);
     static_assert(!predecoded || NativeLive);
     static_assert(!ResidentWindow || (NativeLive && std::is_same_v<AttentionArgs, SparseAttentionArgs>));
@@ -258,8 +264,8 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
             launchStride() != (Joined ? a.residentGrid : prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid)))
             invalidDeviceState();
         if constexpr (Joined)
-            if (a.format.headDim != 512 || a.format.ropeDim != 64 || a.rope.ropeDim != 64 || !roundedQP ||
-                (a.access != CompressedAccess::All && (a.access != CompressedAccess::Selected || a.topK != 512)) ||
+            if ((fixedHead && (a.format.headDim != 512 || a.format.ropeDim != 64 || a.rope.ropeDim != 64)) || !roundedQP ||
+                (a.access != CompressedAccess::All && (a.access != CompressedAccess::Selected || (fixedHead && a.topK != 512))) ||
                 a.stripeDegree) invalidDeviceState();
         decodeSparseOperands(a, first, work);
         // Every live record has a unique writer, and consumers may read
@@ -273,8 +279,8 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     {
     const int r = strided ? static_cast<int>(owner) / groups : gridRow;
     const int h0 = strided ? (static_cast<int>(owner) % groups) * kAttentionHeadTile : gridHead;
-    const int dim = Joined ? 512 : a.format.headDim;
-    const int nope = Joined ? 448 : dim - a.rope.ropeDim;
+    const int dim = fixedHead ? 512 : a.format.headDim;
+    const int nope = fixedHead ? 448 : dim - a.rope.ropeDim;
     const int warp = static_cast<int>(launchThread()) / 32;
     const int lane = static_cast<int>(launchThread()) % 32;
     const int g = lane / 4, t = lane % 4;

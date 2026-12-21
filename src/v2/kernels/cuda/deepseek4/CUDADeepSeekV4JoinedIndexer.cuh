@@ -98,11 +98,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention::exact_index
     }
 
     /** @brief Score only competitive rows. Even all-fit rows publish the original identity/padding image. */
-    __device__ __forceinline__ void publish(const IndexerTopKArgs &args, unsigned char *storage)
+    template<bool Variable = false>
+    __device__ __forceinline__ void publish(const IndexerTopKArgs &args, unsigned char *storage,
+        counted_indexer::TileLayout tile = queries, unsigned threshold = ShortlistStripe::threshold)
     {
         const auto rows = static_cast<unsigned>(cuda_detail::liveRows(args.extent));
-        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4 || args.heads != 64 ||
-            args.format.headDim != 128 || args.format.fp8() || args.stripeDegree) cuda_detail::invalidDeviceState();
+        if (!rows || args.positions[0] < 0 || args.ratio != 4 || args.format.fp8() || args.stripeDegree ||
+            (Variable ? !tile.rows || tile.threads() != 256u :
+                args.topK != 512 || args.heads != 64 || args.format.headDim != 128)) cuda_detail::invalidDeviceState();
+        const unsigned groupRows = Variable ? tile.rows : queries.rows;
+        const unsigned groupKeys = Variable ? tile.keys() : keysPerTile;
         const unsigned start = args.positions[0];
         const auto pass = CountedIndexerPass::forChunk(start, rows, 4, args.topK, args.poolRows, args.scoreRows);
         if (!pass.rows) cuda_detail::invalidDeviceState();
@@ -110,19 +115,22 @@ namespace llaminar2::deepseek4::cuda::pre_attention::exact_index
         for (unsigned base = 0; base < rows;)
         {
             const unsigned count = min(pass.rows, rows - base);
-            const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, ShortlistStripe::threshold);
+            const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, threshold);
             if (span.rows && pass.pitch)
             {
-                const CountedIndexerOwnership work{{span.first, span.rows, queries.rows, 4u, keysPerTile,
+                const CountedIndexerOwnership work{{span.first, span.rows, groupRows, 4u, groupKeys,
                     unsigned(args.poolRows)}, stride()};
                 auto owner = work.begin(block());
                 while (owner.more())
                 {
                     const auto range = work.take(owner);
-                    const auto row = range.group * queries.rows;
+                    const auto row = range.group * groupRows;
                     const auto owners = counted_indexer::scoreRowsForGroup(base, span.skipped + row,
-                        min(queries.rows, span.rows - row));
-                    score(args, start, owners, pass.pitch, range.firstTile, range.pastTile, storage);
+                        min(groupRows, span.rows - row));
+                    if constexpr (Variable)
+                        counted_indexer::scoreRowsGeneral(args, tile, start, owners, pass.pitch,
+                            range.firstTile, range.pastTile, storage);
+                    else score(args, start, owners, pass.pitch, range.firstTile, range.pastTile, storage);
                 }
                 grid.sync(); // The radix CTA can differ from every writer of its row.
             }

@@ -50,6 +50,88 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
         return out;
     }
 
+    /** @brief One complete K32 plane. Keep the original max and FP4 rounding for
+     * both the fixed-width register path and the rolled shared-memory path. */
+    __device__ __forceinline__ float roundedPlane(float rotated)
+    {
+        const unsigned magnitude = qat::bitsOf(rotated) & 0x7fffffffu;
+        // fmaxf(abs(x), max) ignores NaN. Positive IEEE magnitudes are ordered
+        // integers, and the scale floor masks subnormal differences under FTZ.
+        const float amax = qat::floatOf(__reduce_max_sync(kMask, magnitude <= 0x7f800000u ? magnitude : 0u));
+        const int exponent = qat::fp4ScaleExponent(amax);
+        const auto code = qat::encodeE2M1(qat::mulRn(rotated, qat::exp2i(-exponent)));
+        return qat::mulRn(qat::decodeE2M1(code), qat::exp2i(exponent));
+    }
+
+    /** @brief Rotate adjacent lanes without changing the contracted FP32 operand.
+     * Even lanes evaluate both expressions, rounding the x1 product first. */
+    __device__ __forceinline__ float rotatePair(const HeadNormRopeArgs &a, float x, unsigned lane,
+        unsigned c0, unsigned start, int position)
+    {
+        const float x1 = __shfl_xor_sync(kMask, x, 1);
+        float odd = 0.0f;
+        if (!(lane & 1u) && c0 >= start)
+        {
+            const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope,
+                static_cast<int>((c0 - start) / 2u));
+            const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
+            odd = ropeFma(s, x, ropeProduct(c, x1));
+            x = ropeFma(c, x, -ropeProduct(s, x1));
+        }
+        const float paired = __shfl_xor_sync(kMask, odd, 1);
+        return (lane & 1u) && c0 >= start ? paired : x;
+    }
+
+    /** @brief One lane owns the same column in each plane of a warp's index head.
+     *
+     * The device-linked pre-sum must not inline five complete width specializations.
+     * Park only the cross-plane butterflies in the retired projection slab. Each
+     * thread reads only its own stores, so no join is needed between strides. The
+     * final CTA join releases the slab to the compressor, including on idle warps.
+     */
+    struct VariableHeadBank
+    {
+        float plane[kMaxHeadDim / kWarp][kWarpsPerCTA * kWarp];
+    };
+
+    __device__ __forceinline__ void publishVariable(const HeadNormRopeArgs &a, unsigned heads, VariableHeadBank &bank)
+    {
+        const unsigned width = a.headDim, planes = width / kWarp, lane = threadIdx.x % kWarp;
+        const unsigned start = width - static_cast<unsigned>(a.rope.ropeDim);
+        const auto first = blockIdx.x * kWarpsPerCTA + threadIdx.x / kWarp;
+        for (auto task = first; task < heads; task += gridDim.x * kWarpsPerCTA)
+        {
+            float *const vec = a.data + static_cast<std::size_t>(task) * width;
+            const int position = a.rope.ropeDim ? a.positions[task / static_cast<unsigned>(a.heads)] : 0;
+#pragma unroll 1
+            for (unsigned p = 0; p < planes; ++p)
+            {
+                float x = vec[p * kWarp + lane];
+                if ((p + 1u) * kWarp > start)
+                    x = rotatePair(a, x, lane, p * kWarp + (lane & ~1u), start, position);
+#pragma unroll
+                for (unsigned stride = 1u; stride < kWarp; stride *= 2u)
+                {
+                    const float peer = __shfl_xor_sync(kMask, x, static_cast<int>(stride));
+                    x = (lane & stride) ? qat::subRn(peer, x) : qat::addRn(x, peer);
+                }
+                bank.plane[p][threadIdx.x] = x;
+            }
+            for (unsigned stride = 1u; stride < planes; stride *= 2u)
+                for (unsigned p = 0; p < planes; ++p)
+                {
+                    if (p & stride) continue;
+                    const float x = bank.plane[p][threadIdx.x], y = bank.plane[p + stride][threadIdx.x];
+                    bank.plane[p][threadIdx.x] = qat::addRn(x, y);
+                    bank.plane[p + stride][threadIdx.x] = qat::subRn(x, y);
+                }
+            const float scale = qat::hadamardScale(width);
+            for (unsigned p = 0; p < planes; ++p)
+                vec[p * kWarp + lane] = roundedPlane(qat::mulRn(bank.plane[p][threadIdx.x], scale));
+        }
+        __syncthreads();
+    }
+
     /** @brief Finish one complete head; width specialization keeps every plane in registers. */
     template<unsigned Width, class Direct = std::nullptr_t>
     __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task, IndexerArithmetic mode,
@@ -73,24 +155,7 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
             {
                 const unsigned c0 = p * kWarp + (lane & ~1u);
                 if ((p + 1u) * kWarp > start)
-                {
-                    const float x1 = __shfl_xor_sync(kMask, value[p], 1);
-                    float odd = 0.0f;
-                    if (!(lane & 1u) && c0 >= start)
-                    {
-                        const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope,
-                            static_cast<int>((c0 - start) / 2u));
-                        const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
-                        const float x0 = value[p];
-                        // The original CTA image rounds both x1 terms first.
-                        // Expression contraction of the odd result in this
-                        // layout can instead fuse x1*c, moving FP4 ties.
-                        value[p] = ropeFma(c, x0, -ropeProduct(s, x1));
-                        odd = ropeFma(s, x0, ropeProduct(c, x1));
-                    }
-                    const float paired = __shfl_xor_sync(kMask, odd, 1);
-                    if ((lane & 1u) && c0 >= start) value[p] = paired;
-                }
+                    value[p] = rotatePair(a, value[p], lane, c0, start, position);
             }
         }
 
@@ -140,14 +205,7 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
                     vec[p * kWarp + lane] = rotated;
                     continue;
                 }
-            const unsigned magnitude = qat::bitsOf(rotated) & 0x7fffffffu;
-            // fmaxf(abs(x), max) ignores NaN. Positive IEEE magnitude bits
-            // are ordered integers, so integer warp max is exact; its floor
-            // likewise masks any subnormal comparison differences under FTZ.
-            const float amax = qat::floatOf(__reduce_max_sync(kMask, magnitude <= 0x7f800000u ? magnitude : 0u));
-            const int exponent = qat::fp4ScaleExponent(amax);
-            const auto code = qat::encodeE2M1(qat::mulRn(rotated, qat::exp2i(-exponent)));
-            vec[p * kWarp + lane] = qat::mulRn(qat::decodeE2M1(code), qat::exp2i(exponent));
+            vec[p * kWarp + lane] = roundedPlane(rotated);
         }
     }
 

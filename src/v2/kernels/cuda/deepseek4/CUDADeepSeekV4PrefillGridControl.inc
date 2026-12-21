@@ -221,6 +221,7 @@ struct DenseTPPrefillGridControl::Impl
     static constexpr bool joined(WoCut cut, bool indexed) noexcept
     {
         return joinedWindow(cut) || cut == WoCut::JoinedOriginal || cut == WoCut::JoinedHopperGeneral ||
+            cut == WoCut::JoinedHopperVariable ||
             cut == WoCut::JoinedNativeHot || cut == WoCut::JoinedNativeGeneral || cut == WoCut::JoinedNativeGrouped ||
             cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedDecoded ||
             cut == WoCut::JoinedInteriorDecoded || cut == WoCut::JoinedIndexed || cut == WoCut::JoinedStriped ||
@@ -262,7 +263,7 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
     impl_->family = family;
     const bool exact = wo == WoCut::JoinedExactWindow || wo == WoCut::JoinedExactDecoded ||
-        wo == WoCut::JoinedOriginal || wo == WoCut::JoinedHopperGeneral ||
+        wo == WoCut::JoinedOriginal || wo == WoCut::JoinedHopperGeneral || wo == WoCut::JoinedHopperVariable ||
         wo == WoCut::JoinedNativeHot || wo == WoCut::JoinedNativeGeneral;
     if ((Impl::joinedWindow(wo) && selected) ||
         ((wo == WoCut::JoinedIndexed || wo == WoCut::JoinedStriped) && !selected) ||
@@ -283,6 +284,7 @@ std::optional<pre_attention::Ingress> DenseTPPrefillGridControl::joinedIngress()
     if (!joinsIngress()) return std::nullopt;
     if (impl_->wo == WoCut::JoinedOriginal) return Contract::Original;
     if (impl_->wo == WoCut::JoinedHopperGeneral) return Contract::HopperGeneral;
+    if (impl_->wo == WoCut::JoinedHopperVariable) return Contract::HopperVariable;
     if (impl_->wo == WoCut::JoinedNativeHot) return Contract::HopperNativeHot;
     if (impl_->wo == WoCut::JoinedNativeGeneral) return Contract::HopperNativeGeneral;
     if (impl_->wo == WoCut::JoinedNativeGrouped) return Contract::HopperNativeGrouped;
@@ -400,10 +402,12 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
     // fingerprints its own immutable operand values and verifies its leases.
     // A selected and an exhaustive exact K16 region both have two handles.
     // Post must also identify which controller it shares, even without Q reads.
-    static_assert(static_cast<unsigned>(WoCut::JoinedNativeGrouped) < 16u);
+    // Bits [0,3) identify the role, [3,8) the projection cut and [8,11) the handle count.
+    static_assert(static_cast<unsigned>(Role::Post) < 8u);
+    static_assert(static_cast<unsigned>(WoCut::JoinedHopperVariable) < 32u);
     const auto signature = 0x4453503454500000ull | (static_cast<unsigned>(impl_->selected) << 11u) |
         (impl_->group->roles << 8u) |
-        (static_cast<unsigned>(impl_->wo) << 4u) | static_cast<unsigned>(role);
+        (static_cast<unsigned>(impl_->wo) << 3u) | static_cast<unsigned>(role);
     // Direct Q changes both ends of this graph edge.
     return (role == Role::Attention || role == Role::Ingress) && impl_->selected
         ? mixIndexQueryImage(mixIndexerCaptureArithmetic(signature, indexerArithmetic()), queryImage()) : signature;
@@ -461,7 +465,9 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         // K16 reader and window retain FP32 query heads, not transposed BF16.
         const bool exact = p.family == CountedRoutedArithmetic::ExactQ8;
         const bool general = p.wo == WoCut::JoinedHopperGeneral || p.wo == WoCut::JoinedNativeGeneral;
-        const bool window = (general || nativeWo) ? s.ratio == 0 : Impl::joinedWindow(p.wo);
+        const bool linked = general || nativeWo || p.wo == WoCut::JoinedHopperVariable;
+        const bool variable = exact && linked;
+        const bool window = linked ? s.ratio == 0 : Impl::joinedWindow(p.wo);
         const bool compact = window ? !s.pool && !a.compressedAttention.pool.pool && !s.ratio &&
             s.access == CompressedAccess::None : s.pool && a.compressedAttention.pool.pool == s.pool &&
             a.compressedAttention.pool.geometry.ratio == s.ratio &&
@@ -477,16 +483,18 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             std::holds_alternative<ingress::HopperGeneralIngressOperands>(operands) :
             a.member == ingress::IngressMember::HopperBF16 && std::holds_alternative<ingress::HopperIngressMaps>(operands);
         if (role != Role::Attention || roles != 2u || a.bf16Trunk == exact || !sameMember ||
-            a.queryOwner != ingress::QueryFinishOwner::CountedWarp || a.queryFinish.headDim != 512 ||
-            a.queryFinish.rope.ropeDim != 64 || a.read.hc != 4 || a.read.hidden != 4096 || a.read.head || !a.read.gain ||
-            a.read.sinkhornIters < 1 || a.normalized.input != a.read.output || a.normalized.reduction != 4096 ||
+            a.queryOwner != ingress::QueryFinishOwner::CountedWarp || a.queryFinish.headDim != s.format.headDim ||
+            a.queryFinish.rope.ropeDim != s.format.ropeDim || a.queryFinish.heads != s.heads ||
+            (!variable && (a.queryFinish.headDim != 512 || a.queryFinish.rope.ropeDim != 64 || a.read.hidden != 4096)) ||
+            a.read.hc != 4 || a.read.head || !a.read.gain || a.read.hidden <= 0 || a.read.sinkhornIters < 1 ||
+            a.normalized.input != a.read.output || a.normalized.reduction != static_cast<unsigned>(a.read.hidden) ||
             (index && (a.indexFinish.heads != index->heads || a.indexFinish.headDim != index->format.headDim)) ||
             a.fusedSparseQuery != (sparseImage() == SparseQueryImage::TransposedBF16) ||
             (p.attention->fusedWo && p.attention->fusedWo->arguments.output.bf16Sum) !=
                 p.post->program.args.compute.prefix.attentionBlock16 ||
             a.query.count != (index ? 2u : 1u) || a.stripeDegree || a.stripeRank || a.rawFinish.data != s.chunkKV ||
             !compact || !sameIndexer || (p.attention->fusedWo && p.attention->fusedWo->arguments.resident != admission.maximumGrid()) ||
-            (!general && !nativeWo && admission.maximumGrid() > std::uint64_t(a.mix.projections[0].columns) * a.mix.reduction / (4u * admission.threads())) ||
+            (!linked && admission.maximumGrid() > std::uint64_t(a.mix.projections[0].columns) * a.mix.reduction / (4u * admission.threads())) ||
             hasGroupedRoutedPost(p.post->program.routedPost) == exact)
             throw std::invalid_argument("DeepSeek-V4 joined attention lost its original live operands");
         cudaGraphDeviceNode_t handles[2]{};
@@ -494,9 +502,15 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         auto postArgs = p.post->program.args;
         auto args = a;
         auto score = index ? *index : IndexerTopKArgs{};
-        if (general || nativeWo)
+        if (linked)
         {
             auto rows = p.attention->rows;
+            const auto &indexed = p.attention->indexed;
+            counted_indexer::JoinedScoreWork workScore{score, indexed ? indexed->tile : counted_indexer::TileLayout{},
+                indexed ? indexed->firstCompetitivePosition : 0u};
+            auto maps = operands;
+            void *image = general ? static_cast<void *>(&std::get<ingress::HopperGeneralIngressOperands>(maps)) :
+                static_cast<void *>(&std::get<ingress::HopperIngressMaps>(maps));
             auto wo = p.attention->originalWo.value_or(post_attention::PrefillProjectionTiles{});
             void *selectArgs[]{&handles[0], &handles[1], &args, &rows, &postArgs, &preBlocks, &postBlocks, &wo};
             const cudaKernelNodeParams control{.func = reinterpret_cast<void *>(selectJoinedGeneralPrefillLayer),
@@ -509,18 +523,14 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
                 auto sparse = s;
                 auto raw = p.attention->raw;
                 auto iq = p.attention->woIQ;
-                auto maps = operands;
-                void *image = general ? static_cast<void *>(&std::get<ingress::HopperGeneralIngressOperands>(maps)) :
-                    static_cast<void *>(&std::get<ingress::HopperIngressMaps>(maps));
-                void *workArgs[]{&args, image, &sparse, &scratch, &raw, &wo, &score, &iq};
+                void *workArgs[]{&args, image, &sparse, &scratch, &raw, &wo, &workScore, &iq};
                 const auto work = denseCooperativeWork(admission, workArgs);
                 status = appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, std::size(selectArgs), {&work, 1});
             }
             else
             {
-                auto original = std::get<ingress::HopperGeneralIngressOperands>(operands);
                 auto output = *p.attention->fusedWo;
-                void *workArgs[]{&args, &original, &output.arguments, &output.maps, &score};
+                void *workArgs[]{&args, image, &output.arguments, &output.maps, &workScore};
                 const auto work = denseCooperativeWork(admission, workArgs);
                 status = appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, std::size(selectArgs), {&work, 1});
             }

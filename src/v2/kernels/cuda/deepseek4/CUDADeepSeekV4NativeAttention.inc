@@ -554,7 +554,9 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
 #endif
         }
     }
-    const bool general = nativeWo || p.joined == pre_attention::Ingress::HopperGeneral;
+    const bool general = nativeWo || p.joined == pre_attention::Ingress::HopperGeneral ||
+        p.joined == pre_attention::Ingress::HopperVariable;
+    const bool variable = general && !groupedWo;
     const bool exact = (general && !groupedWo) || p.joined == pre_attention::Ingress::Exact;
     // The device-linked projection loop has a single resident CTA, as in
     // standalone general ingress. The hot BF16 images retain their two-CTA gate.
@@ -562,8 +564,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     const auto minimumBlocks = general ? 1u : backend::kHopperCountedSparseMinBlocksPerSM;
     const bool packedSum = p.joined == pre_attention::Ingress::GroupedInterior;
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
-    const bool decoded = !transposed && (b.fusedWo || nativeWo) && predecode && a.format.headDim == 512 &&
-        a.format.ropeDim == 64 && a.rope.ropeDim == 64;
+    const bool supportedHead = variable || (a.format.headDim == 512 && a.format.ropeDim == 64);
+    const bool decoded = !transposed && (b.fusedWo || nativeWo) && predecode && supportedHead;
     const bool joinedHCA = a.access == CompressedAccess::All && a.ratio == 128 && (decoded || transposed);
     const bool joinedCSA = p.joined && a.access == CompressedAccess::Selected && a.ratio == 4 &&
         (exact ? decoded && b.queryImage == IndexQueryImage::FloatHeads && b.indexerArithmetic == IndexerArithmetic::Exact :
@@ -571,8 +573,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
     const bool nativeWindow = nativeWo && !a.ratio && a.access == CompressedAccess::None;
     if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
-        (p.joined && !original && !joinedHCA && !joinedCSA && (!(fusedWindow || nativeWindow) || a.pool || a.format.headDim != 512 ||
-            a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
+        (p.joined && !original && !joinedHCA && !joinedCSA && (!(fusedWindow || nativeWindow) || a.pool || !supportedHead)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
     if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
         (b.exchange && !joinedCSA))
@@ -630,7 +631,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 if (transposed) p.rows.groups = 1u; // One CTA owns all heads of a live query.
                 if (p.joined)
                 {
-                    entry = general ? pre_attention::prepareGeneralJoined(a.access) :
+                    entry = general ? pre_attention::prepareGeneralJoined(a.access, *p.joined) :
                         pre_attention::prepareJoined(a.access, b.sparseImage, family);
                     shared = joinedBytes;
                 }
@@ -671,7 +672,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
-            const auto *entry = general ? pre_attention::prepareGeneralJoined(a.access) :
+            const auto *entry = general ? pre_attention::prepareGeneralJoined(a.access, *p.joined) :
                 p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, family)
                                          : split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window);
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
@@ -716,8 +717,10 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         {
             // No second admission or launch for the shortlist. The score and radix
             // phases borrow the already admitted joined window of dynamic storage.
-            if (i.format.fp8() == exact || i.format.headDim != 128 || i.heads != 64 || i.topK != 512)
+            if (i.format.fp8() == exact || (!variable && (i.format.headDim != 128 || i.heads != 64 || i.topK != 512)))
                 throw std::invalid_argument("DeepSeek-V4 joined indexer has inconsistent score or transport operands");
+            if (variable)
+                p.indexed->tile = counted_indexer::quoteJoined(i, joinedBytes);
             p.indexed->arithmetic = b.indexerArithmetic;
             if (const auto &exchange = p.exchange)
             {

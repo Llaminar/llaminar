@@ -181,10 +181,7 @@ namespace
             const auto limit = hw.shared_memory_optin_per_block - attr.sharedSizeBytes;
             const auto &i = index->indexer;
             auto &tile = index->tile;
-            tile = counted_indexer::quote(i, limit, backend::kThreads);
-            tile.warps = backend::kWarps;
-            while (tile.rows && tile.sharedBytes(i.heads, i.format) > limit) tile.rows /= 2u;
-            if (!tile.rows) throw std::invalid_argument("DeepSeek-V4 portable pre-sum cannot admit a complete score tile");
+            tile = counted_indexer::quoteJoined(i, limit);
             bytes = std::max(bytes, tile.sharedBytes(i.heads, i.format));
         }
         return Native::prepare(device, entry, backend::kThreads, bytes, generation,

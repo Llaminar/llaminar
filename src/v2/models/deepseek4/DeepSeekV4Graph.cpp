@@ -1279,11 +1279,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const bool splitIngress = countedTP && deepseek4::deepSeekV4SplitIngressSelected(
         deepseek4::PrefillQueryArithmetic::CountedDenseTensorParallel,
         cudaHardwareMetadata().at(device.ordinal).sm_major, cudaHardwareMetadata().at(device.ordinal).sm_minor);
-    const bool hopperWo = splitIngress &&
-        deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
-        (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) &&
-        w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor;
-    const bool splitWo = hopperWo &&
+    if (splitIngress && (deepseek4::cuda::prefillDecodedKVArithmetic() != deepseek4::DecodedSparseQP::RoundedBF16 ||
+        !w.output_a || !w.output_a->tensor || !w.output_b || !w.output_b->tensor))
+        throw std::invalid_argument("DeepSeek-V4 Hopper pre-sum requires the decoded member and both original Wo weights");
+    const bool splitWo = splitIngress &&
         deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
                                       deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
     const auto ingressFormats = [&] {
@@ -1295,42 +1294,36 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         return formats;
     };
     const bool interiorWo = splitWo && !standaloneFrontier;
-    if (tp && prefill_rows)
+    if (countedTP)
     {
         const auto family = countedRoutedArithmetic();
         const bool direct = policy.ratio == 4 &&
             deepseek4::prefillIndexerArithmetic(family) == deepseek4::IndexerArithmetic::HopperDirectQuery;
-        const auto image = deepseek4::indexQueryImage(direct, direct &&
-            deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16);
+        const bool hot = splitIngress && deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() ==
+            deepseek4::HopperIngressKernel::HotBF16;
+        const auto image = deepseek4::indexQueryImage(direct, hot);
         const auto sparse = deepseek4::sparseQueryImage(family == deepseek4::CountedRoutedArithmetic::GroupedBF16,
             interiorWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
-        const bool indexed = sparse == deepseek4::SparseQueryImage::TransposedBF16 &&
-            image == deepseek4::IndexQueryImage::SwizzledE4M3;
-        // Non-transposed shards and the terminal layer read FP32 heads. The
-        // query image does not decide whether the projection sum is packed.
-        const bool groupedFloat = hopperWo && family == deepseek4::CountedRoutedArithmetic::GroupedBF16 &&
-            sparse == deepseek4::SparseQueryImage::FloatHeads && hd == 512 && layout.kv.ropeDim == 64 &&
-            (!direct || image == deepseek4::IndexQueryImage::SwizzledE4M3);
-        // FP32 residual shards retain the original Q-B and MXFP4 index
-        // operands. Only a pair of BF16 weights uses the split Wo bank.
-        const bool exact = hopperWo && family == deepseek4::CountedRoutedArithmetic::ExactQ8 &&
-            m.hidden() == 4096 && m.hcMult() == 4 && hd == 512 && layout.kv.ropeDim == 64 &&
-            (policy.ratio != 4 || (!layout.indexer.fp8() && m.indexerHeads() == 64 &&
-                m.indexerHeadDim() == 128 && m.indexerTopK() == 512));
+        // A hot split pair can keep two resident CTAs only for the fixed
+        // reader geometry. Other exact shapes retain the same arithmetic in
+        // the device-linked projection loop with variable-width heads.
+        const bool fixed = m.hidden() == 4096 && m.hcMult() == 4 && hd == 512 && layout.kv.ropeDim == 64 &&
+            (policy.ratio != 4 || (m.indexerHeads() == 64 && m.indexerHeadDim() == 128 && m.indexerTopK() == 512));
         const auto cut = [&] {
             using Cut = GridControl::WoCut;
             // Original arithmetic is selected by the same hardware policy as
             // the projection binder, never by failure to admit a split image.
-            if (countedTP && !splitIngress) return Cut::JoinedOriginal;
-            if (exact)
+            if (!splitIngress) return Cut::JoinedOriginal;
+            if (family == deepseek4::CountedRoutedArithmetic::ExactQ8)
             {
-                const bool hot = deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() ==
-                    deepseek4::HopperIngressKernel::HotBF16;
                 if (!splitWo) return hot ? Cut::JoinedNativeHot : Cut::JoinedNativeGeneral;
                 if (!hot) return Cut::JoinedHopperGeneral;
+                if (!fixed) return Cut::JoinedHopperVariable;
                 return policy.ratio ? Cut::JoinedExactDecoded : Cut::JoinedExactWindow;
             }
-            if (groupedFloat)
+            if (!fixed || !hot || (direct && image != deepseek4::IndexQueryImage::SwizzledE4M3))
+                throw std::logic_error("DeepSeek-V4 grouped pre-sum disagrees with the admitted projection cohort");
+            if (sparse == deepseek4::SparseQueryImage::FloatHeads)
             {
                 // The original stripe consumes FP32 heads even on an interior
                 // grouped layer. No BF16 sum or rank-major shortlist is bound.
@@ -1338,8 +1331,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 if (standaloneFrontier) return policy.ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow;
                 return policy.ratio ? Cut::JoinedInteriorDecoded : Cut::JoinedWindow;
             }
-            if (!interiorWo) return Cut::ProjectionNode;
-            if (indexed)
+            if (direct)
             {
                 // The channel belongs to the whole communicator. A failed
                 // peer binding later must never change ownership or topology.
@@ -1347,12 +1339,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 return GridControl::IndexedCohort{m.heads(), m.outputGroups(), tpContext->degree(), rows,
                     layout.csaPoolRows, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
             }
-            return sparse == deepseek4::SparseQueryImage::TransposedBF16 ? Cut::FusedTransposed : Cut::FusedSparse;
+            return Cut::FusedTransposed;
         }();
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image);
     }
-    const bool fusedWo = prefill_rows && prefill_rows->denseGrid && prefill_rows->denseGrid->fusesProjection();
+    if (countedTP && !prefill_rows->denseGrid->joinsIngress())
+        throw std::logic_error("DeepSeek-V4 counted TP requires one pre-sum and one post grid");
     // The trunk policy is cohort-wide. The attention partial is an independent
     // edge: the terminal decoded projection retains its FP32 collective.
     if (prefill_rows)
@@ -1361,7 +1354,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             countedRoutedArithmetic() == deepseek4::CountedRoutedArithmetic::GroupedBF16;
         prefill_rows->bf16AttentionBlock = interiorWo && prefill_rows->bf16Trunk;
     }
-    const bool frontierAfterWo = tp && (decode_row || fusedWo);
+    const bool frontierAfterWo = countedTP || (tp && decode_row);
     // The same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
@@ -1562,25 +1555,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // post owns this complete projection, contract wo_a/wo_b and the raw
     // publication together before the original HC consumer.
     const bool standalone_counted_output = prefill_rows && !resident_layer;
-    std::optional<deepseek4::AttentionProjectionFrontier> tpProjection;
-    if (tp && !workspace_declaration)
-        tpProjection.emplace(deepseek4::AttentionProjectionFrontier{composer.ref(wo_a), composer.ref(wo_b),
-            composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
-    // A region owning ingress contracts only after the previous reduced FFN
-    // publication is attached. Retain the original roles until then.
-    const bool joined = prefill_rows && prefill_rows->denseGrid && prefill_rows->denseGrid->joinsIngress();
-    if ((prefill_rows && !joined) || (decode_row && resident_layer && !tp))
+    // Dense TP contracts only after attaching the previous reduced FFN
+    // publication. Keep the original roles until that boundary is known.
+    if (!tp && (prefill_rows || (decode_row && resident_layer)))
         frontiers.attention_node = deepseek4::lowerNativeAttention(graph,
             decode_row ? deepseek4::AttentionIngressRows{*decode_row} : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
-             (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
-                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention},
-            fusedWo ? &tpProjection.value() : nullptr).name();
-    // A non-executable declaration contributes the staging/collective geometry
-    // before device row owners exist. It can never submit the primitive nodes.
-    if (tpProjection && !fusedWo && !decode_row)
-        deepseek4::lowerAttentionProjectionPartial(graph, *prefill_rows, *tpProjection);
-    else if (standalone_counted_output)
+             standalone_counted_output ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
+                                       : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention}).name();
+    if (standalone_counted_output)
         deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
             {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});
     else if (decode_row && !resident_layer)
@@ -1731,7 +1714,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(recorded.q_norm_rope_node),
                 mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{});
-        if (prefill && prefill->denseGrid->joinsIngress())
+        if (prefill)
         {
             // Preserve the original Wo sum as the collective boundary. The local
             // projection retires the raw ring after the last sparse reader.

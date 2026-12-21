@@ -60,15 +60,21 @@ namespace llaminar2::deepseek4
         return layers * base + extra;
     }
 
+    /** @brief Dense TP owns one mutable pre-sum node across ingress, optional
+     * selection, sparse attention, raw publication and both Wo projections.
+     * Fixed decode varies its internal loops, never the submitted grid. */
+    [[nodiscard]] constexpr std::size_t preSumCUDAArrivalSites(CUDAArrivalPhase phase) noexcept
+    { return phase == CUDAArrivalPhase::CountedPrefill ? 1u : 0u; }
+
     /** @brief Exactly one counted slot-transfer definition per mapped layer
      * on each GPU: root return and peer publication are mutually exclusive. */
     enum class CUDARouteTransfer { DeviceOnly, MappedCohort };
 
     /**
-     * @brief Dense TP splits local projection from the post-sum resident FFN and retains terminal HC.
+     * @brief Dense TP retains two compute definitions per counted layer, plus explicit protocol and endpoints.
      * @param phase Original captured forward phase.
      * @param layers Main-model layer roster size.
-     * @param selectedLayers Layers with independent native CSA shortlist owners.
+     * @param selectedLayers Validate the CSA subset; its score and radix loops do not own handles.
      * @param embedding Whether this full capture includes HC embedding expansion.
      * @param transfer Whether the original routed tiers own the sparse CUDA slot collective.
      * @return Number of DeepSeek-specific work definitions; other overlay collectives retain their own quote.
@@ -77,19 +83,19 @@ namespace llaminar2::deepseek4
         std::size_t layers, std::size_t selectedLayers, bool embedding,
         CUDARouteTransfer transfer = CUDARouteTransfer::DeviceOnly)
     {
-        const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
-        // Both dense TP pre-sums size their grid from compulsory projection
-        // work. The exact position only changes loops inside that grid, never
-        // a graph node. Standalone sparse attention still needs its selector.
+        if (!layers || selectedLayers > layers ||
+            (transfer != CUDARouteTransfer::DeviceOnly && transfer != CUDARouteTransfer::MappedCohort))
+            throw std::invalid_argument("DeepSeek-V4 dense TP arrival needs a complete layer and transfer roster");
         if (phase == CUDAArrivalPhase::FixedDecodePosition) return 0u;
-        // The projection takes raw-ring work from attention, keeping the
-        // layer's handle count. The intermediate FFN HC writes are part of
-        // following ingress programs. The last FFN has exactly one counted
-        // publication, either the head ingress or a headless trunk write.
-        const auto endpoints = 1u + std::size_t(embedding) +
-            (transfer == CUDARouteTransfer::MappedCohort ? layers : 0u);
-        if (resident > std::numeric_limits<std::size_t>::max() - endpoints)
+        if (phase != CUDAArrivalPhase::CountedPrefill)
+            throw std::invalid_argument("DeepSeek-V4 dense TP arrival has an unknown phase");
+        // Interior FFN HC writes belong to the following pre-sum. The last
+        // publication is either the head ingress or a headless trunk write.
+        const auto endpoints = 1u + std::size_t(embedding);
+        const auto perLayer = preSumCUDAArrivalSites(phase) + postCUDAArrivalSites(phase) +
+            std::size_t(transfer == CUDARouteTransfer::MappedCohort);
+        if (layers > (std::numeric_limits<std::size_t>::max() - endpoints) / perLayer)
             throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
-        return resident + endpoints;
+        return layers * perLayer + endpoints;
     }
 }

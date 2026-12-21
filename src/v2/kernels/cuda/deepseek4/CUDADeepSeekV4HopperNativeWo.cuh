@@ -41,11 +41,13 @@ namespace
         const __grid_constant__ split_output::FusedWoArguments::SparseScratch scratch,
         const __grid_constant__ RawStoreArgs raw,
         const __grid_constant__ output::PrefillProjectionTiles wo,
-        const __grid_constant__ IndexerTopKArgs index,
+        const __grid_constant__ counted_indexer::JoinedScoreWork score,
         const __grid_constant__ output::tiles::BorrowedResidentBK64IQ iq)
     {
         constexpr bool selected = Access == CompressedAccess::Selected;
-        constexpr auto region = selected ? ingress::IngressRegion::JoinedIndexed : ingress::IngressRegion::JoinedUnindexed;
+        using Region = ingress::IngressRegion;
+        constexpr auto region = Grouped ? (selected ? Region::JoinedIndexed : Region::JoinedUnindexed) :
+            (selected ? Region::VariableIndexed : Region::VariableUnindexed);
         constexpr auto member = std::is_same_v<Operands, ingress::HopperIngressMaps> ?
             ingress::IngressMember::HopperBF16 : ingress::IngressMember::HopperGeneral;
         static_assert(sizeof(output::PrefillOutputScratch) <= kDynamicBytes &&
@@ -56,23 +58,29 @@ namespace
         if (!rows || a.member != member || a.bf16Trunk != Grouped || a.stripeDegree || blockDim.x != ingress::Threads ||
             sparse.access != Access || a.query.count != (selected ? 2u : 1u) || wo.splitHopper ||
             (wo.stripeReader == output::PrefillOutputStripeReader::PipelinedQ8) != (Program == output::StripeProgram::Pipelined) ||
-            (selected && (a.indexFinish.heads != 64 || a.indexFinish.headDim != 128 || a.indexerArithmetic != arithmetic)))
+            (selected && a.indexerArithmetic != arithmetic))
             cuda_detail::invalidDeviceState();
         extern __shared__ __align__(16) unsigned char rdcStorage[];
         auto *aligned = rdcStorage + ingress::hopperIngressSharedPadding(ingress::sharedAddress(rdcStorage));
         const auto grid = cooperative_groups::this_grid();
         ingress::countedIngressPhase<member, Operands, Grouped, region>(a, gridDim.x, op, aligned);
         grid.sync();
-        if constexpr (selected && Grouped) scorePasses(index, aligned, rdcStorage);
-        else if constexpr (selected) exact_index::publish(index, rdcStorage);
+        if constexpr (selected && Grouped) scorePasses(score.indexer, aligned, rdcStorage);
+        else if constexpr (selected)
+            exact_index::publish<true>(score.indexer, rdcStorage, score.tile, score.firstCompetitivePosition);
         if constexpr (Access == CompressedAccess::None)
-            cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, NativePublication, true, true>(sparse, NativePublication{});
+        {
+            if constexpr (Grouped)
+                cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, NativePublication, true, true>(sparse, NativePublication{});
+            else split_output::variableWindow(sparse, NativePublication{});
+        }
         else
         {
             const cuda_detail::CountedPredecodedSparseArgs reader{sparse, scratch.decoded.operandImage,
                 scratch.decoded.layout, gridDim.x};
             cuda_detail::sparseAttentionBody<true, cuda_detail::CountedPredecodedSparseArgs, NativePublication,
-                false, true>(reader, NativePublication{});
+                false, true, false, false, Grouped ? cuda_detail::JoinedHeadLayout::Fixed512Rotary64 :
+                    cuda_detail::JoinedHeadLayout::Original>(reader, NativePublication{});
         }
         grid.sync();
         auto &pack = *reinterpret_cast<cuda_detail::RawRingPackScratch *>(aligned);

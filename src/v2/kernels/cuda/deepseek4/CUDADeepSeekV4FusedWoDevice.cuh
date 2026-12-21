@@ -32,6 +32,21 @@ struct SparseWoPublication
     { *reinterpret_cast<std::uint32_t *>(head_output+d) = pairRNE(y.x,y.y); }
 };
 
+/** @brief Variable-width pre-sums reuse the original packed key layout. The
+ * key slab can be larger than a fixed 512/64 record; stage Q after its last
+ * warp rather than using the fixed layout's static offsets. */
+template<class Publication>
+__device__ __forceinline__ void variableWindow(const SparseAttentionArgs &a, Publication publication)
+{
+    constexpr auto packed = cuda_detail::countedSparsePackedBytes({kMaxHeadDim, kMaxHeadDim});
+    constexpr auto keyRows = cuda_detail::kWarps * cuda_detail::kAttentionKeyTile *
+        cuda_detail::kAttentionKeyStride * sizeof(std::uint16_t);
+    constexpr auto query = (cuda_detail::kAttentionSliceDims / 16) * cuda_detail::kAttentionSplitTerms *
+        4u * cuda_detail::kThreads * sizeof(std::uint32_t);
+    static_assert(((packed + 15u) & ~15u) + keyRows + query <= pre_attention::kDynamicBytes);
+    cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, Publication, true, false, true, true>(a, publication);
+}
+
 template<FusedWoMember Member, bool Joined = false, bool LiveProjectionGrid = false>
 __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const Descriptors &maps, unsigned char *storage)
 {
@@ -59,7 +74,8 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
         static_assert(((maxPacked + 15u) & ~15u) + keyRows <= kFusedWoDynamicShared);
         const auto groups = (a.sparse.heads + cuda_detail::kAttentionHeadTile - 1) / cuda_detail::kAttentionHeadTile;
         if (pre_attention::stride() != (Joined ? resident : min(resident, rows * groups))) cuda_detail::invalidDeviceState();
-        cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, SparseWoPublication, true, Joined>(a.sparse, publication);
+        if constexpr (LiveProjectionGrid) variableWindow(a.sparse, publication);
+        else cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, SparseWoPublication, true, Joined>(a.sparse, publication);
     }
     else
     {
@@ -68,7 +84,8 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
             cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned);
         else
             cuda_detail::sparseAttentionBody<true, cuda_detail::CountedPredecodedSparseArgs, SparseWoPublication,
-                false, Joined>(sparse, publication);
+                false, Joined, false, false, LiveProjectionGrid ? cuda_detail::JoinedHeadLayout::Original :
+                    cuda_detail::JoinedHeadLayout::Fixed512Rotary64>(sparse, publication);
     }
 
     // Clear only the dirty in-bounds tail. TMA supplies the remainder of

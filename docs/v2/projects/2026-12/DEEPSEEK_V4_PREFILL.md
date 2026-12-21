@@ -135,29 +135,26 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
-On eligible Hopper shards a cooperative grid reads the prior FFN publication, runs
-ingress, reuses the shared slab for attention, retires raw KV and runs both
-Wo stages before the TP sum. Empty chunks submit no compute. An FP32 mixer
-has 98,304 `float4` loads even for one row.
+Hopper dense TP joins the prior FFN write, ingress, attention, raw KV retirement
+and both Wo stages before the sum. Empty chunks submit no compute.
 
 - Grouped: windows retain K16/term order. Interior split Wo uses transposed BF16
   queries at 32 heads for HCA and CSA. Other compressed layers read FP32 heads
   and decoded K16. Wo retires Q before head reuse.
-- Exact: eligible mapped shards retain the FP32 residual and sum. Selected attention
-  uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
-  Wo maps bound each group to physical rows, not an M64-rounded allocation.
-- Roster219: with split BF16 Wo, general Hopper weights share one projection
-  loop across HC, normalized and query waves. Packed HC sizes its launch from
-  live K32 work, not an absent FP32 mixer plane. The device-linked grid retains
-  one CTA per SM. `ptxas` warns of WGMMA serialization around external calls.
-  The hot split BF16 member retains two CTAs per SM.
-- Output220: FP32 residual shards without a BF16 pair keep the FP32 attention
-  image. Separate compiled Wo-A readers for pipelined Q8 and direct tiles keep
-  all 12 pre-sums under 704 KiB each. Wo-B borrows IQ tables by reference;
-  a by-value K32 descriptor used 16 B of stack. One CTA per SM.
-- Trunk221: grouped native Wo retains these FP32 edges. CSA scores E4M3 queries
-  locally on an aligned slab; radix selection starts at the unshifted base. The
-  grouped post selector sizes the FFN independently. GPU tests pending.
+- Exact: FP32 residual and sum. The fixed split BF16 reader uses two CTAs per
+  SM, transposed integer MMA and an ordered FP32 head fold. Wo maps bound each
+  group to physical rows, not an M64-rounded allocation.
+- Geometry222: variable heads share the normalized/query projection loop. The
+  original MXFP4 query finish does RoPE and K32 butterflies in registers, then
+  parks each lane's cross-plane operands in the retired slab. One rolled loop
+  replaces five width specializations. The scorer uses the admitted tile and
+  first competitive position. General weights share the loop with HC and size
+  their grid from live pack work. Device-linked entries use one CTA per SM;
+  `ptxas` warns of WGMMA serialization around external calls.
+- Native Wo retains the FP32 attention image. Separate pipelined Q8 and direct
+  Wo-A readers fit the 704 KiB limit; Wo-B borrows IQ tables by reference.
+  Grouped CSA scores E4M3 queries locally on aligned storage; radix selection
+  starts at the unshifted base. Post sizing is independent of Wo precision.
 
 Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
 partial. It shares K32 scratch across projections and reads compact keys directly.
@@ -213,7 +210,7 @@ that indexer passed 42/47; grouped BF16 alone passed 45/47.
 
 ## Open work
 
-- Join remaining Hopper geometries. Verify mixed weighting and the head grid,
-  count launches and time both phases on both topologies.
+- Replay the variable-width readers, mixed weighting and head grid. Measure
+  actual launches and time both phases on both topologies.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).

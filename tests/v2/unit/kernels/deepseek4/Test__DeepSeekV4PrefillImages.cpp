@@ -530,6 +530,13 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     using Ingress = cuda::pre_attention::Ingress;
     for (bool selected : {false, true})
     {
+        const Grid variable(device, rows, positions.data(), selected, Cut::JoinedHopperVariable, exact);
+        EXPECT_EQ(variable.joinedIngress(), Ingress::HopperVariable);
+        EXPECT_TRUE(variable.fusesProjection());
+        EXPECT_FALSE(variable.usesOriginalWo());
+        EXPECT_FALSE(variable.exchangesShortlist());
+        EXPECT_EQ(variable.sparseImage(), SparseQueryImage::FloatHeads);
+        EXPECT_EQ(variable.indexerArithmetic(), IndexerArithmetic::Exact);
         const Grid hot(device, rows, positions.data(), selected, Cut::JoinedNativeHot, exact);
         const Grid mixed(device, rows, positions.data(), selected, Cut::JoinedNativeGeneral, exact);
         EXPECT_EQ(hot.joinedIngress(), Ingress::HopperNativeHot);
@@ -546,8 +553,11 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
         {
             EXPECT_NE(hot.captureSignature(role), mixed.captureSignature(role));
+            EXPECT_NE(variable.captureSignature(role), hot.captureSignature(role));
+            EXPECT_NE(variable.captureSignature(role), mixed.captureSignature(role));
             for (const auto *grid : {&portable, &portableCSA, &window, &hca, &csa, &general, &generalCSA})
             {
+                EXPECT_NE(variable.captureSignature(role), grid->captureSignature(role));
                 EXPECT_NE(hot.captureSignature(role), grid->captureSignature(role));
                 EXPECT_NE(mixed.captureSignature(role), grid->captureSignature(role));
             }
@@ -570,7 +580,7 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         EXPECT_THROW(Grid(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, exact), std::invalid_argument);
         EXPECT_THROW(Grid(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, grouped,
             selected ? IndexQueryImage::FloatHeads : IndexQueryImage::SwizzledE4M3), std::invalid_argument);
-        for (auto cut : {Cut::JoinedNativeHot, Cut::JoinedNativeGeneral})
+        for (auto cut : {Cut::JoinedNativeHot, Cut::JoinedNativeGeneral, Cut::JoinedHopperVariable})
         {
             EXPECT_THROW(Grid(device, rows, positions.data(), selected, cut, grouped), std::invalid_argument);
             EXPECT_THROW(Grid(device, rows, positions.data(), selected, cut, exact,

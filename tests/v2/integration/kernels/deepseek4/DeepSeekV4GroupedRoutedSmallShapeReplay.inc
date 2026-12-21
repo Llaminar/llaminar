@@ -79,6 +79,25 @@ TEST_F(DeepSeekV4CUDAKernels, CountedExactWindowReplay)
     replayGroupedPost(GroupedReplay::ExactWindow);
 }
 
+/** @test Non-release K320 attention, split and original projections, and a 32x64 top-257 index. */
+TEST_F(DeepSeekV4CUDAKernels, CountedVariableWindowReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::VariableWindow, 7));
+    replayGroupedPost(GroupedReplay::VariableWindow, 7, WoReplay::NativeDirect);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedVariableHCAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::VariableHCA, 16));
+    replayGroupedPost(GroupedReplay::VariableHCA, 16, WoReplay::NativeQ8);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedVariableCSAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::VariableCSA, 13));
+    replayGroupedPost(GroupedReplay::VariableCSA, 13, WoReplay::NativeDirect);
+}
+
 TEST_F(DeepSeekV4CUDAKernels, CountedExactHCAReplay)
 {
     ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::ExactHCA, 16));

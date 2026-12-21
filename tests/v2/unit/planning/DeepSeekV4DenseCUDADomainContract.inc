@@ -247,12 +247,21 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAArrivalQuoteCountsOnlyItsOriginalWork
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 1, 1, false), 0u);
     EXPECT_EQ(deepseek4::residentCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21), 43u);
     EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 1, 2, false), std::invalid_argument);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true), 195u);
+    // A selected layer and a window layer have the same two compute handles.
+    for (auto selected : {0u, 21u, 43u})
+        EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, selected, true), 88u);
     constexpr auto mapped = deepseek4::CUDARouteTransfer::MappedCohort;
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, mapped), 238u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, mapped), 131u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, mapped), 0u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true), 28u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false), 5u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true), 14u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false), 3u);
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, (max - 1) / 2, 0, false), max);
+    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, (max - 1) / 2, 0, true),
+        std::overflow_error);
+    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, max / 3, 0, true, mapped),
+        std::overflow_error);
+    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 0, 0, true), std::invalid_argument);
     EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 3, 4, true), std::invalid_argument);
 }
 

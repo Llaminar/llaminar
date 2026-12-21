@@ -28,6 +28,12 @@ namespace llaminar2::test
                 keys + format.entryBytes() * blockIdx.x);
         }
 
+        __global__ __launch_bounds__(kThreads) void variableIndexQueryCut(deepseek4::HeadNormRopeArgs a, unsigned heads)
+        {
+            __shared__ index_query::VariableHeadBank bank;
+            index_query::publishVariable(a, heads, bank);
+        }
+
         __global__ __launch_bounds__(kThreads) void indexQueryProjectionCut(deepseek4::HeadNormRopeArgs a,
             unsigned heads, deepseek4::IndexerArithmetic mode)
         {
@@ -39,6 +45,17 @@ namespace llaminar2::test
     {
         if (!stream || !count || !heads || !keys) throw std::invalid_argument("invalid key cut");
         indexKeyCut<<<count, kThreads, 0, stream>>>(heads, keys);
+        return cudaGetLastError();
+    }
+
+    /** @brief Force warp reuse across successive heads and a partial final CTA. */
+    cudaError_t recordDeepSeekV4VariableIndexQueryCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream)
+    {
+        if (!stream || !index_query::admits(a) || a.quant != deepseek4::ActivationQuant::HadamardFP4)
+            throw std::invalid_argument("invalid variable index-query replay binding");
+        const auto heads = static_cast<unsigned>(a.extent.rows) * static_cast<unsigned>(a.heads);
+        const auto tiles = index_query::tiles(heads);
+        variableIndexQueryCut<<<tiles < 2u ? tiles : 2u, kThreads, 0, stream>>>(a, heads);
         return cudaGetLastError();
     }
 

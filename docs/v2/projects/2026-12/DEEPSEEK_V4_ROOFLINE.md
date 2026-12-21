@@ -17,10 +17,10 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
-Trunk221: [grouped native Wo](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
-**Offline only**: Release core `b1f7a9755b9ed3dc`, audit `823add4f79352b67`.
-34/34 host and five policy checks passed. 29 CUDA replays listed, not run.
-Six new SM90a entries: 198–214 registers, ≤615,296 B, zero stack/local.
+Geometry222: [variable heads](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+**Offline**: Release `7c23e6880e789c9a`, audit `e992e6388d7f3957`.
+34 host and five policy checks passed. 33 CUDA tests listed, not run.
+24 linked SM90a pre-sums: 166–250 registers, ≤689,536 B, zero stack/local.
 No new timing or measured grid counts.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the

@@ -341,7 +341,7 @@ __device__ __forceinline__ void projectWave(const Wave &w,
             }
         }
         if constexpr (Member == IngressMember::HopperBF16)
-            if (b[i].mapped && ((Wave::capacity == 7 && rows > 512u && w.reduction == 4096u && p.columns % 128u == 0) ||
+            if (b[i].mapped && ((!paired && rows > 512u && w.reduction == 4096u && p.columns % 128u == 0) ||
                                 (paired && pairedQueryGeometry(rows, p.columns, w.reduction))))
             {
                 PairedQueryRing::project(a,paired ? paired[i] : b[i].wide,p.output,rows,p.columns,w.reduction,storage,ready);
@@ -669,7 +669,27 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
 } // namespace query8
 
 /** @brief Only joined members keep the full cooperative grid across the query publication. */
-enum class IngressRegion { Separate, JoinedUnindexed, JoinedIndexed };
+enum class IngressRegion { Separate, JoinedUnindexed, JoinedIndexed, VariableUnindexed, VariableIndexed };
+
+/** @brief Finish an original FP32 query projection without retaining standalone
+ * fixed-CTA code. The hot wave preserves its 512/64 rotary reduction; the
+ * general wave always uses the dynamic head finisher, just as in isolation. */
+template<IngressMember Member, IngressRegion Region>
+__device__ __forceinline__ void finishVariableHeads(const PrefillIngressArgs &a, unsigned rows, unsigned char *storage)
+{
+    static_assert(sizeof(counted_index_query::VariableHeadBank) <= kHopperIngressDynamicShared);
+    constexpr auto warps = counted_query::kWarpsPerCTA;
+    for (auto task = blockIdx.x * warps + threadIdx.x / 32u; task < rows * unsigned(a.queryFinish.heads);
+         task += gridDim.x * warps)
+    {
+        if (Member == IngressMember::HopperBF16 && a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64)
+            counted_query::publishHead512Rotary64(a.queryFinish, task);
+        else counted_query::publishHead(a.queryFinish, task);
+    }
+    if constexpr (Region == IngressRegion::VariableIndexed)
+        counted_index_query::publishVariable(a.indexFinish, rows * unsigned(a.indexFinish.heads),
+            *reinterpret_cast<counted_index_query::VariableHeadBank *>(storage));
+}
 
 /** @brief Borrow an immutable roster without copying or padding its weights.
  * The cold general member shares one set of WGMMA, original floating and
@@ -728,17 +748,7 @@ __device__ __forceinline__ void generalIngressWaves(const PrefillIngressArgs &a,
             grid.sync();
         }
         else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
-        else
-        {
-            // Joined selection owns the original MXFP4 128-wide index heads.
-            // Do not retain all standalone Hadamard widths through the score loop.
-            constexpr auto warps = counted_query::kWarpsPerCTA;
-            for (auto task = blockIdx.x * warps + threadIdx.x / 32u; task < rows * unsigned(a.queryFinish.heads);
-                task += gridDim.x * warps)
-                counted_query::publishHead(a.queryFinish, task);
-            if constexpr (Region == IngressRegion::JoinedIndexed)
-                counted_index_query::publishHeads<128>(a.indexFinish, rows * 64u);
-        }
+        else finishVariableHeads<IngressMember::HopperGeneral, Region>(a, rows, storage);
     }
 }
 
@@ -756,6 +766,9 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         else return op;
     }(operands);
     const wave::bk::BorrowedResidentBK64IQ tables{}; // Hot BF16 projections never consume native leaves.
+    constexpr bool variable = Region == IngressRegion::VariableIndexed || Region == IngressRegion::VariableUnindexed;
+    static_assert(!variable || !PackedQuery);
+    static_assert(Member != IngressMember::HopperGeneral || variable || Region == IngressRegion::Separate);
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
     if (!rows || gridDim.x!=(Region != IngressRegion::Separate ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
         cuda_detail::invalidDeviceState();
@@ -858,7 +871,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 [&](unsigned r, unsigned d, float v) {
                     maps.activation[static_cast<std::size_t>(r) * hc_row::kHidden + d] = static_cast<std::uint16_t>(pairRNE(v, v));
                 }, PackedQuery ? hc_row::TrunkIO::FP32ToBF16 : hc_row::TrunkIO::FP32);
-        else if constexpr (PackedQuery || Region != IngressRegion::Separate) cuda_detail::invalidDeviceState();
+        else if constexpr (PackedQuery || (!variable && Region != IngressRegion::Separate)) cuda_detail::invalidDeviceState();
         else hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
     }
     grid.sync();
@@ -874,6 +887,32 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         joinSplit(grid);
     };
     roundNormalizedWave();
+    if constexpr (variable && Member == IngressMember::HopperBF16)
+    {
+        // Both waves borrow the same four tile widths. A single loop also
+        // keeps the paired reader in the text budget alongside native Wo.
+        // Only query maps use a separate paired descriptor; normalized pairs
+        // continue to use their original wide descriptor.
+#pragma unroll 1
+        for (unsigned phase = 1; phase < 3; ++phase)
+        {
+            const auto view = phase == 1 ? GeneralWaveView(a.normalized) : GeneralWaveView(a.query);
+            const auto *weights = phase == 1 ? maps.normalized : maps.query;
+            const auto *paired = phase == 1 ? nullptr : maps.pairedQuery;
+            projectWave<Member>(view, maps.a[phase], weights, rows, ring, ready, a.bank, grid, tables, paired);
+            grid.sync();
+            if (phase == 1)
+            {
+                finishIngressBottleneckAndRaw(a, rows, *reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(alignedStorage));
+                grid.sync();
+                producePlane(a.query.input, maps.activation, rows, live, a.query.reduction);
+                joinSplit(grid);
+            }
+        }
+        finishVariableHeads<Member, Region>(a, rows, alignedStorage);
+        commit();
+        return;
+    }
     projectWave<Member>(a.normalized,maps.a[1],maps.normalized,rows,ring,ready,a.bank,grid,tables);
     grid.sync();
 
