@@ -86,7 +86,7 @@ Report medians across four servers per arm. No profiling or device timestamps.
 (separate medians). Wait includes outstanding GPU work, not just D2H. The listener
 also changed, but host handling does not explain the extra wait. The three pre-sum
 entries moved 7,040 bytes in the cubin without instruction changes. File offsets
-are not loaded addresses. Cause unresolved; Window191 and Compact210 are untimed.
+are not loaded addresses. Cause unresolved; no matched timings after Join188.
 
 Earlier: TC8 → Pairs1601 19.7845 → 10.6425 ms/token; Pairs1601 → Merge186
 10.6422 → 10.6418.

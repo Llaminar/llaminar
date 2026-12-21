@@ -7,8 +7,8 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
 at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers and passed GPU checks. Compact210 (`7ef2a48e2`) adds indexed and
-exact paths but has only offline checks. Neither later build has matched timing.
+window layers and passed GPU checks. Compact210 and Grouped212 extend coverage
+but have only offline checks. No matched timing after Join188.
 
 ## Historical vLLM comparison
 
@@ -141,19 +141,20 @@ ingress, reuses its 110 KiB shared slab for attention, retires raw KV and runs b
 Wo stages before the original TP sum. Empty chunks submit no compute. Even one row
 has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
 
-- Grouped: window queries keep three BF16 terms in K16/term order. Interior HCA
-  and CSA use transposed BF16 queries and decoded KV. Indexed CSA scores E4M3
-  queries in bounded passes with two warpgroups. Terminal CSA retains the FP32
-  query, decoded K16 reader and FP32 sum. Sequence publication follows Wo.
+- Grouped: windows retain K16/term order. Interior HCA and CSA use transposed BF16
+  queries at 32 heads, otherwise FP32 heads and decoded K16, with packed BF16 sums.
+  Standalone terminal layers use FP32 queries and sums. The surviving Wo node retires
+  Q before head reuse. CSA scores E4M3 queries in bounded two-warpgroup passes.
 - Exact: eligible mapped shards retain the FP32 residual and sum. Selected attention
   uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
   Wo maps bound each group to physical rows, not an M64-rounded allocation.
 
-Compact210: 25 focused host tests passed. Seven linked SM90a entries use 127–128
-registers/thread, zero stack/local and ≤560,128 B of text. Eight CUDA replays were
-listed, **not run**. They compare separate and joined arithmetic; grid probes use a
-distinct capture. Post consumes an independent reduced input. Short exact cases use
-1/16/7 rows for window/HCA/CSA. These fixtures do not establish mixed model parity.
+Grouped212 (`ab0520062`): 25 focused host tests passed. Eight linked SM90a entries
+use 127–128 registers/thread, zero stack/local and ≤560,128 B of text. Twelve CUDA
+replays were listed, **not run**. They compare separate and joined arithmetic; grid
+probes use a distinct capture. Post consumes an independent reduced input. Tests
+include 24/16-head HCA/CSA and 1/16/7-row exact window/HCA/CSA. Affected objects
+also passed compile guards on SM80/86/89/90/121 (Hopper-only sources: SM90a).
 
 The historical ingress and post grids did not include all attention and projection work.
 Counting those two owners does not prove only two compute grids executed.
@@ -168,7 +169,7 @@ The CUDA panel replay exercises top-k 2/6/7/13, including partial and repeated p
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
-Striped CSA assigns complete 64-row groups of competitive queries per rank. With
+CSA stripes only when all ranks read rank-major IDs. It assigns complete 64-row groups per rank. With
 peer push, the grid exchanges only 512 IDs per assigned row through retired query
 storage on the original communicator. Ranks compute the ragged suffix locally.
 
@@ -203,7 +204,7 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- Join grouped terminal window/HCA and non-transposed interiors. Check both topologies on GPU,
-  count actual launches and time both phases.
+- Mixed execution still weights routes at the root and adds the shared result outside the
+  two grids. Remove this extra compute. Count launches and time both phases on both topologies.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).
