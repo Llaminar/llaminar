@@ -183,6 +183,8 @@ namespace llaminar2
                     full_weights_.push_back(const_cast<ITensor *>(r.dt_bias));
                     full_weights_.push_back(const_cast<ITensor *>(o.gated_norm->gamma));
                 }
+                same_prepared_store_ = params.prepared_store &&
+                    (!full_gdn_ || full_gdn_->out_proj.prepared_store == params.prepared_store);
             }
 
             ComputeStageType type() const override { return ComputeStageType::GDN_PROJECTION; }
@@ -403,12 +405,12 @@ namespace llaminar2
                     ssm_out_engine_ = o.prepared_store->gemmKernel(*o.prepared_ref);
                     require(ssm_source && ssm_source->immutable && ssm_source->tensor == o.B && ssm_out_engine_,
                         "Retained Full GDN lost its immutable ssm_out prepared source or engine");
-                    const auto *conv_kernel = dynamic_cast<const ROCmShortConvolution *>(c.kernel);
-                    const auto *rec_kernel = dynamic_cast<const ROCmGatedDeltaNet *>(r.kernel);
+                    conv_kernel_ = dynamic_cast<const ROCmShortConvolution *>(c.kernel);
+                    rec_kernel_ = dynamic_cast<const ROCmGatedDeltaNet *>(r.kernel);
                     const int conv_state_size = columns_[0] * (c.kernel_size - 1);
                     const int rec_state_size = r.n_heads * r.d_k * r.d_v;
-                    conv_state_ = conv_kernel ? conv_kernel->borrowedLiveDeviceState(conv_state_size) : nullptr;
-                    rec_state_ = rec_kernel ? rec_kernel->borrowedLiveDeviceState(rec_state_size) : nullptr;
+                    conv_state_ = conv_kernel_ ? conv_kernel_->borrowedLiveDeviceState(conv_state_size) : nullptr;
+                    rec_state_ = rec_kernel_ ? rec_kernel_->borrowedLiveDeviceState(rec_state_size) : nullptr;
                     require(conv_state_ && rec_state_,
                         "Retained Full GDN requires already-bound ROCm conv and recurrence device state");
 
@@ -515,7 +517,7 @@ namespace llaminar2
                 if (seal_) { mix(seal_->first); mix(seal_->second); }
                 if (admission_)
                 {
-                    validateStorage(stream_);
+                    validateStorage(stream_, /*validate_hc=*/false);
                     mix(reinterpret_cast<std::uintptr_t>(admission_->function));
                     mix(static_cast<std::uint64_t>(admission_->invocation.trunk_source));
                     mix(reinterpret_cast<std::uintptr_t>(scratch_->data()));
@@ -564,6 +566,7 @@ namespace llaminar2
                 rec_state_ = nullptr;
                 stream_ = nullptr;
                 seal_.reset();
+                validated_store_epoch_ = 0;
                 hc_->invalidatePhaseBindings();
             }
 
@@ -628,16 +631,19 @@ namespace llaminar2
             }
 
             /** @brief Check exact graph storage and immutable engine authority before enqueue. */
-            void validateStorage(void *stream) const
+            void validateStorage(void *stream, bool validate_hc = true) const
             {
                 require(admission_ && stream == stream_ && workspace_ &&
                     workspace_->id() == workspace_id_ &&
-                    workspace_->getBuffer(scratchBank) == scratch_->data() &&
-                    (retainsHalf() || (half_bank_ &&
-                    workspace_->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16) == half_bank_->data())),
+                    scratch_ && scratch_->data() != nullptr &&
+                    (retainsHalf() || (half_bank_ && half_bank_->data() != nullptr)),
                     "Retained GDN captured stream or workspace generation changed");
-                hc_->validatePhaseBindings(stream);
-                require(resolveEngines() == engines_, "Retained GDN prepared scalar engine changed");
+                if (validate_hc)
+                    hc_->validatePhaseBindings(stream);
+                const bool store_unchanged = same_prepared_store_ && validated_store_epoch_ != 0 &&
+                    params().prepared_store->mutationEpoch() == validated_store_epoch_;
+                if (!store_unchanged)
+                    require(resolveEngines() == engines_, "Retained GDN prepared scalar engine changed");
                 for (std::size_t i = 0; i < outputs_.size(); ++i)
                     TransferEngine::instance().requireCapturedDeviceStorage(*outputs_[i].lease,
                         *outputs_[i].tensor, device(), std::size_t(columns_[i]) * sizeof(float));
@@ -649,17 +655,20 @@ namespace llaminar2
                     const std::array<int, 3> full_cols{columns_[0], columns_[1], o.n};
                     for (std::size_t i = 0; i < full_outputs_.size(); ++i)
                         TransferEngine::instance().requireCapturedDeviceStorage(*full_outputs_[i].lease,
-                            *full_outputs_[i].tensor, device(), std::size_t(full_cols[i]) * sizeof(float));
-                    require(o.prepared_store->gemmKernel(*o.prepared_ref) == ssm_out_engine_,
-                        "Retained Full GDN ssm_out engine changed");
-                    const auto *conv_kernel = dynamic_cast<const ROCmShortConvolution *>(c.kernel);
-                    const auto *rec_kernel = dynamic_cast<const ROCmGatedDeltaNet *>(r.kernel);
-                    require(conv_kernel &&
-                        conv_kernel->borrowedLiveDeviceState(columns_[0] * (c.kernel_size - 1)) == conv_state_ &&
-                        rec_kernel &&
-                        rec_kernel->borrowedLiveDeviceState(r.n_heads * r.d_k * r.d_v) == rec_state_,
+                            *full_outputs_[i].tensor, device(), static_cast<std::size_t>(full_cols[i]) * sizeof(float));
+                    if (!store_unchanged)
+                    {
+                        require(o.prepared_store->gemmKernel(*o.prepared_ref) == ssm_out_engine_,
+                            "Retained Full GDN ssm_out engine changed");
+                    }
+                    require(conv_kernel_ &&
+                        conv_kernel_->borrowedLiveDeviceState(columns_[0] * (c.kernel_size - 1)) == conv_state_ &&
+                        rec_kernel_ &&
+                        rec_kernel_->borrowedLiveDeviceState(r.n_heads * r.d_k * r.d_v) == rec_state_,
                         "Retained Full GDN live device state owner changed");
                 }
+                if (!store_unchanged && same_prepared_store_)
+                    validated_store_epoch_ = params().prepared_store->mutationEpoch();
             }
 
             GDNProjectionStage projection_;
@@ -681,6 +690,8 @@ namespace llaminar2
             std::optional<std::pair<std::uint64_t, std::uint64_t>> seal_;
             std::array<ITensorGemm *, 4> engines_{};
             ITensorGemm *ssm_out_engine_ = nullptr;
+            const ROCmShortConvolution *conv_kernel_ = nullptr;
+            const ROCmGatedDeltaNet *rec_kernel_ = nullptr;
             float *conv_state_ = nullptr;
             float *rec_state_ = nullptr;
             std::array<ContiguousFloatingPointWeightDescriptor, 2> half_weights_{};
@@ -693,6 +704,8 @@ namespace llaminar2
             std::shared_ptr<const WorkspaceBufferLease> half_bank_;
             std::optional<native::Admission> admission_;
             TensorBase *mixed_ = nullptr;
+            bool same_prepared_store_ = false;
+            mutable std::uint64_t validated_store_epoch_ = 0;
         };
     }
 

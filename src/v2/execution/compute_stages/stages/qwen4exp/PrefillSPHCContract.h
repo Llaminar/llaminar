@@ -16,10 +16,12 @@
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace llaminar2
 {
+    class MoEOverlayNodeLocalRouteExchange;
     /** @brief Site classification controlling exact 0-ULP arithmetic inside SP-HC. */
     enum class PrefillSPHCSiteKind : std::uint8_t
     {
@@ -69,5 +71,22 @@ namespace llaminar2
          * owned input/output ports. Must be called before graph capture admission.
          */
         virtual void enableSkipHCPrefix() = 0;
+    };
+
+    /** @brief Replaceable NonRootParticipant mapped dense broadcast receiver info for fused SP-HC Phase 0. */
+    struct PrefillSPHCReplaceableDenseReceiveInfo
+    {
+        TensorBase *combined_output = nullptr;
+        BufferId combined_output_buffer_id = BufferId::ATTN_PROJ;
+        std::shared_ptr<MoEOverlayNodeLocalRouteExchange> exchange;
+        bool dense_pub_fp16 = false;
+    };
+
+    /** @brief Cold-graph interface implemented by mapped dense combined-broadcast receiver stages. */
+    class IPrefillSPHCReplaceableDenseReceiveStage
+    {
+    public:
+        virtual ~IPrefillSPHCReplaceableDenseReceiveStage() = default;
+        [[nodiscard]] virtual PrefillSPHCReplaceableDenseReceiveInfo sphcDenseReceiveInfo() const = 0;
     };
 } // namespace llaminar2

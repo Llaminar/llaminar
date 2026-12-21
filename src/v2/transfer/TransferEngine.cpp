@@ -3923,6 +3923,13 @@ namespace llaminar2
             !base->completionEventProtectsDeviceValue_())
             return;
 
+        if (base->last_joined_completion_event_ ==
+                base->device_completion_event_ &&
+            base->last_joined_consumer_stream_ == consumer_stream)
+        {
+            return;
+        }
+
         /*
          * A capture body may consume only dependencies established before
          * beginCapture(). Importing an event recorded by uncaptured work here is
@@ -3932,13 +3939,6 @@ namespace llaminar2
          */
         if (isGraphCaptureActive())
         {
-            if (base->last_joined_completion_event_ ==
-                    base->device_completion_event_ &&
-                base->last_joined_consumer_stream_ == consumer_stream)
-            {
-                return;
-            }
-
             throw std::runtime_error(
                 "TransferEngine::requireDeviceInput found an external producer "
                 "event that was not joined to the exact consumer stream before "

@@ -946,6 +946,10 @@ namespace llaminar2
                                 device.is_cuda() &&
                                 profile.flash_next.has_value() &&
                                 hasStationaryTensorShardTopology(overlay_plan);
+                            config.rocm_qfn_persistent_megakernels =
+                                device.is_rocm() &&
+                                profile.flash_next.has_value() &&
+                                domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
@@ -1352,8 +1356,13 @@ namespace llaminar2
                 const auto backend=BackendSelector::resolve(domain.backend,devices);
                 if(backend!=CollectiveBackendType::NCCL && backend!=CollectiveBackendType::RCCL)
                     throw std::invalid_argument("GPU expert native context BOM requires original NCCL/RCCL");
+                const int expert_collective_rows = std::max(
+                    1,
+                    input.resident_graph_rows > 0
+                        ? std::min(std::max(1, rank_plan.runtime.max_seq_len), input.resident_graph_rows)
+                        : resolveActivationBufferSeqLen(rank_plan.runtime.max_seq_len, devices.front()));
                 const auto collective=CollectiveMemoryEstimator::localTP(
-                    rank_plan.runtime.max_seq_len,profile.d_model,backend);
+                    expert_collective_rows,profile.d_model,backend);
                 for(const auto device:devices) {
                     if(!resource_devices.contains(device))
                         throw std::invalid_argument("GPU expert native context BOM omitted an original local resource");

@@ -682,7 +682,7 @@ namespace
             const auto load_at = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
             {
                 const std::uint32_t e = blk * n_cols + (cb + lc);
-                wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
+                wv = full_hc_native::ntBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
                 // Branch-free L1-hit scale load on both lanes removes EXEC-mask divergence in TwoWay loop.
                 sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
             };
@@ -2690,7 +2690,7 @@ namespace
                         {
                             col_div0.divmod(pair_id, blk0, lc0);
                             const std::uint32_t e0 = blk0 * n_cols + (s0 + lc0);
-                            w0 = full_hc_native::slcBufLoadInt4(pay_view, (e0 << 5) | (half_part << 4));
+                            w0 = full_hc_native::ntBufLoadInt4(pay_view, (e0 << 5) | (half_part << 4));
                             sc0 = full_hc_native::slcBufLoadU16(sc_view, e0 << 1);
                             if (has_t1)
                             {
@@ -2702,7 +2702,7 @@ namespace
                                     ++blk1;
                                 }
                                 const std::uint32_t e1 = blk1 * n_cols + (s0 + lc1);
-                                w1 = full_hc_native::slcBufLoadInt4(pay_view, (e1 << 5) | (half_part << 4));
+                                w1 = full_hc_native::ntBufLoadInt4(pay_view, (e1 << 5) | (half_part << 4));
                                 sc1 = full_hc_native::slcBufLoadU16(sc_view, e1 << 1);
                             }
                         }
@@ -2742,7 +2742,7 @@ namespace
                             const auto load_at0 = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
                             {
                                 const std::uint32_t e = blk * n_cols + (s0 + lc);
-                                wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
+                                wv = full_hc_native::ntBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
                                 sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
                             };
                             const auto step0 = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
@@ -3186,8 +3186,8 @@ namespace
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
                         const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
-                        wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
-                        sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(w_sc_view, e << 1) : 0u;
+                        wv = full_hc_native::ntBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                        sv = full_hc_native::slcBufLoadU16(w_sc_view, e << 1);
                     }
                 };
                 ld_wo(pair_id, wo_w0, wo_s0);
@@ -3576,7 +3576,7 @@ namespace
                 const auto ld_wo_at = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
                 {
                     const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
-                    wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                    wv = full_hc_native::ntBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
                     sv = full_hc_native::slcBufLoadU16(w_sc_view, e << 1);
                 };
                 unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
@@ -3708,8 +3708,8 @@ namespace
                     unsigned blk, lc;
                     col_div.divmod(t, blk, lc);
                     const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
-                    wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
-                    sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(w_sc_view, e << 1) : 0u;
+                    wv = full_hc_native::ntBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                    sv = full_hc_native::slcBufLoadU16(w_sc_view, e << 1);
                 };
                 // Immediately issue tail burst 0 (tasks 2048..2559) right after consuming burst 0 so HBM2
                 // tail fetch overlaps completely with bursts 1, 2, 3!

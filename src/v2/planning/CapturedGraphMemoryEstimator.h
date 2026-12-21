@@ -210,14 +210,15 @@ namespace llaminar2
             GPUGraphMemoryContract::reservationBytesPerExecutable(
                 device, GPUGraphExecutableClass::BoundedFlatHelper),
             "Captured graph helper memory reservation overflows size_t");
-        // Tiny 1-to-6-node flat helpers share CUDA's 2 MiB flat-helper pool slabs
-        // (measured 1.0 MiB aggregate across all flat helpers on sm_86); 256 KiB/slot
-        // preserves >20x aggregate headroom over observed driver pool growth.
-        constexpr std::size_t kCUDABoundedMicroHelperReservationBytes = 256ULL * 1024ULL;
+        // Tiny 1-to-6-node flat helpers share the backend's 2 MiB flat-helper pool slabs
+        // (measured 1.0 MiB aggregate across all flat helpers on sm_86 and 0 B device-pool
+        // growth on HIP where graphs live in host RAM); 256 KiB/slot preserves >20x aggregate
+        // headroom over observed driver pool growth on both CUDA and ROCm.
+        constexpr std::size_t kBoundedMicroHelperReservationBytes = 256ULL * 1024ULL;
         const auto micro_helper_bytes = captured_graph_memory_detail::checkedMultiply(
             inventory.bounded_micro_helper_executable_count,
-            device.is_cuda()
-                ? kCUDABoundedMicroHelperReservationBytes
+            (device.is_cuda() || device.is_rocm())
+                ? kBoundedMicroHelperReservationBytes
                 : GPUGraphMemoryContract::reservationBytesPerExecutable(
                       device, GPUGraphExecutableClass::BoundedFlatHelper),
             "Captured graph micro-helper memory reservation overflows size_t");

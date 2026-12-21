@@ -36,6 +36,7 @@ namespace llaminar2::cuda::retained_prefill_sp_hc
         float hc_eps = 1e-6f;
         bool write_only = false;                  ///< Terminal L47 FFN write-only mode before final 4H trunk AllGather.
         bool read_global_trunk_offset = false;    ///< sp_first entry: read prev_write_residual + r_start * 4H into trunk_out.
+        bool read_global_block_offset = false;    ///< Already-reduced global [M, H] block: read prev_write_block + r_start * H.
         bool iq4nl_hc_fast = false;               ///< Match ShardIQd IQ4_NL Split-K HCDown path on HCFFN sites.
         int ref_hc_down_ctas = 0;                 ///< Reference fast-shard CTA count for Split-K parity.
 

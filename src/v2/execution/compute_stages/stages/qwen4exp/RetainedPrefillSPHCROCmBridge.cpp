@@ -101,6 +101,7 @@ namespace llaminar2::sphc_bridge
         inv.site_kind = static_cast<sp::SPHCSiteKind>(static_cast<std::uint8_t>(args.site_kind));
         inv.write_only = args.write_only;
         inv.read_global_trunk_offset = args.read_global_trunk_offset;
+        inv.read_global_block_offset = args.read_global_block_offset;
         inv.iq4nl_hc_fast = args.iq4nl_hc_fast;
         inv.has_previous_write = args.has_previous_write;
         inv.prev_write_residual = args.prev_write_residual;
@@ -131,11 +132,16 @@ namespace llaminar2::sphc_bridge
         inv.peer_push = args.peer_push;
         inv.peer_rs_input = args.peer_rs_input;
         inv.peer_rs_via_fp16 = args.peer_rs_via_fp16;
+        inv.dense_pub_fp16 = args.dense_pub_fp16;
+        inv.dense_pub_control = args.dense_pub_control;
+        inv.dense_pub_local_peer = args.dense_pub_local_peer;
+        inv.dense_pub_payload = args.dense_pub_payload;
         inv.peer_ag_output = args.peer_ag_output;
         inv.peer_ag_columns = args.peer_ag_columns;
 
         auto handle = ROCmHandlePtr(new ROCmHandle());
-        const hipError_t st = sp::prepareROCmRetainedPrefillSPHC(inv, args.device_ordinal, handle->admission);
+        const hipError_t st = sp::prepareROCmRetainedPrefillSPHC(
+            inv, args.device_ordinal, handle->admission, args.reserve_coresidency);
         if (st != hipSuccess)
         {
             throw std::runtime_error("RetainedPrefillSPHC ROCm admission failed: " +

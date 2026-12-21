@@ -135,6 +135,9 @@ struct Fixture
           observations(std::size_t(rows) * core_heads), partials(std::size_t(rows) * core_heads * QwenSparsePartitions),
           keys(host_key.size() * (representation == QwenSparseScalar::FP32 ? 4 : 2)), vals(keys.size)
     {
+#ifdef QSA_ROCM_RUNTIME
+        llaminar2::initializeROCmHardwareMetadata();
+#endif
         check(QSA_RT(StreamCreateWithFlags)(&stream, QSA_RT(StreamNonBlocking)));
         for (int position = 0; position < positions; ++position)
             for (int pair = 0; pair < 32; ++pair)

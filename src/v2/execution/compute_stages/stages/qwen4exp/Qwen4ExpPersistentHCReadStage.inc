@@ -293,7 +293,7 @@ public:
             if(!requiresStorage(root.tensor)){root.pointer=nullptr;root.lease.reset();continue;}
             check(root.tensor->current_device()==device()&&root.tensor->gpu_data_ptr(),"Persistent HC original tensors are not prebound");
             root.pointer=root.tensor->gpu_data_ptr();
-            root.lease=TransferEngine{}.retainCapturedDeviceStorage(*root.tensor,device(),root.bytes);
+            root.lease=TransferEngine::instance().retainCapturedDeviceStorage(*root.tensor,device(),root.bytes);
         }
         if(previous_write_&&injection_&&previous_write_->gateLogits.tensor==injection_->tensor) {
             const auto& gate=previous_write_->gateLogits;
@@ -681,7 +681,7 @@ private:
                 continue;
             }
             if(root.tensor->gpu_data_ptr()!=root.pointer)throw std::logic_error("Persistent HC public pointer changed");
-            TransferEngine{}.requireCapturedDeviceStorage(*root.lease,*root.tensor,device(),root.bytes);
+            TransferEngine::instance().requireCapturedDeviceStorage(*root.lease,*root.tensor,device(),root.bytes);
         }
         for(const auto& bank:banks_)if(!bank.lease||bank.lease->data()!=bank.pointer||bank.lease->sizeBytes()!=bank.bytes)
             throw std::logic_error("Persistent HC named scratch binding changed");

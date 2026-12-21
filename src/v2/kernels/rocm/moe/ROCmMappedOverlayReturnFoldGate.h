@@ -69,6 +69,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             MoENodeLocalRouteOwnership::ExclusiveParticipant;
         const float *cohort_route_weights = nullptr;
         std::uint32_t cohort_route_capacity = 0u;
+        bool prefolded_cohort_rows = false; ///< Prefill ContinuationCohort: peers publish pre-weighted [M, H] row sums instead of [M*K, H] slots.
         MoENodeLocalRoutePayloadPrecision payload_precision =
             MoENodeLocalRoutePayloadPrecision::FP32;
         std::int32_t *validation_status = nullptr;
@@ -87,6 +88,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
 
         // Optional fused mapped dense broadcast of `combined_output` to continuation peers
         bool fuse_mapped_dense_broadcast = false;
+        bool dense_pub_fp16 = false;
         MoENodeLocalDensePublicationDeviceBinding dense_pub{};
 
         // Persistent zero-initialized barrier words (>= kBarrierStateBytes)
@@ -99,6 +101,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         DeviceId device = DeviceId::invalid();
         std::uint64_t generation = 0u;
         MappedOverlayReturnFoldGateInvocation invocation{};
+        const void *kernel_fn = nullptr;
         unsigned grid_blocks = 0u;
         unsigned block_threads = 256u;
     };
@@ -112,7 +115,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         const float *shared_output = nullptr; ///< Optional peer partial shared_output `[physical_rows, d_model]`
         const std::int32_t *live_rows = nullptr;
         std::uint32_t physical_rows = 0u;
+        const float *cohort_route_weights = nullptr;
+        std::uint32_t top_k = 0u;
+        bool prefolded_cohort_rows = false;
         std::uint32_t *barrier_state = nullptr;
+        std::uint32_t *routes_ready_flag = nullptr;
+        bool co_resident_launch = false;
         unsigned grid_blocks = 0u;
         unsigned block_threads = 256u;
     };
@@ -124,6 +132,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t d_model = 0u;
         const std::int32_t *live_rows = nullptr;
         float *combined_output = nullptr;
+        bool dense_pub_fp16 = false;
         MoENodeLocalDensePublicationDeviceBinding dense_pub{};
         std::uint32_t *barrier_state = nullptr;
     };
@@ -156,6 +165,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t lane_count = 0u;
         std::uint32_t physical_rows = 0u;
         std::uint32_t *barrier_state = nullptr;
+        std::uint32_t *routes_ready_flag = nullptr;
+        bool co_resident_launch = false;
         unsigned grid_blocks = 0u;
         unsigned block_threads = 256u;
     };
@@ -180,7 +191,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint64_t workspace_generation,
         const float *shared_output = nullptr,
         const std::int32_t *live_rows = nullptr,
-        std::uint32_t physical_rows = 0u);
+        std::uint32_t physical_rows = 0u,
+        const float *cohort_route_weights = nullptr,
+        std::uint32_t top_k = 0u,
+        bool prefolded_cohort_rows = false);
 
     /** @brief Launch the prepared 1-kernel NonRootParticipant peer sparse publish megakernel. */
     void launchROCmMappedOverlayPeerPublish(
@@ -207,7 +221,9 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t lane_count,
         std::uint32_t physical_rows,
         std::uint32_t *barrier_state,
-        std::uint64_t workspace_generation);
+        std::uint64_t workspace_generation,
+        std::uint32_t *routes_ready_flag = nullptr,
+        bool co_resident_launch = false);
 
     /** @brief Launch the prepared 1-kernel O(1)-in-lanes mapped dispatch pack batch megakernel. */
     void launchROCmMappedOverlayDispatchPackBatch(
@@ -224,5 +240,36 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t lane_count,
         int device_ordinal,
         void *stream);
+
+    /** @brief Persistent non-null secondary stream + fork/join events for co-resident PrefillHCFFN overlap. */
+    struct MappedOverlayCoResidentOverlapHandles
+    {
+        int device_ordinal = -1;
+        void *overlap_stream = nullptr;
+        void *fork_event = nullptr;
+        void *join_event = nullptr;
+
+        [[nodiscard]] bool valid() const noexcept
+        {
+            return device_ordinal >= 0 && overlap_stream != nullptr &&
+                   fork_event != nullptr && join_event != nullptr;
+        }
+    };
+
+    /** @brief Create persistent non-null overlap stream + fork/join events cold (outside graph capture). */
+    MappedOverlayCoResidentOverlapHandles createROCmMappedOverlayCoResidentOverlap(int device_ordinal);
+
+    /** @brief Destroy persistent overlap stream + fork/join events safely. */
+    void destroyROCmMappedOverlayCoResidentOverlap(MappedOverlayCoResidentOverlapHandles &handles) noexcept;
+
+    /** @brief Record fork event on @p primary_stream and make @p handles.overlap_stream wait on it. */
+    void forkROCmMappedOverlayCoResidentOverlap(
+        const MappedOverlayCoResidentOverlapHandles &handles,
+        void *primary_stream);
+
+    /** @brief Record join event on @p handles.overlap_stream and make @p primary_stream wait on it. */
+    void joinROCmMappedOverlayCoResidentOverlap(
+        const MappedOverlayCoResidentOverlapHandles &handles,
+        void *primary_stream);
 
 } // namespace llaminar2::rocm::mapped_overlay_return_fold_gate

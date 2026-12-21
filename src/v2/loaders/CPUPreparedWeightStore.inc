@@ -42,7 +42,7 @@ std::unique_ptr<PreparedWeightStore::CPUPreparation> PreparedWeightStore::beginC
             throw std::invalid_argument("CPU source preparation changed its original fragment/NUMA identity");
     }
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         if(entries_.contains(keyFor(original.binding_id,device)) || embedding_entries_.contains(keyFor(original.binding_id,device)))
             throw std::logic_error("CPU source binding already has completed final storage");
     }
@@ -92,7 +92,7 @@ WeightBinding PreparedWeightStore::finishCPUPreparation(std::unique_ptr<CPUPrepa
         handle->prepared_weights->kernel=handle->prepared_weights->owned_kernel.get();
     }
     validateBindingForStore(binding,model_id_,kind);
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto key=keyFor(ref);
     if(entries_.contains(key) || embedding_entries_.contains(key))throw std::logic_error("CPU final commit would replace an existing completed owner");
     publishGemmEntry(key,Entry{binding,ref,std::move(handle),state.owner});

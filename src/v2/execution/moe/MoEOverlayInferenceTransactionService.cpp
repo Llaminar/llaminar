@@ -52,7 +52,7 @@ namespace llaminar2
         class AdaptivePollBackoff
         {
         public:
-            static constexpr std::uint32_t kHotSpinIterations = 128u;
+            static constexpr std::uint32_t kHotSpinIterations = 65536u;
 
             void reset() noexcept { empty_polls_ = 0u; }
 
@@ -1768,7 +1768,8 @@ namespace llaminar2
     bool MoEOverlayInferenceTransactionCoordinator::
         beginGraphSequenceLocked(
             int draft_depth,
-            std::string *error)
+            std::string *error,
+            bool skip_neural_draft)
     {
         if (error)
             error->clear();
@@ -1815,6 +1816,7 @@ namespace llaminar2
         execution_sequence_.draft_depth = draft_depth;
         execution_sequence_.next_graph_ordinal = 0;
         execution_sequence_.mtp_draft_remote =
+            !skip_neural_draft &&
             bound_mtp_draft_remote_participation_.value_or(true);
         execution_sequence_.placement_epoch = placement_epoch;
         execution_sequence_.sequence_id = next_sequence_id_++;
@@ -2878,7 +2880,7 @@ namespace llaminar2
             return true;
         }
         if (execution_sequence_.active() || transaction_count_ != 0 ||
-            !beginGraphSequenceLocked(transition.draftDepth(), error))
+            !beginGraphSequenceLocked(transition.draftDepth(), error, transition.skipNeuralDraft()))
             return failLocked("ExpertOverlay continuation admission cannot retire or replace an existing sequence", error);
         last_hosted_sequence_transition_ = transition;
         return true;
@@ -2973,7 +2975,8 @@ namespace llaminar2
         }
         if (transition.kind() !=
                 HostedGraphSequenceTransition::Kind::Terminal &&
-            !beginGraphSequenceLocked(transition.draftDepth(), error))
+            !beginGraphSequenceLocked(
+                transition.draftDepth(), error, transition.skipNeuralDraft()))
         {
             return false;
         }

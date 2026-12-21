@@ -377,6 +377,172 @@ namespace
                 packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt);
     }
 
+    /**
+     * @brief Exact 0-ULP 16-col (1-ZMM / 64B cache-line) SignedInt8SingleScale (Q8_0) AVX-512 GEMV.
+     *
+     * Increases task parallelism 4x on low-M/low-expert CPU follower decode (e.g. 1-2 active experts
+     * at TP2 intermediate=256 -> 32-64 Gate/Up tasks across 28 physical cores instead of 8-16) with
+     * zero wasted cache-line bytes (1 ZMM = 64 B) and exact K-partition accumulation order.
+     */
+    template <CPUProjectionNumericalPolicy Policy>
+    inline void runSignedInt8Subchunk16AVX512Impl(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *const *rows,
+        int strip_rows,
+        float (*out_buf)[16],
+        int chunk,
+        int z_sub,
+        int k_blocks,
+        int k_tiles,
+        int bpt) noexcept
+    {
+        const uint8_t *const base = packed.interleavedBase();
+        const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
+        const size_t chunk_origin = static_cast<size_t>(chunk) * static_cast<size_t>(packed.blocks_per_row);
+        const size_t z_byte_off = static_cast<size_t>(z_sub) * 64u;
+        const int z_col_off = z_sub * 16;
+        const __m512i sign_bit = _mm512_set1_epi8(-128);
+
+        for (int r = 0; r < strip_rows; ++r)
+        {
+            const Q8_1Block *const row = rows[r];
+            __m512 total = _mm512_setzero_ps();
+            for (int kt = 0; kt < k_tiles; ++kt)
+            {
+                const int kb_start = (k_tiles <= 1) ? 0 : kt * bpt;
+                const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
+                __m512 fp = _mm512_setzero_ps();
+                for (int kb = kb_start; kb < kb_end; ++kb)
+                {
+                    const Q8_1Block &a = row[kb];
+                    const uint8_t *const unit = base + (chunk_origin + static_cast<size_t>(kb)) * block_stride + z_byte_off;
+                    __m512i iacc = _mm512_setzero_si512();
+                    for (int g = 0; g < 8; ++g)
+                    {
+                        int32_t w;
+                        std::memcpy(&w, a.qs + g * 4, 4);
+                        const __m512i a_bc = _mm512_set1_epi32(w);
+                        const __m512i b = _mm512_xor_si512(_mm512_load_si512(unit + static_cast<size_t>(g) * 256u), sign_bit);
+                        iacc = _mm512_dpbusd_epi32(iacc, b, a_bc);
+                    }
+                    const __m512i ub = _mm512_set1_epi32(static_cast<int32_t>(a.sum_qs) * 128);
+                    const __m512 sc = loadScales512(packed, packed.chunkScales(chunk, kb) + z_col_off);
+                    const float d = nativeQuantisedFP16ScaleToFP32(a.d);
+                    fp = accumulateSingleScaleBlockAVX512(fp, _mm512_sub_epi32(iacc, ub), sc, d, Policy);
+                }
+                total = (kt == 0) ? fp : addOrderedAVX512(total, fp);
+            }
+            _mm512_store_ps(out_buf[r], total);
+        }
+    }
+
+    __attribute__((noinline)) void runSignedInt8Subchunk16AVX512(
+        const PreparedMatrixInfo &m,
+        const Q8_1Block *const *rows,
+        int strip_rows,
+        float (*out_buf)[16],
+        int chunk,
+        int z_sub) noexcept
+    {
+        if (m.packed->numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            runSignedInt8Subchunk16AVX512Impl<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
+                *m.packed, rows, strip_rows, out_buf, chunk, z_sub, m.k_blocks, m.k_tiles, m.k_blocks_per_tile);
+        else
+            runSignedInt8Subchunk16AVX512Impl<CPUProjectionNumericalPolicy::BackendNative>(
+                *m.packed, rows, strip_rows, out_buf, chunk, z_sub, m.k_blocks, m.k_tiles, m.k_blocks_per_tile);
+    }
+
+    /** @brief Return true when this prepared matrix supports 0-ULP 16-col AVX-512 subchunk decode. */
+    [[nodiscard]] inline bool supportsFineSubchunk16AVX512(const PreparedMatrixInfo &m) noexcept
+    {
+        const auto &p = *m.packed;
+        return m.is_signed_int8 ||
+               p.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded ||
+               p.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale ||
+               p.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale ||
+               p.usesQ6KNativeDualScale();
+    }
+
+    /**
+     * @brief Exact 0-ULP 16-col (1-ZMM) AVX-512 subchunk dispatcher across Q8_0, Q4_K, IQ4_XS, Q5_0/Q5_1, and Q6_K.
+     *
+     * Enables 4x finer task parallelism on low-M/low-expert CPU follower decode (e.g. 3 active experts
+     * at TP2 intermediate=320 -> 120 Gate/Up tasks across 28 physical cores instead of 30) while preserving
+     * exact ascending K-partition FP32 accumulation order.
+     */
+    __attribute__((noinline)) void runFineSubchunk16AVX512(
+        const PreparedMatrixInfo &m,
+        const Q8_1Block *const *rows,
+        int strip_rows,
+        float (*out_buf)[16],
+        int chunk,
+        int z_sub) noexcept
+    {
+        const auto &packed = *m.packed;
+        if (m.is_signed_int8)
+        {
+            runSignedInt8Subchunk16AVX512(m, rows, strip_rows, out_buf, chunk, z_sub);
+            return;
+        }
+        const int k_blocks = m.k_blocks;
+        const int k_tiles = m.k_tiles;
+        const int bpt = m.k_blocks_per_tile;
+        if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded ||
+            packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale)
+        {
+            auto run_coded = [&]<std::size_t R>(int r0) {
+                std::array<const Q8_1Block *, R> in{};
+                std::array<float *, R> out{};
+                for (std::size_t i = 0; i < R; ++i) { in[i] = rows[r0 + static_cast<int>(i)]; out[i] = out_buf[r0 + static_cast<int>(i)]; }
+                if (k_tiles <= 1)
+                    projectCodedNibbleSubchunk16AVX512<R, multi_scale::Reduction::Contiguous>(
+                        packed, in, out, chunk, z_sub, 0, k_blocks, m.lut512, false);
+                else
+                    projectCodedNibbleSubchunk16AVX512<R, multi_scale::Reduction::OrderedPartitions>(
+                        packed, in, out, chunk, z_sub, 0, k_blocks, m.lut512, false, k_tiles, bpt);
+            };
+            int r = 0;
+            for (; r + 4 <= strip_rows; r += 4) run_coded.template operator()<4>(r);
+            if (r + 3 <= strip_rows) { run_coded.template operator()<3>(r); r += 3; }
+            if (r + 2 <= strip_rows) { run_coded.template operator()<2>(r); r += 2; }
+            for (; r < strip_rows; ++r) run_coded.template operator()<1>(r);
+            return;
+        }
+        alignas(64) float p0[16], p1[16], p2[16], p3[16];
+        auto fold16 = [](float *dst, const float *src) noexcept {
+            _mm512_store_ps(dst, addOrderedAVX512(_mm512_load_ps(dst), _mm512_load_ps(src)));
+        };
+        const bool is_q5 = (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale);
+        for (int kt = 0; kt < k_tiles; ++kt)
+        {
+            const int kb_start = (k_tiles <= 1) ? 0 : kt * bpt;
+            const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
+            const bool first = (kt == 0);
+            auto run_group = [&]<std::size_t R>(int r0) {
+                std::array<const Q8_1Block *, R> in{};
+                std::array<float *, R> dst{};
+                float *tmp[4] = {p0, p1, p2, p3};
+                for (std::size_t i = 0; i < R; ++i)
+                {
+                    in[i] = rows[r0 + static_cast<int>(i)];
+                    dst[i] = first ? out_buf[r0 + static_cast<int>(i)] : tmp[i];
+                }
+                if (is_q5)
+                    q5::dispatchSubchunk16<R>(packed, in, dst, chunk, z_sub, kb_start, kb_end, false);
+                else
+                    gemmQ6KNativeSubchunk16AVX512<R>(packed, in, dst, chunk, z_sub, kb_start, kb_end, false);
+                if (!first)
+                    for (std::size_t i = 0; i < R; ++i)
+                        fold16(out_buf[r0 + static_cast<int>(i)], tmp[i]);
+            };
+            int r = 0;
+            for (; r + 4 <= strip_rows; r += 4) run_group.template operator()<4>(r);
+            if (r + 3 <= strip_rows) { run_group.template operator()<3>(r); r += 3; }
+            if (r + 2 <= strip_rows) { run_group.template operator()<2>(r); r += 2; }
+            for (; r < strip_rows; ++r) run_group.template operator()<1>(r);
+        }
+    }
+
     /** @brief Dedicated zero-spill single-row AVX-512 GEMV fast path for M=1 decode strips. */
     __attribute__((noinline)) void runSingleRowChunkOrderedAVX512(
         const PreparedMatrixInfo &m,
@@ -540,6 +706,41 @@ namespace
                     wide(packed, row_ptrs + row_offset, out_buf + row_offset, chunk, k_blocks, k_tiles, bpt, m.lut512);
                 if (row_offset == strip_rows) return;
             }
+            if (m.is_nibble &&
+                (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded ||
+                 packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale))
+            {
+                // 12-row / 8-row / 6-row register-resident AVX-512 tiles amortize Q4_K / IQ4_XS
+                // weight loads and superblock scale reconstruction while keeping exact K-tree order.
+                auto runNibbleWide = [&]<std::size_t R>() {
+                    for (; row_offset + static_cast<int>(R) <= strip_rows; row_offset += static_cast<int>(R))
+                    {
+                        std::array<const Q8_1Block *, R> in{};
+                        std::array<float *, R> out{};
+                        for (std::size_t i = 0; i < R; ++i)
+                        {
+                            in[i] = row_ptrs[row_offset + static_cast<int>(i)];
+                            out[i] = out_buf[row_offset + static_cast<int>(i)];
+                        }
+                        if (k_tiles <= 1)
+                            projectCodedNibbleAVX512<R, multi_scale::Reduction::Contiguous>(
+                                packed, in, out, chunk, 0, k_blocks, m.lut512, false);
+                        else
+                            projectCodedNibbleAVX512<R, multi_scale::Reduction::OrderedPartitions>(
+                                packed, in, out, chunk, 0, k_blocks, m.lut512, false, k_tiles, bpt);
+                    }
+                };
+                // Single-pass 4z (4-row / 3-row / 2-row) AVX-512 tiles stream each 64-col
+                // Q4_K / IQ4_XS chunk linearly once per K partition with zero ZMM spills.
+                runNibbleWide.template operator()<4>();
+                runNibbleWide.template operator()<3>();
+                runNibbleWide.template operator()<2>();
+                if (row_offset == strip_rows)
+                {
+                    (void)bounded;
+                    return;
+                }
+            }
             if (m.is_signed_int8)
             {
                 for (; row_offset + 3 <= strip_rows; row_offset += 3)
@@ -555,6 +756,8 @@ namespace
             // Remaining rows (< 8 or < 6 for fast paths, or full strip for Q8_0/Q6_K/ExpandedInt8):
             // K-tile outer keeps each weight slice L1d-hot across the row tail and folds in exact order.
             alignas(64) float p0[kChunkCols], p1[kChunkCols], p2[kChunkCols], p3[kChunkCols];
+            alignas(64) float p4[kChunkCols], p5[kChunkCols], p6[kChunkCols], p7[kChunkCols];
+            alignas(64) float p8[kChunkCols], p9[kChunkCols], p10[kChunkCols], p11[kChunkCols];
             for (int kt = 0; kt < k_tiles; ++kt)
             {
                 const int kb_start = kt * bpt;
@@ -621,6 +824,54 @@ namespace
                 }
                 else
                 {
+                    if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
+                    {
+                        float *tmp12[12] = {p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11};
+                        auto runQ5Wide = [&]<std::size_t R>() {
+                            for (; r + static_cast<int>(R) <= strip_rows; r += static_cast<int>(R))
+                            {
+                                std::array<const Q8_1Block *, R> in{};
+                                std::array<float *, R> dst{};
+                                for (std::size_t i = 0; i < R; ++i)
+                                {
+                                    in[i] = row_ptrs[r + static_cast<int>(i)];
+                                    dst[i] = first ? out_buf[r + static_cast<int>(i)] : tmp12[i];
+                                }
+                                q5::dispatch<16>(packed, in, dst, chunk, kb_start, kb_end, false);
+                                if (!first)
+                                {
+                                    for (std::size_t i = 0; i < R; ++i)
+                                        foldOrderedAVX512Partition<false>(out_buf[r + static_cast<int>(i)], tmp12[i], false, kChunkCols);
+                                }
+                            }
+                        };
+                        runQ5Wide.template operator()<4>();
+                        runQ5Wide.template operator()<3>();
+                    }
+                    else if (packed.usesQ6KNativeDualScale())
+                    {
+                        float *tmp4[4] = {p0, p1, p2, p3};
+                        auto runQ6Multi = [&]<std::size_t R>() {
+                            for (; r + static_cast<int>(R) <= strip_rows; r += static_cast<int>(R))
+                            {
+                                std::array<const Q8_1Block *, R> in{};
+                                std::array<float *, R> dst{};
+                                for (std::size_t i = 0; i < R; ++i)
+                                {
+                                    in[i] = row_ptrs[r + static_cast<int>(i)];
+                                    dst[i] = first ? out_buf[r + static_cast<int>(i)] : tmp4[i];
+                                }
+                                gemmQ6KNativeMultiStripAVX512Chunk<R>(packed, in, dst, chunk, kb_start, kb_end, false);
+                                if (!first)
+                                {
+                                    for (std::size_t i = 0; i < R; ++i)
+                                        foldOrderedAVX512Partition<false>(out_buf[r + static_cast<int>(i)], tmp4[i], false, kChunkCols);
+                                }
+                            }
+                        };
+                        runQ6Multi.template operator()<3>();
+                        runQ6Multi.template operator()<2>();
+                    }
                     for (; r + 4 <= strip_rows; r += 4)
                     {
                         float *d0 = first ? out_buf[r] : p0;
@@ -924,13 +1175,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     expert_begins.resize(num_experts);
 
     // When active expert strips comfortably exceed worker count (e.g. 512 experts
-    // in prefill or ~60+ experts in M=8 verifier on 28 cores), fuse Gate + Up ->
-    // SwiGLU -> Q8_1 -> Down into a single barrier-free per-expert pass. Each core
-    // keeps `in_rows` L1d-hot across Gate/Up chunks and keeps `activation_q8` L1d-hot
-    // directly into sequential Down chunks, eliminating 24x dynamic task contention
-    // and the inter-phase barrier.
+    // in prefill, 36-48 CPU-tier experts with multi-strip prefill rows, or ~60+
+    // experts in M=8 verifier on 28 cores), fuse Gate + Up -> SwiGLU -> Q8_1 ->
+    // Down into a single barrier-free per-expert pass. Each core keeps `in_rows`
+    // L1d-hot across Gate/Up chunks and keeps `activation_q8` L1d-hot directly
+    // into sequential Down chunks, eliminating 24x dynamic task contention and
+    // the inter-phase barrier.
+    size_t total_strip_tasks = 0;
+    for (size_t e = 0; e < num_experts; ++e)
+    {
+        const int rows = down_descriptors[e].rows;
+        total_strip_tasks += static_cast<size_t>((rows + kStripMaxRows - 1) / kStripMaxRows);
+    }
+    // Require >= 5 waves of whole-expert tasks before switching to coarse
+    // single-pass whole-expert scheduling; at ~60-90 CPU-tier experts on 28
+    // cores (2-3 waves), whole-expert scheduling leaves up to 25% of cores idle
+    // in the final wave plus Zipf tail stragglers, whereas chunked Phase1+Phase2
+    // yields 385+ / 1,540+ LPT-balanced tasks with zero extra DRAM weight reads.
     const bool use_single_pass_expert_fused =
-        (num_experts >= static_cast<size_t>(std::max(2, workers * 2)));
+        (total_strip_tasks >= static_cast<size_t>(std::max(2, workers * 5)));
 
     std::array<TileConfigCacheEntry, 16> tile_cache{};
     size_t tile_cache_count = 0;
@@ -1041,7 +1304,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         };
         OMP_WORKSHARE_REGION(run_single_pass);
     }
-    else if (route_rows <= 16 && num_experts <= 16 && intermediate <= 4096)
+    else if (route_rows <= 32 && num_experts <= 32 && intermediate <= 4096)
     {
         // Balanced low-M decode path (e.g. M=1..4 hybrid GPU+CPU follower with
         // ~7-10 active experts on 28 physical cores):
@@ -1083,9 +1346,96 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         const size_t n_swiglu_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
         const size_t n_down_tasks = num_experts * static_cast<size_t>(down_n_chunks);
 
+        bool all_gu_fine_subchunk16 = false;
+        bool all_down_fine_subchunk16 = false;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512)
+        {
+            if (n_gu_tasks < static_cast<size_t>(std::max(1, workers) * 3))
+            {
+                all_gu_fine_subchunk16 = true;
+                for (size_t e = 0; e < num_experts; ++e)
+                {
+                    if (!supportsFineSubchunk16AVX512(gate_info[e]) || !supportsFineSubchunk16AVX512(up_info[e]))
+                    {
+                        all_gu_fine_subchunk16 = false;
+                        break;
+                    }
+                }
+            }
+            if (n_down_tasks < static_cast<size_t>(std::max(1, workers) * 3))
+            {
+                all_down_fine_subchunk16 = true;
+                for (size_t e = 0; e < num_experts; ++e)
+                {
+                    if (!supportsFineSubchunk16AVX512(down_info[e]))
+                    {
+                        all_down_fine_subchunk16 = false;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+        const bool use_fine_q8_gu_subchunks = all_gu_fine_subchunk16;
+        const bool use_fine_q8_down_subchunks = all_down_fine_subchunk16;
+        const size_t n_gu_sub_tasks = n_gu_tasks * 4u;
+        const size_t n_down_sub_tasks = n_down_tasks * 4u;
+        int max_expert_rows = 0;
+        for (int e = 0; e < num_experts; ++e)
+            max_expert_rows = std::max(max_expert_rows, down_desc_ptr[static_cast<size_t>(e)].rows);
+        // For low-M decode (all M=1 Cold/Hot up to 10 active experts, or small grouped decode
+        // with <= 4 rows/expert and intermediate=320 -> 10 Q8_1 blocks), computing the thread's
+        // own expert SwiGLU->Q8_1 into an L1d-hot stack buffer costs ~0.4 us and eliminates the
+        // entire Phase-1b 28-core OpenMP barrier + cross-core cache-line invalidation (0-ULP!).
+        const bool fuse_local_swiglu_in_phase2 =
+            (route_rows <= 10 && num_experts <= 10 && max_expert_rows <= 4 && activation_blocks_per_row <= 64);
+
         auto run_decode_balanced = [=]()
         {
-            // Phase 1a: Independent Gate & Up 64-col GEMVs across all workers.
+            // Phase 1a: Independent Gate & Up GEMVs across all workers (16-col ZMM sub-chunks when
+            // 64-col tasks would under-saturate the physical core team on Q8_0 decode).
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (use_fine_q8_gu_subchunks)
+            {
+#pragma omp for schedule(static)
+                for (size_t t = 0; t < n_gu_sub_tasks; ++t)
+                {
+                    const int z_sub = static_cast<int>(t & 3u);
+                    const size_t base_t = t >> 2u;
+                    const bool is_up = (base_t & 1u) != 0u;
+                    const size_t ec = base_t >> 1u;
+                    const int e = static_cast<int>(ec / static_cast<size_t>(gate_n_chunks));
+                    const int chunk = static_cast<int>(ec % static_cast<size_t>(gate_n_chunks));
+                    const int col_offset = chunk * kChunkCols + z_sub * 16;
+                    if (col_offset >= intermediate)
+                        continue;
+                    const int cols = std::min(16, intermediate - col_offset);
+                    const int base_route = expert_begins_ptr[static_cast<size_t>(e)];
+                    const int sr = down_desc_ptr[static_cast<size_t>(e)].rows;
+                    const Q8_1Block *in_rows[32];
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        const int unique_row = row_idx_ptr[base_route + r];
+                        in_rows[r] = unique_router_q8 +
+                                     static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                    }
+                    alignas(64) float tmp_buf[32][16];
+                    const auto &info = is_up ? up_info_ptr[static_cast<size_t>(e)] : gate_info_ptr[static_cast<size_t>(e)];
+                    runFineSubchunk16AVX512(info, in_rows, sr, tmp_buf, chunk, z_sub);
+                    float *dst_base = is_up ? up_scratch_ptr : gate_scratch_ptr;
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        std::memcpy(
+                            dst_base + static_cast<size_t>(base_route + r) * static_cast<size_t>(intermediate) + col_offset,
+                            tmp_buf[r],
+                            static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
+            }
+            else
+#endif
+            {
 #pragma omp for schedule(static)
             for (size_t t = 0; t < n_gu_tasks; ++t)
             {
@@ -1096,14 +1446,14 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
                 const int base_route = expert_begins_ptr[static_cast<size_t>(e)];
                 const int sr = down_desc_ptr[static_cast<size_t>(e)].rows;
-                const Q8_1Block *in_rows[16];
+                const Q8_1Block *in_rows[32];
                 for (int r = 0; r < sr; ++r)
                 {
                     const int unique_row = row_idx_ptr[base_route + r];
                     in_rows[r] = unique_router_q8 +
                                  static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
                 }
-                alignas(64) float tmp_buf[16][kChunkCols];
+                alignas(64) float tmp_buf[32][kChunkCols];
                 const auto &info = is_up ? up_info_ptr[static_cast<size_t>(e)] : gate_info_ptr[static_cast<size_t>(e)];
                 runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa, down_desc_ptr[static_cast<size_t>(e)].purpose);
                 float *dst_base = is_up ? up_scratch_ptr : gate_scratch_ptr;
@@ -1116,9 +1466,13 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         static_cast<size_t>(cols) * sizeof(float));
                 }
             }
+            }
             // Implicit barrier publishes all Gate/Up scratch chunks.
 
-            // Phase 1b: Parallel SwiGLU -> Q8_1 quantization (~1 us across team).
+            // Phase 1b: Parallel SwiGLU -> Q8_1 quantization (skipped when fused
+            // barrier-free into L1d-hot per-thread scratch in Phase 2!).
+            if (!fuse_local_swiglu_in_phase2)
+            {
 #pragma omp for schedule(static)
             for (size_t t = 0; t < n_swiglu_tasks; ++t)
             {
@@ -1139,9 +1493,93 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                 }
             }
-            // Implicit barrier publishes all activation_q8 rows.
+            }
+            // Implicit barrier above (if Phase 1b ran) or Phase 1a barrier publishes Gate/Up scratch.
+
+            alignas(64) Q8_1Block local_swiglu_q8[4][64];
+            int cached_local_expert = -1;
+            auto ensureLocalSwiGLU = [&](int e, int sr, const Q8_1Block **swiglu_rows_out, bool publish_activation) {
+                const int base_route = expert_begins_ptr[static_cast<size_t>(e)];
+                if (cached_local_expert != e)
+                {
+                    for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
+                    {
+                        const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+                        const int col_offset = chunk * kChunkCols;
+                        const int q8_chunk_offset = chunk * 2;
+                        for (int r = 0; r < sr; ++r)
+                        {
+                            const size_t row_off =
+                                static_cast<size_t>(base_route + r) * static_cast<size_t>(intermediate) + col_offset;
+                            quantizeSwiGLUChunkToQ8(
+                                gate_scratch_ptr + row_off,
+                                up_scratch_ptr + row_off,
+                                local_swiglu_q8[r] + q8_chunk_offset,
+                                cols,
+                                swiglu_policy,
+                                isa,
+                                swiglu_limit);
+                        }
+                    }
+                    cached_local_expert = e;
+                }
+                if (publish_activation)
+                {
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        Q8_1Block *dst_q8 = activation_q8 +
+                            static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row);
+                        std::memcpy(
+                            dst_q8,
+                            local_swiglu_q8[r],
+                            static_cast<size_t>(activation_blocks_per_row) * sizeof(Q8_1Block));
+                    }
+                }
+                for (int r = 0; r < sr; ++r)
+                    swiglu_rows_out[r] = local_swiglu_q8[r];
+            };
 
             // Phase 2: Static zero-atomic Down directly into destination route rows.
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (use_fine_q8_down_subchunks)
+            {
+#pragma omp for schedule(static) nowait
+                for (size_t t = 0; t < n_down_sub_tasks; ++t)
+                {
+                    const int z_sub = static_cast<int>(t & 3u);
+                    const size_t base_t = t >> 2u;
+                    const int e = static_cast<int>(base_t / static_cast<size_t>(down_n_chunks));
+                    const int chunk = static_cast<int>(base_t % static_cast<size_t>(down_n_chunks));
+                    const int col_offset = chunk * kChunkCols + z_sub * 16;
+                    if (col_offset >= hidden_width)
+                        continue;
+                    const int cols = std::min(16, hidden_width - col_offset);
+                    const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
+                    const auto &d_info = down_info_ptr[static_cast<size_t>(e)];
+                    const int sr = d_desc.rows;
+                    const Q8_1Block *swiglu_rows[32];
+                    if (fuse_local_swiglu_in_phase2)
+                    {
+                        ensureLocalSwiGLU(e, sr, swiglu_rows, chunk == 0 && z_sub == 0);
+                    }
+                    else
+                    {
+                        for (int r = 0; r < sr; ++r)
+                            swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
+                    }
+                    alignas(64) float out_buf[32][16];
+                    runFineSubchunk16AVX512(d_info, swiglu_rows, sr, out_buf, chunk, z_sub);
+                    for (int r = 0; r < sr; ++r)
+                    {
+                        float *dst = d_desc.output_rows.rowAddress(d_desc.output, d_desc.ldc, static_cast<size_t>(r)) +
+                                     col_offset;
+                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
+            }
+            else
+#endif
+            {
 #pragma omp for schedule(static) nowait
             for (size_t t = 0; t < n_down_tasks; ++t)
             {
@@ -1151,10 +1589,17 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
                 const auto &d_info = down_info_ptr[static_cast<size_t>(e)];
                 const int sr = d_desc.rows;
-                const Q8_1Block *swiglu_rows[16];
-                for (int r = 0; r < sr; ++r)
-                    swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
-                alignas(64) float out_buf[16][kChunkCols];
+                const Q8_1Block *swiglu_rows[32];
+                if (fuse_local_swiglu_in_phase2)
+                {
+                    ensureLocalSwiGLU(e, sr, swiglu_rows, chunk == 0);
+                }
+                else
+                {
+                    for (int r = 0; r < sr; ++r)
+                        swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
+                }
+                alignas(64) float out_buf[32][kChunkCols];
                 runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
                 const int col_offset = chunk * kChunkCols;
                 for (int r = 0; r < sr; ++r)
@@ -1163,6 +1608,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                  col_offset;
                     std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
                 }
+            }
             }
         };
         OMP_WORKSHARE_REGION(run_decode_balanced);
@@ -1189,8 +1635,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
                 for (int c = 0; c < gate_n_chunks; ++c)
                     phase1_tasks.push_back({static_cast<int>(e), c, strip_begin, strip_rows});
-                for (int c = 0; c < down_n_chunks; c += 2)
-                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(2, down_n_chunks - c), strip_begin, strip_rows});
+                for (int c = 0; c < down_n_chunks; c += 5)
+                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(5, down_n_chunks - c), strip_begin, strip_rows});
             }
             row_cursor += rows;
         }

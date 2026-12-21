@@ -31,7 +31,9 @@ const void *prefillHCFFNShardIQdFunction(
             return skip_hc
                 ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 4, 4, 2>)
                 : reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 4, 4, 1>);
-        return reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 4, 4>);
+        return skip_hc
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 4, 4, 2>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 4, 4, 1>);
     }
     return nullptr;
 }

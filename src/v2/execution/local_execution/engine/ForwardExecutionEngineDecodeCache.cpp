@@ -1909,7 +1909,8 @@ namespace llaminar2
         IForwardExecutionHost &host,
         void *transaction_stream,
         void **out_producer_stream,
-        std::string *error)
+        std::string *error,
+        const DeviceGraphExecutor::PostParentLaunchHook &post_parent_launch)
     {
         auto fail = [&](const std::string &reason) -> bool
         {
@@ -2047,6 +2048,21 @@ namespace llaminar2
             cache.segment_cache.retained_parent_capture->hasExecutable();
         if (!sealed_retained_parent_fast_path)
             cache.graph->reset();
+        bool post_launch_ordered = false;
+        DeviceGraphExecutor::PostParentLaunchHook wrapped_post_parent_launch;
+        if (post_parent_launch)
+        {
+            wrapped_post_parent_launch = [&](void * /*parent_capture_stream*/) -> bool
+            {
+                if (!cache.segment_cache.orderStreamAfterCapture(
+                        cache.gpu_ctx, transaction_stream))
+                {
+                    return false;
+                }
+                post_launch_ordered = true;
+                return post_parent_launch(transaction_stream);
+            };
+        }
         if (!executor_.executeWithCachedGraphReplay(
                 *cache.graph,
                 ctx,
@@ -2066,15 +2082,24 @@ namespace llaminar2
                 DeviceGraphExecutor::GraphInitialSubmissionPolicy::
                     CaptureInstantiateAndLaunch,
                 auxiliary_branch_factory,
-                signature.captured_verifier_extent))
+                signature.captured_verifier_extent,
+                wrapped_post_parent_launch))
         {
             return fail("retained decode graph replay submission failed");
         }
-        if (!cache.segment_cache.orderStreamAfterCapture(
-                cache.gpu_ctx, transaction_stream))
+        if (!post_launch_ordered)
         {
-            return fail(
-                "retained replay could not publish its exact terminal to the external transaction stream");
+            if (!cache.segment_cache.orderStreamAfterCapture(
+                    cache.gpu_ctx, transaction_stream))
+            {
+                return fail(
+                    "retained replay could not publish its exact terminal to the external transaction stream");
+            }
+            if (post_parent_launch && !post_parent_launch(transaction_stream))
+            {
+                return fail(
+                    "retained replay post-parent-launch submission failed");
+            }
         }
 
         if (out_producer_stream)

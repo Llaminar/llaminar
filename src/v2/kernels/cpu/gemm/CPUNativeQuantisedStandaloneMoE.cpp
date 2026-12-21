@@ -444,6 +444,12 @@ bool CPUNativeQuantisedGemmKernel::runPreparedFixedMoETilesSplitK(
     const int gate_tiles = static_cast<int>(gate_plans.size()) * tasks_per_route;
     const int gate_tasks = gate_tiles * KSplit;
     const int activation_tasks = static_cast<int>(down_plans.size()) * tasks_per_route;
+    const size_t fused_slots_per_tile = static_cast<size_t>(tail_parts) + 1u;
+    const bool fuse_fold_swiglu_in_down =
+        (blocks_per_route <= 64u) &&
+        (static_cast<size_t>(gate_tiles) * fused_slots_per_tile * columns_per_task <= kStandaloneSplitKMaxFloats);
+    const int down_chunks_per_route = hidden / columns_per_task;
+    const int total_down_tiles = static_cast<int>(down_plans.size()) * down_chunks_per_route;
     std::atomic<bool> valid{true};
 
     const auto fold_tile = [&](float *dst, const float *tile_partials) noexcept {
@@ -458,6 +464,85 @@ bool CPUNativeQuantisedGemmKernel::runPreparedFixedMoETilesSplitK(
         if (omp_get_num_threads() != workers)
         {
             valid.store(false, std::memory_order_relaxed);
+            return;
+        }
+        if (fuse_fold_swiglu_in_down)
+        {
+            // Single-barrier Split-K: store split-0 + tail partitions in immutable `partials`,
+            // then fuse ordered partial fold + SwiGLU->Q8_1 directly into Phase-2 Down with
+            // zero cross-thread races (unique chunk==0 publishes gate/up/activation bit-identically).
+#pragma omp for schedule(static)
+            for (int task = 0; task < gate_tasks; ++task)
+            {
+                const int tile = task / KSplit;
+                const int split = task % KSplit;
+                const auto &row = gate_plans[tile / tasks_per_route];
+                const int chunk = tile % tasks_per_route;
+                const int p_start = split * parts_per_split;
+                const int p_end = p_start + parts_per_split;
+                float *tile_base = partials.data() +
+                    static_cast<size_t>(tile) * fused_slots_per_tile * columns_per_task;
+                if (split == 0)
+                {
+                    row.part_range(row, chunk, 0, parts_per_split, tile_base, true);
+                }
+                else
+                {
+                    float *dst = tile_base +
+                        (1u + static_cast<size_t>(p_start - parts_per_split)) * columns_per_task;
+                    row.part_range(row, chunk, p_start, p_end, dst, false);
+                }
+            }
+            alignas(64) Q8_1Block local_q8[64];
+            int cached_route = -1;
+#pragma omp for schedule(static) nowait
+            for (int task = 0; task < total_down_tiles; ++task)
+            {
+                const int route = task / down_chunks_per_route;
+                const int chunk = task % down_chunks_per_route;
+                const bool publish_route = (chunk == 0);
+                if (cached_route != route || publish_route)
+                {
+                    const auto down_policy = down_plans[static_cast<size_t>(route)].weights->numerical_policy;
+                    for (int c = 0; c < tasks_per_route; ++c)
+                    {
+                        const int offset = c * columns_per_task;
+                        const size_t gate_tile =
+                            static_cast<size_t>(2 * route) * tasks_per_route + static_cast<size_t>(c);
+                        const size_t up_tile =
+                            static_cast<size_t>(2 * route + 1) * tasks_per_route + static_cast<size_t>(c);
+                        const float *const g_base =
+                            partials.data() + gate_tile * fused_slots_per_tile * columns_per_task;
+                        const float *const u_base =
+                            partials.data() + up_tile * fused_slots_per_tile * columns_per_task;
+                        alignas(64) float g_buf[columns_per_task];
+                        alignas(64) float u_buf[columns_per_task];
+                        std::memcpy(g_buf, g_base, sizeof(g_buf));
+                        std::memcpy(u_buf, u_base, sizeof(u_buf));
+                        fold_tile(g_buf, g_base + columns_per_task);
+                        fold_tile(u_buf, u_base + columns_per_task);
+                        if (publish_route)
+                        {
+                            std::memcpy(gate_plans[2 * route].output + offset, g_buf, sizeof(g_buf));
+                            std::memcpy(gate_plans[2 * route + 1].output + offset, u_buf, sizeof(u_buf));
+                        }
+                        alignas(64) float values[columns_per_task];
+                        computeSwiGLU64(g_buf, u_buf, values, down_policy, swiglu_limit);
+                        quantize64ValuesToTwoQ8Blocks(values, local_q8 + c * 2, down_policy, isa);
+                    }
+                    if (publish_route)
+                    {
+                        std::memcpy(
+                            activation.data() + static_cast<size_t>(route) * blocks_per_route,
+                            local_q8,
+                            blocks_per_route * sizeof(Q8_1Block));
+                    }
+                    cached_route = route;
+                }
+                PreparedMoERow local_down = down_plans[static_cast<size_t>(route)];
+                local_down.input = local_q8;
+                local_down.tile(local_down, chunk);
+            }
             return;
         }
 #pragma omp for schedule(static)
@@ -550,6 +635,9 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
     const int fused_peak = 2 * ((activation_tasks + workers - 1) / workers);
     const int unfused_peak = (gate_tiles + workers - 1) / workers;
     const bool fuse_gate_up_swiglu = (fused_peak == unfused_peak);
+    const bool fuse_local_swiglu_in_down = (!fuse_gate_up_swiglu && blocks_per_route <= 64u);
+    const int down_chunks_per_route = hidden / columns_per_task;
+    const int total_down_tiles = static_cast<int>(down_plans.size()) * down_chunks_per_route;
     std::atomic<bool> valid{true};
     const auto run = [&]() {
         if (omp_get_num_threads() != workers)
@@ -575,22 +663,60 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
                 auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
                 quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
             }
+            executeMoERows<false>(down_plans, hidden);
+            return;
         }
-        else
+        executeMoERows<true>(gate_plans, intermediate);
+        if (fuse_local_swiglu_in_down)
         {
-            executeMoERows<true>(gate_plans, intermediate);
-#pragma omp for schedule(static)
-            for (int task = 0; task < activation_tasks; ++task)
+            // Keep full 64-col 4z ILP in Gate/Up and Down while eliminating the Phase-1b
+            // 28-core OpenMP barrier: each worker computes L1-hot local_q8[<=64] on first
+            // visit to a route, and unique chunk==0 publishes activation[route] bit-identically.
+            alignas(64) Q8_1Block local_q8[64];
+            int cached_route = -1;
+#pragma omp for schedule(static) nowait
+            for (int task = 0; task < total_down_tiles; ++task)
             {
-                const int route = task / tasks_per_route;
-                const int offset = task % tasks_per_route * columns_per_task;
-                alignas(64) float values[columns_per_task];
-                computeSwiGLU64(gate_plans[2 * route].output + offset,
-                    gate_plans[2 * route + 1].output + offset, values,
-                    down_plans[route].weights->numerical_policy, swiglu_limit);
-                auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
-                quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
+                const int route = task / down_chunks_per_route;
+                const int chunk = task % down_chunks_per_route;
+                if (cached_route != route)
+                {
+                    const auto &g_row = gate_plans[static_cast<size_t>(2 * route)];
+                    const auto &u_row = gate_plans[static_cast<size_t>(2 * route + 1)];
+                    const auto down_policy = down_plans[static_cast<size_t>(route)].weights->numerical_policy;
+                    for (int c = 0; c < tasks_per_route; ++c)
+                    {
+                        const int off = c * columns_per_task;
+                        alignas(64) float values[columns_per_task];
+                        computeSwiGLU64(g_row.output + off, u_row.output + off, values, down_policy, swiglu_limit);
+                        quantize64ValuesToTwoQ8Blocks(values, local_q8 + c * 2, down_policy, isa);
+                    }
+                    cached_route = route;
+                }
+                if (chunk == 0)
+                {
+                    std::memcpy(
+                        activation.data() + static_cast<size_t>(route) * blocks_per_route,
+                        local_q8,
+                        blocks_per_route * sizeof(Q8_1Block));
+                }
+                PreparedMoERow local_down = down_plans[static_cast<size_t>(route)];
+                local_down.input = local_q8;
+                local_down.tile(local_down, chunk);
             }
+            return;
+        }
+#pragma omp for schedule(static)
+        for (int task = 0; task < activation_tasks; ++task)
+        {
+            const int route = task / tasks_per_route;
+            const int offset = task % tasks_per_route * columns_per_task;
+            alignas(64) float values[columns_per_task];
+            computeSwiGLU64(gate_plans[2 * route].output + offset,
+                gate_plans[2 * route + 1].output + offset, values,
+                down_plans[route].weights->numerical_policy, swiglu_limit);
+            auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
+            quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
         }
         // The standalone team join retires all final Down stores.
         executeMoERows<false>(down_plans, hidden);

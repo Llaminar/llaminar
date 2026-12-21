@@ -608,7 +608,7 @@ namespace llaminar2
         PreparedWeightRef makeRef(uint64_t binding_id, PreparedWeightKind kind, DeviceId device) const;
 
         ModelContextId model_id_;
-        mutable std::mutex mutex_;
+        mutable std::shared_mutex mutex_;
         std::atomic<uint64_t> mutation_epoch_{1u};
         /** Sole admitted authority carried to graph-owned allocation sites. */
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority_;

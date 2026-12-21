@@ -154,6 +154,13 @@ __device__ __forceinline__ int4 slcBufLoadInt4(
  return make_int4(static_cast<int>(r[0]), static_cast<int>(r[1]),
                   static_cast<int>(r[2]), static_cast<int>(r[3]));
 }
+__device__ __forceinline__ int4 ntBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint4 r = __builtin_amdgcn_raw_buffer_load_b128(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 3);
+ return make_int4(static_cast<int>(r[0]), static_cast<int>(r[1]),
+                  static_cast<int>(r[2]), static_cast<int>(r[3]));
+}
 __device__ __forceinline__ uint3 slcBufLoadUint3(
  SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
  const SlcRawUint3 r = __builtin_amdgcn_raw_buffer_load_b96(
@@ -184,6 +191,10 @@ __device__ __forceinline__ SlcBufferView makeSlcBufferView(const void* base) noe
  return {static_cast<const std::uint8_t*>(base)};
 }
 __device__ __forceinline__ int4 slcBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return ntWeightRead<int4>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ int4 ntBufLoadInt4(
  SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
  return ntWeightRead<int4>(v.base + std::size_t(voff) + std::size_t(soff));
 }
@@ -1367,7 +1378,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        const unsigned blk=p*down_per+k_off;
        const unsigned lin=blk*R+col;
        const unsigned pay_off=dn_iq4nl?(lin<<4):((lin<<5)|(hp<<4));
-       wv=slcBufLoadInt4(wp_view,pay_off);
+       wv=ntBufLoadInt4(wp_view,pay_off);
        sv=slcBufLoadU16(ws_view,lin<<1);
       }
      };
@@ -1830,7 +1841,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     blk_out=q>>2;
     const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
     const unsigned pay_off=up_iq4nl?(lin<<4):((lin<<5)|(hp<<4));
-    wv=slcBufLoadInt4(w_pay_view,pay_off);
+    wv=ntBufLoadInt4(w_pay_view,pay_off);
     // L1-cached slc-only scale read: adjacent even/odd lanes share the exact same uint16_t address
     // and 32 pairs coalesce into 1 single 64B L1 cache line while bypassing L2!
     sv=slcBufLoadU16(w_sc_view,lin<<1);

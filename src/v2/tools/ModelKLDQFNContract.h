@@ -186,18 +186,21 @@ inline bool qfnHomogeneousLocalGPUPipelineIntent(const OrchestrationConfig &conf
 inline bool qfnDistributedCPUJointIntent(const OrchestrationConfig& config) {
     if(config.mpi_procs<=1 || isObservedFixedNativePipeline(config))return false;
     requireQFN(config.mpi_procs>=2 && config.mpi_procs<=8 && config.hostfile.empty() &&
-        !config.execution_rank_selection && config.moe_routed_expert_plan &&
+        (!config.execution_rank_selection || config.execution_rank_selection->size() == config.mpi_procs) &&
+        config.moe_routed_expert_plan &&
         config.moe_routed_expert_plan->usesExpertOverlayAuthority(),
         "QFN distributed observer requires one rank per CPU socket with rank-zero GPU continuation");
     const auto& plan=*config.moe_routed_expert_plan;
     const bool static_intent =
         config.moe_rebalance.mode == MoERebalanceRuntimeMode::Off &&
-        plan.residency_policy == RoutedExpertResidencyPolicy::StaticById;
+        (plan.residency_policy == RoutedExpertResidencyPolicy::StaticById ||
+         (plan.residency_policy == RoutedExpertResidencyPolicy::RoutedTierRebalanced &&
+          config.moe_startup_seeding.has_value()));
     const bool dynamic_intent =
         config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
         plan.residency_policy == RoutedExpertResidencyPolicy::RoutedTierRebalanced;
     requireQFN(plan.domains.size() == 2 &&
-        plan.continuation_domain == plan.base_model_domain &&
+        (plan.base_model_domain.empty() || plan.continuation_domain == plan.base_model_domain) &&
         plan.continuation_domain == plan.shared_expert_domain &&
         (static_intent || dynamic_intent) && config.pp_stage_definitions.empty(),
         "QFN distributed observer requires matching Static/Off or Dynamic/rebalanced single-continuation CPU joint intent");
@@ -215,12 +218,16 @@ inline bool qfnDistributedCPUJointIntent(const OrchestrationConfig& config) {
     for(const auto& domain:plan.domains) {
         if(domain.name==plan.continuation_domain)source=&domain;else joint=&domain;
     }
-    requireQFN(source && joint && source->participants.size()==1 && source->participants.front().isGPU() &&
+    requireQFN(source && joint && !source->participants.empty() &&
+        std::all_of(source->participants.begin(), source->participants.end(),
+                    [](const GlobalDeviceAddress &addr) { return addr.isGPU(); }) &&
         (source->scope==ExecutionDomainScope::SINGLE || source->scope==ExecutionDomainScope::RANK_LOCAL) &&
         source->owner_rank==0 && (source->world_ranks.empty() || source->world_ranks==std::vector<int>{0}),
         "QFN distributed observer lost its exact rank-zero GPU continuation");
     requireQFN(joint->scope==ExecutionDomainScope::NODE_LOCAL &&
-        (joint->backend==CollectiveBackendType::UPI || joint->backend==CollectiveBackendType::MPI) &&
+        (joint->backend==CollectiveBackendType::AUTO ||
+         joint->backend==CollectiveBackendType::UPI ||
+         joint->backend==CollectiveBackendType::MPI) &&
         joint->routed_compute_policy==RoutedExpertComputePolicy::TensorSharded &&
         joint->participants.size()==size_t(config.mpi_procs) && joint->world_ranks.size()==joint->participants.size() &&
         joint->participants.size()>=2 && joint->participants.size()<=8 &&
@@ -506,7 +513,9 @@ inline QFNObservationSurface qfnObservationSurface(const RankExecutionPlan &plan
         }
         return QFNObservationSurface::AutoGPUPipeline;
     }
-    requireQFN(!plan.usesPipelineParallel() && !plan.usesGlobalTP(), "QFN observer requires exactly one rank-local execution authority");
+    requireQFN(!plan.usesPipelineParallel() &&
+               (!plan.usesGlobalTP() || (original_config && qfnDistributedCPUJointIntent(*original_config))),
+               "QFN observer requires exactly one rank-local execution authority");
     if (plan.usesLocalPP())
     {
         bool cuda = false, rocm = false, cpu = false;
@@ -665,9 +674,10 @@ inline QFNObservationSurface qfnCPUJointFollowerSurface(const OrchestrationConfi
  * @throws std::invalid_argument For invalid selected tier/domain or foreign expert GPU/address.
  */
 inline QFNObservationSurface qfnPreparedLocalTPSurface(const RankExecutionPlan& physical,
-    const MoERoutedExpertPlacementPlan& prepared)
+    const MoERoutedExpertPlacementPlan& prepared,
+    const OrchestrationConfig* original_config = nullptr)
 {
-    requireQFN(qfnObservationSurface(physical)==QFNObservationSurface::HomogeneousLocalTP,
+    requireQFN(qfnObservationSurface(physical, original_config)==QFNObservationSurface::HomogeneousLocalTP,
         "QFN prepared TP classification requires original homogeneous compute membership");
     bool cpu=false;
     std::set<std::string> selected;
@@ -679,9 +689,11 @@ inline QFNObservationSurface qfnPreparedLocalTPSurface(const RankExecutionPlan& 
     for(const auto& name:selected){
         const auto domain=std::find_if(prepared.domains.begin(),prepared.domains.end(),[&](const auto& value){return value.name==name;});
         requireQFN(domain!=prepared.domains.end()&&!domain->participants.empty(),"QFN selected expert tier has no original domain");
-        std::set<DeviceId> unique;
+        std::set<std::tuple<DeviceType, int, int>> unique;
         for(const auto& address:domain->participants){
-            requireQFN(qfnAddressOwnedByRank(physical, address)&&unique.insert(address.toLocalDeviceId()).second,"QFN expert domain has foreign or duplicate ownership");
+            requireQFN(qfnAddressOwnedByRank(physical, address) &&
+                       unique.emplace(address.device_type, address.device_ordinal, address.numa_node).second,
+                       "QFN expert domain has foreign or duplicate ownership");
             if(address.device_type==DeviceType::CPU){cpu=true;continue;}
             requireQFN(std::any_of(physical.local_tp_devices.begin(),physical.local_tp_devices.end(),[&](const auto& member){
                     return member.toLocalDeviceId()==address.toLocalDeviceId();

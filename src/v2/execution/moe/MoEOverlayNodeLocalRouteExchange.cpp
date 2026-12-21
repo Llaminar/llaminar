@@ -332,8 +332,9 @@ namespace llaminar2
             root_cursor = checkedAdd(root_cursor, shared_payload_bytes, "root shared staging bytes");
         }
         const auto root_bytes = root_cursor;
-        return {std::move(layouts), route_capacity, mapping_bytes, root_bytes, dense_control_offset,
-            dense_peers_offset, dense_payload_offset, dense_element_capacity, dense_payload_bytes};
+        return {std::move(layouts), route_capacity, mapping_bytes, root_bytes,
+            dense_control_offset, dense_peers_offset, dense_payload_offset, dense_element_capacity,
+            dense_payload_bytes};
     }
 
     void MoEOverlayNodeLocalRouteExchange::materialize(

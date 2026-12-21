@@ -42,6 +42,7 @@ namespace llaminar2
     struct MoEOverlayRoutePlacementDeviceBinding;
     struct MoEOverlayCanonicalRouteTicketControl;
     struct DeviceMoEOverlayEpochTicket;
+    struct RootedFloatRecordRange;
 
     /** @brief Sole owner of the placement epoch in a dispatch publication. */
     enum class MoEOverlayDispatchEpochAuthority : uint8_t
@@ -82,6 +83,8 @@ namespace llaminar2
         int32_t return_logical_row_count = 0;
         int32_t source_device_kind = -1;
         int32_t source_device_ordinal = -1;
+        /** Wire encoding of hidden_rows_fp32 (0 = canonical FP32, 1 = 0-ULP ExactQ8 [qs | scales]). */
+        uint32_t hidden_wire_encoding = 0u;
 
         /** @brief Validate ABI identity, fixed geometry, and live row counts. */
         bool isValid() const noexcept;
@@ -327,6 +330,7 @@ namespace llaminar2
             float *routing_indices = nullptr;
             float *routing_weights = nullptr;
             float *hidden_rows = nullptr;
+            std::uint32_t *hidden_wire_encoding = nullptr;
             std::uint64_t *publication_signal = nullptr;
 
             [[nodiscard]] bool valid() const noexcept
@@ -753,6 +757,23 @@ namespace llaminar2
         const MoEOverlaySparseRows& original,
         const cpu::moe::CanonicalShardRouteRecordArgs& records) noexcept;
 
+    /**
+     * @brief Sum per-participant pre-weighted token rows in ascending participant order
+     *        and publish directly to a fixed-point prefill canonical return ticket.
+     *
+     * Each CPU socket pre-folds its local shard routes into one pre-weighted FP32 row per
+     * active token (`num_runs <= row_capacity`) before the cross-socket gather, shrinking
+     * inter-socket bandwidth and root combine traffic by `4x-8x` while quantizing once per
+     * token instead of once per route.
+     */
+    bool combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+        MoEOverlayCanonicalRouteReturnTicketStorage& ticket,
+        MoEOverlayCanonicalRouteReturnTicketStorage::Publication& publication,
+        const MoEOverlaySparseRows& original,
+        std::span<const float> gathered_records,
+        std::span<const RootedFloatRecordRange> source_ranges,
+        std::span<const size_t> run_starts) noexcept;
+
     enum class MoEOverlayCollectiveDirection : uint8_t
     {
         Dispatch = 0,
@@ -842,6 +863,8 @@ namespace llaminar2
         /** Immutable interpretation of @ref hidden_rows_fp32 for this view. */
         MoEOverlayActivationHiddenPayloadLayout hidden_payload_layout =
             MoEOverlayActivationHiddenPayloadLayout::CompactRows;
+        /** When true, each row in @ref hidden_rows_fp32 (at row stride @ref d_model floats) carries 0-ULP ExactQ8 wire (`[int8_t qs[d_model] | float scales[d_model/32]]`). */
+        bool hidden_rows_exact_q8 = false;
 
         int32_t *row_ids_host = nullptr;
         int32_t *entry_offsets_host = nullptr;

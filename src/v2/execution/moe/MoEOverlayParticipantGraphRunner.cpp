@@ -2321,6 +2321,13 @@ namespace llaminar2
                 const auto compact_arena =
                     serialCompactBufferArenaForParticipant(
                         *binding.participant);
+                std::shared_ptr<std::vector<float>> joint_prefold_scratch;
+                if (joint && row_capacity > 1 && top_k >= 2 &&
+                    compact_arena->cpuJointLayout() && !compact_arena->cpuJointLayout()->isRoot())
+                {
+                    joint_prefold_scratch = std::make_shared<std::vector<float>>(
+                        static_cast<size_t>(row_capacity) * (static_cast<size_t>(d_model) + 1u), 0.0f);
+                }
 
                 for (const int layer : spec.source_layers)
                 {
@@ -2452,6 +2459,26 @@ namespace llaminar2
                     std::unique_ptr<MoECPUExpertShardRouteStage> joint_collective;
                     if(joint) {
                         const auto &geometry=*compact_arena->cpuJointLayout();
+                        bool continuation_is_gpu = false;
+                        if (owner_map_ && config_.placement_plan)
+                        {
+                            for (const auto &part : owner_map_->participants())
+                            {
+                                if (part.domain_name == config_.placement_plan->continuation_domain &&
+                                    (part.device.is_cuda() || part.device.is_rocm()))
+                                {
+                                    continuation_is_gpu = true;
+                                    break;
+                                }
+                            }
+                        }
+                        const bool permits_prefill_fixed_point =
+                            (config_.model_context->model().architecture != "deepseek4");
+                        const bool prefill_token_prefold =
+                            !geometry.isRoot() &&
+                            continuation_is_gpu &&
+                            permits_prefill_fixed_point &&
+                            row_capacity > 1;
                         joint_collective=std::make_unique<MoECPUExpertShardRouteStage>(MoECPUExpertShardRouteStage::Params{
                             .original_source=joint_layer->sourceSelection(),
                             .tp=config_.cpu_joint_context.get(),.packed_records=compact_arena->cpuJointPackedRecords().get(),
@@ -2465,7 +2492,9 @@ namespace llaminar2
                             .original_preweighted_routes=geometry.isRoot()?endpoint->lane.returned.canonical_route_contributions_fp32:nullptr,
                             .original_return_route_capacity=endpoint->lane.returned.route_slot_capacity,
                             .original_sparse_routes=endpoint->input_rows.get(),.original_prepared_layer=joint_layer,
-                            .original_tp_owner=config_.cpu_joint_context});
+                            .original_tp_owner=config_.cpu_joint_context,
+                            .prefill_token_prefold_enabled=prefill_token_prefold,
+                            .prefold_scratch=prefill_token_prefold ? joint_prefold_scratch : nullptr});
                     }
                     endpoint->layers.push_back(
                         CachedParticipantGraph::MappedCPUFollowerLayer{

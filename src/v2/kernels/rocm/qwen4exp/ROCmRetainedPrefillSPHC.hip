@@ -62,9 +62,13 @@ namespace
             const unsigned vh = uH >> 2;
             const std::size_t k4 = static_cast<std::size_t>(4u) * uH;
             const bool read_glob = __builtin_amdgcn_readfirstlane(inv.read_global_trunk_offset ? 1 : 0) != 0;
+            const bool read_glob_blk = __builtin_amdgcn_readfirstlane(inv.read_global_block_offset ? 1 : 0) != 0;
             const float *res_base = read_glob
                 ? (inv.prev_write_residual + static_cast<std::size_t>(slice.row_start) * k4)
                 : inv.prev_write_residual;
+            const float *blk_base = read_glob_blk
+                ? (inv.prev_write_block + static_cast<std::size_t>(slice.row_start) * uH)
+                : inv.prev_write_block;
             const int total_tasks = local_live * 4;
 
             #pragma unroll 1
@@ -74,7 +78,7 @@ namespace
                 const std::size_t base = static_cast<std::size_t>(task) * uH;
                 const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[task]);
                 const auto *res4 = reinterpret_cast<const float4 *>(res_base + base);
-                const auto *blk4 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
+                const auto *blk4 = reinterpret_cast<const float4 *>(blk_base + static_cast<std::size_t>(row) * uH);
                 auto *out4 = reinterpret_cast<f32x4 *>(inv.trunk_out + base);
                 for (unsigned i = lane; i < vh; i += kThreads)
                 {
@@ -206,7 +210,8 @@ std::size_t retainedROCmPrefillSPHCScratchBytes(
 hipError_t prepareROCmRetainedPrefillSPHC(
     const PrefillSPHCInvocation &invocation,
     int device,
-    PrefillSPHCAdmission &admission)
+    PrefillSPHCAdmission &admission,
+    bool reserve_coresidency)
 {
     admission = {};
     const int H = invocation.hidden;
@@ -408,10 +413,18 @@ hipError_t prepareROCmRetainedPrefillSPHC(
         {
             // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
             // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with `prefillGridSync`.
+            // When `reserve_coresidency` is enabled (ExpertOverlay / Dynamic rebalance / mapped CPU-GPU
+            // topology), additionally reserve 6 CUs (4 on <=8-CU parts) matching `PrefillGDN`/`PrefillQSA`
+            // /`PrefillHCFFN`/`ReturnFoldGate` so concurrent background streams (e.g. `cpu_to_gpu_repack`)
+            // cannot be starved by a 100%-CU cooperative launch.
             const int safe_cus = (active_blocks_per_cu == 1)
                 ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
                 : cu_count;
-            int max_grid = active_blocks_per_cu * safe_cus;
+            const int reserved_cus = (reserve_coresidency && cu_count > 8)
+                ? 6
+                : ((reserve_coresidency && cu_count > 4) ? 4 : 0);
+            const int usable_cus = std::min(safe_cus, (cu_count > reserved_cus) ? (cu_count - reserved_cus) : 1);
+            int max_grid = active_blocks_per_cu * usable_cus;
             if (invocation.write_only && !has_fused_peer)
             {
                 const int max_tasks = invocation.local_row_capacity * 4;

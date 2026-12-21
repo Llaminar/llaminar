@@ -405,6 +405,8 @@ namespace llaminar2
         bool enable_gpu_prefill_fp16_wire = false;
         /** Enable FixedPoint32Adaptive16 pre-folded return on GPU-to-GPU MappedSparse Decode/Verifier as well (when continuation fold uses FixedPoint32Adaptive16). */
         bool enable_gpu_decode_fixed_point_return = false;
+        /** Enable 0-ULP ExactQ8 dispatch-only wire on GPU-to-CPU MainPrefill (M>1) when routed experts are NativeQuantised and d_model % 32 == 0. */
+        bool enable_cpu_prefill_exact_q8_wire = false;
     };
 
     /**

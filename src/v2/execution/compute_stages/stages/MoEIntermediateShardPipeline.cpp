@@ -59,15 +59,16 @@
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.h"
 #endif
 #ifdef HAVE_ROCM
+#include "backends/GPUDeviceContextPool.h"
 #include "collective/ILocalTPContext.h"
 #include "collective/PeerPushReduction.h"
 #include "kernels/rocm/moe/ROCmMoEKernel.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "collective/AllreducePrecisionPolicy.h"
 #include "utils/DebugEnv.h"
 #include "kernels/rocm/gemm/ROCmGroupedFFNFormatSelection.h"
 #include "kernels/rocm/gemm/ROCmMappedRetainedHCFFN.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedArchitecture.h"
-#include "utils/DebugEnv.h"
 #endif
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmResidentMoEFFN.h"
@@ -2987,7 +2988,9 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
     // plus optional mapped dense combined broadcast receiver ({SharedExpertGate, combined_broadcast} -> 1 kernel).
     if (rp.reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant)
     {
-        if (!rp.node_local_route_exchange || !rp.canonical_route_contributions)
+        if (!rp.node_local_route_exchange || !rp.canonical_route_contributions ||
+            rp.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots ||
+            !waveAbsorbable(reduce_node))
             return false;
         const DeviceId peer_dev = reduce_node->device;
         try
@@ -3023,6 +3026,23 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
                 gp.seq_len > 0 && gp.d_model > 0 &&
                 static_cast<std::size_t>(gp.seq_len) * static_cast<std::size_t>(gp.d_model) == bp.count)
             {
+                const std::string requested_precision =
+                    bp.precision.empty() ? debugEnv().allreduce_precision : bp.precision;
+                // Only enable FP16 mapped dense publication when Root also fuses
+                // `moe_overlay_combined_broadcast` into `ROCmMappedOverlayReturnFoldGateStage`
+                // (when an intervening `shared_expert_reduce_to_overlay_root` collective sits
+                // between `ordered_reduce` and `shared_expert_gate`, Root keeps the standalone
+                // FP32 `TPLocalRootedCollectiveStage` broadcast).
+                const bool root_fuses_dense_pub =
+                    (graph.getNode(layer_prefix + "shared_expert_reduce_to_overlay_root") == nullptr);
+                const bool dense_pub_fp16 =
+                    root_fuses_dense_pub &&
+                    ((gp.d_model & 7) == 0) &&
+                    fp32SumUsesFP16Transport(
+                        requested_precision,
+                        bp.count,
+                        bp.tensor->cols(),
+                        debugEnv().allreduce_fp16_min_elements);
                 ROCmMappedOverlayPeerReceiveCombinedDeclaration pdecl{
                     .device = peer_dev,
                     .row_capacity = gp.seq_len,
@@ -3031,6 +3051,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
                     .combined_output = bp.tensor,
                     .combined_output_buffer_id = *bp.tensor_buffer_id,
                     .exchange = bp.mapped_dense_publication_exchange,
+                    .dense_pub_fp16 = dense_pub_fp16,
                     .terminal_name = bcast_name,
                 };
                 try
@@ -3208,37 +3229,71 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         }
     }
     bool fuse_mapped_dense_broadcast = false;
+    bool dense_pub_fp16 = false;
+    // Closed-region convexity check: adding a single downstream sink node `candidate`
+    // to convex region `region` creates a cycle iff some non-member dependency `dep`
+    // of `candidate` is reachable from any node in `region` (e.g., an intervening
+    // `shared_expert_reduce_to_overlay_root` collective between `ordered_reduce` and
+    // `shared_expert_gate`).
+    auto preservesClosedRegionConvexity = [&](const ComputeNode &candidate,
+                                              const std::vector<std::string> &region,
+                                              const std::unordered_set<std::string> &region_set) -> bool {
+        for (const auto &dep : candidate.dependencies)
+        {
+            if (region_set.contains(dep))
+                continue;
+            for (const auto &m : region)
+            {
+                if (graph.hasPath(m, dep))
+                    return false;
+            }
+        }
+        return true;
+    };
     if (gate_candidate)
     {
-        // Only absorb SharedExpertGate if no non-member node depends on any intermediate member inside Region 2
-        // except through the fused terminal.
         const auto *g_node = graph.getNode(*gate_candidate);
-        const auto *g_stage = dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get());
-        fused_shared_gate = g_stage->declaration();
-        members.push_back(*gate_candidate);
-        terminal_name = *gate_candidate;
-
-        // Also absorb RootOwner mapped dense combined broadcast right into ReturnFoldGate (0 extra kernels!).
-        const std::string candidate_bcast = layer_prefix + "moe_overlay_combined_broadcast";
-        if (const auto *b_node = graph.getNode(candidate_bcast))
+        if (g_node && preservesClosedRegionConvexity(*g_node, members, member_set))
         {
-            const auto *b_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get());
-            if (b_stage && b_node->device == dev && waveAbsorbable(b_node) &&
-                depends(*b_node, *gate_candidate))
+            const auto *g_stage = dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get());
+            fused_shared_gate = g_stage->declaration();
+            members.push_back(*gate_candidate);
+            member_set.insert(*gate_candidate);
+            terminal_name = *gate_candidate;
+
+            // Also absorb RootOwner mapped dense combined broadcast right into ReturnFoldGate (0 extra kernels!).
+            const std::string candidate_bcast = layer_prefix + "moe_overlay_combined_broadcast";
+            if (const auto *b_node = graph.getNode(candidate_bcast))
             {
-                const auto &bp = b_stage->params();
-                if (bp.mapped_dense_publication_exchange != nullptr &&
-                    bp.mapped_dense_publication_exchange == rp.node_local_route_exchange &&
-                    bp.sideband_workspace_bindings.empty() &&
-                    bp.operation == TPLocalRootedCollectiveOperation::Broadcast &&
-                    bp.participant_device_index == bp.root_device_index &&
-                    bp.dtype == CollectiveDataType::FLOAT32 &&
-                    bp.tensor == fused_shared_gate->combined_output &&
-                    bp.count == static_cast<std::size_t>(rp.seq_len) * static_cast<std::size_t>(rp.d_model))
+                const auto *b_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get());
+                if (b_stage && b_node->device == dev && waveAbsorbable(b_node) &&
+                    depends(*b_node, *gate_candidate) &&
+                    preservesClosedRegionConvexity(*b_node, members, member_set))
                 {
-                    fuse_mapped_dense_broadcast = true;
-                    members.push_back(candidate_bcast);
-                    terminal_name = candidate_bcast;
+                    const auto &bp = b_stage->params();
+                    if (bp.mapped_dense_publication_exchange != nullptr &&
+                        bp.mapped_dense_publication_exchange == rp.node_local_route_exchange &&
+                        bp.sideband_workspace_bindings.empty() &&
+                        bp.operation == TPLocalRootedCollectiveOperation::Broadcast &&
+                        bp.participant_device_index == bp.root_device_index &&
+                        bp.dtype == CollectiveDataType::FLOAT32 &&
+                        bp.tensor == fused_shared_gate->combined_output &&
+                        bp.count == static_cast<std::size_t>(rp.seq_len) * static_cast<std::size_t>(rp.d_model))
+                    {
+                        fuse_mapped_dense_broadcast = true;
+                        const std::string requested_precision =
+                            bp.precision.empty() ? debugEnv().allreduce_precision : bp.precision;
+                        dense_pub_fp16 =
+                            ((rp.d_model & 7) == 0) &&
+                            fp32SumUsesFP16Transport(
+                                requested_precision,
+                                bp.count,
+                                bp.tensor->cols(),
+                                debugEnv().allreduce_fp16_min_elements);
+                        members.push_back(candidate_bcast);
+                        member_set.insert(candidate_bcast);
+                        terminal_name = candidate_bcast;
+                    }
                 }
             }
         }
@@ -3250,6 +3305,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         .canonical_tickets = std::move(canonical_tickets),
         .shared_gate = fused_shared_gate,
         .fuse_mapped_dense_broadcast = fuse_mapped_dense_broadcast,
+        .dense_pub_fp16 = dense_pub_fp16,
         .terminal_name = terminal_name,
     };
 
@@ -3278,8 +3334,8 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
     }
     catch (const std::exception &e)
     {
-        LOG_DEBUG("[lowerROCmMappedOverlayReturnFoldGate] RootOwner lower failed on "
-                  << device_label << " (" << terminal_name << "): " << e.what());
+        LOG_WARN("[lowerROCmMappedOverlayReturnFoldGate] RootOwner lower failed on "
+                 << device_label << " (" << terminal_name << "): " << e.what());
         return false;
     }
 

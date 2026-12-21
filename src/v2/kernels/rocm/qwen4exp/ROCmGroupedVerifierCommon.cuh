@@ -2662,10 +2662,13 @@ namespace llaminar2::rocm::grouped_verifier
         const bool use_cta_splitk_down =
             fast_cb::kHasFastPath<DownCB> && (down_kb > 1) && (down_kb <= kMaxSplitKDown) &&
             ((R & 15) == 0) && (down_stride <= 20);
-        const bool use_fast_q8_down_160 =
-            (DownCB == 19) && use_cta_splitk_down && (blocks4h == 320) && (down_kb == 16) &&
-            (R == 320) && (down_stride == 20) && (grid_size >= 164u);
-        const bool use_splitk_down_path = (DownCB == 19) ? use_fast_q8_down_160 : use_cta_splitk_down;
+        const int q8_down_ntiles = R >> 5;
+        const int q8_down_tasks = down_kb * q8_down_ntiles;
+        const bool use_fast_q8_down =
+            (DownCB == 19) && use_cta_splitk_down && ((R & 31) == 0) &&
+            ((down_stride & 3) == 0) && (down_stride <= 20) &&
+            (blocks4h == down_kb * down_stride);
+        const bool use_splitk_down_path = (DownCB == 19) ? use_fast_q8_down : use_cta_splitk_down;
 
         // Phase 1: Fused Optional ResidualWrite + 16B float4 Coalesced BranchRMSNorm + 8-Lane Quad Q8.
         const int total_branches = live * 4;
@@ -2890,31 +2893,36 @@ namespace llaminar2::rocm::grouped_verifier
 
         if constexpr (DownCB == 19)
         {
-            if (use_fast_q8_down_160)
+            if (use_fast_q8_down)
             {
                 {
                     const int bid = static_cast<int>(blockIdx.x);
-                    if (bid < 160)
-                    {
-                        const int p = bid / 10;
-                        const int n_tile = bid - p * 10;
-                        const int b_begin = p * 20;
-                        const int col_base = n_tile << 5;
-                        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-                        const int lc = (tid >> 1) & 31;
-                        const int hp = tid & 1;
-                        const int col = col_base + lc;
-                        const std::uint8_t *wp = fast_cb::uniformPtr(hc.hc_down.quantised.payload);
-                        const auto *ws = fast_cb::uniformPtr(
-                            static_cast<const std::uint16_t *>(hc.hc_down.quantised.scales));
-                        const std::int8_t *norm_q8 = sc.normQ8();
-                        const float2 *norm_meta = sc.normMeta();
-                        float *partials = sc.hcDownPartials();
+                    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+                    const int lc = (tid >> 1) & 31;
+                    const int hp = tid & 1;
+                    const int i4_per_row = down_stride << 1;
+                    const std::uint8_t *wp = fast_cb::uniformPtr(hc.hc_down.quantised.payload);
+                    const auto *ws = fast_cb::uniformPtr(
+                        static_cast<const std::uint16_t *>(hc.hc_down.quantised.scales));
+                    const std::int8_t *norm_q8 = sc.normQ8();
+                    const float2 *norm_meta = sc.normMeta();
+                    float *partials = sc.hcDownPartials();
 
-                        auto *lds_q8_u4 = reinterpret_cast<uint4 *>(lds_buf);       // [0..1279] floats (5120 B = 8*20*32 B)
-                        float *lds_scale = lds_buf + 1280;                           // [1280..1439] floats (640 B = 8*20*4 B)
-                        float *lds_win = lds_buf + 1440;                             // [1440..2463] floats (4*8*32)
-                        const auto *lds_q8_i4 = reinterpret_cast<const int4 *>(lds_q8_u4);
+                    auto *lds_q8_u4 = reinterpret_cast<uint4 *>(lds_buf);       // [0..1279] floats (<= 8*20*32 B)
+                    float *lds_scale = lds_buf + 1280;                           // [1280..1439] floats (<= 8*20*4 B)
+                    float *lds_win = lds_buf + 1440;                             // [1440..2463] floats (4*8*32)
+                    const auto *lds_q8_i4 = reinterpret_cast<const int4 *>(lds_q8_u4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    const auto r_wp = fast_cb::makeSlcBufferRsrc(wp);
+#endif
+#pragma unroll 1
+                    for (int bid_task = bid; bid_task < q8_down_tasks; bid_task += static_cast<int>(grid_size))
+                    {
+                        const int p = bid_task / q8_down_ntiles;
+                        const int n_tile = bid_task - p * q8_down_ntiles;
+                        const int b_begin = p * down_stride;
+                        const int col_base = n_tile << 5;
+                        const int col = col_base + lc;
 
 #pragma unroll 1
                         for (int r_base = 0; r_base < live; r_base += 8)
@@ -2924,7 +2932,7 @@ namespace llaminar2::rocm::grouped_verifier
                             {
                                 const int jq = tid & 63;
                                 const int rq = tid >> 6;
-                                if (jq < 40)
+                                if (jq < i4_per_row)
                                 {
 #pragma unroll 1
                                     for (int rr = 0; rr < r_cnt; rr += 4)
@@ -2935,24 +2943,23 @@ namespace llaminar2::rocm::grouped_verifier
                                             const auto *g_row = reinterpret_cast<const uint4 *>(
                                                 norm_q8 + static_cast<std::size_t>(r_base + r) * static_cast<std::size_t>(4 * H) +
                                                 static_cast<std::size_t>(b_begin) * 32u);
-                                            lds_q8_u4[r * 40 + jq] = fast_cb::loadG4<false>(g_row + jq);
+                                            lds_q8_u4[r * i4_per_row + jq] = fast_cb::loadG4<false>(g_row + jq);
                                         }
                                     }
                                 }
                                 const int rm = tid >> 5;
                                 const int bm = tid & 31;
-                                if (rm < r_cnt && bm < 20)
+                                if (rm < r_cnt && bm < down_stride)
                                 {
-                                    lds_scale[rm * 20 + bm] = norm_meta[
-                                        static_cast<std::size_t>(r_base + rm) * 320u +
+                                    lds_scale[rm * down_stride + bm] = norm_meta[
+                                        static_cast<std::size_t>(r_base + rm) * static_cast<std::size_t>(blocks4h) +
                                         static_cast<std::size_t>(b_begin + bm)].x;
                                 }
                             }
                             const std::uint32_t lin0 =
-                                static_cast<std::uint32_t>(b_begin + wave) * 320u +
+                                static_cast<std::uint32_t>(b_begin + wave) * static_cast<std::uint32_t>(R) +
                                 static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                            const auto r_wp = fast_cb::makeSlcBufferRsrc(wp);
                             uint4 w_cur = fast_cb::loadBufSlc4(r_wp, lin0 * 32u + static_cast<std::uint32_t>(hp) * 16u);
 #else
                             uint4 w_cur = fast_cb::loadG4<true>(wp + static_cast<std::size_t>(lin0) * 32u + static_cast<std::size_t>(hp) * 16u);
@@ -2962,14 +2969,14 @@ namespace llaminar2::rocm::grouped_verifier
 
                             float acc = 0.0f;
 #pragma unroll 1
-                            for (int kb_base = 0; kb_base < 20; kb_base += 4)
+                            for (int kb_base = 0; kb_base < down_stride; kb_base += 4)
                             {
                                 uint4 w_nxt{};
                                 std::uint16_t s_nxt = 0u;
-                                if (kb_base + 4 < 20)
+                                if (kb_base + 4 < down_stride)
                                 {
                                     const std::uint32_t lin_nxt =
-                                        static_cast<std::uint32_t>(b_begin + kb_base + 4 + wave) * 320u +
+                                        static_cast<std::uint32_t>(b_begin + kb_base + 4 + wave) * static_cast<std::uint32_t>(R) +
                                         static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                                     w_nxt = fast_cb::loadBufSlc4(r_wp, lin_nxt * 32u + static_cast<std::uint32_t>(hp) * 16u);
@@ -2993,7 +3000,7 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll 1
                                 for (int r = 0; r < r_cnt; ++r)
                                 {
-                                    const int lidx = r * 20 + kb;
+                                    const int lidx = r * down_stride + kb;
                                     const int4 av = lds_q8_i4[lidx * 2 + hp];
                                     const float as = (hp == 0) ? lds_scale[lidx] : 0.0f;
                                     int d = 0;
@@ -3027,37 +3034,64 @@ namespace llaminar2::rocm::grouped_verifier
                                     acc = device_fp32_contract::add(acc, f2);
                                     acc = device_fp32_contract::add(acc, f3);
                                 }
-                                if (kb_base + 4 < 20)
+                                if (kb_base + 4 < down_stride)
                                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                             }
                             if (tid < r_cnt * 32)
                             {
                                 const int fr = tid >> 5;
                                 const int flc = tid & 31;
-                                // Contiguous-p layout: partials[(blk * 16 + p) * 32 + flc] -> 2 KB contiguous in P2c!
+                                // Contiguous-p layout: partials[(blk * down_kb + p) * 32 + flc] -> contiguous in P2c!
                                 const std::size_t blk =
-                                    static_cast<std::size_t>(r_base + fr) * 10u + static_cast<std::size_t>(n_tile);
-                                partials[(blk * 16u + static_cast<std::size_t>(p)) * 32u +
+                                    static_cast<std::size_t>(r_base + fr) * static_cast<std::size_t>(q8_down_ntiles) +
+                                    static_cast<std::size_t>(n_tile);
+                                partials[(blk * static_cast<std::size_t>(down_kb) + static_cast<std::size_t>(p)) * 32u +
                                          static_cast<std::size_t>(flc)] = acc;
                             }
                             if (r_base + 8 < live)
                                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                         }
+                        if (bid_task + static_cast<int>(grid_size) < q8_down_tasks)
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                     }
-                    else if (overlap_inj)
+                    if (overlap_inj)
                     {
-                        const int inj_bid = bid - 160;
-                        const int inj_gdim = static_cast<int>(grid_size) - 160;
-                        if (fast_q8_inj_m1)
+                        if (static_cast<int>(grid_size) > q8_down_tasks)
                         {
-                            if (inj_bid == 0)
-                                runFastQ8InjM1();
+                            if (bid >= q8_down_tasks)
+                            {
+                                const int inj_bid = bid - q8_down_tasks;
+                                const int inj_gdim = static_cast<int>(grid_size) - q8_down_tasks;
+                                if (fast_q8_inj_m1)
+                                {
+                                    if (inj_bid == 0)
+                                        runFastQ8InjM1();
+                                }
+                                else
+                                {
+                                    const int inj_tasks = live * 4;
+                                    for (int ti = inj_bid; ti < inj_tasks; ti += inj_gdim)
+                                        floatingProjOneTask(hc.injection, ti >> 2, ti & 3, hc.normalized_out, hc.injection_out, lds_buf, tid);
+                                }
+                            }
                         }
                         else
                         {
-                            const int inj_tasks = live * 4;
-                            for (int ti = inj_bid; ti < inj_tasks; ti += inj_gdim)
-                                floatingProjOneTask(hc.injection, ti >> 2, ti & 3, hc.normalized_out, hc.injection_out, lds_buf, tid);
+                            if (bid < q8_down_tasks)
+                                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            const int rem = q8_down_tasks % static_cast<int>(grid_size);
+                            const int bid_rot = (bid >= rem) ? (bid - rem) : (bid + static_cast<int>(grid_size) - rem);
+                            if (fast_q8_inj_m1)
+                            {
+                                if (bid_rot == 0)
+                                    runFastQ8InjM1();
+                            }
+                            else
+                            {
+                                const int inj_tasks = live * 4;
+                                for (int ti = bid_rot; ti < inj_tasks; ti += static_cast<int>(grid_size))
+                                    floatingProjOneTask(hc.injection, ti >> 2, ti & 3, hc.normalized_out, hc.injection_out, lds_buf, tid);
+                            }
                         }
                     }
                 }
@@ -3284,11 +3318,13 @@ namespace llaminar2::rocm::grouped_verifier
                         continue;
                     const std::size_t off = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(wl);
                     float raw = 0.0f;
-                    if (use_fast_q8_down_160)
+                    if (use_fast_q8_down)
                     {
                         raw = foldOrderedAsc(
-                            0.0f, partials + static_cast<std::size_t>(blk) * 512u + static_cast<std::size_t>(wl),
-                            32u, 16);
+                            0.0f,
+                            partials + static_cast<std::size_t>(blk) * static_cast<std::size_t>(down_kb) * 32u +
+                                static_cast<std::size_t>(wl),
+                            32u, down_kb);
                     }
                     else if (use_splitk_down_path)
                     {

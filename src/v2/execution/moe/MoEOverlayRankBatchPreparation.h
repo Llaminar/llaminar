@@ -26,6 +26,8 @@ struct MoEOverlayRankBatchPreparationInput {
     std::shared_ptr<const MoEExpertOwnerMap> original_cpu_joint_owners;
     int d_model;
     int top_k;
+    /** True when all routed expert projections in this interval are NativeQuantised (enables 0-ULP ExactQ8 CPU prefill dispatch wire). */
+    bool routed_experts_native_quantised = false;
 };
 /**
  * @brief Create only the existing source-owned compact rank-batch channels.

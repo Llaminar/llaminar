@@ -1816,66 +1816,68 @@ namespace llaminar2::moe_activation_packet_device
         std::uint32_t rows;
     };
 
+    /** @brief Shared-memory scratch for one 256-thread block-parallel metadata pack. */
+    struct DispatchMetadataBlockShared
+    {
+        static constexpr std::uint32_t kChunkSmemEntries = 1024u;
+        DispatchMetadataScanValue scan[kDispatchMetadataBlockThreads];
+        std::int32_t s_row_ids[kDispatchMetadataBlockThreads];
+        std::int32_t s_entry_offsets[kDispatchMetadataBlockThreads];
+        std::int32_t s_expert_ids[kChunkSmemEntries];
+        float s_route_weights[kChunkSmemEntries];
+        std::int32_t s_original_slots[kChunkSmemEntries];
+        std::int32_t s_compact_slots[kChunkSmemEntries];
+        const std::int32_t *route_participants;
+        std::int32_t active_rows;
+        std::uint64_t compact_rows;
+        std::uint64_t compact_entries;
+        std::int32_t first_row_id;
+        std::uint32_t packet_valid;
+        std::uint32_t chunk_invalid;
+    };
+
     /**
-     * @brief Deterministically compact multi-row metadata with one GPU block.
+     * @brief Deterministically compact multi-row metadata with one 256-thread GPU block.
      *
      * A thread owns one row in each fixed-size chunk. The inclusive block scan
      * assigns stable row and entry offsets; a second slot walk writes matches in
      * original router order. Chunk carries make the same algorithm total for
      * graph buckets larger than one block without atomics or reordered output.
      */
-    // Both backend bridges launch this exact scan width, not 1024 work items.
-    static __global__ __launch_bounds__(kDispatchMetadataBlockThreads) void packDispatchMetadataKernel(
-        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    static __device__ __forceinline__ void packDispatchMetadataBlock(
+        const MoEOverlayActivationDispatchPackLaunch &launch,
+        DispatchMetadataBlockShared &smem)
     {
-        constexpr std::uint32_t kChunkSmemEntries = 1024u;
-        __shared__ DispatchMetadataScanValue
-            scan[kDispatchMetadataBlockThreads];
-        __shared__ std::int32_t s_row_ids[kDispatchMetadataBlockThreads];
-        __shared__ std::int32_t s_entry_offsets[kDispatchMetadataBlockThreads];
-        __shared__ std::int32_t s_expert_ids[kChunkSmemEntries];
-        __shared__ float s_route_weights[kChunkSmemEntries];
-        __shared__ std::int32_t s_original_slots[kChunkSmemEntries];
-        __shared__ std::int32_t s_compact_slots[kChunkSmemEntries];
-        __shared__ const std::int32_t *route_participants;
-        __shared__ std::int32_t active_rows;
-        __shared__ std::uint64_t compact_rows;
-        __shared__ std::uint64_t compact_entries;
-        __shared__ std::int32_t first_row_id;
-        __shared__ std::uint32_t packet_valid;
-        __shared__ std::uint32_t chunk_invalid;
-
-        if (blockIdx.x != 0u ||
-            blockDim.x != kDispatchMetadataBlockThreads)
-        {
+        constexpr std::uint32_t kChunkSmemEntries =
+            DispatchMetadataBlockShared::kChunkSmemEntries;
+        if (blockDim.x != kDispatchMetadataBlockThreads)
             return;
-        }
         if (threadIdx.x == 0u)
         {
             const auto preparation = prepareDispatchMetadata(launch);
-            route_participants = preparation.route_participants;
-            active_rows = preparation.active_rows;
-            compact_rows = 0u;
-            compact_entries = 0u;
-            first_row_id = -1;
-            packet_valid = preparation.valid() ? 1u : 0u;
+            smem.route_participants = preparation.route_participants;
+            smem.active_rows = preparation.active_rows;
+            smem.compact_rows = 0u;
+            smem.compact_entries = 0u;
+            smem.first_row_id = -1;
+            smem.packet_valid = preparation.valid() ? 1u : 0u;
             launch.packet.entry_offsets[0] = 0;
         }
         __syncthreads();
-        if (packet_valid == 0u)
+        if (smem.packet_valid == 0u)
             return;
 
         for (std::uint32_t chunk_begin = 0u;
-             chunk_begin < static_cast<std::uint32_t>(active_rows);
+             chunk_begin < static_cast<std::uint32_t>(smem.active_rows);
              chunk_begin += blockDim.x)
         {
             if (threadIdx.x == 0u)
-                chunk_invalid = 0u;
+                smem.chunk_invalid = 0u;
             __syncthreads();
 
             const std::uint32_t row = chunk_begin + threadIdx.x;
             std::uint32_t matching_entries = 0u;
-            if (row < static_cast<std::uint32_t>(active_rows))
+            if (row < static_cast<std::uint32_t>(smem.active_rows))
             {
                 for (std::int32_t slot = 0;
                      slot < launch.packet.top_k;
@@ -1890,13 +1892,13 @@ namespace llaminar2::moe_activation_packet_device
                     float weight = 0.0f;
                     if (!decodeDispatchRoute(
                             launch,
-                            route_participants,
+                            smem.route_participants,
                             route_slot,
                             &expert,
                             &weight,
                             &participant))
                     {
-                        atomicExch(&chunk_invalid, 1u);
+                        atomicExch(&smem.chunk_invalid, 1u);
                         continue;
                     }
                     matching_entries +=
@@ -1937,13 +1939,13 @@ namespace llaminar2::moe_activation_packet_device
             }
             if (sub_lane == kSubWarp - 1u)
             {
-                scan[sub_id] = {
+                smem.scan[sub_id] = {
                     .entries = scan_entries,
                     .rows = scan_rows,
                 };
             }
             __syncthreads();
-            if (chunk_invalid != 0u)
+            if (smem.chunk_invalid != 0u)
             {
                 if (threadIdx.x == 0u)
                 {
@@ -1962,9 +1964,9 @@ namespace llaminar2::moe_activation_packet_device
             if (sub_id == 0u)
             {
                 std::uint32_t we =
-                    sub_lane < kNumSubWarps ? scan[sub_lane].entries : 0u;
+                    sub_lane < kNumSubWarps ? smem.scan[sub_lane].entries : 0u;
                 std::uint32_t wr =
-                    sub_lane < kNumSubWarps ? scan[sub_lane].rows : 0u;
+                    sub_lane < kNumSubWarps ? smem.scan[sub_lane].rows : 0u;
 #pragma unroll
                 for (std::uint32_t offset = 1u; offset < kNumSubWarps; offset <<= 1u)
                 {
@@ -1985,23 +1987,23 @@ namespace llaminar2::moe_activation_packet_device
                 }
                 if (sub_lane < kNumSubWarps)
                 {
-                    scan[sub_lane] = {.entries = we, .rows = wr};
+                    smem.scan[sub_lane] = {.entries = we, .rows = wr};
                 }
             }
             __syncthreads();
             if (sub_id > 0u)
             {
-                scan_entries += scan[sub_id - 1u].entries;
-                scan_rows += scan[sub_id - 1u].rows;
+                scan_entries += smem.scan[sub_id - 1u].entries;
+                scan_rows += smem.scan[sub_id - 1u].rows;
             }
-            const auto chunk_total = scan[kNumSubWarps - 1u];
+            const auto chunk_total = smem.scan[kNumSubWarps - 1u];
 #else
-            scan[threadIdx.x] = {
+            smem.scan[threadIdx.x] = {
                 .entries = scan_entries,
                 .rows = scan_rows,
             };
             __syncthreads();
-            if (chunk_invalid != 0u)
+            if (smem.chunk_invalid != 0u)
             {
                 if (threadIdx.x == 0u)
                 {
@@ -2023,19 +2025,19 @@ namespace llaminar2::moe_activation_packet_device
             {
                 DispatchMetadataScanValue prior{};
                 if (threadIdx.x >= offset)
-                    prior = scan[threadIdx.x - offset];
+                    prior = smem.scan[threadIdx.x - offset];
                 __syncthreads();
-                scan[threadIdx.x].entries += prior.entries;
-                scan[threadIdx.x].rows += prior.rows;
+                smem.scan[threadIdx.x].entries += prior.entries;
+                smem.scan[threadIdx.x].rows += prior.rows;
                 __syncthreads();
             }
-            scan_entries = scan[threadIdx.x].entries;
-            scan_rows = scan[threadIdx.x].rows;
-            const auto chunk_total = scan[blockDim.x - 1u];
+            scan_entries = smem.scan[threadIdx.x].entries;
+            scan_rows = smem.scan[threadIdx.x].rows;
+            const auto chunk_total = smem.scan[blockDim.x - 1u];
 #endif
 
-            const std::uint64_t entry_base = compact_entries;
-            const std::uint64_t row_base = compact_rows;
+            const std::uint64_t entry_base = smem.compact_entries;
+            const std::uint64_t row_base = smem.compact_rows;
             if (entry_base + chunk_total.entries >
                     launch.packet.entry_capacity ||
                 row_base + chunk_total.rows > launch.packet.row_capacity)
@@ -2064,9 +2066,9 @@ namespace llaminar2::moe_activation_packet_device
             if (matching_entries != 0u)
             {
                 if (row_offset == 0u)
-                    first_row_id = static_cast<std::int32_t>(row);
-                s_row_ids[local_row] = static_cast<std::int32_t>(row);
-                s_entry_offsets[local_row] =
+                    smem.first_row_id = static_cast<std::int32_t>(row);
+                smem.s_row_ids[local_row] = static_cast<std::int32_t>(row);
+                smem.s_entry_offsets[local_row] =
                     static_cast<std::int32_t>(entry_offset);
 
                 std::uint32_t row_match = 0u;
@@ -2083,7 +2085,7 @@ namespace llaminar2::moe_activation_packet_device
                     float weight = 0.0f;
                     if (!decodeDispatchRoute(
                             launch,
-                            route_participants,
+                            smem.route_participants,
                             route_slot,
                             &expert,
                             &weight,
@@ -2099,11 +2101,11 @@ namespace llaminar2::moe_activation_packet_device
                     if (stage_entries)
                     {
                         const std::uint32_t se = local_entry + row_match;
-                        s_expert_ids[se] = expert;
-                        s_route_weights[se] = weight;
-                        s_original_slots[se] =
+                        smem.s_expert_ids[se] = expert;
+                        smem.s_route_weights[se] = weight;
+                        smem.s_original_slots[se] =
                             static_cast<std::int32_t>(route_slot);
-                        s_compact_slots[se] = compact_slot;
+                        smem.s_compact_slots[se] = compact_slot;
                     }
                     else
                     {
@@ -2124,9 +2126,9 @@ namespace llaminar2::moe_activation_packet_device
             if (threadIdx.x < chunk_total.rows)
             {
                 launch.packet.row_ids[row_base + threadIdx.x] =
-                    s_row_ids[threadIdx.x];
+                    smem.s_row_ids[threadIdx.x];
                 launch.packet.entry_offsets[row_base + threadIdx.x] =
-                    s_entry_offsets[threadIdx.x];
+                    smem.s_entry_offsets[threadIdx.x];
             }
             if (stage_entries)
             {
@@ -2135,28 +2137,41 @@ namespace llaminar2::moe_activation_packet_device
                      idx += blockDim.x)
                 {
                     const std::uint64_t dst = entry_base + idx;
-                    launch.packet.expert_ids[dst] = s_expert_ids[idx];
-                    launch.packet.route_weights[dst] = s_route_weights[idx];
+                    launch.packet.expert_ids[dst] = smem.s_expert_ids[idx];
+                    launch.packet.route_weights[dst] = smem.s_route_weights[idx];
                     launch.packet.original_route_slots[dst] =
-                        s_original_slots[idx];
+                        smem.s_original_slots[idx];
                     launch.packet.compact_route_slots[dst] =
-                        s_compact_slots[idx];
+                        smem.s_compact_slots[idx];
                 }
             }
             if (threadIdx.x == 0u)
             {
-                compact_entries += chunk_total.entries;
-                compact_rows += chunk_total.rows;
+                smem.compact_entries += chunk_total.entries;
+                smem.compact_rows += chunk_total.rows;
             }
             __syncthreads();
         }
 
         if (threadIdx.x == 0u)
         {
-            launch.packet.entry_offsets[compact_rows] =
-                static_cast<std::int32_t>(compact_entries);
-            finishDispatchMetadata(launch, compact_rows, compact_entries, first_row_id);
+            launch.packet.entry_offsets[smem.compact_rows] =
+                static_cast<std::int32_t>(smem.compact_entries);
+            finishDispatchMetadata(launch, smem.compact_rows, smem.compact_entries, smem.first_row_id);
         }
+    }
+
+    // Both backend bridges launch this exact scan width, not 1024 work items.
+    static __global__ __launch_bounds__(kDispatchMetadataBlockThreads) void packDispatchMetadataKernel(
+        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    {
+        __shared__ DispatchMetadataBlockShared smem;
+        if (blockIdx.x != 0u ||
+            blockDim.x != kDispatchMetadataBlockThreads)
+        {
+            return;
+        }
+        packDispatchMetadataBlock(launch, smem);
     }
 
     /**

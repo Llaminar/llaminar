@@ -305,7 +305,9 @@ namespace llaminar2
                             *residency, manager->expertGemmRegistry(), core_.preparedWeightStore()->modelId(),
                             graph_local_continuation_participant, layer_idx, core_.config().moe.num_experts,
                             core_.config().d_model, core_.config().moe.intermediate_size);
-                        const auto initial = declaration->acquireInitialConstruction();
+                        auto initial = declaration->acquireInitialConstruction();
+                        if (!initial && runtime->hasInitialLayerRuntimeState(layer_idx))
+                            initial = declaration->acquireLiveConstruction();
                         if (!initial)
                             throw std::logic_error("Mapped intermediate shards lost their original construction source");
                         const auto &source = initial->layerForModelLayer(layer_idx);
@@ -2488,7 +2490,7 @@ namespace llaminar2
                                         joint_contributor ? MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion
                                                           : MoEOverlayCanonicalRouteTicketPayload::CanonicalRows);
                                 if (permits_prefill_fixed_point && ordinary_prefill_graph && !mtp_sidecar_context &&
-                                    total_tokens > 1 && !mapped_intermediate_shards &&
+                                    total_tokens > 1 && (!mapped_intermediate_shards || device.is_cuda() || device.is_rocm()) &&
                                     !joint_contributor)
                                 {
                                     canonical_route_ticket_storage->enablePrefillFixedPoint();
@@ -2773,7 +2775,10 @@ namespace llaminar2
                                     .original_prepared_layer = local_params.cpu_joint_layer,
                                     .original_tp_owner = core_.config().moe.expert_overlay_cpu_joint_context,
                                     .original_canonical_ticket = canonical_route_ticket_storage,
-                                    .original_continuation_device = device}), DeviceId::cpu());
+                                    .original_continuation_device = device,
+                                    .prefill_token_prefold_enabled =
+                                        (canonical_route_ticket_storage &&
+                                         canonical_route_ticket_storage->prefillFixedPointEnabled())}), DeviceId::cpu());
                             graph.addDependency(local_collective_name, local_name);
                         }
                         }

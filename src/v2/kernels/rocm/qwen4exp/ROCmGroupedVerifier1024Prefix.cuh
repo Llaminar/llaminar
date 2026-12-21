@@ -1898,8 +1898,9 @@ namespace llaminar2::rocm::grouped_verifier
     /**
      * @brief L1I-compact, 100%-0-ULP, pure-SLC (`aux=2`) + scalar-K$ (`s_load_dwordx16`) MI50
      *        HyperConnection Prefix for canonical QFN grouped verification (`M <= 8`, `H = 2560`,
-     *        `R = 320`, `down_kb = 16`, `gdim = 60`, `TwoTermQ8` `Q8_0` HC_Down/Up, `Absent` or
-     *        `FP32 [4, 10240]` injection, `read_logits_out == null`).
+     *        `R = 320`, `down_kb = 16`, `gdim = 56`, `TwoTermQ8` `Q8_0` HC_Down/Up, `Absent`,
+     *        `FP32 [4, 10240]`, or (when `SupportQ8Injection=true`) `Q8_0 [4, 10240]` `k_part=16`
+     *        injection, `read_logits_out == null`).
      *
      * Key micro-architectural invariants (`V <= 45, S <= 84, PRIV = 0` on `gfx906`):
      *   - **P1 (`do_norm` CTAs `0..4*live-1`):** `waves 0..9` run single-pass 640-quad BranchRMSNorm
@@ -1923,7 +1924,8 @@ namespace llaminar2::rocm::grouped_verifier
      *     `!MoEMixedReciprocal` (exact `mixed_q8` and `mixed_meta.{x,y}`) with wave-uniform drain.
      */
     template <bool WriteGlobalMixedQ8 = false, bool MoEMixedReciprocal = false,
-              bool DeferFP32Injection = false, bool WriteMixedHalf2 = false>
+              bool DeferFP32Injection = false, bool WriteMixedHalf2 = false,
+              bool SupportQ8Injection = false>
     __device__ __forceinline__ void executeVerifierHCPrefix1024Compact8(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -2209,8 +2211,64 @@ namespace llaminar2::rocm::grouped_verifier
                         sc.hcDownPartials()[static_cast<std::size_t>(rm) * 5120u + static_cast<std::size_t>(pc)] = acc;
                 }
             }
+            else if constexpr (SupportQ8Injection)
+            {
+                // Idle wave 12 runs exact 0-ULP 16-partition Q8_0 HC injection concurrently with
+                // waves 0..11 HC_Down while sc.normQ8()/normMeta() are L2-hot (before Phase 3a
+                // reuses sc.normQ8() for TwoTermQ8). Zero LDS, zero workgroupJoin, 0.00 us critical path!
+                if (wave == 12 && bid < total_branches && hc.injection_out != nullptr &&
+                    hc.injection.encoding == WeightEncoding::NativeQuantised)
+                {
+                    const int r = bid >> 2;
+                    const int col = bid & 3;
+                    float psum = 0.0f;
+                    if (lane < 16)
+                    {
+                        const auto up_i = fast_cb::hoistUniformPlanes(hc.injection.quantised, 4u);
+                        const std::size_t row_b_base = static_cast<std::size_t>(r) * 320u;
+                        const int b_start = lane * 20;
+#pragma unroll 1
+                        for (int j = 0; j < 20; ++j)
+                        {
+                            const int b = b_start + j;
+                            const std::uint32_t lin = static_cast<std::uint32_t>(b) * 4u + static_cast<std::uint32_t>(col);
+                            const uint4 w0 = fast_cb::loadG4<false>(up_i.payload + static_cast<std::size_t>(lin) * 32u);
+                            const uint4 w1 = fast_cb::loadG4<false>(up_i.payload + static_cast<std::size_t>(lin) * 32u + 16u);
+                            const float ws = __half2float(__ushort_as_half(
+                                fast_cb::loadG16<false>(static_cast<const std::uint16_t *>(up_i.scales) + lin)));
+                            const int4 a0 = fast_cb::loadActInt4(sc.normQ8() + (row_b_base + static_cast<std::size_t>(b)) * 32u);
+                            const int4 a1 = fast_cb::loadActInt4(sc.normQ8() + (row_b_base + static_cast<std::size_t>(b)) * 32u + 16u);
+                            const float as = fast_cb::uniformPtr(sc.normMeta())[row_b_base + static_cast<std::size_t>(b)].x;
+                            int d = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(w0.x), 0);
+                            d = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(w0.y), d);
+                            d = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(w0.z), d);
+                            d = rocm_integer_contract::signedDot4(a0.w, static_cast<int>(w0.w), d);
+                            d = rocm_integer_contract::signedDot4(a1.x, static_cast<int>(w1.x), d);
+                            d = rocm_integer_contract::signedDot4(a1.y, static_cast<int>(w1.y), d);
+                            d = rocm_integer_contract::signedDot4(a1.z, static_cast<int>(w1.z), d);
+                            d = rocm_integer_contract::signedDot4(a1.w, static_cast<int>(w1.w), d);
+                            psum = device_fp32_contract::add(
+                                psum, device_native_quantised_contract::singleScaleBlock(d, ws, as));
+                        }
+                    }
+                    float tot = 0.0f;
+#pragma unroll
+                    for (int pi = 0; pi < 16; ++pi)
+                    {
+                        const float pv = __shfl(psum, pi);
+                        if (lane == 0)
+                            tot = device_fp32_contract::add(tot, pv);
+                    }
+                    if (lane == 0)
+                        hc.injection_out[static_cast<std::size_t>(r) * 4u + static_cast<std::size_t>(col)] = tot;
+                }
+            }
         }
-        gridBarrier1024<false, true>(sc.bar, kGrid, barrier_phase, wave < 12);
+        const bool p2_wrote =
+            (wave < 12) ||
+            (SupportQ8Injection && wave == 12 && bid < total_branches && hc.injection_out != nullptr &&
+             hc.injection.encoding == WeightEncoding::NativeQuantised);
+        gridBarrier1024<false, true>(sc.bar, kGrid, barrier_phase, p2_wrote);
 
         // =====================================================================
         // Phase 3a: Priority `waves 0..1` 16-In-Flight Burst Fold + `/4-SiLU` +

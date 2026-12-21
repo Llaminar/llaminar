@@ -13,7 +13,8 @@
 const void *prefillHCFFNShardQ6Function(
     bool short_chunk,
     std::uint64_t gu_mask,
-    std::uint64_t dn_mask) noexcept
+    std::uint64_t dn_mask,
+    bool skip_hc) noexcept
 {
     if (gu_mask == (1ull << 8) && dn_mask == (1ull << 19))
         return short_chunk
@@ -24,9 +25,13 @@ const void *prefillHCFFNShardQ6Function(
             ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 8, 8>)
             : reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 8, 8>);
     if (gu_mask == (1ull << 5) && dn_mask == (1ull << 8))
-        return short_chunk
-            ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 5, 8>)
-            : reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 5, 8>);
+    {
+        if (short_chunk)
+            return reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 5, 8>);
+        return skip_hc
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 5, 8, 2>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, false, 5, 8, 1>);
+    }
     if (gu_mask == (1ull << 7) && dn_mask == (1ull << 8))
         return short_chunk
             ? reinterpret_cast<const void *>(rocmRetainedPrefillHCFFNKernel<false, true, 7, 8>)

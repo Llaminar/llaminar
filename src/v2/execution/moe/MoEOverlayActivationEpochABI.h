@@ -200,20 +200,22 @@ namespace llaminar2
                     : returned_rows == dispatched_rows && returned_entries == dispatched_entries);
     }
 
-    /** @brief Immutable wire encoding negotiated for one GPU-to-GPU activation channel. */
+    /** @brief Immutable wire encoding negotiated for one GPU-to-GPU or GPU-to-CPU activation channel. */
     enum class MoEOverlayActivationPrefillWirePolicy : std::uint32_t
     {
         FP32Canonical = 0u,                ///< Default FP32 dispatch and FP32 per-slot return.
         FixedPoint32Adaptive16 = 1u,       ///< MainPrefill (M>1) only: exact Q8_1 dispatch + fixed-point int32 pre-folded return (adaptive 16/32b wire).
         ExactQ8DecodeDispatch = 2u,        ///< MainPrefill (M>1): ExactQ8 + FixedPoint32Adaptive16; MainPrefill(M=1)/Decode/Verifier: 0-ULP ExactQ8 dispatch + FP32 return.
         ExactQ8AndFixedPointAllRoles = 3u, ///< MainPrefill + Decode/Verifier: 0-ULP ExactQ8 dispatch + FixedPoint32Adaptive16 pre-folded return (MTPDraft stays FP32).
+        ExactQ8DispatchAllRoles = 4u,      ///< MainPrefill + Decode/Verifier: 0-ULP ExactQ8 dispatch wire with unchanged FP32/joint return (MTPDraft stays FP32; GPU-to-CPU NativeQuantised followers).
+        ExactQ8DispatchOnly = 5u,          ///< MainPrefill (M>1) only: 0-ULP ExactQ8 dispatch wire with unchanged FP32/joint return (GPU-to-CPU NativeQuantised followers).
     };
 
     [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
     moeOverlayActivationPrefillWirePolicyValid(std::uint32_t policy) noexcept
     {
         return policy <= static_cast<std::uint32_t>(
-                             MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles);
+                             MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchOnly);
     }
 
     /** @return Whether @p role participates in GPU-to-GPU decode/verifier wire compaction (excludes MTPDraft sidecar). */
@@ -231,25 +233,25 @@ namespace llaminar2
     [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
     moeOverlayWirePolicyUsesSharedSingleRowHidden(MoEOverlayActivationPrefillWirePolicy policy) noexcept
     {
-        return policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+        return (static_cast<std::uint32_t>(policy) - 1u) <= 2u;
     }
 
-    /** @return Whether this GPU-to-GPU packet compacts dispatch hidden rows into 0-ULP ExactQ8 wire (`2,880 B/row` at H=2560). */
+    /** @return Whether this packet compacts dispatch hidden rows into 0-ULP ExactQ8 wire (`2,880 B/row` at H=2560). */
     [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
     moeOverlayUsesExactQ8DispatchWire(
         MoEOverlayActivationPrefillWirePolicy policy,
         MoEOverlayInferenceGraphRole role,
         std::int32_t physical_rows) noexcept
     {
-        if (policy == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)
-            return role == MoEOverlayInferenceGraphRole::MainPrefill && physical_rows > 1;
-        if (policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch ||
-            policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles)
+        const std::uint32_t raw = static_cast<std::uint32_t>(policy);
+        if ((raw - 2u) <= 2u)
         {
             return role == MoEOverlayInferenceGraphRole::MainPrefill ||
                    moeOverlayRoleSupportsDecodeWireCompaction(role);
         }
-        return false;
+        return ((raw - 1u) <= 4u) &&
+               role == MoEOverlayInferenceGraphRole::MainPrefill &&
+               physical_rows > 1;
     }
 
     /** @return Whether this GPU-to-GPU packet pre-folds follower returns into adaptive FixedPoint32Adaptive16 wire. */

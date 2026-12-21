@@ -328,6 +328,34 @@ namespace llaminar2
         return result;
     }
 
+    bool allRoutedExpertsNativeQuantisedFromLoader(
+        const ModelLoader &loader, int num_layers, int num_experts,
+        int first_model_layer) noexcept
+    {
+        if (num_layers <= 0 || num_experts <= 0)
+            return false;
+        try
+        {
+            const auto manifest = buildMoEOverlayLayerWeightManifestFromLoader(
+                loader, num_layers, num_experts, first_model_layer);
+            if (manifest.empty())
+                return false;
+            for (const auto &layer : manifest)
+            {
+                for (const auto &proj : layer.projections)
+                {
+                    if (proj.format.kind != ExpertWeightFormatKind::NativeQuantised)
+                        return false;
+                }
+            }
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
 
     std::shared_ptr<MoEOverlayPhysicalResidencyFabric>
     MoEOverlayPhysicalResidencyFabric::create(Config config)

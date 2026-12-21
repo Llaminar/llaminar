@@ -1180,7 +1180,9 @@ namespace llaminar2
             IForwardExecutionHost &host,
             void *transaction_stream,
             void **out_producer_stream,
-            std::string *error = nullptr);
+            std::string *error = nullptr,
+            const DeviceGraphExecutor::PostParentLaunchHook
+                &post_parent_launch = {});
 
         /**
          * @brief Export the retained all-position verifier capture for composition.

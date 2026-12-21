@@ -59,11 +59,29 @@ namespace llaminar2::rocm
         const std::size_t k = static_cast<std::size_t>(top_k > 0 ? top_k : 1);
         const std::size_t fr = static_cast<std::size_t>(routed_intermediate > 0 ? routed_intermediate : 1);
         const std::size_t fs = static_cast<std::size_t>(shared_intermediate > 0 ? shared_intermediate : 1);
+        const std::size_t h = static_cast<std::size_t>(hidden > 0 ? hidden : 64);
         std::size_t total = grouped_verifier::hcPrefixScratchBytes(row_capacity, hidden, low_rank);
         total += align64(m * e * sizeof(float));        // router_logits [M, E]
         total += align64(m * k * fr * sizeof(float));   // routed_gate_partials [M*K, Fr]
         total += align64(m * fs * sizeof(float));       // shared_gate_partials [M, Fs]
-        return total;
+        // Also ensure scratch satisfies the 1024-thread HCFFN1024ScratchLayout (overlaid in
+        // kPrefillHCFFNScratchBank -> zero extra VRAM).
+        std::size_t total1024 = grouped_verifier::hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+        total1024 += align64(m * e * sizeof(float));
+        total1024 += align64(m * sizeof(float));
+        total1024 += align64(m * k * sizeof(std::int32_t));
+        total1024 += align64(m * k * sizeof(float));
+        total1024 += align64(m * k * sizeof(std::uint8_t));
+        total1024 += align64(sizeof(std::uint32_t));
+        total1024 += align64(m * k * sizeof(std::int32_t));
+        total1024 += align64(m * k * sizeof(std::int32_t));
+        total1024 += align64(m * k * m * sizeof(std::int16_t));
+        total1024 += align64(m * k * fr * sizeof(std::int8_t));
+        total1024 += align64(m * k * ((fr + 31u) >> 5u) * sizeof(float) * 2u);
+        total1024 += align64(m * fs * sizeof(std::int8_t));
+        total1024 += align64(m * ((fs + 31u) >> 5u) * sizeof(float) * 2u);
+        total1024 += align64(m * h * sizeof(float));
+        return total > total1024 ? total : total1024;
     }
 
     /** @brief Complete immutable invocation envelope for one ROCm mapped grouped verifier HC/FFN layer. */
@@ -117,11 +135,20 @@ namespace llaminar2::rocm
         std::uint64_t generation = 0u;
         const void *kernel_fn = nullptr;
         unsigned grid = 0u;
+        unsigned block_threads = 256u;
         unsigned dynamic_bytes = 0u;
+        bool handles_inline_dispatch_batch = true;
         NativeCooperativeKernelResources resources{};
         NativeEmbeddingIQTables iq_tables{};
         bool is_compat = false;
     };
+
+    /** @brief Lookup 1024-thread L1I-resident M=1 TP=4 (Fr=Fs=160, Q8_0) mapped fast kernel. */
+    const void *fastMappedGroupedVerifierHCFFNM1TP4Q8Function(bool router_fp16) noexcept;
+
+    /** @brief Lookup 1024-thread L1I-compact M=2..8 TP=4 (Fr=Fs=160, Q8_0) mapped fast kernel. */
+    const void *fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(bool router_fp16) noexcept;
+    const void *fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(bool router_fp16) noexcept;
 
     /** @brief Lookup Shard 0 specializations (core K-quants & Q8_0). */
     const void *fastMappedGroupedVerifierHCFFNShard0Function(
@@ -165,7 +192,8 @@ namespace llaminar2::rocm
     PreparedMappedGroupedVerifierHCFFN prepareMappedGroupedVerifierHCFFN(
         DeviceId device,
         MappedGroupedVerifierHCFFNArgs &args,
-        std::uint64_t generation);
+        std::uint64_t generation,
+        bool dispatch_batch_is_stage0 = false);
 
     /**
      * @brief Enqueue the single-kernel mapped grouped verifier HC/FFN megakernel on @p stream.

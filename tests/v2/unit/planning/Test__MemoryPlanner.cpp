@@ -5606,3 +5606,22 @@ TEST(Test__MemoryPlanner, MappedBatchExplicitSourceInventoryContract)
     learned.capture_role=MTPSidecarCaptureRole::Chained;
     EXPECT_THROW(inventory->require(mtpForwardConstructionInput(learned),predictor,1,0),std::invalid_argument);
 }
+
+/** @test ROCm and CUDA share the 256 KiB micro-helper slab reservation contract. */
+TEST(MemoryPlannerTest, ROCmMicroHelperReservationMatchesCUDASlabContract)
+{
+    CapturedGraphExecutableInventory inv{};
+    inv.bounded_helper_executable_count = 8u;
+    inv.bounded_micro_helper_executable_count = 8u;
+
+    constexpr std::size_t kExpected = 8u * 256ULL * 1024ULL;
+    EXPECT_EQ(estimateCapturedGraphExecutableBytes(DeviceId::rocm(0), inv), kExpected);
+    EXPECT_EQ(estimateCapturedGraphExecutableBytes(DeviceId::cuda(0), inv), kExpected);
+
+    inv.bounded_micro_helper_executable_count = 4u;
+    const std::size_t expected_mixed_rocm =
+        4u * 256ULL * 1024ULL +
+        4u * GPUGraphMemoryContract::reservationBytesPerExecutable(
+                 DeviceId::rocm(0), GPUGraphExecutableClass::BoundedFlatHelper);
+    EXPECT_EQ(estimateCapturedGraphExecutableBytes(DeviceId::rocm(0), inv), expected_mixed_rocm);
+}

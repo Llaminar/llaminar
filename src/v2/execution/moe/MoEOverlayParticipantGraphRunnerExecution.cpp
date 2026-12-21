@@ -1239,6 +1239,20 @@ namespace llaminar2
                     static_cast<size_t>(descriptor->live_rows);
                 input.live_entry_count =
                     static_cast<size_t>(descriptor->live_entries);
+                const auto raw_wire_policy =
+                    endpoint->lane.control_host
+                        ? endpoint->lane.control_host->channel.prefill_wire_policy
+                        : static_cast<std::uint32_t>(
+                              MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+                const auto lane_wire_policy =
+                    moeOverlayActivationPrefillWirePolicyValid(raw_wire_policy)
+                        ? static_cast<MoEOverlayActivationPrefillWirePolicy>(raw_wire_policy)
+                        : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+                input.hidden_rows_exact_q8 =
+                    moeOverlayUsesExactQ8DispatchWire(
+                        lane_wire_policy,
+                        ticket.graph_role,
+                        static_cast<std::int32_t>(physical_rows_u64));
                 layer_timing.live_rows = input.live_row_count;
                 layer_timing.live_entries = input.live_entry_count;
 

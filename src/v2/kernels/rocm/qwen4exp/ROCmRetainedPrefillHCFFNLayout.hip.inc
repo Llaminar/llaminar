@@ -26,6 +26,8 @@
 #include <hip/hip_bf16.h>
 
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
+#include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
+#include "execution/moe/MoEOverlaySharedDispatchSelection.h"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
