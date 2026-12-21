@@ -7,7 +7,7 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
 at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers and passed GPU checks. Compact210 through Head214 have only
+window layers and passed GPU checks. Compact210 through Fold215 have only
 offline checks. No matched timing after Join188.
 
 ## Historical vLLM comparison
@@ -149,13 +149,15 @@ has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
   uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
   Wo maps bound each group to physical rows, not an M64-rounded allocation.
 
-Cohort213 folds shared + routed into the next HC write in FP32 order. Head214
-(`293bd34cb`) does the final add after the collective in a separate head grid:
-commit all live trunk rows, select in place, mix and normalize. No query copy.
-34 host checks passed. Eight SM90a pre-sums: 127–128 registers, zero stack/local,
-≤560,128 B text. Compile guards: SM80/86/89/90/121 and Hopper-only SM90a.
-16 CUDA replays listed, **not run**, including 24/16-head HCA/CSA, 1/16/7-row
-exact window/HCA/CSA and `HeadIngressReplay`. Grid probes use separate captures.
+Fold215: peers publish live GPU slots. The root assigns tiles by GPU slot ordinal;
+CPU-only chunks use protocol CTAs. After tickets and participant-ordered reduction,
+the next HC write weights GPU slots, folds with preweighted CPU slots, broadcasts
+and adds the shared sum. The
+separate head grid performs this last write for every live row before selection,
+mixing and normalization. No query copy. CUDA replays **not run**: separate grid
+probes check submission shapes; full graphs check bytes, epochs and dirty tails.
+Eight linked SM90a pre-sums: 127–128 registers/thread, ≤560,128 B text, zero
+stack/local. The peer payload uses 39 registers, the return grid 73.
 
 The historical ingress and post grids did not include all attention and projection work.
 Counting those two owners does not prove only two compute grids executed.

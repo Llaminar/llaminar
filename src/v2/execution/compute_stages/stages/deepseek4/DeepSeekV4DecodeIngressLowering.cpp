@@ -271,6 +271,9 @@ namespace
                         view.output = view.readsOldCarry = true;
                 add(prior.block, h.hidden, "prior_reduced_ffn", false);
                 if (decl_.priorFFN->routed) add(*decl_.priorFFN->routed, h.hidden, "prior_routed_broadcast", false);
+                if (const auto &s = decl_.priorFFN->cohort; s && s->slots)
+                    addExtent({*s->slots, s->slotBuffer}, std::size_t(s->rows) * s->width * s->topK,
+                        "prior_cohort_slot_sums", false);
             }
             addWeight(h.scale); addWeight(h.base); addWeight(*h.gain);
             bindHead(decl_.queryA, h.output, h.hidden, decl_.bottleneck, "query_bottleneck");
@@ -292,6 +295,13 @@ namespace
             }
         }
 
+        bool isCollectiveStage() const override { return decl_.priorFFN && decl_.priorFFN->cohort.has_value(); }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return isCollectiveStage() ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                                       : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
         /** @return This is projection compute, optionally including original compact-bank publication; not sparse attention. */
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
         /** @return Supported native participant for this concrete stage. */
@@ -476,6 +486,7 @@ namespace
                 inv.scales = {static_cast<float *>(scales_->data()), codes / 32u};
             }
             workspace_id_ = workspace_->id();
+            if (decl_.priorFFN && decl_.priorFFN->cohort) cohort_ = decl_.priorFFN->cohort->bind(device());
             if (const auto *p = prefill())
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
@@ -609,7 +620,8 @@ namespace
             mix(decl_.compressor.has_value() ? 1u : 0u);
             mix(decl_.indexer.has_value() ? 1u : 0u);
             if (decl_.indexer) mixHead(decl_.indexer->finish);
-            mix(decl_.priorFFN ? (decl_.priorFFN->routed ? 2u : 1u) : 0u);
+            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : 1u) : 0u);
+            if (decl_.priorFFN) decl_.priorFFN->signature(mix, device());
             if (decl_.priorFFN)
             {
                 const auto &prior = decl_.priorFFN->write;
@@ -662,6 +674,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Ingress);
+            cohort_ = {};
             cut_.reset(); program_.reset(); queryWeights_ = {}; codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
             for (auto &v : views_) v.lease.reset();
             for (auto &p : pools_) p.lease.reset();
@@ -809,9 +822,10 @@ namespace
         /** @return The original collective edge(s) at their retained worker addresses. */
         cuda::IngressFFN priorBinding(RowExtent row) const
         {
-            const auto &[h, routed] = decl_.priorFFN.value();
+            const auto &prior = decl_.priorFFN.value();
+            const auto &h = prior.write;
             return {{row, h.hc, h.hidden, ptr(h.block), ptr(h.post), ptr(h.comb), ptr(h.trunk), ptr(h.output)},
-                routed ? ptr(*routed) : nullptr};
+                prior.routed ? ptr(*prior.routed) : nullptr, cohort_};
         }
         /** @return Original mutable pointer, whose lease has already been secured. */
         static float *ptr(FloatBinding x)
@@ -851,6 +865,7 @@ namespace
         {
             require((program_ || cut_) && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
                 "DeepSeek-V4 ingress capture identity changed");
+            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_);
             const auto &transfer = TransferEngine::instance();
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
             for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
@@ -881,6 +896,7 @@ namespace
         std::optional<cuda::DecodeIngressBinding> cut_;
         const LocalIngressRows rows_;
         const Declaration decl_;
+        CohortRouteBroadcast cohort_{};
         std::vector<View> views_;
         std::vector<PoolView> pools_;
         std::vector<Weight> weights_;
@@ -1109,7 +1125,7 @@ void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, co
     if (!run || !graph.hasDependency(ingress.name(), prior.name()))
         throw std::invalid_argument("DeepSeek-V4 ingress needs one preceding reduced FFN publication");
     std::vector<GraphNodeRef> members;
-    if (mappedCombine) members.push_back(mappedCombine);
+    PriorFFN::appendCombine(graph, mappedCombine, members);
     members.insert(members.end(), {prior, ingress});
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = ingress,
         .replacement = run->withPriorFFN(graph, prior, mappedCombine)});

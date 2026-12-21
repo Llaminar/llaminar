@@ -50,7 +50,14 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPeerCSAReplay)
     // storage. Never share the parent fixture's stream on the second CUDA device.
     struct Member final : DeepSeekV4CUDAKernels
     {
-        void TestBody() override { replayGroupedPost(GroupedReplay::JoinedCSA); }
+        void TestBody() override
+        {
+            // Exercise the same physical two-bank communicator before it is
+            // reused by striped CSA, LL64 and the bulk projection sums.
+            gpu_ = createCUDADeepSeekV4Kernels();
+            replayHeadIngress(HeadReplay::Direct);
+            if (!HasFailure()) replayGroupedPost(GroupedReplay::JoinedCSA);
+        }
         void run(const PeerReplay &member)
         {
             peer_ = &member;

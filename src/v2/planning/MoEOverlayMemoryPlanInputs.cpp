@@ -330,7 +330,9 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             }
             // The retained full-depth prefill family can own both entry and
             // terminal publication (including terminal-request graph shapes).
-            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true);
+            const auto slots = deepseek4::MappedShardDomain::bind(plan)
+                ? deepseek4::CUDARouteTransfer::MappedCohort : deepseek4::CUDARouteTransfer::DeviceOnly;
+            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, slots);
             if (sites > std::numeric_limits<std::size_t>::max() - count)
                 throw std::overflow_error("DeepSeek-V4 total prefill arrival sites overflow size_t");
             count += sites;

@@ -7,6 +7,7 @@
  */
 
 #include "MoERoutedFFNServiceInternal.h"
+#include "execution/compute_stages/stages/CohortRoutePublication.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "utils/DebugEnv.h"
@@ -4359,11 +4360,32 @@ namespace llaminar2
                         }
                         const std::string publication_name =
                             broadcast_params.stage_name;
-                        graph.addNode(
-                            publication_name,
-                            ComputeStageFactory::createTPLocalRootedCollective(
-                                broadcast_params),
-                            device);
+                        if (mapped_post)
+                        {
+                            // The shared SUM must precede the in-grid broadcast. Its
+                            // predecessor is the same ticket/peer join, never the
+                            // logical dense edge which the next ingress consumes.
+                            if (!local_tp_ctx || publication_dependency != ordered_reduce_name || !use_mapped_sparse_routes ||
+                                broadcast_params.precision != "fp32" || !broadcast_params.tensor_buffer_id)
+                                throw std::invalid_argument("Inline cohort publication requires an ordered sparse FP32 return");
+                            const bool root = reduce_params.reduction_role == MoECanonicalRouteReductionRole::RootOwner;
+                            CohortRouteSource source{
+                                .tp = local_tp_ctx, .participant = broadcast_params.participant_device_index,
+                                .root = continuation_root_tp_index,
+                                .channel = local_tp_ctx->hasRankOrderedPeerPush() ? CohortRouteChannel::PeerPush
+                                                                                 : CohortRouteChannel::MappedBank,
+                                .exchange = route_exchange,
+                                .rows = total_tokens, .width = reduce_params.d_model, .topK = effective_top_k,
+                                .slots = root ? canonical_route_contributions : nullptr,
+                                .slotBuffer = reduce_params.canonical_route_contributions_buffer_id,
+                                .owners = root ? reduce_params.domain_route_assignment : MoEDomainRouteAssignmentLedger{},
+                                .weights = root ? reduce_params.runtime_route_weights : MoERuntimeRouteWeightBinding{}};
+                            graph.addNode(publication_name, std::make_unique<CohortRoutePublication>(device,
+                                std::move(source), moe_output, *broadcast_params.tensor_buffer_id), device);
+                        }
+                        else
+                            graph.addNode(publication_name,
+                                ComputeStageFactory::createTPLocalRootedCollective(broadcast_params), device);
                         graph.addDependency(
                             publication_name,
                             publication_dependency);
@@ -5420,7 +5442,7 @@ namespace llaminar2
                          * shared-expert GEMM from running while routed work is
                          * in flight.
                          */
-                        graph.addDependency(ar_name, ffn_terminal);
+                        graph.addDependency(ar_name, mapped_post ? captured_overlay_routed_unit_terminal : ffn_terminal);
                     }
                     shared_ffn_last = ar_name;
                     if (mapped_post && policy_.on_ffn_sum_node)

@@ -394,9 +394,10 @@ namespace llaminar2
      */
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
 
-    /** @brief Contract the authority's mapped return and FP32 peer fold after its CPU ticket.
-     * All rows must be real. Preserves the manual service, local ticket ingress,
-     * explicit shared allreduce and external broadcast; rejects incomplete regions.
+    /** @brief Reduce raw GPU fragments in the original slots after the CPU ticket.
+     * @param counted_rows Original device count for prefill; null only for fixed decode.
+     * The shared sum stays explicit. The next ingress owns route weights and broadcast.
      */
-    void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix);
+    void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
+        const std::int32_t *counted_rows);
 }

@@ -9,6 +9,7 @@
  * executed by this kernel.
  */
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "CUDADeepSeekV4IngressFFN.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDADeepSeekV4BottleneckLookahead.cuh"
@@ -113,13 +114,15 @@ namespace
     /**
      * @brief Register-allocation target for the selected ingress specialization.
      * @tparam GeneralNative Whether preparation selected the mixed-format program.
-     * @details Ampere needs more than the four-CTA 64-register allocation to
-     * retain the ordinary decode program without private memory. Native
-     * occupancy, not this compiler target, still sizes every launch.
+     * @details Only SM80 spills with the inline route collective at the
+     * three-CTA target. Keep the higher ordinary targets on SM86 and Ada+.
+     * Loaded-function occupancy, not this compiler target, sizes the grid.
      */
     template<bool GeneralNative>
     inline constexpr int kIngressTargetCTAs = GeneralNative ? 2 :
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+        2;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890
         3;
 #else
         4;
@@ -134,9 +137,9 @@ namespace
         const auto grid = cooperative_groups::this_grid();
         if (args.priorFFN.write.output)
         {
-            for (auto col = blockIdx.x * blockDim.x + threadIdx.x; col < static_cast<unsigned>(args.priorFFN.write.hidden);
-                 col += gridDim.x * blockDim.x)
-                cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), args.priorFFN.column(col));
+            visitFFNColumns(args.priorFFN, 1, args.priorFFN.write.hidden, [&](unsigned col, float value) {
+                cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), value);
+            });
             grid.sync();
         }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);

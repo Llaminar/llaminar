@@ -1783,7 +1783,14 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         // Validate and contract the original raw fragment producer first. The
         // authority alone imports mapped returns; peers retain their publication.
         if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
-            lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix);
+            lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, prefill ? prefill->rows.countOwner() : nullptr);
+        else if (mapped && prefill)
+        {
+            auto *publisher = dynamic_cast<MoECanonicalRouteReduceStage *>(
+                graph.getNode(recorded.ordered_return_node)->stage.get());
+            if (!publisher) throw std::logic_error("DeepSeek-V4 cohort lost its original peer publisher");
+            publisher->bindCohortPublicationRows(prefill->rows);
+        }
         return;
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();

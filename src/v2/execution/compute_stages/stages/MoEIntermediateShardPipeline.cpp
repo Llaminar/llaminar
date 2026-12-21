@@ -3686,7 +3686,8 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
 enum class ReturnRegion { DeviceTimeline, TicketCohort };
 
 bool lowerCUDAMappedOverlayReturnFoldGateImpl(
-    ComputeGraph &graph, const std::string &layer_prefix, ReturnRegion region = ReturnRegion::DeviceTimeline)
+    ComputeGraph &graph, const std::string &layer_prefix, ReturnRegion region = ReturnRegion::DeviceTimeline,
+    const std::int32_t *counted_rows = nullptr)
 {
     const bool cohort = region == ReturnRegion::TicketCohort;
     auto reject = [&](const char *reason) -> bool {
@@ -3978,6 +3979,15 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     auto route_params = rr;
     route_params.node_local_sparse_phase = MoENodeLocalSparsePhase::Complete;
     route_params.node_local_sparse_shared_state.reset();
+    if (cohort)
+    {
+        // The paired rooted publication, not this transport, owns the factors
+        // and the logical dense edge. Only the original slot bank is writable.
+        if (!counted_rows && rr.seq_len != 1) return reject("missing_cohort_count");
+        route_params.output = nullptr;
+        route_params.runtime_route_weights = {};
+        route_params.routing_weights = nullptr;
+    }
 
     int layer_idx = -1;
     if (absorbed_return)
@@ -3998,7 +4008,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         .row_capacity = rr.seq_len,
         .top_k = rr.top_k,
         .d_model = rr.d_model,
-        .live_rows = live_rows,
+        .live_rows = cohort ? counted_rows : live_rows,
+        .slot_publication = cohort,
         .return_lanes = std::move(absorbed_return),
         .route_reduce = std::move(route_params),
         .shared_gate = gate_stage
@@ -4379,12 +4390,13 @@ bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::strin
 #endif
 }
 
-void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix)
+void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
+    const std::int32_t *counted_rows)
 {
 #ifdef HAVE_CUDA
-    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort);
+    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort, counted_rows);
 #else
-    (void)graph; (void)layer_prefix;
+    (void)graph; (void)layer_prefix; (void)counted_rows;
     throw std::logic_error("CUDA ticket cohort return requires the CUDA backend");
 #endif
 }

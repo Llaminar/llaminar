@@ -1,5 +1,5 @@
 /** @file CUDADeepSeekV4DecodePreSum.inc
- * @brief Participant-local fixed TP pre-sum body. No peer transport or intermediate kernel.
+ * @brief Fixed TP pre-sum body, including the previous mapped return collective when declared.
  * Included after the primitive, output, ingress and sparse operand definitions.
  */
 #include "CUDADeepSeekV4PreSumDevice.cuh"
@@ -54,10 +54,9 @@ namespace llaminar2::deepseek4::cuda
                 }
                 if (args.priorFFN.write.output)
                 {
-                    for (auto col = blockIdx.x * blockDim.x + threadIdx.x;
-                         col < static_cast<unsigned>(args.priorFFN.write.hidden); col += gridDim.x * blockDim.x)
-                        cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col),
-                                                     args.priorFFN.column(col));
+                    visitFFNColumns(args.priorFFN, 1, args.priorFFN.write.hidden, [&](unsigned col, float value) {
+                        cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), value);
+                    });
                     grid.sync();
                 }
                 if (blockIdx.x == gridDim.x - 1)

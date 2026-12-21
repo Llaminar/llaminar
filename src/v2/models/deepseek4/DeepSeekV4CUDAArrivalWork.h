@@ -60,16 +60,22 @@ namespace llaminar2::deepseek4
         return layers * base + extra;
     }
 
+    /** @brief Exactly one counted slot-transfer definition per mapped layer
+     * on each GPU: root return and peer publication are mutually exclusive. */
+    enum class CUDARouteTransfer { DeviceOnly, MappedCohort };
+
     /**
      * @brief Dense TP splits local projection from the post-sum resident FFN and retains terminal HC.
      * @param phase Original captured forward phase.
      * @param layers Main-model layer roster size.
      * @param selectedLayers Layers with independent native CSA shortlist owners.
      * @param embedding Whether this full capture includes HC embedding expansion.
-     * @return Number of DeepSeek-specific work definitions; overlay collectives retain their own quote.
+     * @param transfer Whether the original routed tiers own the sparse CUDA slot collective.
+     * @return Number of DeepSeek-specific work definitions; other overlay collectives retain their own quote.
      */
     [[nodiscard]] constexpr std::size_t denseTPCUDAArrivalSites(CUDAArrivalPhase phase,
-        std::size_t layers, std::size_t selectedLayers, bool embedding)
+        std::size_t layers, std::size_t selectedLayers, bool embedding,
+        CUDARouteTransfer transfer = CUDARouteTransfer::DeviceOnly)
     {
         const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
         if (phase == CUDAArrivalPhase::FixedDecodePosition) return resident;
@@ -77,7 +83,8 @@ namespace llaminar2::deepseek4
         // layer's handle count. The intermediate FFN HC writes are part of
         // following ingress programs. The last FFN has exactly one counted
         // publication, either the head ingress or a headless trunk write.
-        const auto endpoints = 1u + std::size_t(embedding);
+        const auto endpoints = 1u + std::size_t(embedding) +
+            (transfer == CUDARouteTransfer::MappedCohort ? layers : 0u);
         if (resident > std::numeric_limits<std::size_t>::max() - endpoints)
             throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
         return resident + endpoints;

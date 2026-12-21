@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "CUDADeepSeekV4PrefillIngress.h"
+#include "CUDADeepSeekV4IngressFFN.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "CUDADeepSeekV4PrefillIndexQuery.cuh"
@@ -276,8 +277,9 @@ namespace llaminar2::deepseek4::cuda::ingress
             // Keep the same work mapping and arithmetic. Expose shift/mask
             // indexing for the checkpoint's 4096 columns.
             const auto writeColumns = [&](unsigned columns) {
-                for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * columns; i += gridDim.x * blockDim.x)
-                    cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), a.priorFFN.column(i));
+                visitFFNColumns(a.priorFFN, rows, columns, [&](unsigned i, float value) {
+                    cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), value);
+                });
             };
             if (width == 4096u) writeColumns(4096u);
             else writeColumns(width);

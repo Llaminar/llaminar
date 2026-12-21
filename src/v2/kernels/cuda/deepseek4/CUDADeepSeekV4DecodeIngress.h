@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "collective/CohortRouteBroadcast.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -61,12 +62,16 @@ namespace llaminar2::deepseek4::cuda
     {
         HCWriteArgs write;
         const float *routed = nullptr;
+        CohortRouteBroadcast cohort{}; ///< Declared inline rooted publication, exclusive of a precomputed broadcast.
 
         /** @brief Both FP32 sources must still be independent of the in-place trunk. */
         [[nodiscard]] bool validSources() const noexcept
         {
-            return write.block && write.block != write.trunk &&
-                (!routed || (routed != write.block && routed != write.trunk));
+            if (!write.block || write.block == write.trunk) return false;
+            if (cohort.present())
+                return !routed && cohort.valid(write.extent.rows, write.hidden) &&
+                    (!cohort.slots || (cohort.slots != write.trunk && cohort.slots != write.block));
+            return !routed || (routed != write.block && routed != write.trunk);
         }
 #if defined(__CUDACC__)
         __device__ __forceinline__ float column(unsigned i) const

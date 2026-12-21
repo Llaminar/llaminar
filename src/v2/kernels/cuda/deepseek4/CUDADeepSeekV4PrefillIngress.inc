@@ -391,7 +391,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     {
         const auto &h = inv.priorFFN->write;
         if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !inv.priorFFN->validSources() ||
-            (inv.bf16Trunk && inv.priorFFN->routed) || !h.post || !h.comb ||
+            (inv.bf16Trunk && (inv.priorFFN->routed || inv.priorFFN->cohort.present())) || !h.post || !h.comb ||
             !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
         a.priorFFN = *inv.priorFFN;

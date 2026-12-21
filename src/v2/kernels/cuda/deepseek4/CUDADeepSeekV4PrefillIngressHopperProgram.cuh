@@ -721,20 +721,21 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
         if (prior.output) hc_row::writeBF16(prior, rows, true);
     }
-    else if (packPrior)
+    else if (prior.output)
     {
-        constexpr unsigned Width = 4096, Trunk = 4 * Width;
-        for (auto i = blockIdx.x * Threads + threadIdx.x; i < rows * Width; i += gridDim.x * Threads)
-        {
-            const unsigned row = i / Width, col = i % Width;
-            cuda_detail::publishHCColumn(prior, row, col, a.priorFFN.column(i), [&](int stream, float y) {
-                maps.activation[static_cast<std::size_t>(row) * Trunk + stream * Width + col] =
-                    static_cast<std::uint16_t>(pairRNE(y, y));
+        // One collective body, independent of whether the terminal tile also
+        // fills the BF16 plane. Keep packet state out of the WGMMA prologue.
+        const unsigned width = prior.hidden;
+        visitFFNColumns(a.priorFFN, rows, width, [&](unsigned i, float value) {
+            const unsigned row = i / width, col = i % width;
+            cuda_detail::publishHCColumn(prior, row, col, value, [&](int stream, float y) {
+                if (packPrior)
+                    maps.activation[static_cast<std::size_t>(row) * 16384u + stream * 4096u + col] =
+                        static_cast<std::uint16_t>(pairRNE(y, y));
             });
-        }
+        });
+        if (!packPrior) grid.sync();
     }
-    else
-        publishPriorFFN(a,rows,grid);
     const auto &mix=a.mix.projections[0];
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);

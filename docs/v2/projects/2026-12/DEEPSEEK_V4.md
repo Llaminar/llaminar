@@ -85,10 +85,14 @@ llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf \
 Use `--moe-residency-maintenance off` for the static control. The CUDA group retains all dense layers,
 attention and the shared expert. Each CPU shard needs a distinct observed NUMA endpoint on the same host.
 Cohorts must have equal width and identical source-aligned Down cuts. Only whole routed experts move.
-The original route slots identify the contributions: sum raw CUDA fragments in participant order before
-applying the route weight once; CPU returns are already weighted. The cooperative return kernel combines
-ticket handling, ordered folding and gating without changing the 1,024-compute-node limit. The mapped
-path retains exact prefill widths, including a one-row tail distinct from serial decode.
+The return collective authenticates CPU tickets and sums raw CUDA fragments in participant order into
+the original FP32 slots. CPU returns already include their weight. The next pre-attention grid (or the
+terminal head grid) applies the GPU weights once, folds in slot order and broadcasts the routed FP32
+columns inside the grid. Each participant adds its shared-expert sum before writing the HC trunk.
+The broadcast uses the admitted TP peer-push endpoints or the mapped bank when peer push is disabled.
+Counted prefill retains its own row authority even for a one-row tail. Empty chunks still acknowledge
+the sparse return epoch, without publishing any dense rows. The 1,024-node ceiling is unchanged;
+actual mixed graph counts and replay after this change still require both GPUs.
 
 Automatic planning considers full-depth, rank-local CUDA dense TP alongside single-device
 continuations and their expert overlays. Each TP candidate uses one `main` NCCL tier with
@@ -264,7 +268,7 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | Prefix cache | `V2_Integration_DeepSeekV4PrefixArchive` (scrambled-bank restore equals uninterrupted inference at nine frontier classes), `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`, `V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily` |
 | Vision | `V2_Unit_DeepSeekV4ImagePreprocess`, `V2_Integration_PromptEmbeddingMapLifecycle` |
 | Expert clamp | `V2_Integration_CUDA_MoEClampedExpertArithmetic_Limit{7,10}`, `V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit{7,10}Group{0,1,2}` (22 source formats), `V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats` |
-| CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Sixteen CUDA replays including `HeadIngressReplay` were listed, not executed on Head214 ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
+| CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Fold215 moves mixed slot weighting and rooted publication into these consumers. `HeadIngressReplay`, `CountedPeerCSAReplay` and `CUDAMappedOverlayPrefillHCFFNReplay` cover the new endpoints and transfer. GPU execution pending ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
 | CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier and verifier bank publication |
 | CUDA DSpark (real-model lane) | `V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference`, `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` on the tiny pair below: greedy DSpark windows equal serial greedy decode, with accepted multi-row commits, and replay identically after a request reset |
 | Accuracy tooling | `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay`, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |

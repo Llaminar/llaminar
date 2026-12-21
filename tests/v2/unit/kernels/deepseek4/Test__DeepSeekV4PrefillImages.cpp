@@ -12,6 +12,8 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include "kernels/deepseek4/DeepSeekV4StripedPass.h"
 #include "kernels/common/CountedIndexerPass.h"
+#include "kernels/common/DeviceCohortRouteFold.h"
+#include "collective/CohortRouteBroadcast.h"
 #include "collective/PeerPushPrefix.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
@@ -28,6 +30,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace llaminar2::deepseek4
@@ -67,6 +70,92 @@ TEST(DeepSeekV4PrefillImages, CompactWoGroupBounds)
     }
 }
 
+/** @test A peer cannot lease root-only factors, and a partial declaration
+ * must not masquerade as an ordinary activation. These are cold addresses. */
+TEST(DeepSeekV4PrefillImages, CohortPublicationEndpoints)
+{
+    CohortRouteBroadcast b;
+    EXPECT_FALSE(b.present());
+    b.topK = 3;
+    EXPECT_TRUE(b.present());
+    EXPECT_FALSE(b.valid(2, 32));
+    std::uint32_t abort = 0;
+    std::int32_t owners[6]{};
+    float slots[192]{}, factors[6]{};
+    PeerPushEndpoint peers[3]{};
+    b.root = 2;
+    b.direct = {peers, PeerPushLayout::create(4096, 3, 4), &abort, 1};
+    EXPECT_TRUE(b.valid(2, 32));
+    b.weights = factors;
+    EXPECT_FALSE(b.valid(2, 32));
+    b.direct.rank = 2;
+    b.slots = slots;
+    b.owners = {owners, 5};
+    EXPECT_FALSE(b.valid(2, 32));
+    b.owners.capacity = 6;
+    EXPECT_TRUE(b.valid(2, 32));
+    EXPECT_FALSE(b.valid(std::numeric_limits<int>::max(), 32));
+    MoENodeLocalDensePublicationControl control;
+    MoENodeLocalDensePublicationPeer endpoints[2]{};
+    float bank[64]{};
+    b.mapped = {.control = &control, .peers = endpoints, .payload = bank, .participant_id = 2,
+        .root_participant = 2, .peer_count = 2, .element_capacity = 64,
+        .role = MoENodeLocalDensePublicationRole::RootProducer};
+    EXPECT_FALSE(b.valid(2, 32)); // Two conflicting authorities.
+    b.direct = {};
+    EXPECT_TRUE(b.valid(2, 32));
+    b.mapped.element_capacity = 63;
+    EXPECT_FALSE(b.valid(2, 32));
+}
+
+/** @test Non-associative slot and participant sums expose order changes. The
+ * original CPU return is already weighted; multiplying it again reads poison. */
+TEST(DeepSeekV4PrefillImages, CohortSlotOwnership)
+{
+    namespace cohort = device_cohort_route_fold;
+    struct Peer { int producer_participant; float value; };
+    const auto bits = [](float x) { return std::bit_cast<std::uint32_t>(x); };
+    constexpr float large = 0x1p25f;
+    constexpr float poison = std::numeric_limits<float>::quiet_NaN();
+    const std::array<float, 5> operands{large, 1.0f, -large, 2.0f, 0.25f};
+    for (int count = 1; count <= static_cast<int>(operands.size()); ++count)
+    for (int root = 0; root < count; ++root)
+    {
+        std::vector<Peer> peers;
+        volatile float expected = operands[0];
+        for (int p = 0; p < count; ++p)
+        {
+            if (p != root) peers.push_back({p, operands[p]});
+            if (p) expected = expected + operands[p];
+        }
+        const auto reduce = [&](float local) {
+            return cohort::reduceSlot(local, root, peers.data(), static_cast<unsigned>(peers.size()),
+                [](const Peer &peer) { return peer.value; });
+        };
+        EXPECT_EQ(bits(reduce(operands[root])), bits(expected));
+        for (auto &peer : peers) peer.value = -0.0f;
+        EXPECT_EQ(bits(reduce(-0.0f)), bits(-0.0f));
+    }
+
+    // Nonzero row offset. (1+2^-23)(1-2^-23) rounds to 1 before
+    // addition to -1. A contracted multiply-add would leave -2^-46.
+    std::int32_t owners[]{0, 0, 0, -1, 1, -1, 0, 1, -1};
+    float weights[]{poison, poison, poison, poison, 1.0f - 0x1p-23f, poison, 0.5f, 2.0f, poison};
+    float slots[]{poison, poison, poison, -1.0f, 1.0f + 0x1p-23f, large, 2.0f, -large / 2, 0.25f};
+    const auto fold = [&](unsigned routes) {
+        return cohort::fold(3, routes, owners, weights, [&](unsigned slot, bool local) {
+            EXPECT_EQ(local, owners[slot] >= 0);
+            return slots[slot];
+        });
+    };
+    EXPECT_EQ(bits(fold(2)), bits(0.0f));
+    EXPECT_EQ(bits(fold(6)), bits(0.25f));
+    // Reuse the same addresses with a different placement and a dirty factor.
+    owners[4] = -1;
+    weights[4] = poison;
+    EXPECT_EQ(bits(fold(2)), bits(0x1p-23f));
+}
+
 /** @test The shared sum and the ordered routed broadcast remain distinct until
  * the first HC write. A detached or multiply-consumed add cannot be erased. */
 TEST(DeepSeekV4PrefillImages, MappedPriorFFN)
@@ -77,8 +166,9 @@ TEST(DeepSeekV4PrefillImages, MappedPriorFFN)
     for (const int rows : {1, 7})
     {
         constexpr int width = 32, copies = 4;
-        FP32Tensor shared({rows, width}), routes({rows, width}), sum({rows, width}), trunk({rows, copies * width});
-        FP32Tensor post({rows, copies}), comb({rows, copies * copies});
+        const auto capacity = static_cast<std::size_t>(rows);
+        FP32Tensor shared({capacity, width}), routes({capacity, width}), sum({capacity, width}), trunk({capacity, copies * width});
+        FP32Tensor post({capacity, copies}), comb({capacity, copies * copies});
         int counts[2] = {-1, -1}; // Address identity only; no host access to live state.
         StageRows owner{rows, std::nullopt};
         if (rows > 1) owner.liveRows = NativeIntInput{device, counts, 1};
@@ -130,6 +220,8 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
     constexpr int width = 32, copies = 4, stride = copies * width;
     PreparedWeightStore store(ModelContextId{97});
     enum class Mixer { Original, MissingCount, ForeignArithmetic };
+    enum class Publication { Materialized, Root, Receiver, SharedConsumer };
+    for (auto role : {Publication::Materialized, Publication::Root, Publication::Receiver, Publication::SharedConsumer})
     for (const int rows : {1, 7})
     for (const bool counted : {false, true})
     for (const bool compact : {false, true})
@@ -157,13 +249,31 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
         };
         ComputeGraph graph;
         GraphComposer composer(graph);
+        const bool inlineRoute = role != Publication::Materialized;
+        const bool root = role != Publication::Receiver;
+        SCOPED_TRACE(static_cast<int>(role));
+        FP32Tensor slots({capacity * 3, width});
+        if (inlineRoute) graph.setNativeCaptureEnvelope(root ? GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction
+            : GraphNativeCaptureEnvelope::HeterogeneousTicketFollowerTransaction);
         const auto left = composer.add({"shared", write(), device});
         const auto right = composer.add({"routed", write(), device});
+        auto routed = right;
+        if (inlineRoute)
+        {
+            // No communicator preparation or GPU work during topology lowering.
+            CohortRouteSource declaration{.tp = nullptr, .participant = root ? 1 : 0, .root = 1,
+                .channel = CohortRouteChannel::PeerPush, .exchange = {}, .rows = rows, .width = width,
+                .topK = 3, .slots = root ? &slots : nullptr,
+                .slotBuffer = B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS, .owners = {}, .weights = {}};
+            routed = composer.add({"broadcast", std::make_unique<CohortRoutePublication>(device, declaration,
+                &routes, B::MOE_COMBINED_OUTPUT), device, {right}});
+            if (role == Publication::SharedConsumer) (void)composer.add({"second_read", write(), device, {routed}});
+        }
         ResidualAddStage::Params add;
         add.device_id = device; add.input = &shared; add.residual = &routes; add.output = &sum;
         add.input_buffer_id = B::MOE_SHARED_EXPERT_OUTPUT; add.residual_buffer_id = B::MOE_COMBINED_OUTPUT;
         add.output_buffer_id = B::ATTN_PROJ; add.num_elements = rows * width;
-        const auto combine = composer.add({"combine", std::make_unique<ResidualAddStage>(add), device, {left, right}});
+        const auto combine = composer.add({"combine", std::make_unique<ResidualAddStage>(add), device, {left, routed}});
         const auto prior = composer.add({"prior", write(), device, {combine}});
         auto source = prior;
         if (compact)
@@ -194,7 +304,7 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
         const auto head = composer.add({"head", std::make_unique<Stage>(Stage::Params{.device_id = device,
             .rows = compact ? StageRows{1, std::nullopt} : owner, .operation = read}), device, {mix}});
         const auto consumer = composer.add({"consumer", write(), device, {head}});
-        if (mixer != Mixer::Original)
+        if (mixer != Mixer::Original || role == Publication::SharedConsumer)
         {
             EXPECT_THROW(lowerTerminalHeadIngress(graph, device, range, prior, combine, head), std::invalid_argument);
             EXPECT_TRUE(graph.hasDependency(head.name(), mix.name()));
@@ -205,7 +315,13 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
         EXPECT_TRUE(graph.hasDependency(head.name(), left.name()));
         EXPECT_TRUE(graph.hasDependency(head.name(), right.name()));
         EXPECT_TRUE(graph.hasDependency(consumer.name(), head.name()));
-        for (auto name : {"mix", "select", "prior", "combine"}) EXPECT_EQ(graph.getNode(name), nullptr);
+        for (auto name : {"mix", "select", "prior", "combine", "broadcast"}) EXPECT_EQ(graph.getNode(name), nullptr);
+        const auto &ownerStage = *graph.getNode(head.name())->stage;
+        EXPECT_EQ(ownerStage.isParticipantLocalCapturedTransfer(), inlineRoute);
+        const auto contract = ownerStage.bufferContract();
+        const auto reads = [&](B id) { return std::ranges::any_of(contract.inputs, [=](auto b) { return b.id == id; }); };
+        EXPECT_EQ(reads(B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS), inlineRoute && root);
+        EXPECT_EQ(reads(B::MOE_COMBINED_OUTPUT), !inlineRoute);
         const auto *sites = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(graph.getNode(head.name())->stage.get());
         ASSERT_NE(sites, nullptr);
         EXPECT_EQ(sites->cudaLiveArrivalSites(), counted ? 1u : 0u);

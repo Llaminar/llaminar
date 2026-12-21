@@ -151,6 +151,8 @@ protected:
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
 #endif
+    enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
+    void replayHeadIngress(HeadReplay transport);
     enum class PackedPostReplay { Arithmetic, JoinedGrid };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */

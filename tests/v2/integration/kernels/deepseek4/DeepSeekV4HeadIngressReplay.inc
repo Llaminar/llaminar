@@ -9,6 +9,16 @@ namespace
 {
 TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
 {
+    for (auto role : {HeadReplay::Original, HeadReplay::MappedRoot, HeadReplay::MappedReceiver})
+        replayHeadIngress(role);
+}
+
+/** @brief Compare both publication roles to the separate, already-summed
+ * reference. Single-device tests seed the other endpoint's epoch explicitly;
+ * the peer suite exchanges actual FP32 values over the admitted communicator. */
+void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport)
+{
+    namespace ll = llaminar2;
     namespace backend = llaminar2::deepseek4::cuda;
     using Projection = llaminar2::cuda::FloatingDecodeProjection;
     llaminar2::initializeCUDAHardwareMetadata();
@@ -55,10 +65,18 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
         }
         return bytes;
     };
+    const bool direct = transport == HeadReplay::Direct, inlineRoute = transport != HeadReplay::Original;
+    SCOPED_TRACE(static_cast<int>(transport));
+    DeviceBuffer<float> slots(2 * routes.count), weights(2 * capacity), wire(routes.count);
+    DeviceBuffer<int> owners(weights.count);
+    DeviceBuffer<unsigned long long> traffic(2);
+    DeviceBuffer<ll::MoENodeLocalDensePublicationControl> control(1);
+    DeviceBuffer<ll::MoENodeLocalDensePublicationPeer> peer(1);
     enum class Mode { Decode, Tail, Compact, All };
     for (const auto mode : {Mode::Decode, Mode::Tail, Mode::Compact, Mode::All})
     for (bool mapped : {false, true})
     {
+        if (inlineRoute && !mapped) continue;
         SCOPED_TRACE(static_cast<int>(mode));
         SCOPED_TRACE(mapped);
         const bool fixed = mode == Mode::Decode, compact = mode == Mode::Compact;
@@ -72,6 +90,39 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
             .read = {.extent = compact ? RowExtent{1, nullptr} : extent, .hc = copies, .hidden = width, .head = true,
                 .trunk = trunk.data, .mixes = mixes.data, .scale = scale.data, .base = base.data, .gain = gain.data,
                 .output = output.data}, .selectedLength = compact ? length.data : nullptr};
+        const int root = fixed ? 0 : 1;
+        const bool producer = direct ? ordinal == root : transport == HeadReplay::MappedRoot;
+        if (inlineRoute)
+        {
+            binding.prior.routed = nullptr;
+            auto &b = binding.prior.cohort;
+            b.root = root;
+            b.topK = 2;
+            b.traffic = traffic.data;
+            if (producer)
+            {
+                b.slots = slots.data;
+                b.owners = {owners.data, 2u * capacity};
+                b.weights = weights.data;
+            }
+            if (direct)
+            {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+                ASSERT_TRUE(peer_ && peer_->tp.exportPeerPushBinding(peer_->participant, b.direct));
+                ASSERT_EQ(b.direct.rank, ordinal);
+#else
+                FAIL() << "Direct replay requires the peer fixture";
+#endif
+            }
+            else
+            {
+                using Role = ll::MoENodeLocalDensePublicationRole;
+                b.mapped = {.control = control.data, .peers = peer.data, .local_peer = producer ? nullptr : peer.data,
+                    .payload = wire.data, .participant_id = producer ? root : 1 - root, .root_participant = root,
+                    .peer_count = 1, .element_capacity = wire.count,
+                    .role = producer ? Role::RootProducer : Role::PeerConsumer};
+            }
+        }
         const auto prepare = [&](const auto &b) { return backend::HeadIngressProgram::prepare(device, b, 7,
             llaminar2::NativeCoResidencyReservation::none()); };
         auto bad = binding;
@@ -96,6 +147,7 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
         ASSERT_TRUE(graph.instantiate());
         ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), fixed ? 0u : 1u);
         ASSERT_EQ(graph.computeNodeCount(), fixed ? 1u : 2u);
+        std::uint64_t epoch = 0;
         for (int rows : {cap, 1, fixed ? 1 : 0, std::min(cap, 3), cap})
         {
             SCOPED_TRACE(rows);
@@ -124,12 +176,65 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
             }
             const auto expected = snapshot();
             reset();
+            if (inlineRoute)
+            {
+                // Swap GPU/CPU ownership on every replay. The GPU slot is
+                // unweighted, the CPU slot is preweighted with a poison factor.
+                std::vector<float> raw(slots.count, poison), factors(weights.count, poison);
+                std::vector<int> assignment(owners.count, -1);
+                for (int r = 0; r < rows; ++r)
+                {
+                    const unsigned gpu = 2 * r + ((epoch + r) & 1u);
+                    assignment[gpu] = root;
+                    factors[gpu] = 0.5f;
+                    for (int c = 0; c < width; ++c)
+                    {
+                        const float value = contributions[r * width + c];
+                        raw[gpu * width + c] = value;
+                        raw[(gpu ^ 1u) * width + c] = 0.5f * value;
+                    }
+                }
+                stage(slots, raw); stage(weights, factors); stage(owners, assignment);
+                stage(traffic, std::vector<unsigned long long>(2));
+                if (!direct)
+                {
+                    ll::MoENodeLocalDensePublicationControl c{};
+                    c.d_model = width; c.element_capacity = wire.count; c.peer_count = 1;
+                    c.produced_epoch = epoch + (!producer && rows != 0);
+                    ll::MoENodeLocalDensePublicationPeer p{};
+                    p.participant_id = 1 - root; p.consumed_epoch = epoch;
+                    stage(control, std::vector{c}); stage(peer, std::vector{p});
+                    stage(wire, producer ? std::vector<float>(wire.count, poison) : contributions);
+                }
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+                else
+                {
+                    peer_->ready.arrive_and_wait();
+                    ASSERT_FALSE(peer_->tp.isAbortRequested());
+                }
+#endif
+                epoch += rows != 0;
+            }
             ASSERT_TRUE(graph.launch());
             const auto actual = snapshot();
+            if (inlineRoute)
+            {
+                std::vector<unsigned long long> expectedBytes(2);
+                expectedBytes[!producer] = std::size_t(rows) * width * sizeof(float);
+                EXPECT_EQ(download(traffic), expectedBytes);
+            }
+            if (inlineRoute && !direct)
+            {
+                EXPECT_EQ(download(control).front().produced_epoch, epoch);
+                EXPECT_EQ(download(peer).front().consumed_epoch, epoch - (producer && rows != 0));
+                auto payload = contributions;
+                if (producer) std::fill(payload.begin() + rows * width, payload.end(), poison);
+                EXPECT_EQ(download(wire), payload);
+            }
             ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
         }
 #if CUDART_VERSION >= 13000
-        if (fixed) continue;
+        if (fixed || inlineRoute) continue;
         // Observe actual grid submissions in a second graph. Only replace the work
         // leaf, keeping the production selector, cooperative attribute and edges.
         llaminar2::CUDAGraphCapture witness(stream_, ordinal);

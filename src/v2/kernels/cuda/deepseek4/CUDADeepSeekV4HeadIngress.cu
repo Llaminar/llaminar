@@ -8,6 +8,7 @@
  * neither a combined FFN allocation nor a borrowed query row is needed here.
  */
 #include "CUDADeepSeekV4HeadIngress.h"
+#include "CUDADeepSeekV4IngressFFN.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
@@ -62,8 +63,9 @@ namespace
         if (!live || gridDim.x != work.blocks(live, resident)) cuda_detail::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         const unsigned width = work.read.hidden;
-        for (auto i = blockIdx.x * threads + threadIdx.x; i < live * width; i += gridDim.x * threads)
-            cuda_detail::publishHCColumn(work.prior.write, i / width, i % width, work.prior.column(i));
+        visitFFNColumns(work.prior, live, width, [&](unsigned i, float value) {
+            cuda_detail::publishHCColumn(work.prior.write, i / width, i % width, value);
+        });
         grid.sync(); // The selected row may span any subset of the publishing CTAs.
 
         unsigned rows = live;

@@ -10,6 +10,7 @@
 
 #include "DeepSeekV4PrimitiveStage.h"
 #include "../ResidualAddStage.h"
+#include "../CohortRoutePublication.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "tensors/Tensors.h"
@@ -24,6 +25,48 @@ namespace llaminar2::deepseek4
     {
         DeepSeekV4PrimitiveStage::HCWrite write;
         std::optional<FloatBinding> routed;
+        std::optional<CohortRouteSource> cohort{};
+
+        /** @brief Include only the declared single-consumer collective. Its
+         * ticket reduction and the shared SUM stay outside the contraction. */
+        static void appendCombine(ComputeGraph &graph, const GraphNodeRef &combine, std::vector<GraphNodeRef> &members)
+        {
+            if (!combine) return;
+            const GraphComposer composer(graph);
+            composer.requireMember(combine, "DeepSeek-V4 prior mapped combine");
+            for (const auto &name : graph.getNode(combine.name())->dependencies)
+                if (dynamic_cast<const CohortRoutePublication *>(graph.getNode(name)->stage.get()))
+                    members.push_back(composer.ref(name));
+            members.push_back(combine);
+        }
+
+        /** @brief A captured binding cannot switch transports, ranks or borrowed inboxes. */
+        void verify(DeviceId device, const CohortRouteBroadcast &bound) const
+        {
+            if (!cohort) return;
+            const auto now = cohort->bind(device);
+            if (now.slots != bound.slots || now.direct.endpoints != bound.direct.endpoints ||
+                now.direct.abort != bound.direct.abort || now.direct.layout.blocks != bound.direct.layout.blocks ||
+                now.direct.layout.participants != bound.direct.layout.participants ||
+                now.mapped.control != bound.mapped.control || now.mapped.payload != bound.mapped.payload ||
+                now.mapped.peers != bound.mapped.peers || now.mapped.local_peer != bound.mapped.local_peer ||
+                now.mapped.element_capacity != bound.mapped.element_capacity)
+                throw std::logic_error("DeepSeek-V4 captured route broadcast changed endpoint");
+        }
+
+        /** @brief Use the same physical endpoint before preparation, during
+         * capture and after retirement. Never hash the temporary program. */
+        template<class Mix> void signature(Mix mix, DeviceId device) const
+        {
+            if (!cohort) return;
+            const auto bound = cohort->bind(device);
+            cohort->signature(mix);
+            const auto address = [&](const auto *p) { mix(reinterpret_cast<std::uintptr_t>(p)); };
+            address(bound.slots); address(bound.direct.endpoints); address(bound.direct.abort);
+            mix(bound.direct.layout.blocks); mix(bound.direct.layout.participants);
+            address(bound.mapped.control); address(bound.mapped.payload); address(bound.mapped.peers);
+            address(bound.mapped.local_peer); mix(bound.mapped.element_capacity);
+        }
 
         /** @brief Resolve only the declared edges. Never read a live count or infer a
          * cohort from node names. Reject partial cuts before mutating the graph. */
@@ -74,6 +117,24 @@ namespace llaminar2::deepseek4
             // Arena bindings borrow mutable roots; both are read-only input leases.
             auto publication = *hc;
             publication.block = FloatBinding(*const_cast<TensorBase *>(shared), *add.input_buffer_id);
+            std::optional<CohortRouteSource> source;
+            for (const auto &name : addNode->dependencies)
+            {
+                const auto *edge = graph.getNode(name);
+                const auto *broadcast = dynamic_cast<const CohortRoutePublication *>(edge->stage.get());
+                if (!broadcast) continue;
+                const auto &s = broadcast->source;
+                if (source || edge->device != device || broadcast->device() != device ||
+                    broadcast->destination != routes || broadcast->destinationBuffer != *add.residual_buffer_id ||
+                    graph.directConsumersOf(name).size() != 1 || edge->dependencies.size() != 1 ||
+                    s.rows != extent.rows || s.width != hc->hidden || s.topK <= 0 ||
+                    (s.participant == s.root) != bool(s.slots) ||
+                    (s.slots && (s.slots == shared || s.slots == routes || s.slots == hc->trunk.tensor ||
+                        s.slots->native_type() != TensorType::FP32 || s.slots->numel() / s.topK < add.num_elements)))
+                    throw std::invalid_argument("DeepSeek-V4 cannot detach an inline rooted route publication");
+                source = s;
+            }
+            if (source) return {publication, std::nullopt, std::move(source)};
             return {publication, FloatBinding(*const_cast<TensorBase *>(routes), *add.residual_buffer_id)};
         }
     };

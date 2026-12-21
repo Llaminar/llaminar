@@ -233,12 +233,13 @@ namespace
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
         /** @brief Peer-striped attention is an explicit collective in the capture
          * wave. Its original endpoint issues device transfers, not NCCL launches. */
-        bool isCollectiveStage() const override { return rows_.peer.has_value(); }
+        bool isCollectiveStage() const override
+        { return rows_.peer.has_value() || (ingress_ && ingress_->isCollectiveStage()); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
         {
-            return rows_.peer ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
-                              : CollectiveGraphCaptureAuthority::RuntimeBackend;
+            return isCollectiveStage() ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                                       : CollectiveGraphCaptureAuthority::RuntimeBackend;
         }
         /** @return The same cold arithmetic quote, not submitted work. */
         std::size_t estimatedFlops() const override { return flops_; }
