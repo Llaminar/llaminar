@@ -292,32 +292,138 @@ namespace
 #endif
     }
 
-    /** @brief Optional Phase 0: fused Mode-3 PeerPush ReduceScatter (peer_rs_input -> prev_write_block) + grid sync. */
+    /** @brief Optional Phase 0: fused Mode-3 PeerPush ReduceScatter OR row-sliced Mapped PeerReceiveCombined -> prev_write_block. */
     __device__ __forceinline__ bool phase0PeerPushReduceScatter(
         const PrefillSPHCInvocation &inv,
         llaminar2::rocm::peer_push_row_sharded::PeerPushMode3Shared &peer_smem,
         int global_live) noexcept
     {
-        if (!inv.peer_rs_input)
+        if (inv.peer_rs_input)
+        {
+            const std::size_t peer_blocks = llaminar2::rocm::peer_push_row_sharded::rocmFusedPeerPushBlocks(
+                inv.peer_push.layout, static_cast<std::size_t>(gridDim.x));
+            if (inv.peer_rs_via_fp16)
+            {
+                (void)llaminar2::rocm::peer_push_row_sharded::rocmPeerPushReduceScatterRowsFP32ViaFP16Inline(
+                    inv.peer_push, peer_smem, inv.peer_rs_input,
+                    const_cast<float *>(inv.prev_write_block),
+                    global_live, static_cast<std::size_t>(inv.hidden), peer_blocks);
+            }
+            else
+            {
+                (void)llaminar2::rocm::peer_push_row_sharded::rocmPeerPushReduceScatterRowsFP32Inline(
+                    inv.peer_push, peer_smem, inv.peer_rs_input,
+                    const_cast<float *>(inv.prev_write_block),
+                    global_live, static_cast<std::size_t>(inv.hidden), peer_blocks);
+            }
+            prefillGridSync<6u>(inv.scratch);
+            return (inv.peer_push.abort && *inv.peer_push.abort != 0u);
+        }
+
+        if (inv.dense_pub_payload == nullptr)
             return false;
-        const std::size_t peer_blocks = llaminar2::rocm::peer_push_row_sharded::rocmFusedPeerPushBlocks(
-            inv.peer_push.layout, static_cast<std::size_t>(gridDim.x));
-        if (inv.peer_rs_via_fp16)
+
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *ctrl = inv.dense_pub_control;
+        auto *self = inv.dense_pub_local_peer;
+        std::uint64_t produced_epoch = 0u;
+        bool ok = false;
+        if (blockIdx.x == 0u && threadIdx.x == 0u && ctrl != nullptr && self != nullptr)
         {
-            (void)llaminar2::rocm::peer_push_row_sharded::rocmPeerPushReduceScatterRowsFP32ViaFP16Inline(
-                inv.peer_push, peer_smem, inv.peer_rs_input,
-                const_cast<float *>(inv.prev_write_block),
-                global_live, static_cast<std::size_t>(inv.hidden), peer_blocks);
+            const std::uint64_t consumed =
+                __hip_atomic_load(&self->consumed_epoch, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const std::uint64_t target = consumed + 1u;
+            if (consumed != kMoENodeLocalRouteExchangeAbortEpoch &&
+                target != kMoENodeLocalRouteExchangeAbortEpoch)
+            {
+                for (;;)
+                {
+                    const std::uint64_t prod =
+                        __hip_atomic_load(&ctrl->produced_epoch, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    const std::uint32_t st =
+                        __hip_atomic_load(&ctrl->state, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    if (prod == kMoENodeLocalRouteExchangeAbortEpoch ||
+                        st == static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Aborted))
+                    {
+                        break;
+                    }
+                    if (prod == target)
+                    {
+                        produced_epoch = prod;
+                        ok = true;
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(1u);
+                }
+            }
         }
-        else
+        prefillGridSync<8u>(inv.scratch);
+
+        auto *s_ok = reinterpret_cast<std::uint32_t *>(&peer_smem);
+        if (threadIdx.x == 0u)
         {
-            (void)llaminar2::rocm::peer_push_row_sharded::rocmPeerPushReduceScatterRowsFP32Inline(
-                inv.peer_push, peer_smem, inv.peer_rs_input,
-                const_cast<float *>(inv.prev_write_block),
-                global_live, static_cast<std::size_t>(inv.hidden), peer_blocks);
+            const bool ready = (ctrl != nullptr && self != nullptr &&
+                                __hip_atomic_load(&ctrl->produced_epoch, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) ==
+                                    __hip_atomic_load(&self->consumed_epoch, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1u);
+            *s_ok = ready ? 1u : 0u;
         }
-        prefillGridSync<6u>(inv.scratch);
-        return (inv.peer_push.abort && *inv.peer_push.abort != 0u);
+        __syncthreads();
+        if (*s_ok != 0u)
+        {
+            const auto slice = computeQwen4ExpSPRowSlice(global_live, inv.rank, inv.participants);
+            const std::uint32_t local_live = static_cast<std::uint32_t>(slice.row_count > 0 ? slice.row_count : 0);
+            const std::size_t width = static_cast<std::size_t>(inv.hidden);
+            const bool use_fp16 = inv.dense_pub_fp16 && ((width & 7u) == 0u);
+            auto *dst_base = const_cast<float *>(inv.prev_write_block);
+#pragma unroll 1
+            for (std::uint32_t lr = blockIdx.x; lr < local_live; lr += gridDim.x)
+            {
+                const std::size_t gr = static_cast<std::size_t>(slice.row_start) + lr;
+                auto *dst_row = dst_base + static_cast<std::size_t>(lr) * width;
+                if (use_fp16)
+                {
+                    using f32x4_nt = float __attribute__((ext_vector_type(4)));
+                    const auto *src_v = reinterpret_cast<const f32x4_nt *>(
+                        reinterpret_cast<const __half2 *>(inv.dense_pub_payload) +
+                        gr * (width >> 1u));
+                    auto *dst_v = reinterpret_cast<float4 *>(dst_row);
+                    const std::size_t vecs = width >> 3u;
+#pragma unroll 1
+                    for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                    {
+                        const f32x4_nt raw = __builtin_nontemporal_load(src_v + v);
+                        __half2 h[4];
+                        __builtin_memcpy(h, &raw, sizeof(h));
+                        const float2 f0 = __half22float2(h[0]);
+                        const float2 f1 = __half22float2(h[1]);
+                        const float2 f2 = __half22float2(h[2]);
+                        const float2 f3 = __half22float2(h[3]);
+                        dst_v[v * 2u] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                        dst_v[v * 2u + 1u] = make_float4(f2.x, f2.y, f3.x, f3.y);
+                    }
+                }
+                else
+                {
+                    using f32x4_nt = float __attribute__((ext_vector_type(4)));
+                    const auto *src4 = reinterpret_cast<const f32x4_nt *>(inv.dense_pub_payload + gr * width);
+                    auto *dst4 = reinterpret_cast<f32x4_nt *>(dst_row);
+                    const std::size_t vecs = width >> 2u;
+#pragma unroll 1
+                    for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                        dst4[v] = __builtin_nontemporal_load(src4 + v);
+                }
+            }
+        }
+        prefillGridSync<9u>(inv.scratch);
+        if (blockIdx.x == 0u && threadIdx.x == 0u && ok)
+        {
+            __threadfence_system();
+            __hip_atomic_store(&self->consumed_epoch, produced_epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        return (*s_ok == 0u);
+#else
+        return false;
+#endif
     }
 
     /** @brief Optional Phase 4: grid sync + fused Mode-3 PeerPush AllGather (local_src -> peer_ag_output). */
@@ -525,9 +631,13 @@ namespace
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.hc_injection.floating_weights) : nullptr;
         const bool has_prev = __builtin_amdgcn_readfirstlane(inv.has_previous_write ? 1 : 0) != 0;
         const bool read_glob = __builtin_amdgcn_readfirstlane(inv.read_global_trunk_offset ? 1 : 0) != 0;
+        const bool read_glob_blk = __builtin_amdgcn_readfirstlane(inv.read_global_block_offset ? 1 : 0) != 0;
         const float *src_trunk = read_glob
             ? (inv.prev_write_residual + static_cast<std::size_t>(row_start) * k4)
             : (has_prev ? inv.prev_write_residual : inv.trunk_out);
+        const float *src_block = (has_prev && read_glob_blk)
+            ? (inv.prev_write_block + static_cast<std::size_t>(row_start) * uH)
+            : inv.prev_write_block;
         const bool copy_trunk = (!has_prev && read_glob && (src_trunk != inv.trunk_out));
         const int total_tasks = local_live * 4;
         const bool fast_reg = (H <= 3072 && (H % 64) == 0);
@@ -567,7 +677,7 @@ namespace
                         {
                             const float raw_gate = inv.prev_write_gates[t0];
                             const float4 *__restrict__ blk0 = reinterpret_cast<const float4 *>(
-                                inv.prev_write_block + static_cast<std::size_t>(row) * uH);
+                                src_block + static_cast<std::size_t>(row) * uH);
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
@@ -781,7 +891,7 @@ namespace
             {
                 const auto *res4 = reinterpret_cast<const float4 *>(src_trunk + base);
                 const auto *blk4 = has_prev
-                    ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH) : nullptr;
+                    ? reinterpret_cast<const float4 *>(src_block + static_cast<std::size_t>(row) * uH) : nullptr;
                 auto *out4 = reinterpret_cast<float4 *>(inv.trunk_out + base);
 
                 float4 cache[3];
@@ -879,7 +989,7 @@ namespace
             }
             else if constexpr (!SkipNormStore)
             {
-                const float *blk_row = has_prev ? (inv.prev_write_block + static_cast<std::size_t>(row) * uH) : nullptr;
+                const float *blk_row = has_prev ? (src_block + static_cast<std::size_t>(row) * uH) : nullptr;
                 float sum_sq = 0.0f;
                 for (unsigned c = lane; c < uH; c += kThreads)
                 {

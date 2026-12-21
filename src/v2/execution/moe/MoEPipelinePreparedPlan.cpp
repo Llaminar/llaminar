@@ -235,12 +235,17 @@ namespace llaminar2
                 return true;
             },consensus);
             if(!accepted.succeeded()) throw std::invalid_argument(accepted.diagnostic("CPU pipeline transport admission"));
+            const bool routed_native_quantised = allRoutedExpertsNativeQuantisedFromLoader(
+                loader, family.routedLayerCapacity(),
+                loader.getInt(loader.architecture() + ".expert_count", 0),
+                family.first_model_layer);
             const auto registry=prepareOriginalMoEOverlayRankBatchTransports({
                 .placement=*placement,.owner_map=*owners,.inventory=inventory,.graph_family=family,.original_context=context,
                 .physical_memory_authority=model->concreteWeightManager()->physicalMemoryAuthority(),
                 .activation_batch_inventory=local_index!=result.size()?admission_->stages()[local_index].capacity()->activation_batch_inventory:nullptr,
                 .original_cpu_joint_owners=MoEExpertOwnerMap::usesCPUJointFragments(*placement)?owners:nullptr,
-                .d_model=model->embeddingLength(),.top_k=loader.getInt(loader.architecture()+".expert_used_count",0)});
+                .d_model=model->embeddingLength(),.top_k=loader.getInt(loader.architecture()+".expert_used_count",0),
+                .routed_experts_native_quantised=routed_native_quantised});
             const auto installed=RankInitializationLifecycle::execute({static_cast<std::uint32_t>(stage.stage_id),"cpu_pipeline_transport_binding"},[&]{
                 if(local_index!=result.size() && registry)
                     result[local_index]=result[local_index]->withOriginalCPURankTransport(registry);

@@ -236,6 +236,19 @@ namespace llaminar2
             int d_model);
 
         /**
+         * @brief Publish canonical Q8_1 rows unpacked from an ExactQ8 host-boundary wire row.
+         *
+         * Mirrors @ref publishTransportedRouterQ8Hidden for transported single-row packets
+         * whose hidden payload was quantized on the GPU into ExactQ8 wire layout
+         * (`[int8_t qs[d_model] | float scales[d_model/32]]`), ensuring single-row CPU
+         * prefill/MTP packets unpack the ExactQ8 bytes instead of re-quantizing them as FP32.
+         */
+        bool publishTransportedExactQ8RouterHidden(
+            const float *source,
+            int rows,
+            int d_model);
+
+        /**
          * @brief Invocation borrow authenticated by original compact routing maps.
          *
          * Construction consumes the retired expert-to-local permutation as
@@ -345,6 +358,22 @@ namespace llaminar2
          * @return True when the complete validated publication was written.
          */
         bool quantizeRouterQ8Rows(
+            const float *source,
+            int source_rows,
+            int d_model,
+            const int *source_row_indices,
+            int output_rows,
+            Q8_1Block *destination,
+            size_t destination_blocks);
+
+        /**
+         * @brief Unpack pre-quantized ExactQ8 wire rows (`[int8_t qs[d_model] | float scales[d_model/32]]`
+         *        at row stride `d_model` floats) directly into exact `Q8_1Block` rows.
+         *
+         * Preserves 0-ULP placement invariance with GPU-quantized Q8_1 blocks while eliminating
+         * host FP32 quantization and cutting GPU-to-CPU PCIe dispatch traffic by 3.56x.
+         */
+        bool unpackExactQ8WireToQ81Rows(
             const float *source,
             int source_rows,
             int d_model,

@@ -23,6 +23,7 @@
 #include "utils/FNV1a.h"
 #include "utils/Logger.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCBridge.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -89,8 +90,10 @@ namespace llaminar2
             PrefillSPHCSiteKind site_kind = PrefillSPHCSiteKind::GDN;
             bool write_only = false;
             bool read_global_trunk_offset = false;
+            bool read_global_block_offset = false;
             bool has_previous_write = false;
             bool iq4nl_hc_fast = false;
+            bool reserve_coresidency = false;
             const std::int32_t *live_rows_device = nullptr;
             Qwen4ExpStageRows hc_rows{};
 
@@ -130,6 +133,8 @@ namespace llaminar2
             TensorBase *peer_rs_input = nullptr;
             std::optional<BufferId> peer_rs_input_id;
             bool peer_rs_via_fp16 = false;
+            std::shared_ptr<MoEOverlayNodeLocalRouteExchange> dense_pub_exchange;
+            bool dense_pub_fp16 = false;
             TensorBase *peer_ag_output = nullptr;
             std::optional<BufferId> peer_ag_output_id;
             std::size_t peer_ag_columns = 0u;
@@ -212,8 +217,9 @@ namespace llaminar2
                 }
                 if (params_.has_previous_write)
                 {
-                    const std::size_t blk_bytes = params_.prev_write_block_byte_offset + uML * uH * sizeof(float);
-                    if (params_.peer_rs_input)
+                    const std::size_t blk_rows = params_.read_global_block_offset ? uM : uML;
+                    const std::size_t blk_bytes = params_.prev_write_block_byte_offset + blk_rows * uH * sizeof(float);
+                    if (params_.peer_rs_input || params_.dense_pub_exchange)
                         addPort(outputs_, params_.prev_write_block, params_.prev_write_block_id, blk_bytes);
                     else
                         addPort(inputs_, params_.prev_write_block, params_.prev_write_block_id, blk_bytes);
@@ -429,13 +435,25 @@ namespace llaminar2
                 bargs.site_kind = params_.site_kind;
                 bargs.write_only = params_.write_only;
                 bargs.read_global_trunk_offset = params_.read_global_trunk_offset;
+                bargs.read_global_block_offset = params_.read_global_block_offset;
                 bargs.iq4nl_hc_fast = params_.iq4nl_hc_fast;
+                bargs.reserve_coresidency = params_.reserve_coresidency;
                 bargs.has_previous_write = params_.has_previous_write;
                 bargs.prev_write_residual = prev_res_ptr;
                 bargs.prev_write_block = prev_blk_ptr;
                 bargs.prev_write_gates = prev_gate_ptr;
                 bargs.trunk_out = trunk_ptr;
                 bargs.local_mixed_out = mixed_ptr;
+                if (params_.dense_pub_exchange)
+                {
+                    if (!params_.dense_pub_exchange->materialized())
+                        throw std::runtime_error("RetainedPrefillSPHC dense_pub_exchange not materialized");
+                    const auto dense_binding = params_.dense_pub_exchange->densePublicationBinding(device());
+                    bargs.dense_pub_control = dense_binding.control;
+                    bargs.dense_pub_local_peer = dense_binding.local_peer;
+                    bargs.dense_pub_payload = dense_binding.payload;
+                    bargs.dense_pub_fp16 = params_.dense_pub_fp16 && ((H & 7) == 0);
+                }
                 if (params_.peer_rs_input || params_.peer_ag_output)
                 {
                     if (!params_.local_tp ||
@@ -588,6 +606,7 @@ namespace llaminar2
                 mix(static_cast<std::uint64_t>(params_.read_global_trunk_offset));
                 mix(static_cast<std::uint64_t>(params_.has_previous_write));
                 mix(static_cast<std::uint64_t>(params_.iq4nl_hc_fast));
+                mix(static_cast<std::uint64_t>(params_.reserve_coresidency));
                 mix(reinterpret_cast<std::uintptr_t>(params_.prev_write_residual));
                 mix(reinterpret_cast<std::uintptr_t>(params_.prev_write_block));
                 mix(static_cast<std::uint64_t>(params_.prev_write_block_byte_offset));
@@ -598,6 +617,9 @@ namespace llaminar2
                 mix(reinterpret_cast<std::uintptr_t>(params_.live_rows_device));
                 mix(reinterpret_cast<std::uintptr_t>(params_.peer_rs_input));
                 mix(static_cast<std::uint64_t>(params_.peer_rs_via_fp16));
+                mix(static_cast<std::uint64_t>(params_.read_global_block_offset));
+                mix(static_cast<std::uint64_t>(params_.dense_pub_exchange != nullptr));
+                mix(static_cast<std::uint64_t>(params_.dense_pub_fp16));
                 mix(reinterpret_cast<std::uintptr_t>(params_.peer_ag_output));
                 mix(static_cast<std::uint64_t>(params_.peer_ag_columns));
                 if (prepared_)
@@ -822,6 +844,22 @@ namespace llaminar2
             IPrefillHCPrefixStage *stage = nullptr;
             std::string upstream_ar_name;
             bool upstream_ar_via_fp16 = false;
+            std::string upstream_dense_recv_name;
+            PrefillSPHCReplaceableDenseReceiveInfo upstream_dense_recv_info{};
+            bool upstream_already_reduced = false;
+        };
+
+        auto stageProducesBuffer = [](const IComputeStage *stage, BufferId target_id) noexcept {
+            if (!stage)
+                return false;
+            const auto contract = stage->bufferContract();
+            for (const auto &b : contract.outputs)
+                if (b.id == target_id)
+                    return true;
+            for (const auto &b : contract.inouts)
+                if (b.id == target_id)
+                    return true;
+            return false;
         };
 
         std::vector<SiteCandidate> sites;
@@ -843,7 +881,7 @@ namespace llaminar2
             const auto &desc = prefix->hcPrefixDescriptor();
             if (desc.device != cfg.device || desc.row_capacity != M || desc.hidden != cfg.hidden)
                 continue;
-            sites.push_back({name, idx, *layer_opt, prefix, {}, false});
+            sites.push_back({name, idx, *layer_opt, prefix, {}, false, {}, {}, false});
             site_names.insert(name);
         }
 
@@ -856,7 +894,10 @@ namespace llaminar2
         if (first_desc.prev_write.has_value() || first_desc.branch_norm.input.tensor != cfg.hidden_state)
             return false;
 
-        // 2. Validate every interior site (k >= 1) has an exact replaceable upstream TPAllreduceStage.
+        // 2. Validate every interior site (k >= 1) has either:
+        //    (A) an exact replaceable upstream TPAllreduceStage (fused into PeerPushReduceScatter + SP-HC), or
+        //    (B) an already-reduced global [M, H] block producer (e.g. ExpertOverlay ReturnFoldGate /
+        //        PeerReceiveCombined), which SP-HC consumes directly via read_global_block_offset.
         const std::size_t expected_ar_elems = static_cast<std::size_t>(M) * uH;
         std::unordered_set<std::string> interior_ar_names;
         bool any_ar_fp32 = false;
@@ -868,7 +909,8 @@ namespace llaminar2
                 return false;
             if (desc.prev_write->residual.tensor != cfg.hidden_state ||
                 desc.prev_write->output.tensor != cfg.hidden_state ||
-                desc.prev_write->gateLogits.tensor != cfg.hc_write_logits)
+                desc.prev_write->gateLogits.tensor != cfg.hc_write_logits ||
+                desc.prev_write->block.byteOffset != 0u)
                 return false;
 
             const auto *node = graph.getNode(sites[k].node_name);
@@ -876,6 +918,7 @@ namespace llaminar2
                 return false;
             std::string found_ar;
             bool found_fp16 = false;
+            bool found_reduced = false;
             for (const auto &dep : node->dependencies)
             {
                 const auto *dep_node = graph.getNode(dep);
@@ -892,14 +935,69 @@ namespace llaminar2
                 }
             }
             if (found_ar.empty())
-                return false;
-            sites[k].upstream_ar_name = found_ar;
-            sites[k].upstream_ar_via_fp16 = found_fp16;
-            interior_ar_names.insert(found_ar);
-            if (!found_fp16)
-                any_ar_fp32 = true;
+            {
+                // Case B1: replaceable mapped dense broadcast receiver (ROCm:1..3 NonRootParticipant -> +0 nodes!).
+                std::string found_dense_recv;
+                PrefillSPHCReplaceableDenseReceiveInfo found_dense_info{};
+                for (const auto &dep : node->dependencies)
+                {
+                    const auto *dep_node = graph.getNode(dep);
+                    const auto *dr = dep_node
+                        ? dynamic_cast<const IPrefillSPHCReplaceableDenseReceiveStage *>(dep_node->stage.get())
+                        : nullptr;
+                    if (dr && dep_node->device == cfg.device)
+                    {
+                        const auto info = dr->sphcDenseReceiveInfo();
+                        const auto consumers = graph.directConsumersOf(dep);
+                        if (info.combined_output == desc.prev_write->block.tensor &&
+                            info.exchange != nullptr &&
+                            consumers.size() == 1u && consumers.front() == sites[k].node_name)
+                        {
+                            found_dense_recv = dep;
+                            found_dense_info = info;
+                            break;
+                        }
+                    }
+                }
+                if (!found_dense_recv.empty())
+                {
+                    sites[k].upstream_dense_recv_name = found_dense_recv;
+                    sites[k].upstream_dense_recv_info = std::move(found_dense_info);
+                    interior_ar_names.insert(found_dense_recv);
+                }
+                else
+                {
+                    // Case B2: already-reduced global block producer (e.g. RootOwner ReturnFoldGate).
+                    for (const auto &dep : node->dependencies)
+                    {
+                        const auto *dep_node = graph.getNode(dep);
+                        if (!dep_node || !dep_node->stage || dep_node->device != cfg.device)
+                            continue;
+                        if (dynamic_cast<const TPAllreduceStage *>(dep_node->stage.get()) != nullptr)
+                            continue;
+                        if (stageTouchesShardedHCBuffers(dep_node->stage.get()))
+                            continue;
+                        if (stageProducesBuffer(dep_node->stage.get(), desc.prev_write->block.buffer))
+                        {
+                            found_reduced = true;
+                            break;
+                        }
+                    }
+                    if (!found_reduced)
+                        return false;
+                    sites[k].upstream_already_reduced = true;
+                }
+            }
             else
-                all_ar_fp32 = false;
+            {
+                sites[k].upstream_ar_name = found_ar;
+                sites[k].upstream_ar_via_fp16 = found_fp16;
+                interior_ar_names.insert(found_ar);
+                if (!found_fp16)
+                    any_ar_fp32 = true;
+                else
+                    all_ar_fp32 = false;
+            }
         }
 
         // 3. Evaluate calibrated crossover policy with actual resolved AllReduce precision.
@@ -940,6 +1038,7 @@ namespace llaminar2
         std::string exit_layer_prefix;
         std::string exit_ar_name;
         bool exit_ar_via_fp16 = false;
+        bool exit_already_reduced = false;
         std::string exit_write_name;
         std::size_t exit_boundary_order_idx = order.size();
 
@@ -1040,6 +1139,46 @@ namespace llaminar2
                     }
                 }
             }
+            if (exit_kind == ExitKind::None)
+            {
+                // Exit B2 (ExpertOverlay): already-reduced FFN output feeding ResidualWrite or ResidualWriteBranchRMSNorm.
+                for (std::size_t idx = sites.back().order_idx + 1u; idx < order.size(); ++idx)
+                {
+                    const auto *w_node = graph.getNode(order[idx]);
+                    const auto *w_stage = w_node ? dynamic_cast<const Qwen4ExpPrimitiveStage *>(w_node->stage.get()) : nullptr;
+                    if (!w_stage || w_node->device != cfg.device)
+                        continue;
+                    if (const auto *rw = std::get_if<Qwen4ExpPrimitiveStage::ResidualWrite>(&w_stage->getParams().operation))
+                    {
+                        if (rw->residual.tensor == cfg.hidden_state &&
+                            rw->output.tensor == cfg.hidden_state &&
+                            rw->gateLogits.tensor == cfg.hc_write_logits &&
+                            rw->residual.byteOffset == 0u && rw->output.byteOffset == 0u &&
+                            rw->block.byteOffset == 0u && rw->gateLogits.byteOffset == 0u)
+                        {
+                            exit_kind = ExitKind::FullWriteOnlyAllGather;
+                            exit_already_reduced = true;
+                            exit_write_name = order[idx];
+                            break;
+                        }
+                    }
+                    else if (const auto *rwn = std::get_if<Qwen4ExpPrimitiveStage::ResidualWriteBranchRMSNorm>(&w_stage->getParams().operation))
+                    {
+                        if (!rwn->write_projection.has_value() &&
+                            rwn->residual.tensor == cfg.hidden_state &&
+                            rwn->output.tensor == cfg.hidden_state &&
+                            rwn->gateLogits.tensor == cfg.hc_write_logits &&
+                            rwn->residual.byteOffset == 0u && rwn->output.byteOffset == 0u &&
+                            rwn->block.byteOffset == 0u && rwn->gateLogits.byteOffset == 0u)
+                        {
+                            exit_kind = ExitKind::FusedWriteNormAllGather;
+                            exit_already_reduced = true;
+                            exit_write_name = order[idx];
+                            break;
+                        }
+                    }
+                }
+            }
             if (exit_kind != ExitKind::None)
             {
                 for (std::size_t idx = sites.back().order_idx + 1u; idx < order.size(); ++idx)
@@ -1049,7 +1188,7 @@ namespace llaminar2
                         exit_boundary_order_idx = idx;
                         break;
                     }
-                    if (order[idx] == exit_ar_name)
+                    if (!exit_ar_name.empty() && order[idx] == exit_ar_name)
                         continue;
                     const auto *node = graph.getNode(order[idx]);
                     if (node && stageTouchesShardedHCBuffers(node->stage.get()))
@@ -1083,15 +1222,21 @@ namespace llaminar2
         };
 
         // 6. Rewrite every covered site k in [0 .. sites.size() - 1].
+        std::string prev_fused_node_name;
         for (std::size_t k = 0u; k < sites.size(); ++k)
         {
             const auto &site = sites[k];
             const PrefillHCPrefixDescriptor desc = site.stage->hcPrefixDescriptor();
             const bool is_first = (k == 0u);
 
+            const bool is_dense_recv = !site.upstream_dense_recv_name.empty();
             RetainedPrefillSPHCParams sp_p{};
             sp_p.device = cfg.device;
-            sp_p.stage_name = is_first ? (site.node_name + "_sp_hc") : (site.upstream_ar_name + "_sp_hc");
+            sp_p.stage_name = is_dense_recv
+                ? (site.upstream_dense_recv_name + "_sp_hc")
+                : ((is_first || site.upstream_already_reduced)
+                       ? (site.node_name + "_sp_hc")
+                       : (site.upstream_ar_name + "_sp_hc"));
             sp_p.row_capacity = M;
             sp_p.local_row_capacity = M_local;
             sp_p.rank = cfg.participant_index;
@@ -1102,8 +1247,10 @@ namespace llaminar2
             sp_p.site_kind = desc.site_kind;
             sp_p.write_only = false;
             sp_p.read_global_trunk_offset = is_first;
+            sp_p.read_global_block_offset = (!is_first && site.upstream_already_reduced);
             sp_p.has_previous_write = !is_first;
             sp_p.iq4nl_hc_fast = desc.iq4nl_hc_fast;
+            sp_p.reserve_coresidency = cfg.reserve_coresidency;
             sp_p.live_rows_device = cfg.live_rows_device;
             sp_p.hc_rows = desc.hc_rows;
             sp_p.local_tp = cfg.local_tp;
@@ -1112,15 +1259,34 @@ namespace llaminar2
             sp_p.prev_write_residual_id = is_first ? BufferId::HIDDEN_STATE : BufferId::QFN_HC_NORMALIZED;
             if (!is_first)
             {
-                const auto *ar_node = graph.getNode(site.upstream_ar_name);
-                const auto *old_ar = dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get());
-                sp_p.peer_rs_input = old_ar->params().tensor;
-                sp_p.peer_rs_input_id = old_ar->params().tensor_buffer_id.value_or(desc.prev_write->block.buffer);
-                sp_p.peer_rs_via_fp16 = site.upstream_ar_via_fp16;
+                if (is_dense_recv)
+                {
+                    sp_p.peer_rs_input = nullptr;
+                    sp_p.dense_pub_exchange = site.upstream_dense_recv_info.exchange;
+                    sp_p.dense_pub_fp16 = site.upstream_dense_recv_info.dense_pub_fp16;
+                    sp_p.prev_write_block = cfg.hc_normalized;
+                    sp_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                    sp_p.prev_write_block_byte_offset = block_offset;
+                }
+                else if (site.upstream_already_reduced)
+                {
+                    sp_p.peer_rs_input = nullptr;
+                    sp_p.prev_write_block = desc.prev_write->block.tensor;
+                    sp_p.prev_write_block_id = desc.prev_write->block.buffer;
+                    sp_p.prev_write_block_byte_offset = 0u;
+                }
+                else
+                {
+                    const auto *ar_node = graph.getNode(site.upstream_ar_name);
+                    const auto *old_ar = dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get());
+                    sp_p.peer_rs_input = old_ar->params().tensor;
+                    sp_p.peer_rs_input_id = old_ar->params().tensor_buffer_id.value_or(desc.prev_write->block.buffer);
+                    sp_p.peer_rs_via_fp16 = site.upstream_ar_via_fp16;
 
-                sp_p.prev_write_block = cfg.hc_normalized;
-                sp_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
-                sp_p.prev_write_block_byte_offset = block_offset;
+                    sp_p.prev_write_block = cfg.hc_normalized;
+                    sp_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                    sp_p.prev_write_block_byte_offset = block_offset;
+                }
                 sp_p.prev_write_gates = cfg.hc_write_logits;
                 sp_p.prev_write_gates_id = BufferId::QFN_HC_WRITE_LOGITS;
             }
@@ -1163,18 +1329,20 @@ namespace llaminar2
                 orig_kinds.resize(orig_deps.size(), GraphDependencyKind::DataFlow);
 
             std::string fused_node_name;
-            if (is_first)
+            if (is_first || site.upstream_already_reduced)
             {
-                // Entry site: insert 1 fused SPHC + AllGather node before sp_first.
+                // Entry site or already-reduced upstream block: insert 1 fused SPHC + AllGather node before site.
                 fused_node_name = site.node_name + "_sp_hc";
                 graph.addNode(fused_node_name, std::make_unique<RetainedPrefillSPHCStage>(std::move(sp_p)), cfg.device);
                 for (std::size_t d = 0u; d < orig_deps.size(); ++d)
                     addMissingDep(fused_node_name, orig_deps[d], orig_kinds[d]);
+                if (!is_first && !prev_fused_node_name.empty())
+                    addMissingDep(fused_node_name, prev_fused_node_name, GraphDependencyKind::DataFlow);
             }
             else
             {
-                // Interior site: replace upstream AR IN PLACE with 1 fused RS + SPHC + AG node (+0 nodes!).
-                fused_node_name = site.upstream_ar_name;
+                // Interior site: replace upstream AR or PeerReceiveCombined IN PLACE with 1 fused Phase0 + SPHC + AG node (+0 nodes!).
+                fused_node_name = is_dense_recv ? site.upstream_dense_recv_name : site.upstream_ar_name;
                 graph.replaceNodeStage(
                     fused_node_name,
                     std::make_unique<RetainedPrefillSPHCStage>(std::move(sp_p)));
@@ -1183,7 +1351,10 @@ namespace llaminar2
                     if (orig_deps[d] != fused_node_name)
                         addMissingDep(fused_node_name, orig_deps[d], orig_kinds[d]);
                 }
+                if (is_dense_recv && !prev_fused_node_name.empty())
+                    addMissingDep(fused_node_name, prev_fused_node_name, GraphDependencyKind::DataFlow);
             }
+            prev_fused_node_name = fused_node_name;
 
             // Detach HC prefix from the downstream prefill megakernel and wire fused_node_name -> site.
             site.stage->enableSkipHCPrefix();
@@ -1225,25 +1396,25 @@ namespace llaminar2
         else if (exit_kind == ExitKind::FullWriteOnlyAllGather ||
                  exit_kind == ExitKind::FusedWriteNormAllGather)
         {
-            const auto *ar_node = graph.getNode(exit_ar_name);
-            const auto *old_ar = dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get());
             const auto *w_node = graph.getNode(exit_write_name);
             const auto *w_stage = dynamic_cast<const Qwen4ExpPrimitiveStage *>(w_node->stage.get());
             const auto saved_rows = w_stage->getParams().rows;
-            const BufferId block_buf_id =
+            const auto &block_binding =
                 (exit_kind == ExitKind::FullWriteOnlyAllGather)
-                    ? std::get<Qwen4ExpPrimitiveStage::ResidualWrite>(w_stage->getParams().operation).block.buffer
-                    : std::get<Qwen4ExpPrimitiveStage::ResidualWriteBranchRMSNorm>(w_stage->getParams().operation).block.buffer;
+                    ? std::get<Qwen4ExpPrimitiveStage::ResidualWrite>(w_stage->getParams().operation).block
+                    : std::get<Qwen4ExpPrimitiveStage::ResidualWriteBranchRMSNorm>(w_stage->getParams().operation).block;
+            const BufferId block_buf_id = block_binding.buffer;
 
             const auto w_orig_deps = w_node->dependencies;
             auto w_orig_kinds = w_node->dependency_kinds;
             if (w_orig_kinds.size() < w_orig_deps.size())
                 w_orig_kinds.resize(w_orig_deps.size(), GraphDependencyKind::DataFlow);
 
-            // Replace exit_ar_name IN PLACE with 1 fused RS + WriteOnly SPHC + 4H TrunkAllGather stage!
             RetainedPrefillSPHCParams exit_p{};
             exit_p.device = cfg.device;
-            exit_p.stage_name = exit_ar_name + "_sp_write_ag";
+            exit_p.stage_name = exit_already_reduced
+                ? (exit_write_name + "_sp_write_ag")
+                : (exit_ar_name + "_sp_write_ag");
             exit_p.row_capacity = M;
             exit_p.local_row_capacity = M_local;
             exit_p.rank = cfg.participant_index;
@@ -1252,18 +1423,32 @@ namespace llaminar2
             exit_p.low_rank = 32;
             exit_p.write_only = true;
             exit_p.read_global_trunk_offset = false;
+            exit_p.read_global_block_offset = exit_already_reduced;
             exit_p.has_previous_write = true;
+            exit_p.reserve_coresidency = cfg.reserve_coresidency;
             exit_p.live_rows_device = cfg.live_rows_device;
             exit_p.hc_rows = saved_rows;
             exit_p.local_tp = cfg.local_tp;
-            exit_p.peer_rs_input = old_ar->params().tensor;
-            exit_p.peer_rs_input_id = old_ar->params().tensor_buffer_id.value_or(block_buf_id);
-            exit_p.peer_rs_via_fp16 = exit_ar_via_fp16;
+            if (exit_already_reduced)
+            {
+                exit_p.peer_rs_input = nullptr;
+                exit_p.prev_write_block = block_binding.tensor;
+                exit_p.prev_write_block_id = block_buf_id;
+                exit_p.prev_write_block_byte_offset = 0u;
+            }
+            else
+            {
+                const auto *ar_node = graph.getNode(exit_ar_name);
+                const auto *old_ar = dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get());
+                exit_p.peer_rs_input = old_ar->params().tensor;
+                exit_p.peer_rs_input_id = old_ar->params().tensor_buffer_id.value_or(block_buf_id);
+                exit_p.peer_rs_via_fp16 = exit_ar_via_fp16;
+                exit_p.prev_write_block = cfg.hc_normalized;
+                exit_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                exit_p.prev_write_block_byte_offset = block_offset;
+            }
             exit_p.prev_write_residual = cfg.hc_normalized;
             exit_p.prev_write_residual_id = BufferId::QFN_HC_NORMALIZED;
-            exit_p.prev_write_block = cfg.hc_normalized;
-            exit_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
-            exit_p.prev_write_block_byte_offset = block_offset;
             exit_p.prev_write_gates = cfg.hc_write_logits;
             exit_p.prev_write_gates_id = BufferId::QFN_HC_WRITE_LOGITS;
             exit_p.trunk_out = cfg.hc_normalized;
@@ -1272,29 +1457,58 @@ namespace llaminar2
             exit_p.peer_ag_output_id = BufferId::HIDDEN_STATE;
             exit_p.peer_ag_columns = 4u * uH;
 
-            graph.replaceNodeStage(
-                exit_ar_name,
-                std::make_unique<RetainedPrefillSPHCStage>(std::move(exit_p)));
-            for (std::size_t d = 0u; d < w_orig_deps.size(); ++d)
+            std::string exit_fused_name;
+            if (exit_already_reduced)
             {
-                if (w_orig_deps[d] != exit_ar_name)
-                    addMissingDep(exit_ar_name, w_orig_deps[d], w_orig_kinds[d]);
+                if (exit_kind == ExitKind::FullWriteOnlyAllGather)
+                {
+                    exit_fused_name = exit_write_name;
+                    graph.replaceNodeStage(
+                        exit_write_name,
+                        std::make_unique<RetainedPrefillSPHCStage>(std::move(exit_p)));
+                    if (!prev_fused_node_name.empty())
+                        addMissingDep(exit_write_name, prev_fused_node_name, GraphDependencyKind::DataFlow);
+                }
+                else
+                {
+                    exit_fused_name = exit_write_name + "_sp_write_ag";
+                    graph.addNode(
+                        exit_fused_name,
+                        std::make_unique<RetainedPrefillSPHCStage>(std::move(exit_p)),
+                        cfg.device);
+                    for (std::size_t d = 0u; d < w_orig_deps.size(); ++d)
+                        addMissingDep(exit_fused_name, w_orig_deps[d], w_orig_kinds[d]);
+                    if (!prev_fused_node_name.empty())
+                        addMissingDep(exit_fused_name, prev_fused_node_name, GraphDependencyKind::DataFlow);
+                }
+            }
+            else
+            {
+                exit_fused_name = exit_ar_name;
+                graph.replaceNodeStage(
+                    exit_ar_name,
+                    std::make_unique<RetainedPrefillSPHCStage>(std::move(exit_p)));
+                for (std::size_t d = 0u; d < w_orig_deps.size(); ++d)
+                {
+                    if (w_orig_deps[d] != exit_ar_name)
+                        addMissingDep(exit_ar_name, w_orig_deps[d], w_orig_kinds[d]);
+                }
             }
 
-            if (exit_kind == ExitKind::FullWriteOnlyAllGather)
+            if (exit_kind == ExitKind::FullWriteOnlyAllGather && !exit_already_reduced)
             {
                 const bool was_terminal = (graph.terminalNode() == exit_write_name);
                 auto *mut_w_node = graph.getNode(exit_write_name);
                 mut_w_node->dependencies.clear();
                 mut_w_node->dependency_kinds.clear();
-                graph.addTypedDependency(exit_write_name, exit_ar_name, GraphDependencyKind::DataFlow);
+                graph.addTypedDependency(exit_write_name, exit_fused_name, GraphDependencyKind::DataFlow);
                 graph.removeNodeAndBypass(exit_write_name);
                 if (was_terminal)
-                    graph.setTerminalNode(exit_ar_name);
+                    graph.setTerminalNode(exit_fused_name);
             }
-            else
+            else if (exit_kind == ExitKind::FusedWriteNormAllGather)
             {
-                // FusedWriteNormAllGather: fused RS+WriteOnly+TrunkAG at exit_ar_name -> plain BranchRMSNorm at exit_write_name.
+                // FusedWriteNormAllGather: fused (RS+)WriteOnly+TrunkAG at exit_fused_name -> plain BranchRMSNorm at exit_write_name.
                 const auto rwn = std::get<Qwen4ExpPrimitiveStage::ResidualWriteBranchRMSNorm>(
                     w_stage->getParams().operation);
                 Qwen4ExpPrimitiveStage::BranchRMSNorm norm_op{
@@ -1317,7 +1531,7 @@ namespace llaminar2
                 auto *mut_w_node = graph.getNode(exit_write_name);
                 mut_w_node->dependencies.clear();
                 mut_w_node->dependency_kinds.clear();
-                graph.addTypedDependency(exit_write_name, exit_ar_name, GraphDependencyKind::DataFlow);
+                graph.addTypedDependency(exit_write_name, exit_fused_name, GraphDependencyKind::DataFlow);
             }
         }
 

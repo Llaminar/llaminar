@@ -56,6 +56,20 @@
     {
         struct
         {
+            std::int32_t rp[512];           // 2,048 B: cached bank.route_participants (E<=512)
+            std::int32_t row_ids[64];       //   256 B
+            std::int32_t entry_offsets[64]; //   256 B
+            std::uint32_t row_off[64];      //   256 B
+            std::uint32_t ent_off[64];      //   256 B
+            std::uint16_t row_cnt[64];      //   128 B
+            std::uint32_t meta[8];          //    32 B
+            std::int32_t expert_ids[1024];  // 4,096 B
+            float route_weights[1024];      // 4,096 B
+            std::int32_t orig_slots[1024];  // 4,096 B
+            std::int32_t compact_slots[1024]; // 4,096 B
+        } disp; // 19,616 B (<= 21,504 B -> ZERO extra LDS bytes!)
+        struct
+        {
             union {
                 struct {
                     float sums0[kThreads];         // 1,024 B (parallel Wave0+Wave1 0-ULP reduction!)
@@ -341,15 +355,10 @@
             device_q8_activation_contract::boundedScale(amax));
     }
 
-    /** @brief 3-insn 0.5-ULP Newton-Raphson reciprocal for positive normal FP16-range scales [6.1e-5, 65504]. */
+    /** @brief Exact placement-invariant FP32 reciprocal matching CPU/CUDA/Stage-0 Q8 contract (0-ULP). */
     __device__ __forceinline__ float exactNormalRcp(float scale)
     {
-#if defined(__GFX9__)
-        const float r = __builtin_amdgcn_rcpf(scale);
-        return fmaf(fmaf(-scale, r, 1.0f), r, r);
-#else
-        return 1.0f / scale;
-#endif
+        return device_fp32_contract::reciprocalPositive(scale);
     }
 
     __device__ __forceinline__ void quantizeFloat4Group8(

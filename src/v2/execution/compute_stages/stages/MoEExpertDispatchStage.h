@@ -345,6 +345,11 @@ namespace llaminar2
         MoEExpertDispatchOutput scratch_output_;
         std::vector<std::vector<unsigned char>> scratch_seen_token_rows_;
         std::vector<const MoEExpertShardCohort *> scratch_validated_cohorts_;
+        /** Non-owning validation cache keyed by immutable leased snapshot pointer + epoch. */
+        const MoEOverlayResidencySnapshot *cached_validated_snapshot_ = nullptr;
+        uint64_t cached_validated_epoch_ = 0u;
+        const RoutedExpertLayerPlacement *cached_validated_placement_ = nullptr;
+        std::vector<const MoEExpertShardCohort *> cached_validated_cohorts_;
     };
 
 } // namespace llaminar2

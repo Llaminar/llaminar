@@ -4018,10 +4018,16 @@ namespace llaminar2
                 invocation.cpu_transported_hidden.source;
             sparse_overlay_cpu_hidden_source_row_capacity_ =
                 invocation.cpu_transported_hidden.source_row_capacity;
+            sparse_overlay_cpu_hidden_exact_q8_ =
+                invocation.cpu_transported_hidden.exact_q8_wire;
             std::copy(
                 invocation.cpu_transported_hidden.compact_to_source_row.begin(),
                 invocation.cpu_transported_hidden.compact_to_source_row.end(),
                 sparse_overlay_cpu_compact_to_source_row_.begin());
+        }
+        else
+        {
+            sparse_overlay_cpu_hidden_exact_q8_ = false;
         }
         if (direct_rcu_layer_view)
         {

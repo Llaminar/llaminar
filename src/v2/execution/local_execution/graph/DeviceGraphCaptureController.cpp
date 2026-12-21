@@ -1495,7 +1495,13 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphCaptureController] Native captured transfer cannot execute as a manual service: "<<stage_name);
                 return false;
             }
-            const bool is_collective = node->stage->isCollectiveStage();
+            const bool is_concurrent_ticket_service =
+                node->stage->manualGraphBoundaryScheduling() ==
+                ManualGraphBoundaryScheduling::ConcurrentTicketService;
+            const bool is_collective =
+                node->stage->isCollectiveStage() &&
+                !is_concurrent_ticket_service &&
+                node->stage->device().is_gpu();
 
             if (is_collective)
             {

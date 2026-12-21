@@ -40,6 +40,9 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -769,6 +772,137 @@ namespace llaminar2
         return true;
     }
 
+    bool CPUMoEKernel::unpackExactQ8WireToQ81Rows(
+        const float *source,
+        int source_rows,
+        int d_model,
+        const int *source_row_indices,
+        int output_rows,
+        Q8_1Block *destination,
+        size_t destination_blocks)
+    {
+        if (!source || source_rows < 1 || d_model <= 0 ||
+            (d_model % Q8_1Block::BLOCK_SIZE) != 0 ||
+            output_rows < 1 || !destination)
+        {
+            return false;
+        }
+
+        const int blocks_per_row = d_model / Q8_1Block::BLOCK_SIZE;
+        if (static_cast<size_t>(output_rows) >
+            std::numeric_limits<size_t>::max() /
+                static_cast<size_t>(blocks_per_row))
+        {
+            return false;
+        }
+        const size_t required_blocks =
+            static_cast<size_t>(output_rows) *
+            static_cast<size_t>(blocks_per_row);
+        if (required_blocks > destination_blocks)
+            return false;
+        if (source_row_indices)
+        {
+            for (int output_row = 0; output_row < output_rows; ++output_row)
+            {
+                const int source_row = source_row_indices[output_row];
+                if (source_row < 0 || source_row >= source_rows)
+                    return false;
+            }
+        }
+
+        auto unpack_row = [&](int output_row)
+        {
+            const int source_row = source_row_indices
+                                       ? source_row_indices[output_row]
+                                       : output_row;
+            const auto *row_bytes = reinterpret_cast<const uint8_t *>(
+                source + static_cast<size_t>(source_row) *
+                             static_cast<size_t>(d_model));
+            const auto *src_qs = reinterpret_cast<const int8_t *>(row_bytes);
+            const auto *src_scales = reinterpret_cast<const float *>(
+                row_bytes + static_cast<size_t>(d_model));
+            Q8_1Block *row_q8 =
+                destination +
+                static_cast<size_t>(output_row) *
+                    static_cast<size_t>(blocks_per_row);
+
+#if defined(__AVX2__)
+            if (cpu_supports_avx2())
+            {
+                const __m256i sign_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+                const __m256i zero = _mm256_setzero_si256();
+                for (int b = 0; b < blocks_per_row; ++b)
+                {
+                    Q8_1Block &dst = row_q8[b];
+                    dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                    const __m256i qv = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(src_qs + static_cast<size_t>(b) * 32u));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst.qs), qv);
+                    // Map signed int8 [-128,127] -> unsigned [0,255] via XOR 0x80, sum 32 bytes via psadbw, subtract 32*128.
+                    const __m256i biased = _mm256_xor_si256(qv, sign_bias);
+                    const __m256i sad = _mm256_sad_epu8(biased, zero);
+                    const __m128i lo = _mm256_castsi256_si128(sad);
+                    const __m128i hi = _mm256_extracti128_si256(sad, 1);
+                    const __m128i sum2 = _mm_add_epi64(lo, hi);
+                    const int64_t total_u8 =
+                        _mm_cvtsi128_si64(sum2) +
+                        _mm_cvtsi128_si64(_mm_srli_si128(sum2, 8));
+                    dst.sum_qs = static_cast<int16_t>(total_u8 - 4096);
+                }
+                return;
+            }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+            for (int b = 0; b < blocks_per_row; ++b)
+            {
+                Q8_1Block &dst = row_q8[b];
+                dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                const int8_t *bq = src_qs + static_cast<size_t>(b) * 32u;
+                const int8x16_t v0 = vld1q_s8(bq);
+                const int8x16_t v1 = vld1q_s8(bq + 16);
+                vst1q_s8(dst.qs, v0);
+                vst1q_s8(dst.qs + 16, v1);
+                const int16x8_t p0 = vpaddlq_s8(v0);
+                const int16x8_t p1 = vpaddlq_s8(v1);
+                const int16x8_t p = vaddq_s16(p0, p1);
+                dst.sum_qs = static_cast<int16_t>(vaddvq_s16(p));
+            }
+            return;
+#endif
+            for (int b = 0; b < blocks_per_row; ++b)
+            {
+                Q8_1Block &dst = row_q8[b];
+                dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                const int8_t *bq = src_qs + static_cast<size_t>(b) * 32u;
+                std::memcpy(dst.qs, bq, 32u);
+                int32_t s = 0;
+                for (int i = 0; i < 32; ++i)
+                    s += static_cast<int32_t>(bq[i]);
+                dst.sum_qs = static_cast<int16_t>(s);
+            }
+        };
+
+        constexpr size_t kMinimumValuesForTeam = 16384u;
+        const int useful_workers = std::min(output_rows, omp_get_max_threads());
+        const size_t total_values =
+            static_cast<size_t>(output_rows) * static_cast<size_t>(d_model);
+        if (useful_workers > 1 && total_values >= kMinimumValuesForTeam)
+        {
+            auto unpack_rows = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < output_rows; ++row)
+                    unpack_row(row);
+            };
+            OMP_WORKSHARE_REGION(unpack_rows);
+        }
+        else
+        {
+            for (int row = 0; row < output_rows; ++row)
+                unpack_row(row);
+        }
+        return true;
+    }
+
     const Q8_1Block *CPUMoEKernel::publishedRouterQ8Hidden(
         const float *source,
         int rows,
@@ -794,6 +928,53 @@ namespace llaminar2
         int d_model)
     {
         return publishRouterQ8Hidden(source, rows, d_model);
+    }
+
+    bool CPUMoEKernel::publishTransportedExactQ8RouterHidden(
+        const float *source,
+        int rows,
+        int d_model)
+    {
+        invalidateRouterQ8HiddenPublication();
+        if (!source || rows < 1 || d_model <= 0 ||
+            (d_model % Q8_1Block::BLOCK_SIZE) != 0)
+        {
+            return false;
+        }
+
+        const int blocks_per_row = d_model / Q8_1Block::BLOCK_SIZE;
+        const size_t required_blocks =
+            static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row);
+        if (!router_q8_hidden_ || required_blocks > router_q8_hidden_->size())
+            throw std::logic_error("CPU router publication requires a sufficient declared physical root");
+
+        if (!unpackExactQ8WireToQ81Rows(
+                source,
+                rows,
+                d_model,
+                /*source_row_indices=*/nullptr,
+                rows,
+                router_q8_hidden_->data(),
+                router_q8_hidden_->size()))
+        {
+            return false;
+        }
+
+        router_q8_hidden_source_ = source;
+        router_q8_hidden_rows_ = rows;
+        router_q8_hidden_d_model_ = d_model;
+        router_q8_hidden_valid_ = true;
+        if (PerfStatsCollector::isDomainEnabled("kernel"))
+            PerfStatsCollector::addCounter(
+                "kernel",
+                "cpu_moe_router_q8_hidden_publication_calls",
+                1.0,
+                "moe",
+                "cpu",
+                {{"rows", std::to_string(rows)},
+                 {"d_model", std::to_string(d_model)},
+                 {"wire", "exact_q8"}});
+        return true;
     }
 
     std::optional<CPUMoEKernel::RouterQ8ExpertMajorSchedule>

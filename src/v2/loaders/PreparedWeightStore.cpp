@@ -145,13 +145,13 @@ namespace llaminar2
 
     ModelContextId PreparedWeightStore::modelId() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         return model_id_;
     }
 
     bool PreparedWeightStore::bindModelIdIfUnset(ModelContextId model_id)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         if (model_id.value == 0)
             return model_id_.value == 0;
         if (model_id_.value == 0)
@@ -170,7 +170,7 @@ namespace llaminar2
             throw std::invalid_argument(
                 "PreparedWeightStore requires a non-null physical-memory authority");
         }
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         if (physical_memory_authority_ &&
             physical_memory_authority_.get() != authority.get())
         {
@@ -183,7 +183,7 @@ namespace llaminar2
     std::shared_ptr<PhysicalMemoryAuthority>
     PreparedWeightStore::physicalMemoryAuthority() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         return physical_memory_authority_;
     }
 
@@ -289,7 +289,7 @@ namespace llaminar2
         WeightBinding stored = binding;
         stored.prepared = ref;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(owned), memory_owner});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
@@ -311,7 +311,7 @@ namespace llaminar2
         WeightBinding stored = binding;
         stored.prepared = ref;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, nullptr});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
@@ -363,7 +363,7 @@ namespace llaminar2
         if (stored.tensor)
             stored.tensor->publishPreparedDeviceState();
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8), std::move(queryFP8)});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
@@ -433,7 +433,7 @@ namespace llaminar2
         if (!binding.tensor || !binding.prepared.has_value())
             return false;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         const auto exact = entries_.find(keyFor(binding.binding_id, device));
         if (exact != entries_.end())
         {
@@ -521,7 +521,7 @@ namespace llaminar2
         if (!binding.tensor)
             return false;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         const auto exact = embedding_entries_.find(
             keyFor(binding.binding_id, device));
         if (exact != embedding_entries_.end())
@@ -634,7 +634,7 @@ namespace llaminar2
     OriginalOutputSlice PreparedWeightStore::originalOutputSlice(
         const PreparedWeightRef &ref, const TensorBase &source) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto found = entries_.find(keyFor(ref));
         if (found == entries_.end() || !samePreparedRef(found->second.ref, ref))
             throw std::invalid_argument("Original output slice requires an exact prepared reference");
@@ -678,7 +678,7 @@ namespace llaminar2
 
     ITensorGemm *PreparedWeightStore::gemmKernel(const PreparedWeightRef &ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         auto it = entries_.find(keyFor(ref));
         if (it == entries_.end() || !samePreparedRef(it->second.ref, ref))
             return nullptr;
@@ -692,7 +692,7 @@ namespace llaminar2
     std::shared_ptr<const deepseek4::SharedFP8PreparedOwner>
     PreparedWeightStore::sharedFP8Lifetime(const PreparedWeightRef &ref) const
     {
-        std::lock_guard lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto found = entries_.find(keyFor(ref));
         if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
         return found->second.sharedFP8;
@@ -701,7 +701,7 @@ namespace llaminar2
     std::shared_ptr<const deepseek4::QueryFP8PreparedOwner>
     PreparedWeightStore::queryFP8Lifetime(const PreparedWeightRef &ref) const
     {
-        std::lock_guard lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto found = entries_.find(keyFor(ref));
         if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
         return found->second.queryFP8;
@@ -709,7 +709,7 @@ namespace llaminar2
 
     std::shared_ptr<ITensorGemm> PreparedWeightStore::gemmKernelLifetime(const PreparedWeightRef& ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto found=entries_.find(keyFor(ref));
         if(found==entries_.end() || !samePreparedRef(found->second.ref,ref))return {};
         const auto& handle=found->second.owned_handle;
@@ -740,7 +740,7 @@ namespace llaminar2
     std::optional<LMHeadShadowDeviceView> PreparedWeightStore::findLMHeadShadow(
         const PreparedWeightRef &ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto it = lm_head_shadows_.find(keyFor(ref));
         if (it == lm_head_shadows_.end() || !it->second || !it->second->view.valid())
             return std::nullopt;
@@ -754,7 +754,7 @@ namespace llaminar2
         if (!stream || !ref.device.is_gpu())
             return std::nullopt;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         const auto key = keyFor(ref);
         if (const auto existing = lm_head_shadows_.find(key);
             existing != lm_head_shadows_.end() && existing->second && existing->second->view.valid())
@@ -836,7 +836,7 @@ namespace llaminar2
         if (binding_id == 0)
             return std::nullopt;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto key = keyFor(binding_id, device);
         auto it = entries_.find(key);
         auto emb_it = embedding_entries_.find(key);
@@ -858,7 +858,7 @@ namespace llaminar2
         if (binding_id == 0 || expected_kind == PreparedWeightKind::None)
             return std::nullopt;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto key = keyFor(binding_id, device);
         if (expected_kind == PreparedWeightKind::PreparedEmbedding)
         {
@@ -881,7 +881,7 @@ namespace llaminar2
         const PreparedWeightRef &gate_ref,
         const PreparedWeightRef &up_ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         auto gate_it = entries_.find(keyFor(gate_ref));
         auto up_it = entries_.find(keyFor(up_ref));
         if (gate_it == entries_.end() || up_it == entries_.end())
@@ -954,7 +954,7 @@ namespace llaminar2
             // root. Embedding execution borrows that exact Store-owned tensor;
             // it must neither copy nor acquire another physical allocation.
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::unique_lock<std::shared_mutex> lock(mutex_);
                 const auto it=entries_.find(keyFor(*binding.prepared));
                 if(it==entries_.end() || !samePreparedRef(it->second.ref,*binding.prepared) ||
                    !it->second.binding.identity.sameSourceDefinition(binding.identity) ||
@@ -969,7 +969,7 @@ namespace llaminar2
             validatePreparedEmbeddingHandle(binding,device,handle.get());
             auto ref=makeRef(binding.binding_id,PreparedWeightKind::PreparedEmbedding,device);
             auto stored=binding;stored.prepared=ref;
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(mutex_);
             if(embedding_entries_.contains(keyFor(ref)))throw std::logic_error("CPU embedding final owner already published");
             embedding_entries_.emplace(keyFor(ref),EmbeddingEntry{std::move(stored),ref,std::move(handle),nullptr});
             mutation_epoch_.fetch_add(1u, std::memory_order_release);
@@ -1035,7 +1035,7 @@ namespace llaminar2
         WeightBinding stored = binding;
         stored.prepared = ref;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         embedding_entries_[keyFor(ref)] =
             EmbeddingEntry{std::move(stored), ref, std::move(owned), nullptr};
         mutation_epoch_.fetch_add(1u, std::memory_order_release);
@@ -1063,7 +1063,7 @@ namespace llaminar2
         owned->device_id = handle->device_id;
         owned->weights = handle->weights;
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         embedding_entries_[keyFor(ref)] =
             EmbeddingEntry{std::move(stored), ref, std::move(owned), handle};
         mutation_epoch_.fetch_add(1u, std::memory_order_release);
@@ -1076,7 +1076,7 @@ namespace llaminar2
 
     const PreparedEmbeddingHandle *PreparedWeightStore::embeddingHandle(const PreparedWeightRef &ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         auto it = embedding_entries_.find(keyFor(ref));
         if (it == embedding_entries_.end() || !samePreparedRef(it->second.ref, ref))
             return nullptr;
@@ -1092,7 +1092,7 @@ namespace llaminar2
         size_t row_start,
         size_t row_end) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         auto entry_it = entries_.find(keyFor(ref));
         if (entry_it == entries_.end() || !samePreparedRef(entry_it->second.ref, ref))
             return nullptr;
@@ -1130,7 +1130,7 @@ namespace llaminar2
 
     bool PreparedWeightStore::contains(const PreparedWeightRef &ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         auto it = entries_.find(keyFor(ref));
         if (it != entries_.end())
         {
@@ -1146,7 +1146,7 @@ namespace llaminar2
 
     std::optional<WeightBinding> PreparedWeightStore::binding(const PreparedWeightRef &ref) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         auto it = entries_.find(keyFor(ref));
         if (it != entries_.end() && samePreparedRef(it->second.ref, ref))
             return it->second.binding;
@@ -1159,13 +1159,13 @@ namespace llaminar2
 
     size_t PreparedWeightStore::size() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         return entries_.size();
     }
 
     size_t PreparedWeightStore::sizeForDevice(DeviceId device) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         size_t count = 0;
 
         // GEMM and embedding registries use the exact backend+ordinal in their
@@ -1194,7 +1194,7 @@ namespace llaminar2
     size_t PreparedWeightStore::preparedEmbeddingAllocationBytesForDevice(
         DeviceId device) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         std::unordered_set<const PreparedEmbeddingWeights *> owners;
         size_t bytes = 0u;
         for (const auto &[_, entry] : embedding_entries_)
@@ -1220,7 +1220,7 @@ namespace llaminar2
 
     void PreparedWeightStore::resetDynamicState()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
 
         for (auto &[_, entry] : entries_)
         {
@@ -1269,7 +1269,7 @@ namespace llaminar2
 
     void PreparedWeightStore::dumpEntries(const char *prefix) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         LOG_ERROR(prefix << " PreparedWeightStore dump (" << entries_.size() << " entries):");
         for (const auto &[key, entry] : entries_)
         {
@@ -1283,7 +1283,7 @@ namespace llaminar2
 
     void PreparedWeightStore::clear()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         adoption_names_.clear();
         adoption_tensors_.clear();
         entries_.clear();
@@ -1303,7 +1303,7 @@ namespace llaminar2
 
     void PreparedWeightStore::releaseAllPreparedState()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
 
         if (entries_.empty() && fused_cache_.empty() &&
             embedding_entries_.empty() && sliced_cache_.empty() &&
@@ -1336,7 +1336,7 @@ namespace llaminar2
         if (desc.layer_idx < 0)
             throw std::runtime_error("ExpertSlabDescriptor requires layer_idx >= 0");
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         for (const auto &[_, entry] : expert_slabs_)
         {
             if (sameExpertSlabDescriptor(entry->descriptor, desc))
@@ -1361,7 +1361,7 @@ namespace llaminar2
 
     std::optional<ExpertSlabRef> PreparedWeightStore::findExpertSlab(const ExpertSlabDescriptor &desc) const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         for (const auto &[_, entry] : expert_slabs_)
         {
             if (sameExpertSlabDescriptor(entry->descriptor, desc))
@@ -1377,7 +1377,7 @@ namespace llaminar2
         // Hold shared_ptr to keep slab alive if releaseExpertSlab() races.
         std::shared_ptr<ExpertSlabEntry> slab_ptr;
         {
-            std::lock_guard<std::mutex> outer_lock(mutex_);
+            std::shared_lock<std::shared_mutex> outer_lock(mutex_);
             auto it = expert_slabs_.find(slab.slab_id);
             if (it == expert_slabs_.end())
                 return nullptr;
@@ -1397,7 +1397,7 @@ namespace llaminar2
     {
         std::shared_ptr<ExpertSlabEntry> slab_ptr;
         {
-            std::lock_guard<std::mutex> outer_lock(mutex_);
+            std::shared_lock<std::shared_mutex> outer_lock(mutex_);
             auto it = expert_slabs_.find(slab.slab_id);
             if (it == expert_slabs_.end())
                 return nullptr;
@@ -1417,7 +1417,7 @@ namespace llaminar2
     {
         std::shared_ptr<ExpertSlabEntry> slab_ptr;
         {
-            std::lock_guard<std::mutex> outer_lock(mutex_);
+            std::shared_lock<std::shared_mutex> outer_lock(mutex_);
             auto it = expert_slabs_.find(slab.slab_id);
             if (it == expert_slabs_.end())
                 return std::nullopt;
@@ -1437,7 +1437,7 @@ namespace llaminar2
         const ExpertSlabRef &slab,
         const std::vector<ExpertArrival> &arrivals)
     {
-        std::lock_guard<std::mutex> outer_lock(mutex_);
+        std::unique_lock<std::shared_mutex> outer_lock(mutex_);
         auto it = expert_slabs_.find(slab.slab_id);
         if (it == expert_slabs_.end())
             throw std::runtime_error("registerArrivedExperts: slab not found (id=" + std::to_string(slab.slab_id) + ")");
@@ -1473,7 +1473,7 @@ namespace llaminar2
         const ExpertSlabRef &slab,
         const std::vector<int> &expert_ids)
     {
-        std::lock_guard<std::mutex> outer_lock(mutex_);
+        std::unique_lock<std::shared_mutex> outer_lock(mutex_);
         auto it = expert_slabs_.find(slab.slab_id);
         if (it == expert_slabs_.end())
             return;
@@ -1500,7 +1500,7 @@ namespace llaminar2
     {
         std::shared_ptr<ExpertSlabEntry> slab_ptr;
         {
-            std::lock_guard<std::mutex> outer_lock(mutex_);
+            std::shared_lock<std::shared_mutex> outer_lock(mutex_);
             auto it = expert_slabs_.find(slab.slab_id);
             if (it == expert_slabs_.end())
                 return {};
@@ -1516,19 +1516,19 @@ namespace llaminar2
 
     void PreparedWeightStore::releaseExpertSlab(const ExpertSlabRef &slab)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         expert_slabs_.erase(slab.slab_id);
     }
 
     size_t PreparedWeightStore::expertSlabCount() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         return expert_slabs_.size();
     }
 
     size_t PreparedWeightStore::totalPopulatedExperts() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         size_t count = 0;
         for (const auto &[id, entry] : expert_slabs_)
         {

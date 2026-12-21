@@ -1099,8 +1099,17 @@ namespace llaminar2
                     throw std::invalid_argument("DeepSeek-V4 dense TP requires its admitted FP32 transport contract");
                 return LocalTPWireContract::NativeFP32Only;
             }();
+            const int collective_rows = std::max(
+                1,
+                config_.resident_graph_rows > 0
+                    ? std::min(static_cast<int>(config_.max_seq_len), config_.resident_graph_rows)
+                    : (devices.empty()
+                           ? static_cast<int>(config_.max_seq_len)
+                           : resolveActivationBufferSeqLen(
+                                 static_cast<int>(config_.max_seq_len),
+                                 devices.front().toLocalDeviceId())));
             const auto collective_bom = CollectiveMemoryEstimator::localTP(
-                config_.max_seq_len, static_cast<int>(hidden_size), tp_ctx_->backend(), wire);
+                collective_rows, static_cast<int>(hidden_size), tp_ctx_->backend(), wire);
 
             std::shared_ptr<PhysicalMemoryAuthority> memory_authority;
             if (const auto concrete_model =

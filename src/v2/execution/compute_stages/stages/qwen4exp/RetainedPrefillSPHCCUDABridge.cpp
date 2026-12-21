@@ -94,6 +94,7 @@ namespace llaminar2::sphc_bridge
         inv.hc_eps = args.hc_eps;
         inv.write_only = args.write_only;
         inv.read_global_trunk_offset = args.read_global_trunk_offset;
+        inv.read_global_block_offset = args.read_global_block_offset;
         inv.iq4nl_hc_fast = args.iq4nl_hc_fast;
         inv.has_previous_write = args.has_previous_write;
         inv.prev_write_residual = args.prev_write_residual;

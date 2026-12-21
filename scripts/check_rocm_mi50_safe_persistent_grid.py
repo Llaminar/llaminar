@@ -22,6 +22,11 @@ This guard enforces four repository invariants:
      comments so future edits do not silently revert the grid back to 60 CTAs.
   4. No guarded ROCm persistent/grouped-verifier/prefill/HCFFN kernel hardcodes a
      60-CTA grid equality check or `/ 60` grid divisor.
+  5. Every standalone `ROCmRetainedPrefill*.hip` cooperative launcher that sizes
+     a grid from `compute_units` reserves co-residency CUs (`reserved_cus` via
+     `reserve_coresidency` or `mapped_route_slots_mode`) so concurrent
+     ExpertOverlay Dynamic-rebalance (`cpu_to_gpu_repack`) / collective streams
+     cannot be starved by a 100%-CU `prefillGridSync` launch.
 """
 
 from __future__ import annotations
@@ -82,6 +87,10 @@ HARDCODED_CHECK_FILENAME_RE = re.compile(
     r"(?:ROCmGroupedVerifier|ROCmRetainedPrefill|ROCmFastFullNativeHCFFN|"
     r"ROCmFullNativeHCFFN|ROCmLMHeadShadowScreen|ROCmMappedOverlayReturnFoldGate)"
 )
+
+RETAINED_PREFILL_LAUNCHER_RE = re.compile(r"^ROCmRetainedPrefill\w*\.hip$")
+CORESIDENCY_RESERVATION_RE = re.compile(r"\breserved_cus\b")
+CORESIDENCY_SIGNAL_RE = re.compile(r"\b(?:reserve_coresidency|mapped_route_slots_mode)\b")
 
 
 def strip_comments(source: str) -> str:
@@ -208,6 +217,25 @@ def scan_repo(repo_root: Path) -> list[str]:
                     f"{rel}:{line_no}: hardcoded `/ 60` CTA divisor `{m.group(0)}` "
                     f"(breaks MI50 56-CTA CWSR-safe grid; divide by `gridDim.x`)"
                 )
+
+        # Rule 5: Standalone ROCmRetainedPrefill*.hip cooperative grid launchers
+        # must honor co-residency CU reservation (`reserved_cus` via
+        # `reserve_coresidency` or `mapped_route_slots_mode`) so concurrent
+        # ExpertOverlay Dynamic-rebalance (`cpu_to_gpu_repack`) streams cannot
+        # be starved by a 100%-CU `prefillGridSync` launch.
+        if (
+            RETAINED_PREFILL_LAUNCHER_RE.match(path.name)
+            and OCCUPANCY_OR_COOP_LAUNCH_RE.search(code)
+            and COMPUTE_UNITS_RE.search(code)
+            and PERSISTENT_GRID_LAUNCH_SIGNAL_RE.search(code)
+            and not uses_coop_boundary
+            and not (CORESIDENCY_RESERVATION_RE.search(code) and CORESIDENCY_SIGNAL_RE.search(code))
+        ):
+            violations.append(
+                f"{rel}: standalone ROCmRetainedPrefill cooperative grid launcher does not "
+                f"reserve co-residency CUs (`reserved_cus` + `reserve_coresidency` / "
+                f"`mapped_route_slots_mode`), risking Dynamic-rebalance `cpu_to_gpu_repack` starvation"
+            )
 
     return violations
 

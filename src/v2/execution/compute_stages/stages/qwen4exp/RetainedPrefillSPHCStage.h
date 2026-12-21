@@ -47,6 +47,7 @@ namespace llaminar2
         int last_layer_exclusive = 0;
         int ple_layer = -1; ///< Layer index owning PLE on this participant, or -1 if none.
         bool high_bandwidth_p2p = false;
+        bool reserve_coresidency = false;
 
         TensorBase *hidden_state = nullptr;
         TensorBase *hc_normalized = nullptr;

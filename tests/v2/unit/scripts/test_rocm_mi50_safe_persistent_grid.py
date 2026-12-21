@@ -31,10 +31,10 @@ class TestROCmMI50SafePersistentGridGuard(unittest.TestCase):
     def test_detects_unprotected_standalone_rocm_persistent_launcher(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            f = root / "src" / "v2" / "kernels" / "rocm" / "qwen4exp" / "ROCmRetainedPrefillBad.hip"
+            f = root / "src" / "v2" / "kernels" / "rocm" / "qwen4exp" / "ROCmGroupedVerifierBad.hip"
             f.parent.mkdir(parents=True)
             f.write_text(
-                "hipError_t prepareROCmRetainedPrefillBad(int device) {\n"
+                "hipError_t prepareROCmGroupedVerifierBad(int device) {\n"
                 "    int blocks_per_cu = 0;\n"
                 "    hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, fn, 1024, 0);\n"
                 "    const int cu_count = rocmHardwareMetadata().at(device).compute_units;\n"
@@ -45,7 +45,7 @@ class TestROCmMI50SafePersistentGridGuard(unittest.TestCase):
             )
             violations = self.guard.scan_repo(root)
             self.assertEqual(len(violations), 1, violations)
-            self.assertIn("ROCmRetainedPrefillBad.hip", violations[0])
+            self.assertIn("ROCmGroupedVerifierBad.hip", violations[0])
             self.assertIn("rocmSafe1WGPerCUPersistentCUs", violations[0])
 
     def test_detects_missing_cwsr_bug_comment(self) -> None:
@@ -104,19 +104,43 @@ class TestROCmMI50SafePersistentGridGuard(unittest.TestCase):
             self.assertGreaterEqual(len(violations), 1, violations)
             self.assertTrue(any("NativeCooperativeKernel.cuh" in v for v in violations), violations)
 
-    def test_accepts_properly_guarded_and_documented_launcher(self) -> None:
+    def test_detects_missing_coresidency_reservation_in_retained_prefill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            f = root / "src" / "v2" / "kernels" / "rocm" / "qwen4exp" / "ROCmRetainedPrefillGood.hip"
+            f = root / "src" / "v2" / "kernels" / "rocm" / "qwen4exp" / "ROCmRetainedPrefillNoCores.hip"
             f.parent.mkdir(parents=True)
             f.write_text(
-                "hipError_t prepareROCmRetainedPrefillGood(int device) {\n"
+                "hipError_t prepareROCmRetainedPrefillNoCores(int device) {\n"
                 "    int blocks_per_cu = 0;\n"
                 "    hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, fn, 1024, 0);\n"
                 "    const auto &hw = rocmHardwareMetadata().at(device);\n"
                 "    // Vega20 (gfx906 MI50) CWSR 59/60 SE-saturation deadlock guard.\n"
                 "    const int cus = (blocks_per_cu == 1) ? rocmSafe1WGPerCUPersistentCUs(hw) : hw.compute_units;\n"
                 "    admission.grid = static_cast<unsigned>(cus * blocks_per_cu);\n"
+                "    return hipSuccess;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            violations = self.guard.scan_repo(root)
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn("ROCmRetainedPrefillNoCores.hip", violations[0])
+            self.assertIn("reserve co-residency CUs", violations[0])
+
+    def test_accepts_properly_guarded_and_documented_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "src" / "v2" / "kernels" / "rocm" / "qwen4exp" / "ROCmRetainedPrefillGood.hip"
+            f.parent.mkdir(parents=True)
+            f.write_text(
+                "hipError_t prepareROCmRetainedPrefillGood(int device, bool reserve_coresidency) {\n"
+                "    int blocks_per_cu = 0;\n"
+                "    hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, fn, 1024, 0);\n"
+                "    const auto &hw = rocmHardwareMetadata().at(device);\n"
+                "    // Vega20 (gfx906 MI50) CWSR 59/60 SE-saturation deadlock guard.\n"
+                "    const int safe_cus = (blocks_per_cu == 1) ? rocmSafe1WGPerCUPersistentCUs(hw) : hw.compute_units;\n"
+                "    const int reserved_cus = (reserve_coresidency && hw.compute_units > 8) ? 6 : 0;\n"
+                "    const int usable_cus = std::min(safe_cus, hw.compute_units - reserved_cus);\n"
+                "    admission.grid = static_cast<unsigned>(usable_cus * blocks_per_cu);\n"
                 "    return hipSuccess;\n"
                 "}\n",
                 encoding="utf-8",

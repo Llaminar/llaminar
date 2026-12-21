@@ -12,12 +12,16 @@
 
 #include <gtest/gtest.h>
 
+#include "execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "execution/local_execution/graph/ComputeGraph.h"
 #include "kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN.h"
 #include "kernels/rocm/moe/ROCmMappedFollowerMoE.h"
 #include "kernels/rocm/moe/ROCmMappedFollowerMoEGrouped.h"
 #include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "tensors/TensorClasses.h"
 
 #include <array>
 #include <cstdint>
@@ -195,6 +199,19 @@ TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll12HFQwen36ModelsWithoutCompat
         EXPECT_EQ(gv_kern, gv_spec) << "mapped GV " << c.label;
         EXPECT_FALSE(isFastMappedGroupedVerifierHCFFNCompatFunction(gv_kern)) << c.label;
     }
+
+    // Specialized Compact8 TP4 megakernel coverage for Q8_0 and UD-Q6_K_XL (M=1..8, FP32 & FP16 routers).
+    const void *c8_q8_f32 = fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(false);
+    const void *c8_q8_f16 = fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(true);
+    const void *c8_q6k_f32 = fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(false);
+    const void *c8_q6k_f16 = fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(true);
+    EXPECT_NE(c8_q8_f32, nullptr);
+    EXPECT_NE(c8_q8_f16, nullptr);
+    EXPECT_NE(c8_q6k_f32, nullptr);
+    EXPECT_NE(c8_q6k_f16, nullptr);
+    EXPECT_NE(c8_q8_f32, c8_q8_f16);
+    EXPECT_NE(c8_q6k_f32, c8_q6k_f16);
+    EXPECT_NE(c8_q8_f32, c8_q6k_f32);
 }
 
 TEST(ROCmTieredOverlayMegakernelDispatch, IsolatesUnseenCustomMixInExplicitDynamicCompat)
@@ -278,6 +295,116 @@ TEST(ROCmTieredOverlayMegakernelDispatch, ScratchAndLayoutContractsAreAlignedAnd
     EXPECT_FALSE(inv.mapped_intermediate_shard_runtime);
     EXPECT_FALSE(inv.mapped_ticket_publish.valid());
     (void)bit64(19u);
+}
+
+namespace
+{
+class DummyInterveningCollectiveStage final : public IComputeStage
+{
+public:
+    explicit DummyInterveningCollectiveStage(DeviceId dev, std::string stage_name)
+        : IComputeStage(dev), name_(std::move(stage_name)) {}
+    bool execute(IDeviceContext *) override { return true; }
+    ComputeStageType type() const override { return ComputeStageType::ALLREDUCE; }
+    std::string name() const override { return name_; }
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_ROCM; }
+protected:
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+private:
+    std::string name_;
+};
+} // namespace
+
+TEST(ROCmTieredOverlayMegakernelDispatch, ReturnFoldGatePreservesConvexityWithInterveningSharedReduce)
+{
+    const DeviceId dev = DeviceId::rocm(0);
+    constexpr int kSeq = 1;
+    constexpr int kTopK = 10;
+    constexpr int kHidden = 2560;
+    FP32Tensor canonical_routes({static_cast<std::size_t>(kSeq * kTopK), static_cast<std::size_t>(kHidden)});
+    FP32Tensor routed_out({static_cast<std::size_t>(kSeq), static_cast<std::size_t>(kHidden)});
+    FP32Tensor hidden_in({static_cast<std::size_t>(kSeq), static_cast<std::size_t>(kHidden)});
+    FP32Tensor shared_out({static_cast<std::size_t>(kSeq), static_cast<std::size_t>(kHidden)});
+    FP32Tensor combined_out({static_cast<std::size_t>(kSeq), static_cast<std::size_t>(kHidden)});
+    FP32Tensor gate_w({static_cast<std::size_t>(kHidden)});
+
+    auto makeReduceParams = [&]() {
+        MoECanonicalRouteReduceStage::Params rp{};
+        rp.device_id = dev;
+        rp.canonical_route_contributions = &canonical_routes;
+        rp.output = &routed_out;
+        rp.seq_len = kSeq;
+        rp.top_k = kTopK;
+        rp.d_model = kHidden;
+        rp.canonical_route_arithmetic = MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd;
+        rp.canonical_route_layout = MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots;
+        rp.reduction_role = MoECanonicalRouteReductionRole::RootOwner;
+        rp.node_local_route_ownership = MoENodeLocalRouteOwnership::ContinuationCohort;
+        rp.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        rp.route_participant_id = 0;
+        return rp;
+    };
+    auto makeGateParams = [&]() {
+        SharedExpertGateStage::Params gp{};
+        gp.device_id = dev;
+        gp.input = &hidden_in;
+        gp.gate_inp = &gate_w;
+        gp.shared_output = &shared_out;
+        gp.routed_residual = &routed_out;
+        gp.combined_output = &combined_out;
+        gp.seq_len = kSeq;
+        gp.d_model = kHidden;
+        gp.execution_role = SharedExpertGateStage::ExecutionRole::RootOwner;
+        return gp;
+    };
+
+    // Case 1: Intervening `shared_expert_reduce_to_overlay_root` between `ordered_reduce`
+    // and `shared_expert_gate` (exact MTP0 fixed440 predictor topology). Lowering must
+    // NOT attempt to absorb `shared_expert_gate` (which would close a cycle and abort
+    // RootOwner lowering while peers already lowered to prefolded_cohort_rows), and must
+    // instead lower `ordered_reduce` cleanly in place.
+    {
+        ComputeGraph g;
+        const std::string p = "MTP0_";
+        const std::string ord = p + "moe_overlay_continuation_routes_ordered_reduce";
+        const std::string shr = p + "shared_expert_reduce_to_overlay_root";
+        const std::string gate = p + "shared_expert_gate";
+        g.addNode(ord, std::make_unique<MoECanonicalRouteReduceStage>(makeReduceParams()), dev);
+        g.addNode(shr, std::make_unique<DummyInterveningCollectiveStage>(dev, shr), dev);
+        g.addNode(gate, std::make_unique<SharedExpertGateStage>(makeGateParams()), dev);
+        g.addDependency(shr, ord);
+        g.addDependency(gate, ord);
+        g.addDependency(gate, shr);
+
+        EXPECT_TRUE(lowerROCmMappedOverlayReturnFoldGate(g, p));
+        const auto *ord_node = g.getNode(ord);
+        ASSERT_NE(ord_node, nullptr);
+        EXPECT_EQ(dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get()), nullptr);
+        EXPECT_EQ(ord_node->stage->type(), ComputeStageType::MOE_CANONICAL_ROUTE_REDUCE);
+        EXPECT_NE(g.getNode(shr), nullptr);
+        EXPECT_NE(g.getNode(gate), nullptr);
+        EXPECT_NO_THROW((void)g.getExecutionOrder());
+    }
+
+    // Case 2: No intervening collective — `shared_expert_gate` is directly absorbable
+    // and collapses cleanly into the single fused ReturnFoldGate stage.
+    {
+        ComputeGraph g;
+        const std::string p = "layer0_";
+        const std::string ord = p + "moe_overlay_continuation_routes_ordered_reduce";
+        const std::string gate = p + "shared_expert_gate";
+        g.addNode(ord, std::make_unique<MoECanonicalRouteReduceStage>(makeReduceParams()), dev);
+        g.addNode(gate, std::make_unique<SharedExpertGateStage>(makeGateParams()), dev);
+        g.addDependency(gate, ord);
+
+        EXPECT_TRUE(lowerROCmMappedOverlayReturnFoldGate(g, p));
+        EXPECT_EQ(g.getNode(ord), nullptr);
+        const auto *gate_node = g.getNode(gate);
+        ASSERT_NE(gate_node, nullptr);
+        EXPECT_EQ(dynamic_cast<const SharedExpertGateStage *>(gate_node->stage.get()), nullptr);
+        EXPECT_EQ(gate_node->stage->type(), ComputeStageType::MOE_SHARED_EXPERT_GATE);
+        EXPECT_NO_THROW((void)g.getExecutionOrder());
+    }
 }
 
 } // namespace

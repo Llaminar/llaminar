@@ -552,7 +552,9 @@ namespace llaminar2
                     *core_.config().moe.expert_overlay_participant_residency, registry,
                     core_.preparedWeightStore()->modelId(), selected->participant_id, layer,
                     core_.config().moe.num_experts, core_.config().d_model, core_.config().moe.intermediate_size);
-                const auto initial = declaration->acquireInitialConstruction();
+                auto initial = declaration->acquireInitialConstruction();
+                if (!initial && table->hasInitialLayerRuntimeState(layer))
+                    initial = declaration->acquireLiveConstruction();
                 if (!initial) throw std::logic_error("GPU F-shard runtime finalization lost original construction source");
                 publishInitialMoEIntermediateShardRuntimeLayer(*table, owner_map,
                     initial->layerForModelLayer(layer), layer, publication_stream);
@@ -2630,9 +2632,6 @@ namespace llaminar2
         const auto declaration = adoptMoEOverlayJointGraphDeclaration(*residency, manager->expertGemmRegistry(),
             core_.preparedWeightStore()->modelId(), participant->participant_id, layer_idx,
             core_.config().moe.num_experts, core_.config().d_model, core_.config().moe.intermediate_size);
-        auto initial = declaration->acquireInitialConstruction();
-        if (!initial) throw std::logic_error("GPU F-shard model FFN original construction source already retired");
-        const auto &source = initial->layerForModelLayer(layer_idx);
         const bool mtp = identity.workload() == GraphLayerWorkload::MTPDepth;
         const MoERuntimeTableIdentity runtime_identity{
             .role = mtp ? MoERuntimeTableRole::MTPDepth : MoERuntimeTableRole::MainDecodeDurablePlacement,
@@ -2641,6 +2640,11 @@ namespace llaminar2
             rows, std::max(core_.config().n_layers, layer_idx - core_.config().pp_layer_offset + 1),
             MoERuntimeHistogramProducerRole::NotProducer, true));
         if (!runtime) throw std::logic_error("GPU F-shard model FFN has no original mirrored runtime");
+        auto initial = declaration->acquireInitialConstruction();
+        if (!initial && runtime->hasInitialLayerRuntimeState(layer_idx))
+            initial = declaration->acquireLiveConstruction();
+        if (!initial) throw std::logic_error("GPU F-shard model FFN original construction source already retired");
+        const auto &source = initial->layerForModelLayer(layer_idx);
         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, owners, source, layer_idx, stream);
 
         ComputeGraph graph;

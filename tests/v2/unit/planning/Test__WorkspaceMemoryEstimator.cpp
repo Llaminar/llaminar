@@ -935,10 +935,18 @@ TEST(Test__WorkspaceMemoryEstimator,
     constexpr std::size_t lm_head_argmax_completion_bytes = 256ULL;
     const std::size_t serial_family_control_bytes =
         rocm_split_done_counters_bytes + lm_head_argmax_completion_bytes;
+    // Bounding wide-N (>= 16384) split-K scatter capacity to 16 partitions in
+    // ROCmQuantisedGemmWorkspaceContract lowers LMHead (N=151936, rows=1) scatter
+    // from 38,895,616 B to 9,723,904 B, leaving ffn_gate (N=4864, rows=9, kb=64)
+    // at 11,206,656 B as the binding scatter envelope (-27,688,960 B exact).
+    constexpr std::size_t retired_wide_n_scatter_bytes =
+        (64ULL * 1ULL * 151936ULL - 64ULL * 9ULL * 4864ULL) * sizeof(float);
     const std::size_t runtime_serial_family_bytes =
-        199837188ULL + serial_family_control_bytes - removed_unadmitted_summaries;
+        199837188ULL + serial_family_control_bytes - removed_unadmitted_summaries -
+        retired_wide_n_scatter_bytes;
     const std::size_t aligned_canonical_admission_bytes =
-        199837440ULL + serial_family_control_bytes - removed_unadmitted_summaries;
+        199837440ULL + serial_family_control_bytes - removed_unadmitted_summaries -
+        retired_wide_n_scatter_bytes;
     const std::size_t admitted =
         WorkspaceMemoryEstimator::estimate(profile, geometry);
     EXPECT_EQ(admitted, aligned_canonical_admission_bytes);
@@ -1764,9 +1772,14 @@ TEST(Test__WorkspaceMemoryEstimator,
     rocm::quantized_gemm_workspace::appendFusedProjectionRequirements(
         gemm_contract, /*rows=*/600, gdn_fused_columns);
 
+    // Bounding wide-N (>= 16384) split-K scatter capacity to 16 partitions in
+    // ROCmQuantisedGemmWorkspaceContract retires 48 * 16 * 248320 * 4 B (727.5 MiB)
+    // of unused LMHead split-K partial storage from both planner and runtime.
+    constexpr std::size_t retired_wide_n_scatter_bytes =
+        48ULL * 16ULL * 248320ULL * sizeof(float);
     EXPECT_EQ(
         gemm_contract.total_bytes_with_alignment(),
-        1089370368ULL)
+        1089370368ULL - retired_wide_n_scatter_bytes)
         << "The metadata contract must remain byte-identical to the runtime "
            "ROCm kernel ABI.";
 
@@ -1781,7 +1794,8 @@ TEST(Test__WorkspaceMemoryEstimator,
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 3072ULL * sizeof(uint16_t);
     const std::size_t exact_runtime_serial_family_bytes =
-        2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes;
+        2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes -
+        retired_wide_n_scatter_bytes;
     EXPECT_GE(bytes, exact_runtime_serial_family_bytes)
         << "Preflight must cover the runtime interval plan before expert "
            "weights consume the remaining VRAM.";
@@ -2980,6 +2994,59 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
 
     profile.tensors.front().name = "blk.0.ssm_out.weight";
     EXPECT_EQ(WorkspaceMemoryEstimator::ropeWorkspaceBytes(profile, cpu), 0u);
+}
+
+/**
+ * @test ROCm FA2<FP32> omits FP32 K/V temp buffers from the BOM when reading
+ * native FP16 KV (head_dim >= 64), matching AttentionComputeStage byte-for-byte.
+ */
+TEST(Test__WorkspaceMemoryEstimator, ROCmNativeFP16KVOmissionMatchesSingleSourcePredicate)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen3";
+    profile.n_layers = 4;
+    profile.d_model = 2048;
+    profile.d_ff = 4096;
+    profile.n_heads = 16;
+    profile.n_kv_heads = 4;
+    profile.head_dim = 128;
+    profile.vocab_size = 32000;
+    TensorSizeInfo q;
+    q.name = "blk.0.attn_q.weight";
+    q.layer_index = 0;
+    profile.tensors.push_back(q);
+
+    WorkspaceMemoryGeometry rocm_fp32{
+        .device = DeviceId::rocm(0),
+        .device_compute_units = 60,
+        .batch_size = 1,
+        .resident_graph_rows = 64,
+        .max_context_rows = 32768,
+        .local_d_ff = 4096,
+        .local_query_heads = 16,
+        .local_kv_heads = 4,
+        .first_layer = 0,
+        .last_layer = 3,
+        .total_shards = 1,
+        .attention_kv_format = TensorType::FP32,
+    };
+    WorkspaceMemoryGeometry rocm_fp16 = rocm_fp32;
+    rocm_fp16.attention_kv_format = TensorType::FP16;
+
+    const std::size_t bytes_fp32 = WorkspaceMemoryEstimator::estimate(profile, rocm_fp32);
+    const std::size_t bytes_fp16 = WorkspaceMemoryEstimator::estimate(profile, rocm_fp16);
+    const std::size_t kv_tmp_expected =
+        2ULL * static_cast<std::size_t>(rocm_fp32.max_context_rows) *
+        static_cast<std::size_t>(rocm_fp32.local_kv_heads) *
+        static_cast<std::size_t>(profile.head_dim) * sizeof(float);
+    ASSERT_GT(bytes_fp32, bytes_fp16);
+    EXPECT_EQ(bytes_fp32 - bytes_fp16, kv_tmp_expected);
+
+    // Narrow heads (< 64) still require FP32 K/V conversion on ROCm.
+    profile.head_dim = 32;
+    EXPECT_EQ(
+        WorkspaceMemoryEstimator::estimate(profile, rocm_fp32),
+        WorkspaceMemoryEstimator::estimate(profile, rocm_fp16));
 }
 
 /** @test The production estimate retains the entire MoE contribution on each DSV4 TP2 card. */

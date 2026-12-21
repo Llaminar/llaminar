@@ -1449,6 +1449,12 @@ void Qwen4ExpGraph::postForwardGraphComposition(
     if (!hidden_state || !hc_normalized || !hc_read_logits || !hc_write_logits)
         return;
 
+    const bool reserve_rocm_sp_hc_coresidency = device.is_rocm() && config_.moe.routed_expert_plan &&
+        ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+          !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+          !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
+
     const SequenceParallelPrefillHCConfig sp_cfg{
         .device = device,
         .local_tp = local_tp,
@@ -1461,6 +1467,7 @@ void Qwen4ExpGraph::postForwardGraphComposition(
         .last_layer_exclusive = last_layer_exclusive,
         .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
         .high_bandwidth_p2p = false,
+        .reserve_coresidency = reserve_rocm_sp_hc_coresidency,
         .hidden_state = hidden_state,
         .hc_normalized = hc_normalized,
         .hc_read_logits = hc_read_logits,

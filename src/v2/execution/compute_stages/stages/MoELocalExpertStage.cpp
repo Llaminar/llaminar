@@ -3098,17 +3098,45 @@ namespace llaminar2
                     }
                     if (validate_finite_values)
                     {
-                        for (int col = 0; col < params_.d_model; ++col)
+                        if (input.hidden_rows_exact_q8)
                         {
-                            if (!std::isfinite(hidden_row[col]))
+                            if ((params_.d_model % 32) != 0)
                             {
-                                LOG_ERROR("[MoELocalExpertStage] Non-finite sparse hidden value for layer "
-                                          << params_.layer_idx
-                                          << " participant=" << params_.runtime_participant_index
-                                          << " compact_row=" << row
-                                          << " row_id=" << row_id
-                                          << " col=" << col);
+                                LOG_ERROR("[MoELocalExpertStage] ExactQ8 hidden row requires d_model divisible by 32");
                                 return false;
+                            }
+                            const int scale_blocks = params_.d_model / 32;
+                            const auto *scales = reinterpret_cast<const float *>(
+                                reinterpret_cast<const uint8_t *>(hidden_row) +
+                                static_cast<size_t>(params_.d_model));
+                            for (int b = 0; b < scale_blocks; ++b)
+                            {
+                                if (!std::isfinite(scales[b]))
+                                {
+                                    LOG_ERROR("[MoELocalExpertStage] Non-finite ExactQ8 scale for layer "
+                                              << params_.layer_idx
+                                              << " participant=" << params_.runtime_participant_index
+                                              << " compact_row=" << row
+                                              << " row_id=" << row_id
+                                              << " block=" << b);
+                                    return false;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int col = 0; col < params_.d_model; ++col)
+                            {
+                                if (!std::isfinite(hidden_row[col]))
+                                {
+                                    LOG_ERROR("[MoELocalExpertStage] Non-finite sparse hidden value for layer "
+                                              << params_.layer_idx
+                                              << " participant=" << params_.runtime_participant_index
+                                              << " compact_row=" << row
+                                              << " row_id=" << row_id
+                                              << " col=" << col);
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -3347,11 +3375,16 @@ namespace llaminar2
                         << static_cast<int>(input.hidden_payload_layout));
                     return false;
                 }
+                const size_t copy_row_bytes =
+                    input.hidden_rows_exact_q8
+                        ? (static_cast<size_t>(params_.d_model) +
+                           (static_cast<size_t>(params_.d_model) / 32u) * sizeof(float))
+                        : static_cast<size_t>(params_.d_model) * sizeof(float);
                 std::memcpy(
                     hidden + compact_row *
                                  static_cast<size_t>(params_.d_model),
                     source_hidden,
-                    static_cast<size_t>(params_.d_model) * sizeof(float));
+                    copy_row_bytes);
             }
         }
         for (const auto &route : active_routes_)
@@ -3562,6 +3595,7 @@ namespace llaminar2
                                 input.hidden_row_capacity),
                             .compact_to_source_row =
                                 compact_hidden_source_rows_,
+                            .exact_q8_wire = input.hidden_rows_exact_q8,
                         },
                         .cpu_joint_epoch=execution_joint_layer?&*execution_joint_layer:nullptr,
                         .immutable_bank_binding_reused =

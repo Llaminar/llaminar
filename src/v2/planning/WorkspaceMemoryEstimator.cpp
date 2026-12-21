@@ -71,6 +71,14 @@
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+#endif
 #include "kernels/rope/RoPEWorkspaceContract.h"
 #include "utils/VramBillOfMaterials.h"
 #include "collective/VocabularyGatherWorkspaceContract.h"
@@ -374,6 +382,87 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
     }
     else if (device.is_rocm())
     {
+#ifdef HAVE_ROCM
+        // Every main routed layer and the 1L MTP predictor layer lower into
+        // persistent cooperative megakernels on ROCm QFN and never instantiate
+        // legacy MoEWorkspaceBuffers::rocmMoE (~760 MiB).
+        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next)
+        {
+            // TensorSharded ROCm QFN lowers every routed/GDN/QSA layer directly
+            // into persistent cooperative megakernels with an overlaid transient
+            // scratch bank, never instantiating legacy MoEWorkspaceBuffers::rocmMoE.
+            const int shards = std::max(1, geometry.total_shards);
+            const int routed_f = static_cast<int>(shardColumns(
+                static_cast<size_t>(profile.expert_feed_forward_length), shards));
+            const int shared_f = geometry.local_d_ff > 0
+                ? geometry.local_d_ff
+                : static_cast<int>(shardColumns(
+                      static_cast<size_t>(std::max(profile.d_ff, profile.expert_feed_forward_length)), shards));
+            const int low_rank = profile.flash_next->residual_gate_rank > 0
+                ? static_cast<int>(profile.flash_next->residual_gate_rank)
+                : 320;
+            const int verifier_rows = std::clamp(
+                geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
+                1, 16);
+            const std::size_t prefill_hc_bytes =
+                rocm::retained_prefill_hc_ffn::retainedROCmPrefillHCFFNScratchBytes(
+                    total_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const std::size_t verifier_hc_bytes =
+                rocm::grouped_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const int local_gdn_k_heads = std::max(1, profile.gdn_group_count / shards);
+            const int local_gdn_v_heads = std::max(1, profile.gdn_time_step_rank / shards);
+            const int local_qsa_q_heads = geometry.local_query_heads > 0
+                ? geometry.local_query_heads
+                : std::max(1, profile.n_heads / shards);
+            const std::size_t prefill_gdn_bytes =
+                rocm::retained_prefill_gdn::retainedROCmPrefillGDNScratchBytes(
+                    total_rows, profile.d_model, low_rank, local_gdn_k_heads, local_gdn_v_heads);
+            const std::size_t verifier_gdn_bytes =
+                rocm::grouped_verifier_gdn::groupedVerifierGDNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank, local_gdn_v_heads);
+            const std::size_t prefill_qsa_pre_bytes =
+                rocm::retained_prefill_qsa::retainedROCmPrefillQSAPreScratchBytes(
+                    total_rows, profile.d_model, low_rank);
+            const std::size_t prefill_qsa_post_bytes =
+                rocm::retained_prefill_qsa::retainedROCmPrefillQSAPostScratchBytes(
+                    total_rows, profile.d_model, local_qsa_q_heads * std::max(1, profile.head_dim));
+            const std::size_t verifier_qsa_pre_bytes =
+                rocm::grouped_verifier_qsa::groupedVerifierQSAPreScratchBytes(
+                    verifier_rows, profile.d_model, low_rank);
+            const std::size_t verifier_qsa_post_bytes =
+                rocm::grouped_verifier_qsa::groupedVerifierQSAPostScratchBytes(
+                    verifier_rows, local_qsa_q_heads * std::max(1, profile.head_dim));
+            // ROCm QFN persistent megakernels register distinct SerialGraphFamily
+            // buffer names (qfn_retained_prefill_qsa_pre/post, gdn, hc_ffn, and
+            // grouped_verifier_*) rather than aliasing under one name; price each
+            // retained family member cleanly so PMA budget matches runtime.
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_hc_ffn", prefill_hc_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_gdn", prefill_gdn_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_qsa_pre", prefill_qsa_pre_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_qsa_post", prefill_qsa_post_bytes, 256, true);
+            if (geometry.mtp_target_query_rows > 0)
+            {
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_hc_ffn", verifier_hc_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_gdn", verifier_gdn_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_qsa_pre", verifier_qsa_pre_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_qsa_post", verifier_qsa_post_bytes, 256, true);
+            }
+            requirements.buffers.emplace_back(
+                "qfn_rocm_retained_m1_scratch", 1024u * 1024u, 256, true);
+            return requirements;
+        }
+#endif
         requirements = MoEWorkspaceBuffers::rocmMoE(
             total_rows,
             profile.d_model,
@@ -1311,6 +1400,11 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
         has_explicit_terminal = has_explicit_terminal || terminal;
         if (profile.architecture == "nemochonk" && !terminal)
             continue;
+        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next &&
+            isRoutedExpertWeight(tensor.name))
+        {
+            continue;
+        }
         const bool mtp_sidecar = isRetainedMTPSidecarLayer(
             tensor, profile, geometry);
         int projection_rows=qwenPredictorProjectionRows(tensor,profile,geometry,
@@ -2369,7 +2463,13 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                // Reserve the union required by the FP32-compatible graph so a
                // later precision choice cannot invalidate physical capacity.
                .include_device_params = true,
-               .include_fp32_kv_conversion = true,
+               .include_fp32_kv_conversion =
+                   geometry.device.is_rocm()
+                       ? rocm::fa2_policy::rocmFA2NeedsFP32KVConversion(
+                             profile.head_dim,
+                             geometry.attention_kv_format,
+                             debugEnv().rocm.fa_disable_native_kv)
+                       : true,
                .include_split_done_counters = geometry.device.is_rocm(),
            });
 }
@@ -2978,7 +3078,7 @@ size_t WorkspaceMemoryEstimator::estimate(
 
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&
-        !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next) &&
+        !((geometry.cuda_qfn_persistent_megakernels || geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
         hasHybridRecurrentLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {

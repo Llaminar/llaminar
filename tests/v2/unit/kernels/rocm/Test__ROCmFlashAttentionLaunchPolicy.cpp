@@ -1030,3 +1030,25 @@ TEST(ROCmFlashAttentionLaunchPolicy, GQADecodeSubgroupAndSplitEnvelopeTotality)
     EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 6, 1, 256), 110);
     EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 24, 2, 256), 55);
 }
+
+/** @brief Single-source ROCm FA2<FP32> native-KV conversion predicate totality. */
+TEST(ROCmFlashAttentionLaunchPolicy, NativeKVFP32ConversionPredicateTotality)
+{
+    using llaminar2::TensorType;
+    using llaminar2::rocm::fa2_policy::rocmFA2NeedsFP32KVConversion;
+
+    for (const int head_dim : {0, 32, 63, 64, 96, 128, 192, 256, 512})
+    for (const TensorType kv_format : {
+             TensorType::FP32, TensorType::FP16, TensorType::BF16,
+             TensorType::Q8_1, TensorType::TQ8})
+    for (const bool disable_native_kv : {false, true})
+    {
+        const bool expected = !(!disable_native_kv && head_dim >= 64 && kv_format == TensorType::FP16);
+        EXPECT_EQ(
+            rocmFA2NeedsFP32KVConversion(head_dim, kv_format, disable_native_kv),
+            expected)
+            << "head_dim=" << head_dim
+            << " kv_format=" << static_cast<int>(kv_format)
+            << " disable_native_kv=" << disable_native_kv;
+    }
+}

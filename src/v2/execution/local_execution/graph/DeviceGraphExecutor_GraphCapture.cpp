@@ -411,7 +411,8 @@ namespace llaminar2
         IDeviceContext *ctx,
         IWorkerGPUContext *gpu_ctx,
         uint64_t current_step,
-        std::span<const size_t> segment_indices)
+        std::span<const size_t> segment_indices,
+        const PostParentLaunchHook &post_parent_launch)
     {
         if (!ctx || !gpu_ctx || !segment_cache.capture_stream ||
             segment_indices.empty() ||
@@ -477,11 +478,14 @@ namespace llaminar2
                             job.segments,
                             [&](ComputeNode &node)
                             {
+                                const StageRunPolicy ticket_policy = StageRunPolicy::concurrentTicketService();
+                                const bool stage_is_collective =
+                                    node.stage && node.stage->isCollectiveStage();
                                 auto* root=job.collect_timing
                                     ?dynamic_cast<MoECPUExpertShardRouteStage*>(node.stage.get()):nullptr;
-                                if(!root)return job.executor->executeNode(node,job.context);
+                                if(!root)return job.executor->runStage(node,job.context,ticket_policy,stage_is_collective);
                                 auto observation=root->observeRootTiming(true);
-                                const bool ok=job.executor->executeNode(node,job.context);
+                                const bool ok=job.executor->runStage(node,job.context,ticket_policy,stage_is_collective);
                                 if(const auto sample=observation.completed();ok && sample) {
                                     const auto phase=expertHistogramProductionSourceIndex(sample->source);
                                     if(phase==kExpertHistogramProductionSourceCount)
@@ -530,6 +534,9 @@ namespace llaminar2
          * this thread remains inside the backend submission routine.
          */
         const bool launch_ok = parent.launch();
+        bool post_launch_ok = true;
+        if (launch_ok && post_parent_launch)
+            post_launch_ok = post_parent_launch(segment_cache.capture_stream);
         const auto parent_launch_end = collect_transaction_timing
                                            ? Clock::now()
                                            : Clock::time_point{};
@@ -614,11 +621,12 @@ namespace llaminar2
             }
         }
 
-        if (!launch_ok || !service_ok)
+        if (!launch_ok || !post_launch_ok || !service_ok)
         {
             LOG_ERROR(
                 "[DeviceGraphExecutor] Retained-parent concurrent transaction failed"
                 << " launch_ok=" << launch_ok
+                << " post_launch_ok=" << post_launch_ok
                 << " service_ok=" << service_ok);
             /*
              * The CPU ticket worker has retired, so this thread may inspect the
@@ -2977,7 +2985,8 @@ namespace llaminar2
                                                                    initial_submission,
                                                                GraphCaptureAuxiliaryBranchFactory
                                                                    auxiliary_branch_factory,
-                                                               CapturedVerifierExtent captured_verifier_extent)
+                                                               CapturedVerifierExtent captured_verifier_extent,
+                                                               PostParentLaunchHook post_parent_launch)
     {
         graph.requireExecutable();
         if (!ctx || !gpu_stream || !gpu_ctx)
@@ -3423,6 +3432,32 @@ namespace llaminar2
                     if (!duplicate)
                         plan.arena_writes.push_back(write);
                 }
+                if (retained_parent_concurrent_ticket_service)
+                {
+                    for (const std::string &stage_name : segment.stage_names)
+                    {
+                        const ComputeNode *const node = graph.getNode(stage_name);
+                        if (!node || !node->stage ||
+                            !requiresGraphLaunchPreparation(
+                                node->stage->graphLaunchPreparationPolicy(),
+                                GraphLaunchPreparationPhase::Replay))
+                        {
+                            continue;
+                        }
+                        void *const stage_stream = graph.executionStreamForNode(
+                            stage_name, segment_cache.capture_stream);
+                        if (!stage_stream)
+                        {
+                            LOG_ERROR(
+                                "[DeviceGraphExecutor] Retained parent replay launch-prep stage has null stream: "
+                                << stage_name);
+                            plan.clear();
+                            return false;
+                        }
+                        plan.replay_launch_prep_entries.push_back(
+                            {node->stage.get(), stage_stream});
+                    }
+                }
             }
             if (!plan.valid())
             {
@@ -3561,17 +3596,14 @@ namespace llaminar2
                 }
                 if (retained_parent_concurrent_ticket_service)
                 {
-                    for (const auto &segment : segment_cache.segments)
+                    // Walk the sealed compact list of capturable Replay-policy stages with
+                    // their exact streams pre-resolved at seal time (zero hash lookups,
+                    // explicitly binds setGPUStream before prepareGraphLaunch so stages
+                    // whose gpu_stream_ was cleared after materialize_without_launch never throw).
+                    for (const auto &entry : retained_parent_plan.replay_launch_prep_entries)
                     {
-                        if (!segment.capturable)
-                            continue;
-                        if (!DeviceGraphCaptureController::
-                                prepareGraphLaunchMetadata(
-                                    graph,
-                                    segment,
-                                    ctx,
-                                    segment_cache.capture_stream,
-                                    GraphLaunchPreparationPhase::Replay))
+                        entry.stage->setGPUStream(entry.stream);
+                        if (!entry.stage->prepareGraphLaunch(ctx, entry.stream))
                         {
                             LOG_ERROR(
                                 "[DeviceGraphExecutor] Retained parent replay metadata preparation failed");
@@ -3611,7 +3643,9 @@ namespace llaminar2
                 if(segment_cache.original_storage_attachment)segment_cache.original_storage_attachment->requireCurrent();
                 const bool parent_submission_ok =
                     service_segments.empty()
-                        ? segment_cache.retained_parent_capture->launch()
+                        ? (segment_cache.retained_parent_capture->launch() &&
+                           (!post_parent_launch ||
+                            post_parent_launch(segment_cache.capture_stream)))
                         : submitRetainedParentWithConcurrentTicketService(
                               *segment_cache.retained_parent_capture,
                               graph,
@@ -3619,7 +3653,8 @@ namespace llaminar2
                               ctx,
                               gpu_ctx,
                               transition.decode_step,
-                              service_segments);
+                              service_segments,
+                              post_parent_launch);
                 if (!parent_submission_ok)
                 {
                     LOG_ERROR(

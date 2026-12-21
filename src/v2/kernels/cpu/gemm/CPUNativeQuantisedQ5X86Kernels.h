@@ -151,7 +151,7 @@ namespace llaminar2::cpu::native_quantised::q5
      * registers: AVX-512 has 32 vector registers, AVX2 only 16.
      */
     template <int Lanes, std::size_t Rows>
-    inline constexpr int kStripsPerPass = Lanes == 16 ? (Rows == 1 ? 4 : Rows == 2 ? 2 : 1) : 1;
+    inline constexpr int kStripsPerPass = Lanes == 16 ? (Rows <= 4 ? 4 : Rows <= 6 ? 2 : 1) : 1;
 
     /**
      * @brief Expand one compile-time K group of an eight-column strip.
@@ -250,16 +250,17 @@ namespace llaminar2::cpu::native_quantised::q5
      * stride prefetchers track it) and the activation scale and Q5_0 sum
      * are computed once per row and block instead of once per strip.
      */
-    template <int Lanes, bool Asymmetric, bool SumPairs, CPUProjectionNumericalPolicy Policy, std::size_t Rows>
+    template <int Lanes, bool Asymmetric, bool SumPairs, CPUProjectionNumericalPolicy Policy, std::size_t Rows,
+              bool SingleSubchunk = false>
     inline void projectRange(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
-        int chunk, int first, int last, bool accumulate)
+        int chunk, int first, int last, bool accumulate, int subchunk = 0)
     {
         static_assert(!SumPairs || Rows % 2 == 0);
         using Ops = multi_scale::SIMD<Lanes>;
         using I = typename Ops::I;
         using F = typename Ops::F;
-        constexpr int strips = kStripsPerPass<Lanes, Rows>;
+        constexpr int strips = SingleSubchunk ? 1 : kStripsPerPass<Lanes, Rows>;
         constexpr auto codebook = Asymmetric ? native_quantised_formats::Q5_1.codebook_id
                                              : native_quantised_formats::Q5_0.codebook_id;
         // The leaf is bound to Q5NativeSingleScale: one fixed per-block unit
@@ -269,19 +270,78 @@ namespace llaminar2::cpu::native_quantised::q5
         constexpr std::size_t stride =
             preparedInterleavedBlockStride(CPUNativeQuantisedEncoding::Q5NativeSingleScale, Asymmetric, codebook);
         const std::uint8_t *const chunk_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
-        for (int pass = 0; pass < 64; pass += Lanes * strips)
+        const int pass_begin = SingleSubchunk ? (subchunk * Lanes) : 0;
+        const int pass_end = SingleSubchunk ? ((subchunk + 1) * Lanes) : 64;
+        for (int pass = pass_begin; pass < pass_end; pass += Lanes * strips)
         {
             F partial[Rows][strips]{};
             // Fully unrolled: a runtime row index would keep the array in memory.
             if (accumulate)
-#pragma GCC unroll 4
+#pragma GCC unroll 12
                 for (std::size_t row = 0; row < Rows; ++row)
 #pragma GCC unroll 8
                     for (int strip = 0; strip < strips; ++strip)
-                        partial[row][strip] = multi_scale::load<F>(output[row] + pass + strip * Lanes);
+                        partial[row][strip] = multi_scale::load<F>(
+                            output[row] + (SingleSubchunk ? 0 : (pass + strip * Lanes)));
             const std::uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * stride;
             for (int kb = first; kb < last; ++kb, unit += stride)
             {
+                const auto *d = reinterpret_cast<const std::uint16_t *>(unit + Q5NativePayload::bytes) + pass;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                if constexpr (Lanes == 16)
+                {
+                    float a_scales[Rows];
+                    [[maybe_unused]] int centers[Rows];
+#pragma GCC unroll 12
+                    for (std::size_t row = 0; row < Rows; ++row)
+                    {
+                        const Q8_1Block &a = input[row][kb];
+                        a_scales[row] = nativeQuantisedFP16ScaleToFP32(a.d);
+                        if constexpr (!Asymmetric)
+                            centers[row] = 16 * sumQ8(a.qs);
+                    }
+#pragma GCC unroll 4
+                    for (int strip = 0; strip < strips; ++strip)
+                    {
+                        const int column = pass + strip * 16;
+                        const __m512i fifth_vec =
+                            multi_scale::load<__m512i>(unit + Q5NativePayload::fifthOffset(0, column));
+                        I dots[Rows]{};
+                        const auto group = [&]<int G>() {
+                            const auto [low, high] = decodeGroup16<G>(unit, column, fifth_vec);
+#pragma GCC unroll 12
+                            for (std::size_t row = 0; row < Rows; ++row)
+                            {
+                                dots[row] = dot<16>(dots[row], std::bit_cast<I>(low), input[row][kb], G);
+                                dots[row] = dot<16>(dots[row], std::bit_cast<I>(high), input[row][kb], G + 4);
+                            }
+                        };
+                        group.template operator()<0>();
+                        group.template operator()<1>();
+                        group.template operator()<2>();
+                        group.template operator()<3>();
+                        const auto *scale_words = d + strip * 16;
+                        const __m512 scale = _mm512_cvtph_ps(multi_scale::load<__m256i>(scale_words));
+                        [[maybe_unused]] __m512 min_val{};
+                        if constexpr (Asymmetric)
+                            min_val = _mm512_cvtph_ps(multi_scale::load<__m256i>(scale_words + 64));
+#pragma GCC unroll 12
+                        for (std::size_t row = 0; row < Rows; ++row)
+                        {
+                            if constexpr (Asymmetric)
+                                partial[row][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                    std::bit_cast<__m512>(partial[row][strip]), std::bit_cast<__m512i>(dots[row]),
+                                    scale, input[row][kb].sum_qs, min_val, a_scales[row], Policy));
+                            else
+                                partial[row][strip] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
+                                    std::bit_cast<__m512>(partial[row][strip]),
+                                    std::bit_cast<__m512i>(dots[row] - centers[row]), scale, a_scales[row], Policy));
+                        }
+                    }
+                }
+                else
+#endif
+                {
                 I dots[Rows][strips]{};
                 if constexpr (Lanes == 8)
                 {
@@ -331,48 +391,19 @@ namespace llaminar2::cpu::native_quantised::q5
                     pair.template operator()<0>();
                     pair.template operator()<2>();
                 }
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-                else
                 {
-                    const auto group = [&]<int G>() {
+#pragma GCC unroll 4
+                    for (std::size_t row = 0; row < Rows; ++row)
+                    {
+                        const Q8_1Block &a = input[row][kb];
+                        const float a_scale = nativeQuantisedFP16ScaleToFP32(a.d);
+                        [[maybe_unused]] int center = 0;
+                        if constexpr (!Asymmetric)
+                            center = 16 * sumQ8(a.qs);
 #pragma GCC unroll 8
                         for (int strip = 0; strip < strips; ++strip)
                         {
-                            const int column = pass + strip * Lanes;
-                            const auto fifth = multi_scale::load<__m512i>(unit + Q5NativePayload::fifthOffset(0, column));
-                            const auto [low, high] = decodeGroup16<G>(unit, column, fifth);
-#pragma GCC unroll 4
-                            for (std::size_t row = 0; row < Rows; ++row)
-                            {
-                                dots[row][strip] = dot<Lanes>(dots[row][strip], std::bit_cast<I>(low), input[row][kb], G);
-                                dots[row][strip] = dot<Lanes>(dots[row][strip], std::bit_cast<I>(high), input[row][kb], G + 4);
-                            }
-                        }
-                    };
-                    group.template operator()<0>();
-                    group.template operator()<1>();
-                    group.template operator()<2>();
-                    group.template operator()<3>();
-                }
-#endif
-                // Inline FP16 d (and Q5_1 m) planes follow the payload.
-                const auto *d = reinterpret_cast<const std::uint16_t *>(unit + Q5NativePayload::bytes) + pass;
-#pragma GCC unroll 4
-                for (std::size_t row = 0; row < Rows; ++row)
-                {
-                    const Q8_1Block &a = input[row][kb];
-                    const float a_scale = nativeQuantisedFP16ScaleToFP32(a.d);
-                    // Q5_0 centering: subtract sixteen times the exact signed
-                    // activation sum from the unsigned-weight dot, in INT32.
-                    [[maybe_unused]] int center = 0;
-                    if constexpr (!Asymmetric)
-                        center = 16 * sumQ8(a.qs);
-#pragma GCC unroll 8
-                    for (int strip = 0; strip < strips; ++strip)
-                    {
-                        const auto *scale_words = d + strip * Lanes;
-                        if constexpr (Lanes == 8)
-                        {
+                            const auto *scale_words = d + strip * Lanes;
                             const auto scale = _mm256_cvtph_ps(multi_scale::load<__m128i>(scale_words));
                             if constexpr (Asymmetric)
                                 partial[row][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX2(
@@ -383,30 +414,17 @@ namespace llaminar2::cpu::native_quantised::q5
                                     std::bit_cast<__m256>(partial[row][strip]),
                                     std::bit_cast<__m256i>(dots[row][strip] - center), scale, a_scale, Policy));
                         }
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-                        else
-                        {
-                            const auto scale = _mm512_cvtph_ps(multi_scale::load<__m256i>(scale_words));
-                            if constexpr (Asymmetric)
-                                partial[row][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
-                                    std::bit_cast<__m512>(partial[row][strip]), std::bit_cast<__m512i>(dots[row][strip]), scale,
-                                    a.sum_qs, _mm512_cvtph_ps(multi_scale::load<__m256i>(scale_words + 64)), a_scale, Policy));
-                            else
-                                partial[row][strip] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
-                                    std::bit_cast<__m512>(partial[row][strip]),
-                                    std::bit_cast<__m512i>(dots[row][strip] - center), scale, a_scale, Policy));
-                        }
-#endif
                     }
+                }
                 }
             }
 #pragma GCC unroll 8
             for (int strip = 0; strip < strips; ++strip)
             {
-                const int column = pass + strip * Lanes;
+                const int column = SingleSubchunk ? 0 : (pass + strip * Lanes);
                 if constexpr (SumPairs)
                 {
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                     for (std::size_t row = 0; row < Rows; row += 2)
                     {
                         const F sum = partial[row][strip] + partial[row + 1][strip];
@@ -414,7 +432,7 @@ namespace llaminar2::cpu::native_quantised::q5
                     }
                 }
                 else
-#pragma GCC unroll 4
+#pragma GCC unroll 12
                     for (std::size_t row = 0; row < Rows; ++row)
                         std::memcpy(output[row] + column, &partial[row][strip], sizeof(F));
             }
@@ -514,4 +532,32 @@ namespace llaminar2::cpu::native_quantised::q5
         return projectPolicy<Lanes, false, SumPairs, Policy::BackendNative>(packed, input, output, chunk, first, last,
             accumulate, tile_blocks);
     }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    /**
+     * @brief Single 16-column AVX-512 subchunk (`z_sub` in [0,3]) for fine-grained low-M Q5_0/Q5_1 decode.
+     * Writes 16 FP32 values to `output[row][0..15]` with 0-ULP identical arithmetic to dispatch<16>.
+     */
+    template <std::size_t Rows>
+    inline void dispatchSubchunk16(const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
+        int chunk, int z_sub, int first, int last, bool accumulate)
+    {
+        using Policy = CPUProjectionNumericalPolicy;
+        const bool aligned = packed.numerical_policy == Policy::GPUAlignedExpert;
+        if (packed.is_asymmetric)
+        {
+            if (aligned)
+                return projectRange<16, true, false, Policy::GPUAlignedExpert, Rows, true>(
+                    packed, input, output, chunk, first, last, accumulate, z_sub);
+            return projectRange<16, true, false, Policy::BackendNative, Rows, true>(
+                packed, input, output, chunk, first, last, accumulate, z_sub);
+        }
+        if (aligned)
+            return projectRange<16, false, false, Policy::GPUAlignedExpert, Rows, true>(
+                packed, input, output, chunk, first, last, accumulate, z_sub);
+        return projectRange<16, false, false, Policy::BackendNative, Rows, true>(
+            packed, input, output, chunk, first, last, accumulate, z_sub);
+    }
+#endif
 }

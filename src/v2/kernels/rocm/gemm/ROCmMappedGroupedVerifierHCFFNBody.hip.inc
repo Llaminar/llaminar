@@ -187,6 +187,244 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         out0 = r0; out1 = r1; out2 = r2; out3 = r3;
     }
 
+    /**
+     * @brief Exact 0-ULP 16-col/CTA (512B-coalesced/sub-warp) double-buffered SLC Q8_0 Gate+Up+SwiGLU.
+     *
+     * Maps 4 waves (256 threads) as 8 sub-warps of 32 lanes (`sw = wave*2 + (lane>>5)`), each owning
+     * 16 contiguous output columns (`c16 = (lane>>1)&15`) x 2 16B halves (`hp = lane&1`) = 512 contiguous
+     * bytes per K-block via SLC raw buffer loads with double-buffered prefetch and 1-cycle GFX906 DPP
+     * xor-1 reduction. Stores per-partition partials in `part_lds[cnt * 16 * 16]` and folds ascending
+     * `p = 0..parts-1` for 0-ULP bit-identity with `fastPartition<19>` + `fastFoldFourColumns`.
+     */
+    __device__ __forceinline__ void mgvQ8GateUpTile16(
+        const FastPhaseProjection &g_rec,
+        const FastPhaseProjection &u_rec,
+        unsigned col_tile,
+        unsigned N,
+        unsigned blocks_h,
+        unsigned cnt,
+        LdsPtr<const FastQ8Block48> q8_lds,
+        LdsPtr<float> part_lds,
+        float *__restrict__ out_base,
+        unsigned t0,
+        unsigned t1,
+        unsigned t2,
+        unsigned t3,
+        unsigned tid,
+        unsigned wave,
+        unsigned lane)
+    {
+        const unsigned sw = (wave << 1) | (lane >> 5);
+        const unsigned c16 = (lane >> 1) & 15u;
+        const unsigned hp = lane & 1u;
+        const unsigned col = col_tile + c16;
+        const unsigned u_cnt = waveUniform(cnt);
+        const unsigned u_blocks = waveUniform(blocks_h);
+        const unsigned u_N = waveUniform(N);
+        const unsigned out_r = tid >> 4;
+        const unsigned out_c = tid & 15u;
+        float g_folded = 0.0f;
+
+#pragma unroll 1
+        for (unsigned role = 0u; role < 2u; ++role)
+        {
+            const FastPhaseProjection &rec = (role == 0u) ? g_rec : u_rec;
+            const bool rdy = waveUniform(rec.ready);
+            const unsigned u_parts = waveUniform(rec.parts);
+            const unsigned u_width = waveUniform(rec.partition_blocks);
+            const std::uint8_t *pay = waveUniform(rec.payload);
+            const std::uint16_t *sc = waveUniform(rec.scales);
+            const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+
+#pragma unroll 1
+            for (unsigned p = sw; p < u_parts; p += 8u)
+            {
+                const unsigned bf = p * u_width;
+                const unsigned bl = (bf < u_blocks) ? min(u_blocks, bf + u_width) : bf;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                if (rdy && col < u_N && bf < bl)
+                {
+                    std::uint32_t elem = bf * u_N + col;
+                    int4 w_cur = full_hc_native::slcBufLoadInt4(pay_view, elem * 32u + hp * 16u);
+                    std::uint16_t s_cur = (hp == 0u) ? globalWeight<std::uint16_t>(sc + elem) : 0u;
+#pragma unroll 1
+                    for (unsigned b = bf; b < bl; ++b)
+                    {
+                        int4 w_nxt{};
+                        std::uint16_t s_nxt = 0u;
+                        if (b + 1u < bl)
+                        {
+                            const std::uint32_t next_elem = elem + u_N;
+                            w_nxt = full_hc_native::slcBufLoadInt4(pay_view, next_elem * 32u + hp * 16u);
+                            if (hp == 0u)
+                                s_nxt = globalWeight<std::uint16_t>(sc + next_elem);
+                            elem = next_elem;
+                        }
+                        const float ws = (hp == 0u) ? __half2float(__ushort_as_half(s_cur)) : 0.0f;
+                        auto consumeRow = [&](unsigned r_idx, float &acc_r) {
+                            const auto *qb = q8_lds + r_idx * u_blocks + b;
+                            const int4 aq = ldsLoadInt4(reinterpret_cast<LdsPtr<const RawInt4>>(qb->codes), hp);
+                            int d = 0;
+                            d = rocm_integer_contract::signedDot4(aq.x, w_cur.x, d);
+                            d = rocm_integer_contract::signedDot4(aq.y, w_cur.y, d);
+                            d = rocm_integer_contract::signedDot4(aq.z, w_cur.z, d);
+                            d = rocm_integer_contract::signedDot4(aq.w, w_cur.w, d);
+                            const int full = full_hc_native::prefixPairSumXor1(d);
+                            if (hp == 0u)
+                            {
+                                const float contrib = device_native_quantised_contract::singleScaleBlock(full, ws, qb->scale);
+                                acc_r = rocm_native_quantised_accumulate_rn(acc_r, contrib);
+                            }
+                        };
+                        consumeRow(0u, a0);
+                        if (u_cnt > 1u) consumeRow(1u, a1);
+                        if (u_cnt > 2u) consumeRow(2u, a2);
+                        if (u_cnt > 3u) consumeRow(3u, a3);
+                        w_cur = w_nxt;
+                        s_cur = s_nxt;
+                    }
+                }
+                if (hp == 0u)
+                {
+                    part_lds[(0u * 16u + p) * 16u + c16] = a0;
+                    if (u_cnt > 1u) part_lds[(1u * 16u + p) * 16u + c16] = a1;
+                    if (u_cnt > 2u) part_lds[(2u * 16u + p) * 16u + c16] = a2;
+                    if (u_cnt > 3u) part_lds[(3u * 16u + p) * 16u + c16] = a3;
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (out_r < u_cnt && (col_tile + out_c) < u_N)
+            {
+                float folded = (u_parts == 1u) ? part_lds[(out_r * 16u) * 16u + out_c] : 0.0f;
+                if (u_parts > 1u)
+                {
+#pragma unroll 1
+                    for (unsigned p = 0u; p < u_parts; ++p)
+                        folded = rocm_native_quantised_accumulate_rn(folded, part_lds[(out_r * 16u + p) * 16u + out_c]);
+                }
+                if (role == 0u)
+                {
+                    g_folded = folded;
+                }
+                else
+                {
+                    const unsigned task_id = (out_r == 0u) ? t0 : ((out_r == 1u) ? t1 : ((out_r == 2u) ? t2 : t3));
+                    asGlobal(out_base)[std::size_t(task_id) * u_N + col_tile + out_c] =
+                        decode_equivalent::swigluValue(g_folded, folded);
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP 128-col/CTA (1024B-coalesced/wave) double-buffered SLC Q8_0 multi-row Down.
+     *
+     * Each wave64 owns 32 contiguous output columns (`lane >> 1`) x 2 16B halves (`lane & 1`) = 1,024
+     * contiguous bytes per K-block via SLC raw buffer loads with double-buffered prefetch and 1-cycle
+     * DPP xor-1 combine. Bitwise identical to `mgvCoalescedMultiRow<19, true>`.
+     */
+    __device__ __forceinline__ void mgvQ8DownMultiRow128(
+        const FastPhaseProjection &rec,
+        unsigned col,
+        unsigned hp,
+        unsigned N,
+        unsigned blocks,
+        unsigned cnt,
+        LdsPtr<const FastQ8Block48> q8_base,
+        unsigned q8_stride_blocks,
+        float &out0,
+        float &out1,
+        float &out2,
+        float &out3)
+    {
+        const unsigned u_blocks = waveUniform(blocks);
+        const unsigned u_parts = waveUniform(rec.parts);
+        const unsigned u_width = waveUniform(rec.partition_blocks);
+        const unsigned u_cnt = waveUniform(cnt);
+        const unsigned u_stride = waveUniform(q8_stride_blocks);
+        const unsigned u_N = waveUniform(N);
+        const std::uint8_t *pay = waveUniform(rec.payload);
+        const std::uint16_t *sc = waveUniform(rec.scales);
+        const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        unsigned in_part = 0u;
+        unsigned done_parts = 0u;
+        if (u_blocks > 0u)
+        {
+            std::uint32_t elem = col;
+            int4 w_cur = full_hc_native::slcBufLoadInt4(pay_view, elem * 32u + hp * 16u);
+            std::uint16_t s_cur = (hp == 0u) ? globalWeight<std::uint16_t>(sc + elem) : 0u;
+#pragma unroll 1
+            for (unsigned b = 0u; b < u_blocks; ++b)
+            {
+                int4 w_nxt{};
+                std::uint16_t s_nxt = 0u;
+                if (b + 1u < u_blocks)
+                {
+                    const std::uint32_t next_elem = elem + u_N;
+                    w_nxt = full_hc_native::slcBufLoadInt4(pay_view, next_elem * 32u + hp * 16u);
+                    if (hp == 0u)
+                        s_nxt = globalWeight<std::uint16_t>(sc + next_elem);
+                    elem = next_elem;
+                }
+                const float ws = (hp == 0u) ? __half2float(__ushort_as_half(s_cur)) : 0.0f;
+                auto consumeRow = [&](unsigned r_idx, float &acc_r) {
+                    const auto *qb = q8_base + r_idx * u_stride + b;
+                    const int4 aq = ldsLoadInt4(reinterpret_cast<LdsPtr<const RawInt4>>(qb->codes), hp);
+                    int d = 0;
+                    d = rocm_integer_contract::signedDot4(aq.x, w_cur.x, d);
+                    d = rocm_integer_contract::signedDot4(aq.y, w_cur.y, d);
+                    d = rocm_integer_contract::signedDot4(aq.z, w_cur.z, d);
+                    d = rocm_integer_contract::signedDot4(aq.w, w_cur.w, d);
+                    const int full = full_hc_native::prefixPairSumXor1(d);
+                    if (hp == 0u)
+                    {
+                        const float contrib = device_native_quantised_contract::singleScaleBlock(full, ws, qb->scale);
+                        acc_r = rocm_native_quantised_accumulate_rn(acc_r, contrib);
+                    }
+                };
+                consumeRow(0u, p0);
+                if (u_cnt > 1u) consumeRow(1u, p1);
+                if (u_cnt > 2u) consumeRow(2u, p2);
+                if (u_cnt > 3u) consumeRow(3u, p3);
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+                ++in_part;
+                if (__builtin_expect(in_part == u_width || b + 1u == u_blocks, 1))
+                {
+                    if (hp == 0u)
+                    {
+                        const float v0 = device_fp32_contract::multiply(p0, 1.0f);
+                        r0 = (u_parts == 1u) ? v0 : rocm_native_quantised_accumulate_rn(r0, v0);
+                        if (u_cnt > 1u) { const float v1 = device_fp32_contract::multiply(p1, 1.0f); r1 = (u_parts == 1u) ? v1 : rocm_native_quantised_accumulate_rn(r1, v1); }
+                        if (u_cnt > 2u) { const float v2 = device_fp32_contract::multiply(p2, 1.0f); r2 = (u_parts == 1u) ? v2 : rocm_native_quantised_accumulate_rn(r2, v2); }
+                        if (u_cnt > 3u) { const float v3 = device_fp32_contract::multiply(p3, 1.0f); r3 = (u_parts == 1u) ? v3 : rocm_native_quantised_accumulate_rn(r3, v3); }
+                    }
+                    p0 = 0.0f; p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+                    in_part = 0u;
+                    ++done_parts;
+                }
+            }
+        }
+        if (__builtin_expect(hp == 0u && done_parts < u_parts, 0))
+        {
+#pragma unroll 1
+            while (done_parts < u_parts)
+            {
+                const float z = device_fp32_contract::multiply(0.0f, 1.0f);
+                r0 = (u_parts == 1u) ? z : rocm_native_quantised_accumulate_rn(r0, z);
+                if (u_cnt > 1u) r1 = (u_parts == 1u) ? z : rocm_native_quantised_accumulate_rn(r1, z);
+                if (u_cnt > 2u) r2 = (u_parts == 1u) ? z : rocm_native_quantised_accumulate_rn(r2, z);
+                if (u_cnt > 3u) r3 = (u_parts == 1u) ? z : rocm_native_quantised_accumulate_rn(r3, z);
+                ++done_parts;
+            }
+        }
+        out0 = r0; out1 = r1; out2 = r2; out3 = r3;
+    }
+
     /** @brief Exact 8-partition FP32 router dot matching canonical K_PART=8 reduction order. */
     __device__ __forceinline__ float mgvRouterFP32_128(
         const float *hidden_row,
@@ -669,16 +907,91 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             else if (rwt == MappedGroupedRouterWeightType::FP32)
             {
                 const auto *w_all = reinterpret_cast<const float *>(waveUniform(inv.router_weights));
-                const unsigned total_tasks = live * E;
-#pragma unroll 1
-                for (unsigned task = bid * 4u + wave; task < total_tasks; task += gdim * 4u)
+                const unsigned part_q4 = H >> 5;
+                const std::size_t h_lds_bytes = std::size_t(H) * sizeof(float);
+                const std::size_t w_lds_bytes = 4u * 72u * sizeof(float4);
+                const bool can_fast_fp32 =
+                    ((H & 31u) == 0u) && (part_q4 > 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(w_all) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(inv.hc.mixed_out) & 15u) == 0u) &&
+                    (waveUniform(inv.dynamic_lds_bytes) >= h_lds_bytes + w_lds_bytes);
+                if (__builtin_expect(can_fast_fp32, 1))
                 {
-                    const unsigned row = task / E;
-                    const unsigned expert = task - row * E;
-                    const float val = mgvRouterFP32_128(
-                        inv.hc.mixed_out + std::size_t(row) * H,
-                        w_all + std::size_t(expert) * H, H, lane);
-                    if (lane == 0u) asGlobal(router_logits_buf)[task] = val;
+                    auto h_lds4 = asLds<RawFloat4>(dynamic_storage);
+                    auto h_lds4_ro = asLds<const RawFloat4>(dynamic_storage);
+                    auto my_w = asLds<RawFloat4>(dynamic_storage + h_lds_bytes) + wave * 72u;
+                    auto my_w_ro = asLds<const RawFloat4>(dynamic_storage + h_lds_bytes) + wave * 72u;
+                    const auto router_rows = NativeLayoutDownGeometry::rows(E, bid, gdim);
+                    const unsigned nl = waveUniform(router_rows.end - router_rows.begin);
+                    const unsigned wp = lane >> 3;
+                    const unsigned wc = lane & 7u;
+                    const unsigned w_wr = wp * 9u + wc;
+                    const unsigned w_rd = lane * 9u;
+                    const unsigned hb_i = lane * part_q4;
+                    const unsigned h_q4 = H >> 2;
+                    if (nl > 0u)
+                    {
+#pragma unroll 1
+                        for (unsigned row = 0u; row < live; ++row)
+                        {
+                            const float4 *src_h4 = reinterpret_cast<const float4 *>(inv.hc.mixed_out + std::size_t(row) * H);
+                            for (unsigned q = tid; q < h_q4; q += 256u)
+                                ldsStoreFloat4(h_lds4, q, globalWeight<float4>(src_h4 + q));
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            float *row_logits = router_logits_buf + std::size_t(row) * E;
+#pragma unroll 1
+                            for (unsigned task = wave; task < nl; task += 4u)
+                            {
+                                const unsigned expert = router_rows.begin + task;
+                                const float4 *w4 = reinterpret_cast<const float4 *>(w_all + std::size_t(expert) * H);
+                                float acc = 0.0f;
+#pragma unroll 1
+                                for (unsigned j0 = 0u; j0 < part_q4; j0 += 8u)
+                                {
+                                    const unsigned rem = min(8u, part_q4 - j0);
+                                    float4 wv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    if (wc < rem)
+                                        wv = globalWeight<float4>(w4 + wp * part_q4 + j0 + wc);
+                                    ldsStoreFloat4(my_w, w_wr, wv);
+                                    __builtin_amdgcn_wave_barrier();
+                                    if (lane < 8u)
+                                    {
+#pragma unroll
+                                        for (unsigned k = 0u; k < 8u; ++k)
+                                        {
+                                            if (k < rem)
+                                            {
+                                                const float4 ww = ldsLoadFloat4(my_w_ro, w_rd + k);
+                                                const float4 xv = ldsLoadFloat4(h_lds4_ro, hb_i + j0 + k);
+                                                acc = fmaf(xv.x, ww.x, acc);
+                                                acc = fmaf(xv.y, ww.y, acc);
+                                                acc = fmaf(xv.z, ww.z, acc);
+                                                acc = fmaf(xv.w, ww.w, acc);
+                                            }
+                                        }
+                                    }
+                                    __builtin_amdgcn_wave_barrier();
+                                }
+                                const float val = router_native::router_fp16_reduce_kparts8(acc);
+                                if (lane == 0u) asGlobal(row_logits)[expert] = val;
+                            }
+                            if (row + 1u < live) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        }
+                    }
+                }
+                else
+                {
+                    const unsigned total_tasks = live * E;
+#pragma unroll 1
+                    for (unsigned task = bid * 4u + wave; task < total_tasks; task += gdim * 4u)
+                    {
+                        const unsigned row = task / E;
+                        const unsigned expert = task - row * E;
+                        const float val = mgvRouterFP32_128(
+                            inv.hc.mixed_out + std::size_t(row) * H,
+                            w_all + std::size_t(expert) * H, H, lane);
+                        if (lane == 0u) asGlobal(router_logits_buf)[task] = val;
+                    }
                 }
             }
             else
@@ -760,17 +1073,191 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         }
         grouped_verifier::gridBarrier(hc_sc.bar, gdim, barrier_phase);
 
-        // Inline zero-node early CPU dispatch ticket publication (wakes CPU BEFORE Phase 4!).
-        if (inv.ticket_publish.valid())
+        // Inline zero-node early CPU dispatch ticket + remote mapped dispatch pack batch.
+        // When BOTH are present (e.g. ROCm+2xCPU colocated+remote), fuse metadata/hidden copies
+        // into one combined fence+barrier so Rank 0 and Rank 1 wake simultaneously with 1 fewer
+        // system fence and 1 fewer gridBarrier per layer!
+        const bool has_ticket_pub = inv.ticket_publish.valid();
+        const bool has_batch_lanes =
+            (inv.dispatch_batch_lanes != nullptr && inv.dispatch_batch_lane_count > 0u);
+        if (has_ticket_pub && has_batch_lanes)
+        {
+            namespace pkt = llaminar2::moe_activation_packet_device;
+            const auto &targs = inv.ticket_publish;
+            const int clamped_rows =
+                static_cast<int>(live) > targs.bucket_rows ? targs.bucket_rows : static_cast<int>(live);
+            const std::size_t route_elems =
+                static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(targs.top_k);
+            const std::size_t hidden_elems =
+                static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(targs.d_model);
+            const std::size_t global_tid = static_cast<std::size_t>(bid) * 256u + tid;
+            const std::size_t global_stride = static_cast<std::size_t>(gdim) * 256u;
+
+            // Step 1: Ticket header + routes + hidden AND dispatch_batch D0 metadata in parallel!
+            if (bid == 0u && tid == 0u)
+            {
+                if (targs.logical_row_count_dst)
+                {
+                    *targs.logical_row_count_dst = targs.logical_row_count_src
+                                                       ? *targs.logical_row_count_src
+                                                       : static_cast<std::int32_t>(clamped_rows);
+                }
+                if (targs.residency_epoch_dst && targs.residency_epoch_src)
+                    *targs.residency_epoch_dst = *targs.residency_epoch_src;
+            }
+            for (std::size_t i = global_tid; i < route_elems; i += global_stride)
+            {
+                targs.routing_indices_dst[i] = targs.routing_indices_src[i];
+                targs.routing_weights_dst[i] = targs.routing_weights_src[i];
+            }
+            const bool t_vec4_ok =
+                ((targs.d_model & 3) == 0) &&
+                (((reinterpret_cast<std::uintptr_t>(targs.hidden_rows_src) |
+                   reinterpret_cast<std::uintptr_t>(targs.hidden_rows_dst)) & 15u) == 0u);
+            if (t_vec4_ok)
+            {
+                const std::size_t vecs = hidden_elems >> 2u;
+                const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(targs.hidden_rows_src);
+                auto *__restrict__ dst4 = reinterpret_cast<float4 *>(targs.hidden_rows_dst);
+                for (std::size_t v = global_tid; v < vecs; v += global_stride)
+                    dst4[v] = src4[v];
+            }
+            else
+            {
+                for (std::size_t i = global_tid; i < hidden_elems; i += global_stride)
+                    targs.hidden_rows_dst[i] = targs.hidden_rows_src[i];
+            }
+
+            const auto *lanes = inv.dispatch_batch_lanes;
+            const std::uint32_t lane_count = inv.dispatch_batch_lane_count;
+            for (std::uint32_t lane_idx = bid; lane_idx < lane_count; lane_idx += gdim)
+            {
+                const auto &dl = lanes[lane_idx];
+                if (tid == 0u)
+                {
+                    if (dl.wait_stage0_admission)
+                        pkt::waitSystemAcquire64(dl.stage0_admission_wait);
+                    pkt::packDispatchMetadata(dl.pack);
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+            grouped_verifier::gridBarrier(hc_sc.bar, gdim, barrier_phase);
+
+            // Step 2: Cooperative hidden row copies for dispatch_batch lanes.
+            for (std::uint32_t lane_idx = 0u; lane_idx < lane_count; ++lane_idx)
+            {
+                const auto &pack = lanes[lane_idx].pack;
+                const std::size_t width = static_cast<std::size_t>(pack.packet.d_model);
+                if (pack.hidden_payload_layout == MoEOverlayActivationHiddenPayloadLayout::CompactRows)
+                {
+                    const std::uint32_t max_rows = static_cast<std::uint32_t>(pack.physical_rows);
+                    for (std::uint32_t cr = bid; cr < max_rows; cr += gdim)
+                    {
+                        if (tid == 0u)
+                        {
+                            shared.phase.dispatch.flag = 0u;
+                            shared.phase.dispatch.src_row = 0;
+                            shared.phase.dispatch.use_q8 = 0u;
+                            if (pack.grant->state == pkt::raw(MoEOverlayActivationEndpointState::Active) &&
+                                cr < pack.grant->live_rows)
+                            {
+                                shared.phase.dispatch.src_row = pack.grant->live_rows == 1u
+                                    ? pack.grant->single_row_id
+                                    : pkt::loadPeerPublished(pack.packet.row_ids + cr);
+                                shared.phase.dispatch.use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                    pack.prefill_wire_policy, pack.grant->graph_role, pack.physical_rows) ? 1u : 0u;
+                                shared.phase.dispatch.flag = 1u;
+                            }
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        if (shared.phase.dispatch.flag != 0u)
+                        {
+                            const float *src = pack.hidden_rows_fp32 +
+                                static_cast<std::size_t>(shared.phase.dispatch.src_row) * width;
+                            float *dst = pack.packet.hidden_rows_fp32 + static_cast<std::size_t>(cr) * width;
+                            mgvCopyDispatchHiddenRow(
+                                src, dst, width, shared.phase.dispatch.use_q8 != 0u,
+                                shared.phase.dispatch.q8_scratch, nullptr);
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                }
+                else if (pack.shared_row_writer)
+                {
+                    for (std::uint32_t row = bid; row < cap; row += gdim)
+                    {
+                        if (tid == 0u)
+                        {
+                            shared.phase.dispatch.flag = 0u;
+                            shared.phase.dispatch.use_q8 = 0u;
+                            const std::int32_t active =
+                                pack.active_row_count_device ? *pack.active_row_count_device : pack.physical_rows;
+                            if (pack.grant->state == pkt::raw(MoEOverlayActivationEndpointState::Active) &&
+                                static_cast<std::int32_t>(row) < active)
+                            {
+                                const auto bank_idx = static_cast<std::uint32_t>(pack.placement.ticket->selector & 1u);
+                                const auto *routes = pkt::selectPlacementBank(pack.placement, bank_idx).route_participants;
+                                if (selectMoEOverlaySharedRow(
+                                        pack, routes, pack.grant->placement_epoch, static_cast<std::int32_t>(row)) ==
+                                    MoEOverlaySharedRowDecision::Needed)
+                                {
+                                    shared.phase.dispatch.flag = 1u;
+                                    shared.phase.dispatch.use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                        pack.prefill_wire_policy, pack.grant->graph_role, pack.physical_rows) ? 1u : 0u;
+                                }
+                            }
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        if (shared.phase.dispatch.flag != 0u)
+                        {
+                            const std::size_t base = static_cast<std::size_t>(row) * width;
+                            std::size_t wire_bytes = 0u;
+                            mgvCopyDispatchHiddenRow(
+                                pack.hidden_rows_fp32 + base,
+                                pack.packet.hidden_rows_fp32 + base,
+                                width,
+                                shared.phase.dispatch.use_q8 != 0u,
+                                shared.phase.dispatch.q8_scratch,
+                                &wire_bytes);
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            if (tid == 0u)
+                            {
+                                atomicAdd(
+                                    reinterpret_cast<unsigned long long *>(&pack.grant->published_shared_hidden_bytes),
+                                    static_cast<unsigned long long>(wire_bytes));
+                            }
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                }
+            }
+
+            // Step 3: ONE combined system fence + gridBarrier, then wake BOTH Rank 0 & Rank 1!
+            __threadfence_system();
+            grouped_verifier::gridBarrier(hc_sc.bar, gdim, barrier_phase);
+            if (bid == 0u)
+            {
+                __threadfence_system();
+                if (tid == 0u)
+                {
+                    __hip_atomic_store(
+                        targs.publication_signal_dst,
+                        std::uint64_t{1u},
+                        __ATOMIC_RELEASE,
+                        __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                for (std::uint32_t lane_idx = tid; lane_idx < lane_count; lane_idx += 256u)
+                    pkt::storeSystemRelease64(lanes[lane_idx].publish);
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+        else if (has_ticket_pub)
         {
             mapped_overlay_device::cooperativePublishMappedDispatchTicket(
                 inv.ticket_publish, static_cast<int>(live),
                 [&]() { grouped_verifier::gridBarrier(hc_sc.bar, gdim, barrier_phase); });
         }
-
-        // Inline zero-node early ROCm -> CUDA mapped dispatch pack batch (wakes CUDA followers
-        // BEFORE Phase 4 Shared/Routed FFN, overlapping 100% of follower execution with ROCm FFN!).
-        if (inv.dispatch_batch_lanes != nullptr && inv.dispatch_batch_lane_count > 0u)
+        else if (has_batch_lanes)
         {
             namespace pkt = llaminar2::moe_activation_packet_device;
             const auto *lanes = inv.dispatch_batch_lanes;
@@ -1004,6 +1491,108 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                 const unsigned sh_groups = (live + max_q8_rows - 1u) / max_q8_rows;
                 const unsigned tiles_per_grp = (S + 127u) >> 7;
                 const unsigned total_sh_tiles = sh_groups * tiles_per_grp;
+                const bool use_sh_q8_tile16 =
+                    (SharedCB == 19u) && ((S & 15u) == 0u) &&
+                    waveUniform(s_g_rec.parts <= 16u && s_u_rec.parts <= 16u) &&
+                    (dyn_bytes >= max_q8_rows * q8_row_bytes + max_q8_rows * 1024u);
+                const bool use_sh_splitk =
+                    (SharedCB != 19u) &&
+                    (live <= 4u) && (total_sh_tiles < (gdim >> 1)) &&
+                    waveUniform(s_g_rec.parts <= 16u && s_u_rec.parts <= 16u);
+                if constexpr (SharedCB == 19u)
+                {
+                    if (use_sh_q8_tile16)
+                    {
+                        const unsigned q8_tiles_per_grp = S >> 4;
+                        const unsigned total_q8_sh = sh_groups * q8_tiles_per_grp;
+                        auto part_lds = asLds<float>(dynamic_storage + (dyn_bytes - max_q8_rows * 1024u));
+                        int loaded_sh_grp = -1;
+#pragma unroll 1
+                        for (unsigned tile_idx = bid; tile_idx < total_q8_sh; tile_idx += gdim)
+                        {
+                            const unsigned grp = tile_idx / q8_tiles_per_grp;
+                            const unsigned col_tile = (tile_idx - grp * q8_tiles_per_grp) << 4;
+                            const unsigned r_base = grp * max_q8_rows;
+                            const unsigned cnt = min(max_q8_rows, live - r_base);
+                            if (loaded_sh_grp != static_cast<int>(grp))
+                            {
+                                if (loaded_sh_grp != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                                for (unsigned ri = 0u; ri < cnt; ++ri)
+                                    mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, r_base + ri, H, tid, q8_lds + ri * blocks_h);
+                                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                                loaded_sh_grp = static_cast<int>(grp);
+                            }
+                            mgvQ8GateUpTile16(
+                                s_g_rec, s_u_rec, col_tile, S, blocks_h, cnt,
+                                q8_lds, part_lds, shared_gate_partials,
+                                r_base, r_base + 1u, r_base + 2u, r_base + 3u,
+                                tid, wave, lane);
+                        }
+                    }
+                }
+                if (use_sh_q8_tile16)
+                {
+                    // Handled by 16-col 512B-coalesced double-buffered SLC Q8_0 fast path above.
+                }
+                else
+                {
+                    bool handled_sh_splitk = false;
+                    if constexpr (SharedCB != 19u)
+                    {
+                        if (use_sh_splitk)
+                        {
+                            handled_sh_splitk = true;
+                    // Small-M / TP-sharded Split-K fast path: 8 cols/CTA (Waves 0..1 Gate 4 cols x 16 K-parts,
+                    // Waves 2..3 Up 4 cols x 16 K-parts), 0-ULP bit-identical to mgvCoalescedMultiRow!
+                    const unsigned sk_tiles_per_row = (S + 7u) >> 3;
+                    const unsigned total_sk_tiles = live * sk_tiles_per_row;
+                    const unsigned row_in_wave = lane & 3u;
+                    const unsigned part = lane >> 2;
+                    const bool is_up = (wave >= 2u);
+                    const unsigned local_wave = is_up ? (wave - 2u) : wave;
+                    const FastPhaseProjection &rec = is_up ? s_u_rec : s_g_rec;
+                    const unsigned parts = waveUniform(rec.parts);
+                    const unsigned width = waveUniform(rec.partition_blocks);
+                    int loaded_sh_row = -1;
+#pragma unroll 1
+                    for (unsigned tile_idx = bid; tile_idx < total_sk_tiles; tile_idx += gdim)
+                    {
+                        const unsigned row = tile_idx / sk_tiles_per_row;
+                        const unsigned col_tile = (tile_idx - row * sk_tiles_per_row) * 8u;
+                        if (loaded_sh_row != static_cast<int>(row))
+                        {
+                            if (loaded_sh_row != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, row, H, tid, q8_lds);
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            loaded_sh_row = static_cast<int>(row);
+                        }
+                        const unsigned col = col_tile + local_wave * 4u + row_in_wave;
+                        float partial = 0.0f;
+                        if (col < S && waveUniform(rec.ready) && part < parts)
+                        {
+                            const unsigned bf = part * width;
+                            const unsigned bl = (bf < blocks_h) ? min(blocks_h, bf + width) : bf;
+                            partial = fastPartition<SharedCB>(
+                                decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                                waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                                col, S, bf, bl, q8_lds);
+                        }
+                        const float folded = fastFoldFourColumns(partial, parts, lane);
+                        if (is_up && lane < 4u && (col_tile + local_wave * 4u + lane) < S)
+                            up_stage[local_wave * 4u + lane] = folded;
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        if (!is_up && lane < 4u && (col_tile + local_wave * 4u + lane) < S)
+                        {
+                            const unsigned out_c = col_tile + local_wave * 4u + lane;
+                            asGlobal(shared_gate_partials)[std::size_t(row) * S + out_c] =
+                                decode_equivalent::swigluValue(folded, up_stage[local_wave * 4u + lane]);
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                        }
+                    }
+                    if (!handled_sh_splitk)
+                {
                 const unsigned sh_chunk = (total_sh_tiles + gdim - 1u) / gdim;
                 const unsigned sh_begin = bid * sh_chunk;
                 const unsigned sh_end = min(total_sh_tiles, sh_begin + sh_chunk);
@@ -1058,6 +1647,8 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                                 decode_equivalent::swigluValue(v3, up_stage[384u + local_col]);
                     }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                }
+                }
                 }
             }
             else
@@ -1140,6 +1731,213 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             {
                 const unsigned tiles_per_grp = (F + 127u) >> 7;
                 const unsigned total_rt_tiles = group_count * tiles_per_grp;
+                const bool use_rt_q8_tile16 =
+                    (GateCB == 19u && UpCB == 19u) && ((F & 15u) == 0u) &&
+                    waveUniform(inv.routed_gate_policy.maximum <= 16u) &&
+                    (dyn_bytes >= max_rt_group_c * q8_row_bytes + max_rt_group_c * 1024u);
+                const bool use_rt_splitk =
+                    !use_rt_q8_tile16 &&
+                    (live <= 4u) && (total_rt_tiles < gdim) &&
+                    waveUniform(inv.routed_gate_policy.maximum <= 16u);
+                if constexpr (GateCB == 19u && UpCB == 19u)
+                {
+                    if (use_rt_q8_tile16)
+                    {
+                        const unsigned q8_tiles_per_grp = F >> 4;
+                        const unsigned total_q8_rt = group_count * q8_tiles_per_grp;
+                        // Offset Routed start past Shared Q8_0 tiles so Shared + Routed run simultaneously!
+                        const unsigned sh_groups_off = (live + max_q8_rows - 1u) / max_q8_rows;
+                        const unsigned sh_off = (SharedCB == 19u && ((S & 15u) == 0u))
+                            ? ((sh_groups_off * (S >> 4)) % gdim)
+                            : ((live * ((S + 7u) >> 3)) % gdim);
+                        const unsigned rt_bid = (bid >= sh_off) ? (bid - sh_off) : (bid + gdim - sh_off);
+                        auto part_lds = asLds<float>(dynamic_storage + (dyn_bytes - max_rt_group_c * 1024u));
+                        int loaded_rt_grp = -1;
+#pragma unroll 1
+                        for (unsigned tile_idx = rt_bid; tile_idx < total_q8_rt; tile_idx += gdim)
+                        {
+                            const unsigned grp = tile_idx / q8_tiles_per_grp;
+                            const unsigned col_tile = (tile_idx - grp * q8_tiles_per_grp) << 4;
+                            const unsigned g_start = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_start[grp]));
+                            const unsigned cnt = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_len[grp]));
+                            const unsigned t0 = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start]));
+                            const unsigned t1 = (cnt > 1u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 1u])) : t0;
+                            const unsigned t2 = (cnt > 2u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 2u])) : t0;
+                            const unsigned t3 = (cnt > 3u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 3u])) : t0;
+                            const int expert = waveUniform(shared.phase.tasks.local_expert[t0]);
+                            if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
+                                __builtin_trap();
+                            if (loaded_rt_grp != static_cast<int>(grp))
+                            {
+                                if (loaded_rt_grp != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                                const unsigned r0 = waveUniform(static_cast<unsigned>(shared.phase.tasks.local_row_slot[t0]) >> 8u);
+                                mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, r0, H, tid, q8_lds);
+                                if (cnt > 1u)
+                                {
+                                    const unsigned r1 = waveUniform(static_cast<unsigned>(shared.phase.tasks.local_row_slot[t1]) >> 8u);
+                                    mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, r1, H, tid, q8_lds + blocks_h);
+                                }
+                                if (cnt > 2u)
+                                {
+                                    const unsigned r2 = waveUniform(static_cast<unsigned>(shared.phase.tasks.local_row_slot[t2]) >> 8u);
+                                    mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, r2, H, tid, q8_lds + 2u * blocks_h);
+                                }
+                                if (cnt > 3u)
+                                {
+                                    const unsigned r3 = waveUniform(static_cast<unsigned>(shared.phase.tasks.local_row_slot[t3]) >> 8u);
+                                    mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, r3, H, tid, q8_lds + 3u * blocks_h);
+                                }
+                                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                                loaded_rt_grp = static_cast<int>(grp);
+                            }
+                            const FastGateUpDescPair pair = mgvMakeGateUpDescPair<GateCB, AllowExpanded, UpCB>(
+                                experts_table, local_mask, static_cast<unsigned>(expert),
+                                inv.routed_gate_policy.maximum, inv.execution.routed_gate, H,
+                                inv.intermediate_shard_runtime);
+                            if (__builtin_expect(!pair.local_native || (!pair.gate.ready && !pair.up.ready), 0))
+                            {
+                                if (tid < 16u && (col_tile + tid) < F)
+                                {
+                                    asGlobal(routed_gate_partials)[std::size_t(t0) * F + col_tile + tid] = 0.0f;
+                                    if (cnt > 1u) asGlobal(routed_gate_partials)[std::size_t(t1) * F + col_tile + tid] = 0.0f;
+                                    if (cnt > 2u) asGlobal(routed_gate_partials)[std::size_t(t2) * F + col_tile + tid] = 0.0f;
+                                    if (cnt > 3u) asGlobal(routed_gate_partials)[std::size_t(t3) * F + col_tile + tid] = 0.0f;
+                                }
+                                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                                continue;
+                            }
+                            const FastPhaseProjection &g_rec = pair.gate;
+                            const FastPhaseProjection &u_rec = pair.up;
+                            if constexpr (!AllowExpanded)
+                            {
+                                if (__builtin_expect(!g_rec.ready || !u_rec.ready ||
+                                                     g_rec.codebook != 19u || u_rec.codebook != 19u, 0))
+                                    __builtin_trap();
+                            }
+                            mgvQ8GateUpTile16(
+                                g_rec, u_rec, col_tile, F, blocks_h, cnt,
+                                q8_lds, part_lds, routed_gate_partials,
+                                t0, t1, t2, t3, tid, wave, lane);
+                        }
+                    }
+                }
+                if (use_rt_q8_tile16)
+                {
+                    // Handled by 16-col 512B-coalesced double-buffered SLC Q8_0 fast path above.
+                }
+                else
+                {
+                    bool handled_rt_splitk = false;
+                    if constexpr (!(GateCB == 19u && UpCB == 19u))
+                    {
+                        if (use_rt_splitk)
+                        {
+                            handled_rt_splitk = true;
+                    // Small-M / TP-sharded Split-K fast path: 8 cols/CTA (Waves 0..1 Gate 4 cols x 16 K-parts,
+                    // Waves 2..3 Up 4 cols x 16 K-parts) across all CTAs — fills all 54 CUs on TP=4 F=128!
+                    const unsigned sk_tiles_per_task = (F + 7u) >> 3;
+                    const unsigned total_sk_rt = local_count * sk_tiles_per_task;
+                    // Offset start block past Shared Split-K tiles so Shared + Routed balance cleanly across CTAs!
+                    const unsigned sh_off = (live * ((S + 7u) >> 3)) % gdim;
+                    const unsigned rt_bid = (bid >= sh_off) ? (bid - sh_off) : (bid + gdim - sh_off);
+                    const unsigned row_in_wave = lane & 3u;
+                    const unsigned part = lane >> 2;
+                    const bool is_up = (wave >= 2u);
+                    const unsigned local_wave = is_up ? (wave - 2u) : wave;
+                    int loaded_rt_row = -1;
+#pragma unroll 1
+                    for (unsigned tile_idx = rt_bid; tile_idx < total_sk_rt; tile_idx += gdim)
+                    {
+                        const unsigned task_i = tile_idx / sk_tiles_per_task;
+                        const unsigned col_tile = (tile_idx - task_i * sk_tiles_per_task) * 8u;
+                        const std::uint16_t packed_rs = waveUniform(shared.phase.tasks.local_row_slot[task_i]);
+                        const unsigned row = packed_rs >> 8u;
+                        const int expert = waveUniform(shared.phase.tasks.local_expert[task_i]);
+                        if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
+                            __builtin_trap();
+                        if (loaded_rt_row != static_cast<int>(row))
+                        {
+                            if (loaded_rt_row != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, row, H, tid, q8_lds);
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            loaded_rt_row = static_cast<int>(row);
+                        }
+                        const FastGateUpDescPair pair = mgvMakeGateUpDescPair<GateCB, AllowExpanded, UpCB>(
+                            experts_table, local_mask, static_cast<unsigned>(expert),
+                            inv.routed_gate_policy.maximum, inv.execution.routed_gate, H,
+                            inv.intermediate_shard_runtime);
+                        if (__builtin_expect(!pair.local_native || (!pair.gate.ready && !pair.up.ready), 0))
+                        {
+                            if (tid < 8u && (col_tile + tid) < F)
+                                asGlobal(routed_gate_partials)[std::size_t(task_i) * F + col_tile + tid] = 0.0f;
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            continue;
+                        }
+                        const FastPhaseProjection &g_rec = pair.gate;
+                        const FastPhaseProjection &u_rec = pair.up;
+                        if constexpr (!AllowExpanded)
+                        {
+                            if constexpr (GateCB == UpCB)
+                            {
+                                if (__builtin_expect(!g_rec.ready || !u_rec.ready ||
+                                                     g_rec.codebook != GateCB || u_rec.codebook != GateCB, 0))
+                                    __builtin_trap();
+                            }
+                            else
+                            {
+                                const bool g_ok = (g_rec.codebook == GateCB || g_rec.codebook == UpCB);
+                                const bool u_ok = (u_rec.codebook == GateCB || u_rec.codebook == UpCB);
+                                if (__builtin_expect(!g_rec.ready || !u_rec.ready || !g_ok || !u_ok, 0))
+                                    __builtin_trap();
+                            }
+                        }
+                        const FastPhaseProjection &rec = is_up ? u_rec : g_rec;
+                        const unsigned parts = waveUniform(rec.parts);
+                        const unsigned width = waveUniform(rec.partition_blocks);
+                        const unsigned col = col_tile + local_wave * 4u + row_in_wave;
+                        float partial = 0.0f;
+                        if (col < F && waveUniform(rec.ready) && part < parts)
+                        {
+                            const unsigned bf = part * width;
+                            const unsigned bl = (bf < blocks_h) ? min(blocks_h, bf + width) : bf;
+                            if (__builtin_expect(rec.codebook == GateCB, 1))
+                            {
+                                partial = fastPartition<GateCB>(
+                                    decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                                    waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                                    col, F, bf, bl, q8_lds);
+                            }
+                            else if constexpr (UpCB != GateCB)
+                            {
+                                if (rec.codebook == UpCB)
+                                    partial = fastPartition<UpCB>(
+                                        decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                                        waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                                        col, F, bf, bl, q8_lds);
+                                else
+                                    __builtin_trap();
+                            }
+                            else
+                            {
+                                __builtin_trap();
+                            }
+                        }
+                        const float folded = fastFoldFourColumns(partial, parts, lane);
+                        if (is_up && lane < 4u && (col_tile + local_wave * 4u + lane) < F)
+                            up_stage[local_wave * 4u + lane] = folded;
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        if (!is_up && lane < 4u && (col_tile + local_wave * 4u + lane) < F)
+                        {
+                            const unsigned out_c = col_tile + local_wave * 4u + lane;
+                            asGlobal(routed_gate_partials)[std::size_t(task_i) * F + out_c] =
+                                decode_equivalent::swigluValue(folded, up_stage[local_wave * 4u + lane]);
+                        }
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                        }
+                    }
+                    if (!handled_rt_splitk)
+                {
                 const unsigned rt_chunk = (total_rt_tiles + gdim - 1u) / gdim;
                 const unsigned rt_begin = bid * rt_chunk;
                 const unsigned rt_end = min(total_rt_tiles, rt_begin + rt_chunk);
@@ -1271,6 +2069,8 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
+                }
+                }
             }
             else
             {
@@ -1365,10 +2165,81 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             const unsigned expert_count = waveUniform(bank->expert_count);
             const bool unweighted = waveUniform(inv.route_partials_unweighted);
 
-            // Phase 5a: Expert-Grouped Active Local Routed Down (256 cols/tile across 4 waves: 64 cols/wave)
+            // Phase 5a: Expert-Grouped Active Local Routed Down
+            // For Q8_0 (`DownCB == 19u`): 128 cols/CTA (32 cols/wave x 2 16B halves = 1024B coalesced
+            // SLC double-buffered loads, 2x tile parallelism across all 108 CTAs).
             if (local_count > 0u)
             {
-                if constexpr (DownCB != kFastDynamicCodebook)
+                if constexpr (DownCB == 19u)
+                {
+                    const unsigned h_tiles_128 = (H + 127u) >> 7;
+                    const unsigned total_dn_tiles = group_count * h_tiles_128;
+                    const unsigned hp = lane & 1u;
+                    const unsigned col_in_cta = (wave << 5) | (lane >> 1);
+                    int loaded_dn_grp = -1;
+#pragma unroll 1
+                    for (unsigned tile_idx = bid; tile_idx < total_dn_tiles; tile_idx += gdim)
+                    {
+                        const unsigned grp = tile_idx / h_tiles_128;
+                        const unsigned col_base = (tile_idx - grp * h_tiles_128) << 7;
+                        const unsigned g_start = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_start[grp]));
+                        const unsigned cnt = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_len[grp]));
+                        const unsigned t0 = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start]));
+                        const unsigned t1 = (cnt > 1u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 1u])) : t0;
+                        const unsigned t2 = (cnt > 2u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 2u])) : t0;
+                        const unsigned t3 = (cnt > 3u) ? waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + 3u])) : t0;
+                        if (loaded_dn_grp != static_cast<int>(grp))
+                        {
+                            if (loaded_dn_grp != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            for (unsigned ri = 0u; ri < cnt; ++ri)
+                            {
+                                const unsigned ti = waveUniform(static_cast<unsigned>(shared.phase.tasks.group_task[g_start + ri]));
+                                const auto *gp4 = reinterpret_cast<const float4 *>(routed_gate_partials + std::size_t(ti) * F);
+                                for (unsigned quad = tid; quad < (F >> 2); quad += 256u)
+                                    fastQuantizeFourLds(globalWeight<float4>(gp4 + quad), quad, d_q8 + ri * f_blocks);
+                            }
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            loaded_dn_grp = static_cast<int>(grp);
+                        }
+                        const int expert = waveUniform(shared.phase.tasks.local_expert[t0]);
+                        if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
+                            __builtin_trap();
+                        const FastPhaseProjection rec = makeFastProjectionDesc(
+                            &experts_table[static_cast<unsigned>(expert)].down,
+                            inv.routed_down_policy.maximum, inv.execution.routed_down, F);
+                        const unsigned col = col_base + col_in_cta;
+                        if (col < H)
+                        {
+                            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                            if (__builtin_expect(waveUniform(rec.ready), 1))
+                            {
+                                if (__builtin_expect(waveUniform(rec.codebook) != 19u, 0))
+                                    __builtin_trap();
+                                mgvQ8DownMultiRow128(
+                                    rec, col, hp, H, f_blocks, cnt,
+                                    d_q8, f_blocks,
+                                    v0, v1, v2, v3);
+                            }
+                            if (hp == 0u)
+                            {
+                                const auto storeRoute = [&](unsigned ti, float val) {
+                                    const std::uint16_t packed_rs = waveUniform(shared.phase.tasks.local_row_slot[ti]);
+                                    const unsigned row = packed_rs >> 8u;
+                                    const unsigned slot = packed_rs & 0xFFu;
+                                    const float rw = waveUniform(shared.phase.tasks.local_weight[ti]);
+                                    const float out_v = unweighted ? val : device_fp32_contract::multiply(rw, val);
+                                    asGlobal(inv.route_contributions)[(std::size_t(row) * K + slot) * H + col] = out_v;
+                                };
+                                storeRoute(t0, v0);
+                                if (cnt > 1u) storeRoute(t1, v1);
+                                if (cnt > 2u) storeRoute(t2, v2);
+                                if (cnt > 3u) storeRoute(t3, v3);
+                            }
+                        }
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                }
+                else if constexpr (DownCB != kFastDynamicCodebook)
                 {
                     const unsigned total_dn_tiles = group_count * h_tiles;
                     const unsigned dn_chunk = (total_dn_tiles + gdim - 1u) / gdim;
@@ -1484,19 +2355,75 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                 }
             }
 
-            // Phase 5b: Multi-Row Shared Expert Down (256 cols/tile across 4 waves, <=4 rows per weight read!)
+            // Phase 5b: Multi-Row Shared Expert Down
             if (live > 0u)
             {
                 const FastPhaseProjection rec = makeFastProjectionDescFromValue(
                     inv.shared_down, inv.shared_down_policy.maximum, inv.execution.shared_down, S);
-                if constexpr (SharedDownCB != kFastDynamicCodebook)
+                if constexpr (SharedDownCB == 19u)
+                {
+                    if (__builtin_expect(rec.ready && waveUniform(rec.codebook) != 19u, 0))
+                        __builtin_trap();
+                    const unsigned h_tiles_128 = (H + 127u) >> 7;
+                    const unsigned sh_dn_groups = (live + max_ds_rows - 1u) / max_ds_rows;
+                    const unsigned total_sh_dn_tiles = sh_dn_groups * h_tiles_128;
+                    const unsigned rt_dn_off = (group_count * ((DownCB == 19u) ? h_tiles_128 : h_tiles)) % gdim;
+                    const unsigned sh_dn_bid = (bid >= rt_dn_off) ? (bid - rt_dn_off) : (bid + gdim - rt_dn_off);
+                    const unsigned hp = lane & 1u;
+                    const unsigned col_in_cta = (wave << 5) | (lane >> 1);
+                    int loaded_sh_grp = -1;
+#pragma unroll 1
+                    for (unsigned tile_idx = sh_dn_bid; tile_idx < total_sh_dn_tiles; tile_idx += gdim)
+                    {
+                        const unsigned grp = tile_idx / h_tiles_128;
+                        const unsigned col_base = (tile_idx - grp * h_tiles_128) << 7;
+                        const unsigned r_base = grp * max_ds_rows;
+                        const unsigned cnt = min(max_ds_rows, live - r_base);
+                        if (loaded_sh_grp != static_cast<int>(grp))
+                        {
+                            if (loaded_sh_grp != -1) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            for (unsigned ri = 0u; ri < cnt; ++ri)
+                            {
+                                const auto *gp4 = reinterpret_cast<const float4 *>(shared_gate_partials + std::size_t(r_base + ri) * S);
+                                for (unsigned quad = tid; quad < (S >> 2); quad += 256u)
+                                    fastQuantizeFourLds(globalWeight<float4>(gp4 + quad), quad, d_q8 + ri * s_blocks);
+                            }
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                            loaded_sh_grp = static_cast<int>(grp);
+                        }
+                        const unsigned col = col_base + col_in_cta;
+                        if (col < H)
+                        {
+                            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                            if (__builtin_expect(waveUniform(rec.ready), 1))
+                            {
+                                mgvQ8DownMultiRow128(
+                                    rec, col, hp, H, s_blocks, cnt,
+                                    d_q8, s_blocks,
+                                    v0, v1, v2, v3);
+                            }
+                            if (hp == 0u)
+                            {
+                                asGlobal(inv.shared_output)[std::size_t(r_base) * H + col] = v0;
+                                if (cnt > 1u) asGlobal(inv.shared_output)[std::size_t(r_base + 1u) * H + col] = v1;
+                                if (cnt > 2u) asGlobal(inv.shared_output)[std::size_t(r_base + 2u) * H + col] = v2;
+                                if (cnt > 3u) asGlobal(inv.shared_output)[std::size_t(r_base + 3u) * H + col] = v3;
+                            }
+                        }
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                }
+                else if constexpr (SharedDownCB != kFastDynamicCodebook)
                 {
                     if (__builtin_expect(rec.ready && waveUniform(rec.codebook) != SharedDownCB, 0))
                         __builtin_trap();
                     const unsigned sh_dn_groups = (live + max_ds_rows - 1u) / max_ds_rows;
                     const unsigned total_sh_dn_tiles = sh_dn_groups * h_tiles;
+                    // Offset Shared Down past Routed Down tiles so idle CTAs overlap Shared Down with Routed Down!
+                    const unsigned rt_dn_off = (group_count * h_tiles) % gdim;
+                    const unsigned sh_dn_bid = (bid >= rt_dn_off) ? (bid - rt_dn_off) : (bid + gdim - rt_dn_off);
                     const unsigned sh_dn_chunk = (total_sh_dn_tiles + gdim - 1u) / gdim;
-                    const unsigned sh_dn_begin = bid * sh_dn_chunk;
+                    const unsigned sh_dn_begin = sh_dn_bid * sh_dn_chunk;
                     const unsigned sh_dn_end = min(total_sh_dn_tiles, sh_dn_begin + sh_dn_chunk);
                     int loaded_sh_grp = -1;
 #pragma unroll 1

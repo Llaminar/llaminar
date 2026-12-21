@@ -603,6 +603,31 @@ TEST(ModelKLDQFNContract, DistributedCPUJointDynamicUsesOriginalHostAuthority)
             EXPECT_THROW(qfnDistributedCPUJointIntent(config), std::invalid_argument);
         }
     }
+
+    // Multi-GPU TP continuation (e.g., 4xMI50 + 2xCPU / 2xCUDA + 2xCPU) with full-world
+    // NUMA rank permutation and explicit Track 72B startup prior seeding is admitted.
+    {
+        auto config = distributedCPUJointConfig(2);
+        config.execution_rank_selection = ExecutionRankSelection({1, 0});
+        config.moe_startup_seeding = MoERoutedExpertStartupSeedingConfig{
+            .prior_path = "/tmp/example-routing-prior.json",
+        };
+        auto &plan = *config.moe_routed_expert_plan;
+        plan.base_model_domain.clear();
+        plan.residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan.domains[0].participants = {
+            GlobalDeviceAddress::rocm(0, 1),
+            GlobalDeviceAddress::rocm(1, 1),
+            GlobalDeviceAddress::rocm(2, 1),
+            GlobalDeviceAddress::rocm(3, 1),
+        };
+        plan.domains[0].scope = ExecutionDomainScope::RANK_LOCAL;
+        plan.domains[1].backend = CollectiveBackendType::AUTO;
+        EXPECT_TRUE(qfnDistributedCPUJointIntent(config));
+        // Partial rank selection (dropping a socket rank) remains rejected.
+        config.execution_rank_selection = ExecutionRankSelection({1});
+        EXPECT_THROW(qfnDistributedCPUJointIntent(config), std::invalid_argument);
+    }
 }
 /** @test Exact distributed intent keeps the same full-history request contract for two through eight members. */
 TEST(ModelKLDQFNContract, DistributedCPUJointUsesOriginalRanksAndFrozenHistory) {

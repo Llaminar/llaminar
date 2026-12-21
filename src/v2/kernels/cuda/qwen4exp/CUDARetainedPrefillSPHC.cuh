@@ -149,9 +149,12 @@ namespace detail
 
             // Phase 1: Optional HC Write + BranchRMSNorm(4H) + SingleQ8 + Injection
             {
+                const float *prev_blk_ptr = (inv.has_previous_write && inv.read_global_block_offset)
+                    ? (inv.prev_write_block + static_cast<std::size_t>(slice.row_start) * static_cast<std::size_t>(inv.hidden))
+                    : inv.prev_write_block;
                 retained_prefill::phasePrefillHCWriteNormQ8(
                     sh.norm_work.red, live_rows, inv.hidden, inv.hc_eps,
-                    inv.has_previous_write, prev_res_ptr, inv.prev_write_block, inv.prev_write_gates,
+                    inv.has_previous_write, prev_res_ptr, prev_blk_ptr, inv.prev_write_gates,
                     inv.trunk_out, inv.hc_norm_gain,
                     kCompat ? inv.hc_normalized_out : nullptr,
                     reinterpret_cast<int8_t *>(sptr(0)),

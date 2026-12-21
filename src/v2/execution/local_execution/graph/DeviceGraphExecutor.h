@@ -196,6 +196,25 @@ namespace llaminar2
             return p;
         }
 
+        /// Concurrent retained-parent ticket service — lightweight host-service replay.
+        /// Skips GPU timeline, stage dumps, validation, and weight coherence for host
+        /// overlay service stages that already carry pre-bound device/mapped handles.
+        static StageRunPolicy concurrentTicketService()
+        {
+            StageRunPolicy p;
+            p.coherence = false;
+            p.weight_coherence = false;
+            p.mark_dirty = false;
+            p.validation = false;
+            p.profiling = debugEnv().profile.enabled;
+            p.collective_intercept = true;
+            p.timeline = false;
+            p.stage_dump = false;
+            p.snapshot_callback = false;
+            p.pointer_validation = false;
+            return p;
+        }
+
         /// Debug — everything on, including timeline.
         static StageRunPolicy debug()
         {
@@ -1355,6 +1374,20 @@ namespace llaminar2
                                void *execution_stream)>;
 
         /**
+         * @brief Optional hook invoked immediately after a retained parent
+         *        executable is launched onto its capture stream, BEFORE awaiting
+         *        any concurrent CPU ticket service thread.
+         *
+         * Allows hosted generation callers to order their transaction stream
+         * after the parent capture stream and enqueue post-forward sampling
+         * kernels immediately after parent launch so the root GPU executes
+         * argmax/sampling in lockstep with peer GPUs rather than waiting for
+         * host-side CPU ticket-service teardown.
+         */
+        using PostParentLaunchHook =
+            std::function<bool(void *parent_capture_stream)>;
+
+        /**
          * @brief Topology contract for native graph materialization and replay.
          *
          * @ref RequireFullGraph is the ordinary homogeneous contract: every
@@ -1551,6 +1584,13 @@ namespace llaminar2
                 std::vector<IComputeStage *> stages; ///< Stable source stages in execution order.
                 std::vector<uint64_t> stage_variant_signatures; ///< Immutable launch variants.
                 std::vector<GraphSegment::ArenaWriteBinding> arena_writes; ///< Complete deduplicated publication set.
+                /** Capturable Replay-policy stage + pre-resolved non-null stream sealed at capture time. */
+                struct ReplayLaunchPrepEntry
+                {
+                    IComputeStage *stage = nullptr;
+                    void *stream = nullptr;
+                };
+                std::vector<ReplayLaunchPrepEntry> replay_launch_prep_entries;
                 /** Manual segments serviced after the sole parent submission. */
                 std::vector<size_t>
                     concurrent_ticket_service_segment_indices;
@@ -1574,6 +1614,7 @@ namespace llaminar2
                     stages.clear();
                     stage_variant_signatures.clear();
                     arena_writes.clear();
+                    replay_launch_prep_entries.clear();
                     concurrent_ticket_service_segment_indices.clear();
                 }
             };
@@ -2709,7 +2750,8 @@ namespace llaminar2
                                                           CaptureInstantiateAndLaunch,
                                               GraphCaptureAuxiliaryBranchFactory
                                                   auxiliary_branch_factory = {},
-                                              CapturedVerifierExtent captured_verifier_extent = {});
+                                              CapturedVerifierExtent captured_verifier_extent = {},
+                                              PostParentLaunchHook post_parent_launch = {});
 
         /**
          * @brief Policy object for decode capture/replay execution mode selection
@@ -2833,7 +2875,8 @@ namespace llaminar2
             IDeviceContext *ctx,
             IWorkerGPUContext *gpu_ctx,
             uint64_t current_step,
-            std::span<const size_t> segment_indices);
+            std::span<const size_t> segment_indices,
+            const PostParentLaunchHook &post_parent_launch = {});
 
         /**
          * @brief Create the ticket worker before a retained transaction can launch.

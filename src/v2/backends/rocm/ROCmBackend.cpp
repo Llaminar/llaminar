@@ -2566,11 +2566,35 @@ namespace llaminar2
         auto t1 = std::chrono::high_resolution_clock::now();
         double set_device_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // Use event-based sync for fine-grained synchronization
-        // This waits only for the specific kernel that recorded this event,
-        // NOT for all work on the stream (which could include unrelated prior work)
+        // Use event-based sync for fine-grained synchronization.
+        // Spin briefly on hipEventQuery (~3 ms) before falling back to hipEventSynchronize so
+        // short decode-tail waits (e.g. hosted device-generation ticket events) wake in <1 us
+        // instead of hitting ROCr/KFD's ~1 ms interrupt sleep cliff, while long waits still yield.
         hipEvent_t hip_event = reinterpret_cast<hipEvent_t>(event);
-        err = hipEventSynchronize(hip_event);
+        err = hipEventQuery(hip_event);
+        if (err == hipErrorNotReady)
+        {
+            constexpr auto kSpinBudget = std::chrono::milliseconds(3);
+            const auto spin_start = std::chrono::steady_clock::now();
+            unsigned polls = 0u;
+            while (err == hipErrorNotReady)
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+                err = hipEventQuery(hip_event);
+                if (err != hipErrorNotReady)
+                    break;
+                if ((++polls & 0xFFu) == 0u &&
+                    (std::chrono::steady_clock::now() - spin_start) >= kSpinBudget)
+                {
+                    err = hipEventSynchronize(hip_event);
+                    break;
+                }
+            }
+        }
 
         auto t2 = std::chrono::high_resolution_clock::now();
         double event_sync_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();

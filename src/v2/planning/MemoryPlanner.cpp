@@ -2307,7 +2307,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 }
                 collective_bytes =
                     CollectiveMemoryEstimator::localTP(
-                        max_seq,
+                        activation_seq,
                         profile.d_model,
                         *cfg.local_tp_backend,
                         profile.deepseek_v4 && cfg.device.is_cuda()
@@ -2508,6 +2508,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.weight_residency.selectsRoutedExperts(),
                     .cuda_qfn_persistent_megakernels =
                         cfg.cuda_qfn_persistent_megakernels,
+                    .rocm_qfn_persistent_megakernels =
+                        cfg.rocm_qfn_persistent_megakernels,
                     .runtime_device_policy_available =
                         cfg.runtime_device_policy_available,
                     .mtp_target_query_rows =

@@ -286,7 +286,24 @@ static void replayJointPayoffThreshold(std::uint64_t minimum_net_benefit_ns)
     EXPECT_TRUE(proposal.migrations[0].source.shard_cohort || proposal.migrations[1].source.shard_cohort);
     EXPECT_TRUE(proposal.migrations[0].destination.shard_cohort || proposal.migrations[1].destination.shard_cohort);
     EXPECT_EQ(authority.snapshot()->epoch, 1u); // Policy cannot publish physical readiness.
-    auto forbidden_off = config; forbidden_off.maintenance_mode = MoERebalanceRuntimeMode::Off;
+    // Regression: when every candidate swap is rejected as economy-limited on a
+    // joint CPU TensorSharded topology, the unchanged proposal must preserve the
+    // original Static joint preparation instead of calling scalar buildSnapshot().
+    DecodeExpertHistogram economy_limited_histogram({.num_layers = 1, .num_experts = 4, .top_k = 2,
+        .window_size = 1, .placement_ownership = original.preparation->jointOwnerMap()});
+    auto economy_limited_config = config;
+    economy_limited_config.histogram = &economy_limited_histogram;
+    economy_limited_config.migration_economy_policy->minimum_net_benefit_ns = 1'000'000'000'000ULL;
+    MoEOverlayResidencyAuthority economy_limited_authority(economy_limited_config);
+    const auto unchanged_proposal = economy_limited_authority.proposeFromFrozenHistogramWindow(window);
+    ASSERT_TRUE(unchanged_proposal.valid());
+    EXPECT_TRUE(unchanged_proposal.empty());
+    EXPECT_EQ(unchanged_proposal.candidate->originalProjectionPreparation(), original.preparation);
+    DecodeExpertHistogram forbidden_off_histogram({.num_layers = 1, .num_experts = 4, .top_k = 2,
+        .window_size = 1, .placement_ownership = original.preparation->jointOwnerMap()});
+    auto forbidden_off = config;
+    forbidden_off.histogram = &forbidden_off_histogram;
+    forbidden_off.maintenance_mode = MoERebalanceRuntimeMode::Off;
     EXPECT_THROW((void)MoEOverlayResidencyAuthority(forbidden_off), std::invalid_argument);
 }
 

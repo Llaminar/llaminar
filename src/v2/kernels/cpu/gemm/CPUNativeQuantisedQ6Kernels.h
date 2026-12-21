@@ -908,6 +908,145 @@ namespace llaminar2::cpu::native_quantised
                     _mm512_storeu_ps(output3 + z * 16, fp3);
             }
         }
+
+        /**
+         * @brief Generic 1-ZMM (16-col) Q6_K AVX-512 kernel supporting wide prefill (Rows=8)
+         *        and single 16-col subchunk low-M decode (SingleSubchunk=true, Rows=1..4).
+         * Preserves 0-ULP bit-exact ascending K accumulation and dual-scale order.
+         */
+        template <std::size_t Rows, bool Ordered, bool SingleSubchunk, int ZSpan = SingleSubchunk ? 1 : (Rows <= 3 ? 4 : (Rows <= 4 ? 2 : 1))>
+        LLAMINAR_Q6K_EXACT_FP
+        inline void genericRowsChunkAVX512(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const std::array<const Q8_1Block *, Rows> &activations,
+            const std::array<float *, Rows> &outputs,
+            int chunk,
+            int kb_start,
+            int kb_end,
+            bool accumulate,
+            int z_sub = 0)
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            static_assert(Rows >= 1 && Rows <= 8);
+            static_assert(ZSpan >= 1 && ZSpan <= 4 && (4 % ZSpan == 0));
+            if (!packed.usesQ6KNativeDualScale())
+                throw std::invalid_argument(
+                    "Native Q6_K AVX-512 generic-row kernel received another packed encoding");
+
+            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+            const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
+            const int z_begin = SingleSubchunk ? z_sub : 0;
+            const int z_end = SingleSubchunk ? (z_sub + 1) : 4;
+            for (int z_base = z_begin; z_base < z_end; z_base += ZSpan)
+            {
+                __m512 fp[Rows][ZSpan];
+#pragma GCC unroll 8
+                for (std::size_t r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int zs = 0; zs < ZSpan; ++zs)
+                        fp[r][zs] = accumulate ? _mm512_loadu_ps(outputs[r] + (SingleSubchunk ? 0 : (z_base + zs) * 16))
+                                               : _mm512_setzero_ps();
+
+                constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
+                for (int first = kb_start; first < kb_end;)
+                {
+                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
+                    __m512 base_f32[ZSpan];
+#pragma GCC unroll 4
+                    for (int zs = 0; zs < ZSpan; ++zs)
+                        base_f32[zs] = _mm512_cvtph_ps(_mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(bases + (z_base + zs) * 16)));
+                    const auto *unit = data + geometry.blockOffset(0, first);
+                    for (int kb = first; kb < last; ++kb, unit += geometry.block_stride)
+                    {
+                        const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
+                        float act_scales[Rows];
+                        int low_shift[Rows];
+                        int high_shift[Rows];
+#pragma GCC unroll 8
+                        for (std::size_t r = 0; r < Rows; ++r)
+                        {
+                            const Q8_1Block &a = activations[r][kb];
+                            act_scales[r] = nativeQuantisedFP16ScaleToFP32(a.d);
+                            const int ls = activationLowHalfSum(a);
+                            low_shift[r] = ls << 5;
+                            high_shift[r] = (static_cast<int>(a.sum_qs) - ls) << 5;
+                        }
+
+#pragma GCC unroll 4
+                        for (int zs = 0; zs < ZSpan; ++zs)
+                        {
+                            const int z = z_base + zs;
+                            __m512i dot_low[Rows];
+                            __m512i dot_high[Rows];
+#pragma GCC unroll 8
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                dot_low[r] = _mm512_setzero_si512();
+                                dot_high[r] = _mm512_setzero_si512();
+                            }
+
+                            auto runGroup = [&]<int Group>() {
+                                const __m512i raw = _mm512_load_si512(unit + Group * 256 + z * 64);
+                                const __m512i raw_low = mergeHighBitplanesAVX512(
+                                    _mm512_and_si512(raw, nibble_mask),
+                                    unit + 1024 + Group * 64 + z * 16);
+#pragma GCC unroll 8
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                    dot_low[r] = _mm512_dpbusd_epi32(
+                                        dot_low[r], raw_low,
+                                        _mm512_set1_epi32(packSignedActivationWord(activations[r][kb], Group * 4)));
+
+                                const __m512i raw_high = mergeHighBitplanesAVX512(
+                                    _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask),
+                                    unit + 1024 + (Group + 4) * 64 + z * 16);
+#pragma GCC unroll 8
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                    dot_high[r] = _mm512_dpbusd_epi32(
+                                        dot_high[r], raw_high,
+                                        _mm512_set1_epi32(packSignedActivationWord(activations[r][kb], Group * 4 + 16)));
+                            };
+                            runGroup.template operator()<0>();
+                            runGroup.template operator()<1>();
+                            runGroup.template operator()<2>();
+                            runGroup.template operator()<3>();
+
+                            const __m256i packed_scales = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(coefficients + z * 16));
+                            const __m512i unpacked_words = _mm512_cvtepu16_epi32(packed_scales);
+                            const __m512i low_bytes = _mm512_srai_epi32(_mm512_slli_epi32(unpacked_words, 24), 24);
+                            const __m512i high_bytes = _mm512_srai_epi32(_mm512_slli_epi32(unpacked_words, 16), 24);
+                            const __m512 scale_low = _mm512_mul_ps(base_f32[zs], _mm512_cvtepi32_ps(low_bytes));
+                            const __m512 scale_high = _mm512_mul_ps(base_f32[zs], _mm512_cvtepi32_ps(high_bytes));
+
+#pragma GCC unroll 8
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                const __m512i corrected_low = _mm512_sub_epi32(dot_low[r], _mm512_set1_epi32(low_shift[r]));
+                                const __m512i corrected_high = _mm512_sub_epi32(dot_high[r], _mm512_set1_epi32(high_shift[r]));
+                                const __m512 low_term = _mm512_mul_ps(scale_low, _mm512_cvtepi32_ps(corrected_low));
+                                const __m512 high_term = _mm512_mul_ps(scale_high, _mm512_cvtepi32_ps(corrected_high));
+                                const __m512 dot_term = _mm512_add_ps(low_term, high_term);
+                                const __m512 contribution = _mm512_mul_ps(_mm512_set1_ps(act_scales[r]), dot_term);
+                                fp[r][zs] = accumulateQ6AVX512<Ordered>(fp[r][zs], contribution);
+                            }
+                        }
+                    }
+                    first = last;
+                }
+
+#pragma GCC unroll 8
+                for (std::size_t r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int zs = 0; zs < ZSpan; ++zs)
+                        _mm512_storeu_ps(outputs[r] + (SingleSubchunk ? 0 : (z_base + zs) * 16), fp[r][zs]);
+            }
+        }
 #endif
 
         /**
@@ -1216,6 +1355,57 @@ namespace llaminar2::cpu::native_quantised
             q6k_detail::wideRowsChunkAVX512<4, Ordered>(
                 packed, activation0, activation1, activation2, activation3, output0, output1, output2, output3,
                 chunk, kb_start, kb_end, accumulate);
+        });
+    }
+
+    /** @brief Native Q6_K multi-strip AVX-512 prefill chunk (3-row x 4z single-pass / 4-row x 2z). */
+    template <std::size_t Rows>
+    inline void gemmQ6KNativeMultiStripAVX512Chunk(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, Rows> &activations,
+        const std::array<float *, Rows> &outputs,
+        int chunk,
+        int kb_start,
+        int kb_end,
+        bool accumulate)
+    {
+        q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
+            q6k_detail::genericRowsChunkAVX512<Rows, Ordered, false>(
+                packed, activations, outputs, chunk, kb_start, kb_end, accumulate);
+        });
+    }
+
+    /** @brief Native Q6_K eight-row AVX-512 prefill chunk (kept for backwards callers). */
+    inline void gemmQ6KNativeEightRowsAVX512Chunk(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, 8> &activations,
+        const std::array<float *, 8> &outputs,
+        int chunk,
+        int kb_start,
+        int kb_end,
+        bool accumulate)
+    {
+        q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
+            q6k_detail::genericRowsChunkAVX512<8, Ordered, false>(
+                packed, activations, outputs, chunk, kb_start, kb_end, accumulate);
+        });
+    }
+
+    /** @brief Single 16-column AVX-512 Q6_K subchunk (`z_sub` in [0,3]) for fine-grained low-M decode. */
+    template <std::size_t Rows>
+    inline void gemmQ6KNativeSubchunk16AVX512(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, Rows> &activations,
+        const std::array<float *, Rows> &outputs,
+        int chunk,
+        int z_sub,
+        int kb_start,
+        int kb_end,
+        bool accumulate)
+    {
+        q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
+            q6k_detail::genericRowsChunkAVX512<Rows, Ordered, true>(
+                packed, activations, outputs, chunk, kb_start, kb_end, accumulate, z_sub);
         });
     }
 #endif

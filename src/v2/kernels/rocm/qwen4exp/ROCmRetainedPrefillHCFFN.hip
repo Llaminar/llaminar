@@ -25,7 +25,7 @@ const void *prefillHCFFNShardIQbFunction(
 const void *prefillHCFFNShardIQcFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardQ6Function(
-    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask, bool skip_hc) noexcept;
 const void *prefillHCFFNShardIQdFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask, bool skip_hc) noexcept;
 const void *prefillHCFFNShardIQ2Function(
@@ -281,7 +281,7 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         fn = prefillHCFFNShardIQcFunction(short_chunk, gu_mask, dn_mask);
         break;
     case PrefillHCFFNCodebookShard::ShardQ6:
-        fn = prefillHCFFNShardQ6Function(short_chunk, gu_mask, dn_mask);
+        fn = prefillHCFFNShardQ6Function(short_chunk, gu_mask, dn_mask, sealed.skip_hc_prefix);
         break;
     case PrefillHCFFNCodebookShard::ShardIQd:
         fn = prefillHCFFNShardIQdFunction(short_chunk, gu_mask, dn_mask, sealed.skip_hc_prefix);
@@ -357,9 +357,13 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
             const int safe_cus = (active_blocks_per_cu == 1)
                 ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
                 : cu_count;
-            const int reserved_cus = (sealed.mapped_route_slots_mode && cu_count > 8)
-                ? 6
-                : ((sealed.mapped_route_slots_mode && cu_count > 4) ? 4 : 0);
+            // Reserve 14 CUs when co-resident DispatchPackBatch (<= 10 CUs) overlaps with
+            // PrefillHCFFN (46 CUs) so 46 + 10 = 56 CUs stays strictly <= Vega20's 56-CU CWSR limit.
+            const int reserved_cus = (sealed.routes_ready_flag != nullptr && cu_count > 16)
+                ? 14
+                : ((sealed.mapped_route_slots_mode && cu_count > 8)
+                       ? 6
+                       : ((sealed.mapped_route_slots_mode && cu_count > 4) ? 4 : 0));
             const int usable_cus = std::min(safe_cus, (cu_count > reserved_cus) ? (cu_count - reserved_cus) : 1);
             const int max_grid = active_blocks_per_cu * usable_cus;
             admission.invocation = sealed;

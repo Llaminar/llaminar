@@ -636,8 +636,11 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         !stationary_tensor_shard &&
         overlay->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident &&
         hasCUDAMappedRetainedM1OverlayTopology(*overlay);
+    const bool mapped_gpu_cpu_overlay =
+        !stationary_tensor_shard &&
+        hasMappedGPUCPUIntermediateShardTopology(*overlay);
     if (request.model.flash_next &&
-        (stationary_tensor_shard || cuda_mapped_device_resident_overlay) &&
+        (stationary_tensor_shard || cuda_mapped_device_resident_overlay || mapped_gpu_cpu_overlay) &&
         request.execution.ownsContinuationGraph())
     {
         const auto continuation = std::find_if(
@@ -648,7 +651,12 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             !continuation->participants.empty() &&
             std::all_of(continuation->participants.begin(), continuation->participants.end(),
                 [](const auto &member) { return member.local_device.is_cuda(); });
-        if (all_cuda_continuation)
+        const bool all_rocm_continuation =
+            continuation != request.execution.domains.end() &&
+            !continuation->participants.empty() &&
+            std::all_of(continuation->participants.begin(), continuation->participants.end(),
+                [](const auto &member) { return member.local_device.is_rocm(); });
+        if (all_cuda_continuation && (stationary_tensor_shard || cuda_mapped_device_resident_overlay))
         {
             const std::size_t model_execs =
                 graph_identities * request.model_graph_topology_variant_count;
@@ -688,6 +696,20 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
                 graph_owners.generationParentGraphSlots();
             captured.resident_executables.bounded_megakernel_executable_count =
                 model_execs + bounded_aux;
+        }
+        else if (all_rocm_continuation && (stationary_tensor_shard || mapped_gpu_cpu_overlay))
+        {
+            // ROCm QFN continuation GPUs execute persistent megakernels (<= 448 nodes)
+            // and never instantiate follower activation-channel graphs (`family_count`)
+            // on the GPU continuation domain. Tiny 1-to-6-node flat MTP helpers belong in
+            // `bounded_micro_helper_executable_count` (256 KiB/slot), while complete
+            // 300-node megakernel graphs retain the certified 2 MiB HIP kernarg slab unit.
+            const std::size_t micro_helper_slots =
+                captured.resident_executables.bounded_helper_executable_count;
+            if (captured.resident_executables.auxiliary_executable_count >= family_count)
+                captured.resident_executables.auxiliary_executable_count -= family_count;
+            captured.resident_executables.bounded_micro_helper_executable_count =
+                micro_helper_slots;
         }
     }
 

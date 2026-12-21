@@ -620,6 +620,187 @@ void runPrefillCanonicalTicketReplay(DeviceId device,
         }
     }
 }
+
+void runPrefillPrefoldedTokenTicketReplay(DeviceId device)
+{
+    if (!hasCPUBackend()) initCPUBackend(-1);
+    auto *backend = getBackendFor(device);
+    ASSERT_NE(backend, nullptr);
+    if (backend->deviceCount() <= device.ordinal)
+        GTEST_SKIP() << device.toString() << " unavailable";
+    auto kernel = llaminar::v2::kernels::KernelFactory::createMoEKernel(device);
+    ASSERT_NE(kernel, nullptr);
+    void *stream = backend->createStream(device.ordinal);
+    ASSERT_NE(stream, nullptr);
+    auto release_stream = [&](void *value) { backend->destroyStream(value, device.ordinal); };
+    std::unique_ptr<void, decltype(release_stream)> stream_owner(stream, release_stream);
+    auto &context = GPUDeviceContextPool::instance().getContext(device);
+
+    for (const int population : {2, 3})
+    {
+        for (const int kWidth : {67, 2560})
+        {
+            SCOPED_TRACE("population=" + std::to_string(population) + " H=" + std::to_string(kWidth));
+            constexpr int kRows = 12;
+            constexpr int kTopK = 4;
+            const size_t width = static_cast<size_t>(kWidth);
+            const size_t rec_width = canonical_moe_route_record::recordWidth(kWidth);
+            const size_t kCapacity = static_cast<size_t>(kRows * kTopK);
+            constexpr float kInvScale = 1.0f / 4096.0f;
+
+            std::vector<int32_t> orig_slots;
+            std::vector<int32_t> compact_slots;
+            std::vector<int32_t> expert_ids;
+            std::vector<float> weights;
+            std::vector<size_t> run_starts;
+            for (int r = 0; r < kRows; ++r)
+            {
+                if (r == 2 || r == 7)
+                    continue;
+                run_starts.push_back(orig_slots.size());
+                const int n_routes = 1 + (r % 3);
+                for (int k = 0; k < n_routes; ++k)
+                {
+                    orig_slots.push_back(r * kTopK + k);
+                    compact_slots.push_back(static_cast<int32_t>(compact_slots.size()));
+                    expert_ids.push_back((r * 7 + k) % 16);
+                    weights.push_back(0.25f + 0.125f * static_cast<float>(k));
+                }
+            }
+            const size_t count = orig_slots.size();
+            run_starts.push_back(count);
+            const size_t num_runs = run_starts.size() - 1u;
+
+            std::vector<float> gathered(static_cast<size_t>(population) * num_runs * rec_width, 0.0f);
+            std::vector<RootedFloatRecordRange> ranges(static_cast<size_t>(population));
+            std::vector<float> ref_sums(num_runs * width, 0.0f);
+            for (int p = 0; p < population; ++p)
+            {
+                ranges[static_cast<size_t>(p)] = RootedFloatRecordRange{
+                    .participant = p,
+                    .first_record = static_cast<size_t>(p) * num_runs,
+                    .record_count = num_runs,
+                };
+                for (size_t run = 0u; run < num_runs; ++run)
+                {
+                    float *dst = gathered.data() + (static_cast<size_t>(p) * num_runs + run) * rec_width;
+                    const bool force_wide = (run == 3u);
+                    for (size_t c = 0u; c < width; ++c)
+                    {
+                        const float base = force_wide
+                            ? ((c == 5u) ? 9.5f : 0.05f * static_cast<float>((c + run) % 11))
+                            : (0.01f * static_cast<float>(static_cast<int>((c + run * 3 + p * 5) % 17) - 8));
+                        const float v = base * (1.0f + 0.1f * static_cast<float>(p));
+                        dst[c] = v;
+                        ref_sums[run * width + c] += v;
+                    }
+                    ASSERT_TRUE(canonical_moe_route_record::writeFlatRouteSlot(
+                        dst, kWidth, static_cast<size_t>(orig_slots[run_starts[run]])));
+                }
+            }
+
+            const std::array<DeviceId, 1> endpoints{device};
+            auto metadata_arena = TransferEngine::instance().createMappedHostArena(endpoints);
+            auto contrib_arena = TransferEngine::instance().createMappedHostArena(endpoints);
+            auto contrib_region = contrib_arena->allocate(kCapacity * width * sizeof(float), 64u);
+            auto ticket = std::make_shared<MoEOverlayCanonicalRouteReturnTicketStorage>();
+            ticket->bindFixedCapacity(0, kCapacity, kWidth, device, 1u, contrib_region, metadata_arena);
+            ticket->enablePrefillFixedPoint();
+            ASSERT_TRUE(ticket->prefillFixedPointEnabled());
+
+            MoEOverlaySparseRows input{};
+            input.key = makeMoEOverlayCollectiveKey(1, 0, 0, 0, 0, 2, MoEOverlayCollectiveDirection::Dispatch);
+            input.key.histogram_source = ExpertHistogramSource::PrefillChunk;
+            input.residency_epoch = 7u;
+            input.d_model = kWidth;
+            input.top_k = kTopK;
+            input.row_capacity = static_cast<size_t>(kRows);
+            input.entry_capacity = kCapacity;
+            input.live_row_count = num_runs;
+            input.live_entry_count = count;
+            input.original_route_slots_host = orig_slots.data();
+            input.compact_route_slots_host = compact_slots.data();
+            input.expert_ids_host = expert_ids.data();
+            input.route_weights_host = weights.data();
+
+            auto result = TestTensorFactory::createFP32({kCapacity, width});
+            ASSERT_TRUE(result->ensureOnDevice(device, stream));
+            TransferEngine::requireDeviceInput(result.get(), device, stream);
+            MoEOverlayCanonicalRouteTicketConsumeLaunch launch{
+                .control = ticket->controlDeviceAlias(),
+                .original_route_slots = ticket->originalRouteSlotsDeviceAlias(),
+                .compact_route_slots = ticket->compactRouteSlotsDeviceAlias(),
+                .compact_preweighted_contributions_fp32 = ticket->contributionRowsDeviceAlias(),
+                .canonical_route_contributions_fp32 = static_cast<float *>(result->gpu_data_ptr()),
+                .route_capacity = kCapacity,
+                .d_model = kWidth,
+                .output_fixed_point_int32_bits = 0u};
+            auto graph = context.createGraphCapture(stream);
+            ASSERT_NE(graph, nullptr);
+            ScopedBackendGraphCapture capture(context, *graph, "CPU prefolded token ticket replay");
+            ASSERT_TRUE(capture.begin());
+            ASSERT_TRUE(kernel->consumeMoEOverlayCanonicalRouteTicket(
+                MoEKernelLaunchContext{.stream = stream}, launch));
+            capture.finish();
+            ASSERT_TRUE(graph->instantiate());
+
+            ASSERT_TRUE(backend->memset(launch.canonical_route_contributions_fp32,
+                0, kCapacity * width * sizeof(float), device.ordinal, stream));
+            ASSERT_TRUE(graph->launch());
+
+            auto pub = ticket->arm(7u);
+            ASSERT_TRUE(static_cast<bool>(pub));
+            ASSERT_TRUE(combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+                *ticket, pub, input, gathered, ranges, run_starts));
+
+            TransferEngine::publishDeviceWrite(result.get(), device, stream);
+            ASSERT_TRUE(result->ensureOnHost(stream));
+            ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+            ASSERT_TRUE(ticket->publicationSucceededFor(7u));
+
+            for (size_t run = 0u; run < num_runs; ++run)
+            {
+                const size_t begin = run_starts[run];
+                const size_t end = run_starts[run + 1u];
+                EXPECT_EQ(ticket->originalRouteSlotsHost()[begin], orig_slots[begin]);
+                const int32_t comp = ticket->compactRouteSlotsHost()[begin];
+                const bool is_wide = (comp & kMoEOverlayCanonicalTicketCompactWideFlag) != 0;
+                const size_t dst_row = static_cast<size_t>(comp & kMoEOverlayCanonicalTicketCompactSlotMask);
+                EXPECT_EQ(dst_row, run);
+                EXPECT_EQ(is_wide, run == 3u);
+                const size_t first_slot = static_cast<size_t>(orig_slots[begin]);
+                for (size_t e = begin + 1u; e < end; ++e)
+                {
+                    EXPECT_EQ(ticket->originalRouteSlotsHost()[e], orig_slots[e]);
+                    EXPECT_EQ(ticket->compactRouteSlotsHost()[e], kMoEOverlayCanonicalTicketZeroSlot);
+                    const size_t dup_slot = static_cast<size_t>(orig_slots[e]);
+                    for (size_t c = 0u; c < width; ++c)
+                        EXPECT_EQ(result->data()[dup_slot * width + c], 0.0f);
+                }
+                const float *row_ptr = ticket->contributionRowsHost() + dst_row * width;
+                for (size_t c = 0u; c < width; ++c)
+                {
+                    const float decoded = is_wide
+                        ? static_cast<float>(reinterpret_cast<const int32_t *>(row_ptr)[c]) * kInvScale
+                        : static_cast<float>(reinterpret_cast<const int16_t *>(row_ptr)[c]) * kInvScale;
+                    EXPECT_NEAR(decoded, ref_sums[run * width + c], kInvScale)
+                        << "run=" << run << " col=" << c;
+                    EXPECT_EQ(std::memcmp(result->data() + first_slot * width + c, &decoded, sizeof(float)), 0)
+                        << "GPU consumed mismatch run=" << run << " col=" << c;
+                }
+            }
+
+            // Negative contract: mismatched flat route slot in participant 1 must reject before publication.
+            input.residency_epoch = 8u;
+            auto pub_bad = ticket->arm(8u);
+            ASSERT_TRUE(static_cast<bool>(pub_bad));
+            ASSERT_TRUE(canonical_moe_route_record::writeFlatRouteSlot(
+                gathered.data() + num_runs * rec_width, kWidth, static_cast<size_t>(orig_slots[0] + 1)));
+            EXPECT_FALSE(combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+                *ticket, pub_bad, input, gathered, ranges, run_starts));
+        }
+    }
+}
 } // namespace
 
 #ifdef HAVE_CUDA
@@ -632,6 +813,11 @@ TEST(Test__CrossTierExpertArithmeticParity, CPUCanonicalSparseEndpointAllFormats
 TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillFixedPointCanonicalTicketReplayCUDA)
 {
     runPrefillCanonicalTicketReplay(DeviceId::cuda(0));
+}
+/** @brief Socket-local pre-folded token fixed-point ticket replay on CUDA across 2- and 3-socket cohorts. */
+TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillPrefoldedTokenTicketReplayCUDA)
+{
+    runPrefillPrefoldedTokenTicketReplay(DeviceId::cuda(0));
 }
 /** @test A DeepSeek-V4 CPU prefill route must not round or combine before the GPU's ordered fold. */
 TEST(Test__CrossTierExpertArithmeticParity, DeepSeekV4PrefillExactCanonicalTicketReplayCUDA)
@@ -650,6 +836,11 @@ TEST(Test__CrossTierExpertArithmeticParity, CPUCanonicalSparseEndpointAllFormats
 TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillFixedPointCanonicalTicketReplayROCm)
 {
     runPrefillCanonicalTicketReplay(DeviceId::rocm(0));
+}
+/** @brief Symmetric ROCm socket-local pre-folded token fixed-point ticket replay. */
+TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillPrefoldedTokenTicketReplayROCm)
+{
+    runPrefillPrefoldedTokenTicketReplay(DeviceId::rocm(0));
 }
 #endif
 } // namespace llaminar2::test

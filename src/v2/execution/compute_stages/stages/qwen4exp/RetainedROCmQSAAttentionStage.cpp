@@ -586,7 +586,7 @@ namespace
         std::uint64_t graphCaptureVariantSignature() const override
         {
             if (admission_)
-                validateStorage(stream_);
+                validateStorage(stream_, /*validate_hc=*/false);
             std::uint64_t h = 0x524f434d51534150ull;
             auto mix = [&h](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(hc_->phaseDeclaration().graphCaptureVariantSignature());
@@ -647,13 +647,14 @@ namespace
         }
 
     private:
-        void validateStorage(void *stream) const
+        void validateStorage(void *stream, bool validate_hc = true) const
         {
             require(admission_ && stream == stream_ && workspace_ &&
                     workspace_->id() == workspace_id_ &&
-                    workspace_->getBuffer(kRocmQSAScratchBank) == scratch_->data(),
+                    scratch_ && scratch_->data() != nullptr,
                 "Retained ROCm QSA Pre-Attention captured stream or workspace changed");
-            hc_->validatePhaseBindings(stream);
+            if (validate_hc)
+                hc_->validatePhaseBindings(stream);
             for (const auto &o : outputs_)
                 TransferEngine::instance().requireCapturedDeviceStorage(
                     *o.lease, *o.tensor, device(), o.byte_offset + o.byte_extent);
@@ -1027,6 +1028,7 @@ namespace
                 o.lease.reset();
             wo_engine_ = nullptr;
             stream_ = nullptr;
+            validated_store_epoch_ = 0;
         }
 
         StageDumpInfo buildDumpInfoImpl() const override
@@ -1063,13 +1065,18 @@ namespace
         {
             require(admission_ && stream == stream_ && workspace_ &&
                     workspace_->id() == workspace_id_ &&
-                    workspace_->getBuffer(kRocmQSAScratchBank) == scratch_->data(),
+                    scratch_ && scratch_->data() != nullptr,
                 "Retained ROCm QSA Post-Attention captured stream or workspace changed");
             for (const auto &o : outputs_)
                 TransferEngine::instance().requireCapturedDeviceStorage(
                     *o.lease, *o.tensor, device(), o.byte_offset + o.byte_extent);
-            require(decl_.wo.prepared_store->gemmKernel(*decl_.wo.prepared_ref) == wo_engine_,
-                "Retained ROCm QSA Post-Attention Wo engine changed");
+            if (validated_store_epoch_ == 0 ||
+                decl_.wo.prepared_store->mutationEpoch() != validated_store_epoch_)
+            {
+                require(decl_.wo.prepared_store->gemmKernel(*decl_.wo.prepared_ref) == wo_engine_,
+                    "Retained ROCm QSA Post-Attention Wo engine changed");
+                validated_store_epoch_ = decl_.wo.prepared_store->mutationEpoch();
+            }
         }
 
         ROCmQSAPostDeclaration decl_;
@@ -1083,6 +1090,7 @@ namespace
         void *stream_ = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> scratch_;
         std::optional<native::ROCmRetainedQSAPostAdmission> admission_;
+        mutable std::uint64_t validated_store_epoch_ = 0;
     };
 
     bool isNativeQuantisedTensor(const ITensor *t) noexcept

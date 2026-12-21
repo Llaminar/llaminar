@@ -4303,12 +4303,20 @@ namespace llaminar2
                     max_mtp_draft_depth).forRoutedLayerInterval(
                         placement.first_model_layer,
                         placement.placementLayerCapacity());
+            const int num_experts = model_ctx_->concreteLoader().getInt(
+                model_ctx_->architecture() + ".expert_count", 0);
+            const bool routed_native_quantised = allRoutedExpertsNativeQuantisedFromLoader(
+                model_ctx_->concreteLoader(),
+                placement.placementLayerCapacity(),
+                num_experts,
+                placement.first_model_layer);
             moe_overlay_rank_batch_transport_registry_=prepareOriginalMoEOverlayRankBatchTransports({
                 .placement=placement,.owner_map=owner_map,.inventory=cluster_inventory_,.graph_family=graph_family,
                 .original_context=overlay_context,.physical_memory_authority=physical_memory_authority_,
                 .activation_batch_inventory=moe_expert_overlay_memory_admission_?moe_expert_overlay_memory_admission_->activation_batch_inventory:nullptr,
                 .original_cpu_joint_owners=snapshot->jointOwnerMap(),
-                .d_model=metadata.d_model,.top_k=top_k});
+                .d_model=metadata.d_model,.top_k=top_k,
+                .routed_experts_native_quantised=routed_native_quantised});
             return true;
         }
         catch (const std::exception &error)

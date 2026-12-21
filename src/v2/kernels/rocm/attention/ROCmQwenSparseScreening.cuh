@@ -2869,6 +2869,944 @@ __global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
 }
 
 // ============================================================================
+// M=1 2-Kernel Cooperative Decode Indexer (FP32 Q x K8 + Dynamic Live-Block Slices)
+// ============================================================================
+
+/**
+ * @brief Device-wide one-shot arrival barrier for cooperative M=1 QSA indexer phases.
+ * @details Uses GFX9 scalar global-coherent atomics + `s_sleep(1)` (KFD CWSR preemption safe)
+ *          + `buffer_wbinvl1_vol` / `s_dcache_inv` when waiting, and RDNA3 agent-scope acquire/release
+ *          atomics on non-GFX9 targets. Non-waiting CTAs (`wait_for_all == false`) arrive and exit
+ *          immediately without spinning.
+ */
+__device__ __forceinline__ void qsaGridArriveWait(
+    std::uint32_t *bar, unsigned expected, bool wait_for_all) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (expected <= 1u)
+    {
+        __syncthreads();
+        return;
+    }
+#if defined(__GFX9__)
+    __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (__builtin_amdgcn_readfirstlane(threadIdx.x) < 64u)
+    {
+        unsigned inc = 1u;
+        __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                         : "+s"(inc) : "s"(bar) : "memory");
+        if (wait_for_all)
+        {
+            if ((inc + 1u) < expected)
+            {
+                while (true)
+                {
+                    unsigned cur = 0u;
+                    __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                     : "=s"(cur) : "s"(bar) : "memory");
+                    if (cur >= expected)
+                        break;
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            __asm__ volatile("buffer_wbinvl1_vol\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+        }
+    }
+    if (wait_for_all)
+        __syncthreads();
+#else
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0u)
+    {
+        const unsigned old = __hip_atomic_fetch_add(bar, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if (wait_for_all && (old + 1u) < expected)
+        {
+            while (__hip_atomic_load(bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < expected)
+                __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    if (wait_for_all)
+    {
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+#endif
+#else
+    (void)bar; (void)expected; (void)wait_for_all;
+#endif
+}
+
+/**
+ * @brief M=1 Fused Stage 1: prepare completed pool (CTA 0) + all 4 query heads, FP32 Joint-16
+ *        query metadata, dual-992 histogram clear, and cooperative barrier clear (CTA 1).
+ * @tparam RankingOnly Original query-demand policy matching `preparePoolsAndQueries`.
+ * @details Collapses `preparePoolsAndQueries<<<5,128>>>` + `prepareQueryQ8Kernel<true,1><<<1,128>>>`
+ *          into 1 launch (`<<<2,128>>>`). Also clears `p.selected[1984..2007]` (slice counts and
+ *          one-shot arrival barrier words `selected[2000..2001]`) with zero extra workspace memory.
+ */
+template <bool RankingOnly>
+__global__ __launch_bounds__(128, 4) void preparePoolsAndQueryQ8M1FusedKernel(
+    QwenSparseIndexer p, ProjectionRowWork queryWork)
+{
+    __shared__ float sPool[128];
+    const int bid = int(blockIdx.x);
+    if (bid == 0)
+    {
+        preparePoolBlock(p, 0, sPool);
+        return;
+    }
+
+    const auto r = indexerReplay(p);
+    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    const int blocks = (r.prefix_tokens + 1) / 4;
+    const int d = int(threadIdx.x);
+
+    if (bid == 2)
+    {
+        if (blocks <= QwenSparseBlocks)
+            return;
+        if (blocks <= 1024)
+        {
+            // Direct exact top-512 path only uses barrier word [2000..2007]; zeroing 8 ints
+            // avoids the 8 KiB dual-histogram clear completely.
+            if (d < 8)
+                p.selected[2000 + d] = 0;
+            return;
+        }
+        // Clear gHLo[0..991], gHHi[992..1983], slice_cnt[1984..1999], and barrier words [2000..2007]
+        // (2008 ints = 502 4B-aligned quads). Safe because merge writes final 2048+ indices after bar1.
+        struct alignas(4) QsaU32x4 { std::uint32_t x, y, z, w; };
+        auto *hist4 = reinterpret_cast<QsaU32x4 *>(p.selected);
+        constexpr QsaU32x4 z4{0u, 0u, 0u, 0u};
+        #pragma unroll
+        for (int i = d; i < 502; i += 128)
+            hist4[i] = z4;
+        return;
+    }
+    if (bid != 1)
+        return;
+
+    constexpr int kWaves128 = 128 / kQsaWaveSize;
+    __shared__ float sQ[4][128];
+    __shared__ float sHeadWave[kWaves128][4];
+    __shared__ float sQL2[16];
+    __shared__ std::uint32_t sBad;
+
+    const int wave_id = d / kQsaWaveSize;
+    const int wave_lane = d % kQsaWaveSize;
+    if (d == 0)
+        sBad = 0u;
+
+    // All 4 M=1 indexer query heads share the exact same position, weight, and rotary factors.
+    // Computing rotaryFactors ONCE and iterating non-unrolled (#pragma unroll 1) collapses
+    // 12 inlined IEEE sin/cos copies (~52 KiB I-cache bloat) into 1 (~7 KiB) while preserving
+    // bit-exact 0-ULP query preparation and eliminating the global readback for query_q8_meta.
+    const bool active_row = (!RankingOnly) || queryWork.rowIsActive(0);
+    bool any_nf = false;
+    if (active_row)
+    {
+        const int position = r.position_origin + r.prefix_tokens;
+        require(position >= 0 && (p.rotary_source != QwenSparseRotarySource::TablePlanes || position < p.position_capacity));
+        const auto repr = p.representation;
+        const float q_weight = p.query_norm[d];
+        float cosine = 1.0f, sine = 0.0f;
+        if (d < p.rotary_dim)
+        {
+            const int half = p.rotary_dim >> 1;
+            const int pair = (p.rotary_dim == 64) ? (d & 31) : (d % half);
+            float nativeCosine, nativeSine;
+            detail::rotaryFactors(p.rotary_source, p.cosine, p.sine, position, pair, p.rotary_dim, p.rope_theta,
+                nativeCosine, nativeSine, reinterpret_cast<const float *>(&p.inverse_frequencies));
+            cosine = detail::roundRepresentation(nativeCosine, repr);
+            sine = detail::roundRepresentation(nativeSine, repr);
+        }
+
+        #pragma unroll 1
+        for (int h = 0; h < 4; ++h)
+        {
+            if constexpr (RankingOnly)
+                if (!queryWork.rowIsActive(h))
+                    continue;
+            const float value = detail::roundRepresentation(p.query[std::size_t(h) * 128 + d], repr);
+            sPool[d] = value * value;
+            __syncthreads();
+#if defined(__HIPCC__) && defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__GFX8__) || defined(__GFX9__) || \
+     (defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ == 64)))
+            if (d < 64)
+            {
+                float acc = sPool[d] + sPool[d + 64];
+                acc += __shfl_xor(acc, 32, 64);
+                acc += __shfl_xor(acc, 16, 64);
+#if defined(__gfx906__)
+                acc += dppRowShl<0x108>(acc);
+                acc += dppRowShl<0x104>(acc);
+                acc += dppRowShl<0x102>(acc);
+                acc += dppRowShl<0x101>(acc);
+#else
+                acc += __shfl_xor(acc, 8, 64);
+                acc += __shfl_xor(acc, 4, 64);
+                acc += __shfl_xor(acc, 2, 64);
+                acc += __shfl_xor(acc, 1, 64);
+#endif
+                if (d == 0) sPool[0] = acc;
+            }
+#else
+            if (d < 64) sPool[d] += sPool[d + 64];
+            __syncthreads();
+            if (d < 32)
+            {
+                float acc = sPool[d] + sPool[d + 32];
+                acc += __shfl_xor(acc, 16, 32);
+                acc += __shfl_xor(acc, 8, 32);
+                acc += __shfl_xor(acc, 4, 32);
+                acc += __shfl_xor(acc, 2, 32);
+                acc += __shfl_xor(acc, 1, 32);
+                if (d == 0) sPool[0] = acc;
+            }
+#endif
+            __syncthreads();
+            const float inverse = 1.0f / sqrtf(sPool[0] / 128.0f + p.norm_epsilon);
+            const float normalized = detail::roundRepresentation((value * inverse) * q_weight, repr);
+            float partner = 0.0f;
+            if (p.rotary_dim == 64)
+            {
+                const float swapped = __shfl_xor(normalized, 32, 64);
+                partner = (d < 32) ? -swapped : swapped;
+            }
+            else if (p.rotary_dim > 0)
+            {
+                __syncthreads();
+                sPool[d] = normalized;
+                __syncthreads();
+                if (d < p.rotary_dim)
+                {
+                    const int half = p.rotary_dim >> 1;
+                    partner = (d < half) ? -sPool[d + half] : sPool[d - half];
+                }
+            }
+            float qv = normalized;
+            if (d < p.rotary_dim)
+            {
+                const float first = detail::roundRepresentation(normalized * cosine, repr);
+                const float second = detail::roundRepresentation(partner * sine, repr);
+                qv = detail::roundRepresentation(first + second, repr);
+            }
+            require(isfinite(qv));
+            p.prepared_query[std::size_t(h) * 128 + d] = qv;
+            sQ[h][d] = qv;
+            if (blocks > 1024)
+            {
+                if (!isfinite(qv))
+                    any_nf = true;
+                const float wmax = qsaWaveMax(fabsf(qv));
+                if (wave_lane == 0)
+                    sHeadWave[wave_id][h] = wmax;
+            }
+            __syncthreads();
+        }
+    }
+
+    // For blocks <= 1024, screenRefineMergeM1CoopKernel uses either the trivial <=512 bypass
+    // or the direct exact FP32 top-512 path and never reads query_q8_meta.
+    if (blocks <= 1024)
+        return;
+
+    if (qsaWaveBallot(any_nf) != QsaWaveMask{0} && wave_lane == 0)
+        atomicOr(&sBad, 1u);
+    __syncthreads();
+
+    QwenSparseQueryQ8Meta *meta = p.query_q8_meta;
+    if (d == 0)
+    {
+        bool bad_q = false;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+        {
+            float max_abs = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kWaves128; ++w)
+                max_abs = fmaxf(max_abs, sHeadWave[w][h]);
+            if (!isfinite(max_abs) || max_abs > 1.0e18f)
+                bad_q = true;
+            meta->q_scale[h] = 0.0f;
+            meta->q2_scale[h] = 0.0f;
+        }
+        meta->sub_q_l2[0] = 0.0f;
+        meta->sub_q_l1[0] = 0.0f;
+        meta->sub_u_l2[0] = 0.0f;
+        meta->sub_eq_l2[0] = 0.0f;
+        sQL2[0] = 0.0f;
+        if (bad_q)
+            atomicOr(&sBad, 1u);
+    }
+
+    constexpr float k4Ulp = 4.0f * 0x1.0p-24f;
+    const int m = d >> 3;
+    const int lane8 = d & 7;
+    float sum_q2 = 0.0f, sum_q1 = 0.0f;
+    if (m >= 1)
+    {
+        #pragma unroll 4
+        for (int i = lane8; i < 128; i += 8)
+        {
+            float sq = 0.0f, abs_sq = 0.0f;
+            if (m & 1) { const float q = sQ[0][i]; sq += q; abs_sq += fabsf(q); }
+            if (m & 2) { const float q = sQ[1][i]; sq += q; abs_sq += fabsf(q); }
+            if (m & 4) { const float q = sQ[2][i]; sq += q; abs_sq += fabsf(q); }
+            if (m & 8) { const float q = sQ[3][i]; sq += q; abs_sq += fabsf(q); }
+            const float sq_hi = fabsf(sq) + k4Ulp * abs_sq;
+            float sq2 = sq_hi * sq_hi;
+            if (sq_hi != 0.0f && !(sq2 > 0.0f))
+                sq2 = 1.0e-30f;
+            sum_q2 += sq2;
+            sum_q1 += sq_hi;
+        }
+    }
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+    {
+        sum_q2 += __shfl_xor(sum_q2, off, kQsaWaveSize);
+        sum_q1 += __shfl_xor(sum_q1, off, kQsaWaveSize);
+    }
+    if (m >= 1 && lane8 == 0)
+    {
+        const float ql2 = sqrtf(sum_q2) * 1.00002f;
+        const float ql1 = sum_q1 * 1.00002f;
+        if (!isfinite(ql2) || !isfinite(ql1))
+            atomicOr(&sBad, 1u);
+        meta->sub_q_l2[m] = ql2;
+        meta->sub_q_l1[m] = ql1;
+        meta->sub_u_l2[m] = ql2;
+        meta->sub_eq_l2[m] = 0.0f;
+        sQL2[m] = ql2;
+    }
+    __syncthreads();
+
+    if (d == 0)
+    {
+        const float sum_q_l2 = (sQL2[1] + sQL2[2] + sQL2[4] + sQL2[8]) * 1.00002f;
+        meta->sum_q_l2 = isfinite(sum_q_l2) ? sum_q_l2 : 0.0f;
+        meta->flags = (sBad != 0u || !isfinite(sum_q_l2)) ? 1u : 0u;
+    }
+}
+
+/**
+ * @brief M=1 Fused Stage 2: cooperative FP32 Q x K8 screening + dynamic live-block P-way
+ *        16-lane DPP exact refinement + CTA-0 merge -> bit-identical `p.selected`.
+ * @details Collapses `screenPoolsFP32SingleRow256FusedHist` + `refineSliceMultiCTAKernel` +
+ *          `mergeSlicesMultiCTAKernel` into one resident cooperative dispatch (`G <= min(32, safeCUs)`).
+ *          - Phase 1 splits LIVE `blocks` evenly across all `G` CTAs (never capacity-strided).
+ *          - Phase 2 dynamically slices LIVE `blocks` across `P_live` CTAs using a disjoint
+ *            tail slice of `p.scores` when `((blocks+1)&~1) + P_live * dst_stride <= block_capacity`,
+ *            falling back seamlessly to the exact capacity-safe in-place `P` layout at high fill.
+ *          - Non-participating CTAs exit immediately after arrival at `bar0`/`bar1`.
+ *          - Static LDS overlays Phase 1 and Phase 2/3 via union (~20.8 KiB total -> 0 B spills).
+ */
+__global__ __launch_bounds__(256, 2) void screenRefineMergeM1CoopKernel(QwenSparseIndexer p)
+{
+    const auto r = indexerReplay(p);
+    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    const int bid = int(blockIdx.x);
+    const int G = int(gridDim.x);
+    const int tid = int(threadIdx.x);
+
+    if (r.live_rows <= 0)
+    {
+        if (bid == 0 && tid == 0)
+        {
+            p.selected_count[0] = 0;
+            if (p.selection_observations)
+                p.selection_observations[0] = {0, 0, 0, 0};
+        }
+        return;
+    }
+    const int visible = r.prefix_tokens + 1;
+    const int blocks = visible / 4;
+    if (blocks <= QwenSparseBlocks)
+    {
+        if (bid == 0)
+        {
+            for (int token = tid; token < visible; token += 256)
+                p.selected[token] = token;
+            if (tid == 0)
+            {
+                p.selected_count[0] = visible;
+                if (p.selection_observations)
+                    p.selection_observations[0] = {0, 0, 0, 0};
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) float sQ[4][128]; // 2,048 B retained across Phase 1 & Phase 2
+    union QsaM1CoopSmem
+    {
+        struct
+        {
+            std::uint32_t sK[64][33]; // 8,448 B
+            float4 sKm[64];           // 1,024 B
+            QsaFP32RowMetaLDS sMeta;  //   144 B
+            std::uint32_t sHLo[992];  // 3,968 B
+            std::uint32_t sHHi[992];  // 3,968 B -> 17,552 B
+        } scr;
+        struct
+        {
+            Q8RefineBankStorage s;    // ~18,672 B
+            int sOff[17];             //      68 B
+        } ref;
+    };
+    __shared__ __align__(16) QsaM1CoopSmem smem;
+
+    const int wave_id = tid / kQsaWaveSize;
+    const int wave_lane = tid % kQsaWaveSize;
+    const float *qb = p.prepared_query;
+    reinterpret_cast<float *>(sQ)[tid] = qb[tid];
+    reinterpret_cast<float *>(sQ)[tid + 256] = qb[tid + 256];
+    std::int32_t *sel_row = p.selected;
+    auto *pk = reinterpret_cast<std::uint32_t *>(p.scores);
+
+    int bank_sz = 0, bank_act = 0;
+    std::uint64_t min_key = 0ULL;
+
+    if (blocks <= 1024)
+    {
+        // Direct exact FP32 top-512 path for 512 < blocks <= 1024 (2K..4K context):
+        // bypasses Q8 screening, 1,984-bin global histogram atomics, and Phase 2 refinement
+        // while executing the exact 16-lane DPP 4+5+4+1 FP32 oracle arithmetic and sharing
+        // the single final q8CompactBank512 + p.selected writeback tail (bit-identical memcmp==0).
+        const int active_direct = (G < ((blocks + 15) / 16)) ? G : ((blocks + 15) / 16);
+        if (bid >= active_direct)
+            return;
+        __syncthreads();
+        const int sub_lane = tid & 15;
+        const int sub_grp = tid >> 4;
+        const float *qA = &sQ[0][0] + sub_lane;
+        const float *qB = qA + 16;
+        #pragma unroll 1
+        for (int b = bid * 16 + sub_grp; b < blocks; b += active_direct * 16)
+        {
+            const float *kp = p.pooled_keys + std::size_t(b) * 128 + sub_lane;
+            const float k0 = kp[0], k1 = kp[32], k2 = kp[64], k3 = kp[96];
+            const float k4 = kp[16], k5 = kp[48], k6 = kp[80], k7 = kp[112];
+            float a0 = fmaf(qA[96],  k3, fmaf(qA[64],  k2, fmaf(qA[32],  k1, fmaf(qA[0],   k0, 0.0f))));
+            float a1 = fmaf(qA[224], k3, fmaf(qA[192], k2, fmaf(qA[160], k1, fmaf(qA[128], k0, 0.0f))));
+            float a2 = fmaf(qA[352], k3, fmaf(qA[320], k2, fmaf(qA[288], k1, fmaf(qA[256], k0, 0.0f))));
+            float a3 = fmaf(qA[480], k3, fmaf(qA[448], k2, fmaf(qA[416], k1, fmaf(qA[384], k0, 0.0f))));
+            a0 += fmaf(qB[96],  k7, fmaf(qB[64],  k6, fmaf(qB[32],  k5, fmaf(qB[0],   k4, 0.0f))));
+            a1 += fmaf(qB[224], k7, fmaf(qB[192], k6, fmaf(qB[160], k5, fmaf(qB[128], k4, 0.0f))));
+            a2 += fmaf(qB[352], k7, fmaf(qB[320], k6, fmaf(qB[288], k5, fmaf(qB[256], k4, 0.0f))));
+            a3 += fmaf(qB[480], k7, fmaf(qB[448], k6, fmaf(qB[416], k5, fmaf(qB[384], k4, 0.0f))));
+            const float v0 = reduce16ExactLane0(a0);
+            const float v1 = reduce16ExactLane0(a1);
+            const float v2 = reduce16ExactLane0(a2);
+            const float v3 = reduce16ExactLane0(a3);
+            if (sub_lane == 0)
+            {
+                float score = 0.0f;
+                score += fmaxf(0.0f, v0);
+                score += fmaxf(0.0f, v1);
+                score += fmaxf(0.0f, v2);
+                score += fmaxf(0.0f, v3);
+                score *= kQsaInvSqrt128;
+                require(isfinite(score));
+                const std::uint64_t key = bounded_selection::key(detail::floatBits(score), static_cast<std::uint32_t>(b));
+                pk[2 * b + 0] = static_cast<std::uint32_t>(key & 0xffffffffULL);
+                pk[2 * b + 1] = static_cast<std::uint32_t>(key >> 32);
+            }
+        }
+        qsaGridArriveWait(reinterpret_cast<std::uint32_t *>(sel_row + 2000), static_cast<unsigned>(active_direct), bid == 0);
+        if (bid != 0)
+            return;
+        if (tid == 0)
+        {
+            smem.ref.s.obs_compactions = 0ULL;
+            smem.ref.s.obs_compacted_keys = 0ULL;
+            smem.ref.s.obs_radix_passes = 0ULL;
+        }
+        struct alignas(4) QsaU32x2 { std::uint32_t lo, hi; };
+        const auto *src64 = reinterpret_cast<const QsaU32x2 *>(pk);
+        for (int b = tid; b < blocks; b += 256)
+        {
+            const QsaU32x2 v = src64[b];
+            smem.ref.s.bank[0][b] = static_cast<std::uint64_t>(v.lo) | (static_cast<std::uint64_t>(v.hi) << 32);
+        }
+        bank_sz = blocks;
+        bank_act = 0;
+        min_key = 0ULL;
+        __syncthreads();
+    }
+    else
+    {
+    // Cap Phase 1 active CTAs to live 64-block tiles so idle CTAs never zero/flush 1,984 bins.
+    const int active_p1 = (G < ((blocks + 63) / 64)) ? G : ((blocks + 63) / 64);
+    if (bid >= active_p1)
+        return;
+
+    if (tid < 248)
+    {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        reinterpret_cast<uint4 *>(smem.scr.sHLo)[tid] = z4;
+        reinterpret_cast<uint4 *>(smem.scr.sHHi)[tid] = z4;
+    }
+    if (tid < 16)
+    {
+        const QwenSparseQueryQ8Meta &gm = p.query_q8_meta[0];
+        constexpr float kRadScale = 1.00002f * kQsaInvSqrt128Hi;
+        smem.scr.sMeta.sub_l2_l1[tid] = make_float2(
+            tid ? gm.sub_q_l2[tid] * kRadScale : 0.0f,
+            tid ? gm.sub_q_l1[tid] * kRadScale : 0.0f);
+        if (tid == 0)
+        {
+            smem.scr.sMeta.eps_q = (64.0f * 0x1.0p-24f) * gm.sum_q_l2 * kQsaInvSqrt128Hi;
+            smem.scr.sMeta.flags = gm.flags;
+        }
+    }
+    __syncthreads();
+
+    // ---- Phase 1: Dynamic live-block FP32 screening + dual-992 histogram flush ----
+    const int k_start = (bid * blocks) / active_p1;
+    const int k_end = ((bid + 1) * blocks) / active_p1;
+    const int kl = tid >> 2;
+    const int sub4 = tid & 3;
+    const auto *q0_4 = reinterpret_cast<const float4 *>(sQ[0]);
+    const auto *q1_4 = reinterpret_cast<const float4 *>(sQ[1]);
+    const auto *q2_4 = reinterpret_cast<const float4 *>(sQ[2]);
+    const auto *q3_4 = reinterpret_cast<const float4 *>(sQ[3]);
+    std::uint32_t zlo = 0u, zhi = 0u;
+
+    #pragma unroll 1
+    for (int tb = k_start; tb < k_end; tb += 64)
+    {
+        const int tlen = (k_end - tb < 64) ? (k_end - tb) : 64;
+        {
+            const auto *baseRec = reinterpret_cast<const uint2 *>(p.pooled_keys_q8 + tb);
+            uint2 pfK[4];
+            #pragma unroll
+            for (int it = 0; it < 4; ++it)
+            {
+                const int i = it * 256 + tid;
+                const int pk_l = i >> 4;
+                const int w2 = i & 15;
+                pfK[it] = (pk_l < tlen) ? baseRec[pk_l * 17 + w2] : make_uint2(0u, 0u);
+            }
+            const uint2 pfKm = (tid < tlen) ? baseRec[tid * 17 + 16] : make_uint2(0u, 0x7c007c00u);
+            #pragma unroll
+            for (int it = 0; it < 4; ++it)
+            {
+                const int i = it * 256 + tid;
+                const int pk_l = i >> 4;
+                const int w2 = i & 15;
+                smem.scr.sK[pk_l][w2 * 2 + 0] = pfK[it].x;
+                smem.scr.sK[pk_l][w2 * 2 + 1] = pfK[it].y;
+            }
+            if (tid < 64)
+                smem.scr.sKm[tid] = qsaDecodeKeyMeta(pfKm);
+        }
+        __syncthreads();
+
+        if (kl < tlen)
+        {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const int w_beg = sub4 * 8;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                const int w = w_beg + j;
+                const std::uint32_t kw = smem.scr.sK[kl][w];
+                const float k0 = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
+                const float k1 = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
+                const float k2 = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
+                const float k3 = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
+                const float4 q0 = q0_4[w];
+                d0 = fmaf(q0.w, k3, fmaf(q0.z, k2, fmaf(q0.y, k1, fmaf(q0.x, k0, d0))));
+                const float4 q1 = q1_4[w];
+                d1 = fmaf(q1.w, k3, fmaf(q1.z, k2, fmaf(q1.y, k1, fmaf(q1.x, k0, d1))));
+                const float4 q2 = q2_4[w];
+                d2 = fmaf(q2.w, k3, fmaf(q2.z, k2, fmaf(q2.y, k1, fmaf(q2.x, k0, d2))));
+                const float4 q3 = q3_4[w];
+                d3 = fmaf(q3.w, k3, fmaf(q3.z, k2, fmaf(q3.y, k1, fmaf(q3.x, k0, d3))));
+            }
+            d0 += __shfl_xor(d0, 2, kQsaWaveSize);
+            d1 += __shfl_xor(d1, 2, kQsaWaveSize);
+            d2 += __shfl_xor(d2, 2, kQsaWaveSize);
+            d3 += __shfl_xor(d3, 2, kQsaWaveSize);
+            d0 += __shfl_xor(d0, 1, kQsaWaveSize);
+            d1 += __shfl_xor(d1, 1, kQsaWaveSize);
+            d2 += __shfl_xor(d2, 1, kQsaWaveSize);
+            d3 += __shfl_xor(d3, 1, kQsaWaveSize);
+            if (sub4 == 0)
+            {
+                const std::uint32_t pv = qsaPackFP32Joint16BF16(smem.scr.sMeta, smem.scr.sKm[kl], d0, d1, d2, d3);
+                pk[tb + kl] = pv;
+                const std::uint32_t blo = q8Bf16ToBin992(pv & 0xffffu);
+                const std::uint32_t bhi = q8Bf16ToBin992(pv >> 16);
+                if (blo == 0u) ++zlo; else atomicAdd(&smem.scr.sHLo[blo], 1u);
+                if (bhi == 0u) ++zhi; else atomicAdd(&smem.scr.sHHi[bhi], 1u);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int off = kQsaWaveSize >> 1; off > 0; off >>= 1)
+    {
+        zlo += __shfl_xor(zlo, off, kQsaWaveSize);
+        zhi += __shfl_xor(zhi, off, kQsaWaveSize);
+    }
+    if (wave_lane == 0)
+    {
+        if (zlo != 0u) atomicAdd(&smem.scr.sHLo[0], zlo);
+        if (zhi != 0u) atomicAdd(&smem.scr.sHHi[0], zhi);
+    }
+    __syncthreads();
+
+    auto *gHLo = reinterpret_cast<std::uint32_t *>(sel_row);
+    auto *gHHi = gHLo + 992;
+    for (int i = tid; i < 992; i += 256)
+    {
+        const std::uint32_t vlo = smem.scr.sHLo[i];
+        const std::uint32_t vhi = smem.scr.sHHi[i];
+        if (vlo != 0u) atomicAdd(&gHLo[i], vlo);
+        if (vhi != 0u) atomicAdd(&gHHi[i], vhi);
+    }
+
+    // ---- Phase 2 dynamic live-block geometry & Barrier 0 ----
+    const int p_try = (active_p1 < 16) ? active_p1 : 16;
+    const int p_live_raw = (blocks + 63) / 64;
+    const int p_live_try = (p_live_raw < p_try) ? p_live_raw : p_try;
+    const int max_slice_try = (blocks + p_live_try - 1) / p_live_try;
+    const int dst_stride_try = (2 * max_slice_try < 1024) ? (2 * max_slice_try) : 1024;
+    const int disjoint_off = (blocks + 1) & ~1;
+    const bool use_disjoint = (disjoint_off + p_live_try * dst_stride_try <= p.block_capacity);
+    const int p_cap_raw = p.block_capacity / 1024;
+    const int p_cap = (p_cap_raw < p_try) ? p_cap_raw : p_try;
+    const int P_live = use_disjoint ? p_live_try : p_cap;
+    const int slice_cap_inplace = (p.block_capacity / P_live) & ~1;
+    const int out_off = use_disjoint ? disjoint_off : 0;
+    const int dst_stride = use_disjoint ? dst_stride_try : slice_cap_inplace;
+
+    const bool active_p2 = (bid < P_live);
+    qsaGridArriveWait(reinterpret_cast<std::uint32_t *>(sel_row + 2000), static_cast<unsigned>(active_p1), active_p2);
+    if (!active_p2)
+        return;
+
+    // ---- Phase 2: P_live-CTA exact 16-lane DPP refinement ----
+    const int part = bid;
+    const int beg = use_disjoint ? ((part * blocks) / P_live) : (part * slice_cap_inplace);
+    const int end = use_disjoint
+        ? (((part + 1) * blocks) / P_live)
+        : ((part == P_live - 1) ? blocks : ((beg + slice_cap_inplace < blocks) ? (beg + slice_cap_inplace) : blocks));
+    const QsaWaveMask prior_wave = (QsaWaveMask{1} << wave_lane) - QsaWaveMask{1};
+
+    if (beg >= blocks)
+    {
+        if (tid == 0)
+            sel_row[1984 + part] = 0;
+    }
+    else
+    {
+        if (tid == 0)
+        {
+            smem.ref.s.obs_compactions = 0ULL;
+            smem.ref.s.obs_compacted_keys = 0ULL;
+            smem.ref.s.obs_radix_passes = 0ULL;
+        }
+        if (wave_id < 2)
+        {
+            const std::uint32_t *hist = (wave_id == 0) ? gHLo : gHHi;
+            const bool upper = (wave_id == 1);
+            if constexpr (kQsaWaveSize >= 64)
+            {
+                std::uint32_t tot = 0u;
+                struct alignas(4) QsaU32x4 { std::uint32_t x, y, z, w; };
+                QsaU32x4 b0{}, b1{}, b2{}, b3{};
+                if (wave_lane < 62)
+                {
+                    const auto *h4 = reinterpret_cast<const QsaU32x4 *>(hist + wave_lane * 16);
+                    b0 = h4[0]; b1 = h4[1]; b2 = h4[2]; b3 = h4[3];
+                    tot = (b0.x + b0.y + b0.z + b0.w) + (b1.x + b1.y + b1.z + b1.w) +
+                          (b2.x + b2.y + b2.z + b2.w) + (b3.x + b3.y + b3.z + b3.w);
+                }
+                std::uint32_t suf = tot;
+                #pragma unroll
+                for (int d = 1; d <= 32; d <<= 1)
+                {
+                    const auto o = __shfl_down(suf, d, 64);
+                    if (wave_lane + d < 64)
+                        suf += o;
+                }
+                const auto parent_total = __shfl(suf, 0, 64);
+                require(parent_total >= static_cast<std::uint32_t>(QwenSparseBlocks));
+                std::uint32_t gt = suf - tot;
+                if (gt < static_cast<std::uint32_t>(QwenSparseBlocks) &&
+                    static_cast<std::uint32_t>(QwenSparseBlocks) <= suf)
+                {
+                    const std::uint32_t arr[16] = {
+                        b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w,
+                        b2.x, b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w};
+                    int sel = -1;
+                    for (int i = 15; i >= 0; --i)
+                    {
+                        if (sel < 0)
+                        {
+                            if (static_cast<std::uint32_t>(QwenSparseBlocks) <= gt + arr[i])
+                                sel = i;
+                            else
+                                gt += arr[i];
+                        }
+                    }
+                    require(sel >= 0);
+                    const int bin = wave_lane * 16 + sel;
+                    const int val = upper
+                        ? ((bin >= 991) ? 0x7f80 : (0x3b80 + (bin << 1) + 1))
+                        : ((bin <= 0) ? 0x0000 : (0x3b80 + (bin << 1)));
+                    if (upper) smem.ref.s.rank = val; else smem.ref.s.shift = val;
+                }
+            }
+            else
+            {
+                std::uint32_t tot = 0u;
+                for (int i = 0; i < 31; ++i)
+                    tot += hist[wave_lane * 31 + i];
+                std::uint32_t suf = tot;
+                #pragma unroll
+                for (int d = 1; d <= 16; d <<= 1)
+                {
+                    const auto o = __shfl_down(suf, d, 32);
+                    if (wave_lane + d < 32)
+                        suf += o;
+                }
+                const auto parent_total = __shfl(suf, 0, 32);
+                require(parent_total >= static_cast<std::uint32_t>(QwenSparseBlocks));
+                std::uint32_t gt = suf - tot;
+                if (gt < static_cast<std::uint32_t>(QwenSparseBlocks) &&
+                    static_cast<std::uint32_t>(QwenSparseBlocks) <= suf)
+                {
+                    int sel = -1;
+                    for (int i = 30; i >= 0; --i)
+                    {
+                        const std::uint32_t cv = hist[wave_lane * 31 + i];
+                        if (sel < 0)
+                        {
+                            if (static_cast<std::uint32_t>(QwenSparseBlocks) <= gt + cv)
+                                sel = i;
+                            else
+                                gt += cv;
+                        }
+                    }
+                    require(sel >= 0);
+                    const int bin = wave_lane * 31 + sel;
+                    const int val = upper
+                        ? ((bin >= 991) ? 0x7f80 : (0x3b80 + (bin << 1) + 1))
+                        : ((bin <= 0) ? 0x0000 : (0x3b80 + (bin << 1)));
+                    if (upper) smem.ref.s.rank = val; else smem.ref.s.shift = val;
+                }
+            }
+        }
+        __syncthreads();
+        std::uint32_t dyn_tL = static_cast<std::uint32_t>(smem.ref.s.shift);
+        const std::uint32_t t_H_val = static_cast<std::uint32_t>(smem.ref.s.rank);
+
+        int bank_sz = 0, bank_act = 0, n_buf = 0;
+        std::uint64_t min_key = 0ULL;
+        int iter = 0;
+        for (int base = beg; base < end; base += 256, ++iter)
+        {
+            const int blk = base + tid;
+            const bool v = blk < end;
+            const std::uint32_t w = v ? pk[blk] : 0u;
+            const bool pass = v && ((w >> 16) >= dyn_tL);
+            const bool def_in = pass && ((w & 0xffffu) > t_H_val);
+            const QsaWaveMask pm = qsaWaveBallot(pass);
+            const int wc_off = (iter & 1) * kQsaWaves256;
+            if (wave_lane == 0)
+                smem.ref.s.wave_cnt[wc_off + wave_id] = static_cast<std::uint32_t>(qsaWavePopc(pm));
+            __syncthreads();
+            int before = qsaWavePopc(pm & prior_wave), total = 0;
+            #pragma unroll
+            for (int wv = 0; wv < kQsaWaves256; ++wv)
+            {
+                const int wc = static_cast<int>(smem.ref.s.wave_cnt[wc_off + wv]);
+                if (wv < wave_id) before += wc;
+                total += wc;
+            }
+            if (total > 0)
+            {
+                if (n_buf + total > 256)
+                    q8FlushRefineBuffer16(p, smem.ref.s, &sQ[0][0], n_buf, bank_sz, bank_act, min_key, dyn_tL);
+                if (pass)
+                    smem.ref.s.ambig_blk[n_buf + before] = static_cast<std::int32_t>(
+                        static_cast<std::uint32_t>(blk) | (def_in ? 0x80000000u : 0u));
+                n_buf += total;
+            }
+        }
+        __syncthreads();
+        if (n_buf > 0)
+            q8FlushRefineBuffer16(p, smem.ref.s, &sQ[0][0], n_buf, bank_sz, bank_act, min_key, dyn_tL);
+        if (bank_sz > QwenSparseBlocks)
+            q8CompactBank512(smem.ref.s, bank_sz, bank_act, min_key);
+
+        std::uint32_t *dst32 = pk + out_off + part * dst_stride;
+        const auto *src64 = smem.ref.s.bank[bank_act];
+        for (int i = tid; i < bank_sz; i += 256)
+        {
+            const std::uint64_t val = src64[i];
+            dst32[2 * i + 0] = static_cast<std::uint32_t>(val & 0xffffffffULL);
+            dst32[2 * i + 1] = static_cast<std::uint32_t>(val >> 32);
+        }
+        if (tid == 0)
+            sel_row[1984 + part] = bank_sz;
+    }
+
+    // ---- Barrier 1 -> CTA 0 merges P_live refined slices into final p.selected ----
+    qsaGridArriveWait(reinterpret_cast<std::uint32_t *>(sel_row + 2001), static_cast<unsigned>(P_live), bid == 0);
+    if (bid != 0)
+        return;
+
+    if (tid < 16)
+    {
+        const int cnt = (tid < P_live) ? sel_row[1984 + tid] : 0;
+        int inc = cnt;
+        #pragma unroll
+        for (int d = 1; d < 16; d <<= 1)
+        {
+            const int o = __shfl_up(inc, d, 16);
+            if (tid >= d)
+                inc += o;
+        }
+        smem.ref.sOff[tid] = inc - cnt;
+        if (tid == 15)
+            smem.ref.sOff[16] = inc;
+    }
+    if (tid == 0)
+    {
+        smem.ref.s.obs_compactions = 0ULL;
+        smem.ref.s.obs_compacted_keys = 0ULL;
+        smem.ref.s.obs_radix_passes = 0ULL;
+    }
+    __syncthreads();
+
+    const int N = smem.ref.sOff[P_live];
+    struct alignas(4) QsaU32x2 { std::uint32_t lo, hi; };
+    auto loadSliceKey = [&](int g) __attribute__((always_inline)) -> std::uint64_t {
+        int part_idx = 0;
+        if (g >= smem.ref.sOff[part_idx + 8]) part_idx += 8;
+        if (g >= smem.ref.sOff[part_idx + 4]) part_idx += 4;
+        if (g >= smem.ref.sOff[part_idx + 2]) part_idx += 2;
+        if (g >= smem.ref.sOff[part_idx + 1]) part_idx += 1;
+        const int loc = g - smem.ref.sOff[part_idx];
+        const auto *src64 = reinterpret_cast<const QsaU32x2 *>(pk + out_off + part_idx * dst_stride);
+        const QsaU32x2 v = src64[loc];
+        return static_cast<std::uint64_t>(v.lo) | (static_cast<std::uint64_t>(v.hi) << 32);
+    };
+
+    if (N <= 1024)
+    {
+        for (int g = tid; g < N; g += 256)
+            smem.ref.s.bank[0][g] = loadSliceKey(g);
+        bank_sz = N;
+        __syncthreads();
+    }
+    else
+    {
+        auto *h1024 = reinterpret_cast<std::uint32_t *>(smem.ref.s.bank[1]);
+        for (int i = tid; i < 1024; i += 256)
+            h1024[i] = 0u;
+        __syncthreads();
+        std::uint32_t z0 = 0u, zmax = 0u;
+        for (int g = tid; g < N; g += 256)
+        {
+            const std::uint64_t val = loadSliceKey(g);
+            const std::uint32_t bin = q8Bf16ToBin1024(static_cast<std::uint32_t>(val >> 48));
+            if (bin == 0u) ++z0;
+            else if (bin == 1023u) ++zmax;
+            else atomicAdd(&h1024[bin], 1u);
+        }
+        #pragma unroll
+        for (int off = kQsaWaveSize >> 1; off > 0; off >>= 1)
+        {
+            z0 += __shfl_xor(z0, off, kQsaWaveSize);
+            zmax += __shfl_xor(zmax, off, kQsaWaveSize);
+        }
+        if (wave_lane == 0)
+        {
+            if (z0 != 0u) atomicAdd(&h1024[0], z0);
+            if (zmax != 0u) atomicAdd(&h1024[1023], zmax);
+        }
+        __syncthreads();
+        const std::uint32_t bf16_cut = q8FindHistBF16_1024(h1024, smem.ref.s.shift, false);
+        if (tid == 0)
+        {
+            ++smem.ref.s.obs_compactions;
+            smem.ref.s.obs_compacted_keys += static_cast<std::uint64_t>(N);
+        }
+        const std::uint64_t cut64 = static_cast<std::uint64_t>(bf16_cut) << 48;
+
+        for (int base = 0; base < N; base += 256)
+        {
+            const int g = base + tid;
+            const bool v = g < N;
+            const std::uint64_t val = v ? loadSliceKey(g) : 0ULL;
+            const bool keep = v && (min_key != 0ULL ? (val > min_key) : (val >= cut64));
+            const QsaWaveMask km = qsaWaveBallot(keep);
+            if (wave_lane == 0)
+                smem.ref.s.wave_cnt[wave_id] = static_cast<std::uint32_t>(qsaWavePopc(km));
+            __syncthreads();
+            int kb = qsaWavePopc(km & prior_wave), kt = 0;
+            #pragma unroll
+            for (int w = 0; w < kQsaWaves256; ++w)
+            {
+                const int wc = static_cast<int>(smem.ref.s.wave_cnt[w]);
+                if (w < wave_id) kb += wc;
+                kt += wc;
+            }
+            if (keep)
+            {
+                const int dst_idx = bank_sz + kb;
+                require(dst_idx < 1024);
+                smem.ref.s.bank[bank_act][dst_idx] = val;
+            }
+            bank_sz += kt;
+            __syncthreads();
+            if (bank_sz > 768)
+                q8CompactBank512(smem.ref.s, bank_sz, bank_act, min_key);
+        }
+        __syncthreads();
+    }
+    } // end else (blocks > 1024)
+
+    require(bank_sz >= QwenSparseBlocks);
+    if (bank_sz > QwenSparseBlocks)
+        q8CompactBank512(smem.ref.s, bank_sz, bank_act, min_key);
+
+    const auto *fb = smem.ref.s.bank[bank_act];
+    for (int i = tid; i < QwenSparseBlocks; i += 256)
+    {
+        const int blk = bounded_selection::originalId(fb[i]);
+        #pragma unroll
+        for (int member = 0; member < 4; ++member)
+            sel_row[i * 4 + member] = blk * 4 + member;
+    }
+    if (tid < visible % 4)
+        sel_row[2048 + tid] = blocks * 4 + tid;
+    if (tid == 0)
+    {
+        p.selected_count[0] = 2048 + visible % 4;
+        if (p.selection_observations)
+            p.selection_observations[0] = {
+                static_cast<std::uint64_t>(blocks),
+                smem.ref.s.obs_compactions,
+                smem.ref.s.obs_compacted_keys,
+                smem.ref.s.obs_radix_passes};
+    }
+}
+
+// ============================================================================
 // Single-CTA per row path for prefill M > 16 (already saturates all 60 CUs)
 // ============================================================================
 

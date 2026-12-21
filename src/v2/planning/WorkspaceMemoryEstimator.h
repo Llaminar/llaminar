@@ -92,6 +92,8 @@ struct WorkspaceMemoryGeometry
     bool apportioned_routed_experts = false; ///< Experts are whole-owner slices, not TP slices.
     /// Stationary TensorSharded CUDA QFN lowers every routed/GDN/QSA layer into persistent megakernels.
     bool cuda_qfn_persistent_megakernels = false;
+    /// TensorSharded ROCm QFN lowers every routed/GDN/QSA layer into persistent megakernels.
+    bool rocm_qfn_persistent_megakernels = false;
     /**
      * @brief Whether backend dispatch may be queried on this local device.
      *

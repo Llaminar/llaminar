@@ -302,20 +302,24 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        // Static 2-load slc-only (L1-cached, L2-bypass) buffer issue: eliminates 2x L1-bypassed scale traffic
-        // across even/odd half_part lanes AND 64-bit address arithmetic while preserving exact vmcnt(2)!
+        // Non-temporal (glc|slc) payload + branch-free L1-cached scale loads with incremental 512-task addressing.
         const auto pay_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(payload);
         const auto sc_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(scales_bytes);
-        const auto load_q8 = [&](unsigned t, int4& wv, unsigned short& sv, unsigned& blk_out) {
-            unsigned blk = 0u, lc = 0u;
-            col_div.divmod(t, blk, lc);
-            blk_out = blk;
-            const unsigned elem = blk * n_cols + (cb + lc);
-            wv = llaminar2::rocm::full_hc_native::slcBufLoadInt4(
+        unsigned db = 0u, dc = 0u;
+        col_div.divmod(512u, db, dc);
+        const unsigned de = db * n_cols + dc;
+        const unsigned wrap_de = n_cols - cols;
+        const auto step_512 = [&](unsigned& blk, unsigned& lc, unsigned& elem) __attribute__((always_inline)) {
+            lc += dc;
+            const bool carry = (lc >= cols);
+            lc -= carry ? cols : 0u;
+            blk += db + (carry ? 1u : 0u);
+            elem += de + (carry ? wrap_de : 0u);
+        };
+        const auto load_q8_elem = [&](unsigned elem, int4& wv, unsigned short& sv) __attribute__((always_inline)) {
+            wv = llaminar2::rocm::full_hc_native::ntBufLoadInt4(
                 pay_view, (elem << 5) | (half_part << 4));
-            sv = (half_part == 0u)
-                ? llaminar2::rocm::full_hc_native::slcBufLoadU16(sc_view, elem << 1)
-                : static_cast<unsigned short>(0u);
+            sv = llaminar2::rocm::full_hc_native::slcBufLoadU16(sc_view, elem << 1);
         };
         const auto consume_q8 = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
@@ -341,34 +345,48 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         if (pair_id < total_tasks) {
             int4 w_a{}, w_b{}, w_t{};
             unsigned short s_a = 0u, s_b = 0u, s_t = 0u;
-            unsigned blk_a = 0u, blk_b = 0u, blk_t = 0u;
-            // On SSMOut (48x43 = 2,064 = 4*512 + 16), prefetch the 16-task 5th-pass tail on Wave 0
-            // BEFORE Pass 0 so its HBM2 RTT hides 100% behind Passes 0..3 instead of stalling 59/60 waves!
+            unsigned blk_a = 0u, lc_a = 0u, elem_a = 0u;
+            unsigned blk_b = 0u, lc_b = 0u, elem_b = 0u;
+            unsigned blk_t = 0u;
             const bool has_tail5 = CompactPath && !InlineConv &&
                 (total_tasks > 2048u && total_tasks <= 2560u) && (pair_id + 2048u < total_tasks);
             const unsigned loop_lim = (CompactPath && !InlineConv && total_tasks > 2048u && total_tasks <= 2560u)
                 ? 2048u : total_tasks;
-            load_q8(pair_id, w_a, s_a, blk_a);
-            if constexpr (CompactPath && !InlineConv) {
-                if (has_tail5) load_q8(pair_id + 2048u, w_t, s_t, blk_t);
-            }
             unsigned t = pair_id;
-            // Branch-free steady-state 2-in-flight loop (vmcnt(2)) + 1-copy epilogue (compact L1I!).
+            col_div.divmod(pair_id, blk_a, lc_a);
+            elem_a = blk_a * n_cols + (cb + lc_a);
+            load_q8_elem(elem_a, w_a, s_a);
+            if constexpr (CompactPath && !InlineConv) {
+                if (has_tail5) {
+                    unsigned lc_t = 0u;
+                    col_div.divmod(pair_id + 2048u, blk_t, lc_t);
+                    load_q8_elem(blk_t * n_cols + (cb + lc_t), w_t, s_t);
+                }
+            }
+            // Branch-free steady-state 2-in-flight loop (vmcnt(3)) with incremental addressing + 1-copy epilogue.
 #pragma unroll 1
             for (; t + 1024u < loop_lim; t += 1024u) {
-                load_q8(t + 512u, w_b, s_b, blk_b);
+                blk_b = blk_a; lc_b = lc_a; elem_b = elem_a;
+                step_512(blk_b, lc_b, elem_b);
+                load_q8_elem(elem_b, w_b, s_b);
                 consume_q8(t, blk_a, w_a, s_a);
-                load_q8(t + 1024u, w_a, s_a, blk_a);
+                blk_a = blk_b; lc_a = lc_b; elem_a = elem_b;
+                step_512(blk_a, lc_a, elem_a);
+                load_q8_elem(elem_a, w_a, s_a);
                 consume_q8(t + 512u, blk_b, w_b, s_b);
             }
 #pragma unroll 1
             for (;;) {
                 const bool has_next = (t + 512u < loop_lim);
-                if (has_next) load_q8(t + 512u, w_b, s_b, blk_b);
+                if (has_next) {
+                    blk_b = blk_a; lc_b = lc_a; elem_b = elem_a;
+                    step_512(blk_b, lc_b, elem_b);
+                    load_q8_elem(elem_b, w_b, s_b);
+                }
                 consume_q8(t, blk_a, w_a, s_a);
                 if (!has_next) break;
                 t += 512u;
-                w_a = w_b; s_a = s_b; blk_a = blk_b;
+                w_a = w_b; s_a = s_b; blk_a = blk_b; lc_a = lc_b; elem_a = elem_b;
             }
             if constexpr (CompactPath && !InlineConv) {
                 if (has_tail5) consume_q8(pair_id + 2048u, blk_t, w_t, s_t);
@@ -440,6 +458,14 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                 if (p == 0u) {
                     preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        // Anchor conv consumption after gdnFold16Ascending so LLVM keeps the 8 global
+                        // conv loads overlapped with the LDS fold instead of hoisting s_waitcnt(0) ahead.
+                        asm volatile(""
+                            : "+v"(c0), "+v"(c1), "+v"(c2),
+                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3), "+v"(b_val)
+                            : "v"(final_total));
+#endif
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
                         float sum = 0.0f;
                         sum += c0 * w0;
@@ -693,6 +719,14 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                 if (p == 0u) {
                     preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        // Anchor conv consumption after gdnFold16Ascending so LLVM keeps the 8 global
+                        // conv loads overlapped with the LDS fold instead of hoisting s_waitcnt(0) ahead.
+                        asm volatile(""
+                            : "+v"(c0), "+v"(c1), "+v"(c2),
+                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3), "+v"(b_val)
+                            : "v"(final_total));
+#endif
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
                         float sum = 0.0f;
                         sum += c0 * w0;
@@ -948,6 +982,14 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                 if (p == 0u) {
                     preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        // Anchor conv consumption after gdnFold16Ascending so LLVM keeps the 8 global
+                        // conv loads overlapped with the LDS fold instead of hoisting s_waitcnt(0) ahead.
+                        asm volatile(""
+                            : "+v"(c0), "+v"(c1), "+v"(c2),
+                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3), "+v"(b_val)
+                            : "v"(final_total));
+#endif
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
                         float sum = 0.0f;
                         sum += c0 * w0;
@@ -1329,13 +1371,13 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 pre_val = native_global_weight_read<float>(raw + 2u * key_span + h * 128u + vi_begin + pre_local_vi);
         }
 
-        // Stage Q/K, decay, beta, and (CompactPath) gamma/gate concurrently on disjoint waves 7..15
-        // BEFORE ONE single LDS-only workgroupJoin so waves 0..6's cold HBM2 recurrence_state reads
-        // never stall Q/K L2-norm in the vmcnt FIFO!
+        // Stage Q/K, decay, beta, and (CompactPath) gamma/gate concurrently on disjoint waves 8..15
+        // BEFORE ONE single LDS-only workgroupJoin so waves 0..7's cold HBM2 recurrence_state reads
+        // (up to 32 cols/chunk = 512 threads on 56-CU MI50 grids) never stall Q/K L2-norm in vmcnt!
         if constexpr (CompactPath) {
             const unsigned wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-            if (wave == 7u || wave == 8u) {
-                const bool is_k = (wave == 8u);
+            if (wave == 8u || wave == 9u) {
+                const bool is_k = (wave == 9u);
                 const unsigned src_off = static_cast<unsigned>(source_head) * 128u + (is_k ? key_span : 0u);
                 const float v0 = native_global_weight_read<float>(raw + src_off + lane);
                 const float v1 = native_global_weight_read<float>(raw + src_off + 64u + lane);
@@ -1352,13 +1394,13 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 float* dst = is_k ? shared.rec.k_head : shared.rec.q_head;
                 dst[lane] = (is_k && !full.use_qk_l2norm) ? v0 : (v0 * inv);
                 dst[64u + lane] = (is_k && !full.use_qk_l2norm) ? v1 : (v1 * inv);
-            } else if (wave == 9u) {
+            } else if (wave == 10u) {
                 if (lane == 0u) {
                     const float x = half.raw_alpha[h] + full.dt_bias[h];
                     const float sp = x > 20.0f ? x : log1pf(expf(x));
                     shared.rec.scalars[4] = expf(full.A_log[h] * sp);
                 }
-            } else if (wave == 10u) {
+            } else if (wave == 11u) {
                 if (lane == 0u) {
                     shared.rec.scalars[5] = 1.0f / (1.0f + expf(-half.raw_beta[h]));
                 }
@@ -2198,6 +2240,29 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
             ? (E * (half.is_fp32 ? sizeof(float) : sizeof(std::uint16_t))) : 0u;
         const unsigned terms_lds_floats = (prefix_bytes > half_lds_bytes)
             ? ((prefix_bytes - half_lds_bytes) >> 2) : 0u;
+        // Balanced QKV / Z CTA split: on 56 CTAs (55 proj + 1 alpha/beta), proportional split gives
+        // 34 QKV + 21 Z with pair-aligned even column boundaries (74..76 QKV, 72..74 Z -> <=12 passes, 0 13th-pass tail!).
+        const unsigned qkv_weight = (CompactPath && FullGDN) ? n_qkv : (FullGDN ? (n_qkv + (n_qkv >> 4)) : n_qkv);
+        const unsigned total_weight = qkv_weight + n_z;
+        const unsigned qkv_ctas = (proj_ctas >= 2u)
+            ? max(1u, min(proj_ctas - 1u, (proj_ctas * qkv_weight + (total_weight >> 1)) / total_weight))
+            : 0u;
+        const unsigned z_ctas = proj_ctas - qkv_ctas;
+        unsigned compact_cb = 0u, compact_ce = 0u;
+        bool compact_is_qkv = false;
+        if constexpr (CompactPath) {
+            if (blockIdx.x < proj_ctas) {
+                compact_is_qkv = (blockIdx.x < qkv_ctas);
+                const unsigned sb = compact_is_qkv ? blockIdx.x : (blockIdx.x - qkv_ctas);
+                const unsigned sc = compact_is_qkv ? qkv_ctas : z_ctas;
+                const unsigned sn = compact_is_qkv ? n_qkv : n_z;
+                const unsigned pair_shift = ((sn & 1u) == 0u) ? 1u : 0u;
+                llaminar2::rocm::full_hc_native::prefixPartitionRangeCompact(
+                    sb, sn >> pair_shift, sc, compact_cb, compact_ce);
+                compact_cb <<= pair_shift;
+                compact_ce <<= pair_shift;
+            }
+        }
         // 1-pass float4 exact 0-ULP K32 quantization (+ half-CTA-only FP16/FP32 mixed cache in LDS).
         static_assert((E % 4) == 0 && (E / 4) <= NT, "1-pass float4 mixed quantization requires E/4 <= NT");
         if (threadIdx.x < static_cast<unsigned>(E / 4)) {
@@ -2227,12 +2292,6 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         }
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
 
-        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 4)) : n_qkv;
-        const unsigned total_weight = qkv_weight + n_z;
-        const unsigned qkv_ctas = (proj_ctas >= 2u)
-            ? max(1u, min(proj_ctas - 1u, (proj_ctas * qkv_weight + (total_weight >> 1)) / total_weight))
-            : 0u;
-        const unsigned z_ctas = proj_ctas - qkv_ctas;
         const auto run_proj = [&](bool is_qkv, unsigned cb, unsigned ce) {
             const ProbeProjection& proj = is_qkv ? qkv : z;
             if constexpr (kMixedQkvQ5Z6) {
@@ -2294,15 +2353,8 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 
         if constexpr (CompactPath) {
             if (__builtin_expect(proj_ctas < 2u, 0)) __builtin_trap();
-            if (blockIdx.x < proj_ctas) {
-                const bool is_qkv = (blockIdx.x < qkv_ctas);
-                const unsigned sb = is_qkv ? blockIdx.x : (blockIdx.x - qkv_ctas);
-                const unsigned sc = is_qkv ? qkv_ctas : z_ctas;
-                const unsigned sn = is_qkv ? n_qkv : n_z;
-                unsigned cb = 0u, ce = 0u;
-                llaminar2::rocm::full_hc_native::prefixPartitionRangeCompact(sb, sn, sc, cb, ce);
-                if (cb < ce) run_proj(is_qkv, cb, ce);
-            }
+            if (blockIdx.x < proj_ctas && compact_cb < compact_ce)
+                run_proj(compact_is_qkv, compact_cb, compact_ce);
         } else {
             const unsigned first_stage = (proj_ctas >= 2u)
                 ? ((blockIdx.x < qkv_ctas) ? 0u : ((blockIdx.x < proj_ctas) ? 1u : 2u))
@@ -2385,8 +2437,11 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned ssm_n = static_cast<unsigned>(full.ssm_out.weights.n);
         unsigned ssm_c_begin = 0u, ssm_c_end = 0u;
         if constexpr (CompactPath) {
+            const unsigned ssm_shift = ((ssm_n & 1u) == 0u) ? 1u : 0u;
             llaminar2::rocm::full_hc_native::prefixPartitionRangeCompact(
-                blockIdx.x, ssm_n, gridDim.x, ssm_c_begin, ssm_c_end);
+                blockIdx.x, ssm_n >> ssm_shift, gridDim.x, ssm_c_begin, ssm_c_end);
+            ssm_c_begin <<= ssm_shift;
+            ssm_c_end <<= ssm_shift;
         } else {
             ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
             ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
