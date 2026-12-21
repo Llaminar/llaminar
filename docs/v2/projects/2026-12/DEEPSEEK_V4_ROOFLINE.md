@@ -17,6 +17,10 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
+Compact210 (`7ef2a48e2`) adds [indexed and exact prefill](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+**Offline only**: Release core `4c334c2c649733ba`, receipt `86f2d2cbb3649580`, linked
+sections `45ca78aac8ad0b7c` (SHA-256 prefixes). No GPU or timing results for this build.
+
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
 **regressed 0.52%**. The listener also changed. Across all six SM90a images, 9,976
@@ -112,8 +116,8 @@ service below on the slower card.
   because each lane holds a 64x256 accumulator. Decode, rebasing, SwiGLU, HC passes,
   fan-out and fold all run on those twelve warps per SM.
 - Outliers: the window layers' attention body costs 8.8 ms per chunk against 1.7–2.3 ms
-  on a ratio-128 layer; the terminal layer still runs a separate attention kernel and a
-  split Wo (about 22 ms); the shortlist is a third compute kernel on 21 layers.
+  on a ratio-128 layer. In this trace terminal attention and split Wo ran separately
+  (about 22 ms); the shortlist was a third compute kernel on 21 layers.
 - Rejected: a third TMA slot for shared tiles and for routed activations and packed
   weights (≤2%); decode woven between the chained WGMMAs (spills twice).
 - Kept: the shared Down epilogue wrote 49,152 separate FP32 words per tile, filling half

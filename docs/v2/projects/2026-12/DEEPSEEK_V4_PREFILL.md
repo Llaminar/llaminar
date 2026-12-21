@@ -6,8 +6,9 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 extends the
-join to the two window layers. It has numerical and launch checks, not matched timing.
+at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
+window layers and passed GPU checks. Compact210 (`7ef2a48e2`) adds indexed and
+exact paths but has only offline checks. Neither later build has matched timing.
 
 ## Historical vLLM comparison
 
@@ -135,20 +136,24 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
-On eligible grouped Hopper shards, `countedUnindexedPreAttention` absorbs ingress after
-binding the previous FFN publication. The two window layers keep the FP32 query, split
-it into three BF16 terms and reuse each A fragment across two N8 tiles in the same
-K16/term order. Twenty exhaustive HCA layers use a transposed BF16 query and decoded
-KV. Both readers reuse the retired ingress slab, retire raw KV and run both Wo stages
-before the original TP sum. No new arena buffers. The selector submits no compute for
-zero rows. Even one row has 98,304 live mixer `float4` loads, more than the 264 × 256
-resident threads on H100. The two entries use 110 KiB dynamic shared memory per CTA,
-128 registers per thread, zero stack/local, and 456,320 / 492,928 B of text.
+On eligible Hopper shards a cooperative grid reads the prior FFN publication, runs
+ingress, reuses its 110 KiB shared slab for attention, retires raw KV and runs both
+Wo stages before the original TP sum. Empty chunks submit no compute. Even one row
+has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
 
-`CountedWindowReplay` and `CountedHCAReplay` compare separate arithmetic against two
-joined passes over 256, 127, 0, 1, 129, 63 and 256 rows. They check Wo partials, raw
-ring, compressor and HC state. Post consumes an independent reduced input, not a real
-collective. A second capture substitutes probes to check submitted grids only.
+- Grouped: window queries keep three BF16 terms in K16/term order. Interior HCA
+  and CSA use transposed BF16 queries and decoded KV. Indexed CSA scores E4M3
+  queries in bounded passes with two warpgroups. Terminal CSA retains the FP32
+  query, decoded K16 reader and FP32 sum. Sequence publication follows Wo.
+- Exact: eligible mapped shards retain the FP32 residual and sum. Selected attention
+  uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
+  Wo maps bound each group to physical rows, not an M64-rounded allocation.
+
+Compact210: 25 focused host tests passed. Seven linked SM90a entries use 127–128
+registers/thread, zero stack/local and ≤560,128 B of text. Eight CUDA replays were
+listed, **not run**. They compare separate and joined arithmetic; grid probes use a
+distinct capture. Post consumes an independent reduced input. Short exact cases use
+1/16/7 rows for window/HCA/CSA. These fixtures do not establish mixed model parity.
 
 The historical ingress and post grids did not include all attention and projection work.
 Counting those two owners does not prove only two compute grids executed.
@@ -163,10 +168,9 @@ The CUDA panel replay exercises top-k 2/6/7/13, including partial and repeated p
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
-For eligible ratio-4 layers the indexer partitions competitive queries in complete groups of 64 rows
-per rank. An explicit counted all-gather exchanges only the 512 selected IDs per assigned row through
-the expired query bank. Both ranks handle the ragged remainder locally. Include score, gather and fused
-sparse/Wo when comparing attention times; the sparse stage alone excludes the new graph boundary.
+Striped CSA assigns complete 64-row groups of competitive queries per rank. With
+peer push, the grid exchanges only 512 IDs per assigned row through retired query
+storage on the original communicator. Ranks compute the ragged suffix locally.
 
 ## Ordered FFN HC mixer delivery
 
@@ -199,6 +203,7 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- Join the indexed, terminal and mapped regions; verify actual execution and remeasure both phases.
+- Join grouped terminal window/HCA and non-transposed interiors. Check both topologies on GPU,
+  count actual launches and time both phases.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).
