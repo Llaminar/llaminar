@@ -410,6 +410,23 @@ telemetry and capture order, not a direct measurement of capture duration. Recou
 extra executable, submit no setup inference, and charge startup and shutdown rather
 than claim success by moving time outside the request.
 
+**Head258: moving capture to startup did not clear the latency gate.** In a separate
+four-pair diagnostic, all eight services captured their decode graphs before readiness
+on both GPUs. Mirrored retained 182/182 nodes; sharded retained 183/183/185, including
+the compact greedy graph alongside the full-logit family. Sharding saved 1,059,061,760
+weight bytes and added 23,068,672 graph-executable bytes per GPU. Both policies matched
+the 104-row FP32 panel including reset. On five additional histories from 2K through
+64K at 1M capacity with 16K chunks, both matched the published control across all 330
+full-vocabulary rows including reset. These checks do not qualify other weight formats.
+
+Across 144 requests and 6,448 ordinary forwards per GPU, mirrored → sharded medians
+were 10.773 → 10.563 ms per restored forward (four wins), but 1,999.028 → 2,002.704 ms
+for cold prefill and 2,092.915 → 2,100.151 ms for first non-streaming response (both
+zero wins). First-request decode was 67.621 → 71.776 ms. Startup improved in only one
+pair, median shutdown rose 5.00%, and total service time improved in two pairs.
+**Rejected:** no default change or speed credit. Recounts `3d1b6254e4e6d983`
+(requests), `0e11ec1291c448df` (capture order), `e268c4f995f6e63b` (ownership).
+
 ### Evidence234: mixed execution audit (Dec 21)
 
 Release `ac8773b5e87869b2`, two H100 NVLs and two CPU shards, dynamic 192/64 placement,
