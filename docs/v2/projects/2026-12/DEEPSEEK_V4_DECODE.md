@@ -5,10 +5,10 @@ Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
 
 ## Fixed-row TP decode checkpoint
 
-Cohort213 (`c0950bfea`): mixed interior HC adds shared and routed FP32 inputs in
-grid. Three linked SM90a pre-sums: 80 registers, zero stack/local, ≤292,608 B
-entry text. **Not run**. QK borrows unpublished attention and Wo-A storage per
-eight-head group. E4M3 and MXFP4 use distinct scoring with one score row.
+Head214 (`293bd34cb`), **not run**: mixed FP32 combine in next HC write or
+terminal head grid (234 registers, 124,288 B text). Three SM90a pre-sums:
+80 registers, ≤292,608 B. All four have zero stack/local. QK borrows attention
+and Wo-A storage per eight heads. E4M3 and MXFP4 score one row.
 
 Shards1381 core `beeaeac017ae1e71`: three entries, 80 registers, no spills,
 ≤295,424 bytes including helpers. Pre/post replay passed (`6a5319a4ea660951`).
