@@ -5,6 +5,7 @@ Hugging Face revision `6821d6ad3681a4b137b066b76094fa82ebd0a380`) on branch
 `feat/deepseek-v4-flash-vision`. Companion documents:
 
 - [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFILL.md): CUDA prefill arithmetic, measurements and open work.
+- [`DEEPSEEK_V4_DECODE.md`](DEEPSEEK_V4_DECODE.md): fixed-row CUDA programs, replay coverage and timing.
 - [`DEEPSEEK_V4_ACCURACY.md`](DEEPSEEK_V4_ACCURACY.md): frozen-history panel, reference provenance and results.
 - [`DEEPSEEK_V4_CPU.md`](DEEPSEEK_V4_CPU.md): CPU path findings on the six-layer test model.
 
@@ -195,6 +196,19 @@ a K shard never dequantizes or rounds an original block boundary. The `wo_b` TP 
 partial per live row per participant. TP output is not byte-identical to single-device output; TP replays
 of one topology are deterministic. The arithmetic selected on Hopper TP is described in the prefill note.
 
+For ordinary **fixed-row CUDA TP decode**, graph construction chooses one cooperative program up to
+that sum. `decodeAttentionLayout` rejects incomplete group or score banks before choosing either
+the Hopper BF16 specialization or the general program. Both own the prior FFN residual, HC, original
+projections, compact state, shortlist, sparse attention, raw-ring retirement and both Wo projections.
+The communication edge still consumes an FP32 partial, and the post grid starts after the sum.
+A failed binding never selects another kernel. This is a source contract, not a measured launch count.
+
+The general program keeps the original floating and K32 schedules. Its grid is bounded by the largest
+compulsory projection wave and loaded cooperative capacity after auxiliary reservations. The position
+controls work *within* the grid: no mutable sparse node or selector is required. The split attention
+bank remains separate from the sparse output and low-rank stripe; Wo-B can reuse the ingress pack
+planes only after the last reader. Counted chunks, even at capacity one, do not use this fixed-row rule.
+
 ## Weights
 
 - Official routed experts are FP4 E2M1 with E8M0/32 scales, bit-identical to GGUF MXFP4.
@@ -265,6 +279,7 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | CUDA compact KV | `V2_Integration_CUDA_DeepSeekV4CompactKV`: byte-exact QAT and packing against the CPU, chunking invariance, bit-identical indexer scores (including subnormal results under FTZ), bounded score grid, split decode attention, frontier advance once per forward, captured replays over full, partial and zero live rows equal to one eager execution, reset |
 | Admission | `V2_Integration_DeepSeekV4ArenaAdmission` (planned and live extents byte-identical, roots equal the actual graph inventory), `V2_Integration_DeepSeekV4DenseTopologyAdmission`, `V2_Integration_ExpertOnlyTierHeadGeometryAdmission`, `V2_Integration_CUDAArrivalOwnerMemoryAdmission`, `V2_Integration_MoEOverlayHostDemandAdmission`, `V2_Integration_MoEInitialGpuSlotAdoption`, `V2_Integration_DeepSeekV4UDVariantWeightDensity` |
 | Dense TP | `V2_Integration_DeepSeekV4TensorParallelGeometry`, `V2_Integration_DeepSeekV4TensorParallelWeights`, `V2_Integration_CUDA_DeepSeekV4ShardReplay` |
+| Fixed-row TP decode | `V2_Integration_DeepSeekV4DecodePreSumContract` (device-free selection), `V2_Integration_CUDA_DeepSeekV4GeneralPreSumReplay` (original codebooks, shared K32 views and floating projections), `V2_Integration_CUDA_DeepSeekV4GeneralCompressedPreSumReplay` (1M carry and score history), `V2_Integration_CUDA_DeepSeekV4HopperPreSumReplay` (Hopper strip). The new general replays have not run on a GPU. |
 | Prefix cache | `V2_Integration_DeepSeekV4PrefixArchive` (scrambled-bank restore equals uninterrupted inference at nine frontier classes), `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`, `V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily` |
 | Vision | `V2_Unit_DeepSeekV4ImagePreprocess`, `V2_Integration_PromptEmbeddingMapLifecycle` |
 | Expert clamp | `V2_Integration_CUDA_MoEClampedExpertArithmetic_Limit{7,10}`, `V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit{7,10}Group{0,1,2}` (22 source formats), `V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats` |

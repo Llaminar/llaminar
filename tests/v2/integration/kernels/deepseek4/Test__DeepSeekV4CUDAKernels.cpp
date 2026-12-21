@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
@@ -150,6 +151,10 @@ protected:
     void replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
+#endif
+#if CUDART_VERSION >= 13000
+    /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
+    void replayFixedPreSum(DecodeAttentionLayout layout);
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
     void replayHeadIngress(HeadReplay transport);
@@ -902,6 +907,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
 #include "DeepSeekV4HopperPreSumReplay.inc"
+#include "DeepSeekV4GeneralPreSumReplay.inc"
 #include "DeepSeekV4PrefillTileReplay.inc"
 #include "DeepSeekV4PrefillFloatingTileReplay.inc"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"

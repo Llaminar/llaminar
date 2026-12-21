@@ -424,6 +424,8 @@ namespace llaminar2::deepseek4::cuda
             DecodeOutputArgs output;
         };
 
+        void validatePreSumBanks(const NativeAttentionBinding &, const AttentionOutputPartialBinding &, int poolRows);
+
         static PreSumArguments bindPreSum(DeviceId device, const DecodeIngressBinding &first,
                                           const NativeAttentionBinding &binding,
                                           const AttentionOutputPartialBinding &last, NativeAttentionDecodeMode mode)
@@ -486,18 +488,26 @@ namespace llaminar2::deepseek4::cuda
                 w.raw.window != 128 || w.raw.format.headDim != 512 || w.raw.format.ropeDim != 64)
                 throw std::invalid_argument(
                     "DeepSeek-V4 pre-sum requires a local FP32 Wo partial and the matching raw-ring retirement");
-            // Query and index fragments retire at the last QK join. Only
-            // then can the PV owners overwrite their original partial planes.
-            // These three mutable banks have overlapping lifetimes, even
-            // when only the last HCA wave fills the low-rank destination.
+            validatePreSumBanks(binding, last, pool.geometry.poolRows);
+            return {h, w};
+        }
+
+        /** @brief Require separate original split, attention and Wo-A banks for
+         * both fixed programs. Query and key readers may overlap publication;
+         * no shifted subview of a protected operand may borrow these banks. */
+        void validatePreSumBanks(const NativeAttentionBinding &binding, const AttentionOutputPartialBinding &last, int poolRows)
+        {
+            const auto &a = binding.attention;
+            const auto &wo = last.lowRank;
+            const auto headBytes = std::size_t(a.format.headDim) * sizeof(float);
+            const auto low = std::size_t(wo.groups) * wo.rank;
             struct Bank
             {
                 const void *ptr;
                 std::size_t bytes;
             };
-            const Bank banks[] = {{a.partial, deepSeekV4SparseAttentionPartialElements(a.heads, 512) * sizeof(float)},
-                                  {a.output, std::size_t(a.heads) * 512 * sizeof(float)},
-                                  {w.a.output, std::size_t(w.a.groups) * 1024 * sizeof(float)}};
+            const Bank banks[] = {{a.partial, deepSeekV4SparseAttentionPartialElements(a.heads, a.format.headDim) * sizeof(float)},
+                                  {a.output, a.heads * headBytes}, {wo.output, low * sizeof(float)}};
             const auto exclude = [](Bank x, Bank y) {
                 const auto p = reinterpret_cast<std::uintptr_t>(x.ptr);
                 const auto q = reinterpret_cast<std::uintptr_t>(y.ptr);
@@ -511,25 +521,35 @@ namespace llaminar2::deepseek4::cuda
                 for (auto bank : banks)
                     exclude(bank, {ptr, n});
             };
-            disjoint(w.a.weight, std::size_t(w.a.groups) * 1024 * 4096 * sizeof(std::uint16_t));
-            disjoint(w.floatingWeights, std::size_t(w.a.groups) * 1024 * 4096 * sizeof(std::uint16_t));
-            disjoint(w.projection, 4096u * sizeof(float));
-            disjoint(a.query, std::size_t(a.heads) * 512 * sizeof(float));
-            disjoint(a.chunkKV, 512 * sizeof(float));
+            const auto elements = low * wo.groupWidth;
+            disjoint(wo.weight, wo.format == WeightFormat::Q8_0 ? elements / 32u * math::kQ8BlockBytes :
+                elements * (wo.format == WeightFormat::FP32 ? sizeof(float) : sizeof(std::uint16_t)));
+            if (const auto *w = std::get_if<FloatingDecodeProjection>(&last.outputWeights))
+                disjoint(w->weights, low * last.columns * (w->encoding == FloatingDecodeProjection::Encoding::FP32
+                    ? sizeof(float) : sizeof(std::uint16_t)));
+            else
+            {
+                // Immutable native planes belong to the prepared weight store;
+                // only the two pack views participate in scratch reuse.
+                disjoint(last.codes.data(), last.codes.size_bytes());
+                disjoint(last.scales.data(), last.scales.size_bytes());
+            }
+            disjoint(last.partial.data(), last.partial.size_bytes());
+            disjoint(a.query, a.heads * headBytes);
+            disjoint(a.chunkKV, headBytes);
             disjoint(a.sinks, std::size_t(a.heads) * sizeof(float));
             disjoint(a.positions, sizeof(std::int32_t));
-            disjoint(a.rawRing, 128u * a.format.entryBytes());
-            if (compressed) disjoint(a.pool, std::size_t(pool.geometry.poolRows) * a.format.entryBytes());
-            if (selected)
+            disjoint(a.rawRing, std::size_t(a.window) * a.format.entryBytes());
+            if (a.access != CompressedAccess::None) disjoint(a.pool, std::size_t(poolRows) * a.format.entryBytes());
+            if (binding.indexer)
             {
                 const auto &i = *binding.indexer;
                 disjoint(i.scores, std::size_t(i.poolRows) * i.scoreRows * sizeof(float));
-                disjoint(i.query, 64 * 128 * sizeof(float));
-                disjoint(i.weights, 64 * sizeof(float));
+                disjoint(i.query, std::size_t(i.heads) * i.format.headDim * sizeof(float));
+                disjoint(i.weights, std::size_t(i.heads) * sizeof(float));
                 disjoint(i.pool, std::size_t(i.poolRows) * i.format.entryBytes());
-                disjoint(i.selected, 512 * sizeof(std::int32_t));
+                disjoint(i.selected, std::size_t(i.topK) * sizeof(std::int32_t));
             }
-            return {h, w};
         }
 
     }

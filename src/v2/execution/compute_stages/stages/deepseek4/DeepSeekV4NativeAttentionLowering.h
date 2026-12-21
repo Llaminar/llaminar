@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 
 namespace llaminar2 { class ILocalTPContext; }
@@ -27,6 +28,7 @@ namespace llaminar2::deepseek4
          * derived there from the common chunk publication, not an arena mirror. */
         struct PeerStripe { ILocalTPContext *tp; int participant; };
         std::optional<PeerStripe> peer = {};
+        std::optional<DecodeAttentionLayout> decodeLayout = {}; ///< Required for a fixed TP projection owner.
     };
 
     /** @brief Contract the attention cut under its participant's native capture envelope.

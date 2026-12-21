@@ -35,38 +35,53 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         for (int ratio : {0, 4, 128})
         {
             EXPECT_EQ(layout(ratio), Layout::HopperPreSum);
-            EXPECT_EQ(layout(ratio, 8), Layout::Independent);
-            EXPECT_EQ(layout(ratio, 9, 1), Layout::Independent);
-            EXPECT_EQ(layout(ratio, 9, 0, HopperIngressKernel::General), Layout::Independent);
-            EXPECT_EQ(layout(ratio, 9, 0, hot, TensorType::FP32), Layout::Independent);
-            EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, TensorType::FP32), Layout::Independent);
+            for (int major : {8, 10, 12}) EXPECT_EQ(layout(ratio, major), Layout::GeneralPreSum);
+            EXPECT_EQ(layout(ratio, 9, 1), Layout::GeneralPreSum);
+            EXPECT_EQ(layout(ratio, 9, 0, HopperIngressKernel::General), Layout::GeneralPreSum);
+            for (auto a : {TensorType::FP32, TensorType::Q8_0})
+                EXPECT_EQ(layout(ratio, 9, 0, hot, a), Layout::GeneralPreSum);
+            for (auto b : {TensorType::FP32, TensorType::FP16, TensorType::Q8_0})
+                EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, b), Layout::GeneralPreSum);
+            auto smaller = m;
+            smaller.heads /= 2;
+            auto half = local;
+            half.head_start /= 2;
+            half.head_count /= 2;
+            EXPECT_EQ(decodeAttentionLayout(smaller, half, ratio, context, state, 9, 0, hot, bf16, bf16),
+                Layout::GeneralPreSum);
         }
-        EXPECT_EQ(layout(8), Layout::Independent);
+        EXPECT_FALSE(layout(8));
+        for (auto groups : {0u, 3u})
+        {
+            auto broken = m;
+            broken.o_groups = groups;
+            EXPECT_FALSE(decodeAttentionLayout(broken, local, 0, context, state, 8, 0, hot, bf16, bf16));
+        }
         --state.indexerScoreRows;
-        EXPECT_EQ(layout(4), Layout::Independent);
+        EXPECT_FALSE(layout(4));
         EXPECT_EQ(layout(0), Layout::HopperPreSum);
         EXPECT_EQ(layout(128), Layout::HopperPreSum);
         ++state.indexerScoreRows;
         --state.csaPoolRows;
-        EXPECT_EQ(layout(4), Layout::Independent);
+        EXPECT_FALSE(layout(4));
         ++state.csaPoolRows;
         state.indexer.headDim = 64;
-        EXPECT_EQ(layout(4), Layout::Independent);
+        EXPECT_FALSE(layout(4));
         ++local.group_count;
-        EXPECT_EQ(layout(0), Layout::Independent);
+        EXPECT_FALSE(layout(0));
         --local.group_count;
         ++local.head_start;
-        EXPECT_EQ(layout(0), Layout::Independent);
+        EXPECT_FALSE(layout(0));
         --local.head_start;
         local.group_start = -1;
-        EXPECT_EQ(layout(0), Layout::Independent);
+        EXPECT_FALSE(layout(0));
         local.group_start = 9 - count;
         local.head_start = 8 * local.group_start;
-        EXPECT_EQ(layout(0), Layout::Independent);
+        EXPECT_FALSE(layout(0));
         local.group_start = start;
         local.head_start = 8 * start;
         --local.head_count;
-        EXPECT_EQ(layout(128), Layout::Independent);
+        EXPECT_FALSE(layout(128));
     }
 }
 }

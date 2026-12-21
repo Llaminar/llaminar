@@ -5,11 +5,17 @@ Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
 
 ## Fixed-row TP decode checkpoint
 
-Fold215, **offline**: mixed M1 sums raw GPU slots. Next HC write or terminal
-head weights, folds and broadcasts before adding the shared sum. SM90a:
-pre-sums 80 registers, ≤314,240 B; head 232, 145,664 B; zero stack/local.
-Only SM80 needs a two-CTA target for ordinary ingress (three spilled 124 B
-stores/316 B loads).
+General216, **offline**: [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
+contracts ingress through Wo-B outside the Hopper BF16 specialization too.
+SM80 spilled 252 B stores/256 B loads in the sparse loop. The joined grid
+now lends one dead score row to the 16 key indices between two CTA barriers
+on SM80 only. SM80/86/89/90/121: 208/240/240/226/164 registers/thread,
+zero stack/local. Linked SM90a: 732,160 B, at most one CTA/SM by registers.
+No timing or GPU replay yet.
+
+Fold215: mixed M1 sums raw GPU slots. Next HC write or terminal head weights,
+folds and broadcasts before adding the shared sum. SM90a pre-sums: 80 registers;
+head: 232; zero stack/local.
 
 Shards1381 core `beeaeac017ae1e71`: three entries, 80 registers, no spills,
 ≤295,424 bytes including helpers. Pre/post replay passed (`6a5319a4ea660951`).
@@ -23,16 +29,12 @@ This tests movement, not profit.
 
 ## Transport checkpoint
 
-The FP32 peer sum's small-message path sends two separately tagged words per full lane.
-Previously the receiver polled one word across all ranks, then started the second walk.
-It now issues both independent system-scope 64-bit loads before checking either epoch.
-A partial lane polls only its live word. Both accumulators still start from rank zero
-and add in ascending rank order with explicit FP32 rounding. No change to wire format,
-slot reuse, abort cadence, bulk transport, payload accounting or graph size.
+Small FP32 peer sums issue both tagged system-scope 64-bit loads before checking
+either epoch. A partial lane polls only its live word. Both accumulators start at
+rank zero and add in ascending rank order with explicit FP32 rounding.
 
-- Two H100s: captured sum/gather replay, eight frames per participant, two mailbox banks,
-  wrap of the low epoch word, repeated wide and ragged sequences. TC8, the receiver-only
-  build and a composed build emitted identical frame logs. Focused proof digests:
+- Two H100s: eight sum/gather frames per rank, two banks, epoch wrap and repeated
+  ragged sequences. TC8, receiver-only and composed builds emitted identical logs:
   `6f7df49f2dc2c797`, `d34509cbbba319ab`.
 - CPU receive emulation checked 2,625 cases, 4,662,350 exact FP32 values and delayed
   arrivals. Negative controls rejected stale second tags, tail overreads, a wrong addend

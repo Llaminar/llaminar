@@ -21,6 +21,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "transfer/TransferEngine.h"
@@ -52,6 +53,7 @@ namespace
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
         std::optional<NativeAttentionRegion::Stripe> stripe = {};
         std::optional<NativeAttentionRegion::PeerStripe> peer = {};
+        std::optional<DecodeAttentionLayout> decodeLayout = {};
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
@@ -279,8 +281,9 @@ namespace
             if (decoded_) out.buffers.push_back(prefillDecodedKVDescriptor(*decoded_));
             if (fused_)
             {
-                const auto wo = fused_->getWorkspaceRequirements(1,1,1);
-                out.buffers.insert(out.buffers.end(),wo.buffers.begin(),wo.buffers.end());
+                // The Wo-B pack follows the last Q/KV reader. Both phases
+                // retain the same named K32 planes, sized to the larger wave.
+                out.merge(fused_->getWorkspaceRequirements(1,1,1));
             }
             return out;
         }
@@ -395,7 +398,7 @@ namespace
                 : std::optional{graphCaptureVariantSignature()};
             if (ingress_ && !rows_.counted())
                 program_.emplace(cuda::NativeAttentionProgram::preparePreSum(device(), ingress_->operands(stream),
-                    binding, fused_->preSumCut(stream), generation_, reserve));
+                    binding, fused_->preSumCut(stream), generation_, reserve, rows_.decodeLayout.value()));
             else program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, reserve));
             checkAttention(program_->decodeMode() == admittedDecodeMode(),
                 "DeepSeek-V4 native attention launch form disagrees with capture identity");
@@ -471,6 +474,14 @@ namespace
             // dynamic-state retirement. Never hash program_ or its presence here.
             if (!rows_.counted())
                 h = admittedSpreadGeometry().captureIdentity(h, static_cast<unsigned>(admittedDecodeMode()));
+            if (rows_.decodeLayout == DecodeAttentionLayout::GeneralPreSum && workspace_)
+            {
+                // The two pack leases can have different lengths and share
+                // their bases. Use the bound layout, not preparation state.
+                mix(workspace_->id());
+                pointer(workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+                pointer(workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+            }
             if (rows_.denseGrid) mix(rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention));
             if (decoded_)
             {
@@ -615,8 +626,8 @@ namespace
 
         [[nodiscard]] cuda::NativeAttentionDecodeMode admittedDecodeMode() const
         {
-            if (ingress_ && !rows_.counted()) return cuda::NativeAttentionDecodeMode::PreSum;
-            return cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
+            const auto sparse = cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
+            return rows_.decodeLayout ? cuda::joinedDecodeMode(*rows_.decodeLayout, sparse) : sparse;
         }
 
         const std::optional<Primitive::IndexerTopK> indexer_;
@@ -659,6 +670,9 @@ GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRow
     auto rows = AttentionAuthority::from(original);
     rows.stripe=region.stripe;
     rows.peer = region.peer;
+    rows.decodeLayout = region.decodeLayout;
+    checkAttention(rows.decodeLayout.has_value() == (!rows.counted() && ingress),
+        "DeepSeek-V4 fixed TP ingress requires its declared pre-sum layout");
     checkAttention(rows.peer.has_value() == (rows.denseGrid && rows.denseGrid->exchangesShortlist()) &&
         (!rows.peer || (ingress && region.indexer && !rows.stripe && rows.peer->tp)),
         "DeepSeek-V4 CSA requires one declared shortlist transport");

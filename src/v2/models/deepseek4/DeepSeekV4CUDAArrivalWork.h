@@ -78,7 +78,10 @@ namespace llaminar2::deepseek4
         CUDARouteTransfer transfer = CUDARouteTransfer::DeviceOnly)
     {
         const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
-        if (phase == CUDAArrivalPhase::FixedDecodePosition) return resident;
+        // Both dense TP pre-sums size their grid from compulsory projection
+        // work. The exact position only changes loops inside that grid, never
+        // a graph node. Standalone sparse attention still needs its selector.
+        if (phase == CUDAArrivalPhase::FixedDecodePosition) return 0u;
         // The projection takes raw-ring work from attention, keeping the
         // layer's handle count. The intermediate FFN HC writes are part of
         // following ingress programs. The last FFN has exactly one counted

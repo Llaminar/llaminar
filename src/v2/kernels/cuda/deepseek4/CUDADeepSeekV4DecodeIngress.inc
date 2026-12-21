@@ -5,8 +5,9 @@
  * The phase order matches the original dependency graph: HC mixes precede
  * the original HC/RMS read, normalized rows feed the independent projections,
  * and only completed query bottleneck rows feed query B and CSA query. The
- * original attention, indexer selection, raw ring, pool and carry are not
- * executed by this kernel.
+ * compact pools and carries are committed before query publication. Joined
+ * TP then consumes those operands in the same grid; standalone ingress ends
+ * at query publication.
  */
 #include "CUDADeepSeekV4DecodeIngress.h"
 #include "CUDADeepSeekV4IngressFFN.cuh"
@@ -73,12 +74,12 @@ namespace
      * @param scratch CTA-local projection tile backing.
      * @param grid Resident CUDA grid that owns all tasks of this wave.
      */
-    enum class IngressProjectionSchedule { Original, NormalizedDecode };
+    enum class IngressProjectionSchedule { Original, NormalizedDecode, TerminalPartial };
 
     template<bool GeneralNative, IngressProjectionSchedule Schedule = IngressProjectionSchedule::Original,
              unsigned Capacity>
     __device__ __forceinline__ void runIngressProjectionWave(const IngressProjectionWave<Capacity> &wave,
-        const DecodeIngressArgs &args, ingress_projection::DecodeProjectionScratch &scratch,
+        const auto &args, ingress_projection::DecodeProjectionScratch &scratch,
         cooperative_groups::grid_group grid)
     {
         const unsigned lane = threadIdx.x & 31u;
@@ -108,7 +109,9 @@ namespace
             ingress_projection::publishDecodeTile<GeneralNative>(operand, wave.input,
                 args.codes, args.scales, remaining, scratch);
         }
-        grid.sync();
+        // A terminal partial has no reader in this grid. The graph's original
+        // collective edge is already ordered after completion of every CTA.
+        if constexpr (Schedule != IngressProjectionSchedule::TerminalPartial) grid.sync();
     }
 
     /**
@@ -128,13 +131,12 @@ namespace
         4;
 #endif
 
-    /** @brief Original pre-attention compute in one resident native kernel. */
-    template<bool GeneralNative, bool Lookahead = false>
-    __global__ __launch_bounds__(cuda_detail::kThreads, kIngressTargetCTAs<GeneralNative>)
-    void decodeAttentionIngressKernel(const __grid_constant__ DecodeIngressArgs args)
+    /** @brief Publish the original fixed-row projections. A following in-grid
+     * sparse reader must join the last head writes before borrowing scratch. */
+    template<bool GeneralNative>
+    __device__ __forceinline__ void executeDecodeIngress(const DecodeIngressArgs &args, IngressScratch &scratch,
+        cooperative_groups::grid_group grid, bool lookahead)
     {
-        __shared__ IngressScratch scratch;
-        const auto grid = cooperative_groups::this_grid();
         if (args.priorFFN.write.output)
         {
             visitFFNColumns(args.priorFFN, 1, args.priorFFN.write.hidden, [&](unsigned col, float value) {
@@ -207,7 +209,7 @@ namespace
         }
         grid.sync();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        if constexpr (Lookahead)
+        if (lookahead)
             bottleneck_lookahead::runBottleneckLookahead(args.bottleneck, scratch.projection.floating, grid);
         else
 #endif
@@ -222,6 +224,15 @@ namespace
                 static_cast<int>(primary ? task : task - primaryHeads), scratch.head);
             __syncthreads();
         }
+    }
+
+    /** @brief Independent ingress for regions ending at the query publication. */
+    template<bool GeneralNative, bool Lookahead = false>
+    __global__ __launch_bounds__(cuda_detail::kThreads, kIngressTargetCTAs<GeneralNative>)
+    void decodeAttentionIngressKernel(const __grid_constant__ DecodeIngressArgs args)
+    {
+        __shared__ IngressScratch scratch;
+        executeDecodeIngress<GeneralNative>(args, scratch, cooperative_groups::this_grid(), Lookahead);
     }
 
     /** @brief Capture must name a live row, not a capacity-one mutable count. */
@@ -355,6 +366,16 @@ IngressOperands prepareIngressOperands(DeviceId device, const DecodeIngressBindi
     }
     return {args, general, lookahead, packed};
 }
+
+/** @return Largest compulsory fixed-row wave, independent of the current sparse position. */
+unsigned ingressLiveBlocks(const DecodeIngressArgs &args, unsigned packed)
+{
+    constexpr unsigned warps = cuda_detail::kThreads / 32u;
+    const auto jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
+        unsigned(args.compressedIndexer.pool.pool != nullptr);
+    return std::max({args.mix.tiles, args.normalized.tiles, args.bottleneck.tiles,
+        (packed + warps - 1u) / warps, jobs, static_cast<unsigned>(args.queryFinish.heads) + args.indexFinish.heads});
+}
 }
 
 DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const DecodeIngressBinding &inv,
@@ -367,11 +388,7 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
                             : reinterpret_cast<const void *>(&decodeAttentionIngressKernel<false>);
     const auto native = IngressBoundary::prepare(device, fn, cuda_detail::kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
-    constexpr unsigned warps = cuda_detail::kThreads / 32u;
-    const auto jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
-        unsigned(args.compressedIndexer.pool.pool != nullptr);
-    const auto work = std::max({args.mix.tiles, args.normalized.tiles, args.bottleneck.tiles,
-        (packed + warps - 1u) / warps, jobs, static_cast<unsigned>(args.queryFinish.heads) + args.indexFinish.heads});
+    const auto work = ingressLiveBlocks(args, packed);
     return DecodeIngressProgram(std::make_shared<const Impl>(Impl{args, native, std::min(work, native.maximumGrid())}));
 }
 

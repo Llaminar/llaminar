@@ -712,7 +712,13 @@ __device__ __forceinline__ void stageSpreadPackedKeys(const Args &a, int positio
     }
 }
 
-template<bool Compact, bool ResidentSelected = false, bool Spread = false, class Row, class Args>
+/** @brief The joined SM80 program lends one score row to the key gather.
+ * Other programs exchange slot numbers within each warp. Neither schedule
+ * changes the key order, the BF16 splits or the online reduction tree. */
+enum class SparseSlotExchange { Warp, ScoreRow };
+
+template<bool Compact, bool ResidentSelected = false, bool Spread = false,
+    SparseSlotExchange Exchange = SparseSlotExchange::Warp, class Row, class Args>
 __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, Row row, int group,
     int chunkIndex, SparsePartitionScratch &scratch, std::uint32_t *tail = nullptr,
     const std::uint32_t *staged = nullptr)
@@ -720,6 +726,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
     constexpr bool verifier = std::is_same_v<Row, VerifierSparseRow>;
     static_assert(fixed || verifier ? Compact : std::is_same_v<Row, int>);
+    constexpr bool sharedSlots = Exchange == SparseSlotExchange::ScoreRow;
+    static_assert(!sharedSlots || (fixed && !Spread && kAttentionScoreStride >= kAttentionKeyTile));
     int r = 0;
     int start;
     int live;
@@ -916,7 +924,15 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         }
         // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
         // P V never multiplies a stale value by a zero probability.
-        __syncwarp();
+        if constexpr (sharedSlots)
+        {
+            // The previous tile's softmax join retired all partial readers.
+            // Each warp computed the same signed slot. Publish it once for all
+            // slices, preserving even the INT_MIN/INT_MAX sentinel bit patterns.
+            if (threadIdx.x < kAttentionKeyTile) partial[0][0][lane] = __int_as_float(slot);
+            __syncthreads();
+        }
+        else __syncwarp();
         if (sliceActive)
         {
             if constexpr (Spread)
@@ -999,7 +1015,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                     const void *keySource;
                     if constexpr (fixed)
                     {
-                        const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
+                        const int keySlot = sharedSlots ? __float_as_int(partial[0][0][jj])
+                                                        : __shfl_sync(0xffffffffu, slot, jj);
                         keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
                         keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
                             ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
@@ -1035,7 +1052,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                 }
             }
         }
-        __syncwarp();
+        if constexpr (sharedSlots) __syncthreads(); // Retire the shared slot image before QK writes.
+        else __syncwarp();
         // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
         float s[kAttentionKeyTile / 8][4];
 #pragma unroll

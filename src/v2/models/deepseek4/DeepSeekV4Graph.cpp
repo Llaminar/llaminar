@@ -1570,8 +1570,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
     if (tpProjection && !fusedWo && !decode_row)
-        deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
-                                                                     : deepseek4::AttentionIngressRows{*prefill_rows}, *tpProjection);
+        deepseek4::lowerAttentionProjectionPartial(graph, *prefill_rows, *tpProjection);
     else if (standalone_counted_output)
         deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
             {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});
@@ -1750,8 +1749,6 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             const auto &m = *cfg.deepseek_v4;
             const int ratio = m.layer(layer.layer).ratio;
             if (ratio == 4) index.emplace(composer.ref(recorded.shortlist_node));
-            const deepseek4::NativeAttentionRegion region{index, composer.ref(recorded.attention_node), raw,
-                deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection};
             const auto bindings = core_.layerWeightBindingsForGraph(layer.layer);
             const auto &w = bindings.deepseek_v4;
             const auto encoding = [](const WeightBinding *weight) {
@@ -1767,15 +1764,12 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             const auto layout = deepseek4::decodeAttentionLayout(DeepSeekV4MemoryGeometry::fromConfig(m),
                 attentionShard(layer.device), ratio, cfg.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor,
                 deepseek4::HopperIngressPlan::resolve(sources.formats()).kernel(), encoding(w.output_a), encoding(w.output_b));
-            const deepseek4::AttentionIngressRows fixed{*decode};
-            if (layout == deepseek4::DecodeAttentionLayout::HopperPreSum)
-                recorded.attention_node = deepseek4::lowerNativeAttention(graph, fixed, region, &output,
-                    composer.ref(recorded.q_norm_rope_node)).name();
-            else
-            {
-                recorded.attention_node = deepseek4::lowerNativeAttention(graph, fixed, region).name();
-                deepseek4::lowerAttentionProjectionPartial(graph, fixed, output);
-            }
+            if (!layout) throw std::invalid_argument("DeepSeek-V4 fixed TP pre-sum lost its shard or score bank");
+            const deepseek4::NativeAttentionRegion region{.indexer = index, .sparse = composer.ref(recorded.attention_node),
+                .raw = raw, .rawPublication = deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection,
+                .decodeLayout = layout};
+            recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*decode},
+                region, &output, composer.ref(recorded.q_norm_rope_node)).name();
         }
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},

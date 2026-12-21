@@ -19,11 +19,23 @@
 
 TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
 {
+    replayFixedPreSum(DecodeAttentionLayout::HopperPreSum);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, GeneralCompressedPreSumReplay)
+{
+    replayFixedPreSum(DecodeAttentionLayout::GeneralPreSum);
+}
+
+void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
+{
+    const bool general = layout == DecodeAttentionLayout::GeneralPreSum;
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
-    if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires the Hopper pre-sum";
+    const bool hopper = hardware.major == 9 && hardware.minor == 0;
+    if (!general && !hopper) GTEST_SKIP() << "Requires the Hopper pre-sum";
     llaminar2::initializeCUDAHardwareMetadata();
     const auto replay = [&](int groups, int guard, IndexerStorage storage) {
         constexpr int rank = 1024;
@@ -99,7 +111,13 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
         };
         for (const int ratio : {0, 128, 4})
         {
-            if (storage == IndexerStorage::MXFP4 && ratio != 4) continue;
+            if (general)
+            {
+                // The separate all-codebook replay covers W. Exercise both
+                // CSA score pitches and one exhaustive compact seam here.
+                if (!ratio || (ratio == 128 && (guard != 1 || storage != IndexerStorage::MXFP4))) continue;
+            }
+            else if (storage == IndexerStorage::MXFP4 && ratio != 4) continue;
             SCOPED_TRACE(ratio);
             backend::DecodeIngressBinding inv{
                 .mixes = projected(Mixes, hc * hidden),
@@ -256,7 +274,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                                     : llaminar2::NativeCoResidencyReservation::none();
             llaminar2::CUDAGraphCapture graph(stream_, ordinal);
             const auto prepare = [&](const auto &in, const auto &middle, const auto &out) {
-                return backend::NativeAttentionProgram::preparePreSum(device, in, middle, out, 9u, reserve);
+                return backend::NativeAttentionProgram::preparePreSum(device, in, middle, out, 9u, reserve, layout);
             };
             auto bad = sparse;
             bad.phase = backend::NativeAttentionPhase::FixedDecodePosition;
@@ -297,7 +315,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             unpaired.lowRank.rank = 2048;
             unpaired.lowRank.groupWidth = 8192;
             ASSERT_THROW((void)prepare(inv, sparse, unpaired), std::invalid_argument);
-            // The final eight key tiles reuse the original Wo-A output. Reject
+            // Hopper's final eight key tiles reuse the original Wo-A output. Reject
             // even shifted, partial overlaps before admitting a graph node.
             for (float *alias : {partial.data + 2, attention.data + 3, reinterpret_cast<float *>(ring.data + 20), ptr(QueryB) + 1,
                                  sum.data + 2, ptr(RawKV) + 1})
@@ -307,7 +325,9 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                 ASSERT_THROW((void)prepare(inv, sparse, overlap), std::invalid_argument);
             }
             auto fused = prepare(inv, sparse, output);
-            ASSERT_EQ(fused.decodeMode(), backend::NativeAttentionDecodeMode::PreSum);
+            using Mode = backend::NativeAttentionDecodeMode;
+            const bool spread = hopper && ratio == 4 && scoreRows == 2;
+            ASSERT_EQ(fused.decodeMode(), !general ? Mode::PreSum : spread ? Mode::GeneralSpread : Mode::GeneralDirect);
             ASSERT_THROW(fused.record(stream_, 8u), std::invalid_argument);
             ASSERT_THROW(fused.record(nullptr, 9u), std::invalid_argument);
             ASSERT_TRUE(graph.beginCapture());
@@ -329,22 +349,24 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             ASSERT_EQ(params.blockDim.x, 256u);
             ASSERT_EQ(params.blockDim.y * params.blockDim.z, 1u);
             ASSERT_EQ(params.gridDim.y * params.gridDim.z, 1u);
-            ASSERT_EQ(params.sharedMemBytes, 46720u);
+            if (!general) ASSERT_EQ(params.sharedMemBytes, 46720u);
             const char *entry = nullptr;
             CUDA_OK(cudaFuncGetName(&entry, params.func));
-            ASSERT_STREQ(entry, ratio != 4     ? "deepSeekV4PreSumWindowOrHCA"
+            ASSERT_STREQ(entry, general        ? "deepSeekV4GeneralPreSum"
+                                : ratio != 4     ? "deepSeekV4PreSumWindowOrHCA"
                                 : keyFmt.fp8() ? "deepSeekV4PreSumCSA"
                                                : "deepSeekV4PreSumCSAMXFP4");
             cudaFuncAttributes attr{};
             CUDA_OK(cudaFuncGetAttributes(&attr, params.func));
-            ASSERT_LE(attr.numRegs, 80);
+            if (!general) ASSERT_LE(attr.numRegs, 80);
             ASSERT_EQ(attr.localSizeBytes, 0u);
             ASSERT_EQ(attr.sharedSizeBytes, 0u);
             int sms = 0, blocks = 0;
             CUDA_OK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal));
             CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, params.func, 256, params.sharedMemBytes));
-            ASSERT_GE(blocks, 3);
-            ASSERT_EQ(params.gridDim.x, std::min(512u, (sms - reserved) * blocks));
+            ASSERT_GE(blocks, general ? 1 : 3);
+            const unsigned compulsory = general ? unsigned(heads * dim + (ratio == 4 ? idxHeads * idxDim : 0)) : 512u;
+            ASSERT_EQ(params.gridDim.x, std::min(compulsory, (sms - reserved) * blocks));
             // The independent graph consumes the original pre-added FP32 block.
             auto referenceIngress = inv;
             if (referenceIngress.priorFFN && referenceIngress.priorFFN->routed)
@@ -542,6 +564,16 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             }
         }
     };
+    if (general)
+    {
+        // Two odd widths: a final half-tile with and without preceding full tiles.
+        for (int guard : {1, 4})
+        {
+            ASSERT_NO_FATAL_FAILURE(replay(guard == 1 ? 1 : 3, guard, IndexerStorage::MXFP4));
+            if (hopper) ASSERT_NO_FATAL_FAILURE(replay(guard == 1 ? 3 : 1, guard, IndexerStorage::HopperE4M3));
+        }
+        return;
+    }
     // Every local width produced by splitting eight groups across two
     // or more TP owners, including both odd widths and both alignments.
     for (int groups : {1, 2, 3, 4})

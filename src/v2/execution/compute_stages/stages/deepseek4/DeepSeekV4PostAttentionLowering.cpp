@@ -250,7 +250,7 @@ namespace
     class RetainedOutputProjection final : public FusedWoProjectionOwner,
         public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
-        using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
+        using Program = backend::PrefillAttentionPartialProgram;
         enum class Scope { PartialBeforeSum, CountedWhole, VerifierWhole };
     public:
         enum class Capture { Standalone, Fused, PreSum };
@@ -285,8 +285,11 @@ namespace
                     sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16AttentionBlock
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
                     "DeepSeek-V4 prefill output sum must consume its producer's physical image and exact live prefix");
-            else requirePost(sum ? !sum->live_rows : std::holds_alternative<int>(rows_) && !raw_,
-                "DeepSeek-V4 fixed output requires its original sum or an exact verifier width");
+            else if (std::holds_alternative<ExactDecodeRow>(rows_))
+                requirePost(capture_ == Capture::PreSum && sum && !sum->live_rows && raw_,
+                    "DeepSeek-V4 fixed TP output belongs to the pre-sum and its raw writer");
+            else requirePost(capture_ == Capture::Standalone && !sum && !raw_,
+                "DeepSeek-V4 verifier output cannot borrow a TP publication");
             if (capture_ == Capture::Fused)
                 requirePost(prefill() && scope_ == Scope::PartialBeforeSum && raw_ && grouped_.weight.tensor->native_type()==TensorType::BF16 &&
                     prepared_.tensor->native_type()==TensorType::BF16 && !grouped_.input.byteOffset && splitBankBytes(),
@@ -456,14 +459,11 @@ namespace
                                                                            : PrefillWoPlacement::WholeProjection;
                     const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(
                         device(), p->rows, binding, placement, generation_, reserve));
-                    if (p->denseGrid) p->denseGrid->bind(std::get<backend::PrefillAttentionPartialProgram>(native), stream, generation_);
+                    if (p->denseGrid) p->denseGrid->bind(native, stream, generation_);
                 }
                 else if (std::holds_alternative<int>(rows_))
                     program_.emplace(backend::PrefillAttentionPartialProgram::prepareExact(device(), e.rows, binding, generation_));
-                else if (capture_ == Capture::PreSum)
-                    preSum_.emplace(binding);
-                else
-                    program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
+                else preSum_.emplace(binding);
             }
             verify(stream);
             return true;
@@ -493,7 +493,7 @@ namespace
             verify(execution.nativeStream());
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Projection, execution.nativeStream(), generation_);
-            else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            else program_->record(execution.nativeStream(), generation_);
             // Capture inventory only. Replays neither run this host code nor
             // read the device count to attribute the selected arithmetic.
             if (PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_output_nodes"))
@@ -1589,16 +1589,13 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
         RetainedOutputProjection::Capture::PreSum);
 }
 
-void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
+void lowerAttentionProjectionPartial(ComputeGraph &graph, ExactPrefillIngressRows rows,
     const AttentionProjectionFrontier &frontier)
 {
-    const auto device = std::visit([](const auto &row) {
-        if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ExactDecodeRow>) return row.device();
-        else return row.device;
-    }, rows);
+    const auto device = rows.device;
     const auto cut = originalAttentionProjectionCut(graph, device, frontier);
     requirePost(cut.sum, "DeepSeek-V4 distributed projection lowering requires its explicit sum");
-    auto partial = std::make_unique<RetainedOutputProjection>(device, std::move(rows), cut);
+    auto partial = std::make_unique<RetainedOutputProjection>(device, AttentionIngressRows{std::move(rows)}, cut);
     std::vector members{frontier.grouped, frontier.projection};
     if (frontier.raw) members.push_back(frontier.raw);
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),

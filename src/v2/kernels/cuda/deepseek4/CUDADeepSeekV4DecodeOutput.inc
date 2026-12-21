@@ -56,37 +56,10 @@ namespace
     /** @brief One physical compiled body per encoding family, with no runtime dispatch of child kernels. */
     using Program = native_projection::DecodeKind;
 
-    /**
-     * @brief Publish the original local projections on the caller's timeline.
-     * @tparam Kind Compiled arithmetic inventory selected cold from the prepared source.
-     * @tparam WriteHC True only when the projection requires no intervening sum.
-     * @param args Original exact-row operands and original partition schedule.
-     * @param scratch CTA-exclusive backing reused only after the preceding role's join.
-     * @param grid Parent grid. Callers with an FFN reader join this output before using the trunk.
-     */
-    template <Program Kind, bool WriteHC = true>
-    __device__ __forceinline__ void publishDecodeAttentionOutput(const DecodeOutputArgs &args,
-        DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
+    /** @brief Shared fixed-row Wo-A leaf for TP. Read the live input directly
+     * and preserve each original lane's FMA chain and XOR fold. */
+    __device__ __forceinline__ void publishDecodeWoA(const GroupedProjectionArgs &a)
     {
-        static_assert(kThreads == floating::kOriginalBlockThreads);
-        if constexpr (!WriteHC && (Kind == Program::Q8 || Kind == Program::Native))
-        {
-            if (args.raw.ring && blockIdx.x == 0u)
-            {
-                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
-                __syncthreads(); // This CTA can now reuse its raw scratch for the first projection.
-            }
-        }
-        if constexpr (WriteHC)
-        {
-            for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
-                executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
-        }
-        else
-        {
-            // Fixed M=1: read the live input directly instead of staging every
-            // K slice. Preserve each original lane's FMA chain and XOR fold.
-            const auto &a = args.a;
             constexpr unsigned warps = kThreads / 32u;
             const unsigned lane = threadIdx.x % 32u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -180,7 +153,35 @@ namespace
                 if (lane == 0u) a.output[col] = sum;
             }
 #endif
+    }
+
+    /**
+     * @brief Publish the original local projections on the caller's timeline.
+     * @tparam Kind Compiled arithmetic inventory selected cold from the prepared source.
+     * @tparam WriteHC True only when the projection requires no intervening sum.
+     * @param args Original exact-row operands and original partition schedule.
+     * @param scratch CTA-exclusive backing reused only after the preceding role's join.
+     * @param grid Parent grid. Callers with an FFN reader join this output before using the trunk.
+     */
+    template <Program Kind, bool WriteHC = true>
+    __device__ __forceinline__ void publishDecodeAttentionOutput(const DecodeOutputArgs &args,
+        DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
+    {
+        static_assert(kThreads == floating::kOriginalBlockThreads);
+        if constexpr (!WriteHC && (Kind == Program::Q8 || Kind == Program::Native))
+        {
+            if (args.raw.ring && blockIdx.x == 0u)
+            {
+                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
+                __syncthreads(); // This CTA can now reuse its raw scratch for the first projection.
+            }
         }
+        if constexpr (WriteHC)
+        {
+            for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
+                executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
+        }
+        else publishDecodeWoA(args.a);
         // Every low-rank stripe is complete before any K32 packet, or any
         // floating native reader, consumes the original FP32 intermediate.
         grid.sync();
@@ -311,8 +312,8 @@ namespace
             columns, binding.codes, binding.scales};
     }
 
-    /** @brief Validate the exact native projection and choose useful work, without requiring an HC destination. */
-    PreparedDecodeOutput prepareDecodePartial(DeviceId device, const AttentionOutputPartialBinding &binding)
+    /** @brief Authenticate the original partial projection and derive its canonical Wo-B schedule. */
+    native_projection::DecodeProjection validateDecodePartial(DeviceId device, const AttentionOutputPartialBinding &binding)
     {
         const auto &a = binding.lowRank;
         if (!device.is_cuda() || !originalSingleRow(a.extent) ||
@@ -335,12 +336,18 @@ namespace
                          : (!binding.codes.empty() || !binding.scales.empty()))
             throw std::invalid_argument("DeepSeek-V4 decode output has no exact original K32 workspace views");
 
-        const auto projection = native_projection::prepareDecodeProjection(
+        return native_projection::prepareDecodeProjection(
             device, binding.outputWeights, binding.columns, reduction, binding.partial.data());
+    }
+
+    /** @brief Choose useful work for the standalone or post-attention owner. */
+    PreparedDecodeOutput prepareDecodePartial(DeviceId device, const AttentionOutputPartialBinding &binding)
+    {
+        const auto projection = validateDecodePartial(device, binding);
         constexpr unsigned warps = kThreads / 32u;
-        const auto packTiles = nativeWeight ? (static_cast<unsigned>(reduction / 32) + warps - 1u) / warps : 0u;
+        const auto packTiles = (projection.native.blocks_per_row + warps - 1u) / warps;
         return {decodeOutputArguments(binding, projection.partitions, projection.blocksPerPartition), projection.kind,
-            std::max({groupedTiles(a), projection.tiles, packTiles})};
+            std::max({groupedTiles(binding.lowRank), projection.tiles, packTiles})};
     }
 
     /** @brief Authenticate the local HC epilogue when the projection is already complete. */

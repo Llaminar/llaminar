@@ -72,10 +72,10 @@ namespace llaminar2::deepseek4
     /**
      * @brief Contract the participant's projection producers only, preserving the explicit native sum.
      * @param graph Original local attention DAG with its collective and downstream HC consumer.
-     * @param rows The exact captured decode row or counted chunk owner.
+     * @param rows The counted chunk owner. Fixed TP decode always owns Wo inside the pre-sum.
      * @param frontier Edges that must preserve local partial → native sum → HC publication.
      */
-    void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
+    void lowerAttentionProjectionPartial(ComputeGraph &graph, ExactPrefillIngressRows rows,
         const AttentionProjectionFrontier &frontier);
 
     /**

@@ -243,11 +243,14 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalDomain)
 TEST(DeepSeekV4TopologyAdmission, DenseCUDAArrivalQuoteCountsOnlyItsOriginalWorkDefinitions)
 {
     using Phase = deepseek4::CUDAArrivalPhase;
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true), 43u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true), 0u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 1, 1, false), 0u);
+    EXPECT_EQ(deepseek4::residentCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21), 43u);
+    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 1, 2, false), std::invalid_argument);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true), 195u);
     constexpr auto mapped = deepseek4::CUDARouteTransfer::MappedCohort;
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, mapped), 238u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, mapped), 43u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, mapped), 0u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true), 28u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false), 5u);
     EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 3, 4, true), std::invalid_argument);

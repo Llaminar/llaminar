@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "collective/PeerPushPrefix.h"
@@ -20,6 +21,7 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 namespace llaminar2::deepseek4::cuda
 {
@@ -63,7 +65,20 @@ namespace llaminar2::deepseek4::cuda
         std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
     };
 
-    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum };
+    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread };
+
+    /** @brief Combine the declared program with the exact sparse scratch schedule. */
+    [[nodiscard]] inline NativeAttentionDecodeMode joinedDecodeMode(DecodeAttentionLayout layout,
+        NativeAttentionDecodeMode sparse)
+    {
+        using Mode = NativeAttentionDecodeMode;
+        if (sparse != Mode::Direct && sparse != Mode::Spread)
+            throw std::invalid_argument("DeepSeek-V4 fixed pre-sum requires a decode sparse schedule");
+        if (layout == DecodeAttentionLayout::HopperPreSum) return Mode::PreSum;
+        if (layout != DecodeAttentionLayout::GeneralPreSum)
+            throw std::invalid_argument("DeepSeek-V4 unknown decode pre-sum layout");
+        return sparse == Mode::Spread ? Mode::GeneralSpread : Mode::GeneralDirect;
+    }
     struct SparseSpreadGeometry;
     /** @brief Stable launch form from immutable admitted geometry, usable before preparation. */
     [[nodiscard]] NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device,
@@ -82,7 +97,7 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Seal one fixed-row cooperative TP entry against all three producer and consumer roles. */
         [[nodiscard]] static NativeAttentionProgram preparePreSum(DeviceId, const DecodeIngressBinding &,
             const NativeAttentionBinding &, const AttentionOutputPartialBinding &, std::uint64_t,
-            NativeCoResidencyReservation);
+            NativeCoResidencyReservation, DecodeAttentionLayout);
         /** @brief Record one selector and its exact original prefill or decode work/retirement roles. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         /** @return Launch specialization sealed at preparation and embedded at capture. */

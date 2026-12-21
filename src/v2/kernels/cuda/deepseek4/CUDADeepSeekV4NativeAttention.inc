@@ -196,24 +196,13 @@ namespace
         return min(sparseBlocks, resident);
     }
 
-    /** @brief Publish the CSA shortlist, original nonempty split partials and ordered combine in one resident attention program. */
-    template<bool Selected, bool PublishesRaw, bool Spread = false, bool HopperKeys = false>
-    __global__ __launch_bounds__(backend::kThreads) void residentSparseDecodeKernel(
-        const __grid_constant__ ResidentSparseDecode a, unsigned resident)
+    /** @brief Shared CSA shortlist, live split partials and ordered sparse combine.
+     * The caller owns launch sizing and joins the combine before raw retirement. */
+    template<bool Selected, bool Spread, backend::SparseSlotExchange Exchange = backend::SparseSlotExchange::Warp>
+    __device__ __forceinline__ void executeResidentSparseDecode(const ResidentSparseDecode &a,
+        unsigned start, std::uint8_t *scratch, bool hopperKeys)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
-        // The fat binary exports one symbol per admitted host binding. Never
-        // assemble a partial Hopper scorer (or execute its tail) on other SMs.
-        if constexpr (HopperKeys)
-        {
-            backend::invalidDeviceState();
-            return;
-        }
-#endif
-        const auto start = checkedStart(a.attention.positions, 1u);
-        if (gridDim.x != residentSparseDecodeBlocks<Selected>(a, start, resident)) backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
-        extern __shared__ __align__(16) std::uint8_t scratch[];
         if constexpr (Selected)
         {
             const auto &s = a.shortlist;
@@ -228,10 +217,15 @@ namespace
             for (std::uint64_t task = blockIdx.x; task < tiles; task += gridDim.x)
             {
                 const int first = static_cast<int>(task * backend::kThreads);
-                // The pool representation is immutable. Specialize at cold bind
-                // so integer and FP8 operand lifetimes never share a register budget.
-                backend::scoreVisibleIndexerTile<HopperKeys>(i, 0, 0, static_cast<int>(visible), first,
-                    static_cast<int>(stride), scratch + sizeof(dots), dots);
+                // Integer and E4M3 use different original post-Hadamard images.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+                if (hopperKeys)
+                    backend::scoreVisibleIndexerTile<true>(i, 0, 0, static_cast<int>(visible), first,
+                        static_cast<int>(stride), scratch + sizeof(dots), dots);
+                else
+#endif
+                    backend::scoreVisibleIndexerTile<false>(i, 0, 0, static_cast<int>(visible), first,
+                        static_cast<int>(stride), scratch + sizeof(dots), dots);
                 __syncthreads();
             }
             if (tiles) grid.sync();
@@ -270,16 +264,30 @@ namespace
         const backend::ResidentSparseDecodeRow row{static_cast<int>(start), static_cast<int>(chunks)};
         for (auto task = blockIdx.x; task < a.groups * chunks; task += gridDim.x)
         {
-            backend::publishSparseAttentionPartition<true, Selected, useSpread>(a.attention, row, static_cast<int>(task % a.groups),
+            backend::publishSparseAttentionPartition<true, Selected, useSpread, Exchange>(a.attention, row, static_cast<int>(task % a.groups),
                 static_cast<int>(task / a.groups), *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), nullptr, staged);
             __syncthreads();
         }
         grid.sync(); // The ordered combine reads only this position's issued partitions.
         for (auto group = blockIdx.x; group < a.groups; group += gridDim.x)
             backend::combineSparseAttentionGroup<true>(a.attention, row, static_cast<int>(group));
+    }
+
+    /** @brief Original attention-only region, with no projection work to size its grid. */
+    template<bool Selected, bool PublishesRaw, bool Spread = false, bool HopperKeys = false>
+    __global__ __launch_bounds__(backend::kThreads) void residentSparseDecodeKernel(
+        const __grid_constant__ ResidentSparseDecode a, unsigned resident)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+        if constexpr (HopperKeys) { backend::invalidDeviceState(); return; }
+#endif
+        const auto start = checkedStart(a.attention.positions, 1u);
+        if (gridDim.x != residentSparseDecodeBlocks<Selected>(a, start, resident)) backend::invalidDeviceState();
+        extern __shared__ __align__(16) std::uint8_t scratch[];
+        executeResidentSparseDecode<Selected, Spread>(a, start, scratch, HopperKeys);
         if constexpr (PublishesRaw)
         {
-            grid.sync();
+            cooperative_groups::this_grid().sync();
             if (!blockIdx.x)
                 backend::packRawRingRow(a.raw, 0, static_cast<int>(start),
                     *reinterpret_cast<backend::RawRingPackScratch *>(scratch));
@@ -353,10 +361,12 @@ namespace
 
 } // namespace llaminar2::deepseek4::cuda
 #include "CUDADeepSeekV4DecodePreSum.inc"
+#include "CUDADeepSeekV4GeneralPreSum.inc"
 namespace llaminar2::deepseek4::cuda {
 struct NativeAttentionProgram::PreSumCut {
     const DecodeIngressBinding &ingress;
     const AttentionOutputPartialBinding &projection;
+    DecodeAttentionLayout layout;
 };
 
 /** @brief Cold-bound original operand image, including a real CSA function admission when present. */
@@ -369,7 +379,7 @@ struct NativeAttentionProgram::Impl
     std::optional<NativeCooperativeKernelAdmission> cooperative;
     std::optional<NativeCooperativeKernelAdmission> countedSparse;
     std::optional<NativeCooperativeKernelAdmission> decode;
-    std::optional<PreSumArguments> preSum;
+    std::variant<std::monostate, PreSumArguments, GeneralPreSumArguments> preSum;
     std::optional<backend::CountedPredecodedSparseArgs> predecoded;
     struct FusedWo
     {
@@ -436,11 +446,11 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
 
 NativeAttentionProgram NativeAttentionProgram::preparePreSum(DeviceId device, const DecodeIngressBinding &ingress,
     const NativeAttentionBinding &b, const AttentionOutputPartialBinding &projection,
-    std::uint64_t generation, NativeCoResidencyReservation reserve)
+    std::uint64_t generation, NativeCoResidencyReservation reserve, DecodeAttentionLayout layout)
 {
     if (b.phase != NativeAttentionPhase::FixedDecodeProjectionOwnsRaw)
         throw std::invalid_argument("DeepSeek-V4 pre-sum requires a fixed projection-owned raw edge");
-    const PreSumCut cut{ingress, projection};
+    const PreSumCut cut{ingress, projection, layout};
     return prepareRegion(device, b, generation, reserve, &cut);
 }
 
@@ -766,10 +776,17 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             shared = std::max({shared, sizeof(backend::IndexerShortlistScratch),
                 sizeof(backend::IndexerDotScratch) + backend::indexerScoreSharedBytes(i.heads, i.format.headDim)});
         }
-        if (cut)
+        if (cut) p.decodeMode = joinedDecodeMode(cut->layout, p.decodeMode);
+        if (cut && cut->layout == DecodeAttentionLayout::GeneralPreSum)
         {
-            p.decodeMode = NativeAttentionDecodeMode::PreSum;
-            p.preSum.emplace(bindPreSum(device, cut->ingress, b, cut->projection, p.decodeMode));
+            p.preSum.emplace<GeneralPreSumArguments>(bindGeneralPreSum(device, cut->ingress, b, cut->projection,
+                p.decodeMode, p.liveOutputBlocks));
+            function = reinterpret_cast<const void *>(&deepSeekV4GeneralPreSum);
+            shared = std::max(shared, sizeof(IngressScratch));
+        }
+        else if (cut)
+        {
+            p.preSum.emplace<PreSumArguments>(bindPreSum(device, cut->ingress, b, cut->projection, p.decodeMode));
             function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreSumWindowOrHCA)
                 : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreSumCSA)
                                                   : reinterpret_cast<const void *>(&deepSeekV4PreSumCSAMXFP4);
@@ -779,7 +796,9 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         }
         p.decode.emplace(Native::prepare(device, function, backend::kThreads, shared, generation,
             NativeResidentLaunchPolicy::Cooperative, reserve));
-        if (cut)
+        if (cut && cut->layout == DecodeAttentionLayout::GeneralPreSum)
+            p.liveOutputBlocks = std::min(p.liveOutputBlocks, p.decode->maximumGrid());
+        else if (cut)
         {
             p.liveOutputBlocks = std::min(p.decode->maximumGrid(), 4096u / (backend::kThreads/32u));
             if (p.liveOutputBlocks < 64u || groups > p.liveOutputBlocks / 32u)
@@ -816,10 +835,17 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     if (impl_->decode)
     {
         auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups, impl_->admittedContext};
-        if (impl_->preSum)
+        if (const auto *general = std::get_if<GeneralPreSumArguments>(&impl_->preSum))
+        {
+            auto args = *general;
+            void *params[]{&args, &full};
+            Native::launch(*impl_->decode, params, impl_->liveOutputBlocks, stream, generation);
+            return;
+        }
+        if (const auto *hopper = std::get_if<PreSumArguments>(&impl_->preSum))
         {
             auto blocks = impl_->liveOutputBlocks;
-            auto args = *impl_->preSum;
+            auto args = *hopper;
             void *params[]{&args.ingress, &full, &args.output, &blocks};
             Native::launch(*impl_->decode, params, blocks, stream, generation);
             return;
