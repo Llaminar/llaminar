@@ -11,7 +11,6 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
-#include "utils/PerfStatsCollector.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
@@ -251,20 +250,20 @@ namespace
         public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         using Program = backend::PrefillAttentionPartialProgram;
-        enum class Scope { PartialBeforeSum, CountedWhole, VerifierWhole };
     public:
-        enum class Capture { Standalone, Fused, PreSum };
+        /** Only whole local and verifier outputs own an executable. A TP owner
+         * lends either a split BF16 cut or the original operands to the pre-sum. */
+        enum class Capture { Whole, Fused, PreSum };
         /** @brief Adapt only ordinary decode and prefill row authorities. */
         RetainedOutputProjection(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut,
-            Capture capture = Capture::Standalone)
+            Capture capture = Capture::Whole)
             : RetainedOutputProjection(device, std::visit([](const auto &row) -> std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> {
                   return row;
               }, rows), cut, capture) {}
         /** @brief Authenticate the original stripe, prepared wo_b bank and adjacent native sum before contraction. */
         RetainedOutputProjection(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows,
-            const OriginalAttentionProjectionCut &cut, Capture capture = Capture::Standalone)
+            const OriginalAttentionProjectionCut &cut, Capture capture = Capture::Whole)
             : FusedWoProjectionOwner(device), rows_(std::move(rows)), capture_(capture),
-              scope_(cut.sum ? Scope::PartialBeforeSum : std::holds_alternative<int>(rows_) ? Scope::VerifierWhole : Scope::CountedWhole),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
               output_(cut.sum ? cut.sum->params().tensor : dynamic_cast<TensorBase *>(cut.output->getParams().C)), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
@@ -277,10 +276,12 @@ namespace
                 static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && output_ && (!sum || !sum->request_rows) &&
                 grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
                 "DeepSeek-V4 output partial must retain the exact disjoint local operands and native sum");
-            if (prefill() && scope_ == Scope::CountedWhole)
+            requirePost((capture_ == Capture::Whole) == !sum,
+                "DeepSeek-V4 TP output must be owned by its cooperative pre-sum");
+            if (prefill() && !sum)
                 requirePost(!prefill()->denseGrid && raw_, "DeepSeek-V4 whole output requires locally counted raw publication");
             else if (const auto *p = prefill())
-                requirePost(sum && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
+                requirePost(raw_ && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
                     sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n) &&
                     sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16AttentionBlock
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
@@ -288,10 +289,10 @@ namespace
             else if (std::holds_alternative<ExactDecodeRow>(rows_))
                 requirePost(capture_ == Capture::PreSum && sum && !sum->live_rows && raw_,
                     "DeepSeek-V4 fixed TP output belongs to the pre-sum and its raw writer");
-            else requirePost(capture_ == Capture::Standalone && !sum && !raw_,
+            else requirePost(!sum && !raw_,
                 "DeepSeek-V4 verifier output cannot borrow a TP publication");
             if (capture_ == Capture::Fused)
-                requirePost(prefill() && scope_ == Scope::PartialBeforeSum && raw_ && grouped_.weight.tensor->native_type()==TensorType::BF16 &&
+                requirePost(prefill() && raw_ && grouped_.weight.tensor->native_type()==TensorType::BF16 &&
                     prepared_.tensor->native_type()==TensorType::BF16 && !grouped_.input.byteOffset && splitBankBytes(),
                     "DeepSeek-V4 fused Wo must own the original whole BF16 pair and native sum cut");
             GraphArenaDependencyTracker external;
@@ -312,7 +313,7 @@ namespace
         /** @return Distinct attribution for whole output and a collective partial. */
         std::string name() const override
         {
-            return scope_ == Scope::CountedWhole ? "deepseek4_resident_output_whole" : "deepseek4_resident_output_partial";
+            return capture_ == Capture::Whole ? "deepseek4_resident_output_whole" : "deepseek4_resident_output_partial";
         }
         /** @return Diagnostic exports distinguish whole wo_b from a rank-local partial. */
         StageDumpInfo buildDumpInfoImpl() const override
@@ -322,15 +323,15 @@ namespace
             out.outputs.push_back({.name = "wo_a", .data = grouped_.output.tensor->raw_data(),
                 .rows = m, .cols = static_cast<std::size_t>(prepared_.k), .dtype = "FP32",
                 .element_size = sizeof(float), .tensor = grouped_.output.tensor});
-            out.outputs.push_back({.name = scope_ == Scope::CountedWhole ? "wo_b" : "wo_b_partial", .data = output_->raw_data(),
+            out.outputs.push_back({.name = capture_ == Capture::Whole ? "wo_b" : "wo_b_partial", .data = output_->raw_data(),
                 .rows = m, .cols = static_cast<std::size_t>(prepared_.n), .dtype = "FP32",
                 .element_size = sizeof(float), .tensor = output_});
             return out;
         }
         /** @return The original arena and exact prepared source contracts. */
         StageBufferContract bufferContract() const override { return contract_; }
-        /** @return Original count owner if prefill, fixed scalar row otherwise. */
-        std::size_t cudaLiveArrivalSites() const noexcept override { return prefill() ? 1u : 0u; }
+        /** @return TP uses the parent's work handle; only a counted whole output has its own. */
+        std::size_t cudaLiveArrivalSites() const noexcept override { return prefill() && capture_ == Capture::Whole ? 1u : 0u; }
         /** @return Only an exact loaded CUDA program can record this stage. */
         bool isGraphCapturable() const override { return program_.has_value(); }
         /** @return Binding occurs cold on the participating CUDA worker. */
@@ -457,11 +458,8 @@ namespace
                     preSum_.emplace(binding); // The parent admits the complete cooperative grid.
                 else if (p)
                 {
-                    const auto placement = scope_ == Scope::PartialBeforeSum ? PrefillWoPlacement::LocalTensorParallel
-                                                                           : PrefillWoPlacement::WholeProjection;
-                    const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(
-                        device(), p->rows, binding, placement, generation_, reserve));
-                    if (p->denseGrid) p->denseGrid->bind(native, stream, generation_);
+                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(
+                        device(), p->rows, binding, PrefillWoPlacement::WholeProjection, generation_, reserve));
                 }
                 else if (std::holds_alternative<int>(rows_))
                     program_.emplace(backend::PrefillAttentionPartialProgram::prepareExact(device(), e.rows, binding, generation_));
@@ -489,20 +487,11 @@ namespace
         /** @brief Publish both stage-owned arena writes on the same captured stream. */
         bool execute(IDeviceContext *ctx) override
         {
-            requirePost(capture_ == Capture::Standalone && ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
-                "DeepSeek-V4 partial may execute only in its original native graph");
+            requirePost(program_ && ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
+                "DeepSeek-V4 only a prepared whole output may record its own native graph node");
             const auto execution = gpuExecution();
             verify(execution.nativeStream());
-            if (const auto *p = prefill(); p && p->denseGrid)
-                p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Projection, execution.nativeStream(), generation_);
-            else program_->record(execution.nativeStream(), generation_);
-            // Capture inventory only. Replays neither run this host code nor
-            // read the device count to attribute the selected arithmetic.
-            if (PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_output_nodes"))
-                if (const auto bytes = splitBankBytes())
-                    PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_output_nodes", 1.,
-                        "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
-                            {"split_bytes", std::to_string(bytes)}});
+            program_->record(execution.nativeStream(), generation_);
             execution.publish(grouped_.output.tensor);
             execution.publish(output_);
             if (raw_) execution.publish(raw_->ring.tensor);
@@ -516,8 +505,6 @@ namespace
             if (const auto bytes = splitBankBytes())
             {
                 h = ((h ^ 0x44535634574f0003ull) * 1099511628211ull ^ bytes) * 1099511628211ull;
-                if (capture_ == Capture::Standalone)
-                    h = (h ^ backend::split_output::kCountedWoDynamicShared) * 1099511628211ull;
                 // Workspace layout identity: an aliased split bank changes its
                 // physical offset with the family plan (rule 13).
                 for (const auto &lease : workLeases_)
@@ -530,15 +517,11 @@ namespace
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
             }
             if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
-            if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
-                h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
             return h;
         }
         /** @brief Destroy only the cold native image and release the original physical leases. */
         void invalidateKernelDynamicState() override
         {
-            if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
-                p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Projection);
             preSum_.reset(); fusedCut_.reset(); program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
         }
         /** @brief Reset changes no retained binding. */
@@ -559,7 +542,7 @@ namespace
         /** @brief One typed contract for both workspace collection and cold binding. */
         std::size_t splitBankBytes() const
         {
-            return prefill() && scope_ == Scope::PartialBeforeSum
+            return prefill() && capture_ != Capture::Whole
                 ? countedOutputSplitBytes(device(), extent().rows, grouped_, prepared_) : 0u;
         }
         /** @brief Acquire the original arena or frozen-source storage without changing coherence. */
@@ -588,7 +571,6 @@ namespace
         }
         const std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows_;
         const Capture capture_;
-        const Scope scope_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
         TensorBase *const output_;
@@ -1577,8 +1559,9 @@ std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph 
 {
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
         rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
-    requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
-    const bool original = rows.denseGrid && rows.denseGrid->usesOriginalWo();
+    requirePost(cut.sum && cut.raw && rows.denseGrid && rows.denseGrid->joinsIngress(),
+        "DeepSeek-V4 fused Wo requires the joined pre-sum, rank-local partial and raw-ring roles");
+    const bool original = rows.denseGrid->usesOriginalWo();
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
         original ? RetainedOutputProjection::Capture::PreSum : RetainedOutputProjection::Capture::Fused);
 }
@@ -1590,19 +1573,6 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
     requirePost(cut.sum && cut.raw, "DeepSeek-V4 pre-sum requires the original FP32 collective and raw writer");
     return std::make_unique<RetainedOutputProjection>(row.device(), AttentionIngressRows{row}, cut,
         RetainedOutputProjection::Capture::PreSum);
-}
-
-void lowerAttentionProjectionPartial(ComputeGraph &graph, ExactPrefillIngressRows rows,
-    const AttentionProjectionFrontier &frontier)
-{
-    const auto device = rows.device;
-    const auto cut = originalAttentionProjectionCut(graph, device, frontier);
-    requirePost(cut.sum, "DeepSeek-V4 distributed projection lowering requires its explicit sum");
-    auto partial = std::make_unique<RetainedOutputProjection>(device, AttentionIngressRows{std::move(rows)}, cut);
-    std::vector members{frontier.grouped, frontier.projection};
-    if (frontier.raw) members.push_back(frontier.raw);
-    (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
-        .terminal = frontier.projection, .replacement = std::move(partial)});
 }
 
 void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,

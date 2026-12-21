@@ -70,15 +70,6 @@ namespace llaminar2::deepseek4
     void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection);
 
     /**
-     * @brief Contract the participant's projection producers only, preserving the explicit native sum.
-     * @param graph Original local attention DAG with its collective and downstream HC consumer.
-     * @param rows The counted chunk owner. Fixed TP decode always owns Wo inside the pre-sum.
-     * @param frontier Edges that must preserve local partial → native sum → HC publication.
-     */
-    void lowerAttentionProjectionPartial(ComputeGraph &graph, ExactPrefillIngressRows rows,
-        const AttentionProjectionFrontier &frontier);
-
-    /**
      * @brief Fuse a counted whole output projection and raw publication before external FFN service.
      *
      * The original HC consumer and the later routed ticket are left in the

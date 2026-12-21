@@ -13,6 +13,9 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphComposer.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
@@ -23,6 +26,7 @@
 #include <array>
 #include <dlfcn.h>
 #include <iostream>
+#include <numeric>
 
 using namespace llaminar2;
 using namespace llaminar2::deepseek4;
@@ -31,7 +35,7 @@ using namespace llaminar2::deepseek4;
 TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
 {
     Dl_info lowering_owner{};
-    ASSERT_NE(dladdr(reinterpret_cast<const void *>(&lowerAttentionProjectionPartial), &lowering_owner), 0);
+    ASSERT_NE(dladdr(reinterpret_cast<const void *>(&makeFusedWoProjectionOwner), &lowering_owner), 0);
     ASSERT_NE(lowering_owner.dli_fname, nullptr);
     std::cout << "ACTUAL_WO_LOWERING_DSO " << lowering_owner.dli_fname << '\n';
     const auto device = DeviceId::cuda(0); // The lease exposes exactly one card.
@@ -44,23 +48,27 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
     ASSERT_TRUE(context);
     auto &worker = GPUDeviceContextPool::instance().getContext(device);
     worker.submitAsync([&] {
-        constexpr int rows = 32, groups = 2, rank = 64, group_width = 64, hidden = 128, hc = 4;
+        constexpr PackedKVEntryFormat format{320, 64};
+        constexpr int rows = 32, groups = 2, rank = 64, group_width = format.headDim, hidden = 128, hc = 4, window = 128;
         constexpr int k = groups * rank;
         using B = BufferId;
         using Stage = DeepSeekV4PrimitiveStage;
         FP32Tensor attention({rows, groups * group_width}), low({rows, k}), partial({rows, hidden}),
             trunk({rows, hc * hidden}), post({rows, hc}), comb({rows, hc * hc});
         BF16Tensor wo_a({k, group_width}), wo_b({hidden, k});
-        INT32Tensor counters({2});
+        FP32Tensor kv({rows, format.headDim});
+        INT32Tensor ring({window, format.entryWords()}), counters({1 + rows});
         counters.mutable_typed_data()[0] = 17; // Padded member; never read by cold preparation.
-        counters.mutable_typed_data()[1] = 0;
+        std::iota(counters.mutable_typed_data() + 1, counters.mutable_typed_data() + 1 + rows, 0);
+        std::fill_n(kv.mutable_typed_data(), kv.numel(), 0.0f);
+        std::fill_n(ring.mutable_typed_data(), ring.numel(), 0);
         std::fill_n(attention.mutable_typed_data(), attention.numel(), 0.0f);
         std::fill_n(low.mutable_typed_data(), low.numel(), 0.0f);
         std::fill_n(partial.mutable_typed_data(), partial.numel(), 0.0f);
         std::fill_n(wo_a.mutable_typed_data(), k * group_width, 0x3c00u);
         std::fill_n(wo_b.mutable_typed_data(), hidden * k, 0x3c00u);
         void *stream = ExplicitGPUStream(worker.defaultStream()).get();
-        for (auto *tensor : std::array<TensorBase *, 5>{&attention, &low, &partial, &wo_a, &counters})
+        for (auto *tensor : std::array<TensorBase *, 7>{&attention, &low, &partial, &wo_a, &counters, &kv, &ring})
             TransferEngine::prepareDeviceInput(tensor, device, stream);
         const auto weights = test::makeGpuPreparedFloatingPointGemm(&wo_b, device);
         const auto *count = static_cast<const std::int32_t *>(counters.gpu_data_ptr());
@@ -71,6 +79,9 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
         topology.setDevices({GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)});
         topology.setBackend(CollectiveBackendType::NCCL); // Topology only; this fixture never executes a collective.
         ComputeGraph graph;
+        graph.addNode("raw", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
+            .operation = Stage::RawStore{format, window, NativeIntInput{device, count + 1, rows},
+                {kv, B::K_PROJ}, {ring, B::DSV4_RAW_RING}}}), device);
         graph.addNode("wo_a", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
             .operation = Stage::GroupedProjection{groups, rank, group_width, DeepSeekV4NativeWeightBinding(wo_a),
                 {attention, B::DSV4_ATTN}, {low, B::DSV4_OA}}}), device);
@@ -85,16 +96,26 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
         graph.addNode("hc", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
             .operation = Stage::HCWrite{hc, hidden, {partial, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
                 {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}}), device);
+        graph.addDependency("wo_b", "raw");
         graph.addDependency("wo_b", "wo_a");
         graph.addDependency("sum", "wo_b");
         graph.addDependency("hc", "sum");
         const GraphComposer composer(graph);
-        lowerAttentionProjectionPartial(graph, ExactPrefillIngressRows{device, live, count + 1, {}},
-            {composer.ref("wo_a"), composer.ref("wo_b"), composer.ref("sum"), composer.ref("hc"), {}});
-        auto *stage = graph.getNode("wo_b")->stage.get();
-        auto *consumer = dynamic_cast<IWorkspaceConsumer *>(stage);
-        ASSERT_NE(consumer, nullptr);
-        const auto lean = consumer->getWorkspaceRequirements(rows, hidden, k);
+        using Grid = llaminar2::deepseek4::cuda::DenseTPPrefillGridControl;
+        const AttentionProjectionFrontier frontier{composer.ref("wo_a"), composer.ref("wo_b"),
+            composer.ref("sum"), composer.ref("hc"), composer.ref("raw")};
+        ExactPrefillIngressRows chunk{device, live, count + 1, {}, PrefillQueryArithmetic::CountedDenseTensorParallel};
+        EXPECT_THROW(makeFusedWoProjectionOwner(graph, chunk, frontier), std::invalid_argument);
+        chunk.denseGrid = std::make_shared<Grid>(device, live, chunk.positions, false,
+            Grid::WoCut::JoinedHopperVariable, CountedRoutedArithmetic::ExactQ8);
+        auto withoutRaw = frontier;
+        withoutRaw.raw = {};
+        EXPECT_THROW(makeFusedWoProjectionOwner(graph, chunk, withoutRaw), std::invalid_argument);
+        auto stage = makeFusedWoProjectionOwner(graph, chunk, frontier);
+        const auto *arrival = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(stage.get());
+        ASSERT_NE(arrival, nullptr);
+        EXPECT_EQ(arrival->cudaLiveArrivalSites(), 0u);
+        const auto lean = stage->getWorkspaceRequirements(rows, hidden, k);
         const auto *split = lean.find(kPrefillOutputSplitBank);
         ASSERT_NE(split, nullptr);
         ASSERT_FALSE(split->alias_with.empty());
@@ -111,12 +132,20 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
         ASSERT_TRUE(b.allocateSerialFamily(second));
         ASSERT_NE(a.getBuffer(kPrefillOutputSplitBank), b.getBuffer(kPrefillOutputSplitBank));
         const auto prepare = [&](DeviceWorkspaceManager &workspace) {
-            consumer->bindWorkspace(&workspace);
+            stage->bindWorkspace(&workspace);
             if (!stage->prepareGraphLaunch(context.get(), stream))
                 throw std::logic_error("cold counted Wo stage did not prepare");
+            // The parent consumes this cut, not an independently launchable Wo program.
+            EXPECT_FALSE(stage->isGraphCapturable());
+            const auto &projection = stage->fusedCut(stream)->projection;
+            EXPECT_EQ(projection.planes, workspace.getBuffer(kPrefillOutputSplitBank));
+            EXPECT_EQ(projection.raw.positions, chunk.positions);
+            EXPECT_EQ(projection.raw.kv, kv.gpu_data_ptr());
+            EXPECT_EQ(projection.raw.ring, ring.gpu_data_ptr());
             const auto signature = stage->graphCaptureVariantSignature();
             stage->invalidateKernelDynamicState();
-            consumer->unbindWorkspace();
+            EXPECT_THROW((void)stage->fusedCut(stream), std::invalid_argument);
+            stage->unbindWorkspace();
             return signature;
         };
         const auto initial = prepare(a);
