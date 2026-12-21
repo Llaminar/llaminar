@@ -24,7 +24,7 @@
 #include "backends/NativeDeviceBinding.h"
 #include "../NativeReduceScatterContract.h"
 #include "../NativeCollectiveRowsContract.h"
-#include "../PeerPushReduction.h"
+#include "../CUDAPeerPushQuote.h"
 #include "../backends/CUDAPeerPushResources.h"
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
@@ -943,75 +943,46 @@ namespace llaminar2
                     if (i == j) continue;
                     int can_access = 0;
                     const cudaError_t err = cudaDeviceCanAccessPeer(&can_access, device_ordinals_[i], device_ordinals_[j]);
-                    if (err != cudaSuccess || can_access == 0)
-                        complete_p2p = false;
+                    if (err != cudaSuccess)
+                    {
+                        last_error_ = std::string("CUDA peer access query failed: ") + cudaGetErrorString(err);
+                        LOG_ERROR("[NCCLCoordinator] " << last_error_);
+                        cleanupOnThread();
+                        return;
+                    }
+                    complete_p2p = can_access != 0;
                 }
             }
-            if (!complete_p2p)
+            try
             {
-                if (rank_ordered_request_ == RankOrderedPeerPushRequest::Required)
-                {
-                    last_error_ = "CUDA direct peer-push required (LLAMINAR_CUDA_PEER_PUSH=1) but complete directed P2P clique is unavailable";
-                    LOG_ERROR("[NCCLCoordinator] " << last_error_);
-                    cleanupOnThread();
-                    return;
-                }
-            }
-            else
-            {
-                const std::size_t required_blocks = PeerPushLayout::blocksFor(rankOrderedPushMaxElements);
+                // Recheck the live communicator, never trust an earlier plan's observation.
                 std::size_t min_residency = std::numeric_limits<std::size_t>::max();
-                bool residency_ok = true;
-                for (int i = 0; i < num_devices_; ++i)
+                for (int i = 0; complete_p2p && i < num_devices_; ++i)
                 {
-                    std::size_t dev_residency = 0;
-                    if (cudaSetDevice(device_ordinals_[i]) != cudaSuccess ||
-                        !cudaPeerPushResidentCapacity(dev_residency))
-                    {
-                        residency_ok = false;
-                        break;
-                    }
-                    if (dev_residency < min_residency)
-                        min_residency = dev_residency;
+                    std::size_t capacity = 0;
+                    if (cudaSetDevice(device_ordinals_[i]) != cudaSuccess || !cudaPeerPushResidentCapacity(capacity))
+                        throw std::runtime_error("CUDA peer-push residency query failed on ordinal " +
+                                                 std::to_string(device_ordinals_[i]));
+                    min_residency = std::min(min_residency, capacity);
                 }
-                if (!residency_ok || min_residency < required_blocks)
+                rank_ordered_resources_ = quoteCUDAPeerPush(device_ordinals_, rank_ordered_request_,
+                    complete_p2p ? PeerAccessCoverage::Complete : PeerAccessCoverage::Partial, min_residency);
+                if (!rank_ordered_resources_.empty())
                 {
-                    if (rank_ordered_request_ == RankOrderedPeerPushRequest::Required)
-                    {
-                        last_error_ = "CUDA direct peer-push required but simultaneous SM block residency is insufficient";
-                        LOG_ERROR("[NCCLCoordinator] " << last_error_);
-                        cleanupOnThread();
-                        return;
-                    }
+                    rank_ordered_push_selected_ = true;
+                    rank_ordered_state_ = RankOrderedPreparationState::Quoted;
+                    LOG_INFO("[NCCLCoordinator] Quoted CUDA direct P2P peer-push for "
+                             << num_devices_ << " GPUs (blocks=" << PeerPushLayout::blocksFor(rankOrderedPushMaxElements)
+                             << ", residency=" << min_residency
+                             << ", bytes/gpu=" << rank_ordered_resources_.front().device_bytes << ")");
                 }
-                else
-                {
-                    try
-                    {
-                        const auto layout = PeerPushLayout::create(rankOrderedPushMaxElements, num_devices_, min_residency);
-                        rank_ordered_resources_.reserve(static_cast<std::size_t>(num_devices_));
-                        for (int i = 0; i < num_devices_; ++i)
-                        {
-                            rank_ordered_resources_.push_back({
-                                DeviceId::cuda(device_ordinals_[i]),
-                                layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes(),
-                                1u});
-                        }
-                        rank_ordered_push_selected_ = true;
-                        rank_ordered_state_ = RankOrderedPreparationState::Quoted;
-                        LOG_INFO("[NCCLCoordinator] Quoted CUDA direct P2P peer-push for "
-                                 << num_devices_ << " GPUs (blocks=" << layout.blocks
-                                 << ", residency=" << min_residency
-                                 << ", bytes/gpu=" << (layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes()) << ")");
-                    }
-                    catch (const std::exception &error)
-                    {
-                        last_error_ = std::string("CUDA direct peer-push cold quotation failed: ") + error.what();
-                        LOG_ERROR("[NCCLCoordinator] " << last_error_);
-                        cleanupOnThread();
-                        return;
-                    }
-                }
+            }
+            catch (const std::exception &error)
+            {
+                last_error_ = std::string("CUDA direct peer-push cold quotation failed: ") + error.what();
+                LOG_ERROR("[NCCLCoordinator] " << last_error_);
+                cleanupOnThread();
+                return;
             }
         }
 

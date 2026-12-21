@@ -4,6 +4,7 @@
  * Included in the registered DeepSeekV4TopologyAdmission preflight suite.
  */
 #include "planning/AutomaticOrchestrationPlanner.h"
+#include "collective/CUDAPeerPushQuote.h"
 #include "planning/PlanningForwardStateWork.h"
 #include "planning/WeightMemoryEstimator.h"
 #include <array>
@@ -88,6 +89,49 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAQuotesOriginalArchitecture)
     EXPECT_EQ(policy.sharedArithmetic(device, model.memoryProfile()), deepseek4::SharedArithmetic::Original);
 }
 
+/** @test Replay the exact original capacity decision on a non-contiguous
+ * subgroup. Neither an unselected low-capacity GPU nor a one-way edge outside
+ * the group can change its quotation. No CUDA runtime or worker is needed. */
+TEST(DeepSeekV4TopologyAdmission, AutomaticCUDAPeerQuoteUsesSelectedPhysicalMembers)
+{
+    using Request = RankOrderedPeerPushRequest;
+    auto rank = inventory(1, 4).ranks.front();
+    const std::array<int, 4> physical{8, 3, 5, 1};
+    rank.p2p_cuda_count = 4;
+    rank.p2p_cuda.assign(16, true);
+    rank.p2p_cuda[1] = false;
+    PlanningCUDAPeerPush facts{Request::Automatic, {}};
+    const auto required = PeerPushLayout::blocksFor(rankOrderedPushMaxElements);
+    for (std::size_t i = 0; i < physical.size(); ++i)
+    {
+        rank.gpus[i] = card(DeviceType::CUDA, physical[i], 7);
+        facts.resident_blocks.emplace(rank.gpus[i].uuid, i == 1 ? required - 1 : required);
+    }
+    const std::array chosen{DeviceId::cuda(1), DeviceId::cuda(8), DeviceId::cuda(5)};
+    const auto layout = PeerPushLayout::create(rankOrderedPushMaxElements, 3, required);
+    const auto quote = facts.project(rank, chosen);
+    ASSERT_EQ(quote.size(), chosen.size());
+    for (std::size_t i = 0; i < chosen.size(); ++i)
+    {
+        EXPECT_EQ(quote[i].device, chosen[i]);
+        EXPECT_EQ(quote[i].device_bytes, layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes());
+        EXPECT_EQ(quote[i].metadata_units, 1u);
+    }
+    rank.p2p_cuda[2] = false;
+    EXPECT_TRUE(facts.project(rank, chosen).empty());
+    facts.request = Request::Required;
+    EXPECT_THROW((void)facts.project(rank, chosen), std::invalid_argument);
+    rank.p2p_cuda[2] = true;
+    facts.resident_blocks.at(rank.gpus[2].uuid) = required - 1;
+    EXPECT_THROW((void)facts.project(rank, chosen), std::invalid_argument);
+    facts.request = Request::Automatic;
+    EXPECT_TRUE(facts.project(rank, chosen).empty());
+    facts.resident_blocks.erase(rank.gpus[2].uuid);
+    EXPECT_THROW((void)facts.project(rank, chosen), std::invalid_argument);
+    facts.request = Request::Disabled;
+    EXPECT_TRUE(facts.project(rank, chosen).empty());
+}
+
 #ifdef HAVE_CUDA
 /** @test Actual PMA admission precedes each synthetic latency estimate. Changing only
  * the evidence must let each competing placement win. Never start a CUDA worker. */
@@ -107,10 +151,15 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
         card.compute_capability_minor = 6;
     }
     observed.buildNodeAggregations();
+    rank.p2p_cuda_count = 2;
+    rank.p2p_cuda = {false, true, true, false};
+    const PlanningCUDAPeerPush peers{RankOrderedPeerPushRequest::Automatic,
+        {{rank.gpus[0].uuid, 512}, {rank.gpus[1].uuid, 384}}};
     const OrchestrationCandidateMemoryPolicy memory{.prefill_bucket_rows = {32, 64},
         .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8,
         .retained_host_services = test::planningHostServiceBudgets(1),
-        .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()};
+        .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform(),
+        .cuda_peer_push = PlanningCUDAPeerPushBudgets{{0, peers}}};
     const std::vector<std::string> common{"-m", file.path(), "--no-mtp", "-c", "512", "--moe-residency-maintenance", "off"};
     auto arguments = common;
     // Compare explicit apply documents, not the parser's pre-resolution InferFromPlacement intent.
@@ -119,6 +168,32 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
         "--moe-continuation-dense-policy", "tensor-parallel"});
     const auto authored = AdmittedOrchestrationCandidate::admit(
         {Strategy::TensorParallel, ExecutionRankMembership(observed, {0}), parse(arguments)}, source, memory);
+    // A pair's two inbox banks, cache-line flags and endpoint table are
+    // additional to the 4-byte NCCL control, not a replacement for it.
+    const auto &bill = authored.physicalAdmission().plan();
+    for (const auto device : {DeviceId::cuda(0), DeviceId::cuda(1)})
+    {
+        const auto *gpu = bill.find({0, device});
+        ASSERT_NE(gpu, nullptr);
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4'227'108u);
+    }
+    auto disabled = memory;
+    disabled.cuda_peer_push->at(0) = {RankOrderedPeerPushRequest::Disabled, {}};
+    const auto ordinary = AdmittedOrchestrationCandidate::admit(
+        {Strategy::TensorParallel, ExecutionRankMembership(observed, {0}), parse(arguments)}, source, disabled);
+    const auto &ordinary_bill = ordinary.physicalAdmission().plan();
+    const auto *host = bill.find({0, DeviceId::cpu()});
+    const auto *ordinary_host = ordinary_bill.find({0, DeviceId::cpu()});
+    ASSERT_NE(host, nullptr);
+    ASSERT_NE(ordinary_host, nullptr);
+    EXPECT_EQ(host->bytes(PhysicalMemoryOwner::LocalCollective),
+              ordinary_host->bytes(PhysicalMemoryOwner::LocalCollective) + 2 * 65'536u);
+    for (const auto device : {DeviceId::cuda(0), DeviceId::cuda(1)})
+    {
+        const auto *gpu = ordinary_bill.find({0, device});
+        ASSERT_NE(gpu, nullptr);
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4u);
+    }
     const auto request = parse(common);
     for (const auto best : {Strategy::TensorParallel, Strategy::SingleDevice, Strategy::ExpertOverlay})
     {

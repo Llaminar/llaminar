@@ -104,22 +104,31 @@ The two-tier mapped CUDA/CPU dense example above still requires authored placeme
 
 For #100, device-free selection with the original 43-layer GGUF directory and synthetic
 SM90 services matched authored TP2 documents and required memory at 33,024 and 1,048,576
-positions, maintenance off and dynamic. The separate **two-H100 Stripe227 run** used
+positions, maintenance off and dynamic. The **two-H100 Peer236 run** used
 33,024 context, a 4,096 bucket and segment, no MTP or prefix restore, maintenance off,
 FP32 sums, one local MPI process and no backend, device-count or strategy filter.
 `plan` and direct automatic startup both chose TP: three of six proposals fit. The
 ranking horizon was 4,096 prefill + 1,024 generated tokens, not a timing trial.
 
-- Automatic and authored runs matched on the prepared and actual rank plans, loaded tiers,
-  all 108 physical owner attestations, 86,981,611,216 B admitted per GPU and every FP32
-  logit including reset. The only runtime configuration difference was the saved discovery
-  selection `[0]` versus implicit all ranks. The saved plan precedes runtime expert placement.
-  Its local collective quote was 4 B/GPU versus 4,227,108 B/GPU at startup. Do not treat
-  plan-time and runtime reservations as identical.
-- **The #84 byte gate failed.** Against #84, both runs changed all 1,292,800 FP32 words
-  across the ten rows, maximum absolute difference 5.18443. All winners agreed. Switching
-  planners cannot explain this. SHA-256 prefixes: plan `b1d705004b909925`, authored
-  `7aa992e8ad2bb8ec`, automatic `13184ee94c88dcdf`, comparison `0877b7f4aa0e05b2`.
+- **Admission:** Stripe227 priced only the 4-byte NCCL control. Peer236 samples the CUDA
+  program's resident block limit on each original calibration worker before retirement.
+  The selected subgroup's directed clique, minimum residency and owner policy now feed
+  the same quote as live NCCL. Each GPU adds 4,194,304 B of inboxes, 32,768 B of flags
+  and 32 B of endpoints: **4,227,108 B** including control. CPU `local_collective` rose by
+  two 65,536 B metadata bounds to 16,916,480 B. Those bounds are commitments, not measured
+  live usage. All plan owners agreed with the 108 initialized owner attestations in each
+  of three independent runs: authored, direct auto and `--config` replay. Admission was
+  86,981,611,216 B per GPU and 755,121,664 B host.
+- **Placement:** All three matched on actual and prepared rank plans, loaded tiers and every
+  FP32 logit and reset. Direct auto records `[0]` instead of implicit all ranks; replay also
+  records the config path. The saved request is not a verbatim post-load dump. Startup
+  resolves the continuation name, 43 live counts and every layer's 256 tier assignments.
+  The observer accepts explicit `[0]` only for a one-process discovery world.
+- **The #84 byte gate failed.** All three reproduced Stripe227 but changed all 1,292,800
+  FP32 words against #84 across the ten rows, maximum absolute difference 5.18443. All
+  winners agreed. Switching planners cannot explain this. SHA-256 prefixes: Release core
+  `80f0f899b3f2c5b1`, plan `0a41ee9951a9d42b`, authored `caabd9b73cef1746`, direct auto
+  `feb57471fc0c5b7e`, saved `51dd0585be7c1f87`, comparison `68be2012e6e71081`.
 
 **Historical arithmetic check, not current-build qualification.** Re-read the three short
 [panel](DEEPSEEK_V4_ACCURACY.md) banks and resets at 4,096 rows (descriptor SHA-256 prefix
@@ -534,8 +543,8 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   measuring host.
 - DSpark committed-Q8 projection ownership remains with #94 in `CUDANativeQuantisedPrefillShard7.cu`.
   The [standalone graph](DEEPSEEK_V4_ROOFLINE.md#graph-integration-check) no longer inherits from Qwen.
-- [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): reconcile the
-  pre-startup collective quote and the #84 byte mismatch above. Matching the current
+- [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): resolve the
+  #84 byte mismatch above. Matching the current
   authored run does not satisfy the historical arithmetic gate.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
   sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an

@@ -2126,6 +2126,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     collective/backends/CollectiveProviderPreload.cpp
     planning/PlanningHostServiceEvidence.cpp
     planning/PlanningNativeContextEvidence.cpp
+    planning/PlanningCUDAPeerPush.cpp
     planning/ResolvedRankOrchestration.cpp
     planning/AutomaticOrchestrationCandidates.cpp
     planning/OrchestrationCandidateAdmission.cpp

@@ -213,6 +213,22 @@ namespace llaminar2
             return {std::move(candidate), std::move(ranks), std::move(devices),
                 std::move(certificate), nullptr, std::move(pipeline)};
         }
+        // Match the original standalone LocalTP owner before either dense or
+        // overlay capacity solving. Never charge expert-only domains as TP, or
+        // interpret an execution rank as its pre-selection discovery rank.
+        if (policy.cuda_peer_push)
+            for (auto &rank : ranks)
+            {
+                if (!rank.usesLocalTP() || (rank.local_tp_backend != CollectiveBackendType::NCCL &&
+                                            rank.local_tp_backend != CollectiveBackendType::AUTO))
+                    continue;
+                std::vector<DeviceId> devices;
+                for (const auto &member : rank.local_tp_devices) devices.push_back(member.toLocalDeviceId());
+                if (!std::all_of(devices.begin(), devices.end(), [](DeviceId d) { return d.is_cuda(); })) continue;
+                const int original = candidate.membership.discoveryRanks().at(rank.rank);
+                rank.runtime.rank_ordered_resources = policy.cuda_peer_push->at(original).project(
+                    inventory.ranks.at(rank.rank), devices);
+            }
         const bool overlay = compiled.front().overlayExecution().has_value();
         if (std::any_of(compiled.begin(), compiled.end(), [&](const auto &rank) {
                 return rank.overlayExecution().has_value() != overlay;

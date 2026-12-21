@@ -10,6 +10,7 @@
 #pragma once
 #include "backends/NativeGraphObjectGeometry.h"
 #include "planning/PlanningNativeContextEvidence.h"
+#include "planning/PlanningCUDAPeerPush.h"
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "planning/PlanningHostServiceEvidence.h"
 #include "planning/PlanningModelMetadata.h"
@@ -48,6 +49,9 @@ namespace llaminar2
          * native declarations (recorded fixtures); production planning prices
          * from native_context_budgets. */
         NativeGraphObjectGeometry native_graph_objects;
+        /** Original discovery ranks, present for every production calibration. Offline
+         * fixtures can instead supply a recorded communicator policy and capacities. */
+        std::optional<PlanningCUDAPeerPushBudgets> cuda_peer_push;
 
         /** @return The production startup policy; no workload or memory estimate is invented. */
         static OrchestrationCandidateMemoryPolicy fromStartup();
