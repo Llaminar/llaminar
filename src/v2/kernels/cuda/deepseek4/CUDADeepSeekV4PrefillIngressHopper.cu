@@ -162,3 +162,81 @@ const void *hopperIngressEntry(const PrefillIngressArgs &args)
     return entry;
 }
 } // namespace llaminar2::deepseek4::cuda::ingress
+
+#include "CUDADeepSeekV4CountedPreAttention.h"
+#include "CUDADeepSeekV4PrefillOutputSplit.h"
+#include "CUDADeepSeekV4RawRingPack.cuh"
+#include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
+#include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+
+#include <cooperative_groups.h>
+#include <cuda_runtime.h>
+#include <cute/tensor.hpp>
+#include <cute/atom/mma_traits_sm90_gmma.hpp>
+#include <cute/arch/copy_sm90_tma.hpp>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+#define DSV4_BACKEND_NAMESPACE cuda_detail
+#define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
+namespace llaminar2::deepseek4::cuda_detail
+{
+#include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
+#include "CUDADeepSeekV4TransposedSparse.inc"
+}
+#undef DSV4_SHFL_XOR
+#undef DSV4_BACKEND_NAMESPACE
+#include "CUDADeepSeekV4FusedWoDevice.cuh"
+
+namespace llaminar2::deepseek4::cuda::pre_attention
+{
+namespace
+{
+    /** @brief Publish the FP32 window query or the transposed HCA query and compact keys
+     * before sparse decoding borrows the ingress slab. All map operands remain references
+     * to grid-constant storage for the whole TMA lifetime.
+     */
+    template<CompressedAccess Access>
+    __global__ __launch_bounds__(256, 2) void countedUnindexedPreAttention(
+        const __grid_constant__ ingress::PrefillIngressArgs a,
+        const __grid_constant__ ingress::HopperIngressMaps maps,
+        const __grid_constant__ split_output::FusedWoArguments f,
+        const __grid_constant__ split_output::Descriptors out)
+    {
+        extern __shared__ __align__(1024) unsigned char storage[];
+        static_assert(ingress::Threads == 256 && split_output::Threads == 256);
+        static_assert(ingress::kHopperIngressDynamicShared <= kDynamicBytes && split_output::kDynamicShared <= kDynamicBytes);
+        static_assert(Access == CompressedAccess::All || Access == CompressedAccess::None);
+        if (a.query.count != 1 || a.stripeDegree || f.sparse.access != Access ||
+            f.resident == 0 || f.resident > a.mix.projections[0].columns * a.mix.reduction / (4u * ingress::Threads) ||
+            blockDim.x != ingress::Threads || ingress::sharedAddress(storage) % 1024) cuda_detail::invalidDeviceState();
+        ingress::countedIngressPhase<ingress::IngressMember::HopperBF16, ingress::HopperIngressMaps, true, true>(
+            a, f.resident, maps, storage);
+        cooperative_groups::this_grid().sync();
+        constexpr auto reader = Access == CompressedAccess::All ? split_output::FusedWoMember::Transposed
+                                                                : split_output::FusedWoMember::Window;
+        split_output::fusedWoPhase<reader, true>(f, out, storage);
+    }
+}
+
+const void *prepareUnindexed(CompressedAccess access)
+{
+    if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 joined prefill requires cold resource admission");
+    if (access != CompressedAccess::All && access != CompressedAccess::None)
+        throw std::invalid_argument("DeepSeek-V4 unindexed prefill cannot consume a shortlist");
+    const auto *entry = access == CompressedAccess::All
+        ? reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All>)
+        : reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None>);
+    cudaFuncAttributes attrs{};
+    auto status = cudaFuncGetAttributes(&attrs, entry);
+    if (status == cudaSuccess && attrs.maxDynamicSharedSizeBytes < int(kDynamicBytes))
+        status = cudaFuncSetAttribute(entry, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynamicBytes);
+    if (status != cudaSuccess) throw std::runtime_error(std::string("DeepSeek-V4 joined prefill: ") + cudaGetErrorString(status));
+    if (attrs.localSizeBytes || attrs.numRegs > 128)
+        throw std::invalid_argument("DeepSeek-V4 joined prefill requires a spill-free two-CTA image");
+    return entry;
+}
+}

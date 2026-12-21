@@ -1,0 +1,39 @@
+/** @file CUDADeepSeekV4CountedPreAttention.h
+ * @brief Cooperative counted ingress through local projection, before the TP reduction.
+ */
+#pragma once
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+
+namespace llaminar2::deepseek4::cuda::pre_attention
+{
+    // Retired ingress, sparse and output rings overlap. Reserve the largest, not their sum.
+    inline constexpr unsigned kDynamicBytes = 110u * 1024u;
+
+#if defined(__CUDACC__)
+    // Re-read immutable launch coordinates at consumption instead of holding them across
+    // the grid joins. Extending those lifetimes into WGMMA loops spills at two CTAs/SM.
+    /** @return This lane's linear thread index in the one-dimensional CTA. */
+    __device__ __forceinline__ unsigned thread()
+    {
+        unsigned x;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(x));
+        return x;
+    }
+    /** @return Ordinal of this resident CTA. */
+    __device__ __forceinline__ unsigned block()
+    {
+        unsigned x;
+        asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(x));
+        return x;
+    }
+    /** @return Grid stride for the entire cooperative launch. */
+    __device__ __forceinline__ unsigned stride()
+    {
+        unsigned x;
+        asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(x));
+        return x;
+    }
+#endif
+    /** @return The window or exhaustive compressed entry after cold resource validation on the owning device. */
+    const void *prepareUnindexed(CompressedAccess access);
+}

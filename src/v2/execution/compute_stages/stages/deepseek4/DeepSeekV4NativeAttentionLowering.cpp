@@ -182,8 +182,11 @@ namespace
             GraphArenaDependencyTracker external;
             if (ingress_)
             {
-                checkAttention(fused_ && !rows_.counted() && !rows_.stripe && !rows_.publishesRaw() && !decoded_,
-                    "DeepSeek-V4 pre-sum requires a fixed local row and projection-owned raw retirement");
+                const bool counted = rows_.counted() && rows_.denseGrid && rows_.denseGrid->joinsIngress() &&
+                    !indexer_ && ((decoded_ && attention_.access == CompressedAccess::All) ||
+                    (!decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None));
+                checkAttention(fused_ && !rows_.stripe && !rows_.publishesRaw() && (counted || (!rows_.counted() && !decoded_)),
+                    "DeepSeek-V4 pre-sum requires a local attention cut and projection-owned raw retirement");
                 contract_ = ingress_->bufferContract();
                 (void)external.observeStage(contract_);
                 flops_ += ingress_->estimatedFlops();
@@ -214,7 +217,7 @@ namespace
                 flops_ += fused_->estimatedFlops();
                 // The original arena allocation survives, but its internal BF16
                 // stripe is not an FP32 result and has no external consumer.
-                if (!ingress_) std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
+                if (!ingress_ || rows_.counted()) std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
             }
         }
 
@@ -239,7 +242,7 @@ namespace
         {
             // The pre-sum has a fully live fixed row. Its one cooperative
             // node has no device-mutable launch handle or selector.
-            if (ingress_) return 0u;
+            if (ingress_) return rows_.counted() ? 1u : 0u;
             const auto phase = rows_.counted() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition;
             const auto attention = indexer_ ? CUDAArrivalAttention::Selected : CUDAArrivalAttention::WindowOrExhaustive;
             return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.stripe ? 1u : 0u) - (rows_.counted() && !rows_.publishesRaw() ? 1u : 0u);
@@ -335,24 +338,28 @@ namespace
                 binding.decoded = cuda::NativeDecodedKVBinding{base, *decoded_};
                 decodedBase_ = base;
             }
+            // The absorbed ingress still prepares its own operand maps. Its cold
+            // admission must see the same auxiliary processor budget as the body.
+            const auto reserve = sealCoResidentProcessors();
+            if (ingress_) ingress_->bindCoResidentProcessors(reserve);
             if (fused_)
             {
                 checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
                 if (ingress_) checkAttention(ingress_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 pre-sum ingress binding failed");
-                else binding.fusedWo = fused_->fusedCut(stream);
+                if (!ingress_ || rows_.counted()) binding.fusedWo = fused_->fusedCut(stream);
             }
             if (rows_.denseGrid)
             {
                 binding.indexerArithmetic = rows_.denseGrid->indexerArithmetic();
                 binding.queryImage = rows_.denseGrid->queryImage();
                 binding.sparseImage = rows_.denseGrid->sparseImage();
+                binding.ingress = ingress_ ? cuda::CountedIngressCut::Joined : cuda::CountedIngressCut::Separate;
             }
             // Fixed decode identity must survive the transition from declaration to
             // prepared executable; matching a retained plan happens before prepare.
             const auto fixedIdentity = rows_.counted() ? std::nullopt
                 : std::optional{graphCaptureVariantSignature()};
-            const auto reserve = sealCoResidentProcessors();
-            if (ingress_)
+            if (ingress_ && !rows_.counted())
                 program_.emplace(cuda::NativeAttentionProgram::preparePreSum(device(), ingress_->operands(stream),
                     binding, fused_->preSumCut(stream), generation_, reserve));
             else program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, reserve));
@@ -396,7 +403,7 @@ namespace
                 exec.requirePreparedOutput(indexer_->scores->tensor);
                 exec.requirePreparedOutput(indexer_->selected.tensor);
             }
-            if (!fused_ || ingress_) exec.requirePreparedOutput(attention_.output.tensor);
+            if (!fused_ || (ingress_ && !rows_.counted())) exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
@@ -408,7 +415,7 @@ namespace
                 exec.publish(indexer_->scores->tensor);
                 exec.publish(indexer_->selected.tensor);
             }
-            if (!fused_ || ingress_) exec.publish(attention_.output.tensor);
+            if (!fused_ || (ingress_ && !rows_.counted())) exec.publish(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.publish(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.publish(raw_.ring.tensor);
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.publish(root);
@@ -442,7 +449,7 @@ namespace
             }
             if (ingress_)
             {
-                mix(0x50524553554d0003ull);
+                mix(rows_.counted() ? 0x4843415052450002ull : 0x50524553554d0003ull);
                 mix(ingress_->graphCaptureVariantSignature());
             }
             if (fused_) mix(fused_->graphCaptureVariantSignature());
@@ -513,11 +520,12 @@ namespace
             if (decoded_)
                 checkAttention(workspace_->getBuffer(kPrefillDecodedKVBank) == decodedBase_,
                     "DeepSeek-V4 decoded KV workspace address changed after native admission");
-            if (ingress_)
+            if (ingress_ && !rows_.counted())
             {
                 (void)ingress_->operands(stream);
                 (void)fused_->preSumCut(stream);
             }
+            else if (fused_) (void)fused_->fusedCut(stream);
             for (const auto &v : leases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*v.lease, *v.source, device(), v.source->size_bytes());
         }
@@ -535,7 +543,7 @@ namespace
 
         [[nodiscard]] cuda::NativeAttentionDecodeMode admittedDecodeMode() const
         {
-            if (ingress_) return cuda::NativeAttentionDecodeMode::PreSum;
+            if (ingress_ && !rows_.counted()) return cuda::NativeAttentionDecodeMode::PreSum;
             return cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
         }
 
@@ -615,7 +623,7 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
     if (rows.publishesRaw()) members.push_back(region.raw);
     std::unique_ptr<FusedWoProjectionOwner> fused;
     std::unique_ptr<PreSumIngressOwner> first;
-    if (ingress)
+    if (ingress && !rows.counted())
     {
         const auto *row = std::get_if<ExactDecodeRow>(&original);
         checkAttention(row && fusedWo && !rows.stripe && !rows.publishesRaw() &&
@@ -647,6 +655,15 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
         checkAttention(input.tensor == output.tensor && input.buffer == output.buffer && input.byteOffset == output.byteOffset &&
             !output.byteOffset,
             "DeepSeek-V4 fused Wo must overlay the sole original sparse activation view");
+        checkAttention(static_cast<bool>(ingress) == rows.denseGrid->joinsIngress(),
+            "DeepSeek-V4 counted attention lost its declared ingress boundary");
+        if (ingress)
+        {
+            checkAttention(!region.indexer && !rows.stripe && graph.hasDependency(region.sparse.name(), ingress.name()),
+                "DeepSeek-V4 exhaustive attention requires its original local query producer");
+            first = makePreSumIngress(graph, *counted, ingress);
+            members.insert(members.begin(), ingress);
+        }
         fused = makeFusedWoProjectionOwner(graph, *counted, *fusedWo);
         members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
     }

@@ -1289,7 +1289,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             fusedWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
         const auto cut = !fusedWo ? GridControl::WoCut::ProjectionNode :
             sparse == deepseek4::SparseQueryImage::TransposedBF16 ? GridControl::WoCut::FusedTransposed :
-            GridControl::WoCut::FusedSparse;
+            policy.ratio == 0 && family == deepseek4::CountedRoutedArithmetic::GroupedBF16
+                ? GridControl::WoCut::JoinedWindow : GridControl::WoCut::FusedSparse;
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image);
     }
@@ -1499,9 +1500,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (tp && !workspace_declaration)
         tpProjection.emplace(deepseek4::AttentionProjectionFrontier{composer.ref(wo_a), composer.ref(wo_b),
             composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
-    // The local TP fixed row contracts after the prior reduced FFN publication
-    // is attached. Until then retain its declared inputs and both sum edges.
-    if (prefill_rows || (decode_row && resident_layer && !tp))
+    // A region owning ingress contracts only after the previous reduced FFN
+    // publication is attached. Retain the original roles until then.
+    const bool joined = prefill_rows && prefill_rows->denseGrid && prefill_rows->denseGrid->joinsIngress();
+    if ((prefill_rows && !joined) || (decode_row && resident_layer && !tp))
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
@@ -1667,6 +1669,18 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         if (layer.layer > core_.config().pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(recorded.q_norm_rope_node));
+        if (prefill && prefill->denseGrid->joinsIngress())
+        {
+            // Preserve the original Wo sum as the collective boundary. The local
+            // projection retires the raw ring after the last sparse reader.
+            const auto raw = composer.ref(recorded.raw_store_node);
+            const deepseek4::AttentionProjectionFrontier output{composer.ref(recorded.wo_a_node), composer.ref(recorded.wo_b_node),
+                frontiers.projectionSum, frontiers.attentionWrite, raw};
+            deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*prefill},
+                {std::nullopt, composer.ref(recorded.attention_node), raw,
+                    deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection},
+                &output, composer.ref(recorded.q_norm_rope_node));
+        }
         if (decode)
         {
             const auto raw = composer.ref(recorded.raw_store_node);

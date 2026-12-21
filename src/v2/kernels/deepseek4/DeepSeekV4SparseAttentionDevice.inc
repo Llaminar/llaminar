@@ -176,11 +176,12 @@ struct SparseFP32Publication
 /** @brief Participant-local sparse recurrence with a typed epilogue owner.
  * CTA-owned async work is retired before return. A caller that reuses the
  * operand bank across CTAs still owns the extra grid rendezvous. */
-template<bool NativeLive, class AttentionArgs, class Publication, bool ResidentWindow = false>
+template<bool NativeLive, class AttentionArgs, class Publication, bool ResidentWindow = false, bool JoinedWindow = false>
 __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publication publish)
 {
     constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
     constexpr bool predecoded = std::is_same_v<AttentionArgs, CountedPredecodedSparseArgs>;
+    static_assert(!JoinedWindow || ResidentWindow);
     static_assert(!predecoded || NativeLive);
     static_assert(!ResidentWindow || (NativeLive && std::is_same_v<AttentionArgs, SparseAttentionArgs>));
     constexpr bool strided = predecoded || ResidentWindow;
@@ -193,9 +194,22 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     // two-CTA quote. Packed prefill/draft keep their original low-term bank.
     constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2 && !roundedQP;
     constexpr bool sharedQTail = draftBlock || countedQTail;
+    // Avoid keeping launch coordinates live across the ingress and sparse phases.
+    const auto launchBlock = [] {
+        if constexpr (JoinedWindow) return Publication::block();
+        else return blockIdx.x;
+    };
+    const auto launchThread = [] {
+        if constexpr (JoinedWindow) return Publication::thread();
+        else return threadIdx.x;
+    };
+    const auto launchStride = [] {
+        if constexpr (JoinedWindow) return Publication::stride();
+        else return gridDim.x;
+    };
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int gridRow = static_cast<int>(blockIdx.x) / groups;
-    const int gridHead = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
+    const int gridRow = static_cast<int>(launchBlock()) / groups;
+    const int gridHead = (static_cast<int>(launchBlock()) % groups) * kAttentionHeadTile;
     int live;
     if constexpr (draftBlock)
         live = a.blockRows;
@@ -204,25 +218,34 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         live = liveRows(a.extent);
         if constexpr (ResidentWindow)
         {
-            if (live <= 0 || gridDim.x > static_cast<unsigned>(live) * groups) invalidDeviceState();
+            if (live <= 0) invalidDeviceState();
+            if constexpr (JoinedWindow)
+            {
+                // The HC plane has work on every resident block. Sparse-only producers
+                // beyond the final row return to the caller's cooperative join.
+                if (a.access != CompressedAccess::None || a.ratio || a.format.headDim != 512 ||
+                    a.format.ropeDim != 64 || a.rope.ropeDim != 64) invalidDeviceState();
+                if (launchBlock() >= static_cast<unsigned>(live) * groups) return;
+            }
+            else if (launchStride() > static_cast<unsigned>(live) * groups) invalidDeviceState();
         }
         else if constexpr (NativeLive && !predecoded)
         {
-            if (gridDim.x != static_cast<unsigned>(live) * groups || gridRow >= live) invalidDeviceState();
+            if (launchStride() != static_cast<unsigned>(live) * groups || gridRow >= live) invalidDeviceState();
         }
         else if constexpr (!NativeLive)
             if (gridRow >= live) return;
     }
     int publishedRawFirst = 0;
     const std::uint8_t *publishedRaw = nullptr;
-    unsigned owner = blockIdx.x;
+    unsigned owner = launchBlock();
     if constexpr (predecoded)
     {
         if (live <= 0 || static_cast<unsigned>(live) > a.layout.chunkCapacity()) invalidDeviceState();
         const int first = contiguousStart(a.positions, live - 1);
         const auto work = prefillDecodedKVWork(first, live, a.ratio, a.window);
         if (work.compressed > a.layout.poolRows() || work.total() > a.layout.totalRows() ||
-            gridDim.x != prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid)) invalidDeviceState();
+            launchStride() != prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid)) invalidDeviceState();
         decodeSparseOperands(a, first, work);
         // Every live record has a unique writer, and consumers may read
         // any earlier compressed ID. All resident CTAs publish before gather.
@@ -235,10 +258,10 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     {
     const int r = strided ? static_cast<int>(owner) / groups : gridRow;
     const int h0 = strided ? (static_cast<int>(owner) % groups) * kAttentionHeadTile : gridHead;
-    const int dim = a.format.headDim;
-    const int nope = dim - a.rope.ropeDim;
-    const int warp = static_cast<int>(threadIdx.x) / 32;
-    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int dim = JoinedWindow ? 512 : a.format.headDim;
+    const int nope = JoinedWindow ? 448 : dim - a.rope.ropeDim;
+    const int warp = static_cast<int>(launchThread()) / 32;
+    const int lane = static_cast<int>(launchThread()) % 32;
     const int g = lane / 4, t = lane % 4;
     int start;
     if constexpr (draftBlock)
@@ -266,11 +289,42 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         const auto keyOffset = (countedSparsePackedBytes(a.format) + 15u) & ~15u;
         keys = reinterpret_cast<KeyRows *>(sparsePackedRecords + keyOffset);
     }
-    __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
+    using Scores = float[kWarps][kAttentionHeadTile][kAttentionScoreStride];
     struct SplitProbabilityTile { std::uint16_t term[kAttentionSplitTerms][kAttentionHeadTile][kAttentionScoreStride]; };
     struct FloatProbabilityTile { float value[kAttentionHeadTile][kAttentionScoreStride]; };
-    __shared__ __align__(16) std::conditional_t<NativeLive, SplitProbabilityTile, FloatProbabilityTile> probs;
-    __shared__ float rowScale[kAttentionHeadTile];
+    using Probabilities = std::conditional_t<NativeLive, SplitProbabilityTile, FloatProbabilityTile>;
+    struct alignas(16) Softmax
+    {
+        Scores partial;
+        Probabilities probs;
+        float rowScale[kAttentionHeadTile];
+    };
+    // All three split terms are reused across every window key tile. The
+    // joined launch borrows the retired ingress slab instead of reserving
+    // a persistent static allocation across the projection and HC phases.
+    constexpr int steps = kAttentionSliceDims / 16;
+    struct alignas(16) WindowBank
+    {
+        alignas(16) std::uint8_t records[countedSparsePackedBytes(PackedKVEntryFormat{512,64})];
+        alignas(16) KeyRows keys[kWarps];
+        Softmax softmax;
+        std::uint32_t query[steps * kAttentionSplitTerms * 4 * kThreads];
+    };
+    Softmax *state;
+    if constexpr (JoinedWindow)
+    {
+        static_assert(sizeof(WindowBank) <= 110u * 1024u);
+        extern __shared__ __align__(16) std::uint8_t sparsePackedRecords[];
+        auto *bank = reinterpret_cast<WindowBank *>(sparsePackedRecords);
+        keys = bank->keys;
+        state = &bank->softmax;
+    }
+    else
+    {
+        __shared__ Softmax sharedState;
+        state = &sharedState;
+    }
+    auto &[partial, probs, rowScale] = *state;
 
     // Query A fragments of this warp's slice, split once into exact BF16 terms.
     constexpr int kSteps = kAttentionSliceDims / 16;
@@ -280,7 +334,12 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     // original K-step/term position, so moving Q needs no additional join.
     constexpr int firstTailStep = countedQTail ? 1 : kSteps / 2;
     std::uint32_t *tail = nullptr;
-    if constexpr (sharedQTail)
+    if constexpr (JoinedWindow)
+    {
+        extern __shared__ __align__(16) std::uint8_t sparsePackedRecords[];
+        tail = reinterpret_cast<WindowBank *>(sparsePackedRecords)->query;
+    }
+    else if constexpr (sharedQTail)
     {
         __shared__ std::uint32_t tailFragments[(kSteps - firstTailStep) * 4 * kThreads];
         tail = tailFragments;
@@ -305,10 +364,15 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
 #pragma unroll
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
-                if constexpr (sharedQTail)
+                if constexpr (JoinedWindow)
+                {
+                    tail[((ks * kAttentionSplitTerms + k) * 4 + i) * kThreads + launchThread()] = terms[k];
+                    continue;
+                }
+                else if constexpr (sharedQTail)
                     if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
                     {
-                        tail[((ks - firstTailStep) * 4 + i) * kThreads + threadIdx.x] = terms[k];
+                        tail[((ks - firstTailStep) * 4 + i) * kThreads + launchThread()] = terms[k];
                         continue;
                     }
                 qf[ks][k][i] = terms[k];
@@ -336,8 +400,8 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
     }
 
     // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
-    const int si = static_cast<int>(threadIdx.x) / kAttentionKeyTile;
-    const int sj = static_cast<int>(threadIdx.x) % kAttentionKeyTile;
+    const int si = static_cast<int>(launchThread()) / kAttentionKeyTile;
+    const int sj = static_cast<int>(launchThread()) % kAttentionKeyTile;
     float m = h0 + si < a.heads ? a.sinks[h0 + si] : 0.0f;
     float l = 1.0f;
     float o[kAttentionSliceDims / 8][4];
@@ -366,7 +430,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         if (rowSelected && a.topK <= 512)
         {
             __shared__ std::int32_t directory[512];
-            for (int j = threadIdx.x; j < total - rawCount; j += kThreads)
+            for (int j = launchThread(); j < total - rawCount; j += kThreads)
                 directory[j] = rowSelected[j];
             __syncthreads();
             rowSelected = directory;
@@ -531,13 +595,32 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         }
         if constexpr (!predecoded) __syncwarp();
         // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
-        float s[kAttentionKeyTile / 8][4];
+        float s[kAttentionKeyTile / 8][4] = {};
+        if constexpr (JoinedWindow)
+        {
+            // Read the same A fragment once for both independent N8 score
+            // accumulators. Each retains the original K16 then term order.
+#pragma unroll
+            for (int ks = 0; ks < kSteps; ++ks)
+#pragma unroll
+                for (int k = 0; k < kAttentionSplitTerms; ++k)
+                {
+                    std::uint32_t fragment[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        fragment[i] = tail[((ks * kAttentionSplitTerms + k) * 4 + i) * kThreads + launchThread()];
+#pragma unroll
+                    for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
+                    {
+                        const auto *row = reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+                        mmaBF16(s[nt], fragment, row[ks * 8 + t], row[ks * 8 + 4 + t]);
+                    }
+                }
+        }
 #pragma unroll
         for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
         {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[nt][i] = 0.0f;
-            if (sliceActive)
+            if constexpr (!JoinedWindow) if (sliceActive)
             {
                 const auto *row = [&] {
                     if constexpr (predecoded)
@@ -557,7 +640,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                                 std::uint32_t fragment[4];
 #pragma unroll
                                 for (int i = 0; i < 4; ++i)
-                                    fragment[i] = tail[((ks - firstTailStep) * 4 + i) * kThreads + threadIdx.x];
+                                    fragment[i] = tail[((ks - firstTailStep) * 4 + i) * kThreads + launchThread()];
                                 mmaBF16(s[nt], fragment, b0, b1);
                                 continue;
                             }
@@ -737,13 +820,13 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         // next logical owner reuses the CTA's shared operand image.
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        owner += gridDim.x;
+        owner += launchStride();
     }
     if constexpr (ResidentWindow)
     {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        owner += gridDim.x;
+        owner += launchStride();
     }
     } while (strided && owner < static_cast<unsigned>(live) * groups);
 }

@@ -184,7 +184,7 @@ namespace
     }
 
     /** @brief Bind immutable prepared weight and mutable output only during cold capture preparation. */
-    class RetainedAttentionIngress final : public PreSumIngressOwner, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
+    class RetainedAttentionIngress final : public PreSumIngressOwner, public ICUDANativeArrivalCaptureStage
     {
         struct View
         {
@@ -283,6 +283,15 @@ namespace
             auto decl = decl_;
             decl.priorFFN = std::move(write);
             return std::make_unique<RetainedAttentionIngress>(device(), rows_, std::move(decl));
+        }
+        /** @brief Preserve the original prepared images and prior FFN graph edge, not any live binding. */
+        std::unique_ptr<PreSumIngressOwner> forPreSum(const ExactPrefillIngressRows &rows) const
+        {
+            require(!workspace_ && !program_ && !cut_ && denseGridFor(rows) == rows.denseGrid && rows.denseGrid->joinsIngress(),
+                "DeepSeek-V4 counted pre-sum must own the complete original cold ingress");
+            auto next = std::make_unique<RetainedAttentionIngress>(device(), rows_, decl_);
+            next->role_ = Role::PreSum;
+            return next;
         }
         /** @brief New cold operand owner; no program or lease can cross graph contraction. */
         std::unique_ptr<PreSumIngressOwner> forPreSum(const ExactDecodeRow &row) const
@@ -496,7 +505,7 @@ namespace
             require(ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
                 "Retained DeepSeek-V4 ingress requires the original participant capture");
             const auto exec = gpuExecution();
-            require(program_.has_value(), "DeepSeek-V4 contracted ingress cannot record an independent launch");
+            require(role_ == Role::Independent && program_.has_value(), "DeepSeek-V4 contracted ingress cannot record an independent launch");
             requireInputs(exec);
             if (split_ && PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_ingress_nodes"))
                 PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_ingress_nodes", 1.,
@@ -1049,6 +1058,16 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
 void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region)
 {
     contractAttentionIngress(graph, rows, std::move(region));
+}
+
+std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph,
+    const ExactPrefillIngressRows &rows, const GraphNodeRef &role)
+{
+    GraphComposer(graph).requireMember(role, "DeepSeek-V4 counted pre-sum ingress");
+    const auto *node = graph.getNode(role.name());
+    const auto *owner = dynamic_cast<const RetainedAttentionIngress *>(node->stage.get());
+    require(owner && node->device == rows.device, "DeepSeek-V4 counted pre-sum cannot absorb a foreign ingress");
+    return owner->forPreSum(rows);
 }
 
 std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph,

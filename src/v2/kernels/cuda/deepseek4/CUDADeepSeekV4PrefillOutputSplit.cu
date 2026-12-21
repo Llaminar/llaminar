@@ -8,6 +8,7 @@
  * the explicit participant sum/HC remains outside this stage. No runtime
  * state changes the registered kernel or the bound split bank.
  */
+#include "CUDADeepSeekV4CountedPreAttention.h"
 #include "CUDADeepSeekV4PrefillOutputSplit.h"
 #include "CUDADeepSeekV4RawRingPack.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"

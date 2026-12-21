@@ -21,7 +21,24 @@ cudaError_t recordDeepSeekV4HCMixerOracle(deepseek4::HCReadArgs direct, deepseek
     const float *weights, float *directMix, float *originalMix, float *directParts, float *originalParts,
     cudaStream_t stream);
 }
+#include "DeepSeekV4CountedUnindexedReplay.inc"
+
 TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
+{
+    replayGroupedPost(GroupedReplay::Mixer);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedHCAReplay)
+{
+    replayGroupedPost(GroupedReplay::JoinedHCA);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedWindowReplay)
+{
+    replayGroupedPost(GroupedReplay::JoinedWindow);
+}
+
+void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -204,6 +221,17 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             {reinterpret_cast<std::uint16_t *>(compact.data),
              countedPrefillRoutedBytes(capacity, topK, hidden) / sizeof(std::uint16_t)}, span(middle)},
         .routedArithmetic = routedArithmetic};
+    if (scenario != GroupedReplay::Mixer)
+    {
+        ll::initializeCUDAHardwareMetadata();
+        std::vector<int> routes(slots);
+        for (int i = 0; i < slots; ++i) routes[i] = i % experts;
+        ASSERT_NO_FATAL_FAILURE(uploadInput(hash, routes));
+        const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
+            device, binding, span(rounded), generation, ll::NativeCoResidencyReservation::reserveProcessors(1u));
+        replayCountedUnindexed(scenario, joinedPost, binding.rows, live, ordinal, generation);
+        return;
+    }
     // Drop the resolved launch member or its scratch from the actual cold
     // admission hook. Neither change may silently record the other family.
     auto missingMember = binding;

@@ -27,7 +27,9 @@ namespace llaminar2::deepseek4::cuda
     class DenseTPPrefillGridControl final
     {
     public:
-        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse, FusedTransposed };
+        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse, FusedTransposed, JoinedWindow };
+        /** @return Whether the entire local counted prefix and projection share one work handle. */
+        [[nodiscard]] bool joinsIngress() const noexcept;
         /** @return Main query storage selected by the admitted sparse contraction. */
         [[nodiscard]] SparseQueryImage sparseImage() const noexcept;
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,

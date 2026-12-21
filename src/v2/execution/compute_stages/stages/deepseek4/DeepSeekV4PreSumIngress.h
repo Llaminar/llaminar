@@ -1,13 +1,14 @@
 /** @file DeepSeekV4PreSumIngress.h
- * @brief Cold original fixed-row ingress operands and their leases. Never records a separate node. */
+ * @brief Cold original fixed-row or counted ingress operands and their leases. Never records a separate node. */
 #pragma once
 #include "DeepSeekV4DecodeIngressLowering.h"
 #include "execution/compute_stages/IComputeStage.h"
+#include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
 namespace llaminar2::deepseek4
 {
-    class PreSumIngressOwner : public IComputeStage, public IWorkspaceConsumer
+    class PreSumIngressOwner : public IComputeStage, public IWorkspaceConsumer, public ICapturedCoResidentStage
     {
       public:
         using IComputeStage::IComputeStage;
@@ -15,5 +16,7 @@ namespace llaminar2::deepseek4
         virtual void requireInputs(const StageGPUExecution &) const = 0;
         virtual void publishOutputs(const StageGPUExecution &) const = 0;
     };
+    /** @brief Absorb the declared counted ingress after the previous FFN publication is attached. */
+    std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &, const ExactPrefillIngressRows &, const GraphNodeRef &);
     std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &, const ExactDecodeRow &, const GraphNodeRef &);
 }

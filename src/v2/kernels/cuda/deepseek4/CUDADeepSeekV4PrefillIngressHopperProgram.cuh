@@ -662,9 +662,9 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
 
 /** @brief The counted grouped cohort owns the prepared E4M3 planes. The original
  * BF16 projection member never reads or requests those extra allocations. */
-template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>
-__global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1) void countedAttentionIngressHopperKernel(
-    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
+template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false, bool Exhaustive = false>
+__device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a, unsigned resident,
+    const Operands &operands, unsigned char *storage)
 {
     // Return references into the grid-constant kernel parameter itself, never
     // a value captured by a temporary device closure.
@@ -679,13 +679,13 @@ __global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1
         else return empty;
     }(operands, noTables);
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
-    if (!rows || gridDim.x!=prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident))
+    if (!rows || gridDim.x!=(Exhaustive ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
         cuda_detail::invalidDeviceState();
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
-    extern __shared__ __align__(1024) unsigned char storage[];
+
     __shared__ std::uint64_t ready[4];
     auto *alignedStorage = [&] {
         if constexpr (Member == IngressMember::HopperGeneral)
@@ -830,7 +830,7 @@ __global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1
             for (unsigned task = blockIdx.x; task < live / M * heads; task += gridDim.x)
                 query8::head(a, maps, rows, task / heads * M, task % heads, alignedStorage, ready);
         }
-        if (a.query.count == 2u)
+        if constexpr (!Exhaustive) if (a.query.count == 2u)
         {
             const unsigned panels = a.query.projections[1].columns / 256u;
             if (a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::HopperDirectQuery ||
@@ -886,5 +886,12 @@ __global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1
     commitPrefillCompactState<true>(a.compressedIndexer,rows,grid,compact);
 }
 
+template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>
+__global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1) void countedAttentionIngressHopperKernel(
+    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
+{
+    extern __shared__ __align__(1024) unsigned char storage[];
+    countedIngressPhase<Member, Operands, PackedQuery>(a, resident, operands, storage);
+}
 } // namespace
 } // namespace llaminar2::deepseek4::cuda::ingress

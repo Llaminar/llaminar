@@ -32,8 +32,8 @@ __device__ __forceinline__ std::uint32_t pairRNE(float lo,float hi)
 __device__ __forceinline__ void producePlane(Matrix a,std::uint16_t *plane,unsigned rows,unsigned cap)
 {
     const unsigned rowWidth = padded(a.reduction,K), live = padded(rows,M);
-    for (auto i=(std::size_t(blockIdx.x)*Threads+threadIdx.x)*4u, end=std::size_t(live)*a.groups*rowWidth;
-         i<end; i+=std::size_t(gridDim.x)*Threads*4u)
+    for (auto i=(std::size_t(pre_attention::block())*Threads+pre_attention::thread())*4u, end=std::size_t(live)*a.groups*rowWidth;
+         i<end; i+=std::size_t(pre_attention::stride())*Threads*4u)
     {
         const unsigned k = i%rowWidth, g = (i/rowWidth)%a.groups, r = i/(std::size_t(rowWidth)*a.groups);
         uint2 payload{};
@@ -56,7 +56,7 @@ template<bool Paired>
 __device__ __forceinline__ void issue(const Maps &maps,Element *slot,std::uint64_t *ready,
     Matrix a,unsigned cap,unsigned g,unsigned row,unsigned col,unsigned k)
 {
-    if (threadIdx.x==0)
+    if (pre_attention::thread()==0)
     {
         const unsigned bytes=(Paired ? 2*AWords+BWords/2 : AWords+(maps.mappedWeight?BWords:0u))*sizeof(Element);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
@@ -75,7 +75,7 @@ __device__ __forceinline__ void issue(const Maps &maps,Element *slot,std::uint64
         // differs, never the numerical path or its K64 order.
         auto b = make_tensor(make_smem_ptr(slot+AWords),BLayout{});
 #pragma unroll 1
-        for (unsigned i=threadIdx.x;i<BWords;i+=Threads)
+        for (unsigned i=pre_attention::thread();i<BWords;i+=Threads)
         {
             const unsigned out=col+i/K, kk=k+i%K;
             *reinterpret_cast<std::uint16_t *>(&b(i/K,i%K)) = out<a.columns && kk<a.reduction
@@ -118,7 +118,7 @@ template<bool Paired = false>
 __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element *storage,std::uint64_t *ready,
     unsigned rows,unsigned cap,std::uint16_t *plane=nullptr)
 {
-    const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
+    const unsigned wg = pre_attention::thread()/128u, lane = pre_attention::thread()%128u;
     const auto mma = make_tiled_mma(Mma{});
     const auto thr = mma.get_slice(lane);
     const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
@@ -128,7 +128,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     const unsigned nc = ceilUnits(a.columns,Cols), mr = ceilUnits(rows,Rows), reduce = ceilUnits(a.reduction,K);
     // Each CTA owns the parity from one tile to the next independent of the
     // device-resident launch width (including partial and one-CTA work grids).
-    if (threadIdx.x==0)
+    if (pre_attention::thread()==0)
     {
 #pragma unroll
         for (unsigned i=0;i<Slots;++i)
@@ -136,7 +136,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    for (unsigned tile=blockIdx.x, round=0; tile<nc*mr*a.groups; tile+=gridDim.x,++round)
+    for (unsigned tile=pre_attention::block(), round=0; tile<nc*mr*a.groups; tile+=pre_attention::stride(),++round)
     {
         const unsigned group = tile/(mr*nc), row = tile/nc%mr*Rows, col = tile%nc*Cols;
         auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
@@ -179,7 +179,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     }
     // The global join that follows protects both scratch overlays. Invalidate
     // the retired barriers before their next phase initializes these addresses.
-    if (threadIdx.x==0)
+    if (pre_attention::thread()==0)
     {
 #pragma unroll
         for (unsigned i=0;i<Slots;++i)

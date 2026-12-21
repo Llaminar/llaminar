@@ -2,7 +2,7 @@
  * @file CUDADeepSeekV4NativeAttention.h
  * @brief Native prefill/decode attention and raw-ring publication with exact device-issued geometry.
  *
- * This program is separate from the pre/post compute grids. It borrows the
+ * The dense roster can join this program with the ingress grid. It borrows the
  * original layer's shortlist, attention and raw-ring operands, and records
  * their real operations behind one native control producer. CSA uses a bounded
  * cooperative score/shortlist program to reuse the original score scratch.
@@ -43,6 +43,9 @@ namespace llaminar2::deepseek4::cuda
         PrefillDecodedKVLayout layout;
     };
 
+    /** @brief Whether the counted sparse reader owns ingress publication in its grid. */
+    enum class CountedIngressCut : std::uint8_t { Separate, Joined };
+
     /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
     struct NativeAttentionBinding
     {
@@ -57,6 +60,7 @@ namespace llaminar2::deepseek4::cuda
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Same immutable recipe as ingress.
         IndexQueryImage queryImage = IndexQueryImage::FloatHeads; ///< Typed index operand at the graph edge.
         SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
+        CountedIngressCut ingress = CountedIngressCut::Separate; ///< Set by the original dense grid, not the query format.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum };

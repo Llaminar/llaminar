@@ -75,7 +75,7 @@ __device__ __forceinline__ void stageQuery(const Scratch &s)
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j)
     {
-        const unsigned sector = threadIdx.x + 256u * j, h = sector / 64u, c = sector % 64u;
+        const unsigned sector = cuda::pre_attention::thread() + 256u * j, h = sector / 64u, c = sector % 64u;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
             "r"(shared32(s.q(static_cast<int>(c / 8u)) + h * 128u + (((c % 8u) ^ (h & 7u)) << 4u))), "l"(query + h * (kDim * sizeof(float)) + c * 16u) : "memory");
     }
@@ -318,15 +318,15 @@ __device__ __forceinline__ void attend(const Scratch &s, unsigned lane, int posi
 /** @brief Seed one row's shared state; every thread calls it, then the CTA joins. */
 __device__ __forceinline__ void begin(const Scratch &s, const Row &row)
 {
-    if (threadIdx.x == 0u) s.state->row = row;
-    if (threadIdx.x < 32u) s.state->peak[0][threadIdx.x] = row.sinks[threadIdx.x];
-    if (threadIdx.x < 128u) s.state->sum[threadIdx.x / 32u][threadIdx.x % 32u] = threadIdx.x < 32u ? 1.0f : 0.0f;
+    if (cuda::pre_attention::thread() == 0u) s.state->row = row;
+    if (cuda::pre_attention::thread() < 32u) s.state->peak[0][cuda::pre_attention::thread()] = row.sinks[cuda::pre_attention::thread()];
+    if (cuda::pre_attention::thread() < 128u) s.state->sum[cuda::pre_attention::thread() / 32u][cuda::pre_attention::thread() % 32u] = cuda::pre_attention::thread() < 32u ? 1.0f : 0.0f;
     __syncthreads();
 }
 } // namespace sw
 
 /** @brief Engine binding of the transposed sparse body for the resident counted-TP prefill program. */
-template<class Publication>
+template<bool Joined = false, class Publication>
 __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSparseArgs &a, Publication publish, unsigned char *aligned)
 {
     constexpr int groups = 1; // One CTA owns all 32 heads of a live row.
@@ -337,17 +337,34 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
     const int first = contiguousStart(a.positions, live - 1);
     const auto work = prefillDecodedKVWork(first, live, a.ratio, a.window);
     if (work.compressed > a.layout.poolRows() || work.total() > a.layout.totalRows() ||
-        gridDim.x != prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid)) invalidDeviceState();
+        cuda::pre_attention::stride() != (Joined ? a.residentGrid : prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid))) invalidDeviceState();
     decodeSparseOperands(a, first, work);
     cooperative_groups::this_grid().sync();
-    __shared__ __align__(1024) unsigned char qHigh[4 * sw::kQBlockBytes];
-    __shared__ __align__(1024) unsigned char probabilities[sw::kPBytes];
-    __shared__ sw::State state;
-    const sw::Scratch s{aligned, aligned + sw::kKeyBytes, qHigh, probabilities, &state};
+    // A joined launch overlays its retired ingress ring. The standalone sparse grid uses
+    // its original smaller dynamic allocation and owns the trailing planes statically.
+    const sw::Scratch s = [&] {
+        if constexpr (Joined)
+        {
+            constexpr unsigned high = sw::kKeyBytes + 4 * sw::kQBlockBytes;
+            constexpr unsigned prob = high + 4 * sw::kQBlockBytes, state = prob + sw::kPBytes;
+            static_assert(high%1024 == 0 && prob%1024 == 0 && state%alignof(sw::State) == 0);
+            static_assert(state + sizeof(sw::State) <= cuda::pre_attention::kDynamicBytes);
+            return sw::Scratch{aligned, aligned + sw::kKeyBytes, aligned + high, aligned + prob,
+                reinterpret_cast<sw::State *>(aligned + state)};
+        }
+        else
+        {
+            __shared__ __align__(1024) unsigned char qHigh[4 * sw::kQBlockBytes];
+            __shared__ __align__(1024) unsigned char probabilities[sw::kPBytes];
+            __shared__ sw::State state;
+            return sw::Scratch{aligned, aligned + sw::kKeyBytes, qHigh, probabilities, &state};
+        }
+    }();
+    auto &state = *s.state;
     const int publishedRawFirst = first - static_cast<int>(work.carry);
     const auto *const image = reinterpret_cast<const std::uint8_t *>(a.decoded);
     const auto *const publishedRaw = image + std::size_t(work.rawBase()) * 1024u;
-    for (int r = static_cast<int>(blockIdx.x); r < live; r += static_cast<int>(gridDim.x))
+    for (int r = static_cast<int>(cuda::pre_attention::block()); r < live; r += static_cast<int>(cuda::pre_attention::stride()))
     {
         const int start = contiguousStart(a.positions, r), pos = start + r;
         const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
@@ -364,13 +381,13 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
                 : a.access == CompressedAccess::Selected ? a.selected + std::size_t(r) * a.topK : nullptr,
             a.sinks, rawCount, rawCount + compCount, visible, a.scale};
         const auto frequency = [&](int pair) { return math::ropeFrequency(a.rope, pair); };
-        if (threadIdx.x < sw::kHeads) state.dst[threadIdx.x] = publish.head(a, r, threadIdx.x, sw::kDim);
+        if (cuda::pre_attention::thread() < sw::kHeads) state.dst[cuda::pre_attention::thread()] = publish.head(a, r, cuda::pre_attention::thread(), sw::kDim);
         const auto store = [&](int h, int d, float2 y) {
             auto *const head = state.dst[h];
             publish.pair(head, d, y);
         };
         sw::begin(s, row);
-        if (threadIdx.x < sw::kWG) sw::attend<true>(s, threadIdx.x, pos, frequency, store);
-        else sw::attend<false>(s, threadIdx.x - sw::kWG, pos, frequency, store);
+        if (cuda::pre_attention::thread() < sw::kWG) sw::attend<true>(s, cuda::pre_attention::thread(), pos, frequency, store);
+        else sw::attend<false>(s, cuda::pre_attention::thread() - sw::kWG, pos, frequency, store);
     }
 }

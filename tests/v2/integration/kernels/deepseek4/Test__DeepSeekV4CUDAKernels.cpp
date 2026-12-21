@@ -53,6 +53,15 @@
 
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "backends/BackendManager.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "loaders/DeepSeekV4QueryFP8Source.h"
+#endif
+
 using namespace llaminar2::deepseek4;
 
 namespace llaminar2::test
@@ -111,6 +120,12 @@ protected:
     void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
         IndexerReplayGeometry geometry);
 
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow };
+    void replayGroupedPost(GroupedReplay scenario);
+    void replayCountedUnindexed(GroupedReplay scenario, const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
+#endif
     enum class PackedPostReplay { Arithmetic, JoinedGrid };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
