@@ -79,6 +79,71 @@ Device counters recorded 20,984 pre-sum and 20,984 post grids in prefill, then
 55,470 of each in decode. Recount `1162afcc7db92abd`. These are **untimed**
 correctness checks, not a clean benchmark, an all-format result or a mixed run.
 
+## What still dominates the two grids (Dec 21)
+
+A separate instrumented TP2 build (`5d2210ed71bbb885`) recorded block-zero
+boundaries and actual expert counts on both H100s. Both traces reconciled with
+production counters: two cold 16K chunks, no prefill on full restore, and five
+ordinary forwards per request. Each entry below is **milliseconds per 43-layer
+sweep**, averaged over two prefill or ten decode sweeps. These are elapsed spans,
+not exclusive instruction times. Gaps include waiting for other blocks, protocol
+and communication. Terminal work and gaps between sweeps are excluded.
+
+| Diagnostic span | CUDA:0 | CUDA:1 |
+|---|---:|---:|
+| Prefill total per 16K chunk | 980.258 | 980.326 |
+| Routed Gate/Up and Down | 246.878 | 240.952 |
+| Attention and packing | 148.572 | 144.563 |
+| Wo-A through Wo-B | 109.732 | 109.336 |
+| Query projections | 71.138 | 69.252 |
+| Between grids within the sweep | 62.941 | 76.116 |
+| Decode total per forward | 10.483 | 10.483 |
+| Shared and routed projections, routing, packing and fold | 2.705 | 2.692 |
+| Query projections and compressor | 0.955 | 0.950 |
+| Wo-A through Wo-B and ring | 1.343 | 1.337 |
+| Between grids within the sweep | 0.734 | 0.769 |
+
+Selected rows do not sum to the total. Removing even the whole routed prefill
+span would save less than 494 ms over 32K on either card. The [measured
+roofline](DEEPSEEK_V4_ROOFLINE.md#the-same-resources-held-for-1530-s) requires
+improvements outside the experts as well. Trace digest `2a03878c38b343ea`.
+
+## Routed prefill rejection screens (Dec 21)
+
+These are **one-pair screens**, not the six-pair acceptance protocol. Each row
+restarts Cache279 and one isolated change under exclusive leases, with PerfStats
+and inventory exports unset. Each process served the same cold 32K request and
+full prefix hit, matching all prompt and completion IDs and the admitted bytes at
+1M without MTP. Reported TTFT is for the first non-streaming response. No decode
+slope, startup comparison, full-vocabulary gate or mixed result is inferred.
+
+| Change | Cold prefill A → B, ms | TTFT A → B, ms |
+|---|---:|---:|
+| Stream288: overlap operand arrivals and use separate activation and expanded-weight rings | 1974.057 → 1970.927 | 2079.694 → 2064.153 |
+| Reuse289: prepare frequently reused weight stripes in retired workspace | 1968.902 → 1989.552 | 2061.159 → 2082.979 |
+| Register290: transpose the product and decode MXFP4 directly into WGMMA register A | 1971.585 → 2114.398 | 2070.968 → 2207.295 |
+
+The 3.13 ms difference in the first pair is insufficient evidence of a benefit.
+The other two candidates lost on both measures. **None is promoted.** All three
+passed the grouped mixer, grouped Wo CSA and variable HCA replays with 168
+registers, no stack or local bytes in the linked post entry, and 498,560 / 515,968 /
+487,680 bytes of code respectively. The prepared variant also crossed 576 → 577 →
+0 → 1 → 577 → 576 rows on one graph. The register variant matched the control's
+live middle codes and scales, compact Down and ordered fold digests in 24 cases.
+
+Both device traces had 8,454,144 live routes and 56,313 M192 tickets per card.
+Replaying those counts through the prepared-stripe policy saves 56.22% of Gate/Up
+and 59.48% of Down expansions, but adds **290.77 GB per card** in logical weight
+requests. For each prepared image, charge one packed read, one expanded write and
+one expanded read per ticket instead of one packed read per ticket. These are not
+HBM counters and do not increase useful-work credit. Screen recount `f61a2e8936101c37`.
+
+**Validation queue.** The 43-case Cache279 replay kept 11 dual-device cases
+exclusive, then assigned 9 and 23 single-device cases to separate GPUs. The two
+lanes overlapped for 61.865 s of test execution. The lease took 111 s versus 201 s
+for the same roster on an earlier build. This measures queue occupancy, not kernel
+speed or hardware utilization. Recount `19e81c35674fcb45`.
+
 ## Evidence matrix
 
 The installed text workload is `UD-Q8_K_XL`. Other quants are **untested**, not
