@@ -38,6 +38,7 @@ namespace
         const __grid_constant__ split_output::Descriptors out,
         const __grid_constant__ counted_indexer::JoinedScoreWork score)
     {
+        visitGrid<GridRegion::PreSum>(a.visit, a.rows);
         constexpr bool selected = Access == CompressedAccess::Selected;
         constexpr auto region = selected ? ingress::IngressRegion::VariableIndexed : ingress::IngressRegion::VariableUnindexed;
         constexpr auto member = std::is_same_v<Operands, ingress::HopperIngressMaps> ?

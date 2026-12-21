@@ -187,6 +187,7 @@ namespace
         CompetitiveShortlist shortlist;
         unsigned groups;
         int admittedContext;
+        GridVisit visit{};
     };
 
     /** @return Resident work is sized to the widest *live* score or split wave, never its capacity. */
@@ -400,6 +401,7 @@ struct NativeAttentionProgram::Impl
     IndexQueryImage queryImage = IndexQueryImage::FloatHeads;
     SparseQueryImage sparseImage = SparseQueryImage::FloatHeads;
     NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
+    GridVisit visit{};
     int admittedContext = 0;
     unsigned liveOutputBlocks = 0;
     std::optional<pre_attention::Ingress> joined; ///< Residual and sum contract, sealed before capture.
@@ -502,7 +504,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     if (static_cast<std::uint64_t>(m) * groups > INT_MAX)
         throw std::invalid_argument("DeepSeek-V4 prefill attention exceeds native CTA extent");
     Impl p{.rows = {b.rows, a.positions, groups, static_cast<unsigned>(a.window)}, .attention = a,
-        .raw = raw, .generation = generation, .phase = b.phase, .queryImage = b.queryImage, .sparseImage = b.sparseImage};
+        .raw = raw, .generation = generation, .phase = b.phase, .queryImage = b.queryImage, .sparseImage = b.sparseImage,
+        .visit = b.visit};
     const bool transposed = b.sparseImage == SparseQueryImage::TransposedBF16;
     if (b.sparseImage != sparseQueryImage(transposed, b.fusedWo && a.ratio > 0 &&
             b.phase == NativeAttentionPhase::CountedTensorParallelPrefill, a.heads, a.format.headDim, a.rope.ropeDim) ||
@@ -903,7 +906,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     cudaError_t status;
     if (impl_->decode)
     {
-        auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups, impl_->admittedContext};
+        auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups, impl_->admittedContext, impl_->visit};
         if (const auto *general = std::get_if<GeneralPreSumArguments>(&impl_->preSum))
         {
             auto args = *general;

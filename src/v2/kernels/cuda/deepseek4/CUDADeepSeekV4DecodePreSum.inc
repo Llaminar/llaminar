@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4::cuda
                                                   std::uint8_t *storage)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        visitGrid<GridRegion::PreSum>(a.visit, 1);
         constexpr bool Selected = Keys != PreSumKeys::None;
         {
             const auto &args = before;

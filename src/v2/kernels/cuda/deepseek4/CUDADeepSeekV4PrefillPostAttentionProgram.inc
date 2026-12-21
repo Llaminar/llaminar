@@ -916,7 +916,7 @@ namespace llaminar2::deepseek4::cuda
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
                 exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
             .verifierShared = verifierShared, .dsparkTape = dsparkTape,
-        }, ticket}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8));
+        }, ticket, b.visit}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8));
         return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program), b.shared ? b.shared->preparedFP8 : nullptr}));
     }
 

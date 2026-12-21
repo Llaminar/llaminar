@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "DeepSeekV4GridVisitBinding.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -28,6 +29,7 @@ namespace llaminar2::deepseek4
             GraphNodeRef fragments, shared, reduction, combine;
         };
         std::optional<Mapped> mapped;
+        std::optional<GridVisitBinding> visit{}; ///< Same terminal witness as the joined attention grid.
     };
 
     /** @brief One manifested layer's observation in the original PMA-backed target arena. */

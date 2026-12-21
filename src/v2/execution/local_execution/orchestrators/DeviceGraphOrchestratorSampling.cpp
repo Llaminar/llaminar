@@ -4,6 +4,8 @@
  */
 #include "DeviceGraphOrchestratorInternal.h"
 #include "execution/mtp/MTPDraftDietConfig.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4GridVisitBinding.h"
+#include "execution/diagnostics/DeepSeekV4GridObservation.h"
 #include "execution/mtp/MTPDraftShortlistBuilder.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include "utils/Logger.h"
@@ -3897,6 +3899,15 @@ namespace llaminar2
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
         using LookupObservation = ImmutableRowTableObservationMode;
         const auto lookup_observation = placement ? placement->terminalObservationMode() : LookupObservation::None;
+        // Both models borrow the same request-reset interval, never at the same time.
+        const bool observe_grids = graph_builder_ && deepseek4::observesDenseGrids(graph_builder_->config());
+        if (observe_grids && (request_count != 1 || placement || graph_builder_->deviceGenerationForwardFailurePolicy() !=
+                DeviceGenerationForwardFailurePolicy::PreserveUntilRequestReset))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Conflicting terminal grid observation ownership");
+            return false;
+        }
+        std::optional<deepseek4::GridObservation> grid_observation;
         const bool adaptive_lookup =
             lookup_observation == LookupObservation::GPUAdaptive &&
             std::find(placement->consumers().begin(), placement->consumers().end(),
@@ -4065,10 +4076,20 @@ namespace llaminar2
             qwen4exp::QwenSparseCounterTotals qsa_actual;
             if(!qwen4exp::readQwenSparseTerminalCounters(control,kDeviceGenerationControlCount,qsa_actual))return false;
             qsa_terminal_totals.push_back(qsa_actual);
-            // The three native source policies exclusively own the same
-            // immutable observation interval. Pipeline generation projects
-            // its actual original participants at their common terminal.
-            if (lookup_observation != LookupObservation::FixedHeadPipeline) {
+            if (observe_grids)
+            {
+                const auto &cfg = graph_builder_->config();
+                grid_observation = deepseek4::GridObservation::read(control, cfg.n_layers, cfg.pp_layer_offset,
+                    active_device_generation_admission_->depth_policy.isOrdinary() ? std::optional{published_state_commits} : std::nullopt);
+                if (!grid_observation)
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Invalid DeepSeek-V4 cooperative grid sequence on "
+                        << state_.device_id.toString() << " layers=" << cfg.n_layers << " commits=" << published_state_commits);
+                    return false;
+                }
+            }
+            // Pipeline lookup participants project their native sends at the common terminal.
+            else if (lookup_observation != LookupObservation::FixedHeadPipeline) {
                 qwen4exp::QwenFixedHeadNativeSendTotals fixed_native_sends;
                 if (!qwen4exp::readQwenFixedHeadNativeSendCounters(control,kDeviceGenerationControlCount,fixed_native_sends))
                     return false;
@@ -4272,6 +4293,7 @@ namespace llaminar2
             publishLocalHotTerminalObservation(device_generation_terminal_host_scratch_->meta,localTerminalBytes,request_count);
         // These words arrive in the existing immutable terminal controller copy.
         // Emit only after every request and complete-parent retirement succeeded.
+        if (grid_observation) grid_observation->publish(state_.device_id.toString());
         const char* qsa_metric_names[]{"verifier_prior_header_bytes","verifier_prior_payload_bytes",
             "verifier_candidate_payload_bytes","verifier_accepted_payload_bytes"};
         for(std::size_t request=0;request<qsa_terminal_totals.size();++request) {

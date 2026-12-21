@@ -609,8 +609,9 @@ namespace
     public:
         /** @brief Seal the original cut and preserve its external arena and prepared-weight contracts. */
         RetainedPackedPost(DeviceId device, PostRows rows, const ComputeGraph &graph,
-            const OriginalPostAttentionCut &cut, std::optional<DSparkPrefillHCTapeBinding> tape)
-            : IComputeStage(device), rows_(std::move(rows)),
+            const OriginalPostAttentionCut &cut, std::optional<DSparkPrefillHCTapeBinding> tape,
+            std::optional<GridVisitBinding> visit = {})
+            : IComputeStage(device), rows_(std::move(rows)), visit_(std::move(visit)),
               localAttention_((cut.sum || verifier()) ? std::nullopt : std::optional{LocalAttentionProjection{
                   std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
                   originalPlainPostProjection(cut.output->getParams(), extent())}}),
@@ -790,6 +791,11 @@ namespace
                 signatures_.push_back(stage.graphCaptureVariantSignature());
                 flops_ += stage.estimatedFlops();
             }
+            if (visit_)
+            {
+                requirePost(cut.shard && !verifier(), "DeepSeek-V4 grid observation requires a dense TP post region");
+                contract_.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL, "INT32");
+            }
             if (tape_) contract_.addPreallocatedOutput(tape_->root.buffer, "FP32");
             // Needed by the original dense and grouped operators. Construct
             // no extra descriptor arrays, named scratch or private memory pool.
@@ -917,10 +923,16 @@ namespace
                 "DeepSeek-V4 native packed post cannot execute outside its retained capture");
             const auto execution = gpuExecution();
             verify(execution.nativeStream());
+            if (visit_)
+            {
+                execution.requirePreparedInput(visit_->owner());
+                execution.requirePreparedOutput(visit_->owner());
+            }
             if (localDemand()) expert_.moe_runtime_table->recordDecodeHistogramProducerStream(execution.nativeStream());
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Post, execution.nativeStream(), generation_);
             else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            if (visit_) execution.publish(visit_->owner());
             for (auto *p : outputs_) execution.publish(p);
             return true;
         }
@@ -930,6 +942,7 @@ namespace
         {
             if (program_) verify(recordingStream_);
             std::uint64_t h = 14695981039346656037ull;
+            if (visit_) h = (h ^ visit_->captureIdentity()) * 1099511628211ull;
             for (const auto sig : signatures_) h = (h ^ sig) * 1099511628211ull;
             if (mapped_) h = (h ^ 0x4d41505045444631ull) * 1099511628211ull; // MAPPEDF1: canonical raw fragments
             for (const void *ptr : {static_cast<const void *>(router_.input), static_cast<const void *>(extent().liveRows),
@@ -1128,6 +1141,7 @@ namespace
         /** @brief Check existing arena, workspace and prepared weights before each capture or replay. */
         void verify(void *stream) const
         {
+            if (visit_) (void)visit_->native(device(), prefill() ? GridPhase::Prefill : GridPhase::Decode);
             requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
                 "DeepSeek-V4 native post capture identity changed");
@@ -1150,6 +1164,7 @@ namespace
         void bindNativeProgram(IDeviceContext &ctx, void *stream);
 
         const PostRows rows_;
+        const std::optional<GridVisitBinding> visit_;
         std::optional<LocalAttentionProjection> localAttention_;
         const Primitive::HCWrite attention_;
         const Primitive::HCRead read_;
@@ -1371,7 +1386,8 @@ namespace
                 .dsparkTape = bindTape(), .verifierShared = exactShared, .groupedBF16 = groupedBF16,
                 .routedArithmetic = p ? p->routedArithmetic : CountedRoutedArithmetic::ExactQ8,
                 .bf16AttentionBlock = p && p->bf16AttentionBlock,
-                .bf16Trunk = p && p->bf16Trunk, .terminalTrunk = p && p->terminalTrunk};
+                .bf16Trunk = p && p->bf16Trunk, .terminalTrunk = p && p->terminalTrunk,
+                .visit = visit_ ? visit_->native(device(), GridPhase::Prefill) : GridVisit{}};
             if (verifier())
                 program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
             else if (postRoundedBytes_)
@@ -1466,7 +1482,8 @@ namespace
                 .hiddenScales = packsHidden ? scratch<float>(MoEWorkspaceBuffers::DECODE_HIDDEN_SCALES, width / 32u) : std::span<float>{},
                 .routedScratch = routedScratch,
                 .shared = shared, .canonical = canonical, .routed = routed, .combined = combined,
-                .terminal = finalHC, .boundary = endpoints}, generation_, sealCoResidentProcessors());
+                .terminal = finalHC, .boundary = endpoints,
+                .visit = visit_ ? visit_->native(device(), GridPhase::Decode) : GridVisit{}}, generation_, sealCoResidentProcessors());
         }
     }
 }
@@ -1623,7 +1640,7 @@ void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, co
     default: throw std::invalid_argument("DeepSeek-V4 post has an unknown original execution boundary");
     }
     auto partial = cut.sum && !cut.shard ? std::make_unique<RetainedOutputProjection>(device, rows, cut) : nullptr;
-    auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut, std::move(tape));
+    auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut, std::move(tape), frontiers.visit);
     if (partial)
         (void)lowerLocalMegakernelRegion(graph, {.members = {frontiers.grouped, frontiers.projection},
             .terminal = frontiers.projection, .replacement = std::move(partial)});

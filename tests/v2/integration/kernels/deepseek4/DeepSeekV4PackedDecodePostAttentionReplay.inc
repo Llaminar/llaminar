@@ -297,7 +297,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         ASSERT_TRUE(graph.endCapture());
         ASSERT_EQ(graph.computeNodeCount(), 1u);
         ASSERT_TRUE(graph.instantiate());
+        DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
         auto suffixBinding = binding;
+        suffixBinding.visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1};
         suffixBinding.attention = backend::ReducedAttentionHCBinding{attentionHC, {}, {}};
         foreign = suffixBinding;
         foreign.localOwnership = Owner::ParticipantAssigned;
@@ -501,7 +503,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             // local wo_a and projection pack banks must stay entirely unused.
             reset();
             upload(wo, reference[1]);
+            seedDecodePost(visits);
             ASSERT_TRUE(suffixGraph.launch());
+            observedGrids(visits, GridPhase::Decode, 1);
             EXPECT_EQ(download(low), std::vector<float>(low.count, guard));
             EXPECT_EQ(download(projectionCodes), std::vector<std::int8_t>(projectionCodes.count, -128));
             EXPECT_EQ(download(projectionScales), std::vector<float>(projectionScales.count, guard));

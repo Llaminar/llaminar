@@ -11,6 +11,7 @@
 
 
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
+#include "CUDADeepSeekV4GridVisits.cuh"
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "CUDADeepSeekV4FloatingPrefillExperts.cuh"
 #include "CUDADeepSeekV4PrefillSharedExpert.cuh"
@@ -170,6 +171,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         DeviceRowRange rows;
         NativePrefillPostAttention compute;
         HostedTicketEndpoints ticket;
+        GridVisit visit{};
     };
 
     /** @brief Device views of the two generation-bound grouped BF16 roots. */
@@ -231,6 +233,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if constexpr (!ExactVerifier && Producer == AttentionHCProducer::Reduced) visitGrid<GridRegion::Post>(a.visit, rows);
         if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
         executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier, false>(
@@ -243,6 +246,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident, std::uint16_t *roundedPlane)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        visitGrid<GridRegion::Post>(a.visit, rows);
         if (!roundedPlane || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
             !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
@@ -257,6 +261,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        visitGrid<GridRegion::Post>(a.visit, rows);
         if (!roundedPlane || !a.compute.commit.shared || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
             !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;

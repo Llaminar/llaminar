@@ -28,6 +28,7 @@
  */
 #include "DeepSeekV4Graph.h"
 #include "DeepSeekV4Hyperconnection.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4GridVisitBinding.h"
 #include "DeepSeekV4PrefillWirePolicy.h"
 #include "DeepSeekV4Schema.h"
 #include "DeepSeekV4ResidentRoots.h"
@@ -345,6 +346,12 @@ bool DeepSeekV4Graph::validateCoreActivationRoots(const std::function<bool(Buffe
         hasExactCoreAttentionActivationRoots(attention, has_root) && has_root(BufferId::K_PROJ) &&
         has_root(BufferId::V_PROJ) && has_root(BufferId::ATTN_PROJ) &&
         hasExactProjectionRoots(graphProjectionOwnership(cfg), has_root);
+}
+
+sampling_math::DeviceGenerationForwardFailurePolicy DeepSeekV4Graph::deviceGenerationForwardFailurePolicy() const
+{
+    using Policy = sampling_math::DeviceGenerationForwardFailurePolicy;
+    return deepseek4::observesDenseGrids(config()) ? Policy::PreserveUntilRequestReset : Policy::ResetAtResponseAdmission;
 }
 
 bool DeepSeekV4Graph::hasDenseAttentionTP() const
@@ -1691,6 +1698,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
         if (!prefill && !decode)
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
+        frontiers.visit = deepseek4::GridVisitBinding::admit(cfg, *core_.arena(), layer.device, layer.layer,
+            prefill ? deepseek4::GridPhase::Prefill : deepseek4::GridPhase::Decode);
         if (prefill)
         {
             prefill->routedArithmetic = countedRoutedArithmetic();
@@ -1729,7 +1738,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 peer.emplace(Region::PeerStripe{static_cast<ILocalTPContext *>(cfg.tp_ctx), static_cast<int>(cfg.local_rank)});
             recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*prefill},
                 {index, composer.ref(recorded.attention_node), raw,
-                    Region::RawPublication::WithinOutputProjection, peer},
+                    Region::RawPublication::WithinOutputProjection, peer, {}, frontiers.visit},
                 &output, composer.ref(recorded.q_norm_rope_node)).name();
         }
         if (decode)
@@ -1759,7 +1768,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             if (!layout) throw std::invalid_argument("DeepSeek-V4 fixed TP pre-sum lost its shard or score bank");
             const deepseek4::NativeAttentionRegion region{.indexer = index, .sparse = composer.ref(recorded.attention_node),
                 .raw = raw, .rawPublication = deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection,
-                .decodeLayout = layout};
+                .decodeLayout = layout, .visit = frontiers.visit};
             recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*decode},
                 region, &output, composer.ref(recorded.q_norm_rope_node)).name();
         }

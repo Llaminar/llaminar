@@ -78,6 +78,7 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> canonical, routed, combined;
         HCWriteArgs terminal;
         PrefillPostAttentionBoundary boundary; ///< Same physical ticket ABI, no prefill row inference.
+        GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */

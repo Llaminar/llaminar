@@ -70,6 +70,8 @@ public:
     bool validateCoreActivationRoots(const std::function<bool(BufferId)> &has_root) const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;
     const GraphConfig &config() const override { return core_.config(); }
+    /** @brief The dense grid inventory spans prefill and initial generation admission. */
+    sampling_math::DeviceGenerationForwardFailurePolicy deviceGenerationForwardFailurePolicy() const override;
     int numLayers() const override { return core_.numLayers(); }
     int hiddenDim() const override { return core_.hiddenDim(); }
     bool isInitialized() const override { return core_.isInitialized(); }

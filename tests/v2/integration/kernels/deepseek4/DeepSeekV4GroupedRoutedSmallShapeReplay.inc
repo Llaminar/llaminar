@@ -395,10 +395,14 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         std::vector<int> routes(slots);
         for (int i = 0; i < slots; ++i) routes[i] = i % experts;
         ASSERT_NO_FATAL_FAILURE(uploadInput(hash, routes));
+        const auto reserve = ll::NativeCoResidencyReservation::reserveProcessors(participant ? hardware.multiProcessorCount - 16u : 1u);
+        const auto oraclePost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
+            device, binding, span(rounded), generation, reserve);
+        DeviceBuffer<int> visits(ll::sampling_math::kDeviceGenerationControlCount);
+        binding.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
-            device, binding, span(rounded), generation,
-            ll::NativeCoResidencyReservation::reserveProcessors(participant ? hardware.multiProcessorCount - 16u : 1u));
-        replayCountedPreSum(scenario, woMode, trunk, joinedPost, binding.rows, live, ordinal, generation);
+            device, binding, span(rounded), generation, reserve);
+        replayCountedPreSum(scenario, woMode, trunk, joinedPost, oraclePost, visits, binding.rows, live, ordinal, generation);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold

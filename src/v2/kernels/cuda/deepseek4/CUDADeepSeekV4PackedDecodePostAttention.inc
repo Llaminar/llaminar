@@ -8,6 +8,7 @@
  * declared. All joins occur within one cooperative CUDA compute launch.
  */
 #include "CUDADeepSeekV4PackedDecodePostAttention.h"
+#include "CUDADeepSeekV4GridVisits.cuh"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 #include "CUDADeepSeekV4SharedFP8DecodeWave.cuh"
@@ -49,6 +50,7 @@ namespace
         PackedSharedDecodeOperands sharedFP8;
         pa::PreweightedFFNCommit terminal;
         pa::HostedTicketEndpoints ticket;
+        GridVisit visit{};
     };
 
     /** @brief CTA memory can be recycled only at a paired whole-grid producer/consumer frontier. */
@@ -244,6 +246,7 @@ namespace
     __global__ __launch_bounds__(kThreads) void packedDecodePostAttentionKernel(
         const __grid_constant__ PackedDecodePostArguments a)
     {
+        if constexpr (Producer == pa::AttentionHCProducer::Reduced) visitGrid<GridRegion::Post>(a.visit, 1);
         static_assert(!Mapped || (!Hosted && Producer == pa::AttentionHCProducer::Reduced));
         __shared__ PackedDecodePostScratch scratch;
         const auto grid = cooperative_groups::this_grid();
@@ -661,7 +664,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         .routedFloating = routedFloating, .sharedFloating = sharedFloating, .sharedFP8 = sharedFP8,
         .terminal = {b.canonical.data(), topK, b.routed.data(), sharedFloating.output ? sharedFloating.output : shared.output,
             b.combined.data(), t},
-        .ticket = ticket,
+        .ticket = ticket, .visit = b.visit,
     };
     const auto entry = [&]<bool FloatingRoutes>() -> const void * {
         if (mapped)

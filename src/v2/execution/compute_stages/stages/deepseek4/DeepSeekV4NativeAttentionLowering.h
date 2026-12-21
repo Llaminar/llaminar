@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "DeepSeekV4GridVisitBinding.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 
@@ -27,6 +28,7 @@ namespace llaminar2::deepseek4
         struct PeerStripe { ILocalTPContext *tp; int participant; };
         std::optional<PeerStripe> peer = {};
         std::optional<DecodeAttentionLayout> decodeLayout = {}; ///< Required for a fixed TP projection owner.
+        std::optional<GridVisitBinding> visit{}; ///< Diagnostic only; shared with this layer's post grid.
     };
 
     /** @brief Contract the attention cut under its participant's native capture envelope.

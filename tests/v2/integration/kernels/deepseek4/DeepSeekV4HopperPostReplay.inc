@@ -124,6 +124,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
         const backend::FloatingDecodeSharedExpertBinding spec{
             {nullptr, f, width}, {nullptr, f, width}, {nullptr, width, f}, llaminar2::DeviceMoEWeightFormat::BF16,
             activation, span(gateScratch).subspan(1, f), span(upScratch).subspan(1, f), span(shared).subspan(1, width), owner};
+        DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
         const backend::PackedDecodePostAttentionBinding binding{
             .attention = backend::ReducedAttentionHCBinding{attention, {}, {}},
             .ffnMix = {Floating{Floating::Encoding::FP32, mixer.data, mix, hc * width}, mixes.data, mix},
@@ -135,7 +136,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
             .hiddenCodes = span(hiddenCodes), .hiddenScales = span(hiddenScales),
             .routedScratch = backend::PackedDecodeExpertWorkspace{span(codes), span(scales), f, activation},
             .shared = spec, .routed = span(routed).subspan(1, width), .combined = span(combined).subspan(1, width),
-            .terminal = terminal, .boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::CompleteReplica}};
+            .terminal = terminal, .boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::CompleteReplica},
+            .visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1}};
         auto bad = binding;
         std::get<backend::FloatingDecodeSharedExpertBinding>(*bad.shared).upScratch = span(gateScratch).subspan(2, f);
         EXPECT_THROW(Post::prepare(device, bad, generation), std::invalid_argument);
@@ -179,7 +181,9 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
                             &shared, &routed, &combined, &scales, &hiddenScales, &logits, &ids, &weights})
                 upload(*b, std::vector<float>(b->count, guard));
             for (auto *b : {&codes, &hiddenCodes}) upload(*b, std::vector<std::int8_t>(b->count, -128));
+            seedDecodePost(visits);
             ASSERT_TRUE(graph.launch());
+            observedGrids(visits, GridPhase::Decode, 1);
             const auto selected = download(ids), actual = download(routed), total = download(combined);
             const auto output = download(trunk), common = download(shared), x = download(normalized);
             for (auto *b : {&gateScratch, &upScratch, &shared, &routed, &combined, &trunk})

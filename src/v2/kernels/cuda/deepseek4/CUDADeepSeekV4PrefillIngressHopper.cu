@@ -181,6 +181,7 @@ namespace
         const __grid_constant__ split_output::FusedWoArguments f,
         const __grid_constant__ split_output::Descriptors out)
     {
+        visitGrid<GridRegion::PreSum>(a.visit, a.rows);
         extern __shared__ __align__(1024) unsigned char storage[];
         static_assert(ingress::Threads == 256 && split_output::Threads == 256);
         static_assert(ingress::kHopperIngressDynamicShared <= kDynamicBytes && split_output::kDynamicShared <= kDynamicBytes);
@@ -214,6 +215,7 @@ namespace
         const __grid_constant__ IndexerTopKArgs index,
         const __grid_constant__ PeerPushPrefixBinding exchange)
     {
+        visitGrid<GridRegion::PreSum>(a.visit, a.rows);
         extern __shared__ __align__(1024) unsigned char storage[];
         if (a.query.count != 2 || a.stripeDegree != index.stripeDegree || f.sparse.access != CompressedAccess::Selected ||
             f.resident == 0 || f.resident > a.mix.projections[0].columns * a.mix.reduction / (4u * ingress::Threads) ||

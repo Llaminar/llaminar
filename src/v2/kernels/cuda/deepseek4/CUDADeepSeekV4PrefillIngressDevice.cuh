@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "CUDADeepSeekV4PrefillIngress.h"
+#include "CUDADeepSeekV4GridVisits.cuh"
 #include "CUDADeepSeekV4IngressFFN.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
@@ -45,6 +46,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
         IngressFFN priorFFN;
+        GridVisit visit{}; ///< Filled only when the parent seals the joined pre-sum.
     };
 
     /** @return Two warpgroup tile widths; partial rows use narrow tiles without changing the order. */

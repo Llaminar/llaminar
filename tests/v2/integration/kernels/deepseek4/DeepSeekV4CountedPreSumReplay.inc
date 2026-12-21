@@ -9,6 +9,7 @@
 
 void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+    const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
     llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation)
 {
     namespace ll = llaminar2;
@@ -339,6 +340,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         bad.exchange->rankMajor = selected.data;
         EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
     }
+    binding.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
     Grid grid(device, rows, positions.data, csa,
         nativeWo && !exact ? Grid::WoCut::JoinedNativeGrouped :
@@ -380,7 +382,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
                 PrefillWoPlacement::LocalTensorParallel, generation, reserve);
             oracle->bind(projection, stream_, generation);
         }
-        oracle->bind(post, stream_, generation);
+        oracle->bind(oraclePost, stream_, generation);
         if (exact)
         {
             auto splitSource = source;
@@ -492,6 +494,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             std::iota(pos.begin(), pos.begin() + count, int(first));
             stage(positions, pos);
             stage(live, std::vector<int>{int(count)});
+            stage(visits, std::vector<int>(visits.count));
             stage(trunk, trunkInput);
             // Reset the independent in-place HC input before each launch. In
             // particular, a terminal FP32 result is not another BF16 input.
@@ -526,6 +529,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             const auto drained = cudaStreamSynchronize(stream_);
             if (peer_ && drained != cudaSuccess) peer_->tp.requestAbort();
             CUDA_OK(drained);
+            observedGrids(visits, GridPhase::Prefill, pass ? count : 0);
             if (peer_ && pass)
             {
                 const auto sums = download(sum);

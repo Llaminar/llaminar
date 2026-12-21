@@ -19,6 +19,7 @@
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include <memory>
 #include <optional>
 #include <span>
@@ -195,6 +196,7 @@ namespace llaminar2::deepseek4::cuda
         CountedRoutedArithmetic routedArithmetic = kDefaultCountedRoutedArithmetic;
         bool bf16AttentionBlock = false; ///< the reduced attention block is compact BF16.
         bool bf16Trunk = false, terminalTrunk = false; ///< forward-wide BF16 trunk; the terminal layer restores FP32.
+        GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */

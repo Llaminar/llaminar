@@ -123,8 +123,8 @@ namespace
         /** @brief Copy original operation declarations and preserve their external arena read/write semantics. */
         RetainedNativeAttention(AttentionAuthority rows, const Primitive &attention, const Primitive &raw,
             const Primitive *indexer, std::unique_ptr<FusedWoProjectionOwner> fused = {},
-            std::unique_ptr<PreSumIngressOwner> ingress = {})
-            : IComputeStage(rows.device), rows_(rows), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
+            std::unique_ptr<PreSumIngressOwner> ingress = {}, std::optional<GridVisitBinding> visit = {})
+            : IComputeStage(rows.device), rows_(rows), visit_(std::move(visit)), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
               indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
               decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows())), fused_(std::move(fused)), ingress_(std::move(ingress))
@@ -187,6 +187,11 @@ namespace
                 // stripe is not an FP32 result and has no external consumer.
                 if (rows_.counted() && !rows_.originalPreSum())
                     std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
+            }
+            if (visit_)
+            {
+                checkAttention(ingress_ && fused_, "DeepSeek-V4 grid observation requires joined pre-sum");
+                contract_.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL, "INT32");
             }
         }
 
@@ -313,6 +318,7 @@ namespace
                     boundPeer_ = peer;
                 }
             }
+            if (visit_) binding.visit = visit_->native(device(), rows_.counted() ? GridPhase::Prefill : GridPhase::Decode);
             generation_ = workspace_->id();
             if (decoded_)
             {
@@ -367,6 +373,11 @@ namespace
                 "DeepSeek-V4 native prefill attention is graph-only");
             const auto exec = gpuExecution();
             verify(exec.nativeStream());
+            if (visit_)
+            {
+                exec.requirePreparedInput(visit_->owner());
+                exec.requirePreparedOutput(visit_->owner());
+            }
             exec.requirePreparedInput(attention_.rawRing.tensor);
             if (ingress_) ingress_->requireInputs(exec);
             else
@@ -393,6 +404,7 @@ namespace
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
             if (rows_.denseGrid) rows_.denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Attention, exec.nativeStream(), generation_);
             else program_->record(exec.nativeStream(), generation_);
+            if (visit_) exec.publish(visit_->owner());
             if (ingress_) ingress_->publishOutputs(exec);
             if (indexer_)
             {
@@ -416,6 +428,7 @@ namespace
             const auto operand = [&](auto b) { pointer(b.tensor); mix(b.byteOffset); };
             const auto fp = [&](float f) { mix(std::bit_cast<std::uint32_t>(f)); };
             const auto &a = attention_;
+            if (visit_) mix(visit_->captureIdentity());
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
             // Retained-plan matching reads this before launch preparation and after
             // dynamic-state retirement. Never hash program_ or its presence here.
@@ -541,6 +554,7 @@ namespace
         /** @brief Reject stale storage and endpoint identities without querying device state. */
         void verify(void *stream) const
         {
+            if (visit_) (void)visit_->native(device(), rows_.counted() ? GridPhase::Prefill : GridPhase::Decode);
             if (rows_.peer) (void)peerBinding();
             checkAttention(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_,
                 "DeepSeek-V4 native prefill attention capture identity changed");
@@ -559,6 +573,7 @@ namespace
         }
 
         const AttentionAuthority rows_;
+        const std::optional<GridVisitBinding> visit_;
         std::vector<GlobalDeviceAddress> members_;
         std::optional<PeerPushBinding> boundPeer_;
         const Primitive::SparseAttention attention_;
@@ -704,7 +719,7 @@ GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRow
         fused = makeFusedWoProjectionOwner(graph, *counted, *fusedWo);
         members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
     }
-    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused), std::move(first));
+    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused), std::move(first), region.visit);
     if (members.size() == 1u)
     {
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));

@@ -333,6 +333,7 @@ static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16Shar
 {
     __shared__ Scratch scratch;
     extern __shared__ __align__(1024) unsigned char storage[];
+    visitGrid<GridRegion::Post>(args.visit, args.rows);
     executeGroupedBF16Post(args, resident, rounded, ws, fp8, scratch, storage);
 }
 

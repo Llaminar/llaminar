@@ -449,6 +449,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         const cudaKernelNodeParams control{.func = reinterpret_cast<void *>(selectPortablePrefillLayer),
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = selectArgs};
         auto sparse = s;
+        image.ingress.visit = p.attention->visit;
         void *args[]{&image.ingress, &sparse, &image.shortlist, &image.projection.raw, &image.projection.projection};
         const auto work = denseCooperativeWork(admission, args);
         status = appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, std::size(selectArgs), {&work, 1});
@@ -501,6 +502,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         auto preBlocks = admission.maximumGrid(), postBlocks = p.post->program.admission.maximumGrid();
         auto postArgs = p.post->program.args;
         auto args = a;
+        args.visit = p.attention->visit;
         auto score = index ? *index : IndexerTopKArgs{};
         if (linked)
         {

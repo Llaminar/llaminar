@@ -93,7 +93,10 @@ TEST_F(DeepSeekV4CUDAKernels, GeneralPreSumReplay)
         foreign = out;
         foreign.raw.reset();
         ASSERT_THROW((void)prepare(sparse, foreign), std::invalid_argument);
-        auto joined = prepare(sparse, out);
+        DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
+        auto measured = sparse;
+        measured.visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1};
+        auto joined = prepare(measured, out);
         ASSERT_EQ(joined.decodeMode(), backend::NativeAttentionDecodeMode::GeneralDirect);
         auto first = backend::DecodeIngressProgram::prepare(device, in, 17u, reserve);
         auto middle = backend::NativeAttentionProgram::prepare(device, sparse, 17u, reserve);
@@ -142,7 +145,9 @@ TEST_F(DeepSeekV4CUDAKernels, GeneralPreSumReplay)
                     upload(scales, std::vector<float>(scales.count, -911.f));
                 }
                 for (auto *b : {&attention, &partial, &low, &output}) upload(*b, std::vector<float>(b->count, -911.f));
+                upload(visits, std::vector<int>(visits.count));
                 ASSERT_TRUE((pass ? candidate : reference).launch());
+                checkDecodePreSum(visits, pass != 0);
                 std::vector<std::uint8_t> actual;
                 const auto save = [&](const auto &b) {
                     const auto v = download(b);

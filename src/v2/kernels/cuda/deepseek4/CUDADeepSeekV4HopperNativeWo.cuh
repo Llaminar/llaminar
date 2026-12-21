@@ -53,6 +53,7 @@ namespace
         static_assert(sizeof(output::PrefillOutputScratch) <= kDynamicBytes &&
             sizeof(cuda_detail::RawRingPackScratch) <= kDynamicBytes && Program != output::StripeProgram::All);
         const unsigned rows = a.rows.activeRows();
+        visitGrid<GridRegion::PreSum>(a.visit, rows);
         static_assert(!Grouped || member == ingress::IngressMember::HopperBF16);
         constexpr auto arithmetic = Grouped ? IndexerArithmetic::HopperDirectQuery : IndexerArithmetic::Exact;
         if (!rows || a.member != member || a.bf16Trunk != Grouped || a.stripeDegree || blockDim.x != ingress::Threads ||

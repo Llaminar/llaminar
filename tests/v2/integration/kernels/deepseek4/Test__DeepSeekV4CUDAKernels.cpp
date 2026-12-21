@@ -164,6 +164,7 @@ protected:
     void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split);
     void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
 #endif
 #if CUDART_VERSION >= 13000
@@ -218,6 +219,39 @@ protected:
                   cudaSuccess);
         EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
         return host;
+    }
+
+    /** @brief Decode component fixtures stop before the collective. Check the unfinished pre-sum directly. */
+    void checkDecodePreSum(const DeviceBuffer<int> &visits, bool executed)
+    {
+        const auto control = download(visits);
+        const auto *words = control.data() + GridVisit::offset(GridPhase::Decode);
+        EXPECT_EQ(words[GridVisit::Fault], 0);
+        EXPECT_EQ(words[GridVisit::ExpectPost], int(executed));
+        EXPECT_EQ(words[GridVisit::Pre], int(executed));
+        EXPECT_EQ(words[GridVisit::ActiveRows], int(executed));
+        EXPECT_EQ(words[GridVisit::PreBlocks] > 0, executed);
+        EXPECT_EQ(words[GridVisit::Post], 0);
+    }
+
+    /** @brief Initialize the post-only fixture to a known pre-sum observation at its sum boundary. */
+    void seedDecodePost(DeviceBuffer<int> &visits)
+    {
+        std::vector<int> row(visits.count);
+        GridVisit{row.data() + GridVisit::offset(GridPhase::Decode), 0, 1}.observe<GridRegion::PreSum>(1, 17);
+        upload(visits, row);
+    }
+
+    /** @brief Read the real grid cursor after a complete one-layer test replay, including disabled nodes. */
+    GridTotals observedGrids(const DeviceBuffer<int> &visits, GridPhase phase, int rows)
+    {
+        const auto control = download(visits);
+        GridTotals totals{};
+        EXPECT_TRUE(GridVisit::read(control.data(), phase, 1, totals));
+        EXPECT_EQ(totals.rows, rows);
+        EXPECT_EQ(totals.pre, unsigned(rows > 0));
+        EXPECT_EQ(totals.post, unsigned(rows > 0));
+        return totals;
     }
 
     cudaStream_t stream_ = nullptr;

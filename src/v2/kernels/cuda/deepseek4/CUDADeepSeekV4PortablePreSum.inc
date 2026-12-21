@@ -101,6 +101,7 @@ namespace
         const __grid_constant__ post_attention::PrefillProjectionTiles wo)
     {
         const unsigned rows = a.rows.activeRows();
+        visitGrid<GridRegion::PreSum>(a.visit, rows);
         if (!rows || a.member != IngressMember::Original || a.bf16Trunk || a.query.fixedKDouble ||
             (sparse.access == CompressedAccess::Selected) != (index.indexer.selected != nullptr))
             backend::invalidDeviceState();

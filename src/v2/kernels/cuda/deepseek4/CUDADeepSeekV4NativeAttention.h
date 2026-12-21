@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
+#include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
@@ -65,6 +66,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<pre_attention::Ingress> joinedIngress; ///< Original dense roster owns the trunk and partial precision.
         std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
         const AttentionOutputPartialBinding *originalWo = nullptr; ///< Cold borrow only; prepared tiles retain the original arena operands.
+        GridVisit visit{}; ///< Optional terminal observation of the joined work grid.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread };

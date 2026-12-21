@@ -206,10 +206,22 @@ The TP output owner lends its Wo operands and raw-ring publication to the pre-su
 independent work handle. `V2_Integration_CUDA_DeepSeekV4ScratchCaptureIdentityReplay` checks
 that relocating its split bank changes capture identity and retirement invalidates the cut.
 
-For setup diagnostics only, enable `LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1` with PerfStats
-`gpu_graph_inventory`. The cache reports `prefill:<bucket>/…` after native work-handle validation.
-CUDA inventory includes every registered conditional branch and one copy of each loop body.
-Neither an untaken branch nor a disabled work definition counts as evidence of execution.
+For a diagnostic run only, enable `LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1` and export both
+PerfStats domains. `gpu_graph_inventory` describes definitions: `prefill:<bucket>/…` after
+native work-handle validation, every registered conditional branch and one copy of each loop
+body. An untaken branch or disabled node does not count as an execution.
+
+`gpu_graph_execution` reports actual visits from block zero of the ordinary dense TP grids,
+including mapped CUDA participants. Each phase has an ordered cursor in the participant's
+existing generation controller. These model-specific words are disjoint from the QSA and
+learner state and never used by a lookup model at the same time. A non-cooperative grid,
+unexpected layer or region, inconsistent row count, incomplete sweep or overflow fails
+terminal validation. Decode sweeps must match published ordinary state commits. The
+terminal copy has unchanged size; the benchmark discards warmup visits but keeps definitions.
+`DeepSeekV4GridVisitReplay` and `DeepSeekV4TerminalGridObservation` check this protocol on the
+host. To prove two grids per layer, reconcile uncached rows, nonempty chunks and commits on
+**each** device, and account for every other kernel in the inventory. The cursor alone cannot
+exclude uninstrumented launches. See the [audit procedure](../../../../.agents/cuda-tuning/references/native-graph-events.md#compiler-resources-without-attachment).
 
 For ordinary **fixed-row CUDA TP decode**, graph construction chooses one cooperative program up to
 that sum. `decodeAttentionLayout` rejects incomplete group or score banks before choosing either

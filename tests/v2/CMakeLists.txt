@@ -10656,6 +10656,12 @@ add_v2_test(V2_Unit_PerfStatsCollector
     LABELS "V2;Unit;Profiling;Benchmark;JSON;CSV"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_DeepSeekV4TerminalGridObservation
+    COMMAND $<TARGET_FILE:v2_test_perf_stats_collector>
+        --gtest_filter=Test__PerfStatsCollector.DeepSeekV4GridObservationSeparatesWarmupFromMeasuredVisits
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PerfStats;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4TerminalGridObservation)
 add_v2_test(V2_Integration_TerminalMovementArtifactPath
     COMMAND $<TARGET_FILE:v2_test_perf_stats_collector>
         --gtest_filter=Test__PerfStatsCollector.TerminalSidecarUsesTheSameRankAndDisabledPathAuthority:Test__PerfStatsCollector.RankQualifiedExportWritesParticipantLocalEvidence
@@ -18239,8 +18245,14 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QFNOrdinaryTP4Head
 add_executable(v2_test_prefix_cache_fingerprint
     unit/prefix_cache/Test__PrefixCacheFingerprint.cpp
     unit/kernels/deepseek4/Test__DeepSeekV4DecodePreSum.cpp
-    unit/kernels/deepseek4/Test__DeepSeekV4PrefillImages.cpp)
+    unit/kernels/deepseek4/Test__DeepSeekV4PrefillImages.cpp
+    unit/kernels/deepseek4/Test__DeepSeekV4GridVisits.cpp)
 target_link_libraries(v2_test_prefix_cache_fingerprint llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4GridVisitReplay
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint> --gtest_filter=DeepSeekV4GridVisits.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4GridVisitReplay)
 # The production packer, projection ABI and compact rank-strided IDs use no accelerator in this fixture.
 add_v2_test(V2_Integration_DeepSeekV4PrefillImageContract
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint> --gtest_filter=DeepSeekV4PrefillImages.*

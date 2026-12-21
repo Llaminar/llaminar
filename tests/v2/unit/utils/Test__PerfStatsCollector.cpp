@@ -7,6 +7,7 @@
  * same proof used by production parity, including retained HIP transaction graphs.
  */
 #include "utils/PerfStatsCollector.h"
+#include "execution/diagnostics/DeepSeekV4GridObservation.h"
 #include "utils/DebugEnv.h"
 #include "utils/KernelProfiler.h"
 #include "utils/KVCacheProfiler.h"
@@ -1052,6 +1053,56 @@ TEST(Test__PerfStatsCollector, ResetCanPreserveExactFamiliesFromMixedDomains)
                    record.domain == "mtp";
         }));
 
+    PerfStatsCollector::reset();
+}
+
+/** @brief Setup inventory survives the benchmark reset but real warmup grids must not. */
+TEST(Test__PerfStatsCollector, DeepSeekV4GridObservationSeparatesWarmupFromMeasuredVisits)
+{
+    using namespace deepseek4;
+    ScopedEnv json("LLAMINAR_PERF_STATS_JSON", "1");
+    ScopedEnv filter("LLAMINAR_PERF_STATS_FILTER", "gpu_graph_inventory,gpu_graph_execution");
+    PerfStatsCollector::reset();
+    PerfStatsCollector::addCounter("gpu_graph_inventory", "kernel_nodes", 7.0, "graph_setup");
+    int control[sampling_math::kDeviceGenerationControlCount]{};
+    const auto visit = [&](GridPhase phase, int rows) {
+        GridVisit grid{control + GridVisit::offset(phase), 0, 1};
+        grid.observe<GridRegion::PreSum>(rows, 7);
+        grid.observe<GridRegion::Post>(rows, 3);
+    };
+    visit(GridPhase::Prefill, 4096);
+    const auto warmup = GridObservation::read(control, 1, 2, 0);
+    ASSERT_TRUE(warmup);
+    warmup->publish("cuda:1");
+    ASSERT_EQ(PerfStatsCollector::snapshot({"gpu_graph_execution"}).size(), 12u);
+    PerfStatsCollector::resetPreservingDomains({"gpu_graph_inventory"});
+    ASSERT_TRUE(PerfStatsCollector::snapshot({"gpu_graph_execution"}).empty());
+    ASSERT_EQ(PerfStatsCollector::snapshot({"gpu_graph_inventory"}).size(), 1u);
+    std::fill_n(control, std::size(control), 0);
+    visit(GridPhase::Prefill, 17);
+    visit(GridPhase::Decode, 1);
+    visit(GridPhase::Decode, 1);
+    EXPECT_FALSE(GridObservation::read(control, 1, 2, 1));
+    EXPECT_FALSE(GridObservation::read(control, 1, 2, 3));
+    const auto measured = GridObservation::read(control, 1, 2, 2);
+    ASSERT_TRUE(measured);
+    measured->publish("cuda:1");
+    const auto records = PerfStatsCollector::snapshot({"gpu_graph_execution"});
+    ASSERT_EQ(records.size(), 12u);
+    for (const auto &r : records)
+    {
+        ASSERT_TRUE(r.phase == "prefill" || r.phase == "decode");
+        EXPECT_EQ(r.device, "cuda:1");
+        EXPECT_EQ(r.tags.at("layer_offset"), "2");
+        EXPECT_EQ(r.tags.at("local_layers"), "1");
+        EXPECT_EQ(r.tags.at("authority"), "dsv4_cooperative_grid");
+        const auto sweeps = r.phase == "prefill" ? 1u : 2u;
+        const auto expected = r.name == "live_rows" && r.phase == "prefill" ? 17u :
+            sweeps * (r.name == "pre_sum_blocks" ? 7u : r.name == "post_blocks" ? 3u : 1u);
+        EXPECT_EQ(r.count, 1u);
+        EXPECT_EQ(r.value, expected);
+        EXPECT_EQ(r.sequence_minimum_words, std::vector<std::uint64_t>{expected});
+    }
     PerfStatsCollector::reset();
 }
 

@@ -27,6 +27,7 @@ namespace
     extern "C" __global__ __launch_bounds__(backend::kThreads) void deepSeekV4GeneralPreSum(
         const __grid_constant__ GeneralPreSumArguments args, const __grid_constant__ ResidentSparseDecode a)
     {
+        visitGrid<GridRegion::PreSum>(a.visit, 1);
         extern __shared__ __align__(16) std::uint8_t preSumScratch[];
         auto *const scratch = preSumScratch;
         const auto grid = cooperative_groups::this_grid();

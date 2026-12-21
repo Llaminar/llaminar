@@ -324,7 +324,10 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 overlap.lowRank.output = alias;
                 ASSERT_THROW((void)prepare(inv, sparse, overlap), std::invalid_argument);
             }
-            auto fused = prepare(inv, sparse, output);
+            DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
+            auto measured = sparse;
+            measured.visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1};
+            auto fused = prepare(inv, measured, output);
             using Mode = backend::NativeAttentionDecodeMode;
             const bool spread = hopper && ratio == 4 && scoreRows == 2;
             ASSERT_EQ(fused.decodeMode(), !general ? Mode::PreSum : spread ? Mode::GeneralSpread : Mode::GeneralDirect);
@@ -453,7 +456,9 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     upload(sum, std::vector<float>(sum.count, poison));
                     upload(trunk, randomVector(trunk.count, 349 + pos, 0.23f));
                     upload(positions, std::vector<int>{pos});
+                    upload(visits, std::vector<int>(visits.count));
                     ASSERT_TRUE(capture.launch());
+                    checkDecodePreSum(visits, pass != 0);
                     save(&pos, 1);
                     vector(download(trunk));
                     for (int j = 0; j < RegionCount; ++j)

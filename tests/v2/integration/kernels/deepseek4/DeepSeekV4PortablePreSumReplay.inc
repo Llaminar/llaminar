@@ -46,6 +46,9 @@ if (portable)
     reduced.boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::LocalIntermediateShard};
     reduced.terminal = HCWriteArgs{.hidden=width};
     reduced.routed.demand = llaminar2::MoEGroupedPlanDemand::None;
+    const auto oraclePost = backend::PackedPrefillPostAttentionProgram::prepare(device, reduced, generation, reserve);
+    DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
+    reduced.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
     const auto after = backend::PackedPrefillPostAttentionProgram::prepare(device, reduced, generation, reserve);
     // Cover every dense codebook on window attention; one format additionally
     // crosses both compact-state cadences and the all-fit/competitive boundary.
@@ -104,6 +107,7 @@ if (portable)
         sparse.originalWo = &disconnected;
         EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device,sparse,generation,reserve),std::invalid_argument);
         sparse.originalWo = &output;
+        sparse.visit = reduced.visit;
         const auto whole = backend::NativeAttentionProgram::prepare(device,sparse,generation,reserve);
         joined.bind(before,stream_,generation);
         joined.bind(whole,stream_,generation);
@@ -114,7 +118,7 @@ if (portable)
         before.record(stream_,generation);
         standalone.record(stream_,generation);
         projectionOnly.record(stream_,generation);
-        after.record(stream_,generation);
+        oraclePost.record(stream_,generation);
         ASSERT_TRUE(oracle.endCapture());
         ASSERT_TRUE(oracle.instantiate());
         ASSERT_TRUE(candidate.beginCapture());
@@ -170,7 +174,9 @@ if (portable)
         {
             SCOPED_TRACE(count);
             const auto expected = replay(oracle,count);
+            upload(visits, std::vector<int>(visits.count));
             compareBytes(replay(candidate,count),expected,"portable counted pre-sum and reduced post");
+            const auto observed = observedGrids(visits, GridPhase::Prefill, count);
             const auto partialRows = download(wo);
             if (count) EXPECT_NE(partialRows.front(),guard);
             EXPECT_TRUE(std::all_of(partialRows.begin()+count*width,partialRows.end(),[&](float x){ return x==guard; }));
@@ -184,6 +190,8 @@ if (portable)
             const unsigned panels = (count + 7u) / 8u;
             const unsigned beforeWork = panels * (heads + (csa ? ixHeads : 0)) * dim / 8u;
             const unsigned afterWork = std::max(unsigned(count),8u*((count+15u)/16u));
+            EXPECT_EQ(observed.preBlocks, actual[0]);
+            EXPECT_EQ(observed.postBlocks, actual[6]);
             EXPECT_EQ(actual[0],std::min(resident,beforeWork));
             EXPECT_EQ(actual[6],std::min(resident,afterWork));
             EXPECT_EQ(actual[3],count ? 256u : 0u);
