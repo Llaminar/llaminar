@@ -17,9 +17,9 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
-Grouped212 (`ab0520062`) extends [grouped K16 prefill](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
-**Offline only**: Release core `8f1fda900f00cff4`, receipt `c8d2d2f7d235ebe7`, linked
-sections `b01217eb9ad8a2c1` (SHA-256 prefixes). No GPU or timing results for this build.
+Cohort213 (`c0950bfea`) joins [mixed FFN inputs](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+**Offline only**: Release core `048040c9b8ebfb54`, receipt `c804dc2be079f4d7`, linked
+sections `651b244357d1e491` (SHA-256 prefixes). No GPU execution or timing.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
