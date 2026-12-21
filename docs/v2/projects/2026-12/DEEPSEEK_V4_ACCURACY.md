@@ -1,23 +1,22 @@
 # DeepSeek-V4 accuracy evidence
 
-Current state of numerical and answer-quality evidence for DeepSeek-V4. Procedures and commands are in
-`.agents/llaminar-testing/references/accuracy-panels.md` (section "DeepSeek-V4 frozen-history paired panel").
-Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFILL.md).
+See `.agents/llaminar-testing/references/accuracy-panels.md` and [prefill arithmetic](DEEPSEEK_V4_PREFILL.md).
 
 ## Status
 
-- **Release KLD panel:** DeepSeek-V4 is not yet a model of `scripts/ci/release_accuracy_panels.py` (it needs
-  a model entry, a reference family and a native full-stage parity cell). No release certification exists.
+- **No release KLD certification.** DeepSeek-V4 is absent from `scripts/ci/release_accuracy_panels.py`.
 - **Paired frozen-history panel:** Dec 17 and 18 automatic families passed 94/94 against `14befeff9`.
   Each reproduced the control's logits with one CUDA and one hosted CPU participant, including reset.
   This is static assignment, not two CPUs plus two GPUs or dynamic migration.
-- **Dec 19 CUDA TP2:** Release core `c00ec1f2bbb3…` reproduced all 1,152 unstripped responses
-  of the selected build on uncached 32K prompts (SHA-256 `60277c52e14e…`). No regrading. Greedy,
-  thinking off, seed 42, limit 64, EOS stop. Exact answers: 469 vs vLLM 475/467/477. The paired
-  difference vs the three-pass mean was −0.347 pp; one-sided 95% lower bound −1.389 pp, above the
-  predeclared −2 pp margin (40,000 question resamples, seed 20261218). This is non-inferiority on
-  this panel, not superiority. The Dec 18 control failed the same margin (460, lower bound −2.141 pp).
-- **Mixed CUDA TP2 + two CPU shards:** a separate coordinated observer using the same Release core
+- **Dec 21 CUDA TP2:** Peer236 `80f0f899b3f2…` and TC8 `c00ec1f2bbb3…` reproduced all 1,152
+  unstripped answers (`60277c52e14e…`) without regrading. After retirement, an independent recount
+  (`6616719d0336433d`) matched all 7,905 completion IDs and finish reasons, verified every cold 32K
+  prompt echo and reconciled 2,304 chunks and 6,753 ordinary forwards per H100. Authored TP2, 1M,
+  no MTP, greedy, thinking off, seed 42, limit 64, EOS stop. Not [#84 logit equality](DEEPSEEK_V4.md).
+  Exact: 469 vs vLLM 475/467/477. Paired difference −0.347 pp; one-sided 95% lower bound −1.389 pp
+  clears −2 pp (40,000 question resamples, seed 20261218). Non-inferiority only. The Dec 18 control
+  failed (460, lower bound −2.141 pp).
+- **Mixed CUDA TP2 + two CPU shards:** a separate coordinated observer using TC8
   and static placement matched the prior mixed build on 10 short and 9 long full-vocabulary FP32 rows,
   byte-for-byte including reset. This does not transfer the TP2 answer result to mixed service.
 

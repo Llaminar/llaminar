@@ -124,6 +124,12 @@ ranking horizon was 4,096 prefill + 1,024 generated tokens, not a timing trial.
   records the config path. The saved request is not a verbatim post-load dump. Startup
   resolves the continuation name, 43 live counts and every layer's 256 tier assignments.
   The observer accepts explicit `[0]` only for a one-process discovery world.
+- **Direct comparison to #84:** The prepared rank plan, actual rank plan and loaded expert
+  tiers in all three runs match the archived authored run exactly. Configuration differences
+  are the path to the same five GGUF files, explicit one-process launch instead of discovery,
+  `Apply` instead of inferred placement, and the membership and file provenance above.
+  The archived TC2 and Peer236 observers also parsed the saved plan identically. That last
+  check tests parsing, not execution on TC2. Comparison `257f473bccf9c02d`.
 - **The #84 byte gate failed.** All three reproduced Stripe227 but changed all 1,292,800
   FP32 words against #84 across the ten rows, maximum absolute difference 5.18443. All
   winners agreed. Switching planners cannot explain this. SHA-256 prefixes: Release core

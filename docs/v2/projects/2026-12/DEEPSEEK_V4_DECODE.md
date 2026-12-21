@@ -1,7 +1,8 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 21
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
-[answer panel](DEEPSEEK_V4_ACCURACY.md) applies only to `de90071e7`.
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Peer236 (`f30e1b318`)
+matched TC8 on [all 1,152 answers](DEEPSEEK_V4_ACCURACY.md), 7,905 completion IDs
+and every finish reason. Each H100 committed 6,753 ordinary forwards.
 
 ## Fixed-row TP decode checkpoint
 
