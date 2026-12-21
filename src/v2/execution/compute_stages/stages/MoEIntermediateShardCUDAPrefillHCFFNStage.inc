@@ -92,6 +92,22 @@ namespace
     }
 } // namespace
 
+/** @brief Unified absorbed mapped outbound dispatch lanes (batch OR chained single-lane stages). */
+struct CUDAMappedAbsorbedDispatchLanes
+{
+    std::vector<MoEOverlayMappedActivationDeviceLane> lanes;
+    TensorBase *hidden = nullptr;
+    TensorBase *routing_indices = nullptr;
+    TensorBase *routing_weights = nullptr;
+    MoEOverlayRoutePlacementDeviceBinding placement{};
+    std::vector<MoEOverlayJointRouteTarget> joint_route_targets;
+    const std::int32_t *active_row_count_device = nullptr;
+    std::int32_t physical_rows = 0;
+    std::uint32_t stage_ordinal = 0u;
+    std::int32_t model_layer_index = -1;
+    std::shared_ptr<MoEOverlayActivationLaneBatchState> transaction;
+};
+
 struct CUDAPrefillHCFFNDeclaration
 {
     std::shared_ptr<Binding> binding;
@@ -109,9 +125,10 @@ struct CUDAPrefillHCFFNDeclaration
     Qwen4ExpPrimitiveStage::ResidualRead read;
     std::string terminal_name;
 
-    // Optional Apportioned TieredOverlay Region-1 fields (used when binding == nullptr):
+    // Optional TieredOverlay Region-1 fields (Apportioned OR TensorSharded RouteSlots):
     std::optional<MoEExpertComputeStage::Params> apportioned_compute;
-    std::optional<MoEOverlayActivationDispatchPackBatchStage::Params> mapped_dispatch;
+    std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
+    std::optional<CUDAMappedAbsorbedDispatchLanes> mapped_dispatch;
     std::optional<MoECanonicalRouteReduceStage::Params> peer_route_publish;
 };
 
@@ -173,7 +190,7 @@ public:
 
     ComputeStageType type() const override
     {
-        if (decl_.binding)
+        if (!isOverlayMode())
             return ComputeStageType::MOE_SHARED_EXPERT_GATE;
         if (decl_.peer_route_publish)
             return ComputeStageType::MOE_CANONICAL_ROUTE_REDUCE;
@@ -188,7 +205,9 @@ public:
     bool supportsPaddedPrefillRealLengthContract() const override { return true; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
-        return GraphLaunchPreparationPolicy::CaptureOnly;
+        return decl_.ticket_publish.has_value()
+                   ? GraphLaunchPreparationPolicy::CaptureAndReplay
+                   : GraphLaunchPreparationPolicy::CaptureOnly;
     }
     bool isCollectiveStage() const override { return decl_.mapped_dispatch.has_value(); }
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
@@ -269,6 +288,14 @@ public:
             workspace_->device() != device() || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
             isGraphCaptureActive())
             throw std::logic_error("CUDARetainedPrefillHCFFN requires valid participant, workspace, and cold stream");
+        if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+        {
+            std::string publication_error;
+            if (!decl_.ticket_publish->ticket_storage->armCapturedPublication(&publication_error))
+                throw std::runtime_error(
+                    "CUDARetainedPrefillHCFFN failed to arm captured ticket publication: " +
+                    publication_error);
+        }
         if (admission_)
         {
             validateStorage(stream);
@@ -385,12 +412,11 @@ public:
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
         bool saw_valid_gu = false;
         bool gu_all_coded = true;
+        const bool overlay_mode = isOverlayMode();
 
         if (decl_.binding)
         {
             const auto &p = decl_.binding->params;
-            inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.gate.gate_inp));
-            inv.record_prefill_demand = (p.demand == MoEGroupedPlanDemand::OrdinaryPrefill);
             for (const auto &desc : decl_.binding->descriptors)
             {
                 if (desc.gate.valid())
@@ -419,29 +445,27 @@ public:
                     }
                 }
             }
-            if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer)
+            if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer || overlay_mode)
             {
                 gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
                 dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
-                gu_all_coded = false;
+                if (has_cpu_cohort_peer || !saw_valid_gu)
+                    gu_all_coded = false;
             }
             if (!saw_valid_gu)
                 gu_all_coded = false;
             inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
-            inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
-            inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
+            if (!overlay_mode)
+            {
+                inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.gate.gate_inp));
+                inv.record_prefill_demand = (p.demand == MoEGroupedPlanDemand::OrdinaryPrefill);
+                inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
+                inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
+            }
         }
         else
         {
             const auto &c = *decl_.apportioned_compute;
-            inv.shared_gate_inp = nullptr;
-            const bool record_prefill_demand =
-                (M > 1) &&
-                (c.service_phase != MoEOverlayServicePhaseHint::GroupedVerifier) &&
-                (c.grouped_verifier_histogram_role != MoEGroupedVerifierHistogramRole::StaticNoPublication);
-            // Handled bank- & quarantine-aware inside Region-1 phasePostRouterLedgerAndMeta
-            // so Dynamic external histogram banks receive exact prefill evidence without double-counting.
-            inv.record_prefill_demand = false;
             for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
             {
                 if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
@@ -474,8 +498,25 @@ public:
                 dn_mask = (1ull << 19);
             }
             inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
+        }
+
+        if (overlay_mode)
+        {
+            inv.shared_gate_inp = nullptr;
+            // Handled bank- & quarantine-aware inside Region-1 phasePostRouterLedgerAndMeta
+            // so Dynamic external histogram banks receive exact prefill evidence without double-counting.
+            inv.record_prefill_demand = false;
             inv.routed_out = nullptr;
             inv.combined_out = nullptr;
+            const bool is_intermediate_shard_overlay = (decl_.binding != nullptr);
+            const bool record_prefill_demand = is_intermediate_shard_overlay
+                ? (M > 1 && decl_.binding->params.demand == MoEGroupedPlanDemand::OrdinaryPrefill)
+                : ((M > 1) &&
+                   (decl_.apportioned_compute->service_phase != MoEOverlayServicePhaseHint::GroupedVerifier) &&
+                   (decl_.apportioned_compute->grouped_verifier_histogram_role != MoEGroupedVerifierHistogramRole::StaticNoPublication));
+            const bool preweight_route_slots = !is_intermediate_shard_overlay &&
+                (decl_.apportioned_compute->canonical_route_arithmetic ==
+                 MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd);
 
             // Prepare optional mapped remote dispatch (CUDA:0 root) and peer sparse publish (CUDA:1 peer).
             const cuda_mapped_overlay::MappedDispatchLane *d_dispatch_lanes = nullptr;
@@ -484,17 +525,14 @@ public:
             if (decl_.mapped_dispatch)
             {
                 const auto &dp = *decl_.mapped_dispatch;
-                if (!dp.transaction)
-                    throw std::runtime_error("CUDARetainedPrefillHCFFN missing mapped dispatch transaction");
-                const auto &tx = *dp.transaction;
-                const auto &lanes = tx.lanes();
+                const auto &lanes = dp.lanes;
                 if (!lanes.empty())
                 {
-                    const std::uint32_t bank = moeOverlayActivationBufferIndex(tx.stageOrdinal());
+                    const std::uint32_t bank = moeOverlayActivationBufferIndex(dp.stage_ordinal);
                     const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
-                        moeOverlayActivationBufferVisit(tx.stageOrdinal()));
+                        moeOverlayActivationBufferVisit(dp.stage_ordinal));
                     const bool single_row_shared_fp32 =
-                        tx.physicalRows() == 1 && lanes.size() > 1u &&
+                        dp.physical_rows == 1 && lanes.size() > 1u &&
                         lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
                         moeOverlayWirePolicyUsesSharedSingleRowHidden(cudaOverlayLanePrefillWirePolicy(lanes.front())) &&
                         std::all_of(lanes.begin(), lanes.end(), [&](const auto &lane) {
@@ -508,15 +546,15 @@ public:
                     std::vector<cuda_mapped_overlay::MappedDispatchLane> host_lanes;
                     std::vector<cuda_return_fold_gate::MappedOverlayStage0Lane> host_stage0;
                     host_lanes.reserve(lanes.size());
-                    if (tx.stageOrdinal() == 0u)
+                    if (dp.stage_ordinal == 0u)
                         host_stage0.reserve(lanes.size());
 
                     for (std::size_t li = 0u; li < lanes.size(); ++li)
                     {
                         const auto &lane = lanes[li];
-                        if (tx.stageOrdinal() == 0u && !joinCUDAOverlayGrantInitialization(lane, stream))
+                        if (dp.stage_ordinal == 0u && !joinCUDAOverlayGrantInitialization(lane, stream))
                             throw std::runtime_error("CUDARetainedPrefillHCFFN failed to join grant initialization");
-                        const auto payload = lane.dispatchPayload(tx.physicalRows());
+                        const auto payload = lane.dispatchPayload(dp.physical_rows);
                         if (!payload.valid())
                             throw std::runtime_error("CUDARetainedPrefillHCFFN invalid mapped dispatch payload");
                         MoEOverlayActivationTimelinePublishDeviceBinding pub{};
@@ -525,11 +563,17 @@ public:
 
                         auto pkt = payload.packet;
                         auto layout = payload.selection.layout;
-                        bool shared_writer = tx.lanePublishesSharedDispatchPayload(li);
+                        bool shared_writer = dp.transaction
+                            ? dp.transaction->lanePublishesSharedDispatchPayload(li)
+                            : (layout == MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows &&
+                               lane.shared_dispatch_controls_device != nullptr &&
+                               lane.shared_dispatch_consumer_count > 1u && li == 0u);
                         const MoEOverlayActivationEpochControl *shared_ctrls =
                             shared_writer ? lane.shared_dispatch_controls_device : nullptr;
                         std::uint32_t shared_count = shared_writer
-                            ? static_cast<std::uint32_t>(tx.sharedDispatchPayloadLaneCount(li))
+                            ? static_cast<std::uint32_t>(dp.transaction
+                                  ? dp.transaction->sharedDispatchPayloadLaneCount(li)
+                                  : lane.shared_dispatch_consumer_count)
                             : 0u;
                         if (single_row_shared_fp32)
                         {
@@ -556,9 +600,9 @@ public:
                             .target_participant_id = lane.target_participant_id,
                             .original_invocations = lane.original_invocations,
                             .retained_stage_count = lane.retained_stage_count,
-                            .physical_rows = tx.physicalRows(),
-                            .stage_ordinal = tx.stageOrdinal(),
-                            .model_layer_index = tx.modelLayerIndex(),
+                            .physical_rows = dp.physical_rows,
+                            .stage_ordinal = dp.stage_ordinal,
+                            .model_layer_index = dp.model_layer_index,
                             .shared_row_controls = shared_ctrls,
                             .shared_row_target_count = shared_count,
                             .shared_row_writer = shared_writer,
@@ -568,7 +612,7 @@ public:
                             throw std::runtime_error("CUDARetainedPrefillHCFFN invalid mapped dispatch pack launch");
                         host_lanes.push_back({.pack = pack, .publish = pub});
 
-                        if (tx.stageOrdinal() == 0u)
+                        if (dp.stage_ordinal == 0u)
                         {
                             MoEOverlayActivationTimelineWaitDeviceBinding adm_wait{};
                             if (!bindCUDAOverlayTimelineWait(
@@ -580,7 +624,7 @@ public:
                                     .original_invocations = lane.original_invocations,
                                     .control = lane.control_device,
                                     .grant = lane.grant_device,
-                                    .physical_rows = tx.physicalRows(),
+                                    .physical_rows = dp.physical_rows,
                                     .retained_stage_count = lane.retained_stage_count,
                                 },
                                 .pack = pack,
@@ -648,6 +692,31 @@ public:
                     throw std::runtime_error("CUDARetainedPrefillHCFFN peer shared output must be device-resident");
                 peer_shared_ptr = static_cast<const float *>(decl_.shared.output->gpu_data_ptr());
             }
+            cuda_mapped_overlay::MappedTicketPublishBinding ticket_binding{};
+            if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+            {
+                const auto &tp = *decl_.ticket_publish;
+                const auto aliases = tp.ticket_storage->capturedDeviceAliases();
+                if (!aliases.valid())
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN ticket device aliases unavailable");
+                const bool allow_ticket_exact_q8 =
+                    (gu_mask != 0u && dn_mask != 0u && (tp.d_model & 31) == 0 && tp.bucket_rows > 1);
+                ticket_binding = cuda_mapped_overlay::MappedTicketPublishBinding{
+                    .logical_row_count_dst = aliases.logical_row_count,
+                    .logical_row_count_src = tp.active_row_count_device ? tp.active_row_count_device : inv.live_rows,
+                    .residency_epoch_dst = aliases.residency_epoch,
+                    .residency_epoch_src = aliases.captured_request_epoch,
+                    .routing_indices_dst = aliases.routing_indices,
+                    .routing_weights_dst = aliases.routing_weights,
+                    .hidden_rows_dst = aliases.hidden_rows,
+                    .hidden_rows_src = inv.hc_mixed_out,
+                    .hidden_wire_encoding_dst = allow_ticket_exact_q8 ? aliases.hidden_wire_encoding : nullptr,
+                    .publication_signal_dst = aliases.publication_signal,
+                    .bucket_rows = tp.bucket_rows,
+                    .top_k = tp.top_k,
+                    .d_model = tp.d_model,
+                };
+            }
             const cuda_mapped_overlay::Region1OverlayBinding ov{
                 .runtime_layer = inv.runtime_layer,
                 .direct_local_mask = nullptr,
@@ -660,21 +729,26 @@ public:
                 .live_rows_device = inv.live_rows,
                 .cta_scratch = cta_scratch_ptr,
                 .epoch_slot = epoch_slot_ptr,
+                .ticket_publish = ticket_binding,
                 .mapped_dispatch_lane_count = dispatch_lane_count,
                 .row_capacity = M,
                 .top_k = K,
                 .hidden = H,
                 .publish_runtime_route_ledger = 1u,
-                .preweight_route_slots =
-                    (c.canonical_route_arithmetic ==
-                     MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd)
-                        ? std::uint8_t{1u}
-                        : std::uint8_t{0u},
+                .preweight_route_slots = preweight_route_slots ? std::uint8_t{1u} : std::uint8_t{0u},
                 .record_prefill_demand = record_prefill_demand ? std::uint8_t{1u} : std::uint8_t{0u},
                 .skip_nonlocal_zero = (d_peer_publish != nullptr) ? std::uint8_t{1u} : std::uint8_t{0u},
                 .direct_peer_shared_down =
                     (inv.shared_intermediate > 0 && decl_.shared.output &&
                      peer_shared_ptr != nullptr && d_peer_publish != nullptr && peer_has_shared_payload)
+                        ? std::uint8_t{1u}
+                        : std::uint8_t{0u},
+                .intermediate_shard_runtime = is_intermediate_shard_overlay ? std::uint8_t{1u} : std::uint8_t{0u},
+                .prefolded_cohort_rows =
+                    (decl_.peer_route_publish &&
+                     decl_.peer_route_publish->node_local_route_ownership ==
+                         MoENodeLocalRouteOwnership::ContinuationCohort &&
+                     K > 0 && K <= 32 && inv.routing_weights_out != nullptr)
                         ? std::uint8_t{1u}
                         : std::uint8_t{0u},
             };
@@ -728,7 +802,7 @@ public:
             "graph_capture", device().toString(),
             {{"layer", std::to_string(layerIndex())},
              {"compat", admission_->shard == cuda_prefill_hc_ffn::PrefillHCFFNCodebookShard::GeneralCompat ? "1" : "0"},
-             {"overlay", decl_.apportioned_compute ? "1" : "0"},
+             {"overlay", isOverlayMode() ? "1" : "0"},
              {"grid", std::to_string(admission_->grid)}});
         return true;
     }
@@ -737,7 +811,7 @@ public:
     {
         std::uint64_t h = kFNV1a64OffsetBasis ^ 0x43484346464e3131ull;
         auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
-        if (decl_.binding)
+        if (!isOverlayMode())
         {
             mix(decl_.binding->signature);
             mix(reinterpret_cast<std::uintptr_t>(decl_.gate.combined_output));
@@ -745,13 +819,26 @@ public:
         }
         else
         {
+            if (decl_.binding)
+                mix(decl_.binding->signature);
             mix(static_cast<std::uint64_t>(layerIndex()));
             mix(static_cast<std::uint64_t>(rowsCount()));
             mix(static_cast<std::uint64_t>(modelColumns()));
             mix(static_cast<std::uint64_t>(routedIntermediate()));
+            mix(static_cast<std::uint64_t>(decl_.ticket_publish.has_value()));
             mix(static_cast<std::uint64_t>(decl_.mapped_dispatch.has_value()));
             mix(static_cast<std::uint64_t>(decl_.peer_route_publish.has_value()));
-            mix(reinterpret_cast<std::uintptr_t>(decl_.apportioned_compute->canonical_route_contributions));
+            if (decl_.peer_route_publish)
+            {
+                mix(static_cast<std::uint64_t>(
+                    decl_.peer_route_publish->node_local_route_ownership ==
+                        MoENodeLocalRouteOwnership::ContinuationCohort &&
+                    decl_.peer_route_publish->top_k > 0 && decl_.peer_route_publish->top_k <= 32));
+            }
+            mix(reinterpret_cast<std::uintptr_t>(
+                decl_.binding
+                    ? decl_.binding->params.route_partials.tensor
+                    : decl_.apportioned_compute->canonical_route_contributions));
         }
         mix(static_cast<std::uint64_t>(decl_.low_rank));
         mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
@@ -786,7 +873,7 @@ public:
         StageDumpInfo info;
         info.addScalarInt("cuda_retained_prefill_hc_ffn", 1);
         info.addScalarInt("layer", layerIndex());
-        if (decl_.binding && decl_.gate.combined_output)
+        if (!isOverlayMode() && decl_.gate.combined_output)
         {
             info.addOutput("combined_out", decl_.gate.combined_output, rowsCount(), modelColumns());
         }
@@ -806,6 +893,12 @@ private:
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
     };
 
+    bool isOverlayMode() const noexcept
+    {
+        return decl_.apportioned_compute.has_value() ||
+               (decl_.binding != nullptr && decl_.binding->local_result == LocalResult::RouteSlots);
+    }
+
     int rowsCount() const noexcept { return decl_.binding ? decl_.binding->params.rows : decl_.apportioned_compute->seq_len; }
     int modelColumns() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.modelColumns()) : decl_.apportioned_compute->d_model; }
     int routedIntermediate() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.localIntermediateColumns()) : decl_.apportioned_compute->expert_intermediate; }
@@ -818,7 +911,7 @@ private:
         const std::size_t base = cuda_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
             rowsCount(), modelColumns(), decl_.low_rank, decl_.router.num_experts,
             topKCount(), routedIntermediate(), decl_.shared.intermediate);
-        const std::size_t overlay_tail = decl_.apportioned_compute
+        const std::size_t overlay_tail = isOverlayMode()
             ? (kCUDAPrefillOverlayMaxCtas * cuda_mapped_overlay::kRegion1OverlayCtaScratchStrideBytes + 64u)
             : 0u;
         return base + overlay_tail;
@@ -906,7 +999,7 @@ private:
 
         addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
         addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
-        if (decl_.binding)
+        if (!isOverlayMode())
         {
             const auto &p = decl_.binding->params;
             addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
@@ -914,6 +1007,12 @@ private:
             addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
             addOutput(decl_.gate.combined_output, decl_.gate.combined_output_buffer_id, uM * uH);
             weights_.push_back(decl_.gate.gate_inp);
+        }
+        else if (decl_.binding)
+        {
+            const auto &p = decl_.binding->params;
+            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
+            addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
         }
         else
         {

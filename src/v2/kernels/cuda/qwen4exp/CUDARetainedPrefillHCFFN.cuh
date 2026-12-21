@@ -1239,12 +1239,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             mapped_overlay::phasePeerRouteBeginEarly(inv.overlay);
         grid_sync();
 
-        // Phase 4c: Optional runtime route ledger + fused TieredOverlay mapped remote dispatch
+        // Phase 4c: Optional runtime route ledger + fused TieredOverlay mapped remote dispatch + CPU ticket publish
         if (inv.overlay != nullptr)
         {
             const std::uint32_t dispatch_st =
                 mapped_overlay::phasePostRouterLedgerAndMeta(inv.overlay, live_rows);
-            if (inv.overlay->mapped_dispatch_lane_count > 0u)
+            const bool has_remote = (inv.overlay->mapped_dispatch_lane_count > 0u);
+            const bool has_ticket = inv.overlay->ticket_publish.valid();
+            if (has_remote)
             {
                 if (dispatch_st == 2u)
                 {
@@ -1256,8 +1258,18 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     grid_sync();
                     mapped_overlay::phaseMappedDispatchHidden(inv.overlay, live_rows, 0u);
                 }
+            }
+            if (has_ticket)
+            {
+                mapped_overlay::phaseMappedTicketPublishPayload(inv.overlay, live_rows);
+            }
+            if (has_remote || has_ticket)
+            {
                 grid_sync();
-                mapped_overlay::phaseMappedDispatchRelease(inv.overlay);
+                if (has_remote)
+                    mapped_overlay::phaseMappedDispatchRelease(inv.overlay);
+                if (has_ticket)
+                    mapped_overlay::phaseMappedTicketPublishRelease(inv.overlay);
             }
         }
 

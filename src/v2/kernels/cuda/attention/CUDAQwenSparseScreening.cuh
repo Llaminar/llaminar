@@ -170,8 +170,10 @@ __device__ __forceinline__ std::int32_t *qsaPackedQ2RowPtr(std::int32_t *selecte
  * @details Launches 1 CTA (128 threads) per admitted ranking row.
  */
 template <bool ClearMultiHist, int QueryMode = 0, bool PackQ2 = false>
-__global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
-    const __grid_constant__ QwenSparseIndexer p)
+__device__ __forceinline__ void prepareQueryQ8RowImpl(
+    const QwenSparseIndexer &p,
+    int row,
+    float sQ[4][128])
 {
     static_assert(!PackQ2 || (QueryMode == 2 && !ClearMultiHist),
                   "PackQ2 requires QueryMode == 2 and !ClearMultiHist");
@@ -179,7 +181,6 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     if (r.live_rows <= 0)
         return;
-    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
     if (row < 0 || row >= r.live_rows)
         return;
     const int blocks = (r.prefix_tokens + row + 1) / 4;
@@ -196,7 +197,6 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
     }
 
     constexpr int kWaves128 = 128 / kCudaQsaWaveSize;
-    __shared__ float sQ[4][128];
     __shared__ float sE[4][128];
     __shared__ float sHeadWave[kWaves128][4];
     __shared__ float sQL2[16];
@@ -450,6 +450,48 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
         meta->sum_q_l2 = isfinite(sum_q_l2) ? sum_q_l2 : 0.0f;
         meta->flags = (sBad != 0u || !isfinite(sum_q_l2)) ? 1u : 0u;
     }
+}
+
+template <bool ClearMultiHist, int QueryMode = 0, bool PackQ2 = false>
+__global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
+    const __grid_constant__ QwenSparseIndexer p)
+{
+    __shared__ float sQ[4][128];
+    const auto r = indexerReplay(p);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    prepareQueryQ8RowImpl<ClearMultiHist, QueryMode, PackQ2>(p, row, sQ);
+}
+
+/**
+ * @brief Fused prefill QSA pool preparation + 4-head query preparation + Q8 query quantization.
+ *
+ * Collapses `preparePools` + `prepareQueries` + `prepareQueryQ8Kernel` into ONE 128-thread
+ * cooperative-free launch per QSA layer (`-2` graph nodes × `12` QSA layers = `-24` nodes),
+ * preserving exact 0-ULP bit-for-bit parity with the unfused sequence.
+ */
+template <bool RankingOnly, int QueryMode = 2, bool PackQ2 = true>
+__global__ __launch_bounds__(128, 4) void preparePoolsAndQueriesFusedQ8Kernel(
+    const __grid_constant__ QwenSparseIndexer p,
+    ProjectionRowWork queryWork)
+{
+    __shared__ float sQ[4][128];
+    const int pool_blocks = (p.row_capacity + 6) / 4;
+    const int physical_block = int(blockIdx.x);
+    if (physical_block < pool_blocks)
+    {
+        preparePoolBlock(p, physical_block, sQ[0]);
+        return;
+    }
+    const int row = physical_block - pool_blocks;
+    if (row >= p.row_capacity)
+        return;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h)
+    {
+        prepareQueryHead<RankingOnly>(p, queryWork, row * 4 + h, sQ[0]);
+        __syncthreads();
+    }
+    prepareQueryQ8RowImpl<false, QueryMode, PackQ2>(p, row, sQ);
 }
 
 /**

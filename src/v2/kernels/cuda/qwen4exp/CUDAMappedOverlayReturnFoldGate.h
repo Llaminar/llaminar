@@ -25,6 +25,8 @@
 
 namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 {
+    inline constexpr std::uint32_t kMaxInlineCanonicalTickets = 8u;
+
     /** @brief Immutable per-lane Stage-0 rearm + admission wait + grant-acquire descriptor. */
     struct MappedOverlayStage0Lane
     {
@@ -61,7 +63,11 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         std::uint32_t return_lane_count = 0u;                  ///< Number of remote mapped return lanes (`>= 0`).
         bool retire_final_stage = false;                       ///< True on final MoE layer to publish native receipts.
 
+        MoEOverlayCanonicalRouteTicketConsumeLaunch canonical_tickets[kMaxInlineCanonicalTickets]{};
+        std::uint32_t canonical_ticket_count = 0u;             ///< Number of inline colocated CPU canonical tickets (`0..8`).
+
         bool has_route_fold = false;                           ///< Perform node-local peer consume + canonical fold.
+        bool prefolded_cohort_rows = false;                    ///< ContinuationCohort peers publish pre-weighted `[M, H]` row sums instead of `[M*K, H]` raw slots.
         MoENodeLocalRouteConsumeLaunch route_consume{};        ///< Canonical route consume descriptor (0..P peers).
 
         bool has_shared_gate = false;                          ///< Fuse SharedExpertGate + ResidualAdd into output.
@@ -78,13 +84,27 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         MoENodeLocalDensePublicationDeviceBinding dense_pub{}; ///< Root dense publication binding (incl. local-VRAM direct-P2P mailboxes).
     };
 
+    /** @brief Capture-stable 1-kernel non-root peer sparse route + shared-partial publisher. */
+    struct MappedOverlayPeerPublishInvocation
+    {
+        MoENodeLocalRoutePublishLaunch publish{};
+        const float *peer_shared_output = nullptr;
+        const float *cohort_route_weights = nullptr; ///< Optional `[row_capacity * top_k]` weights when `prefolded_cohort_rows` is true.
+        const int *live_rows = nullptr;
+        std::uint64_t *epoch_slot = nullptr;
+        int row_capacity = 0;
+        int top_k = 0;
+        int d_model = 0;
+        bool prefolded_cohort_rows = false;
+    };
+
     /**
      * @brief Capture-stable non-root peer receiver for overlapped direct-P2P combined broadcast.
      *
-     * Publishes this peer's exact `combined_output` VRAM address and capacity directly into root's
-     * VRAM mailbox via P2P, polls its own local-VRAM `done_epoch` with zero host-RAM reads on the
-     * live path, and (for FP16 transport) unpacks `[cap_elems .. cap_elems + active_elems)` in-place
-     * into `[0 .. active_elems)` with zero extra VRAM plus local zeroing of any inactive tail rows.
+     * Optionally executes the non-root peer sparse route + shared-partial publish in Phase 1
+     * (`has_peer_publish == true`) before publishing this peer's `combined_output` VRAM mailbox,
+     * polling its local-VRAM `done_epoch` with zero host-RAM reads, and unpacking/tail-zeroing
+     * `[0 .. cap_elems)` in one cooperative kernel.
      */
     struct MappedOverlayPeerReceiveCombinedInvocation
     {
@@ -94,6 +114,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         float *combined_output = nullptr;                      ///< `[row_capacity, d_model]` peer FP32 output buffer.
         bool use_fp16 = false;                                 ///< True: unpack RN FP16 from upper half; False: FP32 already written directly.
         MoENodeLocalDensePublicationDeviceBinding dense_pub{}; ///< Peer dense publication binding (incl. local-VRAM direct-P2P mailboxes).
+        bool has_peer_publish = false;                         ///< True: execute `peer_publish` before waiting for combined broadcast.
+        MappedOverlayPeerPublishInvocation peer_publish{};     ///< Optional fused peer sparse route + shared-partial publish payload.
     };
 
     /**
@@ -137,6 +159,18 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
     bool launchCUDAMappedOverlayReturnFoldGate(
         DeviceId device,
         const MappedOverlayReturnFoldGateInvocation &inv,
+        void *stream);
+
+    /** @brief Validate peer publish geometry and pre-warm cooperative occupancy cache before capture. */
+    bool prepareCUDAMappedOverlayPeerPublish(
+        DeviceId device,
+        const MappedOverlayPeerPublishInvocation &inv,
+        std::uint64_t workspace_generation);
+
+    /** @brief Launch the 1-kernel cooperative non-root peer sparse route + shared-partial publisher. */
+    bool launchCUDAMappedOverlayPeerPublish(
+        DeviceId device,
+        const MappedOverlayPeerPublishInvocation &inv,
         void *stream);
 
     /**
