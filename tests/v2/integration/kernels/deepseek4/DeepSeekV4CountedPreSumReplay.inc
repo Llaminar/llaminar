@@ -204,6 +204,12 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         binding.indexerArithmetic = source.indexerArithmetic;
         binding.queryImage = exact ? IndexQueryImage::FloatHeads : IndexQueryImage::SwizzledE4M3;
         auto bad = binding;
+        bad.indexer->stripeRank = 1;
+        EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+        bad = binding;
+        bad.attention.rankMajor = reinterpret_cast<std::int32_t *>(ixQuery.data);
+        EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+        bad = binding;
         bad.attention.stripeDegree = 2;
         EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
         bad.indexer->stripeDegree = 2;
@@ -244,10 +250,11 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
         terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
-        peer_ ? Grid::WoCut::JoinedStriped : csa ? Grid::WoCut::JoinedIndexed :
+        csa ? Grid::IndexedCohort{64, 8, 2, capacity, poolRows, slab, bool(peer_)}.cut() :
         transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::JoinedWindow,
         family, binding.queryImage);
     ASSERT_TRUE(grid.joinsIngress());
+    ASSERT_EQ(grid.exchangesShortlist(), bool(peer_));
     using Role = Grid::Role;
     grid.bind(post, stream_, generation);
     grid.bind(ingress, stream_, generation);
@@ -364,11 +371,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         if (csa)
         {
             stage(selected, std::vector<int>(selected.count, -7));
-            if (exact)
-            {
-                stage(ixQuery, std::vector<float>(ixQuery.count, -7.f));
-                stage(ixScores, std::vector<float>(ixScores.count, -13.f));
-            }
+            stage(ixQuery, std::vector<float>(ixQuery.count, -7.f));
+            if (exact) stage(ixScores, std::vector<float>(ixScores.count, -13.f));
             stage(ixPool, std::vector<std::uint8_t>(ixPool.count));
             for (auto *b : {&ixCarry, &ixCarryScores}) stage(*b, std::vector<float>(b->count));
         }
@@ -455,6 +459,18 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             }
             else if (csa)
             {
+                // Both the all-fit first chunk and the mixed second chunk
+                // leave their private all-fit query slots poisoned. Selection
+                // must still publish the same row-major IDs as the full oracle.
+                if (pass && !exact && first < 2051u)
+                {
+                    const auto query = download(ixQuery);
+                    const auto skip = std::min(count, 2051u - first);
+                    const auto end = query.begin() + std::size_t(skip) * indexHeads * indexDim;
+                    ASSERT_TRUE(std::all_of(query.begin(), end, [](float v) { return v == -7.f; }));
+                    if (skip < count)
+                        ASSERT_TRUE(std::any_of(end, end + indexHeads * indexDim, [](float v) { return v != -7.f; }));
+                }
                 // The first 511 keys are equal. Their selected subset must be
                 // a prefix, regardless of the signs of the later scores.
                 const auto ids = download(selected);

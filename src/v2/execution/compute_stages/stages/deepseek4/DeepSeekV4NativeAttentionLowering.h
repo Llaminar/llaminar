@@ -22,8 +22,6 @@ namespace llaminar2::deepseek4
         GraphNodeRef sparse, raw;
         enum class RawPublication { WithinAttention, WithinOutputProjection };
         RawPublication rawPublication = RawPublication::WithinAttention;
-        struct Stripe { ILocalTPContext *tp; int participant; IntBinding count; };
-        std::optional<Stripe> stripe = {};
         /** @brief Collective endpoint in the resident grid. The live extent is
          * derived there from the common chunk publication, not an arena mirror. */
         struct PeerStripe { ILocalTPContext *tp; int participant; };

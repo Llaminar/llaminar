@@ -272,8 +272,7 @@ struct IndexerTopKArgs
     float *scores = nullptr;                 ///< [scoreRows, poolRows] GPU scratch; on CPU an optional
                                              ///< publication (requires scoreRows >= live rows).
     std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
-    unsigned stripeDegree = 0, stripeRank = 0;
-    std::int32_t *wireRows = nullptr;
+    unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */

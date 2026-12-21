@@ -15,7 +15,7 @@
 #include "CUDADeepSeekV4SpreadGeometry.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/CountedIndexerPass.h"
-#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
+#include "kernels/deepseek4/DeepSeekV4ShortlistStripe.cuh"
 #include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
@@ -86,14 +86,6 @@ namespace
     __device__ __forceinline__ unsigned countedScoreBlocks(const CompetitiveShortlist &s, unsigned start,
         unsigned rows, CountedIndexerPass pass, unsigned resident)
     {
-        if (s.indexer.stripeDegree) {
-            const auto &i=s.indexer;
-            const auto stripe=ShortlistStripe::make(i.stripeDegree,i.stripeRank,i.extent.rows,start,rows);
-            // Even when every key fits, or the chunk is empty, the controller explicitly
-            // publishes zero before the native collective. No vacuous scoring CTAs.
-            *i.wireRows=static_cast<int>(stripe.sent);
-            return min(resident, stripedBatch(stripe, pass.rows));
-        }
         if (s.arithmetic != IndexerArithmetic::Exact)
             return min(resident, min(rows, pass.rows)); // One radix owner per live pass row.
         if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
@@ -522,7 +514,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         (p.joined && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
             a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
-    if (b.exchange.has_value() != (joinedCSA && a.stripeDegree != 0))
+    if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
+        (b.exchange && !joinedCSA))
         throw std::invalid_argument("DeepSeek-V4 peer prefix requires an explicitly striped joined CSA reader");
     p.exchange = b.exchange;
     if (b.fusedWo && (b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || (!predecode && !fusedWindow)))
@@ -627,6 +620,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     {
         const auto &i = *b.indexer;
         if (!same(i.extent) || i.positions != a.positions || !i.query || !i.weights || !i.pool || !i.scores ||
+            i.stripeDegree != a.stripeDegree || (!p.exchange && i.stripeRank) ||
             !i.selected || i.selected != a.selected || i.topK <= 0 || i.topK != a.topK || i.ratio != 4 || i.ratio != a.ratio ||
             i.poolRows <= 0 || i.scoreRows <= 0 || !i.format.valid() || i.heads <= 0)
             throw std::invalid_argument("DeepSeek-V4 native CSA requires the original bounded score window and shortlist view");
@@ -649,9 +643,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         {
             // No second admission or launch for the shortlist. The score and radix
             // phases borrow the already admitted joined window of dynamic storage.
-            if (i.format.fp8() == exact || i.format.headDim != 128 || i.heads != 64 || i.topK != 512 ||
-                i.stripeDegree != a.stripeDegree || i.wireRows ||
-                (!p.exchange && (i.stripeRank || a.rankMajor)))
+            if (i.format.fp8() == exact || i.format.headDim != 128 || i.heads != 64 || i.topK != 512)
                 throw std::invalid_argument("DeepSeek-V4 joined indexer has inconsistent score or transport operands");
             p.indexed->arithmetic = b.indexerArithmetic;
             if (const auto &exchange = p.exchange)
@@ -665,7 +657,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                     layout.bank_elements != layout.blocks * PeerPushLayout::elements_per_block ||
                     layout.participants < 2 || static_cast<unsigned>(layout.participants) != i.stripeDegree ||
                     peer.rank < 0 || peer.rank >= layout.participants || static_cast<unsigned>(peer.rank) != i.stripeRank ||
-                    i.stripeDegree > static_cast<unsigned>(m)/8u || i.scoreRows < 8 || i.poolRows <= i.topK ||
+                    i.stripeDegree > static_cast<unsigned>(m) / ShortlistStripe::group || i.scoreRows < 8 || i.poolRows <= i.topK ||
                     exchange->rankMajor != a.rankMajor || reinterpret_cast<std::uintptr_t>(a.rankMajor) != dst ||
                     src % alignof(uint4) || dst % alignof(uint4) || (src > dst ? src - dst : dst - src) < bytes)
                     throw std::invalid_argument("DeepSeek-V4 peer prefix lost its communicator or exact rank-major banks");

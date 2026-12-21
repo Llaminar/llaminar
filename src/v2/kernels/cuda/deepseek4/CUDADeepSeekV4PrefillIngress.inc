@@ -163,14 +163,12 @@ struct PrefillIngressProgram::Impl
 
 #if CUDART_VERSION >= 13000
     /** @brief Same work argument image for a stand-alone or dense TP grid selector. */
-    template<class Consumer> auto withWork(Consumer &&consume, unsigned degree=0, unsigned rank=0) const
+    template<class Consumer> auto withWork(Consumer &&consume) const
     {
         CUDACapturedKernelWork work{{.func = const_cast<void *>(native.function()), .gridDim = dim3(1),
             .blockDim = dim3(native.threads()), .sharedMemBytes = static_cast<unsigned>(native.dynamicSharedBytes())},
             CUDACapturedKernelGrid::Cooperative};
         auto args = arguments;
-        args.stripeDegree=degree;
-        args.stripeRank=rank;
         auto resident = residentGrid();
         return std::visit([&](auto operands) {
             if constexpr (std::is_same_v<decltype(operands), std::monostate>)

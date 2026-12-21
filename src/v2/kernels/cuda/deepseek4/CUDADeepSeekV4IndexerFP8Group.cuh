@@ -3,6 +3,7 @@
 #include "CUDADeepSeekV4IndexerFP8Tile.cuh"
 #include "CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4ShortlistStripe.cuh"
 
 namespace llaminar2::deepseek4::cuda::indexer_fp8
 {
@@ -69,7 +70,7 @@ __device__ __forceinline__ void scoreRowGroups(const IndexerTopKArgs &args, unsi
          r += (joined ? pre_attention::stride() : gridDim.x) * G)
     {
         const unsigned count = min(G, spanRows - r);
-        const unsigned first = args.stripeDegree ? stripe.query(base+r) : base + skipped + r; // chunk row of the group's first query
+        const unsigned first = joined && args.stripeDegree ? stripe.query(base+r) : base + skipped + r;
 #pragma unroll
         for (unsigned q = 0; q < kGroupRows; ++q)
         {

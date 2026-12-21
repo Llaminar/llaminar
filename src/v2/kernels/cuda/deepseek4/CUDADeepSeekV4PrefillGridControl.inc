@@ -352,24 +352,6 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
         ? mixIndexQueryImage(mixIndexerCaptureArithmetic(signature, indexerArithmetic()), queryImage()) : signature;
 }
 
-void DenseTPPrefillGridControl::recordStripe(void *stream) const {
-#if CUDART_VERSION >= 13000
-    const auto &p=*impl_;
-    if (!stream || p.stream!=stream || !p.attention || joinsIngress() || !p.selected || !p.attention->indexed ||
-        !p.attention->indexed->indexer.stripeDegree || p.attention->indexed->arithmetic==IndexerArithmetic::Exact)
-        throw std::invalid_argument("Striped CSA requires the sealed native sparse roster");
-    p.checkQueryEdge();
-    auto indexer=p.attention->indexed->indexer;
-    unsigned resident=p.attention->cooperative->availableProcessors();
-    void *arguments[]{&indexer,&resident};
-    auto work=denseCooperativeWork(*p.attention->cooperative,arguments);
-    const auto status=appendCUDASharedDeferredKernelChain(static_cast<cudaStream_t>(stream),p.group,1,nullptr,0,{&work,1});
-    if(status!=cudaSuccess) throw std::runtime_error(std::string("Stripe recording: ")+cudaGetErrorString(status));
-#else
-    throw std::runtime_error("Striped CSA requires CUDA 13");
-#endif
-}
-
 void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t generation) const
 {
 #if CUDART_VERSION >= 13000
@@ -466,7 +448,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = controlArgs};
         status = p.ingress->withWork([&](const CUDACapturedKernelWork &work) {
             return appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, roles + 1, {&work, 1});
-        },image.shortlist.indexer.stripeDegree,image.shortlist.indexer.stripeRank);
+        });
     }
     else if (role == Role::Attention)
     {
@@ -481,9 +463,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             .gridDim = dim3(1), .blockDim = dim3(sparseAdmission.threads()),
             .sharedMemBytes = static_cast<unsigned>(sparseAdmission.dynamicSharedBytes()), .kernelParams = workArgs},
             (fusedOperands || decoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary};
-        if (p.selected && p.attention->indexed->indexer.stripeDegree)
-            status=appendCUDASharedDeferredKernelChain(native,p.group,2,nullptr,0,{&sparse,1});
-        else if (p.selected)
+        if (p.selected)
         {
             auto shortlist = *p.attention->indexed;
             unsigned resident = p.attention->cooperative->availableProcessors();

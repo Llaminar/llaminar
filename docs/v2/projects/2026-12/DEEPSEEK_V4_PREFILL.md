@@ -159,12 +159,9 @@ probes check submission shapes; full graphs check bytes, epochs and dirty tails.
 Eight linked SM90a pre-sums: 127–128 registers/thread, ≤560,128 B text, zero
 stack/local. The peer payload uses 39 registers, the return grid 73.
 
-The historical ingress and post grids did not include all attention and projection work.
-Counting those two owners does not prove only two compute grids executed.
-A separate instrumented build **before** the Down change recorded 43 ordered pairs per GPU per chunk
-and decode step: 301 pairs on TP2, 1,978 on each mixed run (static and dynamic). These are actual
-owner grids, not graph nodes or total launches. The grouped post needs 200,704 B dynamic shared
-memory per CTA. No kernel may spill or use local memory.
+Before the Down change, instrumentation recorded 43 ordered ingress/post pairs per GPU
+per chunk and decode step: 301 on TP2, 1,978 per mixed run. These counted owners, **not**
+all compute launches. Grouped post uses 200,704 B dynamic shared per CTA.
 
 For device-local K1024 Down, the decode post stages six routes per pair of CTA barriers, retaining
 16 ordered FP32 partials per column. It skips a grid join only when there are no separate Down tiles.
@@ -172,9 +169,12 @@ The CUDA panel replay exercises top-k 2/6/7/13, including partial and repeated p
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
-CSA stripes only when all ranks read rank-major IDs. It assigns complete 64-row groups per rank. With
-peer push, the grid exchanges only 512 IDs per assigned row through retired query
-storage on the original communicator. Ranks compute the ragged suffix locally.
+Local217: joined E4M3 CSA skips index Q-B until position 2,051. Peer push exchanges
+512 IDs per assigned row through retired queries only when all ranks can read IDs
+and a complete M64 group fits per rank. The tail stays local. Without that channel,
+each rank scores its own shortlist inside the grid. No separate gather or route-ID
+counter. At 2 × 16K rows, 21 CSA layers issue 339,200 index projection tile-rows per
+rank with peer push, 645,120 without. Extra work earns no roofline credit.
 
 ## Ordered FFN HC mixer delivery
 

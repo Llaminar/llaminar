@@ -480,6 +480,33 @@ TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
     EXPECT_FALSE(Grid::allReadStripedIDs(64, 8, 0));
 }
 
+/** @test Channel availability changes ownership, never the number of compute grids.
+ * Include unequal groups, exact M64 boundaries, all-fit pools and short score slabs. */
+TEST(DeepSeekV4PrefillImages, JoinedIndexedCohortContract)
+{
+    using Grid = cuda::DenseTPPrefillGridControl;
+    using Cut = Grid::WoCut;
+    int count = 0;
+    std::array<int, 512> positions{};
+    for (int degree : {2, 3, 5, 7})
+    for (int capacity : {1, 8 * degree, 64 * degree - 1, 64 * degree, 512})
+    for (int pool : {512, 513})
+    for (int slab : {7, 8})
+    for (bool peer : {false, true})
+    for (int extra : {0, 1})
+    {
+        const int groups = 4 * degree + extra;
+        const Grid::IndexedCohort cohort{8 * groups, groups, degree, capacity, pool, slab, peer};
+        const bool exchange = peer && !extra && capacity >= 64 * degree && pool > 512 && slab >= 8;
+        ASSERT_EQ(cohort.cut(), exchange ? Cut::JoinedStriped : Cut::JoinedIndexed);
+        Grid grid(DeviceId::cuda(0), DeviceRowRange::deviceCounted(capacity, &count), positions.data(), true,
+            cohort.cut(), CountedRoutedArithmetic::GroupedBF16, IndexQueryImage::SwizzledE4M3);
+        EXPECT_EQ(grid.joinedIngress(), cuda::pre_attention::Ingress::GroupedInterior);
+        EXPECT_TRUE(grid.fusesProjection());
+        EXPECT_EQ(grid.exchangesShortlist(), exchange);
+    }
+}
+
 /** @test The exact FP32-trunk roster must never accept a grouped head, stripe or controller. */
 TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
 {
@@ -715,6 +742,27 @@ TEST(DeepSeekV4PrefillImages, LiveGroupedPostGrid)
             for (unsigned b = 0; b < blocks; ++b)
                 ASSERT_TRUE(b * 384u < vectorTasks || b < sharedTiles);
         }
+}
+
+/** @test Local M64 index projections cover only competitive rows, including a one-row tail. */
+TEST(DeepSeekV4PrefillImages, LocalIndexProjectionTiles)
+{
+    for (unsigned start : {0u, 1539u, 1986u, 2047u, 2050u, 2051u, 1048064u})
+    for (unsigned live = 0; live <= 512; ++live)
+    {
+        const auto local = ShortlistStripe::localQueries(start, live);
+        ASSERT_EQ(local.sent, 0u);
+        unsigned row = 0;
+        while (row < live && (start + row + 1) / 4 <= 512) ++row;
+        ASSERT_EQ(local.skipped, row);
+        for (unsigned tile = 0; tile < local.local; tile += 64)
+        {
+            ASSERT_EQ(local.query(tile), row);
+            row += std::min(64u, live - row);
+        }
+        ASSERT_EQ(row, live);
+        ASSERT_EQ(local.local, live - local.skipped);
+    }
 }
 
 /** @test A late partial pass must not round to zero. The four-query joined

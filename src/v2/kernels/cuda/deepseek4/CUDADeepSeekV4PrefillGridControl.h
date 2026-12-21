@@ -8,6 +8,7 @@
 #include "backends/DeviceId.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4ShortlistStripe.cuh"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,6 +47,21 @@ namespace llaminar2::deepseek4::cuda
             return degree > 0 && groups >= degree && groups % degree == 0 &&
                 heads > 0 && heads % degree == 0 && heads / degree == 32;
         }
+        /** @brief Only an in-grid peer channel can partition a joined CSA score pass.
+         * Otherwise the existing replicated operands give every participant its
+         * own local shortlist. Neither contract has a separate selector or gather.
+         * Never attach an exchange if even a full bucket cannot send one stripe. */
+        struct IndexedCohort
+        {
+            int heads, groups, degree, capacity, poolRows, scoreRows;
+            bool peerPush;
+            [[nodiscard]] constexpr WoCut cut() const noexcept
+            {
+                return peerPush && degree >= 2 && allReadStripedIDs(heads, groups, degree) &&
+                    capacity / static_cast<int>(ShortlistStripe::group) >= degree && poolRows > 512 && scoreRows >= 8
+                    ? WoCut::JoinedStriped : WoCut::JoinedIndexed;
+            }
+        };
         /** @return True only for an explicit equal-prefix collective in the pre-sum grid. */
         [[nodiscard]] bool exchangesShortlist() const noexcept;
         /** @return Whether the entire local counted prefix and projection share one work handle. */
@@ -77,7 +93,6 @@ namespace llaminar2::deepseek4::cuda
         void retire(Role) noexcept;
         /** @return Stable native topology and role, without hashing mutable bindings or live state. */
         [[nodiscard]] std::uint64_t captureSignature(Role) const noexcept;
-        void recordStripe(void *stream) const;
         void record(Role, void *stream, std::uint64_t generation) const;
 
     private:

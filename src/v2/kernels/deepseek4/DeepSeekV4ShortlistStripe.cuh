@@ -16,13 +16,20 @@ struct ShortlistStripe {
     static constexpr unsigned threshold = (512u+1u)*4u-1u;
     unsigned degree, rank, stride, skipped, sent, local;
 
+    /** @brief The E4M3 index projection is dead until the first competitive row.
+     * Local selection keeps its original row coordinates and publishes identity
+     * IDs for the skipped prefix. No peer bank or transport epoch is needed. */
+    DSV4_STRIPE_HD static ShortlistStripe localQueries(unsigned start, unsigned live) {
+        const unsigned identity = start >= threshold ? 0u : threshold-start;
+        const unsigned skip = live < identity ? live : identity;
+        return {0,0,0,skip,0,live-skip};
+    }
     /** The caller admits capacity >= degree*group and a canonical, contiguous live history. */
     DSV4_STRIPE_HD static ShortlistStripe make(unsigned p, unsigned who, unsigned capacity,
                                             unsigned start, unsigned live) {
-        const unsigned identity = start >= threshold ? 0u : threshold-start;
-        const unsigned skip = live < identity ? live : identity;
-        const unsigned per = ((live-skip)/(group*p))*group;
-        return {p,who,capacity/p,skip,per,per + (live-skip-per*p)};
+        const auto queries = localQueries(start,live);
+        const unsigned per = (queries.local/(group*p))*group;
+        return {p,who,capacity/p,queries.skipped,per,per + (queries.local-per*p)};
     }
     /** Local packed row -> original chunk row, including the replicated last stripe. */
     DSV4_STRIPE_HD unsigned query(unsigned i) const {

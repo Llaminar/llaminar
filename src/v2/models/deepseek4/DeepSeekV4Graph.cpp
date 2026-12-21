@@ -1291,14 +1291,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         });
         return formats;
     };
-    // Striping is a property of the original TP cohort and score slab, not
-    // a local launch decision. Full stripes use the declared communicator;
-    // smaller chunks can still have a replicated competitive suffix.
     const bool interiorWo = splitWo && !standaloneFrontier;
-    const bool striped = interiorWo && policy.ratio == 4 &&
-        GridControl::allReadStripedIDs(m.heads(), m.outputGroups(), core_.config().tp_ctx->degree()) &&
-        rows / 8 >= core_.config().tp_ctx->degree() &&
-        layout.indexer.fp8() && layout.csaPoolRows > 512 && layout.indexerScoreRows >= 8;
     if (tp && prefill_rows)
     {
         const auto family = countedRoutedArithmetic();
@@ -1332,9 +1325,14 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 return policy.ratio ? Cut::JoinedInteriorDecoded : Cut::JoinedWindow;
             }
             if (!interiorWo) return Cut::ProjectionNode;
-            if (indexed && !striped) return Cut::JoinedIndexed;
-            if (indexed && static_cast<ILocalTPContext *>(core_.config().tp_ctx)->hasRankOrderedPeerPush())
-                return Cut::JoinedStriped;
+            if (indexed)
+            {
+                // The channel belongs to the whole communicator. A failed
+                // peer binding later must never change ownership or topology.
+                const auto *tpContext = static_cast<ILocalTPContext *>(core_.config().tp_ctx);
+                return GridControl::IndexedCohort{m.heads(), m.outputGroups(), tpContext->degree(), rows,
+                    layout.csaPoolRows, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
+            }
             return sparse == deepseek4::SparseQueryImage::TransposedBF16 ? Cut::FusedTransposed : Cut::FusedSparse;
         }();
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
@@ -1562,10 +1560,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             decode_row ? deepseek4::AttentionIngressRows{*decode_row} : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
              (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
-                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention,
-             striped && shortlist && prefill_rows->denseGrid->sparseImage() == deepseek4::SparseQueryImage::TransposedBF16
-               ? std::optional{deepseek4::NativeAttentionRegion::Stripe{static_cast<ILocalTPContext *>(core_.config().tp_ctx),
-                     static_cast<int>(core_.config().local_rank), i32(BufferId::DSV4_ROUTE_IDS)}} : std::nullopt},
+                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention},
             fusedWo ? &tpProjection.value() : nullptr).name();
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
@@ -1737,7 +1732,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 peer.emplace(Region::PeerStripe{static_cast<ILocalTPContext *>(cfg.tp_ctx), static_cast<int>(cfg.local_rank)});
             recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*prefill},
                 {index, composer.ref(recorded.attention_node), raw,
-                    Region::RawPublication::WithinOutputProjection, std::nullopt, peer},
+                    Region::RawPublication::WithinOutputProjection, peer},
                 &output, composer.ref(recorded.q_norm_rope_node)).name();
         }
         if (decode)

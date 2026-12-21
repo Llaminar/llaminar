@@ -846,12 +846,21 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             // TMA supports arbitrary row origins; grouping begins at the first competitive row,
             // not the beginning of a padded chunk. The replicated suffix ends at the live row.
             static_assert(M==ShortlistStripe::group);
-            const auto stripe=a.stripeDegree ? ShortlistStripe::make(a.stripeDegree,a.stripeRank,a.rows.physicalRows(),
-                static_cast<unsigned>(a.queryFinish.positions[0]),rows) : ShortlistStripe{};
-            const unsigned tasks=ingressUnits(a.stripeDegree?stripe.local:rows,M)*panels;
+            // Only a joined scorer can prove that no external consumer
+            // will read the all-fit prefix of this private query image.
+            const auto stripe = [&] {
+                if constexpr (Region == IngressRegion::JoinedIndexed)
+                {
+                    const unsigned start = a.queryFinish.positions[0];
+                    return a.stripeDegree ? ShortlistStripe::make(a.stripeDegree, a.stripeRank,
+                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows);
+                }
+                else return ShortlistStripe{0, 0, 0, 0, 0, rows};
+            }();
+            const unsigned tasks = ingressUnits(stripe.local, M) * panels;
             for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x) {
                 const unsigned row=task / panels * M;
-                query8::indexTile(a, maps, rows, a.stripeDegree?stripe.query(row):row, task % panels * 256u, alignedStorage, ready);
+                query8::indexTile(a, maps, rows, stripe.query(row), task % panels * 256u, alignedStorage, ready);
             }
         }
         query8::close(ready);

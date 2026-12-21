@@ -17,8 +17,8 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
-General216: [fixed TP decode](DEEPSEEK_V4_DECODE.md#fixed-row-tp-decode-checkpoint).
-**Offline only**: Release core `81d79de70335b005`, CUDA audit `6c0cb4edcec0e5c1`
+Local217: [joined CSA](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+**Offline only**: Release core `6e305ba705ff59c8`, CUDA audit `4bb7a59b5a79632f`
 (SHA-256 prefixes). 34/34 host checks and five build-policy checks passed.
 19 CUDA replays listed, not run. No new timing or measured grid counts.
 
@@ -207,9 +207,9 @@ terms, padded rows, re-reads or inactive routes.
 - Selection is competitive from position 2,051. Charge the index query and its weight
   projection only for competitive rows, and score each visible key against 64 × 128
   channels. Across TP2 there are 645,057 distinct competitive queries and 2,807,368,704
-  query/key pairs. Split useful work equally. The actual 64-row stripe map duplicates
-  125 tail rows in the first chunk; 20 layers exchange IDs, layer 42 stays local. Neither
-  redundant score work nor duplicated projection results raise the useful-work target.
+  query/key pairs. Split useful work equally. With peer push the M64 stripe map duplicates
+  125 tail rows in chunk one; 20 layers exchange IDs, layer 42 stays local. Without it,
+  both ranks score every query. Neither duplication raises the useful-work target.
 
 | Per rank, TFLOP | BF16 | E4M3 |
 |---|---:|---:|
