@@ -6,14 +6,38 @@ targets are independent. For each phase divide the useful resource time by the m
 exclusive Release wall time. Neither phase is at 90%. The tensor and HBM rates behind
 these bounds are burst rates; see [held for 15–30 s](#the-same-resources-held-for-1530-s).
 
-| Phase | Useful time | 90% requires | Merge186 | Fraction |
+| Phase | Useful time | 90% requires | Last timed: Join188 | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,990.047 ms | 21.80% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.64184 ms/step | 23.28% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,997.342 ms | 21.72% |
+| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.69516 ms/step | 23.17% |
 
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
+
+## Joined prefill: coverage versus speed
+
+Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
+same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
+**regressed 0.52%**. The listener also changed. Across all six SM90a images, 9,976
+normalized symbol groups matched in text, relocations and resources. The six changed
+and two new groups were prefill entries. This does not isolate a cause.
+
+`408520c36` (Window191) adds both window layers. **Not timed**: mixed checks
+finished after the timing launch cutoff. All 25 host checks and six guarded CUDA
+replays passed, including separate arithmetic and grid checks for both readers.
+
+- TP2: 16 captures, 316 → 296 → 294 compute nodes from Merge186 through Join188
+  to Window191. Decode WHILE stayed at 188 transaction nodes. All 104 FP32 vocabulary
+  rows including resets matched TC8. Admission stayed at 98,804,104,720 B/card.
+- Mixed: no grouped join. All 38 static observer rows including resets matched TC8.
+  Dynamic 32K → 307 twice retired 97 promotions and 97 demotions in 16 waves
+  (1,164 pieces, 2,593,652,736 B). Max native nodes stayed at 1,010 / 536.
+  Not proof of profitability or actual per-layer execution counts.
+
+SHA-256 prefixes: core `55a31c6f5fb810c9`, layout `593d2d80f2194447`, replays
+`518d68e42c034c06`, TP2 `aa5651a304b35902`, mixed history `d96c1790bc95926a`,
+observer `39fcd51598a06ce4`.
 
 ## Graph integration check
 
@@ -24,17 +48,10 @@ uses the same model roots. Only exact HC controls bypass packing: treating every
 `hc_attn_*` and `hc_ffn_*` as a control lost 86 learned GEMMs and failed admission.
 The corrected Release loaded 555 GEMM weights and 687 direct bindings per card.
 
-- 25 device-free checks and four guarded Hopper replays passed. The joined-grid replay
-  checks launch control, not joined attention arithmetic. Across the two Release cores,
-  300 selected SM90a text sections matched, including relocation targets and resources
-  after normalizing TU names. The complete cubin containers differ.
-- 2×CUDA: all 104 FP32 vocabulary rows including resets matched TC8 byte-for-byte.
-  Prefill reported 316 compute nodes and the decode WHILE transaction 188 nodes.
-- 2×CUDA + 2×CPU, 192/64 expert placement, 33,024 context: 38 static observer rows
-  including resets matched TC8 exactly. Dynamic placement reproduced 32K → 307 twice,
-  retiring 101 promotions and 101 demotions in 17 waves (1,212 physical pieces,
-  2,700,607,488 bytes). Largest retained parents: 1,010 prefill / 536 decode native
-  nodes. These are graph counts, not execution counts or proof of net migration savings.
+Pairs1601 → Merge186 preserved 300 selected SM90a sections, passed 25 host and
+four Hopper checks, and matched 104 TP2 and 38 mixed TC8 vocabulary rows. The
+mixed lane uses 192/64 placement at 33,024 context. Dynamic movement retired
+202 moves in 17 waves (2,700,607,488 B); policy decisions vary by run.
 
 Release core `1d1c71db5294ab48`, section comparison `3dddcb2efd2c00c6`, TP2 proof
 `4741ff7df1afffd4`, mixed history `4650ad301f284dec`, mixed observer `4d97de3c95520a4f`.
@@ -42,7 +59,7 @@ Release core `1d1c71db5294ab48`, section comparison `3dddcb2efd2c00c6`, TP2 proo
 ## Why the gap is large
 
 The ratios measure useful work per elapsed second, **not GPU busy time**. The build
-must remove 1,508.0 ms of prefill and 7.889 ms per ordinary forward to reach 90%.
+must remove 1,515.3 ms of prefill and 7.942 ms per ordinary forward to reach 90% vs Join188.
 The matrix reference uses large regular products. Selection, uneven expert batches,
 packing, deterministic folds and grid joins consume time without adding useful FLOPs.
 The decode reference assumes one streaming read per useful operand. Reading a mirrored
@@ -161,10 +178,10 @@ power setting touched) shows that the tensor and HBM figures are burst rates:
 The first tensor batches reproduce the burst figures (796 and 1,575 TFLOP/s). With the
 same useful work divided by the rates a run of that length can hold, the bounds become:
 
-| Phase | Useful time | 90% requires | Merge186 fraction |
+| Phase | Useful time | 90% requires | Join188 fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.36% |
-| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.39% |
+| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.26% |
+| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.26% |
 
 The headline table keeps the burst-rate bounds, which are the stricter target; the
 correction would raise both fractions, so it is shown separately and changes no claim.

@@ -64,7 +64,7 @@ Hosted and mapped ticket paths are unchanged.
 
 UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
 blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
-`ABBABAAB` (A = Pairs1601, B = Merge186). Each served three 32K prompts. Requests
+`ABBABAAB` (A = Merge186, B = Join188). Each served three 32K prompts. Requests
 1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
 matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
 
@@ -72,18 +72,24 @@ Per server subtract median two-ID decode time (requests 12 and 15) from median
 130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
 Report medians across four servers per arm. No profiling or device timestamps.
 
-| Metric | Pairs1601 | Merge186 |
+| Metric | Merge186 | Join188 (HCA join) |
 |---|---:|---:|
-| Sustained ms/token | 10.642194 | 10.641841 |
-| Ordinary forwards/s | 93.97 | 93.97 |
-| Useful bound / sustained | 23.28% | 23.28% |
-| Cold prefill, short / trail (s) | 1.9961 / 2.0028 | 1.9900 / 1.9956 |
-| HTTP TTFT, short / trail (s) | 2.0897 / 3.4059 | 2.0815 / 3.3981 |
+| Sustained ms/token | 10.640164 | 10.695163 |
+| Ordinary forwards/s | 93.98 | 93.50 |
+| Useful bound / sustained | 23.29% | 23.17% |
+| Cold prefill, short / trail / narrative (s) | 2.0042 / 2.0001 / 2.0138 | 1.9973 / 1.9996 / 2.0109 |
+| HTTP TTFT, same order (s) | 2.0965 / 3.4022 / 4.7913 | 2.0899 / 3.4088 / 4.7995 |
 
-The graph merge preserved performance: paired decode differences ranged from
-−0.0057 to +0.0052 ms/token. Neither the 6 ms prefill difference nor the decode
-median establishes a speedup. In the previous TC8 vs Pairs1601 trial, sustained
-latency fell 46.21% (19.784484 → 10.642493 ms/token).
+**Decode regressed 0.52%.** All four pairs slowed (+0.0521, +0.0600, +0.0509,
++0.0455 ms/token). Across 806 forwards per server, paired median decode rose
+40.22 ms. CUDA:0 terminal-event wait rose 41.26 ms; time outside fell 0.72 ms
+(separate medians). Wait includes outstanding GPU work, not just D2H. The listener
+also changed, but host handling does not explain the extra wait. The three pre-sum
+entries moved 7,040 bytes in the cubin without instruction changes. File offsets
+are not loaded addresses. Cause unresolved; Window191 has not been timed.
+
+Earlier: TC8 → Pairs1601 19.7845 → 10.6425 ms/token; Pairs1601 → Merge186
+10.6422 → 10.6418.
 Non-streaming HTTP first observes a token after the device returns the
 batch. Admission stayed at 98,804,104,720 bytes/card. This tests 32K at 1M capacity,
 not full-context performance. See [request 18 vs vLLM](DEEPSEEK_V4_ROOFLINE.md).
@@ -196,4 +202,4 @@ stalls or application HBM traffic. Those require a separately qualified profilin
 Evidence identifiers (SHA-256 prefixes): TC8 attribution `72db5416293365de`, layer ledger
 `376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Pairs1601
 exclusive results `39ebeeaec4ca1ccd`, driver windows `20c9ef31de2ae793`.
-Merge186 comparison `1da581631e11df36`, driver windows `a0806f5744b561b1`.
+Merge186 comparison `1da581631e11df36`, Join188 `8803756bcc933a09`, waits `94e66361bbdc6c3e`.

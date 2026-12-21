@@ -6,9 +6,8 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Merge186 reached 21.80% (1,990.047 ms) vs 1,996.060 ms before the graph merge.
-Both use paired shared Down stores. Counted prefill still runs separate ingress,
-shortlist and attention kernels.
+at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 extends the
+join to the two window layers. It has numerical and launch checks, not matched timing.
 
 ## Historical vLLM comparison
 
@@ -47,35 +46,12 @@ That gate scored 469 exact answers vs vLLM 475/467/477, difference −0.347 perc
 one-sided 95% lower bound −1.389 above the −2.0 margin. This establishes non-inferiority within the
 specified margin, not superiority. Neither the speed nor the answer result covers mixed CPU/GPU service.
 
-### Dec 18: E4M3 indexer keys and queries
+### Dec 17–18: failed answer gates
 
-Release core `640b3ba6f0c0…`, same deployment and A/X/A protocol as Dec 17 below. All 32 CUDA replays
-and 94 paired numerical checks passed. **All three answer gates failed.** Cold median 3.897 s; TTFT
-4.036 s, decode 0.113 s. Full 32K restore and a 22-token extension reproduced cold completion IDs.
-
-### Dec 17: automatic Hopper TP arithmetic
-
-Release core `1bd314fd3ecd…`, two H100 NVLs, `UD-Q8_K_XL`, tensor-sharded NCCL TP2, FP32 reductions,
-MTP off, 1,048,576 context, both row limits 12,288. Fresh servers, same 32,768 prompt IDs and six
-output IDs, tiered cache enabled with zero restored tokens. Each rank replayed 12,288 + 12,288 + 8,192
-live rows, with one terminal D2H. Exclusive GPU brackets (seconds); A is `14befeff9` with the historical
-single-term mixer, twice-rounded indexer, shared FP8 and grouped BF16. X uses no arithmetic overrides.
-
-| A | X | A |
-|---:|---:|---:|
-| 4.011002 | 3.914114 | 4.014927 |
-| 4.011669 | 3.912725 | 4.017774 |
-| 4.006031 | 3.905369 | 4.003509 |
-
-**Median engine prefill 3.913 s**; median savings 2.45% vs the faster control per bracket. Median TTFT
-4.053 s and decode 0.115 s (A: 4.154 s and 0.116 s). Spare admission margin 1.32 GB/card. The separate
-4,096-row screen took 4.262 s. These results concern one cold prompt, not sustained traffic. All 32
-focused CUDA replays passed. **Both blinded answer thresholds failed.** Sequential 32K answer runs
-had 4.104 and 4.145 s median prefill. Power-cap flags were common; no thermal slowdown flag was seen.
-
-Separate CUDA:0 event totals (ms): post 1,782, attention + Wo 1,054, GEMM 719, sums 248, other 5.
-Both engines store MXFP4 routed weights; activation widths differ (BF16 vs Humming FP8), as does
-Down output storage (FP32 vs BF16). This does not imply twice the total traffic.
+At 12,288 rows, the original automatic Hopper TP2 arithmetic (`1bd314fd3ecd…`) took
+3.913 s cold and 4.053 s TTFT. The E4M3 indexer (`640b3ba6f0c0…`) took 3.897 s and
+4.036 s. Both passed 32 CUDA replays; the latter also passed 94 paired checks.
+**Neither passed the blinded answer gates.** Small replays cannot transfer answer quality.
 
 ### Earlier controls
 
@@ -159,6 +135,21 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
+On eligible grouped Hopper shards, `countedUnindexedPreAttention` absorbs ingress after
+binding the previous FFN publication. The two window layers keep the FP32 query, split
+it into three BF16 terms and reuse each A fragment across two N8 tiles in the same
+K16/term order. Twenty exhaustive HCA layers use a transposed BF16 query and decoded
+KV. Both readers reuse the retired ingress slab, retire raw KV and run both Wo stages
+before the original TP sum. No new arena buffers. The selector submits no compute for
+zero rows. Even one row has 98,304 live mixer `float4` loads, more than the 264 × 256
+resident threads on H100. The two entries use 110 KiB dynamic shared memory per CTA,
+128 registers per thread, zero stack/local, and 456,320 / 492,928 B of text.
+
+`CountedWindowReplay` and `CountedHCAReplay` compare separate arithmetic against two
+joined passes over 256, 127, 0, 1, 129, 63 and 256 rows. They check Wo partials, raw
+ring, compressor and HC state. Post consumes an independent reduced input, not a real
+collective. A second capture substitutes probes to check submitted grids only.
+
 The historical ingress and post grids did not include all attention and projection work.
 Counting those two owners does not prove only two compute grids executed.
 A separate instrumented build **before** the Down change recorded 43 ordered pairs per GPU per chunk
@@ -208,6 +199,6 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- Measure compute, HBM and communication ceilings for both phases. vLLM timing is not a hardware roofline.
+- Join the indexed, terminal and mapped regions; verify actual execution and remeasure both phases.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).
