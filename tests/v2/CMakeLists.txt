@@ -21286,7 +21286,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/V2HttpServiceThreadAffinityTests.cmake)
 # worker and add the HTTP library's idle timeout to another client's TTFT.
 add_v2_test(V2_Integration_HTTPSerializedConnectionLifetime
     COMMAND $<TARGET_FILE:v2_test_server_mode>
-        --gtest_filter=Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterOrdinaryResponse:Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterStreamingResponse:Test__ServerMode.SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread
+        --gtest_filter=Test__ServerMode.StreamingConnectionDisablesNagle:Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterOrdinaryResponse:Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterStreamingResponse:Test__ServerMode.SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;SSE;Threading;Regression"
     MPI_PROCS 1
     NO_MODELS
