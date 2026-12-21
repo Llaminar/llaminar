@@ -23,13 +23,15 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     const int heads = groups * 8, fullK = groups * columns;
     constexpr PackedKVEntryFormat format{dim, 64};
     const bool exact = usesExactTrunk(scenario);
+    const bool general = usesGeneralIngress(scenario);
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     using Contract = backend::pre_attention::Ingress;
     const bool terminal = groupedTerminal(scenario);
     const bool fp32Sum = exact || terminal;
     const bool csa = scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::JoinedCSA ||
-        scenario == GroupedReplay::InteriorCSA || scenario == GroupedReplay::ExactCSA;
+        scenario == GroupedReplay::InteriorCSA || scenario == GroupedReplay::ExactCSA || scenario == GroupedReplay::GeneralCSA;
     const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA ||
+        scenario == GroupedReplay::GeneralHCA ||
         scenario == GroupedReplay::TerminalHCA || scenario == GroupedReplay::InteriorHCA;
     const bool transposed = hasPool && !fp32Sum && heads == 32;
     const int ratio = csa ? 4 : 128, poolRows = csa ? 768 : 8, wide = csa ? 2 * dim : dim;
@@ -115,6 +117,29 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         .rawKV = matrix(kvWeight, dim, hidden, rawKV),
         .rawFinish = {extent, 1, dim, true, 1e-6f, kvGain.data, rope, false, ActivationQuant::FP8NopeBF16Rope,
             positions.data, rawKV.data}};
+    // Retain original sources and descriptors across both graph lifetimes.
+    // The window packs HC, HCA borrows IQ tables for Q-A, and CSA reads
+    // FP16 raw KV among otherwise BF16 normalized projections.
+    std::unique_ptr<ll::TensorBase> nativeSource;
+    std::optional<ll::test::GpuPreparedGemm> nativeWeight;
+    if (general && !csa)
+    {
+        const auto &codebook = ll::test::quantizedVerifierFormat(hasPool ? "IQ2_XS" : "Q4_K");
+        auto &target = hasPool ? ops.queryA : ops.mixes;
+        nativeSource = ll::test::q8_all_formats::source(codebook, target.columns, hasPool ? hidden : copies * hidden);
+        nativeWeight.emplace(ll::test::makeGpuPreparedGemm(nativeSource.get(), device, "dsv4.general.presum." + std::string(codebook.label)));
+        ll::DeviceNativeQuantisedMatrixDesc desc{};
+        ASSERT_TRUE(nativeWeight->kernel->inspectPreparedNativeQuantisedMatrixDesc(desc));
+        ASSERT_EQ(desc.codebook_id, codebook.device_execution_codebook_id);
+        target.weights = ll::cuda::NativeDecodeProjection{desc};
+    }
+    if (general && csa)
+    {
+        std::vector<std::uint16_t> fp16(kvWeight.count);
+        for (auto &x : fp16) x = static_cast<std::uint16_t>((rng() & 0x8000u) | 0x2400u);
+        stage(kvWeight, fp16);
+        ops.rawKV.weights = Projection{Projection::Encoding::FP16, kvWeight.data, dim, hidden};
+    }
     backend::PrefillIngressBinding source{.rows = rows, .operators = ops,
         .queryArithmetic = PrefillQueryArithmetic::CountedDenseTensorParallel, .fusedSparseQuery = transposed, .bf16Trunk = !exact,
         .splitPlanes = {ingressBank.data, ingressBank.count}};
@@ -194,7 +219,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             hasPool ? pool.data : nullptr, csa ? selected.data : nullptr, sinks.data, attention.data},
         .raw = raw, .phase = backend::NativeAttentionPhase::CountedTensorParallelPrefill, .fusedWo = cut,
         .sparseImage = transposed ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads,
-        .joinedIngress = exact ? Contract::Exact : terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
+        .joinedIngress = general ? Contract::HopperGeneral : exact ? Contract::Exact :
+            terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
     if (hasPool) binding.decoded = backend::NativeDecodedKVBinding{decoded.data, decodedLayout};
     if (csa)
     {
@@ -247,6 +273,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     }
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
     Grid grid(device, rows, positions.data, csa,
+        general ? Grid::WoCut::JoinedHopperGeneral :
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
         terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
@@ -522,8 +549,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     ASSERT_TRUE(witness.endCapture());
     DeviceBuffer<unsigned> submitted(12);
     ASSERT_NO_FATAL_FAILURE(backend::test_detail::installPreSumWitness(witness.graph(), submitted.data,
-        exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
-        csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention",
+        general ? "selectJoinedGeneralPrefillLayer" : exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
+        general ? "countedGeneralPreAttention" : csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention",
         [exact](std::string_view name) {
             return exact ? (name.contains("nativePrefillPairedSharedPostAttentionKernel") ||
                 name.contains("nativePrefillInlinePostAttentionKernel")) : name.contains("groupedBF16SharedFP8Post");
@@ -539,7 +566,10 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         ASSERT_TRUE(witness.launch());
         CUDA_OK(cudaStreamSynchronize(stream_));
         const auto actual = download(submitted);
-        EXPECT_EQ(actual[0], count ? resident : 0u);
+        // Original HC K16384 packs 64 eight-warp CTAs per row. The
+        // HCA/CSA cases retain all 24 FP32 mixer weight rows instead.
+        const auto generalBlocks = std::min(resident / 2, hasPool ? 384u : unsigned(count) * 64u);
+        EXPECT_EQ(actual[0], count ? (general ? generalBlocks : resident) : 0u);
         EXPECT_EQ(actual[3], count ? 256u : 0u);
         // Six unweighted H4096 slots per row dominate the exact mapped
         // member (96 CTAs/row vs 64 per M32 panel for its shared Down).

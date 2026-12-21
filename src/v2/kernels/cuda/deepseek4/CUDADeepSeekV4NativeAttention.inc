@@ -520,7 +520,12 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || b.indexerArithmetic != IndexerArithmetic::Exact ||
         b.queryImage != IndexQueryImage::FloatHeads)))
         throw std::invalid_argument("DeepSeek-V4 original counted pre-sum requires a portable TP projection and compact keys");
-    const bool exact = p.joined == pre_attention::Ingress::Exact;
+    const bool general = p.joined == pre_attention::Ingress::HopperGeneral;
+    const bool exact = general || p.joined == pre_attention::Ingress::Exact;
+    // The device-linked projection loop has a single resident CTA, as in
+    // standalone general ingress. The hot BF16 images retain their two-CTA gate.
+    const auto joinedBytes = general ? pre_attention::kGeneralDynamicBytes : pre_attention::kDynamicBytes;
+    const auto minimumBlocks = general ? 1u : backend::kHopperCountedSparseMinBlocksPerSM;
     const bool packedSum = p.joined == pre_attention::Ingress::GroupedInterior;
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     const bool decoded = !transposed && b.fusedWo && predecode && a.format.headDim == 512 &&
@@ -585,8 +590,9 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 if (transposed) p.rows.groups = 1u; // One CTA owns all heads of a live query.
                 if (p.joined)
                 {
-                    entry = pre_attention::prepareJoined(a.access, b.sparseImage, family);
-                    shared = pre_attention::kDynamicBytes;
+                    entry = general ? pre_attention::prepareGeneralJoined(a.access) :
+                        pre_attention::prepareJoined(a.access, b.sparseImage, family);
+                    shared = joinedBytes;
                 }
                 else
                 {
@@ -600,7 +606,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             }
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
                 shared, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
-            if (p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
+            if (p.countedSparse->resources().blocks_per_processor < minimumBlocks)
                 throw std::invalid_argument("DeepSeek-V4 decoded KV sparse kernel fell below its required loaded residency");
             p.rows.decodedRatio = static_cast<unsigned>(a.ratio);
             p.rows.decodedResident = p.countedSparse->maximumGrid();
@@ -619,12 +625,13 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
-            const auto *entry = p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, family)
+            const auto *entry = general ? pre_attention::prepareGeneralJoined(a.access) :
+                p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, family)
                                          : split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window);
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
-                p.joined ? pre_attention::kDynamicBytes : split_output::kFusedWoDynamicShared,
+                p.joined ? joinedBytes : split_output::kFusedWoDynamicShared,
                 generation, NativeResidentLaunchPolicy::Cooperative, reserve));
-            if (p.joined && p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
+            if (p.joined && p.countedSparse->resources().blocks_per_processor < minimumBlocks)
                 throw std::invalid_argument("DeepSeek-V4 joined window fell below its required loaded residency");
             p.rows.windowResident = p.countedSparse->maximumGrid();
             p.fusedWo.emplace(Impl::FusedWo{{a,{.window={}},out,f.stripeLayout,f.stripeActivation,p.rows.windowResident},

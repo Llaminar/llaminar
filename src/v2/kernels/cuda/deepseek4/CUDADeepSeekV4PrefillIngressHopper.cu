@@ -163,36 +163,7 @@ const void *hopperIngressEntry(const PrefillIngressArgs &args)
 }
 } // namespace llaminar2::deepseek4::cuda::ingress
 
-#include "CUDADeepSeekV4CountedPreAttention.h"
-#include "CUDADeepSeekV4PrefillOutputSplit.h"
-#include "CUDADeepSeekV4RawRingPack.cuh"
-#include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
-#include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
-#include "execution/local_execution/graph/GraphCaptureGuard.h"
-
-#include <cooperative_groups.h>
-#include <cuda_runtime.h>
-#include <cute/tensor.hpp>
-#include <cute/atom/mma_traits_sm90_gmma.hpp>
-#include <cute/arch/copy_sm90_tma.hpp>
-#include <limits>
-#include <stdexcept>
-#include <string>
-
-#define DSV4_BACKEND_NAMESPACE cuda_detail
-#define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
-namespace llaminar2::deepseek4::cuda_detail
-{
-#include "kernels/deepseek4/DeepSeekV4IndexerIMMADevice.inc"
-#include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
-#include "CUDADeepSeekV4TransposedSparse.inc"
-}
-#undef DSV4_SHFL_XOR
-#undef DSV4_BACKEND_NAMESPACE
-#include "CUDADeepSeekV4FusedWoDevice.cuh"
-
-#include "CUDADeepSeekV4JoinedIndexer.cuh"
+#include "CUDADeepSeekV4JoinedSparse.cuh"
 #include "kernels/cuda/ops/CUDAPeerPushPrefixInline.cuh"
 #include "kernels/deepseek4/DeepSeekV4StripedPass.h"
 #include "CUDADeepSeekV4IndexerFP8Group.cuh"

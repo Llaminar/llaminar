@@ -38,6 +38,7 @@ namespace llaminar2::deepseek4::cuda
             JoinedTerminalWindow, ///< Grouped residual with window attention and an FP32 partial.
             JoinedInteriorDecoded, ///< Grouped K16 attention with an interior packed BF16 partial.
             JoinedOriginal, ///< Portable original dense waves, compact keys and FP32 Wo partial.
+            JoinedHopperGeneral, ///< Device-linked native projection waves, exact selection and split BF16 Wo.
         };
         /** @brief Striping requires a rank-major ID reader on every participant.
          * On ragged whole-group partitions, a local 32-head shard alone is

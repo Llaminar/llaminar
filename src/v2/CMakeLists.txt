@@ -2830,7 +2830,8 @@ if(HAVE_CUDA)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu APPEND PROPERTY
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
         endif()

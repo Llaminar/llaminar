@@ -32,7 +32,7 @@ struct SparseWoPublication
     { *reinterpret_cast<std::uint32_t *>(head_output+d) = pairRNE(y.x,y.y); }
 };
 
-template<FusedWoMember Member, bool Joined = false>
+template<FusedWoMember Member, bool Joined = false, bool LiveProjectionGrid = false>
 __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const Descriptors &maps, unsigned char *storage)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -45,6 +45,11 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     if (sharedAddress(aligned) % kFusedWoSharedBaseAlignment) cuda_detail::invalidDeviceState();
     const auto grid = cooperative_groups::this_grid();
     const SparseWoPublication publication{a.stripeLayout,a.stripeActivation};
+    // The general projection member need not own an FP32 mixer plane. Its
+    // selector can submit fewer CTAs than the cold resident maximum.
+    static_assert(!LiveProjectionGrid || Joined);
+    const auto resident = LiveProjectionGrid ? pre_attention::stride() : a.resident;
+    if constexpr (LiveProjectionGrid) if (resident > a.resident) cuda_detail::invalidDeviceState();
     if constexpr (Member == FusedWoMember::Window)
     {
         constexpr auto maxPacked = 2u * cuda_detail::kAttentionKeyTile *
@@ -53,12 +58,12 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
             cuda_detail::kAttentionKeyStride * sizeof(std::uint16_t);
         static_assert(((maxPacked + 15u) & ~15u) + keyRows <= kFusedWoDynamicShared);
         const auto groups = (a.sparse.heads + cuda_detail::kAttentionHeadTile - 1) / cuda_detail::kAttentionHeadTile;
-        if (pre_attention::stride() != (Joined ? a.resident : min(a.resident, rows * groups))) cuda_detail::invalidDeviceState();
+        if (pre_attention::stride() != (Joined ? resident : min(resident, rows * groups))) cuda_detail::invalidDeviceState();
         cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, SparseWoPublication, true, Joined>(a.sparse, publication);
     }
     else
     {
-        const cuda_detail::CountedPredecodedSparseArgs sparse{a.sparse,a.scratch.decoded.operandImage,a.scratch.decoded.layout,a.resident};
+        const cuda_detail::CountedPredecodedSparseArgs sparse{a.sparse,a.scratch.decoded.operandImage,a.scratch.decoded.layout,resident};
         if constexpr (Member == FusedWoMember::Transposed)
             cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned);
         else

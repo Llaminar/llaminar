@@ -525,6 +525,20 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     EXPECT_FALSE(separate.joinedIngress());
     const Grid portable(device, rows, positions.data(), false, Cut::JoinedOriginal, exact);
     const Grid portableCSA(device, rows, positions.data(), true, Cut::JoinedOriginal, exact);
+    const Grid general(device, rows, positions.data(), false, Cut::JoinedHopperGeneral, exact);
+    const Grid generalCSA(device, rows, positions.data(), true, Cut::JoinedHopperGeneral, exact);
+    for (const auto *grid : {&general, &generalCSA})
+    {
+        EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::HopperGeneral);
+        EXPECT_TRUE(grid->fusesProjection());
+        EXPECT_FALSE(grid->exchangesShortlist());
+        EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
+        EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
+        EXPECT_EQ(grid->indexerArithmetic(), IndexerArithmetic::Exact);
+    }
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedHopperGeneral, grouped), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedHopperGeneral, exact,
+        IndexQueryImage::SwizzledE4M3), std::invalid_argument);
     for (const auto *grid : {&portable, &portableCSA})
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Original);
@@ -554,6 +568,11 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         EXPECT_NE(portable.captureSignature(role), portableCSA.captureSignature(role));
         EXPECT_NE(portable.captureSignature(role), window.captureSignature(role));
         EXPECT_NE(portableCSA.captureSignature(role), csa.captureSignature(role));
+        EXPECT_NE(general.captureSignature(role), generalCSA.captureSignature(role));
+        EXPECT_NE(general.captureSignature(role), window.captureSignature(role));
+        EXPECT_NE(general.captureSignature(role), hca.captureSignature(role));
+        EXPECT_NE(generalCSA.captureSignature(role), csa.captureSignature(role));
+        EXPECT_NE(generalCSA.captureSignature(role), portableCSA.captureSignature(role));
     }
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedExactWindow, exact), std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedExactDecoded, grouped), std::invalid_argument);

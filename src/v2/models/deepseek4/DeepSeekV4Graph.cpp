@@ -1316,14 +1316,18 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const bool exact = splitWo && family == deepseek4::CountedRoutedArithmetic::ExactQ8 &&
             m.hidden() == 4096 && m.hcMult() == 4 && hd == 512 && layout.kv.ropeDim == 64 &&
             (policy.ratio != 4 || (!layout.indexer.fp8() && m.indexerHeads() == 64 &&
-                m.indexerHeadDim() == 128 && m.indexerTopK() == 512)) &&
-            deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16;
+                m.indexerHeadDim() == 128 && m.indexerTopK() == 512));
         const auto cut = [&] {
             using Cut = GridControl::WoCut;
             // Original arithmetic is selected by the same hardware policy as
             // the projection binder, never by failure to admit a split image.
             if (countedTP && !splitIngress) return Cut::JoinedOriginal;
-            if (exact) return policy.ratio ? Cut::JoinedExactDecoded : Cut::JoinedExactWindow;
+            if (exact)
+            {
+                if (deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() != deepseek4::HopperIngressKernel::HotBF16)
+                    return Cut::JoinedHopperGeneral;
+                return policy.ratio ? Cut::JoinedExactDecoded : Cut::JoinedExactWindow;
+            }
             if (groupedFloat)
             {
                 if (standaloneFrontier) return policy.ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow;

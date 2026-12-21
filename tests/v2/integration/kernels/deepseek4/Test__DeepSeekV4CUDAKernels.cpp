@@ -137,7 +137,12 @@ protected:
     };
     const PeerReplay *peer_ = nullptr;
     enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
-        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA };
+        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA };
+    static constexpr bool usesGeneralIngress(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::GeneralWindow || scenario == GroupedReplay::GeneralHCA ||
+            scenario == GroupedReplay::GeneralCSA;
+    }
     static constexpr bool groupedTerminal(GroupedReplay scenario) noexcept
     {
         return scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::TerminalWindow ||
@@ -145,7 +150,8 @@ protected:
     }
     static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
     {
-        return scenario == GroupedReplay::ExactWindow || scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
+        return usesGeneralIngress(scenario) || scenario == GroupedReplay::ExactWindow ||
+            scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
     }
     void replayGroupedPost(GroupedReplay scenario, int capacity = 256);
     void replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,

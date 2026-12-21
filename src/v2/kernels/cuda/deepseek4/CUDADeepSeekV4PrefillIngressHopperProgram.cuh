@@ -292,8 +292,8 @@ struct PairedQueryRing
 };
 
 /** @brief Reuse one activation plane for BF16; general roles read original floats or consume original K32 packets. */
-template<IngressMember Member, bool DirectB = false, unsigned Slots>
-__device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<Slots> &w,
+template<IngressMember Member, class Wave>
+__device__ __forceinline__ void projectWave(const Wave &w,
     const CUtensorMap &a, const HopperIngressMaps::Weight *b, unsigned rows,
     Element *storage, std::uint64_t *ready, const wave::ResidentDenseK32Bank &bank,
     cooperative_groups::grid_group grid, const wave::bk::BorrowedResidentBK64IQ &iq,
@@ -332,18 +332,18 @@ __device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<S
                 continue;
             }
         }
-        if constexpr (Member == IngressMember::HopperBF16 && !DirectB)
-            if (b[i].mapped && ((Slots == 7 && rows > 512u && w.reduction == 4096u && p.columns % 128u == 0) ||
+        if constexpr (Member == IngressMember::HopperBF16)
+            if (b[i].mapped && ((Wave::capacity == 7 && rows > 512u && w.reduction == 4096u && p.columns % 128u == 0) ||
                                 (paired && pairedQueryGeometry(rows, p.columns, w.reduction))))
             {
                 PairedQueryRing::project(a,paired ? paired[i] : b[i].wide,p.output,rows,p.columns,w.reduction,storage,ready);
                 continue;
             }
-        const auto *tight=(DirectB || !b[i].mapped) ? static_cast<const std::uint16_t *>(p.floating) : nullptr;
+        const auto *tight=(!b || !b[i].mapped) ? static_cast<const std::uint16_t *>(p.floating) : nullptr;
         const auto width=hopperIngressWidth(rows,p.columns);
         // A direct B stripe never reads a B tensor map. Borrow the existing
         // grid-constant A map as the unused reference, not a local fake map.
-        const auto &map=DirectB ? a : (width==hopperIngressWidth(1u,p.columns) ? b[i].narrow : b[i].wide);
+        const auto &map=!b ? a : (width==hopperIngressWidth(1u,p.columns) ? b[i].narrow : b[i].wide);
         switch (width)
         {
         case 16: Ring<16>::project(a,map,tight,p.output,rows,p.columns,w.reduction,storage,ready); break;
@@ -663,6 +663,77 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
 /** @brief Only joined members keep the full cooperative grid across the query publication. */
 enum class IngressRegion { Separate, JoinedUnindexed, JoinedIndexed };
 
+/** @brief Borrow an immutable roster without copying or padding its weights.
+ * The cold general member shares one set of WGMMA, original floating and
+ * K32 leaf bodies across the three projection phases. Its HC K32 lease ends
+ * before the normalized wave can retype the same scratch. */
+struct GeneralWaveView
+{
+    const wave::ResidentProjection *projections;
+    const float *input;
+    unsigned count, reduction;
+    bool packs;
+
+    template<unsigned N>
+    __device__ __forceinline__ explicit GeneralWaveView(const wave::ResidentProjectionWave<N> &w)
+        : projections(w.projections), input(w.input), count(w.count), reduction(w.reduction), packs(w.packs) {}
+};
+
+/** @brief Keep the entire original-format pipeline in one cooperative launch.
+ * Each phase joins its projections before normalizing the next wave. Unlike the
+ * hot member, a native HC weight need not have an FP32 source to round. */
+template<IngressRegion Region, class Mixer>
+__device__ __forceinline__ void generalIngressWaves(const PrefillIngressArgs &a, const HopperGeneralIngressOperands &op,
+    unsigned rows, unsigned live, unsigned char *storage, std::uint64_t *ready, Mixer roundMixer)
+{
+    const auto &maps = op.maps;
+    const auto grid = cooperative_groups::this_grid();
+    auto &head = *reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(storage);
+#pragma unroll 1
+    for (unsigned phase = 0; phase < 3; ++phase)
+    {
+        const auto w = phase == 0 ? GeneralWaveView(a.mix) : phase == 1 ? GeneralWaveView(a.normalized) : GeneralWaveView(a.query);
+        if (!phase && a.mix.projections[0].kind == wave::ResidentProjectionEncoding::F32) roundMixer();
+        else
+        {
+            bool rounded = false;
+            for (unsigned i = 0; i < w.count; ++i)
+                rounded |= w.projections[i].kind == wave::ResidentProjectionEncoding::BF16;
+            if (rounded)
+            {
+                producePlane(w.input, maps.activation, rows, live, w.reduction);
+                joinSplit(grid);
+            }
+            const auto *weights = !phase ? nullptr : phase == 1 ? maps.normalized : maps.query;
+            projectWave<IngressMember::HopperGeneral>(w, maps.a[phase], weights, rows, reinterpret_cast<Element *>(storage),
+                ready, phase ? a.bank : op.hcK32, grid, op.iq);
+        }
+        grid.sync();
+        if (!phase)
+        {
+            cuda_detail::publishHCPrefillRows(a.read, rows, *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(storage));
+            grid.sync();
+        }
+        else if (phase == 1)
+        {
+            finishIngressBottleneckAndRaw(a, rows, head);
+            grid.sync();
+        }
+        else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
+        else
+        {
+            // Joined selection owns the original MXFP4 128-wide index heads.
+            // Do not retain all standalone Hadamard widths through the score loop.
+            constexpr auto warps = counted_query::kWarpsPerCTA;
+            for (auto task = blockIdx.x * warps + threadIdx.x / 32u; task < rows * unsigned(a.queryFinish.heads);
+                task += gridDim.x * warps)
+                counted_query::publishHead(a.queryFinish, task);
+            if constexpr (Region == IngressRegion::JoinedIndexed)
+                counted_index_query::publishHeads<128>(a.indexFinish, rows * 64u);
+        }
+    }
+}
+
 /** @brief The counted grouped cohort owns the prepared E4M3 planes. The original
  * BF16 projection member never reads or requests those extra allocations. */
 template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false,
@@ -676,12 +747,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         if constexpr (Member == IngressMember::HopperGeneral) return op.maps;
         else return op;
     }(operands);
-    using Tables = wave::bk::BorrowedResidentBK64IQ;
-    const Tables noTables{};
-    const auto &tables = [](const Operands &op, const Tables &empty) -> const Tables & {
-        if constexpr (Member == IngressMember::HopperGeneral) return op.iq;
-        else return empty;
-    }(operands, noTables);
+    const wave::bk::BorrowedResidentBK64IQ tables{}; // Hot BF16 projections never consume native leaves.
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
     if (!rows || gridDim.x!=(Region != IngressRegion::Separate ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
         cuda_detail::invalidDeviceState();
@@ -753,27 +819,25 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         Ring<kIngressMixTileN>::project(PackedQuery && prior.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
             mix.output,rows,mix.columns,a.mix.reduction,ring,ready);
     };
-    if constexpr (Member == IngressMember::HopperBF16) roundMixer();
-    else if (mix.kind == wave::ResidentProjectionEncoding::F32) roundMixer();
-    else
+    auto *compact = reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
+    const auto commit = [&] {
+        commitPrefillCompactState<true>(a.compressedAttention, rows, grid, compact);
+        commitPrefillCompactState<true>(a.compressedIndexer, rows, grid, compact);
+    };
+    if constexpr (Member == IngressMember::HopperGeneral)
     {
-        if (mix.kind == wave::ResidentProjectionEncoding::BF16)
-        {
-            producePlane(a.mix.input,maps.activation,rows,live,a.mix.reduction);
-            joinSplit(grid);
-        }
-        // General HC uses the original weight layout. The BF16 member reads
-        // its compact B stripe directly; packed HC owns its exclusive K32 prefix.
-        projectWave<Member, true>(a.mix,maps.a[0],nullptr,rows,ring,ready,operands.hcK32,grid,tables);
+        static_assert(!PackedQuery);
+        generalIngressWaves<Region>(a, operands, rows, live, alignedStorage, ready, roundMixer);
+        commit();
+        return;
     }
+    roundMixer();
     grid.sync();
 
     // the CTA-owned read publishes the normalized wave's BF16 operand with its FP32 output.
     const auto fusedRead = [&] {
-        if constexpr (Member == IngressMember::HopperBF16)
-            return hc_row::admits(a.read) && a.normalized.input == a.read.output &&
-                a.normalized.reduction == hc_row::kHidden && sizeof(hc_row::Image) <= kHopperIngressDynamicShared;
-        else return false;
+        return hc_row::admits(a.read) && a.normalized.input == a.read.output &&
+            a.normalized.reduction == hc_row::kHidden && sizeof(hc_row::Image) <= kHopperIngressDynamicShared;
     };
     if constexpr (Member == IngressMember::HopperBF16)
     {
@@ -789,15 +853,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         else if constexpr (PackedQuery || Region != IngressRegion::Separate) cuda_detail::invalidDeviceState();
         else hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
     }
-    else
-        cuda_detail::publishHCPrefillRows(a.read, rows,
-            *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(alignedStorage));
     grid.sync();
-    const auto usesBF16 = [](const auto &w) {
-        for (auto i=0u;i<w.count;++i)
-            if (w.projections[i].kind == wave::ResidentProjectionEncoding::BF16) return true;
-        return false;
-    };
     const auto roundNormalizedWave = [&] {
         if (fusedRead())
         {
@@ -809,8 +865,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         else producePlane(a.normalized.input,maps.activation,rows,live,a.normalized.reduction);
         joinSplit(grid);
     };
-    if constexpr (Member == IngressMember::HopperBF16) roundNormalizedWave();
-    else if (usesBF16(a.normalized)) roundNormalizedWave();
+    roundNormalizedWave();
     projectWave<Member>(a.normalized,maps.a[1],maps.normalized,rows,ring,ready,a.bank,grid,tables);
     grid.sync();
 
@@ -870,13 +925,8 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     }
     else
     {
-        // No rounded query-bottleneck image is consumed if the only role is FP32 Q-B.
-        const auto roundQueryWave = [&] {
-            producePlane(a.query.input,maps.activation,rows,live,a.query.reduction);
-            joinSplit(grid);
-        };
-        if constexpr (Member == IngressMember::HopperBF16) roundQueryWave();
-        else if (usesBF16(a.query)) roundQueryWave();
+        producePlane(a.query.input,maps.activation,rows,live,a.query.reduction);
+        joinSplit(grid);
         projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables,maps.pairedQuery);
         grid.sync();
         if constexpr (Member == IngressMember::HopperBF16)
@@ -905,11 +955,8 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
             else cuda_detail::invalidDeviceState();
         }
-        else finishIngressQueryHeads(a, rows, head);
     }
-    auto *compact=reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
-    commitPrefillCompactState<true>(a.compressedAttention,rows,grid,compact);
-    commitPrefillCompactState<true>(a.compressedIndexer,rows,grid,compact);
+    commit();
 }
 
 template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>

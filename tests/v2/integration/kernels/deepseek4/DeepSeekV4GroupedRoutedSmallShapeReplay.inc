@@ -91,6 +91,24 @@ TEST_F(DeepSeekV4CUDAKernels, CountedExactCSAReplay)
     replayGroupedPost(GroupedReplay::ExactCSA);
 }
 
+/** @test Native HC uses a live K32 grid even when the mixer has no BF16 plane. */
+TEST_F(DeepSeekV4CUDAKernels, CountedGeneralWindowReplay)
+{
+    replayGroupedPost(GroupedReplay::GeneralWindow, 7);
+}
+
+/** @test Source IQ tables survive the link boundary and repeated decoded-pool retirement. */
+TEST_F(DeepSeekV4CUDAKernels, CountedGeneralHCAReplay)
+{
+    replayGroupedPost(GroupedReplay::GeneralHCA);
+}
+
+/** @test A floating raw projection shares the general ingress ring with bounded MXFP4 score passes. */
+TEST_F(DeepSeekV4CUDAKernels, CountedGeneralCSAReplay)
+{
+    replayGroupedPost(GroupedReplay::GeneralCSA, 7);
+}
+
 void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity)
 {
     namespace ll = llaminar2;

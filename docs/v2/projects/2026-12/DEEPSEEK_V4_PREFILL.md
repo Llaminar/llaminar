@@ -148,6 +148,11 @@ has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
 - Exact: eligible mapped shards retain the FP32 residual and sum. Selected attention
   uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
   Wo maps bound each group to physical rows, not an M64-rounded allocation.
+- Roster219: with split BF16 Wo, general Hopper weights share one projection
+  loop across HC, normalized and query waves. Packed HC sizes its launch from
+  live K32 work, not an absent FP32 mixer plane. The device-linked grid retains
+  one CTA per SM. `ptxas` warns of WGMMA serialization around external calls.
+  The hot BF16 member retains two CTAs per SM.
 
 Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
 partial. It shares K32 scratch across projections and reads compact keys directly.
@@ -164,13 +169,9 @@ and adds the shared sum. The head grid owns the last write before selection.
 CPU-only chunks use protocol CTAs. Eight linked SM90a pre-sums: 127–128 registers,
 ≤560,128 B text, zero stack/local.
 
-Before the Down change, instrumentation recorded 43 ordered ingress/post pairs per GPU
-per chunk and decode step: 301 on TP2, 1,978 per mixed run. These counted owners, **not**
-all compute launches. Grouped post uses 200,704 B dynamic shared per CTA.
-
-For device-local K1024 Down, the decode post stages six routes per pair of CTA barriers, retaining
-16 ordered FP32 partials per column. It skips a grid join only when there are no separate Down tiles.
-The CUDA panel replay exercises top-k 2/6/7/13, including partial and repeated panels.
+Earlier instrumentation recorded 43 ingress/post pairs per GPU per chunk and
+decode step. These counted owners, **not** all compute launches. Grouped post
+uses 200,704 B dynamic shared per CTA.
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
@@ -203,11 +204,9 @@ both forms; passed on H100. This is not the grouped BF16 owner.
 
 ## Historical controls
 
-An earlier `grouped-fp8` member failed the TP2 paired gate (mixer off 1/47, mixer on 6/47) and was removed.
-
-Earlier exact-owner changes through `175f087bc` regressed a repeated-token synthetic TP2 benchmark by
-1.07%. On `14befeff9`, the twice-rounded indexer alone passed 47/47; shared FP8 alone and with that
-indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no longer selectable.
+Removed variants: `grouped-fp8` failed the TP2 paired gate (mixer off 1/47, on 6/47).
+On `14befeff9` the twice-rounded indexer passed 47/47; shared FP8 alone and with
+that indexer passed 42/47; grouped BF16 alone passed 45/47.
 
 ## Open work
 

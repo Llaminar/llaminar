@@ -17,10 +17,10 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 
 ## Joined prefill: coverage versus speed
 
-Portable218: [non-Hopper TP pre-sum](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
-**Offline only**: Release core `fa37cc12f5bbcc3e`, CUDA audit `ed3e93b943021670`
-(SHA-256 prefixes). 34/34 host checks and five build-policy checks passed.
-20 CUDA replays listed, not run. No new timing or measured grid counts.
+Roster219: [Hopper general ingress + BF16 Wo](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+**Offline only**: Release core `bad664302006a354`, audit `25003d91a7fd0e2d`.
+34/34 host and five policy checks passed. 23 CUDA replays listed, not run.
+No new timing or measured grid counts.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
