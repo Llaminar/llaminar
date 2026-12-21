@@ -109,6 +109,11 @@ namespace llaminar2::deepseek4
     void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
         const GraphNodeRef &mappedCombine);
 
+    /** @brief Contract the last FFN write, optional row selection, head projection and normalized read.
+     * The vocabulary projection consumes the same retained final node and FP32 output. */
+    void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRange rows,
+        const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized);
+
     /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
     [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(
         ComputeGraph &graph, const GraphNodeRef &ingress, const ExactPrefillIngressRows &rows);

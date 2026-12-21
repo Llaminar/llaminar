@@ -15,6 +15,11 @@
 #include "collective/PeerPushPrefix.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "loaders/PreparedWeightStore.h"
 #endif
 #include "loaders/DeepSeekV4QueryFP8Source.h"
 #include "tensors/MXFP4E4M3Operand.h"
@@ -112,6 +117,101 @@ TEST(DeepSeekV4PrefillImages, MappedPriorFFN)
         EXPECT_THROW((void)PriorFFN::bind(graph, device, expected, prior, combine), std::invalid_argument);
     }
 }
+
+#ifdef HAVE_CUDA
+/** @test Cold contraction must retain both collective predecessors, the final
+ * normalized consumer and exactly one mutable site even for a counted M1 tail.
+ * Nothing in this graph construction resolves device addresses or starts CUDA. */
+TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
+{
+    using Stage = DeepSeekV4PrimitiveStage;
+    using B = BufferId;
+    const auto device = DeviceId::cuda(0);
+    constexpr int width = 32, copies = 4, stride = copies * width;
+    PreparedWeightStore store(ModelContextId{97});
+    enum class Mixer { Original, MissingCount, ForeignArithmetic };
+    for (const int rows : {1, 7})
+    for (const bool counted : {false, true})
+    for (const bool compact : {false, true})
+    for (const auto mixer : {Mixer::Original, Mixer::MissingCount, Mixer::ForeignArithmetic})
+    {
+        if ((!counted && rows != 1) || (compact && rows == 1)) continue;
+        if (mixer != Mixer::Original && (compact || rows == 1)) continue;
+        SCOPED_TRACE(static_cast<int>(mixer));
+        SCOPED_TRACE(rows);
+        SCOPED_TRACE(counted);
+        SCOPED_TRACE(compact);
+        const auto capacity = static_cast<std::size_t>(rows);
+        FP32Tensor shared({capacity, width}), routes({capacity, width}), sum({capacity, width}), trunk({capacity, stride});
+        FP32Tensor post({capacity, copies}), comb({capacity, copies * copies}), selected({1, stride});
+        FP32Tensor scale({1, 1}), base({1, copies}), gain({1, width}), fn({copies, stride});
+        FP32Tensor mixes({capacity, copies}), output({capacity, width});
+        int count = -1;
+        const auto range = counted ? DeviceRowRange::deviceCounted(rows, &count) : DeviceRowRange::fullyActive(rows);
+        StageRows owner{rows, std::nullopt};
+        if (counted) owner.liveRows = NativeIntInput{device, &count, 1};
+        const auto write = [&] {
+            return std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = owner,
+                .operation = Stage::HCWrite{copies, width, {sum, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
+                    {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}});
+        };
+        ComputeGraph graph;
+        GraphComposer composer(graph);
+        const auto left = composer.add({"shared", write(), device});
+        const auto right = composer.add({"routed", write(), device});
+        ResidualAddStage::Params add;
+        add.device_id = device; add.input = &shared; add.residual = &routes; add.output = &sum;
+        add.input_buffer_id = B::MOE_SHARED_EXPERT_OUTPUT; add.residual_buffer_id = B::MOE_COMBINED_OUTPUT;
+        add.output_buffer_id = B::ATTN_PROJ; add.num_elements = rows * width;
+        const auto combine = composer.add({"combine", std::make_unique<ResidualAddStage>(add), device, {left, right}});
+        const auto prior = composer.add({"prior", write(), device, {combine}});
+        auto source = prior;
+        if (compact)
+        {
+            HiddenStateRowSelectStage::Params p;
+            p.input = &trunk; p.output = &selected; p.seq_len = rows; p.d_model = stride;
+            p.device_id = device; p.request_sequence_length_device = &count;
+            p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
+            p.input_buffer_id = B::HIDDEN_STATE; p.output_buffer_id = B::DSV4_Q;
+            p.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
+            source = composer.add({"select", std::make_unique<HiddenStateRowSelectStage>(p), device, {prior}});
+        }
+        auto &input = compact ? selected : trunk;
+        const auto id = compact ? B::DSV4_Q : B::HIDDEN_STATE;
+        GEMMStage::Params p;
+        p.device_id = device; p.A = &input; p.B = &fn; p.C = &mixes;
+        p.m = compact ? 1 : rows; p.n = copies; p.k = stride;
+        p.a_buffer_id = id; p.c_buffer_id = B::DSV4_HC_MIXES;
+        p.prepared_ref = PreparedWeightRef{{97}, 1, PreparedWeightKind::CudaInt8PackedGemm, device};
+        p.prepared_store = &store;
+        if (counted && !compact && mixer != Mixer::MissingCount) p.prefill_live_rows = range;
+        if (p.m > 1 && mixer != Mixer::ForeignArithmetic)
+            p.prefill_projection_arithmetic = PrefillProjectionArithmetic::MInvariantFixedOrder;
+        const auto mix = composer.add({"mix", std::make_unique<GEMMStage>(p), device, {source}});
+        Stage::HCRead read{copies, width, true, 1e-6f, 1e-6f, 1e-6f, 20, {input, id}, {mixes, B::DSV4_HC_MIXES},
+            ImmutableWeightBinding(scale), ImmutableWeightBinding(base), ImmutableWeightBinding(gain), std::nullopt,
+            {output, compact ? B::LM_HEAD_INPUT_ROW : B::NORMALIZED}, std::nullopt, std::nullopt};
+        const auto head = composer.add({"head", std::make_unique<Stage>(Stage::Params{.device_id = device,
+            .rows = compact ? StageRows{1, std::nullopt} : owner, .operation = read}), device, {mix}});
+        const auto consumer = composer.add({"consumer", write(), device, {head}});
+        if (mixer != Mixer::Original)
+        {
+            EXPECT_THROW(lowerTerminalHeadIngress(graph, device, range, prior, combine, head), std::invalid_argument);
+            EXPECT_TRUE(graph.hasDependency(head.name(), mix.name()));
+            EXPECT_TRUE(graph.hasDependency(prior.name(), combine.name()));
+            continue;
+        }
+        lowerTerminalHeadIngress(graph, device, range, prior, combine, head);
+        EXPECT_TRUE(graph.hasDependency(head.name(), left.name()));
+        EXPECT_TRUE(graph.hasDependency(head.name(), right.name()));
+        EXPECT_TRUE(graph.hasDependency(consumer.name(), head.name()));
+        for (auto name : {"mix", "select", "prior", "combine"}) EXPECT_EQ(graph.getNode(name), nullptr);
+        const auto *sites = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(graph.getNode(head.name())->stage.get());
+        ASSERT_NE(sites, nullptr);
+        EXPECT_EQ(sites->cudaLiveArrivalSites(), counted ? 1u : 0u);
+    }
+}
+#endif
 
 /** @test The terminal head borrows Q only after the actual sparse reader
  * retires. Wo fusion removes both names the head previously searched for. */

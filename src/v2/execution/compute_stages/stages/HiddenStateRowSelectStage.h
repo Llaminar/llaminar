@@ -157,6 +157,9 @@ namespace llaminar2
          */
         void updatePrefillReplayParams(const PrefillReplayParams &replay) override;
 
+        /** @return Immutable original row policy and arena roles for cold graph contraction. */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
+
         /// @brief Return the currently selected source row, mainly for tests.
         int selectedRowForTesting() const { return selected_row_idx_; }
 

@@ -12,9 +12,12 @@
 #include "DeepSeekV4PriorFFN.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4HeadMixArithmetic.h"
 
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
+#include "../HiddenStateRowSelectStage.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.h"
 #include "DeepSeekV4PreSumIngress.h"
 #include "models/deepseek4/DeepSeekV4IngressIdentity.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
@@ -85,6 +88,27 @@ namespace
             !p.gated_norm && !p.projection_row_work && !p.prefill_live_rows && !p.request_rows &&
             !p.verifier_row_range && !p.force_decode_equivalent_verifier_prefill &&
             p.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8;
+    }
+
+    /** @brief Both the attention and terminal head ingress borrow the same immutable matrix ABI. */
+    cuda::DecodeProjectionOutput preparedProjection(const Projection &p, ITensorGemm &engine)
+    {
+        auto *root = dynamic_cast<TensorBase &>(*p.C).gpu_data_ptr();
+        auto *out = reinterpret_cast<float *>(static_cast<std::byte *>(root) + p.outputOffset);
+        const auto type = p.B->native_type();
+        if (type == TensorType::FP32 || type == TensorType::FP16 || type == TensorType::BF16)
+        {
+            ContiguousFloatingPointWeightDescriptor d;
+            require(engine.exportContiguousFloatingPointWeights(d) && d.valid() && d.type == type,
+                "DeepSeek-V4 ingress needs the original prepared floating matrix");
+            using E = ::llaminar2::cuda::FloatingDecodeProjection::Encoding;
+            return {::llaminar2::cuda::FloatingDecodeProjection{type == TensorType::FP32 ? E::FP32 :
+                type == TensorType::FP16 ? E::FP16 : E::BF16, d.data, d.n, d.k}, out, p.n};
+        }
+        DeviceNativeQuantisedMatrixDesc d;
+        require(engine.inspectPreparedNativeQuantisedMatrixDesc(d) && d.valid(),
+            "DeepSeek-V4 ingress lost its original native-density weight view");
+        return {::llaminar2::cuda::NativeDecodeProjection{d}, out, p.n};
     }
 
     /** @brief Quote the same original operands before count materialization and before capture. */
@@ -802,20 +826,7 @@ namespace
         {
             const auto it = std::find_if(engines_.begin(), engines_.end(), [&](const Engine &e) { return e.original == &p; });
             require(it != engines_.end() && it->engine, "DeepSeek-V4 ingress prepared projection was not sealed");
-            auto *out = ptr(FloatBinding(dynamic_cast<TensorBase &>(*p.C), *p.c_buffer_id, p.outputOffset));
-            if (floating(p))
-            {
-                ContiguousFloatingPointWeightDescriptor d;
-                require(it->engine->exportContiguousFloatingPointWeights(d) && d.valid() && d.type == p.B->native_type(),
-                    "DeepSeek-V4 ingress needs the original prepared floating matrix");
-                using E = ::llaminar2::cuda::FloatingDecodeProjection::Encoding;
-                return {::llaminar2::cuda::FloatingDecodeProjection{d.type == TensorType::FP32 ? E::FP32 :
-                    d.type == TensorType::FP16 ? E::FP16 : E::BF16, d.data, d.n, d.k}, out, p.n};
-            }
-            DeviceNativeQuantisedMatrixDesc d;
-            require(it->engine->inspectPreparedNativeQuantisedMatrixDesc(d) && d.valid(),
-                "DeepSeek-V4 ingress lost its original native-density weight view");
-            return {::llaminar2::cuda::NativeDecodeProjection{d}, out, p.n};
+            return preparedProjection(p, *it->engine);
         }
         /** @return Both original prepared inputs for a separately ordered compact-state writer. */
         cuda::DecodeCompressorInputs compressor(const Compressor &p) const { return {project(p.kv), project(p.score)}; }
@@ -1103,6 +1114,8 @@ void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, co
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = ingress,
         .replacement = run->withPriorFFN(graph, prior, mappedCombine)});
 }
+
+#include "DeepSeekV4HeadIngressLowering.inc"
 
 std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(
     ComputeGraph &graph, const GraphNodeRef &ingress, const ExactPrefillIngressRows &rows)

@@ -322,7 +322,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
                 throw std::invalid_argument("DeepSeek-V4 dense TP native handles require the complete original layer roster");
             if (source.kind == Source::Decode)
             {
-                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false, false);
+                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false);
                 result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
                 result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
                 result.add({CUDAArrivalOwnerRole::GenerationParent, request.model_graph_topology_variant_count, sites});
@@ -330,7 +330,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             }
             // The retained full-depth prefill family can own both entry and
             // terminal publication (including terminal-request graph shapes).
-            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, true);
+            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true);
             if (sites > std::numeric_limits<std::size_t>::max() - count)
                 throw std::overflow_error("DeepSeek-V4 total prefill arrival sites overflow size_t");
             count += sites;

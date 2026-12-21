@@ -195,7 +195,24 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
         // graph do not. Only the actual query reader can release its storage.
         const auto it = layer_frontiers_.find(last_layer);
         const auto last_attn_retire = it == layer_frontiers_.end() ? std::string{} : it->second.attention_node;
-        return addDeepSeekV4TerminalHeadInput(core_, graph, input, upstream, device, last_attn_retire);
+        auto head = addDeepSeekV4TerminalHeadInput(core_, graph, input, upstream, device, last_attn_retire);
+#ifdef HAVE_CUDA
+        if (device.is_cuda() && hasDenseAttentionTP() && executableForwardSubmissionIntent(input.graph_submission_intent))
+        {
+            // Preserve the typed live-row authority even for a one-row prefill tail.
+            const auto stageRows = core_.modelExtensionRows(input.seq_len, device);
+            const auto *positions = static_cast<const std::int32_t *>(input.position_ids_device);
+            const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, device, stageRows, positions);
+            const auto decode = deepseek4::ExactDecodeRow::from(&input, device, stageRows, positions);
+            if ((!prefill && !decode) || it == layer_frontiers_.end())
+                throw std::invalid_argument("DeepSeek-V4 terminal head lost its original dense TP layer");
+            const GraphComposer composer(graph);
+            const auto &combine = it->second.combine_node;
+            deepseek4::lowerTerminalHeadIngress(graph, device, prefill ? prefill->rows : DeviceRowRange::fullyActive(1),
+                composer.ref(upstream), combine.empty() ? GraphNodeRef{} : composer.ref(combine), composer.ref(kDeepSeekV4HeadNorm));
+        }
+#endif
+        return head;
     };
     hooks.add_standalone_lm_head_norm = [this](
         ComputeGraph &graph, TensorBase *hidden_states, TensorBase * /*norm_gamma*/,

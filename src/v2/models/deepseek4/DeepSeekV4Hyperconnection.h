@@ -25,6 +25,9 @@ namespace llaminar2
         FeedForward,
     };
 
+    /** @brief Stable normalization frontier before optional indexed logits row selection. */
+    inline constexpr char kDeepSeekV4HeadNorm[] = "final_norm";
+
     /** @brief Whether DeepSeek-V4 terminal head read consumes full forward rows or one selected row. */
     enum class DeepSeekV4TerminalTrunkRows
     {

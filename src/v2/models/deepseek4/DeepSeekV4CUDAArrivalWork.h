@@ -66,18 +66,18 @@ namespace llaminar2::deepseek4
      * @param layers Main-model layer roster size.
      * @param selectedLayers Layers with independent native CSA shortlist owners.
      * @param embedding Whether this full capture includes HC embedding expansion.
-     * @param head Whether this full capture includes the counted HC terminal read.
      * @return Number of DeepSeek-specific work definitions; overlay collectives retain their own quote.
      */
     [[nodiscard]] constexpr std::size_t denseTPCUDAArrivalSites(CUDAArrivalPhase phase,
-        std::size_t layers, std::size_t selectedLayers, bool embedding, bool head)
+        std::size_t layers, std::size_t selectedLayers, bool embedding)
     {
         const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
         if (phase == CUDAArrivalPhase::FixedDecodePosition) return resident;
         // The projection takes raw-ring work from attention, keeping the
         // layer's handle count. The intermediate FFN HC writes are part of
-        // following ingress programs; the last reduced FFN owns its own write.
-        const auto endpoints = 1u + std::size_t(embedding) + std::size_t(head);
+        // following ingress programs. The last FFN has exactly one counted
+        // publication, either the head ingress or a headless trunk write.
+        const auto endpoints = 1u + std::size_t(embedding);
         if (resident > std::numeric_limits<std::size_t>::max() - endpoints)
             throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
         return resident + endpoints;

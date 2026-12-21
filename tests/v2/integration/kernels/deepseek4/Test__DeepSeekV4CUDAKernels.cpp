@@ -909,6 +909,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillIngressReplay.inc"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "DeepSeekV4NativeAttentionReplay.inc"
+#include "DeepSeekV4HeadIngressReplay.inc"
 #include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4PrefillDecodedKVReplay.inc"

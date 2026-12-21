@@ -243,11 +243,11 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalDomain)
 TEST(DeepSeekV4TopologyAdmission, DenseCUDAArrivalQuoteCountsOnlyItsOriginalWorkDefinitions)
 {
     using Phase = deepseek4::CUDAArrivalPhase;
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, true), 43u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, true), 196u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true, true), 29u);
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false, false), 5u);
-    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 3, 4, true, false), std::invalid_argument);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true), 43u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true), 195u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true), 28u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false), 5u);
+    EXPECT_THROW((void)deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 3, 4, true), std::invalid_argument);
 }
 
 /** @test The real source/rank compiler publishes balanced Q groups and exact shared K intervals together. */

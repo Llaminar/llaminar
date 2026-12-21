@@ -238,15 +238,15 @@ namespace llaminar2
             .post = std::nullopt,
             .comb = std::nullopt,
         };
-        graph.addNode("final_norm", std::make_unique<Stage>(Stage::Params{
+        graph.addNode(kDeepSeekV4HeadNorm, std::make_unique<Stage>(Stage::Params{
                                         .device_id = device,
                                         .mpi_ctx = core.mpiContext().get(),
                                         .rows = stage_rows,
                                         .operation = std::move(read),
                                         .hcWork = work}),
                       device);
-        graph.addDependency("final_norm", mixes);
-        return "final_norm";
+        graph.addDependency(kDeepSeekV4HeadNorm, mixes);
+        return kDeepSeekV4HeadNorm;
     }
 
     std::string addDeepSeekV4EmbeddingTrunkExpansion(
