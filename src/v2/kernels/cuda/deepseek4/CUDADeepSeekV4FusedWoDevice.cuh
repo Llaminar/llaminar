@@ -62,12 +62,13 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
         if constexpr (Member == FusedWoMember::Transposed)
             cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned);
         else
-            cuda_detail::sparseAttentionBody<true>(sparse, publication);
+            cuda_detail::sparseAttentionBody<true, cuda_detail::CountedPredecodedSparseArgs, SparseWoPublication,
+                false, Joined>(sparse, publication);
     }
 
-    // Only the final M64 group's tail remains unwritten. No capacity rows
-    // beyond the last live matrix tile are cleared or submitted.
-    const unsigned pad = padded(rows,M) - rows;
+    // Clear only the dirty in-bounds tail. TMA supplies the remainder of
+    // the M64 tile without touching the next group's live operand.
+    const unsigned pad = min(cap,padded(rows,M)) - rows;
     const unsigned width = a.output.stripe.reduction;
     for (auto i=(std::size_t(pre_attention::block())*Threads+pre_attention::thread())*4u,
          end=std::size_t(pad)*a.output.stripe.groups*width;
@@ -96,13 +97,13 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
         const auto &s=a.output.stripe; const auto &f=a.output.full;
         return f.input==s.output && f.groups==1u && f.reduction==s.groups*s.columns && f.reduction%K==0u && s.columns%128u==0u;
     };
-    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,cap,direct() ? a.output.planes : nullptr);
+    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,direct() ? a.output.planes : nullptr);
     grid.sync();
     if (direct())
     {
         // Only the last matrix tile's padding rows remain unwritten.
-        const unsigned rowWidth=a.output.full.reduction, tail=padded(rows,M)-rows;
-        for (auto i=(std::size_t(pre_attention::block())*Threads+pre_attention::thread())*4u, end=std::size_t(tail)*rowWidth;
+        const unsigned rowWidth=a.output.full.reduction;
+        for (auto i=(std::size_t(pre_attention::block())*Threads+pre_attention::thread())*4u, end=std::size_t(pad)*rowWidth;
              i<end; i+=std::size_t(pre_attention::stride())*Threads*4u)
             *reinterpret_cast<uint2 *>(a.output.planes+std::size_t(rows)*rowWidth+i)=make_uint2(0u,0u);
     }
@@ -110,7 +111,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
     if (a.output.bf16Sum && (a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
-    projectLive(a.output.full,maps.full,ring,ready,rows,cap,
+    projectLive(a.output.full,maps.full,ring,ready,rows,
         a.output.bf16Sum ? reinterpret_cast<std::uint16_t *>(a.output.full.output) : nullptr);
 #elif defined(__CUDA_ARCH__)
     cuda_detail::invalidDeviceState();

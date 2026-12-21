@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "execution/local_execution/graph/LocalMegakernelLowering.h"
 
 namespace llaminar2 { class ILocalTPContext; }
 namespace llaminar2::deepseek4
@@ -22,7 +23,26 @@ namespace llaminar2::deepseek4
         RawPublication rawPublication = RawPublication::WithinAttention;
         struct Stripe { ILocalTPContext *tp; int participant; IntBinding count; };
         std::optional<Stripe> stripe = {};
+        /** @brief Collective endpoint in the resident grid. The live extent is
+         * derived there from the common chunk publication, not an arena mirror. */
+        struct PeerStripe { ILocalTPContext *tp; int participant; };
+        std::optional<PeerStripe> peer = {};
     };
+
+    /** @brief Contract the attention cut under its participant's native capture envelope.
+     *
+     * A homogeneous F-shard graph starts ordinary: it has no host-service waves.
+     * The first embedded peer exchange commits it to one device timeline before
+     * contraction. Never replace a ticket authority or follower declared by the
+     * routed service, or request a policy override from the common lowerer.
+     */
+    inline void contractNativeAttention(ComputeGraph &graph, LocalMegakernelRegionSpec spec)
+    {
+        if (spec.replacement && spec.replacement->isParticipantLocalCapturedTransfer() &&
+            graph.nativeCaptureEnvelope() == GraphNativeCaptureEnvelope::Ordinary)
+            graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::DeviceOwnedTimelineTransaction);
+        (void)lowerLocalMegakernelRegion(graph, std::move(spec));
+    }
 
     /** @brief Quote the original dense TP sparse bank without inventing a live owner. */
     void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, GraphNodeRef sparse);

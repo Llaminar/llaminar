@@ -1262,8 +1262,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
     using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
-    const bool fusedWo = tp && prefill_rows && !workspace_declaration && !standaloneFrontier &&
-        rows >= static_cast<int>(deepseek4::kSplitOutputRows / 2) && deepseek4::kDeepSeekV4HopperSplitCompiled &&
+    const bool splitWo = tp && prefill_rows && !workspace_declaration &&
+        deepseek4::kDeepSeekV4HopperSplitCompiled &&
         deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
         (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) && device.is_cuda() &&
         cudaHardwareMetadata().at(device.ordinal).sm_major == 9 && cudaHardwareMetadata().at(device.ordinal).sm_minor == 0 &&
@@ -1278,6 +1278,12 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         });
         return formats;
     };
+    // Striping is a property of the original TP cohort and score slab, not
+    // a local launch decision. Full stripes use the declared communicator;
+    // smaller chunks can still have a replicated competitive suffix.
+    const bool interiorWo = splitWo && !standaloneFrontier;
+    const bool striped = interiorWo && policy.ratio == 4 && rows >= 8 * core_.config().tp_ctx->degree() &&
+        layout.indexer.fp8() && layout.csaPoolRows > 512 && layout.indexerScoreRows >= 8;
     if (tp && prefill_rows)
     {
         const auto family = countedRoutedArithmetic();
@@ -1286,18 +1292,45 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto image = deepseek4::indexQueryImage(direct, direct &&
             deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16);
         const auto sparse = deepseek4::sparseQueryImage(family == deepseek4::CountedRoutedArithmetic::GroupedBF16,
-            fusedWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
-        const auto cut = !fusedWo ? GridControl::WoCut::ProjectionNode :
+            interiorWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
+        const bool indexed = sparse == deepseek4::SparseQueryImage::TransposedBF16 &&
+            image == deepseek4::IndexQueryImage::SwizzledE4M3;
+        // The ordinary terminal CSA has never used the transposed recurrence,
+        // striped IDs or a packed sum. Join its original K16 reader and FP32 Wo
+        // without changing those arithmetic or communication boundaries.
+        const bool decoded = splitWo && standaloneFrontier && policy.ratio == 4 &&
+            family == deepseek4::CountedRoutedArithmetic::GroupedBF16 &&
+            image == deepseek4::IndexQueryImage::SwizzledE4M3 && hd == 512 && layout.kv.ropeDim == 64;
+        // FP32 residual shards retain BF16 Q-B projections and the original
+        // MXFP4 index pool. They do not consume packed query planes, use a
+        // striped shortlist, or change the precision of the projection sum.
+        const bool exact = splitWo && family == deepseek4::CountedRoutedArithmetic::ExactQ8 &&
+            m.hidden() == 4096 && m.hcMult() == 4 && hd == 512 && layout.kv.ropeDim == 64 &&
+            (policy.ratio != 4 || (!layout.indexer.fp8() && m.indexerHeads() == 64 &&
+                m.indexerHeadDim() == 128 && m.indexerTopK() == 512)) &&
+            deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16;
+        const auto cut = exact ? (policy.ratio ? GridControl::WoCut::JoinedExactDecoded : GridControl::WoCut::JoinedExactWindow) :
+            decoded ? GridControl::WoCut::JoinedDecoded :
+            !interiorWo ? GridControl::WoCut::ProjectionNode :
+            indexed && !striped ? GridControl::WoCut::JoinedIndexed :
+            indexed && static_cast<ILocalTPContext *>(core_.config().tp_ctx)->hasRankOrderedPeerPush()
+                ? GridControl::WoCut::JoinedStriped :
             sparse == deepseek4::SparseQueryImage::TransposedBF16 ? GridControl::WoCut::FusedTransposed :
             policy.ratio == 0 && family == deepseek4::CountedRoutedArithmetic::GroupedBF16
                 ? GridControl::WoCut::JoinedWindow : GridControl::WoCut::FusedSparse;
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image);
     }
-    // The trunk policy is cohort-wide. Only the first ingress and terminal post cross its FP32 boundary.
+    const bool fusedWo = prefill_rows && prefill_rows->denseGrid && prefill_rows->denseGrid->fusesProjection();
+    // The trunk policy is cohort-wide. The attention partial is an independent
+    // edge: the terminal decoded projection retains its FP32 collective.
     if (prefill_rows)
+    {
         prefill_rows->bf16Trunk = tp && !workspace_declaration &&
             countedRoutedArithmetic() == deepseek4::CountedRoutedArithmetic::GroupedBF16;
+        prefill_rows->bf16AttentionBlock = interiorWo && prefill_rows->bf16Trunk;
+    }
+    const bool frontierAfterWo = tp && (decode_row || fusedWo);
     // The same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
@@ -1317,6 +1350,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (decode_row || prefill_rows)
         ingress = deepseek4::DecodeIngressRegion{composer.ref(normalized), composer.ref(q_a), composer.ref(q_a_norm),
             composer.ref(q_b), composer.ref(q_rope), composer.ref(kv), composer.ref(kv_rope), std::nullopt, std::nullopt};
+#else
+    const bool frontierAfterWo = tp && decode_row;
 #endif
     const auto compressedBank = [&](const std::string &name, const std::string &kv_dependency,
                                     const std::string &score_dependency, Stage::CompressorPool operation) {
@@ -1430,7 +1465,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // The cache owns no DeepSeek-V4 payload; the terminal layer publishes the
     // forward's real rows to its device frontier exactly once (GPU). CPU
     // execution keeps positions in the orchestrator's host state.
-    if (standaloneFrontier && !(tp && decode_row))
+    if (standaloneFrontier && !frontierAfterWo)
         bank_writers.push_back(prim(prefix + "sequence_frontier", Stage::AdvanceSequenceFrontier{kv_cache, layer_idx,
             positions}, {prefix + "attention"}));
 
@@ -1451,16 +1486,16 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         auto sum = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ), static_cast<std::size_t>(rows) * m.hidden(),
             device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
 #ifdef HAVE_CUDA
-        if (fusedWo && prefill_rows && prefill_rows->bf16Trunk)
+        if (prefill_rows && prefill_rows->bf16AttentionBlock)
             bindPackedSum(dynamic_cast<TPAllreduceStage &>(*sum), prefill_rows->rows);
 #endif
         GraphComposer tpComposer(graph);
         (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
             .data_deps = {tpComposer.ref(wo_b)}});
-        // The frontier is a cache publication, not a local arithmetic role. In
-        // fixed TP decode the previous attention exit is inside the new body;
-        // publish once at its exit, still before the explicit collective.
-        if (standaloneFrontier && decode_row)
+        // For fixed TP decode and joined counted prefill the old attention
+        // exit is internal. Keep the protocol node outside the body, once,
+        // after raw retirement and before the original projection sum.
+        if (standaloneFrontier && frontierAfterWo)
         {
             const auto retirement = prim(prefix + "sequence_frontier",
                 Stage::AdvanceSequenceFrontier{kv_cache, layer_idx, positions}, {wo_b});
@@ -1509,8 +1544,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
              (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
                                                : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention,
-             fusedWo && shortlist && prefill_rows->denseGrid->sparseImage() == deepseek4::SparseQueryImage::TransposedBF16 &&
-             rows >= 8 * core_.config().tp_ctx->degree() && layout.indexer.fp8() && layout.csaPoolRows > 512 && layout.indexerScoreRows >= 8
+             striped && shortlist && prefill_rows->denseGrid->sparseImage() == deepseek4::SparseQueryImage::TransposedBF16
                ? std::optional{deepseek4::NativeAttentionRegion::Stripe{static_cast<ILocalTPContext *>(core_.config().tp_ctx),
                      static_cast<int>(core_.config().local_rank), i32(BufferId::DSV4_ROUTE_IDS)}} : std::nullopt},
             fusedWo ? &tpProjection.value() : nullptr);
@@ -1676,9 +1710,15 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             const auto raw = composer.ref(recorded.raw_store_node);
             const deepseek4::AttentionProjectionFrontier output{composer.ref(recorded.wo_a_node), composer.ref(recorded.wo_b_node),
                 frontiers.projectionSum, frontiers.attentionWrite, raw};
+            using Region = deepseek4::NativeAttentionRegion;
+            std::optional<GraphNodeRef> index;
+            if (cfg.deepseek_v4->layer(layer.layer).ratio == 4) index.emplace(composer.ref(recorded.shortlist_node));
+            std::optional<Region::PeerStripe> peer;
+            if (prefill->denseGrid->exchangesShortlist())
+                peer.emplace(Region::PeerStripe{static_cast<ILocalTPContext *>(cfg.tp_ctx), static_cast<int>(cfg.local_rank)});
             deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*prefill},
-                {std::nullopt, composer.ref(recorded.attention_node), raw,
-                    deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection},
+                {index, composer.ref(recorded.attention_node), raw,
+                    Region::RawPublication::WithinOutputProjection, std::nullopt, peer},
                 &output, composer.ref(recorded.q_norm_rope_node));
         }
         if (decode)

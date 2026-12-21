@@ -19,12 +19,14 @@ namespace llaminar2::deepseek4
         static FusedWoAOperandLayout bind(unsigned capacity, unsigned heads, unsigned head_dim,
             unsigned groups, unsigned group_reduction, std::size_t backing_bytes)
         {
-            constexpr auto max = std::numeric_limits<unsigned>::max();
-            if (!capacity || capacity > max - (kSplitOutputRows - 1u) || !heads || !head_dim || head_dim % 2u ||
+            if (!capacity || !heads || !head_dim || head_dim % 2u ||
                 !groups || heads % groups || !group_reduction || group_reduction % kSplitOutputReduction ||
                 std::uint64_t(heads / groups) * head_dim != group_reduction)
                 throw std::invalid_argument("DeepSeek-V4 fused Wo-a requires exact aligned original local head groups");
-            const auto group_rows = (capacity + kSplitOutputRows - 1u) / kSplitOutputRows * kSplitOutputRows;
+            // TMA bounds the row coordinate independently of the group. Even
+            // a single-row capture needs just one BF16 row per group; rows
+            // outside this physical extent are zero-filled by the descriptor.
+            const auto group_rows = capacity;
             const auto width = std::uint64_t(groups) * group_reduction;
             if (width > backing_bytes / group_rows / sizeof(std::uint16_t))
                 throw std::invalid_argument("DeepSeek-V4 fused Wo-a does not fit the original attention backing");

@@ -60,6 +60,12 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "loaders/DeepSeekV4QueryFP8Source.h"
+#include "collective/LocalTPContext.h"
+#include "collective/RankOrderedPeerPushOptIn.h"
+#include "planning/CollectiveMemoryEstimator.h"
+#include "utils/MPIContext.h"
+#include <barrier>
+#include <thread>
 #endif
 
 using namespace llaminar2::deepseek4;
@@ -121,9 +127,21 @@ protected:
         IndexerReplayGeometry geometry);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
-    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow };
-    void replayGroupedPost(GroupedReplay scenario);
-    void replayCountedUnindexed(GroupedReplay scenario, const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+    /** @brief Fixture-only participants borrow the communicator for the entire capture/replay lifetime. */
+    struct PeerReplay
+    {
+        llaminar2::ILocalTPContext &tp;
+        int participant;
+        std::barrier<> &ready;
+    };
+    const PeerReplay *peer_ = nullptr;
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, ExactWindow, ExactHCA, ExactCSA };
+    static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::ExactWindow || scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
+    }
+    void replayGroupedPost(GroupedReplay scenario, int capacity = 256);
+    void replayCountedPreSum(GroupedReplay scenario, const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
 #endif
     enum class PackedPostReplay { Arithmetic, JoinedGrid };

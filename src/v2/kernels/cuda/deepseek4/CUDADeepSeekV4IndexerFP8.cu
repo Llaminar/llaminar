@@ -3,6 +3,7 @@
 #include "CUDADeepSeekV4IndexerRadix.cuh"
 #include "CUDADeepSeekV4IndexerFP8Group.cuh"
 #include "kernels/common/CountedIndexerPass.h"
+#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
 #include "kernels/common/OrderedVisibleTileWork.h"
 #include <cooperative_groups.h>
 
@@ -25,7 +26,7 @@ __global__ __launch_bounds__(kThreads, 1) void shortlist(
     // Groups of eight consecutive queries are one CTA tile. Never straddle stripe boundaries
     // inside a tile; only the last tile of the locally replicated suffix can be partial.
     const unsigned total=striped ? stripe.local : rows;
-    const unsigned batch=striped ? min(total,max(8u,pass.rows&~7u)) : pass.rows;
+    const unsigned batch=striped ? stripedBatch(stripe, pass.rows) : pass.rows;
     if (striped && (!pass.pitch || !total || batch>pass.rows)) cuda_detail::invalidDeviceState();
     if (gridDim.x != min(resident, batch))
         cuda_detail::invalidDeviceState();
@@ -44,8 +45,11 @@ __global__ __launch_bounds__(kThreads, 1) void shortlist(
         const auto count = min(batch, total - base);
         const auto span = OrderedVisibleTileSpan::atOrAfter(start + (striped?stripe.query(base):base), count,
                                                             (args.topK + 1u)*4u - 1u);
-        if (span.rows) scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch, bank, stripe);
-        if (span.rows) grid.sync();
+        if (span.rows && pass.pitch)
+        {
+            scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch, bank, stripe);
+            grid.sync();
+        }
         auto &radix = counted_indexer::radixBank(scratch);
         // scratch is this launch's dynamic base: keys that fit after the bank are staged once.
         const auto stageWords = counted_indexer::radixStageWords();

@@ -2,7 +2,9 @@
  * @brief Cooperative counted ingress through local projection, before the TP reduction.
  */
 #pragma once
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 
 namespace llaminar2::deepseek4::cuda::pre_attention
 {
@@ -34,6 +36,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention
         return x;
     }
 #endif
-    /** @return The window or exhaustive compressed entry after cold resource validation on the owning device. */
-    const void *prepareUnindexed(CompressedAccess access);
+    /** @return The window, exhaustive or indexed entry after cold resource validation on the owning device. */
+    const void *prepareJoined(CompressedAccess access, SparseQueryImage image, CountedRoutedArithmetic family);
 }

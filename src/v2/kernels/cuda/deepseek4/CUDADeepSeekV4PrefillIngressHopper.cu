@@ -184,6 +184,7 @@ const void *hopperIngressEntry(const PrefillIngressArgs &args)
 #define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
 namespace llaminar2::deepseek4::cuda_detail
 {
+#include "kernels/deepseek4/DeepSeekV4IndexerIMMADevice.inc"
 #include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
 #include "CUDADeepSeekV4TransposedSparse.inc"
 }
@@ -191,15 +192,21 @@ namespace llaminar2::deepseek4::cuda_detail
 #undef DSV4_BACKEND_NAMESPACE
 #include "CUDADeepSeekV4FusedWoDevice.cuh"
 
+#include "CUDADeepSeekV4JoinedIndexer.cuh"
+#include "kernels/cuda/ops/CUDAPeerPushPrefixInline.cuh"
+#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
+#include "CUDADeepSeekV4IndexerFP8Group.cuh"
+#include "kernels/common/CountedIndexerPass.h"
+#include "kernels/common/OrderedVisibleTileWork.h"
 namespace llaminar2::deepseek4::cuda::pre_attention
 {
 namespace
 {
-    /** @brief Publish the FP32 window query or the transposed HCA query and compact keys
+    /** @brief Publish the original window or HCA query image and any compact keys
      * before sparse decoding borrows the ingress slab. All map operands remain references
      * to grid-constant storage for the whole TMA lifetime.
      */
-    template<CompressedAccess Access>
+    template<CompressedAccess Access, CountedRoutedArithmetic Family>
     __global__ __launch_bounds__(256, 2) void countedUnindexedPreAttention(
         const __grid_constant__ ingress::PrefillIngressArgs a,
         const __grid_constant__ ingress::HopperIngressMaps maps,
@@ -213,23 +220,123 @@ namespace
         if (a.query.count != 1 || a.stripeDegree || f.sparse.access != Access ||
             f.resident == 0 || f.resident > a.mix.projections[0].columns * a.mix.reduction / (4u * ingress::Threads) ||
             blockDim.x != ingress::Threads || ingress::sharedAddress(storage) % 1024) cuda_detail::invalidDeviceState();
-        ingress::countedIngressPhase<ingress::IngressMember::HopperBF16, ingress::HopperIngressMaps, true, true>(
+        constexpr bool packed = Family == CountedRoutedArithmetic::GroupedBF16;
+        ingress::countedIngressPhase<ingress::IngressMember::HopperBF16, ingress::HopperIngressMaps, packed,
+            ingress::IngressRegion::JoinedUnindexed>(
             a, f.resident, maps, storage);
         cooperative_groups::this_grid().sync();
-        constexpr auto reader = Access == CompressedAccess::All ? split_output::FusedWoMember::Transposed
-                                                                : split_output::FusedWoMember::Window;
+        constexpr auto reader = Access == CompressedAccess::None ? split_output::FusedWoMember::Window :
+            packed ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
     }
+    namespace wire = ::llaminar2::cuda::peer_push_row_sharded;
+    /** @brief Counted score and top-k, confined to the retired ingress slab. */
+    __device__ __forceinline__ void scorePasses(const IndexerTopKArgs &args, unsigned char *storage, const PeerPushPrefixBinding &exchange)
+    {
+        using Bank = indexer_fp8::GroupStorage<2>;
+        static_assert(sizeof(Bank) <= kDynamicBytes);
+        const auto rows = static_cast<unsigned>(cuda_detail::liveRows(args.extent));
+        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4)
+            cuda_detail::invalidDeviceState();
+        const unsigned start = args.positions[0];
+        const auto pass = CountedIndexerPass::forChunk(start, rows, 4, args.topK, args.poolRows, args.scoreRows);
+        if (!pass.rows) cuda_detail::invalidDeviceState();
+        const auto grid = cooperative_groups::this_grid();
+        const bool striped = args.stripeDegree != 0;
+        const auto stripe = striped ? ShortlistStripe::make(args.stripeDegree, args.stripeRank, args.extent.rows, start, rows) : ShortlistStripe{};
+        const unsigned total = striped ? stripe.local : rows;
+        const unsigned batch = striped ? stripedBatch(stripe, pass.rows) : pass.rows;
+        if (striped && total && (!pass.pitch || !batch || batch > pass.rows)) cuda_detail::invalidDeviceState();
+        for (unsigned base = 0; base < total;)
+        {
+            const unsigned count = min(batch, total - base);
+            const auto span = OrderedVisibleTileSpan::atOrAfter(start + (striped ? stripe.query(base) : base), count, ShortlistStripe::threshold);
+            if (span.rows && pass.pitch)
+            {
+                indexer_fp8::scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch,
+                    *reinterpret_cast<Bank *>(storage), stripe);
+                grid.sync();
+            }
+            auto &radix = counted_indexer::radixBank(storage);
+            for (unsigned r = block(); r < count; r += stride())
+            {
+                const auto visible = counted_indexer::visibleKeys(args, start + (striped ? stripe.query(base+r) : base+r));
+                counted_indexer::publishShortlistRow<256>(args, base + r, r, visible, true, pass.pitch,
+                    radix, counted_indexer::radixStageWords());
+                __syncthreads();
+            }
+            base += count;
+            grid.sync(); // retire all readers before score reuse or sparse consumption
+        }
+        if (striped && stripe.sent) {
+            if (wire::gatherPrefix(exchange, args.selected, stripe.sent, stripe.stride)) cuda_detail::invalidDeviceState();
+            grid.sync();
+        }
+    }
+    /** @brief After the last score read, the retired index query image becomes
+     * the rank-major receive bank. No sparse CTA reads it before the collective
+     * phase and all local suffix writers have joined. Empty stripes touch no peer.
+     */
+    template<split_output::FusedWoMember Member, CountedRoutedArithmetic Family>
+    __global__ __launch_bounds__(256, 2) void countedSelectedPreAttention(
+        const __grid_constant__ ingress::PrefillIngressArgs a,
+        const __grid_constant__ ingress::HopperIngressMaps maps,
+        const __grid_constant__ split_output::FusedWoArguments f,
+        const __grid_constant__ split_output::Descriptors out,
+        const __grid_constant__ IndexerTopKArgs index,
+        const __grid_constant__ PeerPushPrefixBinding exchange)
+    {
+        extern __shared__ __align__(1024) unsigned char storage[];
+        if (a.query.count != 2 || a.stripeDegree != index.stripeDegree || f.sparse.access != CompressedAccess::Selected ||
+            f.resident == 0 || f.resident > a.mix.projections[0].columns * a.mix.reduction / (4u * ingress::Threads) ||
+            blockDim.x != ingress::Threads || ingress::sharedAddress(storage) % 1024) cuda_detail::invalidDeviceState();
+        constexpr bool packed = Family == CountedRoutedArithmetic::GroupedBF16;
+        static_assert(packed || Member == split_output::FusedWoMember::Decoded);
+        ingress::countedIngressPhase<ingress::IngressMember::HopperBF16, ingress::HopperIngressMaps, packed,
+            ingress::IngressRegion::JoinedIndexed>(
+            a, f.resident, maps, storage);
+        cooperative_groups::this_grid().sync();
+        if constexpr (packed) scorePasses(index, storage, exchange);
+        else exact_index::publish(index, storage);
+        split_output::fusedWoPhase<Member, true>(f, out, storage);
+    }
+
 }
 
-const void *prepareUnindexed(CompressedAccess access)
+const void *prepareJoined(CompressedAccess access, SparseQueryImage image, CountedRoutedArithmetic family)
 {
     if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 joined prefill requires cold resource admission");
-    if (access != CompressedAccess::All && access != CompressedAccess::None)
-        throw std::invalid_argument("DeepSeek-V4 unindexed prefill cannot consume a shortlist");
-    const auto *entry = access == CompressedAccess::All
-        ? reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All>)
-        : reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None>);
+    const auto *entry = [access, image, family]() -> const void * {
+        constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
+        constexpr auto exact = CountedRoutedArithmetic::ExactQ8;
+        if (family == exact && image == SparseQueryImage::FloatHeads)
+        {
+            switch (access)
+            {
+            case CompressedAccess::None: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, exact>);
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
+            case CompressedAccess::All: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, exact>);
+            case CompressedAccess::Selected: return reinterpret_cast<const void *>(countedSelectedPreAttention<split_output::FusedWoMember::Decoded, exact>);
+#endif
+            default: break;
+            }
+        }
+        if (family != grouped) throw std::invalid_argument("DeepSeek-V4 exact pre-sum requires the original FP32 query reader");
+        switch (access)
+        {
+        case CompressedAccess::All: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped>);
+        case CompressedAccess::None: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
+        case CompressedAccess::Selected:
+            if (image == SparseQueryImage::TransposedBF16)
+                return reinterpret_cast<const void *>(countedSelectedPreAttention<split_output::FusedWoMember::Transposed, grouped>);
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
+            if (image == SparseQueryImage::FloatHeads)
+                return reinterpret_cast<const void *>(countedSelectedPreAttention<split_output::FusedWoMember::Decoded, grouped>);
+#endif
+            throw std::invalid_argument("DeepSeek-V4 joined CSA requires a compiled sparse query reader");
+        }
+        throw std::invalid_argument("DeepSeek-V4 joined prefill requires a known compressed reader");
+    }();
     cudaFuncAttributes attrs{};
     auto status = cudaFuncGetAttributes(&attrs, entry);
     if (status == cudaSuccess && attrs.maxDynamicSharedSizeBytes < int(kDynamicBytes))

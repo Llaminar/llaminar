@@ -282,7 +282,7 @@ namespace
             else if (const auto *p = prefill())
                 requirePost(sum && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
                     sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n) &&
-                    sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16Trunk
+                    sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16AttentionBlock
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
                     "DeepSeek-V4 prefill output sum must consume its producer's physical image and exact live prefix");
             else requirePost(sum ? !sum->live_rows : std::holds_alternative<int>(rows_) && !raw_,
@@ -447,7 +447,7 @@ namespace
                     using namespace backend::split_output;
                     const Arguments args{p->rows,*binding.raw,
                         {a.input,static_cast<const std::uint16_t *>(a.weight),a.output,unsigned(a.groups),unsigned(a.rank),unsigned(a.groupWidth)},
-                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16Trunk};
+                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16AttentionBlock};
                     fusedCut_ = std::make_shared<const FusedWoOutputCut>(FusedWoOutputCut{args,layout,stripe});
                 }
                 else if (p)
@@ -522,7 +522,11 @@ namespace
                     if (lease.name && std::string(lease.name) == kPrefillOutputSplitBank)
                         h = mixPrefillScratchAddress(h, lease.lease ? lease.lease->data() : nullptr);
             }
-            if (const auto *p = prefill()) h = (h ^ p->bf16Trunk) * 1099511628211ull;
+            if (const auto *p = prefill())
+            {
+                h = (h ^ p->bf16Trunk) * 1099511628211ull;
+                h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
+            }
             if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
             if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
@@ -1570,7 +1574,7 @@ std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph 
     const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier)
 {
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
-        rows.bf16Trunk ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
+        rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
     requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
         RetainedOutputProjection::Capture::Fused);

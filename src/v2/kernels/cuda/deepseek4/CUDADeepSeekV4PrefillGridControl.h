@@ -10,6 +10,7 @@
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace llaminar2::deepseek4::cuda
 {
@@ -27,9 +28,21 @@ namespace llaminar2::deepseek4::cuda
     class DenseTPPrefillGridControl final
     {
     public:
-        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse, FusedTransposed, JoinedWindow };
+        enum class WoCut : std::uint8_t
+        {
+            ProjectionNode, FusedSparse, FusedTransposed, JoinedWindow, JoinedIndexed, JoinedStriped,
+            JoinedDecoded, ///< FP32 query heads, original K16 recurrence and FP32 partial before the terminal sum.
+            JoinedExactWindow, ///< FP32 residual trunk with the original BF16 projection wave.
+            JoinedExactDecoded, ///< Same trunk with exhaustive or exact MXFP4-selected K16 attention.
+        };
+        /** @return True only for an explicit equal-prefix collective in the pre-sum grid. */
+        [[nodiscard]] bool exchangesShortlist() const noexcept;
         /** @return Whether the entire local counted prefix and projection share one work handle. */
         [[nodiscard]] bool joinsIngress() const noexcept;
+        /** @return The arithmetic of the absorbed ingress, absent for separate launch owners. */
+        [[nodiscard]] std::optional<CountedRoutedArithmetic> joinedIngress() const noexcept;
+        /** @return Whether sparse readers retire inside the original local Wo producer. */
+        [[nodiscard]] bool fusesProjection() const noexcept;
         /** @return Main query storage selected by the admitted sparse contraction. */
         [[nodiscard]] SparseQueryImage sparseImage() const noexcept;
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,

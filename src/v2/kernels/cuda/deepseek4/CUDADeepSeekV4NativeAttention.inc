@@ -15,6 +15,7 @@
 #include "CUDADeepSeekV4SpreadGeometry.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/CountedIndexerPass.h"
+#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
 #include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
@@ -91,7 +92,7 @@ namespace
             // Even when every key fits, or the chunk is empty, the controller explicitly
             // publishes zero before the native collective. No vacuous scoring CTAs.
             *i.wireRows=static_cast<int>(stripe.sent);
-            return min(resident,min(stripe.local,max(8u,pass.rows&~7u)));
+            return min(resident, stripedBatch(stripe, pass.rows));
         }
         if (s.arithmetic != IndexerArithmetic::Exact)
             return min(resident, min(rows, pass.rows)); // One radix owner per live pass row.
@@ -383,7 +384,8 @@ struct NativeAttentionProgram::Impl
     NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
     int admittedContext = 0;
     unsigned liveOutputBlocks = 0;
-    bool joined = false; ///< Requires the dense roster and its ingress operand maps.
+    std::optional<CountedRoutedArithmetic> joined; ///< Dense roster and ingress map family, sealed before capture.
+    std::optional<PeerPushPrefixBinding> exchange; ///< Original participant-local endpoint, never a new communicator.
 };
 
 NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device, NativeAttentionPhase phase,
@@ -495,25 +497,36 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     if (b.decoded.has_value() != predecode)
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
-    p.joined = b.ingress == CountedIngressCut::Joined;
-    const bool joinedHCA = transposed && a.access == CompressedAccess::All;
-    if ((joinedHCA && !p.joined) || (p.joined && !joinedHCA &&
-        (!fusedWindow || a.pool || a.format.headDim != 512 || a.format.ropeDim != 64)))
-        throw std::invalid_argument("DeepSeek-V4 joined ingress requires an unindexed window or transposed HCA reader");
+    p.joined = b.joinedIngress;
+    const bool exact = p.joined == CountedRoutedArithmetic::ExactQ8;
+    const bool decoded = !transposed && b.fusedWo && predecode && a.format.headDim == 512 &&
+        a.format.ropeDim == 64 && a.rope.ropeDim == 64;
+    const bool joinedHCA = a.access == CompressedAccess::All && a.ratio == 128 && (exact ? decoded : transposed);
+    const bool joinedCSA = p.joined && a.access == CompressedAccess::Selected && a.ratio == 4 &&
+        (exact ? decoded && b.queryImage == IndexQueryImage::FloatHeads && b.indexerArithmetic == IndexerArithmetic::Exact :
+            (transposed || decoded) && b.queryImage == IndexQueryImage::SwizzledE4M3 &&
+                b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
+    if ((transposed && a.access == CompressedAccess::All && !p.joined) ||
+        (p.joined && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
+            a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
+        throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
+    if (b.exchange.has_value() != (joinedCSA && a.stripeDegree != 0))
+        throw std::invalid_argument("DeepSeek-V4 peer prefix requires an explicitly striped joined CSA reader");
+    p.exchange = b.exchange;
     if (b.fusedWo && (b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || (!predecode && !fusedWindow)))
         throw std::invalid_argument("DeepSeek-V4 fused Wo requires the original counted TP window or decoded sparse owner");
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
     if (const auto &f = b.fusedWo)
     {
         const auto &out = f->projection;
-        if (out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
+        if (((exact || (joinedCSA && decoded)) && out.bf16Sum) ||
+            out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
             out.raw.ring != raw.ring || out.raw.kv != raw.kv || out.raw.window != raw.window ||
             out.stripe.input != a.output || f->stripeActivation != reinterpret_cast<std::uint16_t *>(a.output) ||
             reinterpret_cast<std::uintptr_t>(f->stripeActivation) % kSplitOutputAlignment ||
             !out.stripe.groups || std::uint64_t(out.stripe.groups)*out.stripe.reduction !=
                 std::uint64_t(a.heads)*a.format.headDim || out.stripe.reduction % kSplitOutputReduction ||
-            out.full.input != out.stripe.output || f->stripeLayout.rowsPerGroup() !=
-                split_output::roundTiles(m,kSplitOutputRows)*kSplitOutputRows)
+            out.full.input != out.stripe.output || f->stripeLayout.rowsPerGroup() != static_cast<unsigned>(m))
             throw std::invalid_argument("DeepSeek-V4 fused Wo lost its original attention and output operands");
         f->stripeLayout.requireDisjoint(f->stripeActivation, out.planes,
             prefillOutputSplitBytes(m, out.stripe.groups, out.stripe.reduction, out.full.reduction));
@@ -547,7 +560,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 if (transposed) p.rows.groups = 1u; // One CTA owns all heads of a live query.
                 if (p.joined)
                 {
-                    entry = pre_attention::prepareUnindexed(a.access);
+                    entry = pre_attention::prepareJoined(a.access, b.sparseImage, *p.joined);
                     shared = pre_attention::kDynamicBytes;
                 }
                 else
@@ -581,7 +594,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
-            const auto *entry = p.joined ? pre_attention::prepareUnindexed(a.access)
+            const auto *entry = p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, *p.joined)
                                          : split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window);
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
                 p.joined ? pre_attention::kDynamicBytes : split_output::kFusedWoDynamicShared,
@@ -620,7 +633,33 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         const auto threshold = i.poolRows <= i.topK || first >= INT_MAX ? INT_MAX : static_cast<unsigned>(first);
         p.indexed = CompetitiveShortlist{i, {static_cast<unsigned>(i.ratio), backend::kThreads,
             static_cast<unsigned>(deepSeekV4IndexerScoreGridX(i.poolRows))}, threshold};
-        if (prefill)
+        if (joinedCSA)
+        {
+            // No second admission or launch for the shortlist. The score and radix
+            // phases borrow the already admitted joined window of dynamic storage.
+            if (i.format.fp8() == exact || i.format.headDim != 128 || i.heads != 64 || i.topK != 512 ||
+                i.stripeDegree != a.stripeDegree || i.wireRows ||
+                (!p.exchange && (i.stripeRank || a.rankMajor)))
+                throw std::invalid_argument("DeepSeek-V4 joined indexer has inconsistent score or transport operands");
+            p.indexed->arithmetic = b.indexerArithmetic;
+            if (const auto &exchange = p.exchange)
+            {
+                const auto &peer = exchange->binding;
+                const auto &layout = peer.layout;
+                const auto src = reinterpret_cast<std::uintptr_t>(i.selected);
+                const auto dst = reinterpret_cast<std::uintptr_t>(i.query);
+                const auto bytes = std::size_t(m) * PeerPushPrefix::columns * sizeof(std::int32_t);
+                if (!peer.endpoints || !peer.abort || !layout.blocks || layout.blocks > INT_MAX ||
+                    layout.bank_elements != layout.blocks * PeerPushLayout::elements_per_block ||
+                    layout.participants < 2 || static_cast<unsigned>(layout.participants) != i.stripeDegree ||
+                    peer.rank < 0 || peer.rank >= layout.participants || static_cast<unsigned>(peer.rank) != i.stripeRank ||
+                    i.stripeDegree > static_cast<unsigned>(m)/8u || i.scoreRows < 8 || i.poolRows <= i.topK ||
+                    exchange->rankMajor != a.rankMajor || reinterpret_cast<std::uintptr_t>(a.rankMajor) != dst ||
+                    src % alignof(uint4) || dst % alignof(uint4) || (src > dst ? src - dst : dst - src) < bytes)
+                    throw std::invalid_argument("DeepSeek-V4 peer prefix lost its communicator or exact rank-major banks");
+            }
+        }
+        else if (prefill)
         {
             if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 counted indexer requires cold shared-memory admission");
             const auto check = [](cudaError_t status, const char *operation) {

@@ -27,11 +27,11 @@ __device__ __forceinline__ std::uint32_t pairRNE(float lo,float hi)
 }
 
 /** @brief Round each consumed input once (four lanes/vector), materializing
- * exactly the complete tiles in the live slab. Final-tile padding is freshly
- * zeroed, not borrowed from the previous request or assumed clean. */
+ * the live slab and zeroing the in-bounds tail of its last tile. The
+ * activation descriptor supplies zeros beyond the physical row bound. */
 __device__ __forceinline__ void producePlane(Matrix a,std::uint16_t *plane,unsigned rows,unsigned cap)
 {
-    const unsigned rowWidth = padded(a.reduction,K), live = padded(rows,M);
+    const unsigned rowWidth = padded(a.reduction,K), live = min(cap,padded(rows,M));
     for (auto i=(std::size_t(pre_attention::block())*Threads+pre_attention::thread())*4u, end=std::size_t(live)*a.groups*rowWidth;
          i<end; i+=std::size_t(pre_attention::stride())*Threads*4u)
     {
@@ -54,16 +54,16 @@ __device__ __forceinline__ unsigned sharedAddress(const void *p) { return static
 
 template<bool Paired>
 __device__ __forceinline__ void issue(const Maps &maps,Element *slot,std::uint64_t *ready,
-    Matrix a,unsigned cap,unsigned g,unsigned row,unsigned col,unsigned k)
+    Matrix a,unsigned g,unsigned row,unsigned col,unsigned k)
 {
     if (pre_attention::thread()==0)
     {
         const unsigned bytes=(Paired ? 2*AWords+BWords/2 : AWords+(maps.mappedWeight?BWords:0u))*sizeof(Element);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
             :: "r"(sharedAddress(ready)),"r"(bytes) : "memory");
-        SM90_TMA_LOAD_2D::copy(&maps.a,ready,0,slot,int(k),int(g*cap+row));
+        SM90_TMA_LOAD_3D::copy(&maps.a,ready,0,slot,int(k),int(row),int(g));
         if constexpr (Paired) {
-            SM90_TMA_LOAD_2D::copy(&maps.a,ready,0,slot+AWords,int(k),int(g*cap+row+M));
+            SM90_TMA_LOAD_3D::copy(&maps.a,ready,0,slot+AWords,int(k),int(row+M),int(g));
             SM90_TMA_LOAD_2D::copy(&maps.pairedWeight,ready,0,slot+2*AWords,int(k),int(g*a.columns+col));
         } else if (maps.mappedWeight)
             SM90_TMA_LOAD_2D::copy(&maps.b,ready,0,slot+AWords,int(k),int(g*a.columns+col));
@@ -116,7 +116,7 @@ __device__ __forceinline__ void accumulate(WarpMma mma,WarpSlice thr,Element *ba
  * Each TMA stage is used by both warp groups before its next write. */
 template<bool Paired = false>
 __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element *storage,std::uint64_t *ready,
-    unsigned rows,unsigned cap,std::uint16_t *plane=nullptr)
+    unsigned rows,std::uint16_t *plane=nullptr)
 {
     const unsigned wg = pre_attention::thread()/128u, lane = pre_attention::thread()%128u;
     const auto mma = make_tiled_mma(Mma{});
@@ -144,7 +144,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
         clear(c);
 #pragma unroll
         for (unsigned i=0;i<Slots;++i)
-            if (i<reduce) issue<Paired>(maps,storage+i*Words,ready+i,a,cap,group,row,col,i*K);
+            if (i<reduce) issue<Paired>(maps,storage+i*Words,ready+i,a,group,row,col,i*K);
         for (unsigned i=0;i<reduce;++i)
         {
             const unsigned slot = i%Slots;
@@ -154,7 +154,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
             accumulate<Paired>(mma,thr,base,wg,c);
             __syncthreads();
             if (i+Slots<reduce)
-                issue<Paired>(maps,base,ready+slot,a,cap,group,row,col,(i+Slots)*K);
+                issue<Paired>(maps,base,ready+slot,a,group,row,col,(i+Slots)*K);
         }
         if (plane)
         {
@@ -190,10 +190,10 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
 /** @brief Select the exact task geometry using live rows, without changing
  * the tile count: doubling M and halving N preserves complete-grid work. */
 __device__ __forceinline__ void projectLive(Matrix a, const Maps &maps, Element *storage,
-                                           std::uint64_t *ready, unsigned rows, unsigned cap, std::uint16_t *plane=nullptr)
+                                           std::uint64_t *ready, unsigned rows, std::uint16_t *plane=nullptr)
 {
     if (maps.pairedWeightBound && rows%(2*M)==0)
-        project<true>(a,maps,storage,ready,rows,cap,plane);
+        project<true>(a,maps,storage,ready,rows,plane);
     else
-        project(a,maps,storage,ready,rows,cap,plane);
+        project(a,maps,storage,ready,rows,plane);
 }

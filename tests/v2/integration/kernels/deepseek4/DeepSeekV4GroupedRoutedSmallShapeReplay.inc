@@ -21,7 +21,8 @@ cudaError_t recordDeepSeekV4HCMixerOracle(deepseek4::HCReadArgs direct, deepseek
     const float *weights, float *directMix, float *originalMix, float *directParts, float *originalParts,
     cudaStream_t stream);
 }
-#include "DeepSeekV4CountedUnindexedReplay.inc"
+#include "DeepSeekV4CountedPreSumReplay.inc"
+#include "DeepSeekV4CountedPeerReplay.inc"
 
 TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
 {
@@ -33,21 +34,54 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHCAReplay)
     replayGroupedPost(GroupedReplay::JoinedHCA);
 }
 
+TEST_F(DeepSeekV4CUDAKernels, CountedCSAReplay)
+{
+    replayGroupedPost(GroupedReplay::JoinedCSA);
+}
+
+/** @test Terminal FP32 partial vs the original five-site counted graph, including both independent Wo matrices. */
+TEST_F(DeepSeekV4CUDAKernels, CountedDecodedCSAReplay)
+{
+    replayGroupedPost(GroupedReplay::JoinedDecoded);
+}
+
 TEST_F(DeepSeekV4CUDAKernels, CountedWindowReplay)
 {
     replayGroupedPost(GroupedReplay::JoinedWindow);
 }
 
-void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
+/** @test FP32-trunk pre-sums paired with the mapped unweighted route-slot producer. */
+TEST_F(DeepSeekV4CUDAKernels, CountedExactWindowReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::ExactWindow, 1));
+    replayGroupedPost(GroupedReplay::ExactWindow);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedExactHCAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::ExactHCA, 16));
+    replayGroupedPost(GroupedReplay::ExactHCA);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedExactCSAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::ExactCSA, 7));
+    replayGroupedPost(GroupedReplay::ExactCSA);
+}
+
+void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
-    constexpr auto routedArithmetic = CountedRoutedArithmetic::GroupedBF16;
+    const bool mapped = usesExactTrunk(scenario);
+    const auto routedArithmetic = mapped ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     using Projection = ll::cuda::FloatingDecodeProjection;
     using Matrix = ll::DeviceNativeQuantisedMatrixDesc;
     // The FP8 TMA backing requires full 64-row capacity tiles; live rows remain ragged.
-    constexpr int capacity = 256, hidden = 4096, localF = 1024, experts = 256, topK = 6;
-    constexpr int hc = 4, mixWidth = (2 + hc) * hc, slots = capacity * topK;
+    ASSERT_TRUE(capacity == 256 || (mapped && capacity > 0 && capacity < 32));
+    constexpr int hidden = 4096, localF = 1024, experts = 256, topK = 6;
+    constexpr int hc = 4, mixWidth = (2 + hc) * hc;
+    const int slots = capacity * topK;
     constexpr int partitions = ll::MoEProjectionNumericalContract::ordered_k_partitions;
     constexpr std::uint64_t generation = 109;
     int ordinal = -1;
@@ -55,8 +89,9 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
     const auto device = ll::DeviceId::cuda(ordinal);
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
-    ASSERT_EQ(ordinal, 0) << "Grouped replay must use the ordinal qualified before launch";
-    ASSERT_TRUE(hardware.major == 9 && hardware.minor == 0) << "Grouped replay requires SM90 at ordinal zero";
+    const int participant = peer_ ? peer_->participant : 0;
+    ASSERT_EQ(ordinal, participant) << "Grouped replay must use the ordinal qualified before launch";
+    ASSERT_TRUE(hardware.major == 9 && hardware.minor == 0) << "Grouped replay requires SM90";
     // These are test setup/replay inputs, not graph nodes. Complete the copy
     // before inspecting either status, so source lifetime never depends on
     // pageable staging, an assertion return, or successful graph submission.
@@ -106,7 +141,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
     DeviceBuffer<ll::DeviceMoELayerRuntime> runtime(1);
     std::vector<ll::DeviceMoELayerRuntime> hostRuntime(1);
     auto &source = hostRuntime.front();
-    source.participant_id = 0;
+    source.participant_id = participant;
     source.participant_count = 2;
     source.active_epoch = 1;
     source.expert_count = experts;
@@ -122,16 +157,17 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
     source.expert_offsets = offsets.data;
     source.grouped_token_ids = grouped.data;
     source.grouped_route_weights = groupedWeights.data;
-    // Replay the pointer-free device ABI for the original TP0 cut. The
+    // Replay the pointer-free device ABI for this original TP cut. The
     // projection descriptors below point only to this fixture's local weights.
     struct RecordedFragment { ll::MoEOverlayJointRouteTarget target; std::uint32_t h, full, first, local; };
-    const RecordedFragment fragment{ll::MoEOverlayJointRouteTarget::fromOriginalCohort(experts, 0, 0, 0),
-        hidden, 2 * localF, 0, localF};
+    const auto firstColumn = static_cast<std::uint32_t>(participant * localF);
+    const RecordedFragment fragment{ll::MoEOverlayJointRouteTarget::fromOriginalCohort(experts, participant, 0, 0),
+        hidden, 2 * localF, firstColumn, localF};
     source.intermediate_shard = std::bit_cast<ll::DeviceMoEIntermediateShardBinding>(fragment);
     ASSERT_TRUE(source.intermediate_shard.enabled());
     ASSERT_EQ(source.intermediate_shard.modelColumns(), hidden);
     ASSERT_EQ(source.intermediate_shard.intermediateColumns(), 2 * localF);
-    ASSERT_EQ(source.intermediate_shard.firstIntermediateColumn(), 0);
+    ASSERT_EQ(source.intermediate_shard.firstIntermediateColumn(), firstColumn);
     ASSERT_EQ(source.intermediate_shard.localIntermediateColumns(), localF);
     for (int expert = 0; expert < experts; ++expert)
     {
@@ -142,7 +178,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
             .owner_participant = -1, .local_slot = expert,
             .flags = ll::toMoEExpertFlags(ll::DeviceMoEExpertFlags::Valid | ll::DeviceMoEExpertFlags::Resident |
                 ll::DeviceMoEExpertFlags::LocalCompute), .projection_set = ll::DeviceMoEProjectionSet::IntermediateShard};
-        ASSERT_EQ(ll::selectMoEIntermediateShardRow(source.intermediate_shard, bank, expert, 0).disposition,
+        ASSERT_EQ(ll::selectMoEIntermediateShardRow(source.intermediate_shard, bank, expert, participant).disposition,
             ll::MoEIntermediateShardRowDisposition::Local);
     }
     ASSERT_NO_FATAL_FAILURE(uploadInput(runtime, hostRuntime));
@@ -180,8 +216,10 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
     const auto activationPolicy = ll::ExpertSwiGLUActivationPolicy::fromOperandLimit(10.0f);
     const RowExtent extent{capacity, live.data};
     using FP8Geometry = ll::deepseek4::SharedFP8Geometry;
-    DeviceBuffer<unsigned char> packedShared(FP8Geometry::packedTripletBytes());
+    DeviceBuffer<float> canonical(mapped ? compact.count : 0);
+    DeviceBuffer<unsigned char> packedShared(mapped ? 0 : FP8Geometry::packedTripletBytes());
     std::shared_ptr<const ll::deepseek4::SharedFP8PreparedOwner> fp8Owner;
+    if (!mapped)
     {
         ASSERT_TRUE(requiresGroupedRoutedPrefillWorkspace(routedArithmetic));
         std::vector<unsigned char> payload(packedShared.count, 0x28); // E4M3 0.25
@@ -194,7 +232,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
             ll::deepseek4::SharedFP8PreparedOwner{
                 ll::deepseek4::SharedFP8PreparedPlanes::fromTriplet(span(packedShared)), {}});
     }
-    const backend::PackedPrefillPostAttentionBinding binding{
+    backend::PackedPrefillPostAttentionBinding binding{
         .rows = ll::DeviceRowRange::deviceCounted(capacity, live.data),
         .attention = backend::ReducedAttentionHCBinding{
             {extent, hc, hidden, reduced.data, post.data, comb.data, prior.data, trunk.data}, {}, {}},
@@ -221,15 +259,26 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
             {reinterpret_cast<std::uint16_t *>(compact.data),
              countedPrefillRoutedBytes(capacity, topK, hidden) / sizeof(std::uint16_t)}, span(middle)},
         .routedArithmetic = routedArithmetic};
+    if (mapped)
+    {
+        // The CPU cohort reducer, not this post, owns weighting and the final
+        // fold. Exercise the original local scatter with all slots CUDA-owned.
+        binding.boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::MappedIntermediateShard};
+        binding.routed.canonical = span(canonical);
+        binding.routed.routed = {};
+        binding.combined = {};
+        binding.groupedBF16.reset();
+    }
     if (scenario != GroupedReplay::Mixer)
     {
-        ll::initializeCUDAHardwareMetadata();
+        if (!peer_) ll::initializeCUDAHardwareMetadata();
         std::vector<int> routes(slots);
         for (int i = 0; i < slots; ++i) routes[i] = i % experts;
         ASSERT_NO_FATAL_FAILURE(uploadInput(hash, routes));
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
-            device, binding, span(rounded), generation, ll::NativeCoResidencyReservation::reserveProcessors(1u));
-        replayCountedUnindexed(scenario, joinedPost, binding.rows, live, ordinal, generation);
+            device, binding, span(rounded), generation,
+            ll::NativeCoResidencyReservation::reserveProcessors(participant ? hardware.multiProcessorCount - 16u : 1u));
+        replayCountedPreSum(scenario, joinedPost, binding.rows, live, ordinal, generation);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold
@@ -360,7 +409,8 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario)
     ASSERT_TRUE(capture.instantiate());
 
     namespace transition_tape = ll::test::grouped_transition;
-    static_assert(capacity == transition_tape::capacity && hidden == transition_tape::hidden &&
+    ASSERT_EQ(capacity, transition_tape::capacity);
+    static_assert(hidden == transition_tape::hidden &&
         experts == transition_tape::experts && topK == transition_tape::topK &&
         kGroupedBF16PostThreads == transition_tape::threads);
     const bool transitionCovered = transition_tape::supportsStride(admittedGrid);

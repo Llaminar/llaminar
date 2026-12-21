@@ -11,6 +11,7 @@
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
+#include "collective/PeerPushPrefix.h"
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -43,9 +44,6 @@ namespace llaminar2::deepseek4::cuda
         PrefillDecodedKVLayout layout;
     };
 
-    /** @brief Whether the counted sparse reader owns ingress publication in its grid. */
-    enum class CountedIngressCut : std::uint8_t { Separate, Joined };
-
     /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
     struct NativeAttentionBinding
     {
@@ -60,7 +58,8 @@ namespace llaminar2::deepseek4::cuda
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Same immutable recipe as ingress.
         IndexQueryImage queryImage = IndexQueryImage::FloatHeads; ///< Typed index operand at the graph edge.
         SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
-        CountedIngressCut ingress = CountedIngressCut::Separate; ///< Set by the original dense grid, not the query format.
+        std::optional<CountedRoutedArithmetic> joinedIngress; ///< Original dense roster owns the trunk and query policy together.
+        std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum };

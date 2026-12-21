@@ -1,4 +1,5 @@
 #pragma once
+#include "CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerOrderedKey.cuh"
 
@@ -55,14 +56,18 @@ template<unsigned FixedWidth = 0>
 __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
     int visible, bool skipAllFitScores, unsigned scorePitch, RadixBank &bank, unsigned stageWords = 0u)
 {
-    static_assert(FixedWidth == 0 || FixedWidth == kRadixFixedWidth);
+    static_assert(FixedWidth == 0 || FixedWidth == 256 || FixedWidth == kRadixFixedWidth);
+    const auto tid = [] {
+        if constexpr (FixedWidth == 256) return pre_attention::thread();
+        else return threadIdx.x;
+    };
     const unsigned width = FixedWidth ? FixedWidth : blockDim.x;
     const auto threads = static_cast<int>(width);
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
     if (skipAllFitScores && visible <= a.topK)
     {
-        for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += threads) out[k] = k < keep ? k : -1;
+        for (auto k = static_cast<int>(tid()); k < a.topK; k += threads) out[k] = k < keep ? k : -1;
         return;
     }
     const float *scores = a.scores + static_cast<std::size_t>(passRow) * scorePitch;
@@ -72,12 +77,12 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
     auto &prefix = bank.prefix;
     auto &prefixMask = bank.prefixMask;
     auto &remaining = bank.remaining;
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, warps = width / 32u;
-    if (threadIdx.x == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); bank.wholeBucket = 0; }
+    const unsigned lane = tid() & 31u, warp = tid() >> 5, warps = width / 32u;
+    if (tid() == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); bank.wholeBucket = 0; }
     __syncthreads();
     for (int shift = 24; shift >= 0 && keep > 0; shift -= 8)
     {
-        for (auto digit = threadIdx.x; digit < 256u; digit += width) histogram[digit] = 0;
+        for (auto digit = tid(); digit < 256u; digit += width) histogram[digit] = 0;
         __syncthreads();
         const unsigned mask = prefixMask, want = prefix;
         const bool fromGlobal = !stage || shift == 24;
@@ -95,7 +100,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
             if (live && (key & mask) == want) atomicAdd(&histogram[(key >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
-        if (threadIdx.x < 32u)
+        if (tid() < 32u)
         {
             // First warp searches disjoint descending ranges. Only the lane
             // owning the cutoff publishes the next prefix and remaining rank.
@@ -190,7 +195,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < a.topK; i += threads)
+    for (int i = tid(); i < a.topK; i += threads)
         if (i >= keep) out[i] = -1;
 }
 

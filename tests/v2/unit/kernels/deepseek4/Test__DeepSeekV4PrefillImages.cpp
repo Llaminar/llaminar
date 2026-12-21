@@ -3,12 +3,19 @@
  * These tests exercise the production encoders and geometry, never a CUDA runtime.
  */
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
 #include "tensors/Tensors.h"
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
+#include "kernels/deepseek4/DeepSeekV4FusedWoAOperandLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
-#include "kernels/deepseek4/DeepSeekV4ShortlistStripe.cuh"
+#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
+#include "kernels/common/CountedIndexerPass.h"
+#include "collective/PeerPushPrefix.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#endif
 #include "loaders/DeepSeekV4QueryFP8Source.h"
 #include "tensors/MXFP4E4M3Operand.h"
 #include <gtest/gtest.h>
@@ -20,6 +27,161 @@
 
 namespace llaminar2::deepseek4
 {
+/** @test Bound every group to its own physical row interval, not the next
+ * M64 multiple. Include one-row, odd and multi-tile captures and tight K tails. */
+TEST(DeepSeekV4PrefillImages, CompactWoGroupBounds)
+{
+    constexpr unsigned dim = 128, headsPerGroup = 3, reduction = headsPerGroup * dim;
+    for (unsigned groups : {1u, 3u, 4u, 7u})
+    for (unsigned cap : {1u, 2u, 4u, 7u, 8u, 16u, 31u, 32u, 63u, 64u, 65u, 127u, 128u, 129u})
+    {
+        const auto heads = groups * headsPerGroup;
+        const std::size_t words = std::size_t(cap) * heads * dim;
+        const auto bind = [&](std::size_t bytes) {
+            return FusedWoAOperandLayout::bind(cap, heads, dim, groups, reduction, bytes);
+        };
+        const auto layout = bind(words * sizeof(std::uint16_t));
+        EXPECT_EQ(layout.rowsPerGroup(), cap);
+        EXPECT_EQ(layout.bytes(), words * sizeof(std::uint16_t));
+        EXPECT_THROW((void)bind(layout.bytes() - 1), std::invalid_argument);
+        std::size_t next = 0;
+        for (unsigned group = 0; group < groups; ++group)
+        for (unsigned row = 0; row < cap; ++row)
+        for (unsigned head = 0; head < headsPerGroup; ++head)
+        {
+            const auto h = group * headsPerGroup + head;
+            ASSERT_EQ(layout.operandWord(row, h, 0), next);
+            next += dim;
+            ASSERT_EQ(layout.operandWord(row, h, dim - 2), next - 2);
+        }
+        EXPECT_EQ(next, words);
+        // Both roles round K independently, never M. They share the larger plane.
+        EXPECT_EQ(prefillOutputSplitBytes(cap, groups, reduction - 1, 129), layout.bytes());
+        EXPECT_EQ(prefillOutputSplitBytes(cap, groups, reduction, groups * reduction + 1),
+            (words + cap * 64u) * sizeof(std::uint16_t));
+    }
+}
+
+/** @test A single-tier F-shard starts ordinary. Only the peer cut requires a
+ * timeline; existing ticket roles and the original projection sum survive. */
+TEST(DeepSeekV4PrefillImages, PeerStripeCaptureEnvelope)
+{
+    using Envelope = GraphNativeCaptureEnvelope;
+    enum class Role { Local, Exchange, Sum };
+    struct Stage final : IComputeStage
+    {
+        explicit Stage(Role role) : IComputeStage(DeviceId::cuda(0)), role(role) {}
+        bool execute(IDeviceContext *) override { throw std::logic_error("cold graph only"); }
+        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        bool isCollectiveStage() const override { return role != Role::Local; }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return role == Role::Exchange ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                                          : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+        Role role;
+    };
+    const auto device = DeviceId::cuda(0);
+    for (auto initial : {Envelope::Ordinary, Envelope::DeviceOwnedTimelineTransaction,
+                         Envelope::HeterogeneousTicketAuthorityTransaction, Envelope::HeterogeneousTicketFollowerTransaction})
+    for (auto role : {Role::Local, Role::Exchange})
+    {
+        ComputeGraph graph;
+        graph.setNativeCaptureEnvelope(initial);
+        GraphComposer composer(graph);
+        const auto ingress = composer.add({"ingress", std::make_unique<Stage>(Role::Local), device});
+        const auto wo = composer.add({"wo", std::make_unique<Stage>(Role::Local), device, {ingress}});
+        const auto sum = composer.add({"sum", std::make_unique<Stage>(Role::Sum), device, {wo}});
+        auto cut = [&](Role r) { return LocalMegakernelRegionSpec{{ingress, wo}, wo, std::make_unique<Stage>(r)}; };
+        if (initial == Envelope::Ordinary)
+            EXPECT_THROW(lowerLocalMegakernelRegion(graph, cut(Role::Exchange)), std::invalid_argument);
+        EXPECT_THROW(contractNativeAttention(graph, cut(Role::Sum)), std::invalid_argument);
+        ASSERT_NO_THROW(contractNativeAttention(graph, cut(role)));
+        const bool exchange = role == Role::Exchange;
+        EXPECT_EQ(graph.nativeCaptureEnvelope(), exchange && initial == Envelope::Ordinary
+            ? Envelope::DeviceOwnedTimelineTransaction : initial);
+        EXPECT_FALSE(graph.getNode(ingress.name()));
+        ASSERT_TRUE(graph.hasDependency(sum.name(), wo.name()));
+        EXPECT_EQ(graph.getNode(wo.name())->stage->isParticipantLocalCapturedTransfer(), exchange);
+        EXPECT_TRUE(graph.getNode(sum.name())->stage->requiresCollectiveRuntimeCapture());
+    }
+}
+
+#ifdef HAVE_CUDA
+/** @test The terminal K16 reader preserves the original two query ABIs and
+ * cannot collide with either transposed pre-sum or the separate projection. */
+TEST(DeepSeekV4PrefillImages, DecodedCSAFrontier)
+{
+    using Grid = cuda::DenseTPPrefillGridControl;
+    using Cut = Grid::WoCut;
+    const auto device = DeviceId::cuda(0);
+    int count = 0;
+    std::array<int, 64> positions{};
+    const auto rows = DeviceRowRange::deviceCounted(64, &count);
+    constexpr auto family = CountedRoutedArithmetic::GroupedBF16;
+    constexpr auto image = IndexQueryImage::SwizzledE4M3;
+    const Grid terminal(device, rows, positions.data(), true, Cut::JoinedDecoded, family, image);
+    EXPECT_TRUE(terminal.joinsIngress());
+    EXPECT_EQ(terminal.joinedIngress(), family);
+    EXPECT_TRUE(terminal.fusesProjection());
+    EXPECT_FALSE(terminal.exchangesShortlist());
+    EXPECT_EQ(terminal.sparseImage(), SparseQueryImage::FloatHeads);
+    EXPECT_EQ(terminal.queryImage(), image);
+    for (auto cut : {Cut::ProjectionNode, Cut::JoinedIndexed, Cut::JoinedStriped})
+    {
+        const Grid other(device, rows, positions.data(), true, cut, family, image);
+        EXPECT_EQ(other.fusesProjection(), cut != Cut::ProjectionNode);
+        EXPECT_EQ(other.exchangesShortlist(), cut == Cut::JoinedStriped);
+        EXPECT_EQ(other.sparseImage(), cut == Cut::ProjectionNode ? SparseQueryImage::FloatHeads : SparseQueryImage::TransposedBF16);
+        for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+            EXPECT_NE(terminal.captureSignature(role), other.captureSignature(role));
+    }
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedDecoded, family, image), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedDecoded, family), std::invalid_argument);
+}
+
+/** @test The exact FP32-trunk roster must never accept a grouped head, stripe or controller. */
+TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
+{
+    using Grid = cuda::DenseTPPrefillGridControl;
+    using Cut = Grid::WoCut;
+    const auto device = DeviceId::cuda(0);
+    int count = 0;
+    std::array<int, 64> positions{};
+    const auto rows = DeviceRowRange::deviceCounted(64, &count);
+    constexpr auto exact = CountedRoutedArithmetic::ExactQ8;
+    constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
+    const Grid window(device, rows, positions.data(), false, Cut::JoinedExactWindow, exact);
+    const Grid hca(device, rows, positions.data(), false, Cut::JoinedExactDecoded, exact);
+    const Grid csa(device, rows, positions.data(), true, Cut::JoinedExactDecoded, exact);
+    const Grid separate(device, rows, positions.data(), true, Cut::FusedSparse, exact);
+    EXPECT_FALSE(separate.joinedIngress());
+    for (const auto *grid : {&window, &hca, &csa})
+    {
+        EXPECT_EQ(grid->joinedIngress(), exact);
+        EXPECT_TRUE(grid->fusesProjection());
+        EXPECT_FALSE(grid->exchangesShortlist());
+        EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
+        EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
+        EXPECT_EQ(grid->indexerArithmetic(), IndexerArithmetic::Exact);
+    }
+    for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+    {
+        EXPECT_NE(window.captureSignature(role), hca.captureSignature(role));
+        EXPECT_NE(hca.captureSignature(role), csa.captureSignature(role));
+        EXPECT_NE(csa.captureSignature(role), separate.captureSignature(role));
+    }
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedExactWindow, exact), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedExactDecoded, grouped), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedExactDecoded, exact,
+        IndexQueryImage::SwizzledE4M3), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedStriped, exact,
+        IndexQueryImage::SwizzledE4M3), std::invalid_argument);
+}
+#endif
+
 /** @test The carry tensors stay FP32 for both key encodings. Their extents alone cannot identify the pool ABI. */
 TEST(DeepSeekV4PrefillImages, CompressorCaptureIdentifiesIndexerStorage)
 {
@@ -215,6 +377,75 @@ TEST(DeepSeekV4PrefillImages, LiveGroupedPostGrid)
             for (unsigned b = 0; b < blocks; ++b)
                 ASSERT_TRUE(b * 384u < vectorTasks || b < sharedTiles);
         }
+}
+
+/** @test A late partial pass must not round to zero. The four-query joined
+ * subtiles and the original eight-query tiles must cover the same score rows. */
+TEST(DeepSeekV4PrefillImages, StripedShortlistPartialPass)
+{
+    constexpr unsigned pool = 262144, capacity = 16384, start = 1048576 - capacity;
+    for (unsigned live : {capacity, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 0u, 127u, 128u, 129u, 513u})
+        for (unsigned slab : {8u, 15u, 64u})
+        {
+            const auto pass = CountedIndexerPass::forChunk(start, live, 4, 512, pool, slab);
+            for (unsigned rank = 0; rank < 3; ++rank)
+            {
+                const auto stripe = ShortlistStripe::make(3, rank, capacity, start, live);
+                const auto batch = stripedBatch(stripe, pass.rows);
+                ASSERT_EQ(batch != 0, live != 0);
+                ASSERT_LE(batch, pass.rows);
+                if (live <= 8) ASSERT_EQ(batch, live);
+                for (unsigned base = 0; base < stripe.local; base += batch)
+                {
+                    const unsigned count = std::min(batch, stripe.local - base);
+                    ASSERT_LE(std::size_t(count) * pass.pitch, std::size_t(slab) * pool);
+                    for (unsigned i = 0; i < count; ++i)
+                        for (unsigned tile : {4u, 8u})
+                            ASSERT_EQ(stripe.query(base + i), stripe.query(base + i - i % tile) + i % tile);
+                }
+            }
+        }
+}
+
+/** @test Independent resident widths must use identical progress lanes and
+ * fill only complete rank-major packet prefixes, even after a larger replay. */
+TEST(DeepSeekV4PrefillImages, PeerPrefixPacketOwnership)
+{
+    constexpr unsigned capacity = 4097, lanes = 17;
+    for (unsigned degree : {2u, 3u, 7u})
+    {
+        const auto layout = PeerPushLayout::create(lanes * 1024, degree, lanes);
+        for (unsigned live : {capacity, 0u, 1u, 64u * degree - 1, 64u * degree, 64u * degree + 1})
+        {
+            const auto s = ShortlistStripe::make(degree, 0, capacity, 2051, live);
+            const PeerPushPrefix work{s.sent / 2u, s.stride, lanes};
+            ASSERT_EQ(work.payload(degree), std::size_t(s.sent) * 512 * sizeof(int) * (degree - 1));
+            ASSERT_EQ(work.metadata(degree), std::size_t(s.sent / 2) * 8 * (degree - 1));
+            for (unsigned rank = 0; rank < degree; ++rank)
+            {
+                const unsigned grid = rank ? 11 : 32;
+                std::vector<unsigned> writes(work.chunks);
+                for (unsigned block = 0; block < grid; ++block)
+                    for (unsigned lane = block; lane < work.usedLanes(); lane += grid)
+                    {
+                        ASSERT_EQ(work.flag(rank, lane) * 8, (rank * lanes + lane) * 64);
+                        for (unsigned k = lane; k < work.chunks; k += lanes)
+                        {
+                            ++writes[k];
+                            ASSERT_EQ(work.destination(rank, k, 0), (rank * s.stride + 2 * k) * 128u);
+                            ASSERT_EQ(work.destination(rank, k, 255), work.destination(rank, k, 0) + 255);
+                            for (unsigned slot : {0u, 1u})
+                            {
+                                const auto offset = work.packet(slot, degree, rank, lane, 255);
+                                ASSERT_EQ(offset, ((slot * degree + rank) * lanes + lane) * 256u + 255);
+                                ASSERT_LT(offset * 16, layout.inboxBytes());
+                            }
+                        }
+                    }
+                ASSERT_EQ(std::count(writes.begin(), writes.end(), 1u), work.chunks);
+            }
+        }
+    }
 }
 
 /** @test Cross the first competitive row, full wire stripes and the replicated suffix on dirty large-to-small replay. */

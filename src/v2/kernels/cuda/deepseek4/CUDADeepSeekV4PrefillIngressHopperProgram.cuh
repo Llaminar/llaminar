@@ -660,9 +660,13 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
 }
 } // namespace query8
 
+/** @brief Only joined members keep the full cooperative grid across the query publication. */
+enum class IngressRegion { Separate, JoinedUnindexed, JoinedIndexed };
+
 /** @brief The counted grouped cohort owns the prepared E4M3 planes. The original
  * BF16 projection member never reads or requests those extra allocations. */
-template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false, bool Exhaustive = false>
+template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false,
+         IngressRegion Region = IngressRegion::Separate>
 __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a, unsigned resident,
     const Operands &operands, unsigned char *storage)
 {
@@ -679,7 +683,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         else return empty;
     }(operands, noTables);
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
-    if (!rows || gridDim.x!=(Exhaustive ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
+    if (!rows || gridDim.x!=(Region != IngressRegion::Separate ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
         cuda_detail::invalidDeviceState();
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
@@ -780,7 +784,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 [&](unsigned r, unsigned d, float v) {
                     maps.activation[static_cast<std::size_t>(r) * hc_row::kHidden + d] = static_cast<std::uint16_t>(pairRNE(v, v));
                 }, PackedQuery ? hc_row::TrunkIO::FP32ToBF16 : hc_row::TrunkIO::FP32);
-        else if constexpr (PackedQuery) cuda_detail::invalidDeviceState();
+        else if constexpr (PackedQuery || Region != IngressRegion::Separate) cuda_detail::invalidDeviceState();
         else hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
     }
     else
@@ -830,7 +834,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             for (unsigned task = blockIdx.x; task < live / M * heads; task += gridDim.x)
                 query8::head(a, maps, rows, task / heads * M, task % heads, alignedStorage, ready);
         }
-        if constexpr (!Exhaustive) if (a.query.count == 2u)
+        if constexpr (Region != IngressRegion::JoinedUnindexed) if (a.query.count == 2u)
         {
             const unsigned panels = a.query.projections[1].columns / 256u;
             if (a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::HopperDirectQuery ||
@@ -874,10 +878,21 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 for (auto task = first; task < rows * static_cast<unsigned>(a.queryFinish.heads);
                     task += gridDim.x * warps)
                     counted_query::publishHead512Rotary64(a.queryFinish, task);
-                counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads),
-                    a.indexerArithmetic);
+                // The joined K32 reader and this head finisher share one cold
+                // shape contract. Keeping larger unused Hadamard planes live here
+                // would spill into the following cooperative scoring phase.
+                if constexpr (Region == IngressRegion::JoinedIndexed)
+                {
+                    if (a.indexFinish.headDim != 128 || a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::Exact)
+                        cuda_detail::invalidDeviceState();
+                    counted_index_query::publishHeads<128>(a.indexFinish, rows * 64u);
+                }
+                else if constexpr (Region == IngressRegion::Separate)
+                    counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads),
+                        a.indexerArithmetic);
             }
-            else finishIngressQueryHeads(a, rows, head);
+            else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
+            else cuda_detail::invalidDeviceState();
         }
         else finishIngressQueryHeads(a, rows, head);
     }

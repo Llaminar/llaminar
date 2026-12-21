@@ -20,7 +20,6 @@
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
@@ -52,6 +51,7 @@ namespace
         cuda::NativeAttentionPhase phase;
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
         std::optional<NativeAttentionRegion::Stripe> stripe = {};
+        std::optional<NativeAttentionRegion::PeerStripe> peer = {};
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
@@ -183,13 +183,21 @@ namespace
             if (ingress_)
             {
                 const bool counted = rows_.counted() && rows_.denseGrid && rows_.denseGrid->joinsIngress() &&
-                    !indexer_ && ((decoded_ && attention_.access == CompressedAccess::All) ||
-                    (!decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None));
+                    ((decoded_ && attention_.access == CompressedAccess::Selected && indexer_) ||
+                     (decoded_ && attention_.access == CompressedAccess::All && !indexer_) ||
+                     (!decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None && !indexer_));
                 checkAttention(fused_ && !rows_.stripe && !rows_.publishesRaw() && (counted || (!rows_.counted() && !decoded_)),
                     "DeepSeek-V4 pre-sum requires a local attention cut and projection-owned raw retirement");
                 contract_ = ingress_->bufferContract();
                 (void)external.observeStage(contract_);
                 flops_ += ingress_->estimatedFlops();
+            }
+            if (rows_.peer)
+            {
+                checkAttention(ingress_ && indexer_ && rows_.peer->tp && !indexer_->query.byteOffset &&
+                    !indexer_->selected.byteOffset, "Joined CSA needs original arena roots for both ID banks");
+                members_ = rows_.peer->tp->devices();
+                requirePeerMembership();
             }
             if (rows_.stripe) contract_.addInput(indexer_->query.buffer);
             for (const auto *stage : {rows_.stripe ? nullptr : indexer, &attention, rows_.publishesRaw() ? &raw : nullptr})
@@ -223,6 +231,15 @@ namespace
 
         /** @return This graph region records genuine attention and its original raw state writer. */
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        /** @brief Peer-striped attention is an explicit collective in the capture
+         * wave. Its original endpoint issues device transfers, not NCCL launches. */
+        bool isCollectiveStage() const override { return rows_.peer.has_value(); }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return rows_.peer ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                              : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
         /** @return The same cold arithmetic quote, not submitted work. */
         std::size_t estimatedFlops() const override { return flops_; }
         /** @return The native library that owns this implementation. */
@@ -328,6 +345,20 @@ namespace
                     binding.attention.stripeDegree=idx.stripeDegree;
                     binding.attention.rankMajor=view<std::int32_t>(i->query);
                 }
+                if (rows_.peer)
+                {
+                    const auto peer = peerBinding();
+                    auto &idx = *binding.indexer;
+                    idx.stripeDegree = static_cast<unsigned>(peer.layout.participants);
+                    idx.stripeRank = static_cast<unsigned>(peer.rank);
+                    binding.attention.stripeDegree = idx.stripeDegree;
+                    // The retired query root becomes the receive bank only after
+                    // the terminal score reader has joined. No new arena slot.
+                    auto *receive = view<std::int32_t>(i->query);
+                    binding.attention.rankMajor = receive;
+                    binding.exchange = PeerPushPrefixBinding{peer, receive};
+                    boundPeer_ = peer;
+                }
             }
             generation_ = workspace_->id();
             if (decoded_)
@@ -353,7 +384,9 @@ namespace
                 binding.indexerArithmetic = rows_.denseGrid->indexerArithmetic();
                 binding.queryImage = rows_.denseGrid->queryImage();
                 binding.sparseImage = rows_.denseGrid->sparseImage();
-                binding.ingress = ingress_ ? cuda::CountedIngressCut::Joined : cuda::CountedIngressCut::Separate;
+                binding.joinedIngress = rows_.denseGrid->joinedIngress();
+                checkAttention(binding.joinedIngress.has_value() == static_cast<bool>(ingress_),
+                    "DeepSeek-V4 native attention and its dense grid disagree on ingress ownership");
             }
             // Fixed decode identity must survive the transition from declaration to
             // prepared executable; matching a retained plan happens before prepare.
@@ -465,6 +498,13 @@ namespace
                 if (ingress_) mix(static_cast<unsigned>(i->format.storage));
                 else if (i->format.fp8()) mix(i->format.entryBytes());
                 if(const auto &s=rows_.stripe) { pointer(s->tp);mix(s->tp->degree());mix(s->participant);operand(s->count); }
+                if (rows_.peer)
+                {
+                    const auto peer = peerBinding();
+                    pointer(rows_.peer->tp); pointer(peer.endpoints); mix(reinterpret_cast<std::uintptr_t>(peer.abort));
+                    mix(peer.layout.participants); mix(peer.layout.blocks); mix(peer.layout.bank_elements); mix(peer.rank);
+                    pointer(i->query.tensor->gpu_data_ptr()); pointer(i->selected.tensor->gpu_data_ptr());
+                }
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }
@@ -482,6 +522,7 @@ namespace
             program_.reset();
             if (ingress_) ingress_->invalidateKernelDynamicState();
             if (fused_) fused_->invalidateKernelDynamicState();
+            boundPeer_.reset();
             leases_.clear(); stream_ = nullptr; generation_ = 0u; decodedBase_ = nullptr;
         }
         /** @brief Replay sees data reset through the original publishers, not a new program. */
@@ -512,9 +553,37 @@ namespace
         /** @return Retained original arena subview, validated by the original primitive declaration. */
         template<class T, class Binding> T *view(Binding b)
         { return reinterpret_cast<T *>(storage(b.tensor) + b.byteOffset); }
-        /** @brief Reject stale capture identities without post-preparation queries or migration. */
+        /** @brief Check the original participant order, including ranks with no wire work. */
+        void requirePeerMembership() const
+        {
+            const auto &s = *rows_.peer;
+            checkAttention(s.tp->backend() == CollectiveBackendType::NCCL && s.tp->hasRankOrderedPeerPush() &&
+                s.tp->devices() == members_ && members_.size() >= 2 && s.tp->degree() == static_cast<int>(members_.size()) &&
+                s.participant >= 0 && s.participant < s.tp->degree() && members_[s.participant].toLocalDeviceId() == device(),
+                "Joined CSA lost its original CUDA peer membership");
+        }
+
+        /** @brief Never reuse a graph after the communicator has replaced its endpoint table. */
+        PeerPushBinding peerBinding() const
+        {
+            requirePeerMembership();
+            PeerPushBinding peer;
+            const auto &s = *rows_.peer;
+            checkAttention(s.tp->exportPeerPushBinding(s.participant, peer) && peer.rank == s.participant &&
+                peer.layout.participants == s.tp->degree() && peer.abort && peer.endpoints,
+                "Joined CSA requires a prepared peer endpoint on the original TP communicator");
+            if (boundPeer_)
+                checkAttention(boundPeer_->endpoints == peer.endpoints && boundPeer_->abort == peer.abort &&
+                    boundPeer_->layout.blocks == peer.layout.blocks && boundPeer_->layout.bank_elements == peer.layout.bank_elements &&
+                    boundPeer_->layout.participants == peer.layout.participants && boundPeer_->rank == peer.rank,
+                    "Joined CSA peer endpoint changed during a captured lifetime");
+            return peer;
+        }
+
+        /** @brief Reject stale storage and endpoint identities without querying device state. */
         void verify(void *stream) const
         {
+            if (rows_.peer) (void)peerBinding();
             checkAttention(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_,
                 "DeepSeek-V4 native prefill attention capture identity changed");
             if (decoded_)
@@ -531,6 +600,8 @@ namespace
         }
 
         const AttentionAuthority rows_;
+        std::vector<GlobalDeviceAddress> members_;
+        std::optional<PeerPushBinding> boundPeer_;
         const Primitive::SparseAttention attention_;
         const Primitive::RawStore raw_;
         [[nodiscard]] cuda::SparseSpreadGeometry admittedSpreadGeometry() const noexcept
@@ -586,6 +657,10 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
 {
     auto rows = AttentionAuthority::from(original);
     rows.stripe=region.stripe;
+    rows.peer = region.peer;
+    checkAttention(rows.peer.has_value() == (rows.denseGrid && rows.denseGrid->exchangesShortlist()) &&
+        (!rows.peer || (ingress && region.indexer && !rows.stripe && rows.peer->tp)),
+        "DeepSeek-V4 CSA requires one declared shortlist transport");
     if (rows.denseGrid)
     {
         checkAttention(rows.counted() && region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection,
@@ -659,8 +734,9 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
             "DeepSeek-V4 counted attention lost its declared ingress boundary");
         if (ingress)
         {
-            checkAttention(!region.indexer && !rows.stripe && graph.hasDependency(region.sparse.name(), ingress.name()),
-                "DeepSeek-V4 exhaustive attention requires its original local query producer");
+            checkAttention(!rows.stripe && graph.hasDependency(region.sparse.name(), ingress.name()) &&
+                (!region.indexer || graph.hasDependency(region.indexer->name(), ingress.name())),
+                "DeepSeek-V4 joined attention requires its original main and index query producers");
             first = makePreSumIngress(graph, *counted, ingress);
             members.insert(members.begin(), ingress);
         }
@@ -697,7 +773,7 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
     if (members.size() == 1u)
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));
     else
-        (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
+        contractNativeAttention(graph, {.members = std::move(members),
             .terminal = fusedWo ? fusedWo->projection : rows.publishesRaw() ? region.raw : region.sparse, .replacement = std::move(replacement)});
 }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CUDADeepSeekV4IndexerFP8Tile.cuh"
+#include "CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 
 namespace llaminar2::deepseek4::cuda::indexer_fp8
@@ -14,13 +15,14 @@ inline constexpr unsigned kGroupRows = 2; ///< Query rows resident per warpgroup
 inline constexpr unsigned kIssueRows = 2; ///< Query rows per WGMMA issue (one N = 64 * kIssueRows B operand).
 /** @brief Participant-local scratch of the row-group owner; reused by the selector after the grid join. */
 inline constexpr unsigned kRoundTiles = 8; ///< Key tiles staged per CTA join.
-struct alignas(1024) GroupBank
+template<unsigned Groups> struct alignas(1024) GroupStorage
 {
     std::uint8_t keys[kRoundTiles][kKeys * 128];
-    std::uint8_t query[kQueryGroup][kGroupRows * kQueryBytes];
+    std::uint8_t query[Groups][kGroupRows * kQueryBytes];
     float scales[kRoundTiles][kKeys];
-    float weights[kQueryGroup][kGroupRows][64];
+    float weights[Groups][kGroupRows][64];
 };
+using GroupBank = GroupStorage<kQueryGroup>;
 inline constexpr unsigned kGroupSharedBytes = sizeof(GroupBank);
 using GroupDot = cute::SM90::GMMA::MMA_64x128x32_F32E4M3E4M3_SS_TN<>;
 template<std::size_t... I>
@@ -50,16 +52,21 @@ __device__ __forceinline__ void prepareGroupQuery(const IndexerTopKArgs &args, u
 }
 
 /**
- * @brief Score one pass span. A CTA owns 4 * kGroupRows consecutive prepared rows and walks their causal key tiles.
+ * @brief Score one pass span. A CTA owns Groups * kGroupRows consecutive prepared rows and walks their causal key tiles.
  * @param base First chunk row of the pass; @p span its competitive part. Scores keep the pass-slab layout.
  */
+template<unsigned Groups>
 __device__ __forceinline__ void scoreRowGroups(const IndexerTopKArgs &args, unsigned start, unsigned base,
-    unsigned skipped, unsigned spanRows, unsigned pitch, GroupBank &bank, const ShortlistStripe &stripe)
+    unsigned skipped, unsigned spanRows, unsigned pitch, GroupStorage<Groups> &bank, const ShortlistStripe &stripe)
 {
-    constexpr unsigned G = kQueryGroup * kGroupRows;
-    const unsigned tid = threadIdx.x, wg = tid / 128u, lane = tid % 128u;
+    static_assert(Groups == 2 || Groups == kQueryGroup);
+    constexpr unsigned G = Groups * kGroupRows;
+    // Avoid holding coordinates across the long-lived cooperative joins.
+    constexpr bool joined = Groups == 2;
+    const unsigned tid = joined ? pre_attention::thread() : threadIdx.x, wg = tid / 128u, lane = tid % 128u;
     const unsigned h = (lane & 3u) * 2u, slot = (lane / 32u) * 16u + (lane % 32u) / 4u;
-    for (unsigned r = blockIdx.x * G; r < spanRows; r += gridDim.x * G)
+    for (unsigned r = (joined ? pre_attention::block() : blockIdx.x) * G; r < spanRows;
+         r += (joined ? pre_attention::stride() : gridDim.x) * G)
     {
         const unsigned count = min(G, spanRows - r);
         const unsigned first = args.stripeDegree ? stripe.query(base+r) : base + skipped + r; // chunk row of the group's first query
@@ -79,7 +86,7 @@ __device__ __forceinline__ void scoreRowGroups(const IndexerTopKArgs &args, unsi
         const unsigned extent = min((start + first + count) / 4u, static_cast<unsigned>(args.poolRows));
         for (unsigned round = 0; round < extent; round += kRoundTiles * kKeys)
         {
-            for (unsigned i = tid; i < kRoundTiles * kKeys * 16u; i += kThreads)
+            for (unsigned i = tid; i < kRoundTiles * kKeys * 16u; i += Groups * 128u)
             {
                 const unsigned k = i / 16u, tile = k / kKeys;
                 if (round + tile * kKeys >= extent) break; // tiles past the causal extent are neither staged nor scored
@@ -129,9 +136,9 @@ __device__ __forceinline__ void scoreRowGroups(const IndexerTopKArgs &args, unsi
                 }
                 const unsigned visible = min((start + first + g + 1u) / 4u, static_cast<unsigned>(args.poolRows));
                 const unsigned live = g < count && key < visible ? min(kKeys, visible - key) : 0u;
-                float *scores = args.scores + std::size_t(skipped + r + g) * pitch + key;
-                if (!h)
+                if (!h && live)
                 {
+                    float *scores = args.scores + std::size_t(skipped + r + g) * pitch + key;
                     if (slot < live) scores[slot] = lo;
                     if (slot + 8u < live) scores[slot + 8u] = hi;
                 }
