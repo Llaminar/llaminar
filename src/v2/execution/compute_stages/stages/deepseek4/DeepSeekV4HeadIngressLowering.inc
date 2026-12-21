@@ -191,7 +191,7 @@ namespace
             mix(device().ordinal); mix(rows_.physicalRows()); mix(reinterpret_cast<std::uintptr_t>(rows_.countOwner()));
             mix(reinterpret_cast<std::uintptr_t>(selected_)); mix(mix_.prepared_ref->binding_id);
             mix(mix_.m); mix(mix_.k); mix(mix_.n); mix(codesCount_); mix(prior_.routed.has_value());
-            prior_.signature(mix, device());
+            prior_.signature(mix, cohort_);
             mix(static_cast<unsigned>(mix_.B->native_type())); mix(static_cast<unsigned>(mix_.prefill_projection_arithmetic));
             mix(std::bit_cast<std::uint32_t>(head_.normEps)); mix(std::bit_cast<std::uint32_t>(head_.hcEps));
             mix(std::bit_cast<std::uint32_t>(head_.outputEps)); mix(head_.sinkhornIters);

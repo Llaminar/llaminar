@@ -54,13 +54,17 @@ namespace llaminar2::deepseek4
                 throw std::logic_error("DeepSeek-V4 captured route broadcast changed endpoint");
         }
 
-        /** @brief Use the same physical endpoint before preparation, during
-         * capture and after retirement. Never hash the temporary program. */
-        template<class Mix> void signature(Mix mix, DeviceId device) const
+        /** @brief Hash the declaration during topology discovery, then the sealed
+         * endpoint after launch preparation. The root's slot tensor may have no
+         * device storage until the producer is prepared. Never bind it while
+         * computing a cold signature. Prepared callers verify the original leases
+         * and communicator before hashing their captured operands. */
+        template<class Mix> void signature(Mix mix, const CohortRouteBroadcast &bound) const
         {
             if (!cohort) return;
-            const auto bound = cohort->bind(device);
             cohort->signature(mix);
+            mix(bound.present());
+            if (!bound.present()) return;
             const auto address = [&](const auto *p) { mix(reinterpret_cast<std::uintptr_t>(p)); };
             address(bound.slots); address(bound.direct.endpoints); address(bound.direct.abort);
             mix(bound.direct.layout.blocks); mix(bound.direct.layout.participants);

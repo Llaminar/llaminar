@@ -34396,7 +34396,7 @@ add_v2_test(V2_Unit_PrefillGraphCache
 )
 add_v2_test(V2_Integration_PrefillKernelInventoryLifecycle
     COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
-        --gtest_filter=Test__PrefillGraphCache.KernelInventoryTracksAdmittedDefinitionsOnly
+        --gtest_filter=Test__PrefillGraphCache.KernelInventoryTracksAdmittedDefinitionsOnly:Test__PrefillGraphCache.NativeTimelineEvidenceSeparatesBucketsAndSubmissions
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GraphCapture;Prefill;PerfStats;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefillKernelInventoryLifecycle)

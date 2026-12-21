@@ -93,7 +93,7 @@ columns inside the grid. Each participant adds its shared-expert sum before writ
 The broadcast uses the admitted TP peer-push endpoints or the mapped bank when peer push is disabled.
 Counted prefill retains its own row authority even for a one-row tail. Empty chunks still acknowledge
 the sparse return epoch, without publishing any dense rows. The 1,024-node ceiling is unchanged;
-actual mixed graph counts and replay after this change still require both GPUs.
+the [mixed execution audit](#evidence234-mixed-execution-audit-dec-21) covers this placement.
 
 Automatic planning considers full-depth, rank-local CUDA dense TP alongside single-device
 continuations and their expert overlays. Each TP candidate uses one `main` NCCL tier with
@@ -234,8 +234,14 @@ checks the contracted frontier without a prebound output.
 For a diagnostic run only, enable `LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1` and export both
 PerfStats domains. `gpu_graph_inventory` describes definitions: `prefill:<bucket>/…` after
 native work-handle validation, every registered conditional branch and one copy of each loop
-body. The device-timeline path publishes `prefill_bucket/full/…` instead of a monolithic
-cache key. An untaken branch or disabled node does not count as an execution.
+body. The device timeline keys definitions by `prefill_bucket/seq:<rows>/batch:<batch>/epoch:<placement>/full/…`.
+A retained sparse parent has a separate `/retained_parent` inventory; never add its source
+fragments to that total. Untaken branches and disabled nodes are not executions.
+
+The shared graph cache is not proof of segmentation. Check `prefill_device_timeline_graph`,
+`prefill_retained_sparse_parent_graph` or `prefill_heterogeneous_segmented_graph` against the
+sealed policy, successful submissions and `prefill_graph_phase` sequence. A
+`prefill_graph_materialized_without_launch` record is setup only.
 
 `gpu_graph_execution` reports actual visits from block zero of the ordinary dense TP grids,
 including mapped CUDA participants. Each phase has an ordered cursor in the participant's
@@ -323,6 +329,71 @@ image + answer + next-question extension diverged cold-versus-cached at the tent
 (last checked 2026-12-02), while text-only controls and same-image re-asks were exact.
 
 ## Validation
+
+### Evidence234: mixed execution audit (Dec 21)
+
+Release `ac8773b5e87869b2`, two H100 NVLs and two CPU shards, dynamic 192/64 placement,
+33,024 context, no MTP or prefix reuse. Ran the 32,768 → 307 sequence twice with exact
+prompt and completion IDs. Both CPU ranks reported the same active route counts on every
+layer (3,425,293 each). The follower's dispatch ledger matched its serviced entries.
+Each GPU independently reported the following totals from its cooperative work kernels:
+
+| Phase, four requests | Live rows | Forwards | Pre-sum / post grids | Pre-sum / post CTAs |
+|---|---:|---:|---:|---:|
+| Prefill | 66,150 | 26 | 1,118 / 1,118 | 292,916 / 143,448 |
+| Ordinary decode | 20 | 20 | 860 / 860 | 337,980 / 112,660 |
+
+Each long request issued eight 4,096-row prefill replays. Each short request issued
+256 + 32 + 16 + 2 + 1 rows. Each issued five ordinary state commits. The per-request
+sequences, nonblocking submission receipts, retained parents and remote epochs agree.
+The 13 prefill buckets (powers of two through 4,096) and two decode materializations per
+participant each composed 44 graph-only sources into **one** executable. The two decode
+definitions share a label. All 45 symbols across the sources and parents were resolved.
+Each parent adds only two wake-state kernels and one transfer service to its sources.
+
+| Peak compute nodes per retained parent | CUDA:0 root | CUDA:1 peer |
+|---|---:|---:|
+| Prefill 8–4,096 | 833 | 402 |
+| Prefill 2–4 | 532 | 402 |
+| Prefill 1 | 446 | 402 |
+| Decode | 358 | 228 |
+
+At 4,096 each side has 43 pre-sums (21 selected + 22 unindexed), 43 posts, 87 TP sums,
+45 sizing selectors, one chunk setup, four model-edge kernels and seven protocol/service
+kernels. The root adds 172 ticket packing/release, 215 copies, 129 ticket receipt and
+87 slot-return nodes. The peer adds 172 sparse publication nodes. Decode drops the 45
+selectors, uses one geometry setup, and has 173 root or 43 peer communication nodes beyond
+the common set. `cudaMappedOverlayReturnFoldGateKernel` is the ticket/collective here:
+`ReturnRegion::TicketCohort` requires the ungated return, reduces participant contributions
+into original slots and sets dense fold work to zero. The following ingress or terminal
+head weights and folds them. The generic kernel name alone does not establish that distinction.
+
+The first mixed setup failed when a cold capture signature tried to resolve unprepared root
+slots. Discovery now hashes the declaration. After launch preparation the signature also
+covers the leased slot address and transport endpoints, revalidated on replay. The corrected
+build passed the two cold regressions and 43 selected CUDA cases (`316fe25a80f81710`).
+The TP2 1M cold and full-hit sequence also matched the counts below (`23a75b5e17c3c4f4`).
+Movement retired 95 promotions and 95 demotions in 16 waves: 1,140 unique pieces,
+2,540,175,360 B, half cross-rank. **Not a profitability or speed result.** SHA-256 prefixes:
+dynamic history `bbecdbe7a8420946`, grid audit `f8b5940e86207d91`, classification `36e748b9bd07ae16`.
+
+Separate frozen-history diagnostics on the same core matched TC8 byte-for-byte across the
+full FP32 vocabulary, including reset: **104 TP2 rows** (`81baefd925cbcb73`, short, stripe
+edges and long) and **38 static mixed rows** (`bae72676da3e3fe5`, short and long). The
+mixed observer coordinated both MPI ranks and verified both retirements. These are not
+#84 comparisons, dynamic-placement logit checks or a new answer-panel qualification.
+
+### Evidence233: H100 device timelines (Dec 21)
+
+Release `4a93517475469202` passed 43 hardware-selected CUDA cases without skips
+(`d605ea6ed257c398`); non-Hopper remains unqualified. The separate TP2 cold and full
+prefix-restore run (`ac5600ba721393d6`) reproduced the Stripe227 live rows, ordered
+pre-sum/post grid counts and CTA counts below on **both** GPUs. For each of 128, 256,
+512, 1,024, 2,048, 4,096 and 16,384 rows the separate full-graph inventory resolved
+182 roots and 227 kernel definitions, including 43 pre-sums and 43 posts. Each bucket's
+symbol tally matched one seventh of the previous aggregate. Only 16,384 submitted:
+two full timeline replays, no retained sparse parent and no segmentation. The 64-row
+and decode inventories were unchanged (`0a6dba359241a012`). No timing credit.
 
 ### Stripe227: H100 TP2 execution audit (Dec 21)
 

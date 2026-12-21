@@ -9,7 +9,8 @@ The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.0
 at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
 window layers. Stripe227 passed 43 focused CUDA replays on the H100 pair
 (`4a96a16b9c8e1c56`), including two-party CSA, staged Wo and mapped return.
-No matched timing after Join188.
+Exclusive Release: Window191 → Stripe227, 1,994.120 → 2,000.001 ms. All four
+pairs regressed. Stripe227 reached 21.69% of burst, 28.22% of sustained rates.
 
 ## Historical vLLM comparison
 

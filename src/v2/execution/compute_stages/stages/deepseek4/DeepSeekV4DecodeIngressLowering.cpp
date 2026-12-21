@@ -621,7 +621,7 @@ namespace
             mix(decl_.indexer.has_value() ? 1u : 0u);
             if (decl_.indexer) mixHead(decl_.indexer->finish);
             mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : 1u) : 0u);
-            if (decl_.priorFFN) decl_.priorFFN->signature(mix, device());
+            if (decl_.priorFFN) decl_.priorFFN->signature(mix, cohort_);
             if (decl_.priorFFN)
             {
                 const auto &prior = decl_.priorFFN->write;

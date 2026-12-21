@@ -3,6 +3,7 @@
  * @brief Capture phase finalization, retained parent transactions, and replay phase orchestration.
  */
 #include "DeviceGraphCaptureControllerInternal.h"
+#include "GraphReplayEvidence.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
 #include <map>
 #include <chrono>
@@ -18,7 +19,7 @@ namespace llaminar2
         IWorkerGPUContext *gpu_ctx,
         void *capture_stream,
         bool full_graph_capture,
-        const std::string &perf_context,
+        const DeviceGraphExecutor::GraphSegmentCache &cache,
         uint64_t current_step,
         const DeviceGraphExecutor::GraphLaunchDependencyHook &launch_dependency_cb,
         const std::function<void(DeviceGraphExecutor::GraphSegment &, void *)> &post_launch_cb,
@@ -63,8 +64,9 @@ namespace llaminar2
          * shared with MTP composition and therefore exposes missing native
          * nodes in either lifecycle with one diagnostic vocabulary.
          */
+        const auto &perf_context = cache.perf_context;
         const std::string inventory_fragment =
-            perf_context +
+            nativeInventoryContext(cache) +
             (full_graph_capture ? "/full/" : "/segment/") +
             (segment.stage_names.empty()
                  ? std::string("empty")
@@ -350,6 +352,16 @@ namespace llaminar2
                 model_layer_count,
                 parent->backendName(),
                 "DeviceGraphCaptureController::composeRetainedParent(" + segment_cache.perf_context + ")");
+        }
+        // The graph-only fragments cannot account for kernels inserted by the
+        // composer or the auxiliary branch. Inspect the completed parent once,
+        // never on replay, and keep it separate from its source definitions.
+        std::string inventory_error;
+        if (!publishKernelInventory(*parent, nativeInventoryContext(segment_cache) + "/retained_parent",
+                                    std::nullopt, ctx->deviceId(), inventory_error))
+        {
+            LOG_ERROR("[DeviceGraphCaptureController] " << inventory_error);
+            return false;
         }
         if (!parent->instantiate())
         {
@@ -1686,7 +1698,7 @@ namespace llaminar2
                     gpu_ctx,
                     capture_stream,
                     full_graph_capture,
-                    segment_cache.perf_context,
+                    segment_cache,
                     current_step,
                     retained_parent_composition ||
                             (heterogeneous_ticket_transaction &&

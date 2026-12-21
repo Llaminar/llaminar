@@ -49,6 +49,10 @@ namespace llaminar2
                 if (!weights.validFor(rows, topK))
                     throw std::invalid_argument("Inline route broadcast lost its original router factors");
                 b.slots = static_cast<const float *>(slots->gpu_data_ptr());
+                if (!b.slots)
+                    throw std::logic_error("Inline route broadcast requires prepared root slot storage");
+                if (std::uint64_t(rows) * topK > UINT32_MAX || !owners.validFor(std::uint32_t(rows) * topK))
+                    throw std::invalid_argument("Inline route broadcast lacks a complete root assignment ledger");
                 b.owners = owners;
                 b.weights = weights.weights;
             }

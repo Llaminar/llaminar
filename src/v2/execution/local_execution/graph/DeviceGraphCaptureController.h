@@ -465,8 +465,8 @@ namespace llaminar2
          * @param full_graph_capture True when this segment is the complete
          *        homogeneous graph rather than one unit of an explicitly
          *        admitted heterogeneous collective plan.
-         * @param perf_context Stable graph-owner context attached to the
-         *        executable-node PerfStats evidence.
+         * @param cache Owner of the frozen workload geometry and replay context
+         *        used to distinguish native definitions from different buckets.
          * @param launch_dependency_cb Optional cross-lifetime event join queued
          *        after instantiation and immediately before transaction zero.
          * @param finalization Whether this unit launches, remains instantiated
@@ -480,7 +480,7 @@ namespace llaminar2
             IWorkerGPUContext *gpu_ctx,
             void *capture_stream,
             bool full_graph_capture,
-            const std::string &perf_context,
+            const DeviceGraphExecutor::GraphSegmentCache &cache,
             uint64_t current_step,
             const DeviceGraphExecutor::GraphLaunchDependencyHook &launch_dependency_cb,
             const std::function<void(DeviceGraphExecutor::GraphSegment &, void *)> &post_launch_cb,

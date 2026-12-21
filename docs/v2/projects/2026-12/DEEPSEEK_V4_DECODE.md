@@ -11,7 +11,7 @@ SM80 spilled 252 B stores/256 B loads in the sparse loop. The joined grid
 now lends one dead score row to the 16 key indices between two CTA barriers
 on SM80 only. SM80/86/89/90/121: 208/240/240/226/164 registers/thread,
 zero stack/local. Linked SM90a: 732,160 B, at most one CTA/SM by registers.
-Stripe227: H100 general replays passed. 215 pairs/GPU per five commits. Untimed.
+Stripe227: H100 general replays passed. 215 pairs/GPU per five commits.
 
 Fold215: mixed M1 sums raw GPU slots. Next HC write or terminal head weights,
 folds and broadcasts before adding the shared sum. SM90a pre-sums: 80 registers;
@@ -67,7 +67,7 @@ Hosted and mapped ticket paths are unchanged.
 
 UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
 blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
-`ABBABAAB` (A = Merge186, B = Join188). Each served three 32K prompts. Requests
+`ABBA` then `BAAB` (A = Window191, B = Stripe227). Three 32K prompts. Requests
 1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
 matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
 
@@ -75,28 +75,27 @@ Per server subtract median two-ID decode time (requests 12 and 15) from median
 130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
 Report medians across four servers per arm. No profiling or device timestamps.
 
-| Metric | Merge186 | Join188 (HCA join) |
+| Metric | Window191 | Stripe227 |
 |---|---:|---:|
-| Sustained ms/token | 10.640164 | 10.695163 |
-| Ordinary forwards/s | 93.98 | 93.50 |
-| Useful bound / sustained | 23.29% | 23.17% |
-| Cold prefill, short / trail / narrative (s) | 2.0042 / 2.0001 / 2.0138 | 1.9973 / 1.9996 / 2.0109 |
-| HTTP TTFT, same order (s) | 2.0965 / 3.4022 / 4.7913 | 2.0899 / 3.4088 / 4.7995 |
+| Sustained ms/token | 10.667250 | 10.770987 |
+| Ordinary forwards/s | 93.74 | 92.84 |
+| Useful burst bound / sustained | 23.23% | 23.00% |
+| Cold prefill, short / trail / narrative (s) | 1.9941 / 1.9970 / 2.0128 | 2.0000 / 2.0021 / 2.0201 |
+| HTTP TTFT, same order (s) | 2.0874 / 3.4040 / 4.7977 | 2.0941 / 3.4212 / 4.8312 |
 
-**Decode regressed 0.52%.** All four pairs slowed (+0.0521, +0.0600, +0.0509,
-+0.0455 ms/token). Across 806 forwards per server, paired median decode rose
-40.22 ms. CUDA:0 terminal-event wait rose 41.26 ms; time outside fell 0.72 ms
-(separate medians). Wait includes outstanding GPU work, not just D2H. The listener
-also changed, but host handling does not explain the extra wait. The three pre-sum
-entries moved 7,040 bytes in the cubin without instruction changes. File offsets
-are not loaded addresses. Cause unresolved; no matched timings after Join188.
+**Decode regressed 0.97%.** All four pairs slowed (+0.1063, +0.1057, +0.1003,
++0.1007 ms/token). All three TTFT medians regressed (0.32–0.70%). These builds
+differ beyond fusion; no cause isolated. Narrative decode 10.692 → 10.799 ms.
+Results `f6fcac78bea4b9c2`, `83117827305c164e`; recount `199b59cf4dba7879`.
+The initial control-only run was discarded: its verifier misclassified unconditional
+KV cache geometry as diagnostic instrumentation. Both blocks started afresh.
 
 Earlier: TC8 → Pairs1601 19.7845 → 10.6425 ms/token; Pairs1601 → Merge186
 10.6422 → 10.6418.
 Non-streaming HTTP first observes a token after the device returns the
-batch. Admission stayed at 98,804,104,720 bytes/card. This tests 32K at 1M capacity,
-not full-context performance. See [request 18 vs vLLM](DEEPSEEK_V4_ROOFLINE.md).
-Neither the full answer panel nor two-body execution is certified for this build.
+batch. Admission fell from 98,804,104,720 to 98,294,497,040 B/card. This tests 32K
+at 1M capacity, not full-context performance or the full answer panel. Stripe227 grid
+visits were verified separately, without mixing inventory into these measurements.
 
 ## Machine calibration and useful-work model
 

@@ -19,6 +19,7 @@
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/local_execution/graph/GraphReplayEvidence.h"
 #include "backends/DeviceId.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "mocks/MockComputeStage.h"
@@ -2100,7 +2101,7 @@ TEST(Test__PrefillGraphCache, CaptureTransactionUsesExplicitStreamOverload)
 }
 
 /** @test Neither a rejected graph nor a replay can add retained kernel definitions. */
-TEST(Test__PrefillGraphCache, KernelInventoryTracksAdmittedDefinitionsOnly)
+namespace
 {
     struct InventoryEnvironment
     {
@@ -2129,7 +2130,53 @@ TEST(Test__PrefillGraphCache, KernelInventoryTracksAdmittedDefinitionsOnly)
             PerfStatsCollector::reloadConfigurationFromEnvironment();
             PerfStatsCollector::reset();
         }
-    } env;
+    };
+}
+
+/** @brief Cold materialization and repeated launches use the same policy and distinct bucket definitions. */
+TEST(Test__PrefillGraphCache, NativeTimelineEvidenceSeparatesBucketsAndSubmissions)
+{
+    InventoryEnvironment env;
+    ASSERT_EQ(::setenv(env.names[2], "forward_graph", 1), 0);
+    env.reload();
+    using Policy = DeviceGraphExecutor::GraphReplayPlanPolicy;
+    DeviceGraphExecutor::GraphSegmentCache cache;
+    cache.perf_context = "prefill_bucket";
+    cache.replay_workload = {.seq_len = 128, .batch_size = 1, .m = 128, .moe_placement_epoch = 2};
+    EXPECT_EQ(nativeInventoryContext(cache), "prefill_bucket/seq:128/batch:1/epoch:2");
+    cache.replay_workload.seq_len = cache.replay_workload.m = 16384;
+    EXPECT_EQ(nativeInventoryContext(cache), "prefill_bucket/seq:16384/batch:1/epoch:2");
+    cache.replay_workload.decode = true;
+    cache.perf_context = "main_decode";
+    EXPECT_EQ(nativeInventoryContext(cache), "main_decode");
+
+    const auto timeline = PrefillReplayEvidence::forPolicy(Policy::RequireFullGraph);
+    EXPECT_STREQ(timeline.reason, "device_timeline_full_graph");
+    timeline.materialized(DeviceId::cuda(0), 16384);
+    EXPECT_TRUE(PerfStatsCollector::snapshot({"forward_graph.prefill_device_timeline_graph"}).empty());
+    for (int visit = 0; visit < 2; ++visit)
+        timeline.submitted(DeviceId::cuda(0), 16384, 16384, "replay");
+    const auto setup = PerfStatsCollector::snapshot({"forward_graph.prefill_graph_materialized_without_launch"});
+    const auto replay = PerfStatsCollector::snapshot({"forward_graph.prefill_device_timeline_graph"});
+    ASSERT_EQ(setup.size(), 1u);
+    ASSERT_EQ(replay.size(), 1u);
+    EXPECT_EQ(setup.front().count, 1u);
+    EXPECT_EQ(replay.front().count, 2u);
+    EXPECT_EQ(replay.front().tags.at("transaction"), "replay");
+    EXPECT_EQ(replay.front().tags.at("replay_plan"), setup.front().tags.at("replay_plan"));
+    EXPECT_EQ(replay.front().tags.at("replay_plan"), timeline.reason);
+    EXPECT_TRUE(PerfStatsCollector::snapshot({"forward_graph.prefill_heterogeneous_segmented_graph"}).empty());
+    for (const auto policy : {Policy::RequireRetainedParentComposition,
+                              Policy::RequireRetainedParentWithConcurrentTicketService,
+                              Policy::RequireCloneableParentComposition})
+        EXPECT_STREQ(PrefillReplayEvidence::forPolicy(policy).counter, "prefill_retained_sparse_parent_graph");
+    EXPECT_STREQ(PrefillReplayEvidence::forPolicy(Policy::AllowHeterogeneousBoundarySegmentation).reason,
+                 "heterogeneous_boundary_segmentation");
+}
+
+TEST(Test__PrefillGraphCache, KernelInventoryTracksAdmittedDefinitionsOnly)
+{
+    InventoryEnvironment env;
     PrefillGraphCache cache(PrefillGraphConfig{});
     PrefillMockGPUContext gpu;
     auto &probe = gpu.capture_probe_;

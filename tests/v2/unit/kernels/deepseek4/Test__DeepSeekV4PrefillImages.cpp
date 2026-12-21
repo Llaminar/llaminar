@@ -134,6 +134,46 @@ TEST(DeepSeekV4PrefillImages, CohortPublicationEndpoints)
     EXPECT_FALSE(b.valid(2, 32));
 }
 
+/** @test Reproduce cold topology discovery before the root storage exists.
+ * Once prepared, changing the slot allocation or the communicator changes
+ * identity, but changing a route value does not. No GPU addresses are read. */
+TEST(DeepSeekV4PrefillImages, ColdCohortSignaturePrecedesSlotLease)
+{
+    using B = BufferId;
+    FP32Tensor block({1, 32}), post({1, 4}), comb({1, 16}), trunk({1, 128}), slots({3, 32});
+    float bank[2][96]{}, weights[3]{};
+    std::int32_t owners[3]{};
+    const PriorFFN prior{
+        {4, 32, {block, B::ATTN_PROJ}, {post, B::DSV4_HC_POST}, {comb, B::DSV4_HC_COMB},
+            {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}, std::nullopt,
+        CohortRouteSource{.tp = nullptr, .participant = 0, .root = 0, .channel = CohortRouteChannel::PeerPush,
+            .exchange = {}, .rows = 1, .width = 32, .topK = 3, .slots = &slots,
+            .slotBuffer = B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS, .owners = {owners, 3},
+            .weights = {weights, 3, MoERuntimeRouteWeightProjection::DecodeTopK}}};
+    const auto signature = [&](const CohortRouteBroadcast &endpoint) {
+        std::uint64_t hash = 14695981039346656037ull;
+        prior.signature([&](std::uint64_t word) { hash = (hash ^ word) * 1099511628211ull; }, endpoint);
+        return hash;
+    };
+    const auto cold = signature({});
+    EXPECT_THROW((void)prior.cohort->bind(DeviceId::cuda(0)), std::invalid_argument);
+    std::uint32_t abort = 0;
+    PeerPushEndpoint peers[2][2]{};
+    CohortRouteBroadcast bound{.slots = bank[0], .weights = weights, .owners = {owners, 3}, .topK = 3,
+        .root = 0, .direct = {peers[0], PeerPushLayout::create(1024, 2, 1), &abort, 0}};
+    ASSERT_TRUE(bound.valid(1, 32));
+    const auto prepared = signature(bound);
+    EXPECT_NE(prepared, cold);
+    owners[0] = -1;
+    EXPECT_EQ(signature(bound), prepared);
+    bound.slots = bank[1];
+    EXPECT_NE(signature(bound), prepared);
+    bound.slots = bank[0];
+    bound.direct.endpoints = peers[1];
+    EXPECT_NE(signature(bound), prepared);
+    EXPECT_EQ(signature({}), cold);
+}
+
 /** @test Non-associative slot and participant sums expose order changes. The
  * original CPU return is already weighted; multiplying it again reads poison. */
 TEST(DeepSeekV4PrefillImages, CohortSlotOwnership)
@@ -344,6 +384,11 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
         for (auto name : {"mix", "select", "prior", "combine", "broadcast"}) EXPECT_EQ(graph.getNode(name), nullptr);
         const auto &ownerStage = *graph.getNode(head.name())->stage;
         EXPECT_EQ(ownerStage.isParticipantLocalCapturedTransfer(), inlineRoute);
+        // Graph discovery requests a variant before the arena prepares route
+        // storage. Neither root nor receiver may resolve the communicator yet.
+        const auto cold = ownerStage.graphCaptureVariantSignature();
+        EXPECT_NE(cold, 0u);
+        EXPECT_EQ(ownerStage.graphCaptureVariantSignature(), cold);
         const auto contract = ownerStage.bufferContract();
         const auto reads = [&](B id) { return std::ranges::any_of(contract.inputs, [=](auto b) { return b.id == id; }); };
         EXPECT_EQ(reads(B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS), inlineRoute && root);

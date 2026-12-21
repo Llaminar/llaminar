@@ -6,10 +6,10 @@ targets are independent. For each phase divide the useful resource time by the m
 exclusive Release wall time. Neither phase is at 90%. The tensor and HBM rates behind
 these bounds are burst rates; see [held for 15–30 s](#the-same-resources-held-for-1530-s).
 
-| Phase | Useful time | 90% requires | Last timed: Join188 | Fraction |
+| Phase | Useful time | 90% requires | Last timed: Stripe227 | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,997.342 ms | 21.72% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.69516 ms/step | 23.17% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,000.001 ms | 21.69% |
+| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.77099 ms/step | 23.00% |
 
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
@@ -21,7 +21,8 @@ Stripe227: [TP2 execution audit](DEEPSEEK_V4.md#stripe227-h100-tp2-execution-aud
 Release `3bda6eee6c2174c5`. 24 linked variable pre-sums:
 167–250 registers, ≤694,272 B. 18 post entries: ≤255 registers, ≤617,344 B.
 Zero stack/local. 43 H100 replays passed; 43 grid pairs per sweep per GPU.
-Portable unqualified. Untimed.
+Portable unqualified. Slower than Window191 (+0.29% prefill, +0.97% decode).
+Independent recount `199b59cf4dba7879`: all four pairs regressed on both metrics.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
@@ -29,9 +30,8 @@ same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and deco
 normalized symbol groups matched in text, relocations and resources. The six changed
 and two new groups were prefill entries. This does not isolate a cause.
 
-`408520c36` (Window191) adds both window layers. **Not timed**: mixed checks
-finished after the timing launch cutoff. All 25 host checks and six guarded CUDA
-replays passed, including separate arithmetic and grid checks for both readers.
+Window191 (both window layers): 25 host checks and six guarded CUDA replays
+passed. Matched control: 1,994.120 ms prefill and 10.66725 ms/token.
 
 - TP2: 16 captures, 316 → 296 → 294 compute nodes from Merge186 through Join188
   to Window191. Decode WHILE stayed at 188 transaction nodes. All 104 FP32 vocabulary
@@ -65,7 +65,7 @@ Release core `1d1c71db5294ab48`, section comparison `3dddcb2efd2c00c6`, TP2 proo
 ## Why the gap is large
 
 The ratios measure useful work per elapsed second, **not GPU busy time**. The build
-must remove 1,515.3 ms of prefill and 7.942 ms per ordinary forward to reach 90% vs Join188.
+must remove 1,518.0 ms of prefill and 8.018 ms per ordinary forward vs Stripe227.
 The matrix reference uses large regular products. Selection, uneven expert batches,
 packing, deterministic folds and grid joins consume time without adding useful FLOPs.
 The decode reference assumes one streaming read per useful operand. Reading a mirrored
@@ -184,13 +184,13 @@ power setting touched) shows that the tensor and HBM figures are burst rates:
 The first tensor batches reproduce the burst figures (796 and 1,575 TFLOP/s). With the
 same useful work divided by the rates a run of that length can hold, the bounds become:
 
-| Phase | Useful time | 90% requires | Join188 fraction |
+| Phase | Useful time | 90% requires | Stripe227 fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.26% |
-| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.26% |
+| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.22% |
+| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.07% |
 
-The headline table keeps the burst-rate bounds, which are the stricter target; the
-correction would raise both fractions, so it is shown separately and changes no claim.
+Even using these sustained rates the gap is 1,372.9 ms and 7.650 ms/step.
+The headline keeps the stricter burst bounds.
 
 ## Cold prefill: tensor engines limit useful work
 

@@ -464,6 +464,11 @@ jq '[.records[] |
 
 Keep the exact sampling settings and saved topology of the original diagnostic.
 The native occupancy query reports a resource ceiling, not achieved occupancy.
+The common graph cache keys prefill definitions by `…/seq:<bucket>/batch:<batch>/epoch:<placement>/…`.
+Use `forward_graph.prefill_graph_phase` for ordered submitted chunks (`capture_phase=replay`
+or `capture`), not the timing-only `prefill_graph_launch`. Reconcile the setup `replay_plan`
+with `prefill_device_timeline_graph`, `prefill_retained_sparse_parent_graph` or
+`prefill_heterogeneous_segmented_graph`. Sharing a cache class does not imply host segmentation.
 `PrefillGraphCache` emits `prefill:<bucket>/…` fragments once per successful
 materialization, after arrival-site validation. The fragment distinguishes the
 real-token key, participant, layer range, placement epoch, topology and domain.
