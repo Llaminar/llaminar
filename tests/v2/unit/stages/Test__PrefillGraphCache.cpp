@@ -23,6 +23,8 @@
 #include "backends/GPUDeviceContextPool.h"
 #include "mocks/MockComputeStage.h"
 #include "utils/DebugEnv.h"
+#include "utils/PerfStatsCollector.h"
+#include <array>
 #include "utils/TestTensorFactory.h"
 
 #include <algorithm>
@@ -176,6 +178,8 @@ struct FakePrefillGraphCaptureProbe
     int end_calls = 0;
     int instantiate_calls = 0;
     bool end_succeeds = true;
+    int inspections = 0;
+    enum class Inventory { Valid, BadTail, Throw } inventory = Inventory::Valid;
 };
 
 /**
@@ -219,6 +223,23 @@ public:
     size_t nodeCount() const override { return 1; }
     void reset() override { executable_ = false; }
     const char *backendName() const override { return "Fake"; }
+
+    /** @brief Model one retained child with two identical kernel definitions. */
+    bool inspectKernelNodes(std::vector<GPUGraphKernelNodeInfo> &nodes, std::string *) const override
+    {
+        ++probe_->inspections;
+        if (!executable_) return false;
+        using Inventory = FakePrefillGraphCaptureProbe::Inventory;
+        if (probe_->inventory == Inventory::Throw) throw std::runtime_error("inspector failed");
+        nodes.assign(2, GPUGraphKernelNodeInfo{
+            .name = "counted", .graph_path = "root/child/0", .function_identity = 1,
+            .grid_x = 1, .grid_y = 1, .grid_z = 1, .block_x = 256, .block_y = 1, .block_z = 1,
+            .max_threads_per_block = 512, .max_active_blocks_per_sm = 2,
+            .nesting_depth = 1, .name_resolved = true});
+        nodes.back().graph_path = "root/child/1";
+        if (probe_->inventory == Inventory::BadTail) nodes.back().grid_x = 0;
+        return true;
+    }
 
 private:
     FakePrefillGraphCaptureProbe *probe_ = nullptr;
@@ -2075,6 +2096,95 @@ TEST(Test__PrefillGraphCache, CaptureTransactionUsesExplicitStreamOverload)
     EXPECT_TRUE(cache.launch(key));
     EXPECT_FALSE(cache.materializedTransactionZeroPending(key));
     EXPECT_EQ(cache.replayCount(key), 1);
+}
+
+/** @test Neither a rejected graph nor a replay can add retained kernel definitions. */
+TEST(Test__PrefillGraphCache, KernelInventoryTracksAdmittedDefinitionsOnly)
+{
+    struct InventoryEnvironment
+    {
+        const std::array<const char *, 3> names{"LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY",
+            "LLAMINAR_PERF_STATS_SUMMARY", "LLAMINAR_PERF_STATS_FILTER"};
+        std::array<std::optional<std::string>, 3> saved;
+        InventoryEnvironment()
+        {
+            for (size_t i = 0; i < names.size(); ++i)
+                if (const auto *v = std::getenv(names[i])) saved[i] = v;
+            ::setenv(names[0], "0", 1);
+            ::setenv(names[1], "1", 1);
+            ::setenv(names[2], "gpu_graph_inventory", 1);
+            reload();
+        }
+        ~InventoryEnvironment()
+        {
+            for (size_t i = 0; i < names.size(); ++i)
+                if (saved[i]) ::setenv(names[i], saved[i]->c_str(), 1);
+                else ::unsetenv(names[i]);
+            reload();
+        }
+        void reload()
+        {
+            mutableDebugEnv().reload();
+            PerfStatsCollector::reloadConfigurationFromEnvironment();
+            PerfStatsCollector::reset();
+        }
+    } env;
+    PrefillGraphCache cache(PrefillGraphConfig{});
+    PrefillMockGPUContext gpu;
+    auto &probe = gpu.capture_probe_;
+    auto *stream = gpu.createStream();
+    const auto capture = [&](const PrefillGraphCacheKey &key, size_t sites = 0) {
+        cache.markWarmedUp(key);
+        return cache.captureAndInstantiate(key, &gpu, stream, [] { return true; }, nullptr, nullptr, sites);
+    };
+    ASSERT_TRUE(capture(makeGPUKey(256)));
+    ASSERT_EQ(probe.inspections, 0);
+    ASSERT_EQ(::setenv(env.names[0], "1", 1), 0);
+    env.reload();
+    auto key = makeGPUKey(512);
+    key.domain_id = "mapped";
+    key.real_token_count = 300;
+    key.participant_id = 1;
+    key.first_layer = 2;
+    key.layer_count = 3;
+    key.placement_epoch = 4;
+    key.topology_signature = 5;
+    EXPECT_FALSE(capture(key, 1)); // This fake owns no CUDA work handles.
+    EXPECT_EQ(probe.inspections, 0);
+    using Inventory = FakePrefillGraphCaptureProbe::Inventory;
+    probe.inventory = Inventory::BadTail;
+    EXPECT_FALSE(capture(key));
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    probe.inventory = Inventory::Throw;
+    EXPECT_THROW(capture(key), std::runtime_error);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_EQ(cache.captureCount(key), 0u);
+    EXPECT_TRUE(PerfStatsCollector::snapshot({"gpu_graph_inventory"}).empty());
+
+    probe.inventory = Inventory::Valid;
+    for (const auto topology : {5u, 6u})
+    {
+        key.topology_signature = topology;
+        ASSERT_TRUE(capture(key));
+        ASSERT_TRUE(cache.launch(key));
+        ASSERT_TRUE(cache.launch(key));
+    }
+    EXPECT_EQ(probe.inspections, 4);
+    const auto records = PerfStatsCollector::snapshot({"gpu_graph_inventory.kernel_nodes"});
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_NE(records[0].tags.at("fragment"), records[1].tags.at("fragment"));
+    for (const auto &record : records)
+    {
+        const std::string prefix = "prefill:512/real:300/participant:1/first:2/layers:3/epoch:4/topology:";
+        const auto &fragment = record.tags.at("fragment");
+        EXPECT_TRUE(fragment == prefix + "5/domain:mapped" || fragment == prefix + "6/domain:mapped");
+        EXPECT_EQ(record.device, key.device_id.toString());
+        EXPECT_EQ(record.phase, "graph_setup");
+        EXPECT_EQ(record.tags.at("kernel"), "counted");
+        EXPECT_EQ(record.tags.at("block"), "256x1x1");
+        EXPECT_EQ(record.count, 2u);
+        EXPECT_EQ(record.value, 2.0);
+    }
 }
 
 TEST(Test__PrefillGraphCache, SetupMaterializationArmsColdEntryWithoutWarmup)

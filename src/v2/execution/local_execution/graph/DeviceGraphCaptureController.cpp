@@ -58,7 +58,12 @@ namespace llaminar2
                 return false;
             }
             unresolved_names += node.name_resolved ? 0u : 1u;
+        }
 
+        // A bad late node must not leave a partial census that can be
+        // mistaken for a smaller retained graph on a subsequent capture.
+        for (const GPUGraphKernelNodeInfo &node : kernel_nodes)
+        {
             const std::string grid =
                 std::to_string(node.grid_x) + "x" +
                 std::to_string(node.grid_y) + "x" +

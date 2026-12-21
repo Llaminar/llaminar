@@ -464,11 +464,12 @@ jq '[.records[] |
 
 Keep the exact sampling settings and saved topology of the original diagnostic.
 The native occupancy query reports a resource ceiling, not achieved occupancy.
-Inventory publication covers registered transaction/fragment callsites; it does
-not currently promise every ordinary prefill parent. A missing family is not
-proof of absent execution. Use the native parent observer for that structure,
-and the compiled object for its resource evidence. None of these counts should
-be relabeled as executed launch counts.
+`PrefillGraphCache` emits `prefill:<bucket>/…` fragments once per successful
+materialization, after arrival-site validation. The fragment distinguishes the
+real-token key, participant, layer range, placement epoch, topology and domain.
+It describes the retained definition, not the live grid selected on replay.
+Other parents require their own publication point. A missing family is not proof
+of absent execution. Never report these counts as executed launches.
 
 Inspect the actual compiled object, not an isolated recompilation with different
 flags. `cuobjdump` needs no profiler attachment or GPU execution:
