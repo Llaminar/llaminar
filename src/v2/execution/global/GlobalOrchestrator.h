@@ -715,6 +715,7 @@ namespace llaminar2
         bool restorePrefixTerminalState(
             const PrefixLookupResult &hit) override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override { return last_mtp_draft_confidence_q_; }
         int sampleGreedyFromAllPositionLogitsOnDevice(int row) override;
         PrefixStateSnapshot captureLivePrefixState(int seq_idx = 0) const override;
         PrefixStateSnapshot captureLivePrefixCheckpoint(
@@ -1536,6 +1537,7 @@ namespace llaminar2
         bool is_pipeline_tail_ = false;
 
         int last_seq_len_ = 0;   ///< Sequence length from last forward() call (for buffer sizing)
+        float last_mtp_draft_confidence_q_ = 1.0f; ///< Last CPU greedy MTP top-2 margin confidence `q in [0, 1]`
     };
 
 } // namespace llaminar2

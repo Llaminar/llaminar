@@ -1066,14 +1066,21 @@ namespace llaminar2
                 }
             }
         }
-        return coordinateGreedyCandidate(
+        const bool capture_cpu_confidence = !state_.device_id.is_gpu();
+        float conf_q = 1.0f;
+        const int token = coordinateGreedyCandidate(
             sampleGreedyCandidateFromTensor(mtp_logits, 0, token_offset,
                                             argmax_partial_vals_dev_,
                                             argmax_partial_idxs_dev_,
                                             argmax_partial_capacity_,
                                             pending_stream,
-                                            "mtp_logits"),
-            globalTPContextForMTPCoordination());
+                                            "mtp_logits",
+                                            capture_cpu_confidence),
+            globalTPContextForMTPCoordination(),
+            capture_cpu_confidence ? &conf_q : nullptr);
+        if (capture_cpu_confidence && token >= 0)
+            last_mtp_draft_confidence_q_ = conf_q;
+        return token;
     }
 
     std::vector<MTPMirroredTensorDigest>

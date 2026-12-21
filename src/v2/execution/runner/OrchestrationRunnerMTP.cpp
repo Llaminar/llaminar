@@ -2795,6 +2795,8 @@ namespace llaminar2
             }
             if (token >= 0)
             {
+                if (!runner_->primaryDeviceId().is_gpu())
+                    last_host_draft_confidence_q = runner_->lastMTPDraftConfidenceQ();
                 PerfStatsCollector::addCounter("mtp", "mtp_token_device_samples", 1.0, "decode");
                 return token;
             }

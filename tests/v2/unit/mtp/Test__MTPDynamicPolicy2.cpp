@@ -555,4 +555,180 @@ namespace llaminar2::test
         ASSERT_LT(ctrl[kDeviceGenerationControlCurrentDraftDepth], 15);
         commitTx(/*accepted=*/0, /*budget_limited=*/true);
     }
+
+    /**
+     * @test Replay regression for CPU calibrated `case 8/9` ledger and the
+     *       Bellman-Dinkelbach serial-decode lower bound `lambda >= 1 / T(0)`:
+     *       proves low-acceptance prose traces never collapse `lambda` below
+     *       `1 / T(0)` or spiral into deep drafting (`d <= 2` on low-confidence
+     *       hops), high-acceptance code traces rise cleanly above the floor and
+     *       draft deep (`d >= 5`), and host MTPDepthController stays bit-exact
+     *       with device SamplingMath across both CPU (`case 8`) and CUDA (`case 4`).
+     */
+    TEST(MTPDynamicPolicy2, SerialFloorPreventsLowAcceptanceDeepDraftSpiralHostDeviceBitExact)
+    {
+        // 1. Direct helper boundary tests.
+        EXPECT_FLOAT_EQ(clampRenewalRateToSerialFloor(0.000010f, 37200.0f), mtp2DivRn(1.0f, 37200.0f));
+        EXPECT_FLOAT_EQ(clampRenewalRateToSerialFloor(0.000035f, 37200.0f), 0.000035f);
+        EXPECT_FLOAT_EQ(clampRenewalRateToSerialFloor(0.000010f, 0.0f), 0.000010f);
+
+        // 2. Verify CPU calibrated case 8 (Greedy) and case 9 (Spec) ledgers & cuts.
+        // CPU uses generic (unspecified) MTPDepthPolicyScope per MTPLearnedDepthPolicyContext::valid().
+        const MTPDepthPolicyScope cpu_scope{};
+
+        for (const auto mode : {MTPVerifyMode::Greedy, MTPVerifyMode::SpeculativeSampling})
+        {
+            const auto entry = resolveGeneratedMTPDynamicPolicy2Entry(
+                MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE, mode, cpu_scope);
+            ASSERT_TRUE(entry.valid);
+            ASSERT_TRUE(entry.ledger.valid());
+            const float t0 = entry.ledger.transactionTimeUs(0u);
+            EXPECT_NEAR(t0, 37200.0f, 1.0f);
+            EXPECT_NEAR(entry.ledger.draft_hop_us, 13400.0f, 1.0f);
+            EXPECT_GE(entry.initial_lambda_tok_per_us, mtp2DivRn(1.0f, t0) - 1e-9f);
+            // At the serial floor 1/T(0), per-hop threshold tau_d sits cleanly in (0.40, 0.65)
+            // so uncertain prose stops at d=1..2 while high-confidence code still drafts deep.
+            const float floor_lam = mtp2DivRn(1.0f, t0);
+            for (uint32_t d = 1u; d < kMaxDraftDepth; ++d)
+            {
+                const float tau = entry.cuts.thresholdAt(d, floor_lam);
+                EXPECT_GT(tau, 0.40f) << "d=" << d;
+                EXPECT_LT(tau, 0.65f) << "d=" << d;
+            }
+        }
+
+        // 3. Replay adversarial low-acceptance prose followed by high-acceptance code on BOTH
+        //    host MTPDepthController and device SamplingMath for CPU (case 8) and CUDA (case 4).
+        for (const auto backend : {MTPDepthPolicyBackend::CPU, MTPDepthPolicyBackend::CUDA})
+        {
+            MTPDepthPolicyConfig cfg{};
+            cfg.mode = MTPDepthPolicyMode::Dynamic;
+            cfg.backend = backend;
+            cfg.model_class = MTPDepthPolicyModelClass::MoE;
+            cfg.min_depth = 1;
+            cfg.max_depth = 15;
+            cfg.initial_depth = 15;
+            cfg.use_generated_policy = true;
+            if (backend == MTPDepthPolicyBackend::CUDA)
+            {
+                cfg.scope.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope;
+                cfg.scope.tp_width = 2;
+                cfg.scope.pp_stages = 1;
+                cfg.scope.retained_depth = 15;
+                cfg.scope.hidden_dim = 2048;
+                cfg.scope.main_layers = 40;
+                cfg.scope.expert_count = 256;
+                cfg.scope.experts_per_token = 8;
+                cfg.scope.compute_capability_major = 8;
+                cfg.scope.compute_capability_minor = 6;
+            }
+
+            MTPDepthController host_ctrl(cfg, /*configured_draft_tokens=*/15, MTPVerifyMode::Greedy);
+
+            DeviceGenerationPolicy dev_policy;
+            dev_policy.mode = DeviceGenerationPolicyMode::Dynamic;
+            dev_policy.minimum_depth = 1;
+            dev_policy.maximum_depth = 15;
+            dev_policy.initial_depth = 15;
+            dev_policy.enable_per_hop_stopping = true;
+            dev_policy.learned = {
+                .enabled = true,
+                .backend = cfg.backend,
+                .model_class = cfg.model_class,
+                .verify_mode = MTPVerifyMode::Greedy,
+                .scope = cfg.scope,
+            };
+            std::array<int, kDeviceGenerationControlCount> dev_ctrl{};
+            ASSERT_TRUE(initialize_device_generation_control(
+                /*max_new_tokens=*/256,
+                /*response_capacity=*/256,
+                dev_policy,
+                dev_ctrl.data(),
+                DeviceGenerationLeadingRowDisposition::PendingResponse,
+                DeviceGenerationInitialization{}));
+
+            const int entry_idx = selectGeneratedMTPDynamicPolicy2Index(
+                cfg.backend, cfg.model_class, MTPVerifyMode::Greedy,
+                cfg.scope.verifier_width_policy, cfg.scope.tp_width, cfg.scope.pp_stages);
+            const float floor_lam = mtp2DivRn(1.0f, lookupGeneratedMTP2TransactionCostUs(entry_idx, 0u));
+
+            EXPECT_EQ(floatToWord(host_ctrl.renewalRateTokPerUs()),
+                      dev_ctrl[kDeviceGenerationControlMtp2LambdaBits]);
+            EXPECT_GE(host_ctrl.renewalRateTokPerUs(), floor_lam);
+
+            // Phase A: 24 zero-accept low-confidence prose transactions.
+            // Without the serial floor, lambda collapses -> tau -> 0 -> spirals to d=10..15!
+            for (int tx = 0; tx < 24; ++tx)
+            {
+                host_ctrl.beginDraftTransaction();
+                int host_issued = 0;
+                for (int slot = 0; slot < 15; ++slot)
+                {
+                    // Moderate-low margin (~0.6 -> q~0.29 -> PAV ~0.426)
+                    const float q = mtpConfidenceFromLogitMargin(10.6f, 10.0f);
+                    const bool hc = host_ctrl.afterDraftHop(slot, q);
+                    const bool dc = mtp2_after_draft_hop_device(slot, q, dev_ctrl.data());
+                    EXPECT_EQ(hc, dc) << "backend=" << static_cast<int>(backend) << " tx=" << tx << " slot=" << slot;
+                    host_issued = slot + 1;
+                    if (!hc)
+                        break;
+                }
+                if (backend == MTPDepthPolicyBackend::CPU)
+                    EXPECT_LE(host_issued, 2) << "CPU prose spiraled past d=2 on tx=" << tx;
+
+                MTPPublicationWitness pub{};
+                ASSERT_TRUE(MTPPublicationWitness::fromEmitted(1u, false, false, false, &pub));
+                dev_ctrl[kDeviceGenerationControlLastTransactionEmittedTokenCount] = 1;
+                ASSERT_TRUE(record_device_generation_depth_observation(0, false, false, dev_ctrl.data(), pub));
+                MTPDepthObservation obs;
+                obs.requested_depth = 15;
+                obs.effective_depth = host_issued;
+                obs.accepted_speculative_prefix = 0;
+                obs.newly_emitted_tokens = 1u;
+                obs.publication = pub;
+                (void)host_ctrl.recordStep(obs);
+
+                EXPECT_EQ(floatToWord(host_ctrl.renewalRateTokPerUs()),
+                          dev_ctrl[kDeviceGenerationControlMtp2LambdaBits]);
+                EXPECT_GE(host_ctrl.renewalRateTokPerUs(), floor_lam);
+            }
+
+            // Phase B: 20 high-confidence code transactions — still drafts deep and rises above floor.
+            int code_depth_sum = 0;
+            for (int tx = 0; tx < 20; ++tx)
+            {
+                host_ctrl.beginDraftTransaction();
+                int host_issued = 0;
+                for (int slot = 0; slot < 15; ++slot)
+                {
+                    const float q = mtpConfidenceFromLogitMargin(18.0f, 10.0f); // bin 15 -> p=0.938
+                    const bool hc = host_ctrl.afterDraftHop(slot, q);
+                    const bool dc = mtp2_after_draft_hop_device(slot, q, dev_ctrl.data());
+                    EXPECT_EQ(hc, dc);
+                    host_issued = slot + 1;
+                    if (!hc)
+                        break;
+                }
+                code_depth_sum += host_issued;
+                const int accepted = host_issued;
+                MTPPublicationWitness pub{};
+                ASSERT_TRUE(MTPPublicationWitness::fromEmitted(
+                    static_cast<uint32_t>(accepted + 1), false, false, false, &pub));
+                dev_ctrl[kDeviceGenerationControlLastTransactionEmittedTokenCount] = accepted + 1;
+                ASSERT_TRUE(record_device_generation_depth_observation(accepted, false, false, dev_ctrl.data(), pub));
+                MTPDepthObservation obs;
+                obs.requested_depth = 15;
+                obs.effective_depth = host_issued;
+                obs.accepted_speculative_prefix = accepted;
+                obs.newly_emitted_tokens = static_cast<uint32_t>(accepted + 1);
+                obs.publication = pub;
+                (void)host_ctrl.recordStep(obs);
+
+                EXPECT_EQ(floatToWord(host_ctrl.renewalRateTokPerUs()),
+                          dev_ctrl[kDeviceGenerationControlMtp2LambdaBits]);
+            }
+            EXPECT_GE(code_depth_sum / 20, 5);
+            EXPECT_GT(host_ctrl.renewalRateTokPerUs(), floor_lam);
+        }
+    }
 } // namespace llaminar2::test

@@ -1035,6 +1035,14 @@ namespace llaminar2
             const SamplingParams &params,
             const uint64_t *stochastic_position_seeds = nullptr) override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override
+        {
+            if (const IInferenceRunner *pp_sidecar = finalPPSidecarRunner())
+                return pp_sidecar->lastMTPDraftConfidenceQ();
+            if (device_runners_.size() == 1 && device_runners_[0])
+                return device_runners_[0]->lastMTPDraftConfidenceQ();
+            return 1.0f;
+        }
         bool sampleGreedyFromMTPLogitsToDeviceDraftSlot(
             int draft_sample_slot,
             int32_t *out_token) override;

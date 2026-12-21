@@ -239,8 +239,11 @@ namespace llaminar2
         mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
         mtp2_draft_conf_q15_.fill(0u);
         mtp2_survival_ = 1.0f;
-        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+        const float raw_init_lam = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        const float t0_us = (mtp2_entry_idx_ >= 0)
+            ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u) : 0.0f;
+        mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(raw_init_lam, t0_us);
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
@@ -276,8 +279,11 @@ namespace llaminar2
         mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
         mtp2_draft_conf_q15_.fill(0u);
         mtp2_survival_ = 1.0f;
-        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+        const float raw_init_lam = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        const float t0_us = (mtp2_entry_idx_ >= 0)
+            ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u) : 0.0f;
+        mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(raw_init_lam, t0_us);
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
@@ -651,7 +657,10 @@ namespace llaminar2
                     static_cast<float>(accepted_prefix + 1),
                     cost_us, eta);
                 if (next_lam > 0.0f)
-                    mtp2_lambda_ = next_lam;
+                {
+                    const float t0_us = mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u);
+                    mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(next_lam, t0_us);
+                }
             }
         }
         const int active_mtp2_issued = mtp2_issued_drafts_;

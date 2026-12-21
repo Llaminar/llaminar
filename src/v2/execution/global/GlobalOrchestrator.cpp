@@ -22,6 +22,7 @@
  */
 
 #include "GlobalOrchestrator.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "OriginalPipelineStageDomain.h"
 #include "HostedPipelineActivationStorage.h"
 #include "../local_execution/orchestrators/PipelineDeviceGeneration.h"
@@ -2938,23 +2939,41 @@ namespace llaminar2
     {
         if (requiresOriginalRankGPUTransport()) return generationTail().sampleGreedyFromMTPLogitsOnDevice();
         int32_t token = -1;
+        float conf_q = 1.0f;
 
         if (is_pipeline_tail_)
         {
             IInferenceRunner *runner = stage_runners_.pipelineTailRunner();
             token = runner ? runner->sampleGreedyFromMTPLogitsOnDevice() : -1;
-            if (token < 0 && runner && !runner->hasMTPLogitsLocal())
+            if (token >= 0 && runner)
             {
-                token = greedyArgmaxToken(runner ? runner->mtpLogits() : nullptr,
-                                          config_.vocab_size);
+                conf_q = runner->lastMTPDraftConfidenceQ();
+            }
+            else if (token < 0 && runner && !runner->hasMTPLogitsLocal())
+            {
+                const float *logits = runner->mtpLogits();
+                token = greedyArgmaxToken(logits, config_.vocab_size);
+                if (logits && config_.vocab_size >= 2 && token >= 0)
+                {
+                    float top1 = -std::numeric_limits<float>::infinity();
+                    float top2 = -std::numeric_limits<float>::infinity();
+                    for (int v = 0; v < config_.vocab_size; ++v)
+                    {
+                        const float z = logits[v];
+                        if (z > top1) { top2 = top1; top1 = z; }
+                        else if (z > top2) { top2 = z; }
+                    }
+                    conf_q = mtp2::mtpConfidenceFromLogitMargin(top1, top2);
+                }
             }
         }
 
+        int32_t payload[2] = {token, mtp2::floatToWord(conf_q)};
         if (config_.mpi_ctx)
         {
             try
             {
-                config_.mpi_ctx->broadcast_int32(&token, 1, tail_rank_);
+                config_.mpi_ctx->broadcast_int32(payload, 2, tail_rank_);
             }
             catch (const std::exception &e)
             {
@@ -2963,7 +2982,8 @@ namespace llaminar2
                 return -1;
             }
         }
-        return token;
+        last_mtp_draft_confidence_q_ = mtp2::wordToFloat(payload[1]);
+        return payload[0];
     }
 
     int GlobalOrchestrator::sampleGreedyFromAllPositionLogitsOnDevice(int row)

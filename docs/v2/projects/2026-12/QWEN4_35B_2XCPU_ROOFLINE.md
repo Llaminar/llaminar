@@ -32,14 +32,16 @@ Admitted `2×CPU` topology uses `TP=2` dense + `EP=2 Apportioned` routed MoE (`E
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `UD-Q4_K_XL` `off_prose` | `189.4` | **`373.42`** (`79.8%`) | `1.97×` | `21.14` | **`26.18–27.44`** (`78.5–82.3%`) | `36.38–38.52 ms` | ref |
 | `UD-Q4_K_XL` `off_code` | — | **`363.08`** (`77.5%`) | — | — | **`27.10`** (`81.2%`) | `36.70 ms` | ref |
-| `UD-Q4_K_XL` `dyn_code` | — | `353.68` | — | — | **`31.54`** (`+16.4%` vs M1, `acc=87.0%`, `d/v=3.27`) | `29.15 ms` | **`0/128`** |
-| `UD-Q4_K_XL` `dyn_prose` | — | **`390.63`** (`83.4%`) | `2.06×` | `10.82` | `15.25` (`acc=22.9%`, `d/v=8.95`; `--max-draft 3`: `21.20`) | `51.60 ms` | **`0/128`** |
+| `UD-Q4_K_XL` `dyn_code` | — | `357.84` | — | — | **`36.37`** (`+34.2%` vs M1, `acc=84.1%`, `d/v=5.73`) | **`22.75 ms`** | **`0/128`** |
+| `UD-Q4_K_XL` `dyn_prose` | — | **`408.17`** (**`87.2%`**) | `2.16×` | `10.82` | **`25.32`** (`+65.9%` vs old `15.26`, `acc=65.1%`, `d/v=2.74`) | **`33.94 ms`** | **`0/128`** |
+| `UD-Q4_K_XL` `qwen36_mtp_fixed` `dyn` | — | `361.43` | — | `26.95` (M1) | **`32.45`** (`+20.4%` vs M1, `acc=87.3%`, `d/v=3.44`) | **`26.17 ms`** | **`0/128`** |
+| `UD-Q4_K_XL` `q4_code_prompt` `dyn` | — | `289.02` | — | `26.31` (M1) | **`35.60`** (`+35.3%` vs M1, `acc=84.7%`, `d/v=4.21`) | **`25.11 ms`** | **`0/128`** |
 | `UD-Q6_K_XL` `off_prose` | — | **`366.39`** (`80.2%`) | — | — | **`26.27`** (`83.0%`) | `38.16 ms` | ref |
-| `UD-Q6_K_XL` `dyn_code` | — | `356.66` | — | — | **`30.26`** (`+15.2%` vs M1, `acc=88.7%`, `d/v=3.12`) | `30.81 ms` | **`0/128`** |
+| `UD-Q6_K_XL` `dyn_code` (pre-MTP-fix) | — | `356.66` | — | — | **`30.26`** (`+15.2%` vs M1, `acc=88.7%`, `d/v=3.12`) | `30.81 ms` | **`0/128`** |
 | `Q8_0` `off_prose` | `158.6` | **`386.04`** (`81.6%`) | `2.43×` | `12.66` | **`26.72`** (**`88.1%`**) | `37.20 ms` | ref |
 | `Q8_0` `off_code` | — | `366.78` (`77.5%`) | — | — | **`26.57`** (**`87.6%`**) | `37.39 ms` | ref |
-| `Q8_0` `dyn_code` | — | `370.96` | — | — | **`30.24`** (`+13.8%` vs M1, `acc=91.3%`, `d/v=3.03`) | `31.53 ms` | **`0/128`** |
-| `Q8_0` `dyn_prose` | — | **`403.08`** (**`85.2%`**) | `2.54×` | — | `12.67` (`acc=17.6%`, `d/v=10.49`) | `70.44 ms` | **`0/128`** |
+| `Q8_0` `dyn_code` | — | `369.64` | — | — | **`36.03`** (`+34.7%` vs M1, `acc=89.1%`, `d/v=5.41`) | **`25.05 ms`** | **`0/128`** |
+| `Q8_0` `dyn_prose` | — | **`410.49`** (**`86.8%`**) | `2.59×` | — | **`21.69`** (`+69.5%` vs old `12.80`, `acc=60.5%`, `d/v=2.34`) | `41.14 ms` | **`0/128`** |
 | `UD-Q8_K_XL` `off_prose` (BF16 dense, 1-iter cold) | — | `134.05` | — | — | `19.23` | `48.80 ms` | — |
 
 ## 4. `2K → 64K` Linear Scaling Ladder (`-c 65536 --no-prefix-cache --no-mtp -n 32`, `WARMUP=0 ITER=1`)
@@ -61,11 +63,19 @@ Admitted `2×CPU` topology uses `TP=2` dense + `EP=2 Apportioned` routed MoE (`E
 5. **Q8_0 6-Row Direct Prefill & L2-Resident K-Par Order** ([CPUNativeQuantisedGemv.h](file:///tmp/qwen4-cpu/src/v2/kernels/cpu/gemm/CPUNativeQuantisedGemv.h), [CPUNativeQuantisedGemmKernel.cpp](file:///tmp/qwen4-cpu/src/v2/kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp)): `gemm_6row_unsigned_int8_2z_direct`, `(chunk, kt, row_tile)` L2-resident loop order, and partial-N tail skip (`hc_down N=260`).
 6. **Coalesced Chunk-Major Static Worksharing & Fused HC Q8 Inject / Shared SwiGLU** ([CPUQ8ResidualCorrection.h](file:///tmp/qwen4-cpu/src/v2/kernels/cpu/gemm/CPUQ8ResidualCorrection.h), [RetainedCPUMegakernelStages.cpp](file:///tmp/qwen4-cpu/src/v2/execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp)): `4`-ZMM full chunk -> `2`-ZMM halfchunk -> `1`-ZMM edge subchunk; enabled `fused_middle_done` for Q8_0 `hc_inject` on all 80 HC blocks/tok (`-160` barriers/tok); fused `router_q8` + `shared_in_q8` into `PostReadQuant`; eliminated 40 `ffn_4_shared_sep` SwiGLU barriers/tok.
 7. **Single-Barrier Split-K + Coalesced Subchunk Down for `M=1` EP=2 MoE** ([CPUNativeQuantisedStandaloneMoE.cpp](file:///tmp/qwen4-cpu/src/v2/kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp)): ported `fuse_fold_swiglu_in_down` + `fuse_local_swiglu_in_down` into `executePreparedStandaloneMoEOneRowInTeam` (`-40` barriers/tok) + coalesced chunk-major `Down` subchunking across `Q8_0`/`Q6_K`/`Q4_K`/`IQ4_XS`/`Q5_0` (`compute_submission`: `188.5 -> 163.5 us/L`, `-1.0 ms/tok`).
+8. **Dynamic MTP 2.0 CPU Calibration, Serial-Floor Guard & Top-2 Confidence Capture** ([MTPDynamicPolicy2.h](file:///tmp/qwen4-cpu/src/v2/execution/mtp/MTPDynamicPolicy2.h), [MTPDynamicPolicy2Generated.inc](file:///tmp/qwen4-cpu/src/v2/execution/mtp/MTPDynamicPolicy2Generated.inc), [MTPDepthController.cpp](file:///tmp/qwen4-cpu/src/v2/execution/mtp/MTPDepthController.cpp), [SamplingMath.h](file:///tmp/qwen4-cpu/src/v2/kernels/common/SamplingMath.h), [DeviceGraphOrchestratorInternal.h](file:///tmp/qwen4-cpu/src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h), [GlobalOrchestrator.cpp](file:///tmp/qwen4-cpu/src/v2/execution/global/GlobalOrchestrator.cpp), [OrchestrationRunnerMTP.cpp](file:///tmp/qwen4-cpu/src/v2/execution/runner/OrchestrationRunnerMTP.cpp)):
+   - Fixed missing CPU greedy top-2 confidence plumbing (`last_host_draft_confidence_q` stayed hardcoded at `1.0f` when `sampleGreedyFromMTPLogitsOnDevice()` returned early on CPU): repurposed `GreedyLogitCandidate::reserved` (`sizeof == 16 B` unchanged) into `second_value` via AVX-512 `select_topk(..., 2)`, reducing exact global `(top1, top2)` margin across arbitrary `TP`/`PP` ranks with zero extra MPI collectives.
+   - Updated CPU `case 8/9` ledger from stale `T(0)=96.7ms, V=131.9ms, c=49.5ms` to empirical `2×CPU` `T(0)=37.2ms, V=81.0ms, c=13.4ms` with exact Bellman-Dinkelbach cuts `c[1..14]` (`17.2–20.8 ms`) and `initial_lambda = 1/T(0)`.
+   - Added host/device binary32-RNE bit-exact `clampRenewalRateToSerialFloor(lambda, t0_us)` (`lambda >= 1/T(0)`, `PRIV = 0`), breaking the low-acceptance deep-draft spiral (`prose` `d/v`: `8.95 -> 2.74` Q4, `10.49 -> 2.34` Q8; `prose` `+65.9–69.5%`, `code` **`36.0–36.4 tok/s`** = `+34.2–34.7%` over `M=1`).
 
-## 6. Verification & Honest Remaining Follow-Ups (Outside Exclusive CPU Lane)
+## 6. Verification & Honest Remaining Follow-Ups
 
-- **Unit & Replay Parity (`78/78` PASS):** `v2_test_retained_cpu_megakernel_replay` (`22/22`) and `v2_integration_cpu_floating_skinny` (`4/4`) pass identically across `AVX512`, `AVX2`, and `Scalar` (including 3 new Qwen4 Wave 1–5 replay tests at `0-ULP`).
-- **TU Line Hygiene:** Max modified TU is `5,136` lines (`< 7,000` ceiling); `check_tu_line_limit_policy.py` passes.
-- **Cross-Lane Follow-Ups (not edited due to lane ownership boundaries):**
-  1. `EP=2` overlay non-compute (`gn_sparse_dispatch` + `gn_return_reduce` + `canonical_publication` + `ALLREDUCE` ≈ `6.5 ms/tok` M1, `155 ms` PF) and `--moe-routed-expert-compute tensor-sharded` admission (`MoEOverlayLocalCapacityPlanner.cpp:432`) are owned by `@qwen4-overlay`.
-  2. `dyn_prose` slowdown (`15.25 tok/s`, `d/v = 8.95`) stems from stale CPU `case 8/9` constants in shared `src/v2/execution/mtp/MTPDynamicPolicy2Generated.inc` (`draft_hop_us = 49,500 us`, `verifier_m1 = 96,700 us`) and missing `lambda >= 1 / verifier_m1` floor (`Test__MTPDynamicPolicy2.cpp` asserts host/device bit-exact parity); `dyn_code` delivers `+13.8%` to `+16.4%` net speedup with `0/128` parity across all 3 quants.
+- **Post-Wave-5 `64K` 16-Prompt FP64 KLD Certification (`3/3` PASS, `@qwen4-35b-kld` `#4010`, `reset_byte_equal=True`, `0` NaNs/Infs):**
+  - `Q8_0`: Prefill KL `2.29e-2` (`87.50%` Top-1), Decode KL `1.42e-2` (`94.79%` Top-1).
+  - `UD-Q6_K_XL`: Prefill KL `3.17e-2` (`75.00%` Top-1), Decode KL `1.22e-2` (`97.92%` Top-1).
+  - `UD-Q4_K_XL`: Prefill KL `1.88e-2` (`93.75%` Top-1), Decode KL `8.67e-3` (`96.88%` Top-1).
+- **Unit & Replay Parity (`165/165` PASS):** `v2_test_mtp_dynamic_policy2` (`11/11`, including new `SerialFloorPreventsLowAcceptanceDeepDraftSpiralHostDeviceBitExact` CPU+CUDA host/device replay), `v2_test_mtp_depth_controller` (`47/47`), `v2_test_mtp_bellman_dinkelbach_stopping` (`6/6`), `v2_test_device_generation_controller` (`49/49`), `v2_test_mtp_depth_trace_replay` (`30/30`), plus `v2_test_retained_cpu_megakernel_replay` (`22/22`) and `v2_integration_cpu_floating_skinny` (`4/4`) across `AVX512`/`AVX2`/`Scalar`.
+- **TU Line Hygiene:** Max modified TU `< 7,000` lines; `check_tu_line_limit_policy.py` passes.
+- **Remaining Follow-Ups (outside this pass):**
+  1. `EP=2` overlay non-compute (`~6.5 ms/tok` M1, `155 ms` PF) and `--moe-routed-expert-compute tensor-sharded` admission are owned by `@qwen4-overlay`.
+  2. `M >= 2` CPU verifier base (`~81 ms` unfused vs `37.2 ms` fused `M=1` megakernel) caps low-acceptance `Q8_0` `prose.txt` at `21.69 tok/s` (`81.1%` of `M=1`) when `min_depth = 1`; fusing `M = 2..4` into `RetainedCPUMegakernelStages` would bring even low-acceptance `Q8_0` prose above `M=1`.

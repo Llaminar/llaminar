@@ -1474,7 +1474,9 @@ namespace llaminar2::sampling_math
                 depth_policy.learned.scope.tp_width,
                 depth_policy.learned.scope.pp_stages);
             const float raw_lambda = mtp2::lookupGeneratedMTP2InitialLambda(mtp2_idx);
-            const float init_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
+            const float base_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
+            const float t0_us = mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_idx, 0u);
+            const float init_lambda = mtp2::clampRenewalRateToSerialFloor(base_lambda, t0_us);
             const float raw_prior = mtp2::lookupGeneratedMTP2PriorTokens(mtp2_idx);
             const float prior_l = raw_prior > 0.0f ? raw_prior : 4.0f;
             const float prior_t = mtp2::mtp2DivRn(prior_l, init_lambda);
@@ -2223,7 +2225,11 @@ namespace llaminar2::sampling_math
                 control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(ema_l);
                 control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(ema_t);
                 if (new_lambda > 0.0f)
-                    control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(new_lambda);
+                {
+                    const float t0_us = mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_idx, 0u);
+                    const float clamped_lambda = mtp2::clampRenewalRateToSerialFloor(new_lambda, t0_us);
+                    control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(clamped_lambda);
+                }
             }
         }
         // Reset per-hop transaction state for the upcoming transaction.

@@ -2892,6 +2892,17 @@ namespace llaminar2
         virtual int sampleGreedyFromMTPLogitsOnDevice() { return -1; }
 
         /**
+         * @brief Last shift-invariant logit-margin confidence `q in [0, 1]`
+         *        captured by CPU greedy MTP sampling (`tanh(max(0, z1-z2)/2)`).
+         *
+         * GPU lanes compute per-hop confidence directly on device via
+         * SamplingMath; CPU greedy lanes populate this during
+         * sampleGreedyFromMTPLogitsOnDevice() so Dynamic MTP 2.0 per-hop
+         * stopping observes true per-hop margin confidence across arbitrary TP/PP.
+         */
+        virtual float lastMTPDraftConfidenceQ() const { return 1.0f; }
+
+        /**
          * @brief Sample MTP logits greedily and leave the token in a device slot.
          *
          * When @p out_token is non-null, implementations also return a host

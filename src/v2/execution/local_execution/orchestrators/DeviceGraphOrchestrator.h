@@ -2473,6 +2473,7 @@ namespace llaminar2
         std::string mtpDecodeUnsupportedReason() const override;
         bool supportsMTPTokenCoordination() const override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override { return last_mtp_draft_confidence_q_; }
         bool sampleGreedyFromMTPLogitsToDeviceDraftSlot(
             int draft_sample_slot,
             int32_t *out_token) override;
@@ -9906,6 +9907,7 @@ namespace llaminar2
         void *argmax_partial_vals_dev_ = nullptr; ///< FP32 [1, argmax_partial_capacity_]
         void *argmax_partial_idxs_dev_ = nullptr; ///< INT32 [1, argmax_partial_capacity_]
         int argmax_partial_capacity_ = 0;         ///< Entries in the partial scratch (0 = unavailable)
+        float last_mtp_draft_confidence_q_ = 1.0f; ///< Last CPU greedy MTP top-2 margin confidence `q in [0, 1]`
 
         int stochastic_target_row_capacity_ = 0;
         int stochastic_draft_row_capacity_ = 0;
