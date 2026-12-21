@@ -138,11 +138,14 @@ def source_files(repo_root: pathlib.Path) -> Iterable[pathlib.Path]:
                 yield path
 
 
+_NEWLINE_PATTERN = re.compile(r"\n")
+
+
 def line_starts(source: str) -> list[int]:
     """Return character offsets used to map lexical matches to source lines."""
 
     starts = [0]
-    starts.extend(index + 1 for index, char in enumerate(source) if char == "\n")
+    starts.extend(match.end() for match in _NEWLINE_PATTERN.finditer(source))
     return starts
 
 
@@ -213,6 +216,18 @@ def scan_gpu_kernel_publications(
 
     if raw_source is None:
         raw_source = path.read_text(encoding="utf-8", errors="replace")
+    # Both KERNEL_PUBLICATION_PATTERN and COMPLETED_PUBLICATION_PATTERN require
+    # the literal `TransferEngine::` qualifier followed by one of the three
+    # publication method names; skip lexing untouched files cleanly.
+    if "TransferEngine::" not in raw_source or not any(
+        token in raw_source
+        for token in (
+            "publishDeviceWrite",
+            "publishCurrentDeviceWrite",
+            "publishCompletedDeviceWrite",
+        )
+    ):
+        return []
     source = strip_comments_and_literals(raw_source)
     starts = line_starts(source)
     violations: list[KernelPublicationViolation] = []

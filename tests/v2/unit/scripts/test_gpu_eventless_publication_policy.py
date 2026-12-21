@@ -12,6 +12,9 @@ import unittest
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+from check_gpu_blocking_sync_policy import (  # noqa: E402
+    strip_comments_and_literals,
+)
 from check_gpu_eventless_publication_policy import (  # noqa: E402
     scan_gpu_kernel_publications,
     scan_file,
@@ -412,6 +415,34 @@ class TestGPUEventlessPublicationPolicy(unittest.TestCase):
                 [],
             )
             self.assertEqual(validate(root), [])
+
+    def test_strip_comments_and_literals_preserves_offsets_and_edge_cases(
+        self,
+    ) -> None:
+        source = (
+            'int a = 1; // line "comment" /* not block\n'
+            '/* block\n'
+            '   "string" and // slash\n'
+            '*/ int b = 2;\n'
+            'const char *s = "escaped \\"quote\\" and \\\n'
+            'line continuation";\n'
+            "char c = '\\'';\n"
+            'const char *unterminated = "trailing \\'
+        )
+        stripped = strip_comments_and_literals(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(
+            [i for i, ch in enumerate(stripped) if ch == "\n"],
+            [i for i, ch in enumerate(source) if ch == "\n"],
+        )
+        self.assertIn("int a = 1;", stripped)
+        self.assertIn("int b = 2;", stripped)
+        self.assertIn("const char *s =", stripped)
+        self.assertIn("char c =", stripped)
+        self.assertNotIn("comment", stripped)
+        self.assertNotIn("block", stripped)
+        self.assertNotIn("quote", stripped)
+        self.assertNotIn("trailing", stripped)
 
 
 if __name__ == "__main__":
