@@ -26,12 +26,12 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     const bool general = usesGeneralIngress(scenario);
     const bool nativeWo = woMode != WoReplay::Split;
     const bool pipelined = woMode == WoReplay::NativeQ8;
-    ASSERT_TRUE(!nativeWo || exact);
+    ASSERT_FALSE(nativeWo && peer_); // Only transposed split outputs read rank-major IDs.
     SCOPED_TRACE(::testing::Message() << "general=" << general << " nativeWo=" << nativeWo << " q8=" << pipelined);
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     using Contract = backend::pre_attention::Ingress;
     const bool terminal = groupedTerminal(scenario);
-    const bool fp32Sum = exact || terminal;
+    const bool fp32Sum = exact || terminal || nativeWo;
     const bool csa = scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::JoinedCSA ||
         scenario == GroupedReplay::InteriorCSA || scenario == GroupedReplay::ExactCSA || scenario == GroupedReplay::GeneralCSA;
     const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA ||
@@ -286,7 +286,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         }
         binding.fusedWo.reset();
         binding.originalWo = &output;
-        binding.joinedIngress = general ? Contract::HopperNativeGeneral : Contract::HopperNativeHot;
+        binding.joinedIngress = !exact ? Contract::HopperNativeGrouped :
+            general ? Contract::HopperNativeGeneral : Contract::HopperNativeHot;
     }
     if (csa)
     {
@@ -339,6 +340,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     }
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
     Grid grid(device, rows, positions.data, csa,
+        nativeWo && !exact ? Grid::WoCut::JoinedNativeGrouped :
         nativeWo ? (general ? Grid::WoCut::JoinedNativeGeneral : Grid::WoCut::JoinedNativeHot) :
         general ? Grid::WoCut::JoinedHopperGeneral :
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
@@ -468,7 +470,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             for (auto *b : {&ixCarry, &ixCarryScores}) stage(*b, std::vector<float>(b->count));
         }
         // A short HCA replay must cross an actual R128 carry boundary.
-        unsigned first = csa ? 2044u : nativeWo && hasPool ? 124u : 0u, index = 0;
+        unsigned first = csa ? 2044u : shortBucket && nativeWo && hasPool ? 124u : 0u, index = 0;
         std::vector<int> previousIDs(selected.count, -7);
         // A short split bucket has no physical M64 suffix. Only this member
         // leaves the upper half of the FP32 attention backing untouched.

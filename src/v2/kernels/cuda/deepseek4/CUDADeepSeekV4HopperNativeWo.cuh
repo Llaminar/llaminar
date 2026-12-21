@@ -13,6 +13,7 @@ namespace llaminar2::deepseek4::cuda_detail
 #include "kernels/deepseek4/DeepSeekV4GroupedProjectionTileDevice.inc"
 }
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
+#include "CUDADeepSeekV4GroupedShortlist.cuh"
 
 namespace llaminar2::deepseek4::cuda::pre_attention
 {
@@ -32,7 +33,7 @@ namespace
     /** @brief One grid through the local Wo partial. The sparse reader retires
      * before new raw entries overwrite the window. Wo-A and raw retirement
      * write disjoint banks; the Wo-A join orders both before Wo-B. */
-    template<CompressedAccess Access, class Operands, output::StripeProgram Program>
+    template<CompressedAccess Access, class Operands, output::StripeProgram Program, bool Grouped>
     __global__ __launch_bounds__(256, 1) void countedNativeWoPreAttention(
         const __grid_constant__ ingress::PrefillIngressArgs a,
         const __grid_constant__ Operands op,
@@ -50,17 +51,20 @@ namespace
         static_assert(sizeof(output::PrefillOutputScratch) <= kDynamicBytes &&
             sizeof(cuda_detail::RawRingPackScratch) <= kDynamicBytes && Program != output::StripeProgram::All);
         const unsigned rows = a.rows.activeRows();
-        if (!rows || a.member != member || a.bf16Trunk || a.stripeDegree || blockDim.x != ingress::Threads ||
+        static_assert(!Grouped || member == ingress::IngressMember::HopperBF16);
+        constexpr auto arithmetic = Grouped ? IndexerArithmetic::HopperDirectQuery : IndexerArithmetic::Exact;
+        if (!rows || a.member != member || a.bf16Trunk != Grouped || a.stripeDegree || blockDim.x != ingress::Threads ||
             sparse.access != Access || a.query.count != (selected ? 2u : 1u) || wo.splitHopper ||
             (wo.stripeReader == output::PrefillOutputStripeReader::PipelinedQ8) != (Program == output::StripeProgram::Pipelined) ||
-            (selected && (a.indexFinish.heads != 64 || a.indexFinish.headDim != 128 || a.indexerArithmetic != IndexerArithmetic::Exact)))
+            (selected && (a.indexFinish.heads != 64 || a.indexFinish.headDim != 128 || a.indexerArithmetic != arithmetic)))
             cuda_detail::invalidDeviceState();
         extern __shared__ __align__(16) unsigned char rdcStorage[];
         auto *aligned = rdcStorage + ingress::hopperIngressSharedPadding(ingress::sharedAddress(rdcStorage));
         const auto grid = cooperative_groups::this_grid();
-        ingress::countedIngressPhase<member, Operands, false, region>(a, gridDim.x, op, aligned);
+        ingress::countedIngressPhase<member, Operands, Grouped, region>(a, gridDim.x, op, aligned);
         grid.sync();
-        if constexpr (selected) exact_index::publish(index, rdcStorage);
+        if constexpr (selected && Grouped) scorePasses(index, aligned, rdcStorage);
+        else if constexpr (selected) exact_index::publish(index, rdcStorage);
         if constexpr (Access == CompressedAccess::None)
             cuda_detail::sparseAttentionBody<true, SparseAttentionArgs, NativePublication, true, true>(sparse, NativePublication{});
         else
@@ -89,17 +93,17 @@ namespace
     }
 
     /** @brief Bind the original tile policy once, before CUDA graph capture. */
-    template<class Operands, output::StripeProgram Program>
+    template<class Operands, output::StripeProgram Program, bool Grouped = false>
     const void *nativeWoEntry(CompressedAccess access)
     {
         switch (access)
         {
         case CompressedAccess::None:
-            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::None, Operands, Program>);
+            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::None, Operands, Program, Grouped>);
         case CompressedAccess::All:
-            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::All, Operands, Program>);
+            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::All, Operands, Program, Grouped>);
         case CompressedAccess::Selected:
-            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::Selected, Operands, Program>);
+            return reinterpret_cast<const void *>(countedNativeWoPreAttention<CompressedAccess::Selected, Operands, Program, Grouped>);
         }
         throw std::invalid_argument("DeepSeek-V4 native Wo requires a known key source");
     }
@@ -108,11 +112,13 @@ namespace
 const void *prepareNativeWoJoined(CompressedAccess access, Ingress member, output::PrefillOutputStripeReader reader)
 {
     if (!hopperNativeWo(member)) throw std::invalid_argument("DeepSeek-V4 native Wo requires a Hopper ingress owner");
-    const auto select = [=]<class Operands>() {
+    const auto select = [=]<class Operands, bool Grouped = false>() {
         return reader == output::PrefillOutputStripeReader::PipelinedQ8 ?
-            nativeWoEntry<Operands, output::StripeProgram::Pipelined>(access) :
-            nativeWoEntry<Operands, output::StripeProgram::Direct>(access);
+            nativeWoEntry<Operands, output::StripeProgram::Pipelined, Grouped>(access) :
+            nativeWoEntry<Operands, output::StripeProgram::Direct, Grouped>(access);
     };
+    if (member == Ingress::HopperNativeGrouped)
+        return admitGeneralEntry(select.template operator()<ingress::HopperIngressMaps, true>());
     return admitGeneralEntry(member == Ingress::HopperNativeGeneral ?
         select.template operator()<ingress::HopperGeneralIngressOperands>() :
         select.template operator()<ingress::HopperIngressMaps>());

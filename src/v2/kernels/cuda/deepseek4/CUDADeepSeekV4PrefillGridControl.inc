@@ -132,7 +132,11 @@ namespace
             }
         }
         setAttentionWork(pre, blocks);
-        setAttentionWork(postNode, rows ? post::countedPostBlocks(args, rows, postResident) : 0u);
+        // Native Wo never implies an exact post: the residual policy owns
+        // grouped occupancy independently of the FP32 partial's precision.
+        const auto postBlocks = a.bf16Trunk ? groupedPostLiveBlocks(rows, postResident) :
+            (rows ? post::countedPostBlocks(args, rows, postResident) : 0u);
+        setAttentionWork(postNode, postBlocks);
     }
 
     /** @brief One replacement sizing node for the grouped member, not an added graph edge.
@@ -217,7 +221,7 @@ struct DenseTPPrefillGridControl::Impl
     static constexpr bool joined(WoCut cut, bool indexed) noexcept
     {
         return joinedWindow(cut) || cut == WoCut::JoinedOriginal || cut == WoCut::JoinedHopperGeneral ||
-            cut == WoCut::JoinedNativeHot || cut == WoCut::JoinedNativeGeneral ||
+            cut == WoCut::JoinedNativeHot || cut == WoCut::JoinedNativeGeneral || cut == WoCut::JoinedNativeGrouped ||
             cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedDecoded ||
             cut == WoCut::JoinedInteriorDecoded || cut == WoCut::JoinedIndexed || cut == WoCut::JoinedStriped ||
             (!indexed && cut == WoCut::FusedTransposed);
@@ -281,6 +285,7 @@ std::optional<pre_attention::Ingress> DenseTPPrefillGridControl::joinedIngress()
     if (impl_->wo == WoCut::JoinedHopperGeneral) return Contract::HopperGeneral;
     if (impl_->wo == WoCut::JoinedNativeHot) return Contract::HopperNativeHot;
     if (impl_->wo == WoCut::JoinedNativeGeneral) return Contract::HopperNativeGeneral;
+    if (impl_->wo == WoCut::JoinedNativeGrouped) return Contract::HopperNativeGrouped;
     if (impl_->family == CountedRoutedArithmetic::ExactQ8) return Contract::Exact;
     return impl_->wo == WoCut::JoinedDecoded || impl_->wo == WoCut::JoinedTerminalWindow
         ? Contract::GroupedTerminal : Contract::GroupedInterior;
@@ -395,6 +400,7 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
     // fingerprints its own immutable operand values and verifies its leases.
     // A selected and an exhaustive exact K16 region both have two handles.
     // Post must also identify which controller it shares, even without Q reads.
+    static_assert(static_cast<unsigned>(WoCut::JoinedNativeGrouped) < 16u);
     const auto signature = 0x4453503454500000ull | (static_cast<unsigned>(impl_->selected) << 11u) |
         (impl_->group->roles << 8u) |
         (static_cast<unsigned>(impl_->wo) << 4u) | static_cast<unsigned>(role);

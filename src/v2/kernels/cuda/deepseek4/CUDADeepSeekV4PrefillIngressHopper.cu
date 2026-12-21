@@ -164,11 +164,7 @@ const void *hopperIngressEntry(const PrefillIngressArgs &args)
 } // namespace llaminar2::deepseek4::cuda::ingress
 
 #include "CUDADeepSeekV4JoinedSparse.cuh"
-#include "kernels/cuda/ops/CUDAPeerPushPrefixInline.cuh"
-#include "kernels/deepseek4/DeepSeekV4StripedPass.h"
-#include "CUDADeepSeekV4IndexerFP8Group.cuh"
-#include "kernels/common/CountedIndexerPass.h"
-#include "kernels/common/OrderedVisibleTileWork.h"
+#include "CUDADeepSeekV4GroupedShortlist.cuh"
 namespace llaminar2::deepseek4::cuda::pre_attention
 {
 namespace
@@ -204,50 +200,7 @@ namespace
             Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
     }
-    namespace wire = ::llaminar2::cuda::peer_push_row_sharded;
-    /** @brief Counted score and top-k, confined to the retired ingress slab. */
-    __device__ __forceinline__ void scorePasses(const IndexerTopKArgs &args, unsigned char *storage, const PeerPushPrefixBinding &exchange)
-    {
-        using Bank = indexer_fp8::GroupStorage<2>;
-        static_assert(sizeof(Bank) <= kDynamicBytes);
-        const auto rows = static_cast<unsigned>(cuda_detail::liveRows(args.extent));
-        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4)
-            cuda_detail::invalidDeviceState();
-        const unsigned start = args.positions[0];
-        const auto pass = CountedIndexerPass::forChunk(start, rows, 4, args.topK, args.poolRows, args.scoreRows);
-        if (!pass.rows) cuda_detail::invalidDeviceState();
-        const auto grid = cooperative_groups::this_grid();
-        const bool striped = args.stripeDegree != 0;
-        const auto stripe = striped ? ShortlistStripe::make(args.stripeDegree, args.stripeRank, args.extent.rows, start, rows) : ShortlistStripe{};
-        const unsigned total = striped ? stripe.local : rows;
-        const unsigned batch = striped ? stripedBatch(stripe, pass.rows) : pass.rows;
-        if (striped && total && (!pass.pitch || !batch || batch > pass.rows)) cuda_detail::invalidDeviceState();
-        for (unsigned base = 0; base < total;)
-        {
-            const unsigned count = min(batch, total - base);
-            const auto span = OrderedVisibleTileSpan::atOrAfter(start + (striped ? stripe.query(base) : base), count, ShortlistStripe::threshold);
-            if (span.rows && pass.pitch)
-            {
-                indexer_fp8::scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch,
-                    *reinterpret_cast<Bank *>(storage), stripe);
-                grid.sync();
-            }
-            auto &radix = counted_indexer::radixBank(storage);
-            for (unsigned r = block(); r < count; r += stride())
-            {
-                const auto visible = counted_indexer::visibleKeys(args, start + (striped ? stripe.query(base+r) : base+r));
-                counted_indexer::publishShortlistRow<256>(args, base + r, r, visible, true, pass.pitch,
-                    radix, counted_indexer::radixStageWords());
-                __syncthreads();
-            }
-            base += count;
-            grid.sync(); // retire all readers before score reuse or sparse consumption
-        }
-        if (striped && stripe.sent) {
-            if (wire::gatherPrefix(exchange, args.selected, stripe.sent, stripe.stride)) cuda_detail::invalidDeviceState();
-            grid.sync();
-        }
-    }
+
     /** @brief After the last score read, the retired index query image becomes
      * the rank-major receive bank. No sparse CTA reads it before the collective
      * phase and all local suffix writers have joined. Empty stripes touch no peer.
@@ -271,7 +224,7 @@ namespace
             ingress::IngressRegion::JoinedIndexed>(
             a, f.resident, maps, storage);
         cooperative_groups::this_grid().sync();
-        if constexpr (packed) scorePasses(index, storage, exchange);
+        if constexpr (packed) scorePasses(index, storage, storage, exchange);
         else exact_index::publish(index, storage);
         split_output::fusedWoPhase<Member, true>(f, out, storage);
     }

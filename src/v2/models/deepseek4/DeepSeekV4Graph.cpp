@@ -1308,7 +1308,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             image == deepseek4::IndexQueryImage::SwizzledE4M3;
         // Non-transposed shards and the terminal layer read FP32 heads. The
         // query image does not decide whether the projection sum is packed.
-        const bool groupedFloat = splitWo && family == deepseek4::CountedRoutedArithmetic::GroupedBF16 &&
+        const bool groupedFloat = hopperWo && family == deepseek4::CountedRoutedArithmetic::GroupedBF16 &&
             sparse == deepseek4::SparseQueryImage::FloatHeads && hd == 512 && layout.kv.ropeDim == 64 &&
             (!direct || image == deepseek4::IndexQueryImage::SwizzledE4M3);
         // FP32 residual shards retain the original Q-B and MXFP4 index
@@ -1332,6 +1332,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             }
             if (groupedFloat)
             {
+                // The original stripe consumes FP32 heads even on an interior
+                // grouped layer. No BF16 sum or rank-major shortlist is bound.
+                if (!splitWo) return Cut::JoinedNativeGrouped;
                 if (standaloneFrontier) return policy.ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow;
                 return policy.ratio ? Cut::JoinedInteriorDecoded : Cut::JoinedWindow;
             }

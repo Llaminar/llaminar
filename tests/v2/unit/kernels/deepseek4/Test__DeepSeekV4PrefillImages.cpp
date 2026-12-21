@@ -552,6 +552,24 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
                 EXPECT_NE(mixed.captureSignature(role), grid->captureSignature(role));
             }
         }
+        // Grouped native Wo keeps the attention and sum FP32, not the
+        // residual. Only its selected variant uses the local FP8 scorer.
+        const auto image = selected ? IndexQueryImage::SwizzledE4M3 : IndexQueryImage::FloatHeads;
+        const Grid native(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, grouped, image);
+        EXPECT_EQ(native.joinedIngress(), Ingress::HopperNativeGrouped);
+        EXPECT_TRUE(native.usesOriginalWo());
+        EXPECT_TRUE(native.fusesProjection());
+        EXPECT_FALSE(native.exchangesShortlist());
+        EXPECT_EQ(native.queryImage(), image);
+        EXPECT_EQ(native.sparseImage(), SparseQueryImage::FloatHeads);
+        EXPECT_EQ(native.indexerArithmetic(), selected ? IndexerArithmetic::HopperDirectQuery : IndexerArithmetic::Exact);
+        const Grid split(device, rows, positions.data(), selected, Cut::JoinedDecoded, grouped, image);
+        for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+            for (const auto *other : {&split, &hot, &mixed})
+                EXPECT_NE(native.captureSignature(role), other->captureSignature(role));
+        EXPECT_THROW(Grid(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, exact), std::invalid_argument);
+        EXPECT_THROW(Grid(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, grouped,
+            selected ? IndexQueryImage::FloatHeads : IndexQueryImage::SwizzledE4M3), std::invalid_argument);
         for (auto cut : {Cut::JoinedNativeHot, Cut::JoinedNativeGeneral})
         {
             EXPECT_THROW(Grid(device, rows, positions.data(), selected, cut, grouped), std::invalid_argument);

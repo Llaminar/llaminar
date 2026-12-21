@@ -40,6 +40,7 @@ namespace llaminar2::deepseek4::cuda
             JoinedOriginal, ///< Portable original dense waves, compact keys and FP32 Wo partial.
             JoinedHopperGeneral, ///< Device-linked native projection waves, exact selection and split BF16 Wo.
             JoinedNativeHot, JoinedNativeGeneral, ///< Hopper original Wo, with hot or general ingress respectively.
+            JoinedNativeGrouped, ///< Grouped trunk, local E4M3 shortlist and original FP32 attention sum.
         };
         /** @brief Striping requires a rank-major ID reader on every participant.
          * On ragged whole-group partitions, a local 32-head shard alone is

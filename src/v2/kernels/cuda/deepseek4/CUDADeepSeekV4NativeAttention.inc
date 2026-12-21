@@ -518,10 +518,13 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     p.joined = b.joinedIngress;
     const bool original = p.joined == pre_attention::Ingress::Original;
     const bool nativeWo = p.joined && pre_attention::hopperNativeWo(*p.joined);
+    const bool groupedWo = p.joined == pre_attention::Ingress::HopperNativeGrouped;
+    const bool directIndex = groupedWo && a.access == CompressedAccess::Selected;
     if ((original || nativeWo) != (b.originalWo != nullptr) || (b.originalWo && (b.fusedWo || transposed ||
         (original && predecode) || (nativeWo && ((a.ratio != 0) != predecode)) ||
-        b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || b.indexerArithmetic != IndexerArithmetic::Exact ||
-        b.queryImage != IndexQueryImage::FloatHeads)))
+        b.phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
+        b.indexerArithmetic != (directIndex ? IndexerArithmetic::HopperDirectQuery : IndexerArithmetic::Exact) ||
+        b.queryImage != (directIndex ? IndexQueryImage::SwizzledE4M3 : IndexQueryImage::FloatHeads))))
         throw std::invalid_argument("DeepSeek-V4 original counted pre-sum requires a matching TP projection and key image");
     const void *nativeEntry = nullptr;
     if (b.originalWo)
@@ -552,7 +555,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         }
     }
     const bool general = nativeWo || p.joined == pre_attention::Ingress::HopperGeneral;
-    const bool exact = general || p.joined == pre_attention::Ingress::Exact;
+    const bool exact = (general && !groupedWo) || p.joined == pre_attention::Ingress::Exact;
     // The device-linked projection loop has a single resident CTA, as in
     // standalone general ingress. The hot BF16 images retain their two-CTA gate.
     const auto joinedBytes = general ? pre_attention::kGeneralDynamicBytes : pre_attention::kDynamicBytes;

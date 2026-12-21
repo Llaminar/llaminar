@@ -131,6 +131,25 @@ TEST_F(DeepSeekV4CUDAKernels, CountedNativeWoCSAReplay)
             ASSERT_NO_FATAL_FAILURE(replayGroupedPost(scenario, 7, wo));
 }
 
+/** @test FP32 Wo partials do not change the grouped residual or final trunk policy. */
+TEST_F(DeepSeekV4CUDAKernels, CountedGroupedWoWindowReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::JoinedWindow, 256, WoReplay::NativeDirect));
+    replayGroupedPost(GroupedReplay::TerminalWindow, 256, WoReplay::NativeQ8);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedGroupedWoHCAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::JoinedHCA, 256, WoReplay::NativeDirect));
+    replayGroupedPost(GroupedReplay::TerminalHCA, 256, WoReplay::NativeQ8);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedGroupedWoCSAReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayGroupedPost(GroupedReplay::JoinedCSA, 256, WoReplay::NativeDirect));
+    replayGroupedPost(GroupedReplay::JoinedDecoded, 256, WoReplay::NativeQ8);
+}
+
 void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity, WoReplay woMode)
 {
     namespace ll = llaminar2;
@@ -339,7 +358,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
             // The independent reduction fixture is dense, with no row padding.
             binding.bf16Trunk = true;
             binding.terminalTrunk = groupedTerminal(scenario);
-            binding.bf16AttentionBlock = !binding.terminalTrunk;
+            binding.bf16AttentionBlock = !binding.terminalTrunk && woMode == WoReplay::Split;
             std::get<backend::ReducedAttentionHCBinding>(binding.attention).trunk.trunk = trunk.data;
             if (binding.bf16AttentionBlock)
             {

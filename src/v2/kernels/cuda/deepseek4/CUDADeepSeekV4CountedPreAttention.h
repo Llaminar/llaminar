@@ -17,12 +17,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention
     enum class Ingress : std::uint8_t
     {
         Exact, GroupedInterior, GroupedTerminal, Original, HopperGeneral,
-        HopperNativeHot, HopperNativeGeneral ///< FP32 attention followed by original Wo-A/B readers.
+        HopperNativeHot, HopperNativeGeneral, HopperNativeGrouped ///< FP32 attention followed by original Wo-A/B readers.
     };
 
     /** @return True for the Hopper grids that retain the FP32 attention edge. */
     constexpr bool hopperNativeWo(Ingress ingress) noexcept
-    { return ingress == Ingress::HopperNativeHot || ingress == Ingress::HopperNativeGeneral; }
+    {
+        return ingress == Ingress::HopperNativeHot || ingress == Ingress::HopperNativeGeneral ||
+            ingress == Ingress::HopperNativeGrouped;
+    }
 
     /** @return Whether the projection sees the original FP32 attention, not a split operand. */
     constexpr bool originalWo(Ingress ingress) noexcept

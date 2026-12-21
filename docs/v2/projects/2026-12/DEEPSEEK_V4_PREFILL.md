@@ -117,10 +117,9 @@ The grouped family versions `deepseek4_prefill_routed_arithmetic` as a unit. The
 emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2`
 for the grouped member. Exact-only rosters still omit that field. The loader retains original BF16 decode
 weights and separately charges K128-scaled E4M3 main and index query planes. Normalized BF16
-projections reuse a weight panel across two 64-row groups. Compressed attention with 32 local heads
-uses transposed BF16 queries. The interior residual and fused Wo/FFN sums use BF16; these are native
-counted SUMs of already packed values, not conversions of FP32 buffers. Embedding, terminal sums
-and decode retain the original precision.
+projections reuse a weight panel across two 64-row groups. Interior residuals, FFN sums and
+split Wo sums use packed BF16. Native Wo sums, embedding, terminal sums and decode retain FP32
+edges. The collective consumes the producer's layout without converting it.
 
 The routed post quantizes each token once, then uses a stable inverse permutation to fan it out to
 six experts. A ticket covers up to three 64-row tiles. MXFP4 blocks with nonzero magnitudes require
@@ -141,10 +140,9 @@ ingress, reuses the shared slab for attention, retires raw KV and runs both
 Wo stages before the TP sum. Empty chunks submit no compute. An FP32 mixer
 has 98,304 `float4` loads even for one row.
 
-- Grouped: windows retain K16/term order. Interior HCA and CSA use transposed BF16
-  queries at 32 heads, otherwise FP32 heads and decoded K16, with packed BF16 sums.
-  Standalone terminal layers use FP32 queries and sums. The surviving Wo node retires
-  Q before head reuse. CSA scores E4M3 queries in bounded two-warpgroup passes.
+- Grouped: windows retain K16/term order. Interior split Wo uses transposed BF16
+  queries at 32 heads for HCA and CSA. Other compressed layers read FP32 heads
+  and decoded K16. Wo retires Q before head reuse.
 - Exact: eligible mapped shards retain the FP32 residual and sum. Selected attention
   uses MXFP4 keys, transposed integer MMA and the original ordered FP32 head fold.
   Wo maps bound each group to physical rows, not an M64-rounded allocation.
@@ -156,7 +154,10 @@ has 98,304 `float4` loads even for one row.
 - Output220: FP32 residual shards without a BF16 pair keep the FP32 attention
   image. Separate compiled Wo-A readers for pipelined Q8 and direct tiles keep
   all 12 pre-sums under 704 KiB each. Wo-B borrows IQ tables by reference;
-  a by-value K32 descriptor used 16 B of stack. One CTA per SM. GPU tests pending.
+  a by-value K32 descriptor used 16 B of stack. One CTA per SM.
+- Trunk221: grouped native Wo retains these FP32 edges. CSA scores E4M3 queries
+  locally on an aligned slab; radix selection starts at the unshifted base. The
+  grouped post selector sizes the FFN independently. GPU tests pending.
 
 Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
 partial. It shares K32 scratch across projections and reads compact keys directly.
@@ -212,7 +213,7 @@ that indexer passed 42/47; grouped BF16 alone passed 45/47.
 
 ## Open work
 
-- Join grouped native Wo and remaining geometries. Verify mixed weighting and the head grid,
+- Join remaining Hopper geometries. Verify mixed weighting and the head grid,
   count launches and time both phases on both topologies.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).
