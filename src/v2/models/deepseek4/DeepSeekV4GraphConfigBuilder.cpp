@@ -7,6 +7,7 @@
 #include "DeepSeekV4TopologySupport.h"
 #include "../GraphTypes.h"
 #include "../ModelCapabilities.h"
+#include "../common/RankPlanGraphConfigProjector.h"
 #include "../../interfaces/IModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelLoader.h"
@@ -16,6 +17,23 @@
 
 namespace llaminar2
 {
+GraphConfigBuildResult DeepSeekV4GraphConfigBuilder::buildConfig(
+    const RankExecutionPlan &plan,
+    const ModelConfig &model_config,
+    IWeightManager & /*weight_manager*/)
+{
+    return RankPlanGraphConfigProjector::buildConfig(plan, model_config);
+}
+
+bool DeepSeekV4GraphConfigBuilder::buildGraphConfig(
+    const RankExecutionPlan &plan,
+    const ModelConfig &model_config,
+    IWeightManager & /*weight_manager*/,
+    GraphConfig &config)
+{
+    return RankPlanGraphConfigProjector::buildGraphConfig(plan, model_config, config);
+}
+
 bool DeepSeekV4GraphConfigBuilder::populateFromModelContext(IModelContext &ctx, GraphConfig &config)
 {
     const auto loader = ctx.loader();

@@ -36,9 +36,58 @@ placement on the heterogeneous topologies as applicable.
 Implement the target architecture directly across **all three backends: ROCm,
 CUDA, and CPU** (never ship a fragmented per-op GPU chain as a "first pass"):
 
-- **Declarative model wiring:** Register via `GraphBuilderRegistry` and
-  `SchemaFactoryRegistry`, keeping graphs per-device and symmetric with
+- **Declarative model wiring ("own the model graph, share the engine"):**
+  Register via `GraphBuilderRegistry`, `SchemaFactoryRegistry`, and
+  `GraphConfigBuilderRegistry`, keeping graphs per-device and symmetric with
   explicit graph collectives and `PhysicalMemoryAuthority` admission.
+
+### Graph, Schema, Config & Registration Layout
+
+Every new architecture owns its own declarative graph, schema, and config
+builder directly over model-neutral services — never by subclassing another
+model family:
+
+- **Canonical locations:**
+  - `src/v2/models/<arch>/`: `<Arch>Graph` (`final : public IGraphBuilder`),
+    `<Arch>SchemaFactory` (`final : public ISchemaFactory`),
+    `<Arch>GraphConfigBuilder` (`final : public IGraphConfigBuilder`),
+    `<Arch>Config.h`, and `<Arch>BufferLayout.h`.
+  - `src/v2/models/ModelRegistrations.cpp`: register the architecture in
+    `GraphBuilderRegistry`, `SchemaFactoryRegistry`, and
+    `GraphConfigBuilderRegistry`.
+  - `src/v2/models/ModelCapabilities.h`: declare truthful execution/parallelism
+    capabilities (`pipeline_parallel`, `mtp`, `moe_overlay`, etc.).
+- **Model-neutral services to compose (`src/v2/models/common/` and `src/v2/execution/`):**
+  - `ParticipantGraphCore` — participant/rank template wiring, arena resolver
+    helpers, collectives, embedding/LM-head/forward graph scopes.
+  - `MoERoutedFFNService` — shared MoE routing, FFN, and ExpertOverlay wiring
+    parameterized via typed `MoERoutedModelPolicy` hooks.
+  - `RankPlanGraphConfigProjector` — projects rank/TP/PP plans onto `GraphConfig`.
+  - `ModelSchemaServices` — reusable base schema/buffer/sharding builders.
+  - `StageValueBindings` (`ArenaBinding`, `FloatBinding`, `IntBinding`,
+    `ImmutableWeightBinding`, `StageRows`), `PreparedStorageSeal`
+    (`PreparedStorage`), and `LayerGraphIdentity`.
+- **Hard architectural prohibitions:**
+  - **No cross-model inheritance:** Do not inherit from `QwenGraphBase`,
+    `Qwen35MoEGraph`, `Qwen2SchemaFactory`, `Qwen35MoESchemaFactory`,
+    `QwenStandardGraphConfigBuilder`, or any other model's concrete classes.
+  - **No cross-model pollution:** Never add `#include` directives or
+    architecture branches for the new model inside `src/v2/models/qwen*/` (or
+    any other model family's directory).
+  - **No concrete orchestrator casts:** Never `dynamic_cast` to a concrete model
+    graph inside `DeviceGraphOrchestrator*` or shared execution code; expose
+    typed virtual contracts on `IGraphBuilder` / `ISchemaFactory` instead.
+  - **No dead placeholder buffers:** Declare only the arena buffers the model
+    actually binds — never shrink unused inherited buffers to `1×1` or `1`-col
+    dummies.
+  - **Complete capture-variant authentication:** Every model-specific
+    `IComputeStage` (both primitive and fused) must override
+    `graphCaptureVariantSignature()` to hash all GGUF-derived policy scalars
+    (epsilons, Sinkhorn/iteration counts, RoPE/YaRN/QAT parameters, routing
+    scales) and exact bound operand/weight roots without extending
+    `PrefillGraphCacheKey` or the shared executor.
+
+### Persistent Megakernel & Codebook Requirements
 - **Persistent cooperative per-layer megakernels for BOTH prefill and decode:**
   - **Decode:** Pre-attention megakernel + post-attention / FFN / MoE
     megakernel around attention/collective boundaries, including grouped MTP
@@ -89,6 +138,58 @@ every blessed topology (`4×MI50`, `2×CUDA`, `2×CUDA+2×CPU`, `4×ROCm+2×CPU`
   - **Reset/replay & PerfStats proof:** Confirm `PerfStats` counters show full
     graph capture, zero non-terminal GPU D2H, live-extent communication, and
     byte-identical reset replay.
+
+### Roofline Modeling & Certification Discipline (Anti-Drift Rules)
+
+A roofline claim is **invalid** unless every rule below is satisfied:
+
+1. **Anchor the silicon roof to the actual runtime-admitted placement — never a stale estimate:**
+   - On heterogeneous topologies (`4×ROCm + 2×CPU`, `2×CUDA + 2×CPU`), compute
+     the theoretical roofline from the **actual runtime-admitted GPU/CPU expert
+     split (`avg_tier0_cap`)** at each evaluated context length (e.g., `32K` vs.
+     `64K` when KV capacity changes GPU expert count) and the **actual measured
+     GPU hit-rate** for that run.
+   - Whenever VRAM reclamation, residency-maintenance changes, or BOM fixes
+     increase GPU-resident capacity, **re-anchor the roofline immediately** to
+     the new admitted split. Grading an improved residency split against an
+     older, lower-GPU-fraction target is forbidden.
+   - Audit `PhysicalMemoryAuthority` BOM entries against real allocations so
+     oversized scratch/collective reservations do not artificially shrink GPU
+     residency.
+2. **Strict regime matching — never compare one regime against another regime's roof:**
+   Independently compute and clear **>= 85% of the regime-matched silicon roof**
+   for every applicable regime:
+   - **Prefill (`512t`/chunk):** Model actual GPU-resident vs. CPU-resident
+     byte traffic/compute at the admitted split (for each distinct context tier
+     whose admitted split differs).
+   - **Decode `M=1` Cold (`--no-mtp`, no routing prior):** Model the uniform
+     cold GPU hit-rate (`avg_tier0_cap / n_experts`) plus GPU non-MoE work
+     (attention/GDN, shared experts, LM head, collectives).
+   - **Decode `M=1` Hot-Prior (`--no-mtp`, with routing prior):** Model the
+     **actual measured GPU hit-rate** of the run (accounting for the true
+     fraction of layers with `0` CPU experts). **Never** evaluate a Hot-Prior
+     run against a Cold roofline target, and **never** use Hot-Prior to mask a
+     Cold decode miss.
+   - **Dynamic MTP (`prose` and `code`):** Model the grouped verifier (`M=2..16`
+     multi-row traffic + draft head + observed accept rate). Require healthy net
+     speedup over `--no-mtp` on **both** `code` and `prose` prompts alongside
+     `0/N` serial-vs-grouped equivalence; flat or regressed Dynamic MTP
+     throughput is a **FAIL** even when `M=1` passes.
+3. **Keep canonical roofline timings free of instrumentation overhead:**
+   - Run all canonical roofline benchmarks on a `Release` binary on a quiet host
+     with **`unset LLAMINAR_PERF_STATS_JSON`**. `PerfStats` adds substantial
+     per-chunk prefill and per-token decode overhead and must only be enabled in
+     a **separate** diagnostic/proof run.
+4. **Cover every admitted quant per topology & commit the tuning dashboard:**
+   - Do not certify only a single quant on a topology when multiple Unsloth
+     quants admit on it; certify admission and roofline across **all** admitted
+     quants belonging to each blessed topology.
+   - Commit a concise tuning dashboard (`<= 15,000` UTF-8 bytes) under
+     `docs/v2/projects/YYYY-MM/` in the same PR documenting the exact admitted
+     split (`avg_tier0_cap`), measured hit-rate, silicon roof formula, `85%`
+     gates, and clean (`unset LLAMINAR_PERF_STATS_JSON`) measurements across
+     Prefill, Decode `M=1` Cold, Decode `M=1` Hot-Prior, Dynamic MTP
+     (`prose` + `code`), and `2K → 64K` scaling.
 
 ## 4. PyTorch / HuggingFace Golden Accuracy Reference (KLD Panel)
 
@@ -147,12 +248,13 @@ graph/coherence errors, or corrupted tool calls.
 
 ## 7. Signoff Matrix Summary (Include in PR Description)
 
-Every new-model PR must include a complete certification matrix covering all
-four blessed topologies:
+Every new-model or topology-tuning PR must include a complete certification
+matrix covering all applicable blessed topologies, linked to a committed tuning
+dashboard under `docs/v2/projects/YYYY-MM/` (`<= 15,000` UTF-8 bytes):
 
-| Blessed Topology | Admitted Quants (Rejected + Reason) | Prefill & Decode Roofline (2K → 64K) | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress |
-|---|---|---|---|---|
-| `4×MI50` | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) |
-| `2×CUDA` | … | … | PASS | PASS (10/10) |
-| `2×CUDA + 2×CPU` | … | … | PASS | PASS (10/10) |
-| `4×ROCm + 2×CPU` | … | … | PASS | PASS (10/10) |
+| Blessed Topology | Admitted Quants & Split (`avg_tier0_cap` / Rejected + Reason) | Prefill `512t` (% Actual-Split Roof) | Decode `M=1` Cold & Hot-Prior (% Regime-Matched Roof) | Dynamic MTP (`code` / `prose` + `0/N` Parity) | `2K → 64K` Scaling | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress |
+|---|---|---|---|---|---|---|---|
+| `4×MI50` | … | … | … | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) |
+| `2×CUDA` | … | … | … | … | … | PASS | PASS (10/10) |
+| `2×CUDA + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) |
+| `4×ROCm + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) |

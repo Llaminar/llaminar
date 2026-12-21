@@ -688,7 +688,7 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
             {tensor(BufferId::DSPARK_CONTEXT_CAPTURE), BufferId::DSPARK_CONTEXT_CAPTURE},
             {tensor(BufferId::DSPARK_CONTEXT_PROJECTED), BufferId::DSPARK_CONTEXT_PROJECTED},
             {tensor(BufferId::DSPARK_CONTEXT_LATENT), BufferId::DSPARK_CONTEXT_LATENT},
-            Qwen4ExpNativeIntInput{device, positions.data(), positions.size()},
+            NativeIntInput{device, positions.data(), positions.size()},
             {tensor(BufferId::DSPARK_RING), BufferId::DSPARK_RING}};
         WorkspaceAllocator workspace(memory);
         ComputeGraph graph;
@@ -1106,14 +1106,14 @@ TEST(DeepSeekV4DSparkWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuff
     BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
     for (const auto &entry : entries) ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
     ASSERT_TRUE(arena.allocate());
-    const auto view = [&](B id) { return Qwen4ExpFloatBinding(dynamic_cast<TensorBase &>(*arena.getTensor(id)), id); };
+    const auto view = [&](B id) { return FloatBinding(dynamic_cast<TensorBase &>(*arena.getTensor(id)), id); };
     const auto trunk = view(B::HIDDEN_STATE), tape = view(B::DSPARK_CONTEXT_CAPTURE);
     auto *trunkData = static_cast<float *>(trunk.tensor->raw_mutable_data());
     auto *tapeData = static_cast<float *>(tape.tensor->raw_mutable_data());
     const auto layers = m.targetLayers();
     ASSERT_TRUE(std::ranges::equal(layers, std::array{0, 2})); // GGUF boundaries are one past the selected layer.
     std::int32_t live = 0;
-    const Qwen4ExpNativeIntInput count{device, &live, 1};
+    const NativeIntInput count{device, &live, 1};
     ComputeGraph graph;
     graph.addNode("input", std::make_unique<FixtureFFNFrontier>(device), device);
     graph.setTerminalNode("input");

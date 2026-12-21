@@ -56,7 +56,6 @@
 #include "../../../loaders/WeightManager.h"
 #include "../../../loaders/WeightPlacementMap.h"
 #include "../../../loaders/WeightPlan.h"
-#include "../../../models/qwen35moe/Qwen35MoEGraph.h"
 #include "../../../planning/ActivationBufferSizing.h"
 #include "../../../planning/PhysicalMemoryAuthority.h"
 #include "../../../tensors/GpuTensorView.h"

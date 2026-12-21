@@ -1,6 +1,6 @@
 /**
- * @file Qwen35MoEGraphInternal.h
- * @brief Shared includes, helpers, and FFN lowering context for Qwen35MoEGraph translation units.
+ * @file MoERoutedFFNServiceInternal.h
+ * @brief Shared includes, helpers, and FFN lowering context for MoERoutedFFNService translation units.
  */
 #pragma once
 
@@ -9,7 +9,7 @@
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "execution/moe/MoELocalTPMaintenanceDomain.h"
 #include "execution/moe/DeviceMoEArrivalForwardDeclaration.h"
-#include "Qwen35MoEGraph.h"
+#include "MoERoutedFFNService.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -24,8 +24,6 @@
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
-#include "../deepseek4/DeepSeekV4Config.h"
-#include "../deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "execution/moe/MoEOverlayPreparedGraphBank.h"
 #include "execution/moe/MoEGraphOwnerProjection.h"
 #include "execution/moe/MoECPUExpertWorkspaceSource.h"
@@ -39,14 +37,12 @@
 #include "execution/compute_stages/stages/MoERoutingPipeline.h"
 #include "loaders/PreparedWeightStore.h"
 #include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
-#include "Qwen35MoESchema.h"
 #include "../../collective/ILocalTPContext.h"
 #include "../../collective/IGlobalTPContext.h"
 #include "../../interfaces/IMPIContext.h"
 #include "../../utils/Logger.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/MoEExpertDispatchStage.h"
-#include "../../execution/compute_stages/stages/MoERoutingStage.h"
 #include "../../execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "../../execution/compute_stages/stages/MoEOverlayActivationPacketStages.h"
 #include "../../execution/compute_stages/stages/HiddenStateRowSelectStage.h"
@@ -259,7 +255,7 @@ namespace llaminar2
         {
             if (static_cast<int>(placement.routed_expert_tier.size()) != num_experts)
             {
-                LOG_ERROR("[Qwen35MoEGraph] Expert overlay placement for layer " << layer_idx
+                LOG_ERROR("[MoERoutedFFNService] Expert overlay placement for layer " << layer_idx
                                                                                  << " covers " << placement.routed_expert_tier.size()
                                                                                  << " experts, expected " << num_experts);
                 return false;
@@ -270,7 +266,7 @@ namespace llaminar2
                 const int tier_index = placement.routed_expert_tier[static_cast<size_t>(expert)];
                 if (tier_index < 0 || tier_index >= static_cast<int>(plan.routed_tiers.size()))
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] Expert overlay placement for layer " << layer_idx
+                    LOG_ERROR("[MoERoutedFFNService] Expert overlay placement for layer " << layer_idx
                                                                                      << " maps expert " << expert << " to invalid tier " << tier_index);
                     return false;
                 }
@@ -752,7 +748,7 @@ namespace llaminar2
             {
                 if (state.active_epoch != 0)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": active dynamic MoE decode bank rejected for layer "
                                                   << layer_idx << " epoch " << state.active_epoch
                                                   << ": " << reason);
@@ -933,7 +929,7 @@ namespace llaminar2
             if (!expert_mask.empty() &&
                 expert_mask.size() != static_cast<size_t>(num_experts))
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": expert mask size does not match num_experts="
                                               << num_experts);
                 return false;
@@ -943,7 +939,7 @@ namespace llaminar2
                 local_participant < 0 ||
                 local_participant >= participant_count)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": invalid participant metadata id="
                                               << local_participant
                                               << " count=" << participant_count);
@@ -952,7 +948,7 @@ namespace llaminar2
             if (!owner_participants.empty() &&
                 owner_participants.size() != static_cast<size_t>(num_experts))
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": owner participant vector size does not match num_experts="
                                               << num_experts);
                 return false;
@@ -961,7 +957,7 @@ namespace llaminar2
                 overlay_route_participants.size() !=
                     static_cast<size_t>(num_experts))
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": overlay route participant vector size does not match num_experts="
                                               << num_experts);
                 return false;
@@ -972,7 +968,7 @@ namespace llaminar2
                         .isCohort() &&
                     owner_participants[expert] >= 0)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] "
+                    LOG_ERROR("[MoERoutedFFNService] "
                               << context
                               << ": CPU cohort target conflicts with a local GPU-domain owner");
                     return false;
@@ -1011,7 +1007,7 @@ namespace llaminar2
             const auto &state = runtime_table->hostLayerState(layer_idx);
             if (!publication_required && state.active_epoch != 0)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": refusing to replace active MoE decode runtime bank for layer "
                                               << layer_idx << " epoch " << state.active_epoch);
                 return false;
@@ -1021,7 +1017,7 @@ namespace llaminar2
                 up_gemms.size() != static_cast<size_t>(num_experts) ||
                 down_gemms.size() != static_cast<size_t>(num_experts))
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": prepared expert GEMM vector sizes do not match num_experts="
                                               << num_experts);
                 return false;
@@ -1050,14 +1046,14 @@ namespace llaminar2
                         : owner_participants[static_cast<size_t>(expert)];
                 if (expert_owner < -1)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": malformed owner participant for expert "
                                                   << expert << " layer " << layer_idx);
                     return false;
                 }
                 if (expert_owner >= participant_count)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": owner participant " << expert_owner
                                                   << " for expert " << expert
                                                   << " is outside participant_count="
@@ -1088,7 +1084,7 @@ namespace llaminar2
 
                 if (expert_owner < 0)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": locally enabled expert "
                                                   << expert
                                                   << " has no owner in the runtime-table domain");
@@ -1100,7 +1096,7 @@ namespace llaminar2
                 auto *down = down_gemms[static_cast<size_t>(expert)];
                 if (!gate || !up || !down)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": missing prepared GEMM engine for local expert "
                                                   << expert << " layer " << layer_idx);
                     return false;
@@ -1115,7 +1111,7 @@ namespace llaminar2
                         expert_intermediate,
                         desc))
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": prepared GEMM engines for local expert "
                                                   << expert << " layer " << layer_idx
                                                   << " cannot export one uniform NativeQuantised/FP16/BF16/FP32 descriptor family");
@@ -1142,7 +1138,7 @@ namespace llaminar2
 
             if (!has_local_expert)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": expert mask contains no local experts for layer "
                                               << layer_idx);
                 return false;
@@ -1155,7 +1151,7 @@ namespace llaminar2
             }
             catch (const std::exception &ex)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": failed to publish masked MoE decode runtime bank for layer "
                                               << layer_idx << ": " << ex.what());
                 return false;
@@ -1246,7 +1242,7 @@ namespace llaminar2
             const auto &state = runtime_table->hostLayerState(layer_idx);
             if (!publication_required && state.active_epoch != 0)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": refusing to replace active MoE decode runtime bank for layer "
                                               << layer_idx << " epoch " << state.active_epoch);
                 return false;
@@ -1256,7 +1252,7 @@ namespace llaminar2
                 up_gemms.size() != static_cast<size_t>(num_experts) ||
                 down_gemms.size() != static_cast<size_t>(num_experts))
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": prepared expert GEMM vector sizes do not match num_experts="
                                               << num_experts);
                 return false;
@@ -1290,7 +1286,7 @@ namespace llaminar2
                 auto *down = down_gemms[static_cast<size_t>(expert)];
                 if (!gate || !up || !down)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": missing prepared GEMM engine for expert "
                                                   << expert << " layer " << layer_idx);
                     return false;
@@ -1305,7 +1301,7 @@ namespace llaminar2
                         expert_intermediate,
                         desc))
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": prepared GEMM engines for expert "
                                                   << expert << " layer " << layer_idx
                                                   << " cannot export one uniform NativeQuantised/FP16/BF16/FP32 descriptor family");
@@ -1331,7 +1327,7 @@ namespace llaminar2
                 }
                 catch (const std::exception &ex)
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] " << context
+                    LOG_ERROR("[MoERoutedFFNService] " << context
                                                   << ": invalid replicated runtime topology for layer "
                                                   << layer_idx << ": " << ex.what());
                     return false;
@@ -1345,7 +1341,7 @@ namespace llaminar2
             }
             catch (const std::exception &ex)
             {
-                LOG_ERROR("[Qwen35MoEGraph] " << context
+                LOG_ERROR("[MoERoutedFFNService] " << context
                                               << ": failed to publish MoE decode runtime bank for layer "
                                               << layer_idx << ": " << ex.what());
                 return false;
@@ -1886,7 +1882,7 @@ namespace llaminar2
                          {"layer", std::to_string(layer.model_layer)},
                          {"snapshot_participants", std::to_string(layer.participant_count)},
                          {"expected_participants", std::to_string(*expected_participant_count)}});
-                    LOG_DEBUG("[Qwen35MoEGraph] Skipping prefix-cache MoE runtime state for "
+                    LOG_DEBUG("[MoERoutedFFNService] Skipping prefix-cache MoE runtime state for "
                               << table_key << " layer=" << layer.model_layer
                               << ": snapshot participant_count=" << layer.participant_count
                               << " does not match restore domain participant_count="
@@ -1935,7 +1931,7 @@ namespace llaminar2
             if (moe_env.device_rebalance_payload_sideband ||
                 moe_env.allow_legacy_collective_rebalance_transfer)
             {
-                LOG_ERROR("[Qwen35MoEGraph] Device-side MoE rebalance payload migration is disabled on "
+                LOG_ERROR("[MoERoutedFFNService] Device-side MoE rebalance payload migration is disabled on "
                           << destination_device.to_string()
                           << " because fixed-size collective payload arenas move empty expert slots. "
                              "Use CompactTransferSlots async maintenance for non-empty transfer-slot arrivals.");
@@ -1945,7 +1941,7 @@ namespace llaminar2
             if (max_hot_replicas_per_participant == 0 &&
                 !requires_expert_payload_movement)
             {
-                LOG_DEBUG("[Qwen35MoEGraph] Device-side MoE rebalance for "
+                LOG_DEBUG("[MoERoutedFFNService] Device-side MoE rebalance for "
                           << destination_device.to_string()
                           << " is resident-only because no expert payload movement is enabled; "
                              "host publish/apply fallback remains disabled");
@@ -1956,13 +1952,13 @@ namespace llaminar2
             {
                 if (!tp_ctx.supportsRawAllgatherOnStreamGraphCapture())
                 {
-                    LOG_ERROR("[Qwen35MoEGraph] Async device-side MoE rebalance maintenance on "
+                    LOG_ERROR("[MoERoutedFFNService] Async device-side MoE rebalance maintenance on "
                               << destination_device.to_string()
                               << " requires graph-capturable raw NCCL/RCCL allgather on an explicit stream.");
                     return std::nullopt;
                 }
 
-                LOG_TRACE("[Qwen35MoEGraph] Device-side MoE rebalance will collect histogram and compact "
+                LOG_TRACE("[MoERoutedFFNService] Device-side MoE rebalance will collect histogram and compact "
                           "arrival metadata "
                           "with the async maintenance graph on "
                           << destination_device.to_string()
@@ -1970,7 +1966,7 @@ namespace llaminar2
                 return DeviceMoERebalanceTransferMode::CompactTransferSlots;
             }
 
-            LOG_ERROR("[Qwen35MoEGraph] Device-side MoE rebalance requires "
+            LOG_ERROR("[MoERoutedFFNService] Device-side MoE rebalance requires "
                          "LLAMINAR_MOE_DEVICE_REBALANCE_MAINTENANCE_GRAPH=1 so histogram "
                          "state moves on the async rolling-wave maintenance lane for "
                       << destination_device.to_string()
@@ -2165,7 +2161,7 @@ namespace llaminar2
          * runtime tables instead use the participant's domain-local index;
          * callers obtain it from the owner-map participant record.
          */
-        using RoutedContinuationTopology = QwenRoutedContinuationTopology;
+        using RoutedContinuationTopology = MoERoutedContinuationTopology;
 
         /**
          * @brief One graph's immutable role in a distributed sparse MoE round trip.
@@ -2382,7 +2378,7 @@ namespace llaminar2
             return result;
         }
     } // namespace
-    struct Qwen35MoEGraph::FFNBuildContext
+    struct MoERoutedFFNService::FFNBuildContext
     {
         struct SharedPrefillCPUInputFork
         {
@@ -2506,7 +2502,7 @@ namespace llaminar2
         ILocalTPContext *local_tp_ctx;
         IGlobalTPContext *global_tp_ctx;
         bool distributed_expert_overlay;
-        const QwenRoutedContinuationTopology &routed_continuation_topology;
+        const MoERoutedContinuationTopology &routed_continuation_topology;
         bool captured_overlay_continuation;
         bool captured_local_tp_continuation;
         const RoutedExpertDomain *cpu_llep_overlay_domain;
@@ -2520,7 +2516,7 @@ namespace llaminar2
         std::optional<MoEGPUCurrentBatchLLEPStage::Params> &current_batch_llep_plan_params;
         std::optional<MoEGPUCurrentBatchLLEPStage::Params> &current_batch_llep_apply_params;
         bool &current_batch_llep_payload_sideband_taken;
-        std::optional<ResidualBlockRead> &residual_read;
+        std::optional<ResidualBlockReadHandle> &residual_read;
         const std::shared_ptr<MoERoutedPipelineKernelOwner> &routed_pipeline_kernel_owner;
         TensorBase *routing_indices;
         TensorBase *routing_weights;

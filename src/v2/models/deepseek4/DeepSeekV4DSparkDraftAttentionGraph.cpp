@@ -157,8 +157,8 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
         require(t.shape() == spec.shape && t.native_type() == type && t.size_bytes() == spec.sizeBytes(),
                 "draft attention arena does not match the admitted workspace");
     }
-    const auto f = [&](BufferId id) { return Qwen4ExpFloatBinding(root(arena, id, device), id); };
-    const Qwen4ExpIntInput positions{root(arena, B::DSPARK_POSITIONS, device), B::DSPARK_POSITIONS};
+    const auto f = [&](BufferId id) { return FloatBinding(root(arena, id, device), id); };
+    const IntInput positions{root(arena, B::DSPARK_POSITIONS, device), B::DSPARK_POSITIONS};
     const auto trunk = f(B::DSPARK_TRUNK), post = f(B::DSPARK_HC_POST), comb = f(B::DSPARK_HC_COMB);
     const auto mixes = f(B::DSPARK_HC_MIX), normalized = f(B::DSPARK_NORMALIZED), queryRank = f(B::DSPARK_QUERY_RANK);
     const auto queries = f(B::DSPARK_QUERY), kv = f(B::DSPARK_KV), attended = f(B::DSPARK_ATTN);
@@ -173,7 +173,7 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
         return add(name, std::make_unique<Ops>(Ops::Params{
             .device_id = device, .rows = {rows, std::nullopt}, .operation = std::move(op)}), deps);
     };
-    const auto projection = [&](const char *name, S role, Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y,
+    const auto projection = [&](const char *name, S role, FloatBinding x, FloatBinding y,
                                 int k, int n, const std::string &dep) {
         const auto &w = owner->stage(layer, role);
         require(w.prepared && w.prepared->device == device && w.prepared->binding_id == w.binding_id && store.gemmKernel(*w.prepared) &&
@@ -183,7 +183,7 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
             .device_id = device, .A = x.tensor, .B = w.tensor, .C = y.tensor, .m = rows, .n = n, .k = k,
             .a_buffer_id = x.buffer, .c_buffer_id = y.buffer, .prepared_ref = w.prepared, .prepared_store = &store}, owner), {dep});
     };
-    const auto gain = [&](S role) { return Qwen4ExpImmutableWeightBinding(*owner->stage(layer, role).tensor); };
+    const auto gain = [&](S role) { return ImmutableWeightBinding(*owner->stage(layer, role).tensor); };
     const auto native = [&](S role) { return DeepSeekV4NativeWeightBinding(*owner->stage(layer, role).tensor); };
     const auto mix = primitive(".hc_mix", Ops::GroupedProjection{1, g.hcMix, g.hcWidth, native(S::HCAttnFn), trunk, mixes}, {predecessor});
     const auto norm = primitive(".hc_read", Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = false,

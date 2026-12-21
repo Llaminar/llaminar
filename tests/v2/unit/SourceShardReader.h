@@ -56,11 +56,25 @@ namespace llaminar2::test_support
                 "OrchestrationRunnerOverlay.cpp",
                 "OrchestrationRunnerRuntime.cpp",
             }},
+            {"QwenGraphBase.cpp", {
+                "../common/ParticipantGraphCore.h",
+                "../common/ParticipantGraphCore.cpp",
+                "../common/ParticipantGraphCoreCollectives.cpp",
+                "../common/ParticipantGraphCoreForward.cpp",
+                "QwenGraphBase.cpp",
+                "QwenGraphBaseResidual.cpp",
+            }},
+            {"Qwen35MoEGraph.h", {
+                "../common/MoERoutedFFNService.h",
+                "Qwen35MoEGraph.h",
+            }},
             {"Qwen35MoEGraph.cpp", {
-                "Qwen35MoEGraphInternal.h",
+                "../common/MoERoutedFFNService.h",
+                "../common/MoERoutedFFNServiceInternal.h",
+                "../common/MoERoutedFFNService.cpp",
+                "../common/MoERoutedFFNServiceFFN.cpp",
+                "../common/MoERoutedFFNServiceOverlay.cpp",
                 "Qwen35MoEGraph.cpp",
-                "Qwen35MoEGraphFFN.cpp",
-                "Qwen35MoEGraphOverlay.cpp",
             }},
             {"MoEExpertComputeStage.cpp", {
                 "MoEExpertComputeStage.cpp",

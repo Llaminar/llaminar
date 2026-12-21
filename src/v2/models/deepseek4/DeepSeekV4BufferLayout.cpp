@@ -382,21 +382,12 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayou
     };
     for (auto &spec : schema.model_buffers) widen(spec);
     for (auto &spec : schema.layer_buffers) widen(spec);
-    // Drop inherited Qwen roots the DeepSeek-V4 graph never binds, so the
-    // device arena (and its admission) holds only live storage:
-    // - gdn_*: no Gated DeltaNet layers;
-    // - fa_q_raw / fa_gate: Qwen gated full attention; the DeepSeek-V4
-    //   attention owns dsv4_q / dsv4_attn instead;
-    // - mtp_*: the MTP sidecar, which DeepSeek-V4 rejects at admission.
-    // Native CUDA requires the two model-specific attention roots rather
-    // than duplicate generic Q and output storage. Other backend schemas
-    // keep their original core validation and declarations.
-    const auto unused = [model_roots](const BufferSpec &spec) {
-        return spec.name.rfind("gdn_", 0) == 0 || spec.name.rfind("mtp_", 0) == 0 || spec.name == "fa_q_raw" ||
-               spec.name == "fa_gate" || (model_roots && (spec.name == "Q" || spec.name == "attn_output"));
-    };
-    for (auto *buffers : {&schema.layer_buffers, &schema.model_buffers})
-        buffers->erase(std::remove_if(buffers->begin(), buffers->end(), unused), buffers->end());
+    // CUDA binds the model-specific query and attention output instead of the
+    // two core layer roots. The standalone schema has no other decoder's roles.
+    if (model_roots)
+        std::erase_if(schema.layer_buffers, [](const BufferSpec &spec) {
+            return spec.name == "Q" || spec.name == "attn_output";
+        });
     for (const auto &entry : declarations)
     {
         if (!includesDeepSeekV4Root(entry.id, images)) continue;

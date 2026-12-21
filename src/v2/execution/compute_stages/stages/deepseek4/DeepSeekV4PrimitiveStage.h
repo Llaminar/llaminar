@@ -4,8 +4,8 @@
  *
  * One closed operation variant per DeepSeek-V4 primitive. The binding
  * vocabulary (typed arena views, borrowed execution-owner INT32 inputs,
- * immutable FP32 model weights and row extents) is shared with the Qwen4Exp
- * primitive stages so both hyper-connection families compose through the same
+ * immutable FP32 model weights and row extents) comes from the model-neutral
+ * StageValueBindings contract so every architecture composes through the same
  * graph contracts. Projections and ordinary norms stay in their existing
  * prepared GEMM/RMSNorm stages; this stage owns only model-specific arithmetic
  * and position-indexed state banks (raw window ring, compressor rings and
@@ -14,7 +14,10 @@
  * execute verifies prepared storage and submits on the exact executor stream.
  */
 #pragma once
-#include "../qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "../../IComputeStage.h"
+#include "../../StageParamsBase.h"
+#include "../../StageValueBindings.h"
+#include "../../../local_execution/graph/PreparedStorageSeal.h"
 #include "../../../../kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "../../../../kernels/IKVCache.h"
 
@@ -46,36 +49,36 @@ public:
         bool head;                                  ///< Terminal head (pre only).
         float normEps, hcEps, outputEps;
         int sinkhornIters;
-        Qwen4ExpFloatBinding trunk;                 ///< [M, hc*H].
-        Qwen4ExpFloatBinding mixes;                 ///< [M, mixWidth] GEMM output.
-        Qwen4ExpImmutableWeightBinding scale;       ///< [3] or [1].
-        Qwen4ExpImmutableWeightBinding base;        ///< [mixWidth].
-        std::optional<Qwen4ExpImmutableWeightBinding> gain; ///< [H] output norm gain.
-        std::optional<Qwen4ExpFloatBinding> mixed;  ///< Optional [M, H] pre-norm read (diagnostic).
-        Qwen4ExpFloatBinding output;                ///< [M, H].
-        std::optional<Qwen4ExpFloatBinding> post;   ///< [M, hc] (block sites).
-        std::optional<Qwen4ExpFloatBinding> comb;   ///< [M, hc*hc] (block sites).
+        FloatBinding trunk;                 ///< [M, hc*H].
+        FloatBinding mixes;                 ///< [M, mixWidth] GEMM output.
+        ImmutableWeightBinding scale;       ///< [3] or [1].
+        ImmutableWeightBinding base;        ///< [mixWidth].
+        std::optional<ImmutableWeightBinding> gain; ///< [H] output norm gain.
+        std::optional<FloatBinding> mixed;  ///< Optional [M, H] pre-norm read (diagnostic).
+        FloatBinding output;                ///< [M, H].
+        std::optional<FloatBinding> post;   ///< [M, hc] (block sites).
+        std::optional<FloatBinding> comb;   ///< [M, hc*hc] (block sites).
     };
     /** @brief Hyper-connection write; output may alias the trunk exactly. */
     struct HCWrite
     {
         int hc, hidden;
-        Qwen4ExpFloatBinding block, post, comb, trunk, output;
+        FloatBinding block, post, comb, trunk, output;
     };
     /** @brief Optional participant-local publication of prompt image embeddings. */
     struct HCImageEmbedding
     {
         int bankRows, mapRows;
         deepseek4::ImageSentinelIds ids;
-        Qwen4ExpIntInput tokens, positions;
-        Qwen4ExpFloatBinding bank; ///< [bankRows, hidden] admitted live input.
-        Qwen4ExpIntBinding map;    ///< [mapRows] bank row + 1 (0 = vocabulary lookup).
+        IntInput tokens, positions;
+        FloatBinding bank; ///< [bankRows, hidden] admitted live input.
+        IntBinding map;    ///< [mapRows] bank row + 1 (0 = vocabulary lookup).
     };
     /** @brief Expand the selected vocabulary or prompt-image row into the trunk. */
     struct HCExpand
     {
         int hc, hidden;
-        Qwen4ExpFloatBinding input, output;
+        FloatBinding input, output;
         std::optional<HCImageEmbedding> image;
     };
     /** @brief In-place per-head RMS (optional gain), partial RoPE and optional QAT rounding. */
@@ -84,21 +87,21 @@ public:
         int heads, headDim;
         bool normalize;
         float eps;
-        std::optional<Qwen4ExpImmutableWeightBinding> gain;
+        std::optional<ImmutableWeightBinding> gain;
         deepseek4::RopePolicy rope;
         bool inverse;
         deepseek4::ActivationQuant quant;           ///< Official QAT post-operation.
-        std::optional<Qwen4ExpIntInput> positions;  ///< Required when rope.ropeDim > 0.
-        Qwen4ExpFloatBinding data;                  ///< [M, heads*headDim], in place.
+        std::optional<IntInput> positions;  ///< Required when rope.ropeDim > 0.
+        FloatBinding data;                  ///< [M, heads*headDim], in place.
     };
     /** @brief Carry the chunk's last stateRows() projections (score + ape) into the FP32 state. */
     struct CompressorStore
     {
         deepseek4::CompressorGeometry geometry;
-        Qwen4ExpIntInput positions;
-        Qwen4ExpFloatBinding kv, score;             ///< Chunk scratch [M, projectionWidth].
-        Qwen4ExpImmutableWeightBinding ape;         ///< [ratio, projectionWidth] FP32.
-        Qwen4ExpFloatBinding stateKV, stateScore;   ///< Persistent [stateRows, projectionWidth].
+        IntInput positions;
+        FloatBinding kv, score;             ///< Chunk scratch [M, projectionWidth].
+        ImmutableWeightBinding ape;         ///< [ratio, projectionWidth] FP32.
+        FloatBinding stateKV, stateScore;   ///< Persistent [stateRows, projectionWidth].
     };
     /** @brief Which stage is responsible for replacing the original FP32 carry. */
     enum class CompressorCarry : std::uint8_t { SeparatePublication, CommitOriginalDecodeRow };
@@ -106,14 +109,14 @@ public:
     struct CompressorPool
     {
         deepseek4::CompressorGeometry geometry;
-        Qwen4ExpIntInput positions;
-        Qwen4ExpFloatBinding kv, score;             ///< Chunk scratch [M, projectionWidth] (score without ape).
-        Qwen4ExpImmutableWeightBinding ape;         ///< [ratio, projectionWidth] FP32.
-        Qwen4ExpFloatBinding stateKV, stateScore;   ///< Persistent [stateRows, projectionWidth].
-        Qwen4ExpImmutableWeightBinding gain;
+        IntInput positions;
+        FloatBinding kv, score;             ///< Chunk scratch [M, projectionWidth] (score without ape).
+        ImmutableWeightBinding ape;         ///< [ratio, projectionWidth] FP32.
+        FloatBinding stateKV, stateScore;   ///< Persistent [stateRows, projectionWidth].
+        ImmutableWeightBinding gain;
         float eps;
         deepseek4::RopePolicy rope;
-        Qwen4ExpIntBinding pool;                    ///< Persistent packed [poolRows, entryWords] INT32 words.
+        IntBinding pool;                    ///< Persistent packed [poolRows, entryWords] INT32 words.
         CompressorCarry carry = CompressorCarry::SeparatePublication; ///< Exact original row ownership.
     };
     /** @brief Pack the chunk's last @c window kv rows into the persistent window ring. */
@@ -121,9 +124,9 @@ public:
     {
         deepseek4::PackedKVEntryFormat format;
         int window;
-        Qwen4ExpIntInput positions;
-        Qwen4ExpFloatBinding kv;                    ///< [M, headDim] QAT kv.
-        Qwen4ExpIntBinding ring;                    ///< Persistent packed [window, entryWords].
+        IntInput positions;
+        FloatBinding kv;                    ///< [M, headDim] QAT kv.
+        IntBinding ring;                    ///< Persistent packed [window, entryWords].
     };
     /** @brief Lightning-indexer scoring and top-k selection over packed MXFP4 keys. */
     struct IndexerTopK
@@ -132,11 +135,11 @@ public:
         deepseek4::PackedIndexerKeyFormat format;
         int ratio, topK, poolRows, scoreRows;
         float weightScale;
-        Qwen4ExpIntInput positions;
-        Qwen4ExpFloatBinding query, weights;
-        Qwen4ExpIntBinding pool;                    ///< Packed [poolRows, entryWords].
-        std::optional<Qwen4ExpFloatBinding> scores; ///< [scoreRows, poolRows] bounded scratch; required on GPU.
-        Qwen4ExpIntBinding selected;                ///< [M, topK].
+        IntInput positions;
+        FloatBinding query, weights;
+        IntBinding pool;                    ///< Packed [poolRows, entryWords].
+        std::optional<FloatBinding> scores; ///< [scoreRows, poolRows] bounded scratch; required on GPU.
+        IntBinding selected;                ///< [M, topK].
         int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
     };
     /** @brief Sparse sink attention with output de-rotation over chunk kv and packed records. */
@@ -148,16 +151,16 @@ public:
         deepseek4::CompressedAccess access;
         float scale;
         deepseek4::RopePolicy rope;
-        Qwen4ExpIntInput positions;
-        Qwen4ExpFloatBinding query, chunkKV;        ///< [M, heads*headDim], [M, headDim].
-        Qwen4ExpIntBinding rawRing;                 ///< Packed [window, entryWords].
-        std::optional<Qwen4ExpIntBinding> pool;     ///< Packed [poolRows, entryWords].
-        std::optional<Qwen4ExpIntBinding> selected;
-        Qwen4ExpImmutableWeightBinding sinks;
-        Qwen4ExpFloatBinding output;
+        IntInput positions;
+        FloatBinding query, chunkKV;        ///< [M, heads*headDim], [M, headDim].
+        IntBinding rawRing;                 ///< Packed [window, entryWords].
+        std::optional<IntBinding> pool;     ///< Packed [poolRows, entryWords].
+        std::optional<IntBinding> selected;
+        ImmutableWeightBinding sinks;
+        FloatBinding output;
         /// Presence selects the fixed one-row CUDA split program and names its admitted output scratch.
-        std::optional<Qwen4ExpFloatBinding> splitDecodePartial;
-        std::optional<Qwen4ExpIntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
+        std::optional<FloatBinding> splitDecodePartial;
+        std::optional<IntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
     };
     /**
@@ -175,26 +178,26 @@ public:
     {
         IKVCache *cache;                            ///< Canonical main cache (model_state layers only).
         int layer;                                  ///< Global terminal layer of this graph.
-        Qwen4ExpIntInput positions;                 ///< Ordering anchor on the row positions.
+        IntInput positions;                 ///< Ordering anchor on the row positions.
     };
     /** @brief Grouped low-rank output projection (wo_a). */
     struct GroupedProjection
     {
         int groups, rank, groupWidth;
         DeepSeekV4NativeWeightBinding weight;       ///< [G*R, groupWidth] Q8_0/BF16/FP32.
-        Qwen4ExpFloatBinding input, output;
+        FloatBinding input, output;
     };
     /** @brief sqrt(softplus) score routing or token-id hash routing. */
     struct Route
     {
         int experts, topK;
         float routeScale;
-        Qwen4ExpFloatBinding logits;
-        std::optional<Qwen4ExpImmutableWeightBinding> bias;      ///< Score routing.
+        FloatBinding logits;
+        std::optional<ImmutableWeightBinding> bias;      ///< Score routing.
         std::optional<DeepSeekV4NativeWeightBinding> hashTable;  ///< INT32 [vocab, topK].
-        std::optional<Qwen4ExpIntInput> tokens;                  ///< Hash routing token ids.
-        Qwen4ExpIntBinding ids;
-        Qwen4ExpFloatBinding weights;
+        std::optional<IntInput> tokens;                  ///< Hash routing token ids.
+        IntBinding ids;
+        FloatBinding weights;
     };
     /** @brief Closed operation set; absent operands cannot be represented. */
     using Operation = std::variant<HCRead, HCWrite, HCExpand, HeadNormRope, CompressorStore, CompressorPool,
@@ -204,7 +207,7 @@ public:
     struct Params
     {
         STAGE_PARAMS_COMMON_FIELDS;
-        Qwen4ExpStageRows rows; ///< Admitted geometry and optional count subview.
+        StageRows rows; ///< Admitted geometry and optional count subview.
         Operation operation;    ///< Fully typed semantic operation.
         enum class HCWork { Original, NativeCounted };
         HCWork hcWork = HCWork::Original; ///< Standalone counted CUDA HC at a native graph frontier.
@@ -246,6 +249,13 @@ public:
     StageBufferRequirements getBufferRequirements() const override { return {}; }
     /** @brief Complete read/write arena contracts and immutable weights. */
     StageBufferContract bufferContract() const override;
+    /**
+     * @brief Immutable capture-variant fingerprint of all sealed operands, weights and policy scalars.
+     * @details Authenticates every GGUF-derived scalar (including @c sinkhornIters, @c hcEps,
+     *          @c normEps, @c outputEps, RoPE/YaRN parameters, QAT mode, and geometry) plus exact
+     *          operand/weight roots without reading any live device value.
+     */
+    std::uint64_t graphCaptureVariantSignature() const override;
     /** @brief Sealed configuration. */
     const Params &getParams() const noexcept { return params_; }
 
@@ -268,21 +278,21 @@ private:
         const TensorBase *tensor;
         const char *name;
     };
-    template <TensorType Type> void add(Qwen4ExpArenaBinding<Type> binding, std::size_t rows, std::size_t columns,
+    template <TensorType Type> void add(ArenaBinding<Type> binding, std::size_t rows, std::size_t columns,
                                         Access access, const char *name, AliasPolicy alias = AliasPolicy::Disjoint);
-    void addIntInput(const Qwen4ExpIntInput &binding, std::size_t count, const char *name);
-    const std::int32_t *intInput(const Qwen4ExpIntInput &binding) const;
-    void addFP32Weight(Qwen4ExpImmutableWeightBinding binding, std::size_t elements, const char *name);
+    void addIntInput(const IntInput &binding, std::size_t count, const char *name);
+    const std::int32_t *intInput(const IntInput &binding) const;
+    void addFP32Weight(ImmutableWeightBinding binding, std::size_t elements, const char *name);
     void addNativeWeight(DeepSeekV4NativeWeightBinding binding, const char *name);
     const void *weightPointer(const TensorBase *tensor) const;
     void validateAliases() const;
-    template <typename T, TensorType Type> T *pointer(Qwen4ExpArenaBinding<Type> binding, Access access) const;
+    template <typename T, TensorType Type> T *pointer(ArenaBinding<Type> binding, Access access) const;
     deepseek4::RowExtent rowExtent() const;
 
     Params params_;
     std::vector<Operand> operands_;
     std::vector<WeightOperand> weights_;
-    std::vector<Qwen4ExpNativeIntInput> native_inputs_;
+    std::vector<NativeIntInput> native_inputs_;
     std::unique_ptr<deepseek4::IDeepSeekV4Kernels> kernels_;
 };
 } // namespace llaminar2

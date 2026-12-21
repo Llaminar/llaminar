@@ -41,6 +41,7 @@ namespace llaminar2
     struct GGUFModel;
     struct WeightSliceSpec;
     class Qwen4ExpSidecarManifest;
+    class NemoChonkSidecarManifest;
 
     /**
      * @brief Abstract interface for model loading operations
@@ -317,6 +318,8 @@ namespace llaminar2
 
         /** @return Authenticated source/policy manifest for a shared predictor, or nullptr. */
         virtual const Qwen4ExpSidecarManifest *predictorManifest() const noexcept { return nullptr; }
+        /** @return Authenticated NemoChonk MTP sidecar manifest, or nullptr. */
+        virtual const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept { return nullptr; }
 
         /** @return Graph-consumed source names eligible for ordinary preload; raw directory discovery stays exact. */
         virtual std::vector<std::string> materializationNames() const { return tensorNames(); }

@@ -44,6 +44,8 @@ namespace llaminar2
             case TextPreTokenizerProfile::DeepSeekV4:
                 // Final stage of the DeepSeek-V4 sequence; earlier stages are deepSeekV4Stages().
                 return R"([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+            case TextPreTokenizerProfile::TekkenNum3:
+                return R"([^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
             }
             throw std::invalid_argument("Invalid TextPreTokenizerProfile");
         }
@@ -85,8 +87,9 @@ namespace llaminar2
         if (name == "qwen35") return TextPreTokenizerProfile::Qwen35;
         if (name == "llama-bpe") return TextPreTokenizerProfile::Llama3;
         if (name == "joyai-llm") return TextPreTokenizerProfile::DeepSeekV4;
+        if (name == "tekken-num3") return TextPreTokenizerProfile::TekkenNum3;
         throw std::invalid_argument("Unsupported tokenizer.ggml.pre='" + std::string(name)
-                                    + "'; expected gpt-2, qwen2, qwen35, llama-bpe or joyai-llm");
+                                    + "'; expected gpt-2, qwen2, qwen35, llama-bpe, joyai-llm or tekken-num3");
     }
 
     TextPreTokenizer::TextPreTokenizer(TextPreTokenizerProfile profile)
@@ -120,7 +123,8 @@ namespace llaminar2
         if (text.empty()) return {};
         if (pattern_->profile == TextPreTokenizerProfile::GPT2 ||
             pattern_->profile == TextPreTokenizerProfile::Llama3 ||
-            pattern_->profile == TextPreTokenizerProfile::DeepSeekV4)
+            pattern_->profile == TextPreTokenizerProfile::DeepSeekV4 ||
+            pattern_->profile == TextPreTokenizerProfile::TekkenNum3)
             return std::string(text);
         if (text.size() > static_cast<size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
             throw std::length_error("Pre-tokenizer input exceeds Unicode normalizer extent");

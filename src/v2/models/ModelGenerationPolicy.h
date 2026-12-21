@@ -65,6 +65,7 @@ namespace llaminar2
             ModelMetadata,     ///< The GGUF's embedded Jinja template.
             Qwen35Maintained,  ///< Maintained Qwen 3.5/3.6 community template.
             DeepSeekV4Native,  ///< Native encoder ported from the official/vLLM DeepSeek-V4 encoder.
+            MistralV15Native,  ///< Native Mistral InstructTokenizerV15 encoder (NemoChonk).
         };
         TemplateSource template_source_ = TemplateSource::ModelMetadata;
         SamplingParams thinking_;

@@ -20,7 +20,7 @@ namespace llaminar2::deepseek4
         GraphNodeRef sparse, raw;
         enum class RawPublication { WithinAttention, WithinOutputProjection };
         RawPublication rawPublication = RawPublication::WithinAttention;
-        struct Stripe { ILocalTPContext *tp; int participant; Qwen4ExpIntBinding count; };
+        struct Stripe { ILocalTPContext *tp; int participant; IntBinding count; };
         std::optional<Stripe> stripe = {};
     };
 

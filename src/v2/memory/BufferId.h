@@ -319,6 +319,27 @@ namespace llaminar2
         DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
         DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
         DSPARK_CUDA_CONTROL, ///< CUDA DSpark selector words, native predicates and admitted depth bands.
+
+        // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
+        NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
+        NEMOCHONK_STREAMS,              ///< 3-stream constant wide residual [M, 3, H].
+        NEMOCHONK_SHORTCUT,             ///< Pre-mixer wide-res read + ffn_pre_exp_norm for Latent Shortcut MoE [M, H].
+        NEMOCHONK_MIXER_OUT,            ///< Mixer output partial [M, H] before PeerPush AllReduce.
+        NEMOCHONK_MTP_STREAMS,          ///< MTP blk.40 single-stream residual [M, H].
+        NEMOCHONK_GDP_CONV_STATE,       ///< Persistent GDP depthwise conv1d history [num_gdp, reqs, 3, local_channels].
+        NEMOCHONK_GDP_RECURRENCE_STATE, ///< Persistent compact GDP state [num_gdp, reqs, h_local, 128, 64] (half llama.cpp size).
+        NEMOCHONK_GDP_CONV_SNAPSHOT,    ///< MTP rollback snapshot for GDP conv state.
+        NEMOCHONK_GDP_STATE_SNAPSHOT,   ///< MTP rollback snapshot for GDP recurrent state.
+        NEMOCHONK_MQA_K_CACHE,          ///< Persistent MQA K cache [num_mqa + mtp, max_ctx, 256].
+        NEMOCHONK_MQA_V_CACHE,          ///< Persistent MQA V cache [num_mqa + mtp, max_ctx, 256].
+        NEMOCHONK_IDX_K_CACHE,          ///< Persistent DSA Lightning Indexer K cache [num_mqa + mtp, max_ctx, 128].
+        NEMOCHONK_IDX_Q,                ///< DSA indexer query scratch [M, 4, 128].
+        NEMOCHONK_IDX_W,                ///< DSA indexer head weights scratch [M, 4].
+        NEMOCHONK_IDX_SCORES,           ///< DSA indexer causal scores [M, max_ctx].
+        NEMOCHONK_IDX_TOPK,             ///< DSA selected top-k KV indices [M, 2048].
+        NEMOCHONK_MOE_LATENT,           ///< MoE latent projection [M, 768].
+        NEMOCHONK_MOE_FUSED_AR,         ///< Contiguous [shared_partial (H) | routed_partial (768)] single AllReduce bank.
+        NEMOCHONK_MEGAKERNEL_SCRATCH,   ///< Overlaid persistent cooperative megakernel scratch bank.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -733,6 +754,25 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
         case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
         case BufferId::DSPARK_CUDA_CONTROL: return "DSPARK_CUDA_CONTROL";
+        case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
+        case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
+        case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";
+        case BufferId::NEMOCHONK_MIXER_OUT: return "NEMOCHONK_MIXER_OUT";
+        case BufferId::NEMOCHONK_MTP_STREAMS: return "NEMOCHONK_MTP_STREAMS";
+        case BufferId::NEMOCHONK_GDP_CONV_STATE: return "NEMOCHONK_GDP_CONV_STATE";
+        case BufferId::NEMOCHONK_GDP_RECURRENCE_STATE: return "NEMOCHONK_GDP_RECURRENCE_STATE";
+        case BufferId::NEMOCHONK_GDP_CONV_SNAPSHOT: return "NEMOCHONK_GDP_CONV_SNAPSHOT";
+        case BufferId::NEMOCHONK_GDP_STATE_SNAPSHOT: return "NEMOCHONK_GDP_STATE_SNAPSHOT";
+        case BufferId::NEMOCHONK_MQA_K_CACHE: return "NEMOCHONK_MQA_K_CACHE";
+        case BufferId::NEMOCHONK_MQA_V_CACHE: return "NEMOCHONK_MQA_V_CACHE";
+        case BufferId::NEMOCHONK_IDX_K_CACHE: return "NEMOCHONK_IDX_K_CACHE";
+        case BufferId::NEMOCHONK_IDX_Q: return "NEMOCHONK_IDX_Q";
+        case BufferId::NEMOCHONK_IDX_W: return "NEMOCHONK_IDX_W";
+        case BufferId::NEMOCHONK_IDX_SCORES: return "NEMOCHONK_IDX_SCORES";
+        case BufferId::NEMOCHONK_IDX_TOPK: return "NEMOCHONK_IDX_TOPK";
+        case BufferId::NEMOCHONK_MOE_LATENT: return "NEMOCHONK_MOE_LATENT";
+        case BufferId::NEMOCHONK_MOE_FUSED_AR: return "NEMOCHONK_MOE_FUSED_AR";
+        case BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH: return "NEMOCHONK_MEGAKERNEL_SCRATCH";
         case BufferId::_COUNT:
             return "_COUNT";
         }

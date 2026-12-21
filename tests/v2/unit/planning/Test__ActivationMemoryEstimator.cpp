@@ -15,7 +15,7 @@
 #include "memory/GraphArenaStorageLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
-#include "models/qwen35moe/Qwen35MoESchema.h"
+#include "models/deepseek4/DeepSeekV4Schema.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
@@ -121,7 +121,7 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFrag
 TEST(Test__ActivationMemoryEstimator, DeepSeekV4ResidentProjectionSchemaRejectsIncompleteDuplicateAndDoubleBind)
 {
     constexpr auto native = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
-    auto schema = Qwen35MoESchemaFactory().createSchema();
+    auto schema = DeepSeekV4SchemaFactory().createSchema();
     const auto count = schema.layer_buffers.size();
     bindDeepSeekV4ResidentRoots(schema, RoutedProjectionWorkspaceOwnership::IncludesGenericProjections);
     EXPECT_EQ(count, schema.layer_buffers.size());

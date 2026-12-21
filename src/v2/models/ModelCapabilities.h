@@ -34,6 +34,9 @@ namespace llaminar2
 /** @brief GGUF `general.architecture` of DeepSeek-V4; identity, not capability. */
 inline constexpr std::string_view kDeepSeekV4Architecture = "deepseek4";
 
+/** @brief GGUF `general.architecture` of NemoChonk; identity, not capability. */
+inline constexpr std::string_view kNemoChonkArchitecture = "nemochonk";
+
 /** @brief Compute backends a model capability admits. */
 struct ModelBackendSupport
 {
@@ -61,6 +64,7 @@ enum class ModelChatTemplateSource : std::uint8_t
 {
     GGUFOrIdentity,   ///< Embedded GGUF template or a recognized repository identity.
     DeepSeekV4Native, ///< DeepSeek-V4's native encoder; no Jinja template.
+    MistralV15Native, ///< Mistral InstructTokenizerV15 native encoder (NemoChonk).
 };
 
 /** @brief How a separately supplied predictor GGUF (`--mtp-model`) pairs with the target. */
@@ -131,6 +135,12 @@ struct ModelCapabilities
     ModelBackendSupport prompt_images{false, false, false};
     /** @brief Admission diagnostic for `--mmproj` on a continuation backend without image support. */
     std::string_view prompt_images_message = "--mmproj is implemented for DeepSeek-V4 vision checkpoints only";
+    /**
+     * @brief Routed experts are non-gated (up/down only): the planning sample
+     * prices the up projection in the gate slot. Only this declared identity
+     * may alias gate and up; every gated architecture still rejects it.
+     */
+    bool nongated_routed_experts = false;
 
     /**
      * @return Whether this binary may run the model on a CUDA device of
@@ -189,6 +199,18 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
+        return caps;
+    }
+    if (architecture == kNemoChonkArchitecture)
+    {
+        ModelCapabilities caps;
+        caps.chat_template = ModelChatTemplateSource::MistralV15Native;
+        caps.nongated_routed_experts = true;
+        // NemoChonk propagates a 3xH Hyper-Connections trunk between layers;
+        // inter-stage pipeline transport (3xH boundary) is tracked separately.
+        caps.pipeline_parallel = false;
+        caps.pipeline_parallel_message =
+            "NemoChonk: pipeline parallelism (3xH Hyper-Connections trunk boundary) is not implemented yet";
         return caps;
     }
     return {};

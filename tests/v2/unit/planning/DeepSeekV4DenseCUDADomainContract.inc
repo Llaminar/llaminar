@@ -6,6 +6,10 @@
  * Physical source geometry limits participant counts; a successful two-member
  * fixture does not establish a fixed-width cohort requirement.
  */
+#include "../../mocks/MockLocalTPContext.h"
+#include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostRouterLineage.h"
@@ -55,6 +59,42 @@ private:
     const GGUFModel directory_ = test::deepSeekV4MetadataFixture(512,
         {.heads = 8, .groups = 4, .expert_intermediate = 256});
 };
+}
+
+/** @test Exercise the orchestrator's virtual root contract, not just its schema helper. */
+TEST(DeepSeekV4TopologyAdmission, GraphBuilderAuthenticatesResidentAndGenericRoots)
+{
+    auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(denseDeepSeekPlacement(2));
+    test::MockLocalTPContext tp;
+    tp.setDevices(plan->domains.front().participants);
+    GraphConfig cfg;
+    cfg.default_device = DeviceId::cuda(4);
+    cfg.max_seq_len = 512;
+    DeepSeekV4GraphConfigBuilder::populateFromDirectory(test::deepSeekV4MetadataFixture(512,
+        {.heads = 8, .groups = 4, .expert_intermediate = 256}), cfg);
+    cfg.tp_ctx = &tp;
+    cfg.moe.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+    cfg.moe.routed_expert_plan = plan;
+    const DeepSeekV4Graph resident(cfg);
+    const IGraphBuilder &builder = resident;
+    const auto live = [](BufferId id) {
+        return id != BufferId::Q_PROJ && id != BufferId::ATTN_OUTPUT &&
+            std::ranges::find(residentRetiredRoots, id) == residentRetiredRoots.end();
+    };
+    ASSERT_TRUE(builder.validateCoreActivationRoots(live));
+    for (auto retired : residentRetiredRoots)
+        EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) || id == retired; }));
+    for (auto required : {BufferId::DSV4_Q, BufferId::DSV4_ATTN, BufferId::ATTN_PROJ,
+                          BufferId::MOE_GATE_SCRATCH, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+        EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) && id != required; }));
+
+    cfg.tp_ctx = nullptr;
+    cfg.moe.routed_expert_plan.reset();
+    const DeepSeekV4Graph generic(cfg);
+    EXPECT_FALSE(generic.validateCoreActivationRoots(live));
+    EXPECT_TRUE(generic.validateCoreActivationRoots([](BufferId id) {
+        return id != BufferId::Q_PROJ && id != BufferId::ATTN_OUTPUT;
+    }));
 }
 
 /** @test Accept odd and maximum complete group partitions, not a degree whitelist. */

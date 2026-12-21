@@ -8,6 +8,7 @@
  */
 #include "PlanningExpertSample.h"
 #include "PlanningSampleWire.h"
+#include "models/ModelCapabilities.h"
 #include "loaders/ModelLoader.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -82,8 +83,15 @@ namespace llaminar2
             plan.description_.largest_source_bytes = std::max(plan.description_.largest_source_bytes, matrix.geometry.source_bytes);
         }
         const auto &[gate, up, down] = plan.description_.matrices;
+        // Non-gated routed experts (declared by model capability, never inferred
+        // from names) price their up projection in the gate slot.
+        const bool nongated_up_alias =
+            modelCapabilitiesOf(plan.architecture_).nongated_routed_experts &&
+            inputs[0]->tensor_name == inputs[1]->tensor_name &&
+            inputs[1]->tensor_name.ends_with(".ffn_up_exps.weight");
         if (gate.n != up.n || gate.k != up.k || down.n != gate.k || down.k != gate.n ||
-            inputs[0]->tensor_name == inputs[1]->tensor_name || inputs[0]->tensor_name == inputs[2]->tensor_name ||
+            (!nongated_up_alias && inputs[0]->tensor_name == inputs[1]->tensor_name) ||
+            inputs[0]->tensor_name == inputs[2]->tensor_name ||
             inputs[1]->tensor_name == inputs[2]->tensor_name)
             throw std::invalid_argument("Planning expert sample has incompatible FFN projections");
         return plan;

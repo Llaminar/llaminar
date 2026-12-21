@@ -22,6 +22,7 @@
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
+#include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
 #include "config/GDNHeadAssignment.h"
@@ -279,23 +280,15 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     formulas["mtp_gather_rows"] = gather.rows();
     formulas["mtp_gather_vocab"] = gather.columns();
 
-    const bool hybrid = profile.flash_next || profile.deepseek_v4 ||
-        hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1));
-    GraphSchema schema = hybrid ? (profile.expert_count > 0
-        ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema())
-        : Qwen2SchemaFactory{}.createSchema();
+    // Admission must start from the same model schema as the participant graph.
+    // DeepSeek shares the MoE roles, not the hybrid decoder's attention or GDN roots.
+    const bool hybrid = !profile.deepseek_v4 && (profile.flash_next ||
+        hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1)));
+    GraphSchema schema = profile.deepseek_v4 ? DeepSeekV4SchemaFactory{}.createSchema()
+        : !hybrid ? Qwen2SchemaFactory{}.createSchema()
+        : profile.expert_count > 0 ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema();
     if (hybrid)
     {
-        if (profile.deepseek_v4)
-        {
-            // Attention-only hybrid schema: GDN roles are removed by the DeepSeek-V4 layout.
-            formulas["fa_q_full_dim"] = checkedMultiply(2, query_columns, "CPU FA query/gate");
-            formulas["mtp_fa_q_full_dim"] = checkedMultiply(2, formulas.at("mtp_q_dim"), "CPU predictor query/gate");
-            formulas["attn_output_dim"] = query_columns;
-            formulas["mtp_attn_output_dim"] = std::max(formulas.at("mtp_q_dim"), query_columns);
-        }
-        else
-        {
         if (profile.gdn_state_size <= 0 || profile.gdn_group_count <= 0 ||
             profile.gdn_time_step_rank <= 0 || profile.gdn_inner_size <= 0)
             throw std::invalid_argument("CPU hybrid arena requires complete source GDN metadata");
@@ -313,9 +306,8 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         formulas["mtp_fa_q_full_dim"] = checkedMultiply(2, formulas.at("mtp_q_dim"), "CPU predictor query/gate");
         formulas["attn_output_dim"] = std::max(query_columns, inner);
         formulas["mtp_attn_output_dim"] = std::max(formulas.at("mtp_q_dim"), formulas.at("attn_output_dim"));
-        }
     }
-    if (hybrid && profile.expert_count > 0)
+    if ((hybrid || profile.deepseek_v4) && profile.expert_count > 0)
     {
         const bool projection = geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns;
         if (projection && !device.is_gpu())

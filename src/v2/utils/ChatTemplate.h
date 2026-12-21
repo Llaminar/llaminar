@@ -81,7 +81,8 @@ namespace llaminar2
         LLAMA2,     ///< LLaMA 2: [INST] <<SYS>>system<</SYS>> user [/INST] assistant
         MISTRAL_V1, ///< Mistral v1: [INST] content [/INST]
         MISTRAL_V3, ///< Mistral v3: Similar but with tool support
-        MISTRAL_V7, ///< Mistral v7: [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] [INST]...[/INST]
+        MISTRAL_V7,  ///< Mistral v7: [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] [INST]...[/INST]
+        MISTRAL_V15, ///< Mistral v15 (InstructTokenizerV15): [MODEL_SETTINGS], [THINK], [TOOL_CALLS]..[ARGS] (NemoChonk)
         PHI3,       ///< Phi-3: <|role|>\ncontent<|end|>
         PHI4,       ///< Phi-4: <|im_start|>role<|im_sep|>content<|im_end|>
         GEMMA,      ///< Gemma: <start_of_turn>role\ncontent<end_of_turn>
@@ -267,6 +268,13 @@ namespace llaminar2
          * @throws std::invalid_argument On input the reference encoder rejects.
          */
         std::string renderDeepSeekV4(const std::vector<ChatMessage> &messages,
+                                     const ChatEncodingOptions &options) const;
+
+        /**
+         * @brief Render through the native Mistral V15 (InstructTokenizerV15) encoder.
+         * @throws std::invalid_argument On malformed tool-call/tools JSON input.
+         */
+        std::string renderMistralV15(const std::vector<ChatMessage> &messages,
                                      const ChatEncodingOptions &options) const;
 
         /**

@@ -352,6 +352,7 @@ namespace llaminar2
         int bos_token_ = 0;
         int eos_token_ = 0;
         int pad_token_ = 0;
+        bool ignore_merges_ = false;
 
         // Stop tokens - tokens that should terminate generation
         // Always includes EOS, plus chat-specific tokens like <|im_end|>

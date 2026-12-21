@@ -14,7 +14,7 @@
 #ifdef HAVE_CUDA
 #include "DeepSeekV4AuxiliaryState.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/IKVCache.h"
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/ops/CUDADSparkDraftInput.h"
@@ -217,7 +217,7 @@ private:
     const TargetEmbedding source_;
     const Roots roots_;
     const IKVCache &cache_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     const CUDADSparkDraftInput bound_;
     void *stream_ = nullptr;
 };

@@ -703,7 +703,7 @@ namespace llaminar2
     {
         friend class FP32StorageReshape; ///< Arena-only FP32 shape metadata delegates to its root.
         friend class NativeAllGatherStage; ///< Capture-only seal authenticates arena transport-count storage.
-        friend class Qwen4ExpPreparedStorage; ///< Stage metadata seals canonical native storage before capture.
+        friend class PreparedStorage; ///< Stage metadata seals canonical native storage before capture.
         friend class DeviceGenerationControlBinding; ///< Read-only borrow authenticates canonical controller storage/backend.
         friend class DeviceRequestQueryBinding; ///< Read-only query borrow authenticates original ingress allocator/backend/runtime.
         friend class TensorSlice;                                         // Allow TensorSlice to access protected byte_size()/raw_host_data_ptr()

@@ -98,7 +98,7 @@ namespace llaminar2
         {
             const auto forward = mtpForwardConstructionInput(input);
             QwenGraphBase::ForwardInputConstructionScope scope(graph, forward);
-            return graph.dispatchTicketForForward(0,input.seq_len,input.device,nullptr);
+            return graph.moe_.dispatchTicketForForward(0,input.seq_len,input.device,nullptr);
         }
 
         /**
@@ -111,7 +111,7 @@ namespace llaminar2
             Qwen35MoEGraph &graph, const ForwardInput &input)
         {
             QwenGraphBase::ForwardInputConstructionScope scope(graph,input);
-            return graph.dispatchTicketForForward(0,input.seq_len,input.device,nullptr);
+            return graph.moe_.dispatchTicketForForward(0,input.seq_len,input.device,nullptr);
         }
         /**
          * @param graph Original graph whose native-arena inventory is inspected.
@@ -119,19 +119,19 @@ namespace llaminar2
          */
         static std::size_t mappedTicketArenas(const Qwen35MoEGraph &graph)
         {
-            return graph.moe_mapped_ticket_arenas_.size();
+            return graph.moe_.moe_mapped_ticket_arenas_.size();
         }
 
         /** @brief Exercise the original admitted CPU arena factory without a graph/collective launch. */
         static std::shared_ptr<MoELocalExpertSerialBufferArena> serialArena(
             Qwen35MoEGraph& graph,int participant,size_t rows) {
-            return graph.localExpertSerialBufferArenaForParticipant(DeviceId::cpu(),participant,rows,std::nullopt);
+            return graph.moe_.localExpertSerialBufferArenaForParticipant(DeviceId::cpu(),participant,rows,std::nullopt);
         }
 
         /** @brief Replay the production ownership-to-return decision without GPU materialization. */
         static bool requiresReturn(const MoERoutedExpertPlacementPlan& plan, const MoEExpertOwnerMap& owners,
             int layer, MoERebalanceRuntimeMode mode, std::optional<std::string_view> frontier = std::nullopt) {
-            return Qwen35MoEGraph::requiresCapturedSparseReturn(plan, owners, layer, mode, frontier);
+            return MoERoutedFFNService::requiresCapturedSparseReturn(plan, owners, layer, mode, frontier);
         }
 
 
@@ -147,7 +147,7 @@ namespace llaminar2
         static DeviceMoERuntimeTable::Config layout(const Qwen35MoEGraph &graph,
             DeviceId device, Role role, int rows, bool overlay)
         {
-            return graph.moeRuntimeTableConfig(device,
+            return graph.moe_.moeRuntimeTableConfig(device,
                 {.role = role, .mtp_depth = role == Role::MTPDepth ? 0 : -1}, rows, overlay);
         }
 
@@ -161,7 +161,7 @@ namespace llaminar2
          */
         static std::string key(const Qwen35MoEGraph &graph, DeviceId device, Role role, int depth = -1)
         {
-            return graph.moeRuntimeTableKey(device, {.role = role, .mtp_depth = depth});
+            return graph.moe_.moeRuntimeTableKey(device, {.role = role, .mtp_depth = depth});
         }
 
         /**
@@ -177,7 +177,7 @@ namespace llaminar2
                 .device_id = DeviceId::cpu(), .num_layers = 2, .num_experts = 2,
                 .top_k = 1, .first_model_layer = first});
             auto *result = table.get();
-            if (!graph.moe_runtime_tables_.emplace(key, std::move(table)).second)
+            if (!graph.moe_.moe_runtime_tables_.emplace(key, std::move(table)).second)
                 throw std::logic_error("Prefix fixture reused a table identity");
             return *result;
         }
@@ -5847,10 +5847,10 @@ TEST(Test__Qwen35MoEGraph, CurrentBatchLLEPPrefillCannotAliasDurableDecodeRuntim
         << "Static decode and Dynamic maintenance require the durable runtime table";
 
     const size_t key_function = source.find(
-        "std::string Qwen35MoEGraph::moeRuntimeTableKey(");
+        "std::string MoERoutedFFNService::moeRuntimeTableKey(");
     ASSERT_NE(key_function, std::string::npos);
     const size_t table_function = source.find(
-        "IMoERuntimeTable *Qwen35MoEGraph::moeRuntimeTableForDevice(",
+        "IMoERuntimeTable *MoERoutedFFNService::moeRuntimeTableForDevice(",
         key_function);
     ASSERT_NE(table_function, std::string::npos);
     const std::string key_policy =
@@ -5878,15 +5878,15 @@ TEST(Test__Qwen35MoEGraph,
     ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t reset_begin =
-        source.find("void Qwen35MoEGraph::resetState(void *execution_stream)");
+        source.find("void MoERoutedFFNService::resetState(void *execution_stream)");
     const size_t prefix_reset_begin = source.find(
-        "void Qwen35MoEGraph::resetPrefixCacheRuntimeStateWithoutSnapshot(",
+        "void MoERoutedFFNService::resetPrefixCacheRuntimeStateWithoutSnapshot(",
         reset_begin);
     const size_t prefix_capture_begin = source.find(
-        "bool Qwen35MoEGraph::capturePrefixCacheRuntimeState(",
+        "bool MoERoutedFFNService::capturePrefixCacheRuntimeState(",
         prefix_reset_begin);
     const size_t prefix_restore_begin = source.find(
-        "Qwen35MoEGraph::restorePrefixCacheRuntimeState(",
+        "MoERoutedFFNService::restorePrefixCacheRuntimeState(",
         prefix_capture_begin);
     ASSERT_NE(reset_begin, std::string::npos);
     ASSERT_NE(prefix_reset_begin, std::string::npos);
@@ -5955,7 +5955,7 @@ TEST(Test__Qwen35MoEGraph, PhaseSplitMTPSidecarDisablesGroupedSharedExpertDecode
     const std::string policy_assignment = shared_body.substr(policy, policy_end - policy);
     EXPECT_NE(policy_assignment.find("mtp_sidecar_context"), std::string::npos)
         << "Only MTP sidecar graphs should bypass the normal one-token decode shortcut.";
-    EXPECT_NE(policy_assignment.find("config_.dense_tp_decode_replicated"), std::string::npos)
+    EXPECT_NE(policy_assignment.find("core_.config().dense_tp_decode_replicated"), std::string::npos)
         << "The bypass is required when MTP reads from the replicated dense decode weight set.";
 }
 
@@ -5998,11 +5998,9 @@ TEST(Test__Qwen35MoEGraph, MTPSidecarUsesReplicatedDecodeBindingsForSharedExpert
         moe_suffix.size(),
         "models/qwen/QwenGraphBase.cpp");
 
-    std::ifstream qwen_base(qwen_base_path);
-    ASSERT_TRUE(qwen_base.is_open()) << "Unable to open " << qwen_base_path;
-    const std::string qwen_base_source(
-        (std::istreambuf_iterator<char>(qwen_base)),
-        std::istreambuf_iterator<char>());
+    const std::string qwen_base_source =
+        llaminar2::test_support::readSourceFileOrFamily(qwen_base_path);
+    ASSERT_FALSE(qwen_base_source.empty()) << "Unable to open " << qwen_base_path;
     const size_t merge_fn =
         qwen_base_source.find("LayerWeightBindings mergeDenseDecodeBindings(");
     ASSERT_NE(merge_fn, std::string::npos);
@@ -6299,7 +6297,7 @@ TEST(Test__Qwen35MoEGraph,
         transport_selection);
     ASSERT_NE(authority_binding, std::string::npos);
     const size_t follower_branch = source.find(
-        "else if (!mapped_cuda_retained_m1 && mapped_activation_topology &&",
+        "else if (!mapped_cuda_retained_m1 && !mapped_post && mapped_activation_topology &&",
         authority_binding);
     ASSERT_NE(follower_branch, std::string::npos);
     const std::string authority_body = source.substr(
@@ -6335,10 +6333,10 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSelectsDecodeBindingByR
     ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t finder =
-        source.find("Qwen35MoEGraph::findDeviceMoERebalanceMaintenanceBinding");
+        source.find("MoERoutedFFNService::findDeviceMoERebalanceMaintenanceBinding");
     ASSERT_NE(finder, std::string::npos);
     const size_t builder =
-        source.find("ComputeGraph Qwen35MoEGraph::buildDeviceMoERebalanceMaintenanceGraph",
+        source.find("ComputeGraph MoERoutedFFNService::buildDeviceMoERebalanceMaintenanceGraph",
                     finder);
     ASSERT_NE(builder, std::string::npos);
     const std::string finder_body = source.substr(finder, builder - finder);
@@ -6354,7 +6352,7 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSelectsDecodeBindingByR
         << "The graph builder must fail closed instead of making unordered binding selection.";
 
     const size_t builder_end =
-        source.find("void Qwen35MoEGraph::appendPrefixCacheFingerprintMaterial",
+        source.find("void MoERoutedFFNService::appendPrefixCacheFingerprintMaterial",
                     builder);
     ASSERT_NE(builder_end, std::string::npos);
     const std::string builder_body = source.substr(builder, builder_end - builder);

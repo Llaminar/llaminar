@@ -314,13 +314,16 @@ namespace llaminar2
                 model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
                 model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
                 model.terminal_head_source.present;
+            const bool ordinary_nemochonk = model.name == "nemochonk" && model.n_layers == 40 &&
+                model.hidden_size == 3072 && model.vocab_size == 262144 &&
+                model.terminal_head_source.present;
             const bool distinct_local_gpu_domain = isDistinctLocalGPUDomain(devices, ranks);
             const bool measured_cards = profile == MTPDepthDefaultsProfile::CUDARTX3090 ||
                 profile == MTPDepthDefaultsProfile::ROCmMI50;
             // Any homogeneous rank-local MI50 / RTX 3090 domain (>=2 distinct GPUs) benefits from
             // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode
             // across all authenticated native quantised terminal-head codebooks (Q8_0, Q6_K, etc.).
-            if (ordinary_qfn && distinct_local_gpu_domain &&
+            if ((ordinary_qfn || ordinary_nemochonk) && distinct_local_gpu_domain &&
                 measured_cards &&
                 ((!mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
                   ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||

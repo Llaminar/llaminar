@@ -46,7 +46,7 @@ DeepSeekV4VerifierBankStage::DeepSeekV4VerifierBankStage(DeviceId participant, c
 }
 
 template<TensorType Type>
-void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBinding<Type> view, std::size_t bytes, Access access)
+void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, ArenaBinding<Type> view, std::size_t bytes, Access access)
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
     if (!(view.buffer < BufferId::_COUNT && view.tensor &&
@@ -72,7 +72,7 @@ void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBin
     ports_.push_back({view.tensor, view.buffer, view.byteOffset, bytes, access});
 }
 
-void DeepSeekV4VerifierBankStage::add(Qwen4ExpImmutableWeightBinding weight, std::size_t elements)
+void DeepSeekV4VerifierBankStage::add(ImmutableWeightBinding weight, std::size_t elements)
 {
     // Immutable CUDA weights can retain a CPU source home. Their captured
     // allocation is authenticated on the actual participant by the seal.
@@ -205,7 +205,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Attend
 }
 
 template<class T, TensorType Type>
-T *DeepSeekV4VerifierBankStage::address(Qwen4ExpArenaBinding<Type> view) const
+T *DeepSeekV4VerifierBankStage::address(ArenaBinding<Type> view) const
 {
     if (device().is_cuda()) return reinterpret_cast<T *>(static_cast<std::byte *>(view.tensor->gpu_data_ptr()) + view.byteOffset);
     if constexpr (std::is_const_v<T>)
@@ -214,7 +214,7 @@ T *DeepSeekV4VerifierBankStage::address(Qwen4ExpArenaBinding<Type> view) const
         return reinterpret_cast<T *>(static_cast<std::byte *>(view.tensor->raw_mutable_data()) + view.byteOffset);
 }
 
-const float *DeepSeekV4VerifierBankStage::address(Qwen4ExpImmutableWeightBinding weight) const
+const float *DeepSeekV4VerifierBankStage::address(ImmutableWeightBinding weight) const
 { return static_cast<const float *>(device().is_cpu() ? weight.tensor->raw_data() : weight.tensor->gpu_data_ptr()); }
 
 bool DeepSeekV4VerifierBankStage::execute(IDeviceContext *context)

@@ -624,6 +624,13 @@ class GGUFParser:
             rows = n_elements // cols if cols else 0
             n_blocks = rows * ((cols + block_size - 1) // block_size)
             return n_blocks * 18
+        elif tensor_type == GGUFTensorType.MXFP4:
+            # MXFP4: 32 elements per row block, 17 bytes per block (1B E8M0 exponent + 16B E2M1 codes).
+            block_size = 32
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 17
         else:
             raise ValueError(f"Unsupported exact GGUF tensor payload extent: {tensor_type!r}")
     

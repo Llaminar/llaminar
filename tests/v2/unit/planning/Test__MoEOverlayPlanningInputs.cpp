@@ -634,11 +634,15 @@ namespace llaminar2
     {
         const std::set<std::string> routed_moe{"deepseek4", "qwen35moe", "qwen4exp"};
         const std::set<std::string> dense{"qwen2", "qwen3", "qwen35"};
+        // Routed MoE fused inside resident persistent per-layer megakernels: no
+        // ExpertOverlay arrival sites exist, so CUDA overlay admission must refuse it.
+        const std::set<std::string> fused_resident_moe{"nemochonk"};
         for (const auto &architecture : GraphBuilderRegistry::supportedArchitectures())
         {
             if (architecture.rfind("overlay-arrival-declaration-", 0) == 0)
                 continue;
-            EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture))
+            EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture) ||
+                        fused_resident_moe.count(architecture))
                 << "Unclassified graph builder '" << architecture << "'";
         }
         for (const auto &architecture : routed_moe)
@@ -649,6 +653,13 @@ namespace llaminar2
             MemoryInputsFixture fixture(DeviceType::CUDA);
             fixture.model.architecture = architecture;
             EXPECT_NO_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64));
+        }
+        for (const auto &architecture : fused_resident_moe)
+        {
+            SCOPED_TRACE(architecture);
+            MemoryInputsFixture fixture(DeviceType::CUDA);
+            fixture.model.architecture = architecture;
+            EXPECT_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64), std::invalid_argument);
         }
     }
 

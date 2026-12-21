@@ -541,9 +541,12 @@ namespace llaminar2
     // =========================================================================
 
     StreamingThinkSplitter::StreamingThinkSplitter(const std::string &end_tag,
-                                                   std::vector<std::string> reasoning_exits)
-        : end_tag_(end_tag), reasoning_exits_(std::move(reasoning_exits)),
-          phase_(end_tag.empty() ? Phase::Content : Phase::Reasoning)
+                                                   std::vector<std::string> reasoning_exits,
+                                                   std::string start_tag)
+        : start_tag_(std::move(start_tag)),
+          end_tag_(end_tag),
+          reasoning_exits_(std::move(reasoning_exits)),
+          phase_(end_tag.empty() ? Phase::Content : (start_tag_.empty() ? Phase::Reasoning : Phase::PreThink))
     {
     }
 
@@ -557,6 +560,26 @@ namespace llaminar2
         if (end_tag_.empty())
             return {"content", token_text};
         buffer_ += token_text;
+        if (phase_ == Phase::PreThink)
+        {
+            if (buffer_.size() < start_tag_.size())
+            {
+                if (start_tag_.compare(0, buffer_.size(), buffer_) == 0)
+                    return {"content", ""};
+                phase_ = Phase::Content;
+                return drainContent(/*terminal=*/false);
+            }
+            if (buffer_.compare(0, start_tag_.size(), start_tag_) == 0)
+            {
+                buffer_.erase(0, start_tag_.size());
+                phase_ = Phase::Reasoning;
+            }
+            else
+            {
+                phase_ = Phase::Content;
+                return drainContent(/*terminal=*/false);
+            }
+        }
         if (phase_ != Phase::Reasoning)
             return drainContent(/*terminal=*/false);
 
@@ -644,6 +667,11 @@ namespace llaminar2
 
     StreamingThinkSplitter::SplitResult StreamingThinkSplitter::flush()
     {
+        if (phase_ == Phase::PreThink)
+        {
+            phase_ = Phase::Content;
+            return drainContent(/*terminal=*/true);
+        }
         if (phase_ != Phase::Reasoning && !end_tag_.empty())
             return drainContent(/*terminal=*/true);
         std::string result = std::move(buffer_);
@@ -1579,15 +1607,21 @@ namespace llaminar2
         // the HTTP consumer disconnects partway through its text deltas.
         int committed_tokens = 0;
         std::string finish_reason = "length";
+        std::string thinking_start_tag;
         std::string thinking_end_tag;
         if (thinkingEnabled(request) && tokenizer_.hasChatTemplate())
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
+            {
                 thinking_end_tag = chat_template.thinkingEndTag();
+                if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
+                    thinking_start_tag = chat_template.thinkingStartTag();
+            }
         }
         StreamingThinkSplitter splitter(thinking_end_tag, toolCallParsingEnabled(request)
-            ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{});
+            ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{},
+            thinking_start_tag);
         const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
         {
             (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
@@ -2012,8 +2046,13 @@ namespace llaminar2
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
+                const std::string thinking_start_tag =
+                    chat_template.type() == ChatTemplateType::MISTRAL_V15
+                        ? chat_template.thinkingStartTag()
+                        : std::string{};
                 splitter = StreamingThinkSplitter(chat_template.thinkingEndTag(), toolCallParsingEnabled(request)
-                    ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{});
+                    ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{},
+                    thinking_start_tag);
             }
             else
             {

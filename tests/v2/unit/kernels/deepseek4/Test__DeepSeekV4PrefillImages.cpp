@@ -2,6 +2,8 @@
  * @brief Device-free payload, capture and rank-strided ownership checks for counted prefill.
  * These tests exercise the production encoders and geometry, never a CUDA runtime.
  */
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "tensors/Tensors.h"
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -18,6 +20,30 @@
 
 namespace llaminar2::deepseek4
 {
+/** @test The carry tensors stay FP32 for both key encodings. Their extents alone cannot identify the pool ABI. */
+TEST(DeepSeekV4PrefillImages, CompressorCaptureIdentifiesIndexerStorage)
+{
+    constexpr int width = 128;
+    INT32Tensor positions({1});
+    FP32Tensor kv({1, 2 * width}), score({1, 2 * width}), ape({4, 2 * width});
+    FP32Tensor ringKV({8, 2 * width}), ringScore({8, 2 * width});
+    const auto signature = [&](IndexerStorage storage) {
+        using Stage = DeepSeekV4PrimitiveStage;
+        Stage stage(Stage::Params{
+            .device_id = DeviceId::cpu(), .rows = StageRows{1, std::nullopt},
+            .operation = Stage::CompressorStore{
+                CompressorGeometry{4, width, 16, CompressedStream::Indexer, 0, storage},
+                IntInput{IntBinding{positions, BufferId::REQUEST_POSITION_IDS}},
+                FloatBinding{kv, BufferId::DSV4_IDX_KV}, FloatBinding{score, BufferId::DSV4_IDX_SCORE},
+                ImmutableWeightBinding{ape}, FloatBinding{ringKV, BufferId::DSV4_IDX_RING_KV},
+                FloatBinding{ringScore, BufferId::DSV4_IDX_RING_SCORE}}});
+        return stage.graphCaptureVariantSignature();
+    };
+    const auto original = signature(IndexerStorage::MXFP4);
+    EXPECT_NE(original, signature(IndexerStorage::HopperE4M3));
+    EXPECT_EQ(original, signature(IndexerStorage::MXFP4));
+}
+
 /** @test Change one producer role at a time. Never interpret stale bytes as a type marker. */
 TEST(DeepSeekV4PrefillImages, QueryProducerAndConsumerContract)
 {

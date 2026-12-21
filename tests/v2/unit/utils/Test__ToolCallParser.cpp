@@ -558,3 +558,70 @@ TEST(Test__ToolCallParser, GenerateUniqueIds)
     EXPECT_TRUE(id1.substr(0, 5) == "call_");
     EXPECT_TRUE(id2.substr(0, 5) == "call_");
 }
+
+// =============================================================================
+// Mistral V15 format ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>)
+// =============================================================================
+
+TEST(Test__ToolCallParser, MistralV15_SingleParallelAndNestedJsonStreaming)
+{
+    const std::string wire =
+        "Let me check both files."
+        "[TOOL_CALLS]read[ARGS]{\"path\":\"src/{main}.cpp\",\"note\":\"escaped \\\"}\\\" brace\"}"
+        "[TOOL_CALLS]edit[CALL_ID]call_explicit_9[ARGS]{\"file\":\"a.txt\",\"patch\":{\"old\":\"x\",\"new\":\"y\"}}";
+
+    EXPECT_TRUE(hasToolCallMarkers(wire, ToolCallFormat::MISTRAL_V15));
+    const auto exits = toolSectionReasoningExits(ToolCallFormat::MISTRAL_V15);
+    ASSERT_EQ(exits.size(), 1u);
+    EXPECT_EQ(exits[0], "[TOOL_CALLS]");
+
+    // Batch parse
+    const auto batch = parseToolCalls(wire, ToolCallFormat::MISTRAL_V15);
+    EXPECT_EQ(batch.content, "Let me check both files.");
+    ASSERT_EQ(batch.tool_calls.size(), 2u);
+    EXPECT_EQ(batch.tool_calls[0].name, "read");
+    EXPECT_EQ(batch.tool_calls[0].arguments,
+              R"({"path":"src/{main}.cpp","note":"escaped \"}\" brace"})");
+    EXPECT_EQ(batch.tool_calls[1].id, "call_explicit_9");
+    EXPECT_EQ(batch.tool_calls[1].name, "edit");
+    EXPECT_EQ(batch.tool_calls[1].arguments,
+              R"({"file":"a.txt","patch":{"old":"x","new":"y"}})");
+
+    // Byte-by-byte streaming MUST match batch parse identically.
+    StreamingToolCallSplitter splitter(ToolCallFormat::MISTRAL_V15);
+    std::string streamed_content;
+    std::vector<ToolCall> streamed_calls;
+    auto collect = [&](std::vector<StreamingToolCallSplitter::Event> evs) {
+        for (auto &e : evs)
+        {
+            if (e.kind == StreamingToolCallSplitter::Event::Kind::Content)
+                streamed_content += e.content;
+            else
+                streamed_calls.push_back(std::move(e.tool_call));
+        }
+    };
+    for (size_t i = 0; i < wire.size(); ++i)
+        collect(splitter.process(std::string_view(&wire[i], 1)));
+    collect(splitter.flush());
+
+    EXPECT_EQ(streamed_content, batch.content);
+    ASSERT_EQ(streamed_calls.size(), 2u);
+    EXPECT_EQ(streamed_calls[0].name, batch.tool_calls[0].name);
+    EXPECT_EQ(streamed_calls[0].arguments, batch.tool_calls[0].arguments);
+    EXPECT_EQ(streamed_calls[1].id, "call_explicit_9");
+    EXPECT_EQ(streamed_calls[1].name, batch.tool_calls[1].name);
+    EXPECT_EQ(streamed_calls[1].arguments, batch.tool_calls[1].arguments);
+}
+
+TEST(Test__ToolCallParser, MistralV15_TruncatedOrInvalidFailsClosedAsLiteralContent)
+{
+    const std::string truncated = "[TOOL_CALLS]read[ARGS]{\"path\":\"foo.txt\"";
+    const auto r1 = parseToolCalls(truncated, ToolCallFormat::MISTRAL_V15);
+    EXPECT_FALSE(r1.hasToolCalls());
+    EXPECT_EQ(r1.content, truncated);
+
+    const std::string bad_json = "[TOOL_CALLS]read[ARGS]{not_json}";
+    const auto r2 = parseToolCalls(bad_json, ToolCallFormat::MISTRAL_V15);
+    EXPECT_FALSE(r2.hasToolCalls());
+    EXPECT_EQ(r2.content, bad_json);
+}

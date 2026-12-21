@@ -33,14 +33,14 @@ namespace llaminar2::deepseek4
         bool bf16Trunk = false, terminalTrunk = false, bf16AttentionBlock = false;
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
-            DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
+            DeviceId device, const StageRows &stage, const std::int32_t *positions);
     };
 
     /** @brief Original position bank and exact width owned by a retained verifier child. */
     struct ExactVerifierIngressRows
     {
         int width; ///< Fixed live extent of this retained child.
-        Qwen4ExpNativeIntInput positions; ///< Exact original positional operand and owner.
+        NativeIntInput positions; ///< Exact original positional operand and owner.
     };
 
     /** @brief Distinct live authorities for one common set of original graph roles. */

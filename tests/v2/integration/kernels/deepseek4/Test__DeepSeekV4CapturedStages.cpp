@@ -190,11 +190,11 @@ void verifyCapturedBankStages(PromptKind promptKind)
         }
 
         using Stage = DeepSeekV4PrimitiveStage;
-        using Float = Qwen4ExpFloatBinding;
-        using Int = Qwen4ExpIntBinding;
-        using Weight = Qwen4ExpImmutableWeightBinding;
-        const Qwen4ExpStageRows rows{kCapacity, Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)};
-        const Qwen4ExpIntInput pos{Int(positions, BufferId::REQUEST_TOKEN_IDS)};
+        using Float = FloatBinding;
+        using Int = IntBinding;
+        using Weight = ImmutableWeightBinding;
+        const StageRows rows{kCapacity, Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)};
+        const IntInput pos{Int(positions, BufferId::REQUEST_TOKEN_IDS)};
         const auto make = [&](Stage::Operation operation) {
             auto stage = std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = rows,
                                                                .operation = std::move(operation)});
@@ -213,7 +213,7 @@ void verifyCapturedBankStages(PromptKind promptKind)
             CompressedAccess::All, 1.0f / 16.0f, rope, pos, Float(q, BufferId::DSV4_Q), Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING), Int(pool, BufferId::DSV4_COMP_POOL), std::nullopt, Weight(sinks),
             Float(out, BufferId::DSV4_ATTN), std::nullopt,
-            usesImageSpan ? std::optional{Qwen4ExpIntInput{Int(tokens, BufferId::REQUEST_TOKEN_IDS)}} : std::nullopt,
+            usesImageSpan ? std::optional{IntInput{Int(tokens, BufferId::REQUEST_TOKEN_IDS)}} : std::nullopt,
             imageIds}));
         stages.push_back(make(Stage::RawStore{format, kWindow, pos, Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING)}));
@@ -410,9 +410,9 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
             output({kCapacity, heads * kDim}), partial({scratchWords});
         INT32Tensor positions({kCapacity}), live({1}), ring({kWindow * static_cast<std::size_t>(format.entryWords())});
         using Stage = DeepSeekV4PrimitiveStage;
-        using Float = Qwen4ExpFloatBinding;
-        using Int = Qwen4ExpIntBinding;
-        using Weight = Qwen4ExpImmutableWeightBinding;
+        using Float = FloatBinding;
+        using Int = IntBinding;
+        using Weight = ImmutableWeightBinding;
         BufferArena arena;
         const std::pair<BufferId, TensorBase *> roles[]{
             {BufferId::DSV4_Q, &query}, {BufferId::K_PROJ, &kv},
@@ -435,10 +435,10 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
         const auto make = [&](int capacity, bool split) {
             return Stage::Params{.device_id = device,
                 .rows = {capacity, split ? std::nullopt :
-                    std::optional{Qwen4ExpIntInput{Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)}}},
+                    std::optional{IntInput{Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)}}},
                 .operation = Stage::SparseAttention{heads, format, kWindow, 0, 0, 1,
                     CompressedAccess::None, 1.0f / std::sqrt(static_cast<float>(kDim)), rope,
-                    Qwen4ExpIntInput{Int(positions, BufferId::REQUEST_TOKEN_IDS)}, Float(query, BufferId::DSV4_Q),
+                    IntInput{Int(positions, BufferId::REQUEST_TOKEN_IDS)}, Float(query, BufferId::DSV4_Q),
                     Float(kv, BufferId::K_PROJ), Int(ring, BufferId::DSV4_RAW_RING), std::nullopt, std::nullopt,
                     Weight(sinks), Float(output, BufferId::DSV4_ATTN),
                     split ? std::optional{Float(partial, BufferId::DSV4_ATTN_PARTIAL)} : std::nullopt}};
@@ -539,15 +539,15 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
         };
         using Stage = DeepSeekV4PrimitiveStage;
         using B = BufferId;
-        const Qwen4ExpStageRows declaredRows{rows, Qwen4ExpNativeIntInput{device, count, 1}};
+        const StageRows declaredRows{rows, NativeIntInput{device, count, 1}};
         gemm("mixes", trunk, B::HIDDEN_STATE, mixW, mixes, B::DSV4_HC_MIXES, mixWidth, hc * hidden, 1);
         graph.addNode("normalized", std::make_unique<Stage>(Stage::Params{
             .device_id = device, .rows = declaredRows, .operation = Stage::HCRead{
                 .hc = hc, .hidden = hidden, .head = false, .normEps = 1.e-6f, .hcEps = 1.e-6f, .outputEps = 1.e-6f,
                 .sinkhornIters = 20, .trunk = {trunk, B::HIDDEN_STATE}, .mixes = {mixes, B::DSV4_HC_MIXES},
-                .scale = Qwen4ExpImmutableWeightBinding(scale), .base = Qwen4ExpImmutableWeightBinding(base),
-                .gain = Qwen4ExpImmutableWeightBinding(gain), .output = {normalized, B::NORMALIZED},
-                .post = Qwen4ExpFloatBinding(post, B::DSV4_HC_POST), .comb = Qwen4ExpFloatBinding(comb, B::DSV4_HC_COMB)}}), device);
+                .scale = ImmutableWeightBinding(scale), .base = ImmutableWeightBinding(base),
+                .gain = ImmutableWeightBinding(gain), .output = {normalized, B::NORMALIZED},
+                .post = FloatBinding(post, B::DSV4_HC_POST), .comb = FloatBinding(comb, B::DSV4_HC_COMB)}}), device);
         gemm("qa", normalized, B::NORMALIZED, packed ? static_cast<TensorBase &>(packedA) : aW,
             qA, B::DSV4_QR, rank, hidden, 2);
         graph.addNode("qa_norm", std::make_unique<Stage>(Stage::Params{

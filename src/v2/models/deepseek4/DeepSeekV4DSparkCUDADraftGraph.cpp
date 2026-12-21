@@ -115,9 +115,9 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4D
         append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer));
         append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
     }
-    const auto f = [&](B id) { return Qwen4ExpFloatBinding(*arena.getSharedTensor(id), id); };
+    const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };
-    const auto gain = [&](G role) { return Qwen4ExpImmutableWeightBinding(w(role)); };
+    const auto gain = [&](G role) { return ImmutableWeightBinding(w(role)); };
     const int rows = m.blockSize(), hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
     // The head uses only HC logits. Give it the exact whole-width view of the

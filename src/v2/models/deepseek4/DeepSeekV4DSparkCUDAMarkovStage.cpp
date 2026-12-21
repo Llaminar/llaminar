@@ -14,7 +14,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.h"
@@ -151,7 +151,7 @@ private:
     const Roots roots_;
     const std::shared_ptr<const PreparedEmbeddingWeights> lookup_;
     const int stride_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     const std::size_t partials_, codesCount_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::vector<std::shared_ptr<const WorkspaceBufferLease>> leases_;

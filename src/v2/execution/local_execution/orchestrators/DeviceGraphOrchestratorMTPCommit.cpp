@@ -1410,6 +1410,9 @@ namespace llaminar2
 
             using DraftBoundary =
                 sampling_math::MTPFirstTransactionDraftBoundary;
+            const bool allow_absent_fragmented =
+                !graph_builder_ ||
+                !graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers();
             const bool diagnostic_geometry_valid =
                 bind_boundary(
                     DraftBoundary::TerminalHiddenInput,
@@ -1425,15 +1428,18 @@ namespace llaminar2
                 bind_boundary(
                     DraftBoundary::NormalizedTerminalHidden,
                     extension(BufferId::MTP_NORM_HIDDEN),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::NormalizedEmbedding,
                     extension(BufferId::MTP_NORM_EMBEDDING),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::ConcatenatedInput,
                     extension(BufferId::MTP_CONCAT),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::ProjectedInput,
                     extension(BufferId::MTP_PROJECTED),
@@ -1441,58 +1447,63 @@ namespace llaminar2
                 bind_boundary(
                     DraftBoundary::AttentionQuery,
                     extension(BufferId::MTP_Q_PROJ),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::AttentionKey,
                     extension(BufferId::MTP_K_PROJ),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::AttentionValue,
                     extension(BufferId::MTP_V_PROJ),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::AttentionOutput,
                     extension(BufferId::MTP_ATTN_OUTPUT),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::AttentionProjection,
                     extension(BufferId::MTP_ATTN_PROJ),
-                    row) &&
+                    row,
+                    /*allow_absent=*/allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::MoEExpertIndices,
                     diagnostic_moe_sidecar
                         ? extension(BufferId::MOE_EXPERT_INDICES)
                         : nullptr,
                     row,
-                    /*allow_absent=*/!diagnostic_moe_sidecar) &&
+                    /*allow_absent=*/!diagnostic_moe_sidecar || allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::MoEExpertWeights,
                     diagnostic_moe_sidecar
                         ? extension(BufferId::MOE_EXPERT_WEIGHTS)
                         : nullptr,
                     row,
-                    /*allow_absent=*/!diagnostic_moe_sidecar) &&
+                    /*allow_absent=*/!diagnostic_moe_sidecar || allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::MoERoutedOutput,
                     diagnostic_moe_sidecar
                         ? extension(BufferId::MOE_COMBINED_OUTPUT)
                         : nullptr,
                     row,
-                    /*allow_absent=*/!diagnostic_moe_sidecar) &&
+                    /*allow_absent=*/!diagnostic_moe_sidecar || allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::MoESharedOutput,
                     diagnostic_moe_sidecar
                         ? extension(BufferId::MOE_SHARED_EXPERT_OUTPUT)
                         : nullptr,
                     row,
-                    /*allow_absent=*/!diagnostic_moe_sidecar) &&
+                    /*allow_absent=*/!diagnostic_moe_sidecar || allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::FFNOutput,
                     diagnostic_moe_sidecar
                         ? nullptr
                         : extension(BufferId::MTP_FFN_OUTPUT),
                     row,
-                    /*allow_absent=*/diagnostic_moe_sidecar) &&
+                    /*allow_absent=*/diagnostic_moe_sidecar || allow_absent_fragmented) &&
                 bind_boundary(
                     DraftBoundary::FinalHidden,
                     extension(BufferId::MTP_HIDDEN),

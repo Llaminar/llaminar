@@ -41,13 +41,13 @@
 namespace llaminar2::deepseek4
 {
 std::optional<ExactPrefillIngressRows> ExactPrefillIngressRows::from(const ForwardInput *forward, DeviceId device,
-    const Qwen4ExpStageRows &stage, const std::int32_t *positions)
+    const StageRows &stage, const std::int32_t *positions)
 {
     if (!forward || !device.is_cuda() || forward->execution_phase != ForwardExecutionPhase::Prefill ||
         forward->execution_role != ForwardExecutionRole::MainInference ||
         !executableForwardSubmissionIntent(forward->graph_submission_intent) || !forward->device_prefill_chunk)
         return std::nullopt;
-    const auto *count = stage.liveRows ? std::get_if<Qwen4ExpNativeIntInput>(&stage.liveRows->value) : nullptr;
+    const auto *count = stage.liveRows ? std::get_if<NativeIntInput>(&stage.liveRows->value) : nullptr;
     const auto &chunk = *forward->device_prefill_chunk;
     if (!devicePrefillChunkOwnsInput(*forward) || forward->device != device || stage.capacity != forward->seq_len ||
         !positions || positions != chunk.chunk_position_ids_device || !count || count->owner != device ||
@@ -188,7 +188,7 @@ namespace
     {
         struct View
         {
-            Qwen4ExpFloatBinding binding;
+            FloatBinding binding;
             std::size_t elements;
             const char *name;
             bool output;
@@ -199,7 +199,7 @@ namespace
         /** @brief Exact compact INT32 backing and its original live allocation lease. */
         struct PoolView
         {
-            Qwen4ExpIntBinding binding;
+            IntBinding binding;
             std::size_t bytes;
             std::shared_ptr<const CapturedDeviceStorageLease> lease;
             [[nodiscard]] std::size_t extent() const noexcept { return binding.byteOffset + bytes; }
@@ -231,7 +231,7 @@ namespace
             add(*h.comb, h.hc * h.hc, "comb", true);
             if (const auto &prior = decl_.priorFFN)
             {
-                const auto same = [](Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y) {
+                const auto same = [](FloatBinding x, FloatBinding y) {
                     return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset;
                 };
                 require(prior->hc == h.hc && prior->hidden == h.hidden && same(prior->trunk, h.trunk) &&
@@ -515,6 +515,22 @@ namespace
             if (program_ || cut_) verify(stream_);
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            const auto mixFloat = [&](float value) { mix(std::bit_cast<std::uint32_t>(value)); };
+            const auto mixRope = [&](const RopePolicy &r) {
+                mix(static_cast<std::uint64_t>(r.ropeDim));
+                mix(r.yarn ? 1u : 0u);
+                for (auto value : {r.base, r.factor, r.rampLow, r.rampHigh}) mixFloat(value);
+            };
+            const auto mixHead = [&](const Head &hd) {
+                mix(static_cast<std::uint64_t>(hd.heads));
+                mix(static_cast<std::uint64_t>(hd.headDim));
+                mix(hd.normalize ? 1u : 0u);
+                mixFloat(hd.eps);
+                mix(reinterpret_cast<std::uintptr_t>(hd.gain ? hd.gain->tensor : nullptr));
+                mixRope(hd.rope);
+                mix(hd.inverse ? 1u : 0u);
+                mix(static_cast<std::uint64_t>(hd.quant));
+            };
             mix(rows_.index());
             mix(reinterpret_cast<std::uintptr_t>(positions()));
             if (const auto *p = prefill())
@@ -542,6 +558,36 @@ namespace
             }
             else if (const auto *v = verifier()) mix(v->width);
             else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
+            // Authenticate every frozen HC read, head-norm/RoPE/QAT, and optional
+            // folded prior-FFN scalar and weight root into the capture variant.
+            mix(static_cast<std::uint64_t>(decl_.read.hc));
+            mix(static_cast<std::uint64_t>(decl_.read.hidden));
+            mix(decl_.read.head ? 1u : 0u);
+            mix(static_cast<std::uint64_t>(decl_.read.sinkhornIters));
+            mixFloat(decl_.read.normEps);
+            mixFloat(decl_.read.hcEps);
+            mixFloat(decl_.read.outputEps);
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.scale.tensor));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.base.tensor));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.read.gain ? decl_.read.gain->tensor : nullptr));
+            mixHead(decl_.bottleneck);
+            mixHead(decl_.queryFinish);
+            mixHead(decl_.rawFinish);
+            mix(decl_.compressor.has_value() ? 1u : 0u);
+            mix(decl_.indexer.has_value() ? 1u : 0u);
+            if (decl_.indexer) mixHead(decl_.indexer->finish);
+            mix(decl_.priorFFN.has_value() ? 1u : 0u);
+            if (decl_.priorFFN)
+            {
+                mix(static_cast<std::uint64_t>(decl_.priorFFN->hc));
+                mix(static_cast<std::uint64_t>(decl_.priorFFN->hidden));
+                for (const auto &b : {decl_.priorFFN->block, decl_.priorFFN->post, decl_.priorFFN->comb,
+                                      decl_.priorFFN->trunk, decl_.priorFFN->output})
+                {
+                    mix(reinterpret_cast<std::uintptr_t>(b.tensor));
+                    mix(b.byteOffset);
+                }
+            }
             for (const auto &v : views_)
             {
                 mix(reinterpret_cast<std::uintptr_t>(v.binding.tensor));
@@ -551,6 +597,12 @@ namespace
             {
                 mix(reinterpret_cast<std::uintptr_t>(p.binding.tensor));
                 mix(p.binding.byteOffset); mix(p.bytes);
+            }
+            for (const auto &w : weights_)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(w.source));
+                mix(static_cast<std::uint64_t>(w.source->native_type()));
+                mix(w.source->size_bytes());
             }
             // Same physical sizes can encode different ratios and RoPE.
             // Every policy scalar is frozen into the device argument image.
@@ -564,16 +616,14 @@ namespace
                 const auto &g = state->geometry;
                 mix(g.ratio); mix(g.headDim); mix(g.poolRows); mix(static_cast<unsigned>(g.stream)); mix(g.ropeDim);
                 if (g.indexerStorage != IndexerStorage::MXFP4) mix(static_cast<unsigned>(g.indexerStorage));
-                const auto &r = state->rope;
-                mix(r.ropeDim); mix(r.yarn);
-                for (auto value : {state->eps, r.base, r.factor, r.rampLow, r.rampHigh})
-                    mix(std::bit_cast<std::uint32_t>(value));
+                mixFloat(state->eps);
+                mixRope(state->rope);
             }
             for (const auto &e : engines_)
             {
                 mix(e.original->prepared_ref->binding_id); mix(e.original->n); mix(e.original->k);
             }
-            return h;
+            return h ? h : 1ull;
         }
         /** @brief Retire every original physical borrow after the capture owner retires. */
         void invalidateKernelDynamicState() override
@@ -625,7 +675,7 @@ namespace
             return t == TensorType::FP32 || t == TensorType::FP16 || t == TensorType::BF16;
         }
         /** @brief Admit one non-overlapping original FP32 view. */
-        void add(Qwen4ExpFloatBinding b, int elements, const char *name, bool output)
+        void add(FloatBinding b, int elements, const char *name, bool output)
         {
             require(elements > 0 && static_cast<std::size_t>(extent().rows) <=
                 std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(elements),
@@ -633,7 +683,7 @@ namespace
             addExtent(b, static_cast<std::size_t>(extent().rows) * static_cast<std::size_t>(elements), name, output);
         }
         /** @brief Admit one exact physical FP32 range; carried roots are read before they are replaced. */
-        void addExtent(Qwen4ExpFloatBinding b, std::size_t count, const char *name, bool output, bool oldCarry = false)
+        void addExtent(FloatBinding b, std::size_t count, const char *name, bool output, bool oldCarry = false)
         {
             require(b.tensor && b.tensor->native_type() == TensorType::FP32 &&
                     b.byteOffset <= b.tensor->size_bytes() && count <=
@@ -649,7 +699,7 @@ namespace
         void admitCompactState(const Primitive::CompressorPool &p, const char *kvRole, const char *scoreRole)
         {
             const auto &g = p.geometry;
-            const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&p.positions.value);
+            const auto *const pos = std::get_if<NativeIntInput>(&p.positions.value);
             require(pos && pos->owner == device() && pos->data == positions() &&
                 pos->capacity == static_cast<std::size_t>(extent().rows) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
                 (g.ratio == 4 || g.ratio == 128) && g.poolRows > 0 && g.entryBytes() > 0 && g.entryBytes() % 4 == 0,
@@ -679,7 +729,7 @@ namespace
                 weight(p.gain), p.eps, p.rope, pool}, kv, score};
         }
         /** @brief Connect only the original full tensor GEMM and its exact original physical dimensions. */
-        void match(const Projection &p, Qwen4ExpFloatBinding source, int k, Qwen4ExpFloatBinding output, int n)
+        void match(const Projection &p, FloatBinding source, int k, FloatBinding output, int n)
         {
             require(originalProjection(p, extent().rows) && p.A == source.tensor && p.C == output.tensor && p.k == k && p.n == n &&
                     p.a_buffer_id == source.buffer && p.c_buffer_id == output.buffer && p.device_id == device() &&
@@ -692,16 +742,16 @@ namespace
             }
         }
         /** @brief Preflight an independent original projection with no post-transform. */
-        void bindOutput(const Projection &p, Qwen4ExpFloatBinding input, int k, const char *name)
+        void bindOutput(const Projection &p, FloatBinding input, int k, const char *name)
         {
             auto *out = dynamic_cast<TensorBase *>(p.C);
             require(out && p.c_buffer_id, "DeepSeek-V4 ingress projection output must own an original arena tensor");
-            Qwen4ExpFloatBinding b(*out, *p.c_buffer_id, p.outputOffset);
+            FloatBinding b(*out, *p.c_buffer_id, p.outputOffset);
             match(p, input, k, b, p.n);
             add(b, p.n, name, true);
         }
         /** @brief Preflight the in-place post-transform using the original position and gain. */
-        void bindHead(const Projection &p, Qwen4ExpFloatBinding input, int k, const Head &h, const char *name)
+        void bindHead(const Projection &p, FloatBinding input, int k, const Head &h, const char *name)
         {
             require(h.heads > 0 && h.headDim > 0 && static_cast<std::int64_t>(h.heads) * h.headDim == p.n,
                 "DeepSeek-V4 ingress head transform does not cover its original projection");
@@ -709,7 +759,7 @@ namespace
             add(h.data, p.n, name, true);
             if (h.positions)
             {
-                const auto *view = std::get_if<Qwen4ExpNativeIntInput>(&h.positions->value);
+                const auto *view = std::get_if<NativeIntInput>(&h.positions->value);
                 require(view && view->owner == device() && view->data == positions() &&
                     view->capacity == static_cast<std::size_t>(extent().rows),
                     "DeepSeek-V4 ingress shift or RoPE uses a foreign original position bank");
@@ -717,26 +767,26 @@ namespace
             if (h.gain) addWeight(*h.gain);
         }
         /** @brief Retain an immutable original HC/RMS gain, without interpreting a prepared GEMM weight as FP32. */
-        void addWeight(Qwen4ExpImmutableWeightBinding w)
+        void addWeight(ImmutableWeightBinding w)
         {
             require(w.tensor && w.tensor->native_type() == TensorType::FP32, "DeepSeek-V4 ingress gain must be original FP32");
             if (std::none_of(weights_.begin(), weights_.end(), [&](const Weight &v) { return v.source == w.tensor; }))
                 weights_.push_back({w.tensor, {}});
         }
         /** @return Original mutable pointer, whose lease has already been secured. */
-        static float *ptr(Qwen4ExpFloatBinding x)
+        static float *ptr(FloatBinding x)
         {
             return reinterpret_cast<float *>(static_cast<std::byte *>(x.tensor->gpu_data_ptr()) + x.byteOffset);
         }
         /** @return Original immutable FP32 gain, already materialized and leased. */
-        static const float *weight(Qwen4ExpImmutableWeightBinding x)
+        static const float *weight(ImmutableWeightBinding x)
         { return static_cast<const float *>(x.tensor->gpu_data_ptr()); }
         /** @return The exact original complete backend projection description. */
         cuda::DecodeProjectionOutput project(const Projection &p) const
         {
             const auto it = std::find_if(engines_.begin(), engines_.end(), [&](const Engine &e) { return e.original == &p; });
             require(it != engines_.end() && it->engine, "DeepSeek-V4 ingress prepared projection was not sealed");
-            auto *out = ptr(Qwen4ExpFloatBinding(dynamic_cast<TensorBase &>(*p.C), *p.c_buffer_id, p.outputOffset));
+            auto *out = ptr(FloatBinding(dynamic_cast<TensorBase &>(*p.C), *p.c_buffer_id, p.outputOffset));
             if (floating(p))
             {
                 ContiguousFloatingPointWeightDescriptor d;
@@ -826,7 +876,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
     const int capacity = declaration.seq_len;
     // The maximum prefill declaration predates *chunk* publication, not the
     // allocation of its permanent request-length address. Authenticate that
-    // address as QwenGraphBase::modelExtensionRows supplied it, without reading
+    // address as ParticipantGraphCore::modelExtensionRows supplied it, without reading
     // its contents or making it executable as a DeviceRowRange.
     require(graph.isWorkspaceDeclaration() &&
         declaration.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
@@ -846,7 +896,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
         require(stage && stage->getParams().rows.capacity == capacity,
             "DeepSeek-V4 ingress workspace declaration lost an original primitive envelope");
         const auto &rows = stage->getParams().rows.liveRows;
-        const auto *owner = rows ? std::get_if<Qwen4ExpNativeIntInput>(&rows->value) : nullptr;
+        const auto *owner = rows ? std::get_if<NativeIntInput>(&rows->value) : nullptr;
         require(owner && owner->owner == device && owner->capacity == 1 && owner->data == declaration.sequence_lengths_device,
             "DeepSeek-V4 ingress workspace declaration has a foreign permanent request-length binding");
         return stage->getParams().operation;
@@ -866,7 +916,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
     };
     const auto mix = projection(composer.ref(read.dependencies.front()));
     const auto a = projection(queryA), b = projection(queryB);
-    const auto sameView = [](const TensorBase *tensor, const std::optional<BufferId> &id, Qwen4ExpFloatBinding binding) {
+    const auto sameView = [](const TensorBase *tensor, const std::optional<BufferId> &id, FloatBinding binding) {
         return tensor == binding.tensor && id == binding.buffer && !binding.byteOffset;
     };
     require(sameView(dynamic_cast<const TensorBase *>(mix.A), mix.a_buffer_id, hc->trunk) &&
@@ -938,7 +988,7 @@ static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows,
         require(stage && stage->getParams().rows.capacity == capacity,
             "DeepSeek-V4 ingress has a foreign primitive row envelope");
         const auto &stageRows = stage->getParams().rows.liveRows;
-        const auto *owner = stageRows ? std::get_if<Qwen4ExpNativeIntInput>(&stageRows->value) : nullptr;
+        const auto *owner = stageRows ? std::get_if<NativeIntInput>(&stageRows->value) : nullptr;
         require(count ? owner && owner->owner == device && owner->data == count && owner->capacity == 1 : !stageRows,
             "DeepSeek-V4 ingress primitive did not borrow its original row authority");
         return stage->getParams().operation;
@@ -968,10 +1018,10 @@ static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows,
         require(carry && pool->carry == Primitive::CompressorCarry::SeparatePublication &&
             graph.hasDependency(roles.carry.name(), roles.pool.name()),
             "DeepSeek-V4 ingress prefill requires its original pool-before-carry edge");
-        const auto sameView = [](Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y) {
+        const auto sameView = [](FloatBinding x, FloatBinding y) {
             return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset;
         };
-        const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&carry->positions.value);
+        const auto *const pos = std::get_if<NativeIntInput>(&carry->positions.value);
         const auto &a = pool->geometry, &b = carry->geometry;
         require(a.ratio == b.ratio && a.headDim == b.headDim && a.stream == b.stream && a.ropeDim == b.ropeDim &&
             a.indexerStorage == b.indexerStorage &&

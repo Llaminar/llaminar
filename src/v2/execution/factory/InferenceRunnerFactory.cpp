@@ -1444,7 +1444,8 @@ namespace llaminar2
                 "without its ExpertOverlayRCU residency authority");
         }
         if (rebalance_config.mode == MoERebalanceRuntimeMode::Off ||
-            !graph_config.moe.enabled())
+            !graph_config.moe.enabled() ||
+            graph_config.nemochonk != nullptr)
         {
             return;
         }
@@ -1752,7 +1753,7 @@ namespace llaminar2
         }
         WeightManagerConfig wm_config;
         wm_config.sharding = SchemaFactoryRegistry::getWeightShardingConfig(architecture);
-        if (architecture == "qwen35moe" || architecture == "qwen4exp")
+        if (architecture == "qwen35moe" || architecture == "qwen4exp" || architecture == "nemochonk")
         {
             for (auto &pattern : wm_config.sharding.patterns)
             {

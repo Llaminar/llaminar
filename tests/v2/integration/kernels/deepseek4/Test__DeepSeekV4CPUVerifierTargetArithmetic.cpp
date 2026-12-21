@@ -397,8 +397,8 @@ TEST(DeepSeekV4VerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAndRe
     PreparedWeightStore storeOwner(targetId);
     const DeepSeekV4AuxiliaryState::ReadLayer original{.layer = 0, .ring = {&tensor(B::DSV4_RAW_RING), B::DSV4_RAW_RING, 0},
         .participantLayer = 0};
-    const auto f = [&](B id) { return Qwen4ExpFloatBinding(tensor(id), id); };
-    const auto i = [&](B id) { return Qwen4ExpIntBinding(tensor(id), id); };
+    const auto f = [&](B id) { return FloatBinding(tensor(id), id); };
+    const auto i = [&](B id) { return IntBinding(tensor(id), id); };
     const auto q = f(B::DSV4_Q), kv = f(B::K_PROJ), out = f(B::DSV4_ATTN);
     const auto raw = i(B::DSV4_RAW_RING);
     const auto rope = model.layer(0).rope;

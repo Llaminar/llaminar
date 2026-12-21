@@ -8,7 +8,7 @@
 #pragma once
 
 #include "DeepSeekV4DSparkManifest.h"
-#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "execution/compute_stages/StageValueBindings.h"
 
 namespace llaminar2 { class ComputeGraph; }
 namespace llaminar2::deepseek4
@@ -32,5 +32,5 @@ enum class DSparkCPUCaptureRows { FixedRows, CommittedSuffix };
  */
 [[nodiscard]] std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
     const DeepSeekV4DSparkManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
-    Qwen4ExpFloatBinding trunk, Qwen4ExpFloatBinding capture, std::optional<Qwen4ExpNativeIntInput> count = std::nullopt);
+    FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count = std::nullopt);
 } // namespace llaminar2::deepseek4

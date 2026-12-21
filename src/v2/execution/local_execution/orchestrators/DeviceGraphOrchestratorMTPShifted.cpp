@@ -2678,6 +2678,7 @@ namespace llaminar2
         clear(forward_graph_output_ready_.main_forward);
         clear(forward_graph_output_ready_.grouped_verifier);
         forward_graph_output_ready_.next_publication_sequence = 1;
+        forward_graph_output_ready_.benchmark_observed_publication_sequence = 0;
     }
 
     ForwardLogitsStorageSurface
@@ -3196,11 +3197,27 @@ namespace llaminar2
          * canonical 30-second failure bound as graph/collective rendezvous.
          * This remains a benchmark result boundary only: production consumers
          * continue to chain the event on-device and never enter this loop.
+         *
+         * The canonical bound belongs to one captured forward-graph launch. A
+         * long prompt enqueues one chunk launch per resident-row bucket (123
+         * launches for a 62,918-token prefill at 512 rows) behind this single
+         * terminal event, so the boundary owns exactly one bound per launch it
+         * covers. The covered count is the exact publication-sequence delta
+         * since the previous observed boundary, never a capacity estimate.
          */
+        const uint64_t observed_sequence =
+            forward_graph_output_ready_.benchmark_observed_publication_sequence;
+        const uint64_t covered_launches =
+            (completion.source == CompletionSource::ForwardGraph &&
+             completion.publication_sequence > observed_sequence)
+                ? completion.publication_sequence - observed_sequence
+                : uint64_t{1};
+        const auto boundary_bound_ms =
+            static_cast<int64_t>(collective_timeout_policy::kDefaultCollectiveTimeoutMs) *
+            static_cast<int64_t>(covered_launches);
         const auto deadline =
             std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(
-                collective_timeout_policy::kDefaultCollectiveTimeoutMs);
+            std::chrono::milliseconds(boundary_bound_ms);
         bool event_ready = false;
         while (!event_ready && std::chrono::steady_clock::now() < deadline)
         {
@@ -3220,8 +3237,9 @@ namespace llaminar2
         if (!event_ready)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Benchmark exact transaction event timed out after "
+                      << boundary_bound_ms << "ms (" << covered_launches << " covered launches x "
                       << collective_timeout_policy::kDefaultCollectiveTimeoutMs
-                      << "ms on " << state_.device_id.toString()
+                      << "ms) on " << state_.device_id.toString()
                       << " ordering=" << completion.ordering
                       << " publication_sequence="
                       << completion.publication_sequence
@@ -3279,6 +3297,9 @@ namespace llaminar2
               boolTag(completion.mtp_prefill_included)},
              {"device_sync", "false"},
              {"host_transfer", "false"}});
+        if (completion.source == CompletionSource::ForwardGraph)
+            forward_graph_output_ready_.benchmark_observed_publication_sequence =
+                completion.publication_sequence;
         return true;
     }
 

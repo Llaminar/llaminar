@@ -549,8 +549,8 @@ void replayCUDAVerifierBankOwner(DeviceGraphOrchestrator &runner, BufferArena &a
     auto &key = dynamic_cast<TensorBase &>(*arena.getTensor(B::DSPARK_KV));
     auto &bank = dynamic_cast<TensorBase &>(*arena.getTensor(B::DSPARK_VERIFY_PENDING_RAW));
     // Keep guard words at both sides of the actual tentative interval.
-    const Stage::PackRaw op{format, Qwen4ExpFloatBinding(key, B::DSPARK_KV),
-        Qwen4ExpIntBinding(bank, B::DSPARK_VERIFY_PENDING_RAW, sizeof(std::uint32_t))};
+    const Stage::PackRaw op{format, FloatBinding(key, B::DSPARK_KV),
+        IntBinding(bank, B::DSPARK_VERIFY_PENDING_RAW, sizeof(std::uint32_t))};
     auto stage = std::make_unique<Stage>(device, arena, frame, op);
     auto ctx = IDeviceContext::create(device, 1);
     ASSERT_TRUE(ctx);

@@ -550,6 +550,43 @@ namespace llaminar2
         {
             if (kv_cache && !kv_cache->resetRequestState(context))
                 return false;
+            // NemoChonk owns its persistent GDP conv/recurrence state and NoPE MQA/DSA caches
+            // in arena extension buffers; zero them on the caller's exact stream so request
+            // reset and replay are strictly byte-identical without recapturing topology.
+            for (BufferId id : {
+                     BufferId::NEMOCHONK_GDP_CONV_STATE,
+                     BufferId::NEMOCHONK_GDP_RECURRENCE_STATE,
+                     BufferId::NEMOCHONK_MQA_K_CACHE,
+                     BufferId::NEMOCHONK_MQA_V_CACHE,
+                     BufferId::NEMOCHONK_IDX_K_CACHE})
+            {
+                auto it = extension_buffers.find(id);
+                if (it == extension_buffers.end() || !it->second)
+                    continue;
+                auto &t = *it->second;
+                const size_t bytes = t.size_bytes();
+                if (bytes == 0)
+                    continue;
+                if (device_id.is_gpu())
+                {
+                    void *ptr = t.gpu_data_ptr();
+                    if (!ptr)
+                        continue; // Not yet materialized on GPU; first upload initializes it.
+                    auto *backend = getBackendFor(device_id);
+                    if (!backend ||
+                        !backend->memset(ptr, 0, bytes, device_id.ordinal, context.execution_stream))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    void *ptr = t.raw_mutable_data();
+                    if (!ptr)
+                        return false;
+                    std::memset(ptr, 0, bytes);
+                }
+            }
             return true;
         }
 
@@ -10420,6 +10457,13 @@ namespace llaminar2
             ForwardGraphOutputReadyState main_forward;
             ForwardGraphOutputReadyState grouped_verifier;
             uint64_t next_publication_sequence = 1;
+            /**
+             * Newest publication sequence already observed by a host benchmark
+             * completion boundary. The difference to the next terminal event's
+             * sequence is the exact number of chained forward-graph launches the
+             * boundary covers, each of which owns one canonical rendezvous bound.
+             */
+            uint64_t benchmark_observed_publication_sequence = 0;
         };
 
         /** Select the publication slot owned by one concrete producer role. */

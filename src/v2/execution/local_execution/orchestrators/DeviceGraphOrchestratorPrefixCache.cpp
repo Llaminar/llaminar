@@ -1269,11 +1269,10 @@ namespace llaminar2
          * prefill and verifier variants may have valid but intentionally stale
          * checkpoint banks from earlier requests.
          */
-        if (const auto *qwen_moe =
-                dynamic_cast<const Qwen35MoEGraph *>(graph_builder_.get()))
+        if (graph_builder_)
         {
             const auto checkpoints =
-                qwen_moe->mirroredLayerCheckpoints();
+                graph_builder_->mirroredLayerCheckpoints();
             if (DebugEnv::isTruthyEnv(
                     "LLAMINAR_MTP_MIRROR_LAYER_DIAGNOSTICS"))
             {
@@ -1307,7 +1306,7 @@ namespace llaminar2
                 LOG_ERROR(
                     "[MirroredLayerDiagnostics] device="
                     << state_.device_id.toString()
-                    << " builder=" << qwen_moe->architectureName()
+                    << " builder=" << graph_builder_->architectureName()
                     << " selected_bank="
                     << (last_mirrored_layer_checkpoint_prefix_.empty()
                             ? "(none)"
@@ -1334,23 +1333,6 @@ namespace llaminar2
                     ("main_checkpoint_" + checkpoint.name).c_str(),
                     checkpoint.tensor);
             }
-        }
-        else if (DebugEnv::isTruthyEnv(
-                     "LLAMINAR_MTP_MIRROR_LAYER_DIAGNOSTICS"))
-        {
-            LOG_ERROR(
-                "[MirroredLayerDiagnostics] device="
-                << state_.device_id.toString()
-                << " builder="
-                << (graph_builder_
-                        ? graph_builder_->architectureName()
-                        : "(null)")
-                << " selected_bank="
-                << (last_mirrored_layer_checkpoint_prefix_.empty()
-                        ? "(none)"
-                        : last_mirrored_layer_checkpoint_prefix_)
-                << " retained_checkpoints=unavailable "
-                   "(builder is not Qwen35MoEGraph)");
         }
 
         append_tensor_row(

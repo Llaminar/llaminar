@@ -14,6 +14,8 @@
 #include "../models/qwen4exp/Qwen4ExpConfig.h"
 #include "../models/deepseek4/DeepSeekV4Config.h"
 #include "../models/ModelCapabilities.h"
+#include "../models/nemochonk/NemoChonkConfig.h"
+#include "../models/nemochonk/NemoChonkSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpPublishedGeometry.h"
 #include <array>
@@ -45,11 +47,12 @@ namespace llaminar2
 
     int ModelMemoryProfile::mainLayerCount() const
     {
-        if (n_layers < 0 || mtp_layer_count < 0 || (!flash_next && mtp_layer_count > n_layers))
+        const bool separate_mtp_blocks = flash_next.has_value() || architecture == "nemochonk";
+        if (n_layers < 0 || mtp_layer_count < 0 || (!separate_mtp_blocks && mtp_layer_count > n_layers))
             throw std::invalid_argument("Model layer counts are inconsistent");
-        // Flash Next publishes main block_count separately from nextn; ordinary
-        // Qwen exports include trailing predictors in their block_count.
-        return flash_next ? n_layers : n_layers - mtp_layer_count;
+        // Flash Next and NemoChonk publish main block_count separately from nextn;
+        // ordinary Qwen exports include trailing predictors in their block_count.
+        return separate_mtp_blocks ? n_layers : n_layers - mtp_layer_count;
     }
 
     int ModelMemoryProfile::totalLayerCount() const
@@ -467,6 +470,30 @@ namespace llaminar2
                     Qwen4ExpPredictorAttention::Sparse, Qwen4ExpPredictorHiddenNorm::PerBranch,
                     Qwen4ExpPredictorSource::Inline};
         }
+        else if (model.architecture == "nemochonk")
+        {
+            const NemoChonkConfig config(model);
+            profile.n_layers = static_cast<int>(config.mainLayers());
+            profile.d_model = static_cast<int>(config.activations().compute);
+            profile.d_ff = static_cast<int>(config.moe().dense_intermediate);
+            profile.n_heads = static_cast<int>(config.mqa().query_heads);
+            profile.n_kv_heads = static_cast<int>(config.mqa().kv_heads);
+            profile.head_dim = static_cast<int>(config.mqa().head_dim);
+            profile.rope_dimension_count = 0;
+            profile.vocab_size = static_cast<int>(config.vocabularySize());
+            profile.max_seq_len = static_cast<int>(config.contextLength());
+            profile.expert_count = static_cast<int>(config.moe().expert_count);
+            profile.expert_used_count = static_cast<int>(config.moe().top_k);
+            profile.expert_feed_forward_length = static_cast<int>(config.moe().expert_intermediate);
+            profile.expert_shared_feed_forward_length = static_cast<int>(config.moe().expert_intermediate);
+            profile.mtp_layer_count = static_cast<int>(config.predictorLayers());
+            profile.full_attention_interval = 5;
+            profile.gdn_conv_kernel_size = static_cast<int>(config.gdp().conv_kernel);
+            profile.gdn_state_size = static_cast<int>(config.gdp().key_head_dim);
+            profile.gdn_inner_size = static_cast<int>(config.gdp().inner_size);
+            profile.gdn_group_count = static_cast<int>(config.gdp().num_heads);
+            profile.gdn_time_step_rank = static_cast<int>(config.gdp().num_heads);
+        }
         else
         {
             if (modelCapabilitiesOf(model.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV4)
@@ -555,6 +582,21 @@ namespace llaminar2
     {
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
+        if (main.architecture == "nemochonk")
+        {
+            const NemoChonkSidecarManifest manifest(main, predictor);
+            auto profile = fromGGUF(main);
+            profile.mtp_layer_count = 1;
+            if (materialization == SharedPredictorMaterialization::Active)
+            {
+                for (const auto &source : manifest.sources())
+                {
+                    if (source.source == NemoChonkTensorSource::Predictor)
+                        appendNativeTensor(profile, source.tensor);
+                }
+            }
+            return profile;
+        }
         const Qwen4ExpSidecarManifest manifest(main, predictor);
         auto profile = fromGGUF(main);
         profile.mtp_layer_count = 1;
@@ -601,12 +643,12 @@ namespace llaminar2
             throw std::invalid_argument("DeepSeek V4: active DSpark requires paired memory planning; speculative decoding is unimplemented");
         if (const auto *predictor = loader.ggufPredictorDirectory())
         {
-            if (!loader.predictorManifest())
+            if (!loader.predictorManifest() && !loader.nemoChonkPredictorManifest())
                 throw std::invalid_argument("External predictor requires its authenticated source manifest");
             return fromGGUF(loader.getModel(), *predictor, loader.predictorMaterialization(),
                             loader.predictorRepackQ4_0());
         }
-        if (loader.predictorManifest())
+        if (loader.predictorManifest() || loader.nemoChonkPredictorManifest())
             throw std::invalid_argument("Predictor manifest has no original directory");
         return fromGGUF(loader.getModel());
     }

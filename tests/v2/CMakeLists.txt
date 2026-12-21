@@ -10824,6 +10824,19 @@ add_v2_test(V2_Integration_DeepSeekV4PrefixArchive
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;PrefixCache;ByteExact;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PrefixArchive)
+add_executable(v2_test_model_graph_decoupling_baseline unit/models/Test__ModelGraphDecouplingBaseline.cpp)
+target_include_directories(v2_test_model_graph_decoupling_baseline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_model_graph_decoupling_baseline PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Unit_ModelGraphDecouplingBaseline
+    COMMAND $<TARGET_FILE:v2_test_model_graph_decoupling_baseline>
+    LABELS "V2;Unit;DeviceFree;CPU;DeepSeekV4;NemoChonk;Qwen;Contract"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
+add_v2_test(V2_Integration_HyperConnectionPackingContract
+    COMMAND $<TARGET_FILE:v2_test_model_graph_decoupling_baseline>
+        --gtest_filter=ModelGraphDecouplingBaseline.HyperConnectionPackingFollowsExactOperandRoles
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;NemoChonk;Weights;Contract;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HyperConnectionPackingContract)
 add_executable(v2_test_prompt_embedding_staging unit/execution/Test__PromptEmbeddingStaging.cpp)
 target_include_directories(v2_test_prompt_embedding_staging PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(v2_test_prompt_embedding_staging PRIVATE GTest::gtest GTest::gtest_main)
@@ -48808,3 +48821,37 @@ add_test(NAME V2_Unit_NativePartitionPlanLinkAuthorityControls
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_native_partition_plan_link_authority.py")
 set_tests_properties(V2_Unit_NativePartitionPlanLinkAuthorityControls PROPERTIES
     LABELS "V2;Unit;DeviceFree;CPU;Build;CMake;Regression" TIMEOUT 30)
+
+# NemoChonk persistent cooperative megakernel replay + 0-ULP MTP verifier + captured graph tests
+add_executable(v2_integration_nemochonk_megakernel_replay
+    integration/nemochonk/Test__NemoChonk_Megakernel_Replay.cpp
+)
+target_link_libraries(v2_integration_nemochonk_megakernel_replay
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+if(HAVE_CUDA)
+    target_link_libraries(v2_integration_nemochonk_megakernel_replay CUDA::cudart)
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CUDA
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;CUDA;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS TIMEOUT 60
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CUDA)
+elseif(HAVE_ROCM)
+    target_link_libraries(v2_integration_nemochonk_megakernel_replay hip::host)
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;ROCm;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS TIMEOUT 60
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_ROCm)
+else()
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CPU
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;CPU;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CPU)
+endif()
