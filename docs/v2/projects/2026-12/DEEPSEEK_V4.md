@@ -202,6 +202,14 @@ The embedded CSA scorer has no independent handle. With embedding and final publ
 therefore require 88 mutable handles, or 131 with one mapped slot transfer per layer. These counts
 price DeepSeek-specific work definitions, not the total graph or measured kernel visits.
 See [the prefill reader layouts](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits).
+The TP output owner lends its Wo operands and raw-ring publication to the pre-sum. It has no
+independent work handle. `V2_Integration_CUDA_DeepSeekV4ScratchCaptureIdentityReplay` checks
+that relocating its split bank changes capture identity and retirement invalidates the cut.
+
+For setup diagnostics only, enable `LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1` with PerfStats
+`gpu_graph_inventory`. The cache reports `prefill:<bucket>/…` after native work-handle validation.
+CUDA inventory includes every registered conditional branch and one copy of each loop body.
+Neither an untaken branch nor a disabled work definition counts as evidence of execution.
 
 For ordinary **fixed-row CUDA TP decode**, graph construction chooses one cooperative program up to
 that sum. `decodeAttentionLayout` rejects incomplete group or score banks before choosing either

@@ -127,6 +127,24 @@ TEST_F(Test__CUDAGraphCapture, FollowerCadenceUsesOriginalSourcesInNativeWhile)
         ASSERT_TRUE(follower->instantiate());
         EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*follower).graph(), nullptr)
             << "A lowered native conditional owner does not export a cloneable definition";
+
+        // The maintenance selector and live work are both inside IF inside
+        // WHILE. Compare with the real source, not a hard-coded kernel name
+        // or a count of the parent's control nodes. Neither has executed yet.
+        std::vector<GPUGraphKernelNodeInfo> source_nodes, parent_nodes;
+        std::string error;
+        ASSERT_TRUE(maintenance->inspectKernelNodes(source_nodes, &error)) << error;
+        ASSERT_EQ(source_nodes.size(), 2u);
+        ASSERT_TRUE(follower->inspectKernelNodes(parent_nodes, &error)) << error;
+        for (const auto &source : source_nodes)
+        {
+            ASSERT_TRUE(source.valid());
+            EXPECT_EQ(std::count_if(parent_nodes.begin(), parent_nodes.end(), [&](const auto &node) {
+                const auto outer = node.graph_path.find("/body[0]");
+                return node.valid() && node.function_identity == source.function_identity &&
+                    outer != std::string::npos && node.graph_path.find("/body[0]", outer + 1) != std::string::npos;
+            }), 1) << source.name;
+        }
         for (const auto [due, live] : {std::pair{1u, 7u}, {1u, 0u}, {1u, 3u}, {0u, 7u}, {1u, 7u}, {1u, 0u}})
         {
             std::array<uint32_t, 9> observed{1u, 0u, due, 0u, 0u, 0u, live, 0u, 99u};

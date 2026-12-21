@@ -1421,8 +1421,10 @@ namespace llaminar2
          * CUDA represents a captured stage hierarchy with child-graph nodes. A
          * shallow walk would therefore undercount the production workload and
          * hide precisely the small launches needed for fusion analysis. This
-         * routine follows every child and records launch metadata without
+         * routine follows every child and registered conditional body without
          * instantiating, replaying, synchronizing, or reading device memory.
+         * Unlike the compute budget, inventory includes all alternative branches
+         * and describes a WHILE body once regardless of iteration count.
          *
          * @param graph Current graph in the recursive traversal.
          * @param graph_path Stable diagnostic path rooted at `root`.
@@ -1636,6 +1638,33 @@ namespace llaminar2
                     continue;
                 }
 
+#if CUDART_VERSION >= 12030
+                if (type == CU_GRAPH_NODE_TYPE_CONDITIONAL)
+                {
+                    // CUDA exposes body handles only at node creation. Reuse the
+                    // owner's budget registry, including for non-cloneable parents.
+                    std::vector<cudaGraph_t> bodies;
+                    const auto node = reinterpret_cast<cudaGraphNode_t>(nodes[node_index]);
+                    if (CUDAComputeNodeBudgetAPI::conditionalGraphs(node, bodies) != cudaSuccess || bodies.empty())
+                    {
+                        error = "missing CUDA conditional body inventory at " + node_path;
+                        return false;
+                    }
+                    for (size_t i = 0; i < bodies.size(); ++i)
+                    {
+                        const auto path = node_path + "/body[" + std::to_string(i) + "]";
+                        if (!bodies[i])
+                        {
+                            error = "null CUDA conditional body at " + path;
+                            return false;
+                        }
+                        if (!inspectCudaKernelNodesRecursive(reinterpret_cast<CUgraph>(bodies[i]),
+                                path, nesting_depth + 1, kernel_nodes, error))
+                            return false;
+                    }
+                    continue;
+                }
+#endif
                 if (type == CU_GRAPH_NODE_TYPE_GRAPH)
                 {
                     CUgraph child_graph = nullptr;
