@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
+#include "CUDADeepSeekV4CountedPreAttention.h"
 #include "backends/DeviceId.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
@@ -34,13 +34,24 @@ namespace llaminar2::deepseek4::cuda
             JoinedDecoded, ///< FP32 query heads, original K16 recurrence and FP32 partial before the terminal sum.
             JoinedExactWindow, ///< FP32 residual trunk with the original BF16 projection wave.
             JoinedExactDecoded, ///< Same trunk with exhaustive or exact MXFP4-selected K16 attention.
+            JoinedTerminalWindow, ///< Grouped residual with window attention and an FP32 partial.
+            JoinedInteriorDecoded, ///< Grouped K16 attention with an interior packed BF16 partial.
         };
+        /** @brief Striping requires a rank-major ID reader on every participant.
+         * On ragged whole-group partitions, a local 32-head shard alone is
+         * insufficient: another rank may have only the unstriped K16 reader.
+         */
+        [[nodiscard]] static constexpr bool allReadStripedIDs(int heads, int groups, int degree) noexcept
+        {
+            return degree > 0 && groups >= degree && groups % degree == 0 &&
+                heads > 0 && heads % degree == 0 && heads / degree == 32;
+        }
         /** @return True only for an explicit equal-prefix collective in the pre-sum grid. */
         [[nodiscard]] bool exchangesShortlist() const noexcept;
         /** @return Whether the entire local counted prefix and projection share one work handle. */
         [[nodiscard]] bool joinsIngress() const noexcept;
-        /** @return The arithmetic of the absorbed ingress, absent for separate launch owners. */
-        [[nodiscard]] std::optional<CountedRoutedArithmetic> joinedIngress() const noexcept;
+        /** @return The residual and sum contract, absent for separate launch owners. */
+        [[nodiscard]] std::optional<pre_attention::Ingress> joinedIngress() const noexcept;
         /** @return Whether sparse readers retire inside the original local Wo producer. */
         [[nodiscard]] bool fusesProjection() const noexcept;
         /** @return Main query storage selected by the admitted sparse contraction. */

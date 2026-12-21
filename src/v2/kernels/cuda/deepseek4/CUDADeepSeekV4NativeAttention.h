@@ -12,6 +12,7 @@
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "collective/PeerPushPrefix.h"
+#include "CUDADeepSeekV4CountedPreAttention.h"
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -58,7 +59,7 @@ namespace llaminar2::deepseek4::cuda
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Same immutable recipe as ingress.
         IndexQueryImage queryImage = IndexQueryImage::FloatHeads; ///< Typed index operand at the graph edge.
         SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
-        std::optional<CountedRoutedArithmetic> joinedIngress; ///< Original dense roster owns the trunk and query policy together.
+        std::optional<pre_attention::Ingress> joinedIngress; ///< Original dense roster owns the trunk and partial precision.
         std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
     };
 

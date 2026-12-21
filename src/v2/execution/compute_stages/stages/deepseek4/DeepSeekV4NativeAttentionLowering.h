@@ -35,20 +35,24 @@ namespace llaminar2::deepseek4
      * The first embedded peer exchange commits it to one device timeline before
      * contraction. Never replace a ticket authority or follower declared by the
      * routed service, or request a policy override from the common lowerer.
+     * @return The surviving node that retires the last sparse query read.
      */
-    inline void contractNativeAttention(ComputeGraph &graph, LocalMegakernelRegionSpec spec)
+    inline GraphNodeRef contractNativeAttention(ComputeGraph &graph, LocalMegakernelRegionSpec spec)
     {
         if (spec.replacement && spec.replacement->isParticipantLocalCapturedTransfer() &&
             graph.nativeCaptureEnvelope() == GraphNativeCaptureEnvelope::Ordinary)
             graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::DeviceOwnedTimelineTransaction);
-        (void)lowerLocalMegakernelRegion(graph, std::move(spec));
+        return lowerLocalMegakernelRegion(graph, std::move(spec));
     }
 
     /** @brief Quote the original dense TP sparse bank without inventing a live owner. */
     void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, GraphNodeRef sparse);
 
-    /** @brief Replace the original local attention region after authenticating the phase's device authority and exact edges. */
     struct AttentionProjectionFrontier;
-    void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &rows, const NativeAttentionRegion &region,
+    /** @brief Authenticate and replace the local attention region.
+     * @return The exact query retirement frontier. A joined projection removes
+     * both the sparse and raw nodes, so neither can authorize a later borrow.
+     */
+    [[nodiscard]] GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &rows, const NativeAttentionRegion &region,
         const AttentionProjectionFrontier *fusedWo = nullptr, GraphNodeRef ingress = {});
 }

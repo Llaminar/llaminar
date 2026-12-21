@@ -50,6 +50,28 @@ TEST_F(DeepSeekV4CUDAKernels, CountedWindowReplay)
     replayGroupedPost(GroupedReplay::JoinedWindow);
 }
 
+/** @test The grouped terminal keeps the separate projection's FP32 sum. */
+TEST_F(DeepSeekV4CUDAKernels, CountedTerminalWindowReplay)
+{
+    replayGroupedPost(GroupedReplay::TerminalWindow);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedTerminalHCAReplay)
+{
+    replayGroupedPost(GroupedReplay::TerminalHCA);
+}
+
+/** @test Unequal whole-group shards use K16, not the 32-head transposed query reader. */
+TEST_F(DeepSeekV4CUDAKernels, CountedInteriorHCAReplay)
+{
+    replayGroupedPost(GroupedReplay::InteriorHCA);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedInteriorCSAReplay)
+{
+    replayGroupedPost(GroupedReplay::InteriorCSA);
+}
+
 /** @test FP32-trunk pre-sums paired with the mapped unweighted route-slot producer. */
 TEST_F(DeepSeekV4CUDAKernels, CountedExactWindowReplay)
 {
@@ -271,6 +293,26 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
     }
     if (scenario != GroupedReplay::Mixer)
     {
+        if (!mapped)
+        {
+            // Production grouped HC consumes and updates the same pitched trunk.
+            // The independent reduction fixture is dense, with no row padding.
+            binding.bf16Trunk = true;
+            binding.terminalTrunk = groupedTerminal(scenario);
+            binding.bf16AttentionBlock = !binding.terminalTrunk;
+            std::get<backend::ReducedAttentionHCBinding>(binding.attention).trunk.trunk = trunk.data;
+            if (binding.bf16AttentionBlock)
+            {
+                std::vector<float> packed(input.size() / 2);
+                for (std::size_t i = 0; i < packed.size(); ++i)
+                {
+                    const auto lo = std::bit_cast<std::uint32_t>(input[2*i]) >> 16;
+                    const auto hi = std::bit_cast<std::uint32_t>(input[2*i+1]) & 0xffff0000u;
+                    packed[i] = std::bit_cast<float>(lo | hi);
+                }
+                ASSERT_NO_FATAL_FAILURE(uploadInput(reduced, packed));
+            }
+        }
         if (!peer_) ll::initializeCUDAHardwareMetadata();
         std::vector<int> routes(slots);
         for (int i = 0; i < slots; ++i) routes[i] = i % experts;
@@ -278,7 +320,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
             device, binding, span(rounded), generation,
             ll::NativeCoResidencyReservation::reserveProcessors(participant ? hardware.multiProcessorCount - 16u : 1u));
-        replayCountedPreSum(scenario, joinedPost, binding.rows, live, ordinal, generation);
+        replayCountedPreSum(scenario, trunk, joinedPost, binding.rows, live, ordinal, generation);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold

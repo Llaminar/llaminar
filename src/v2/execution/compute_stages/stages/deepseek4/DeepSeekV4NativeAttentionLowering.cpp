@@ -652,7 +652,7 @@ void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, Grap
 }
 
 /** @copydoc llaminar2::deepseek4::lowerNativeAttention */
-void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region,
+GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region,
     const AttentionProjectionFrontier *fusedWo, GraphNodeRef ingress)
 {
     auto rows = AttentionAuthority::from(original);
@@ -771,10 +771,13 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
         graph.addDependency(region.sparse.name(),name);
     }
     if (members.size() == 1u)
+    {
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));
-    else
-        contractNativeAttention(graph, {.members = std::move(members),
-            .terminal = fusedWo ? fusedWo->projection : rows.publishesRaw() ? region.raw : region.sparse, .replacement = std::move(replacement)});
+        return region.sparse;
+    }
+    return contractNativeAttention(graph, {.members = std::move(members),
+        .terminal = fusedWo ? fusedWo->projection : rows.publishesRaw() ? region.raw : region.sparse,
+        .replacement = std::move(replacement)});
 }
 }
 #endif

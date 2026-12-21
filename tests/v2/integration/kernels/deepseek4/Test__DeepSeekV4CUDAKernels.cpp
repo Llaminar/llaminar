@@ -135,13 +135,20 @@ protected:
         std::barrier<> &ready;
     };
     const PeerReplay *peer_ = nullptr;
-    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, ExactWindow, ExactHCA, ExactCSA };
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
+        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA };
+    static constexpr bool groupedTerminal(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::TerminalWindow ||
+            scenario == GroupedReplay::TerminalHCA;
+    }
     static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
     {
         return scenario == GroupedReplay::ExactWindow || scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
     }
     void replayGroupedPost(GroupedReplay scenario, int capacity = 256);
-    void replayCountedPreSum(GroupedReplay scenario, const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+    void replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
 #endif
     enum class PackedPostReplay { Arithmetic, JoinedGrid };

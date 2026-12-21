@@ -384,7 +384,7 @@ struct NativeAttentionProgram::Impl
     NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
     int admittedContext = 0;
     unsigned liveOutputBlocks = 0;
-    std::optional<CountedRoutedArithmetic> joined; ///< Dense roster and ingress map family, sealed before capture.
+    std::optional<pre_attention::Ingress> joined; ///< Residual and sum contract, sealed before capture.
     std::optional<PeerPushPrefixBinding> exchange; ///< Original participant-local endpoint, never a new communicator.
 };
 
@@ -498,15 +498,17 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
     p.joined = b.joinedIngress;
-    const bool exact = p.joined == CountedRoutedArithmetic::ExactQ8;
+    const bool exact = p.joined == pre_attention::Ingress::Exact;
+    const bool packedSum = p.joined == pre_attention::Ingress::GroupedInterior;
+    const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     const bool decoded = !transposed && b.fusedWo && predecode && a.format.headDim == 512 &&
         a.format.ropeDim == 64 && a.rope.ropeDim == 64;
-    const bool joinedHCA = a.access == CompressedAccess::All && a.ratio == 128 && (exact ? decoded : transposed);
+    const bool joinedHCA = a.access == CompressedAccess::All && a.ratio == 128 && (decoded || transposed);
     const bool joinedCSA = p.joined && a.access == CompressedAccess::Selected && a.ratio == 4 &&
         (exact ? decoded && b.queryImage == IndexQueryImage::FloatHeads && b.indexerArithmetic == IndexerArithmetic::Exact :
             (transposed || decoded) && b.queryImage == IndexQueryImage::SwizzledE4M3 &&
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
-    if ((transposed && a.access == CompressedAccess::All && !p.joined) ||
+    if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
         (p.joined && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
             a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
@@ -519,7 +521,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     if (const auto &f = b.fusedWo)
     {
         const auto &out = f->projection;
-        if (((exact || (joinedCSA && decoded)) && out.bf16Sum) ||
+        if ((p.joined && out.bf16Sum != packedSum) ||
             out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
             out.raw.ring != raw.ring || out.raw.kv != raw.kv || out.raw.window != raw.window ||
             out.stripe.input != a.output || f->stripeActivation != reinterpret_cast<std::uint16_t *>(a.output) ||
@@ -560,7 +562,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 if (transposed) p.rows.groups = 1u; // One CTA owns all heads of a live query.
                 if (p.joined)
                 {
-                    entry = pre_attention::prepareJoined(a.access, b.sparseImage, *p.joined);
+                    entry = pre_attention::prepareJoined(a.access, b.sparseImage, family);
                     shared = pre_attention::kDynamicBytes;
                 }
                 else
@@ -594,7 +596,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
-            const auto *entry = p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, *p.joined)
+            const auto *entry = p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, family)
                                          : split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window);
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
                 p.joined ? pre_attention::kDynamicBytes : split_output::kFusedWoDynamicShared,

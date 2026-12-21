@@ -172,14 +172,15 @@ struct DenseTPPrefillGridControl::Impl
     CountedRoutedArithmetic family;
     IndexQueryImage image;
 
-    static constexpr bool joinedIndex(WoCut cut) noexcept
-    { return cut == WoCut::JoinedIndexed || cut == WoCut::JoinedStriped || cut == WoCut::JoinedDecoded; }
+    static constexpr bool joinedWindow(WoCut cut) noexcept
+    { return cut == WoCut::JoinedWindow || cut == WoCut::JoinedTerminalWindow || cut == WoCut::JoinedExactWindow; }
 
     /** @return Whether a single cooperative body owns ingress through Wo. */
     static constexpr bool joined(WoCut cut, bool indexed) noexcept
     {
-        if (cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedExactWindow) return true;
-        return indexed ? joinedIndex(cut) : (cut == WoCut::FusedTransposed || cut == WoCut::JoinedWindow);
+        return joinedWindow(cut) || cut == WoCut::JoinedExactDecoded || cut == WoCut::JoinedDecoded ||
+            cut == WoCut::JoinedInteriorDecoded || cut == WoCut::JoinedIndexed || cut == WoCut::JoinedStriped ||
+            (!indexed && cut == WoCut::FusedTransposed);
     }
 
     /** @brief The two retained programs must meet at one physical query slot. */
@@ -217,8 +218,9 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
     impl_->family = family;
     const bool exact = wo == WoCut::JoinedExactWindow || wo == WoCut::JoinedExactDecoded;
-    if (((wo == WoCut::JoinedWindow || wo == WoCut::JoinedExactWindow) && selected) ||
-        (Impl::joinedIndex(wo) && (!selected || image != IndexQueryImage::SwizzledE4M3)) ||
+    if ((Impl::joinedWindow(wo) && selected) ||
+        ((wo == WoCut::JoinedIndexed || wo == WoCut::JoinedStriped) && !selected) ||
+        (joinsIngress() && selected && !exact && image != IndexQueryImage::SwizzledE4M3) ||
         ((wo == WoCut::FusedTransposed || joinsIngress()) &&
             family != (exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16)))
         throw std::invalid_argument("DeepSeek-V4 sparse reader requires its original trunk, query and shortlist policy");
@@ -229,8 +231,14 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
 bool DenseTPPrefillGridControl::joinsIngress() const noexcept
 { return Impl::joined(impl_->wo, impl_->selected); }
 
-std::optional<CountedRoutedArithmetic> DenseTPPrefillGridControl::joinedIngress() const noexcept
-{ return joinsIngress() ? std::optional{impl_->family} : std::nullopt; }
+std::optional<pre_attention::Ingress> DenseTPPrefillGridControl::joinedIngress() const noexcept
+{
+    using Contract = pre_attention::Ingress;
+    if (!joinsIngress()) return std::nullopt;
+    if (impl_->family == CountedRoutedArithmetic::ExactQ8) return Contract::Exact;
+    return impl_->wo == WoCut::JoinedDecoded || impl_->wo == WoCut::JoinedTerminalWindow
+        ? Contract::GroupedTerminal : Contract::GroupedInterior;
+}
 
 bool DenseTPPrefillGridControl::fusesProjection() const noexcept
 { return impl_->wo != WoCut::ProjectionNode; }
@@ -300,6 +308,13 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
     // The local program publishes either a folded FFN bank or raw cohort
     // slots. A mapped CPU return is a separate graph edge, not a local fold.
     const auto &a = p.impl_->program.args.compute;
+    if (const auto joined = joinedIngress())
+    {
+        using Contract = pre_attention::Ingress;
+        if (a.prefix.attentionBlock16 != (*joined == Contract::GroupedInterior) ||
+            (a.prefix.hcTrunk == post::PrefillHCTrunk::FP32) != (*joined == Contract::Exact))
+            throw std::invalid_argument("DeepSeek-V4 joined post requires matching residual and attention sum formats");
+    }
     const bool mapped = a.ownership.ownership == ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::MappedIntermediateShard;
     if (mapped != (a.scatter.canonical != nullptr) || (mapped && (a.commit.combined || a.commit.routed)))
         throw std::invalid_argument("DeepSeek-V4 grid roster has a conflicting mapped route-slot publisher");
@@ -376,7 +391,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         // Both compressed readers use a decoded pool. The original terminal
         // K16 reader and window retain FP32 query heads, not transposed BF16.
         const bool exact = p.family == CountedRoutedArithmetic::ExactQ8;
-        const bool window = p.wo == WoCut::JoinedWindow || p.wo == WoCut::JoinedExactWindow;
+        const bool window = Impl::joinedWindow(p.wo);
         const bool compact = window ? !s.pool && !a.compressedAttention.pool.pool && !s.ratio &&
             s.access == CompressedAccess::None : s.pool && a.compressedAttention.pool.pool == s.pool &&
             a.compressedAttention.pool.geometry.ratio == s.ratio &&
@@ -393,7 +408,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             a.read.sinkhornIters < 1 || a.normalized.input != a.read.output || a.normalized.reduction != 4096 ||
             (index && (a.indexFinish.heads != index->heads || a.indexFinish.headDim != index->format.headDim)) ||
             a.fusedSparseQuery != (sparseImage() == SparseQueryImage::TransposedBF16) ||
-            ((exact || p.wo == WoCut::JoinedDecoded) && f.arguments.output.bf16Sum) ||
+            f.arguments.output.bf16Sum != p.post->program.args.compute.prefix.attentionBlock16 ||
             a.member != ingress::IngressMember::HopperBF16 || !std::holds_alternative<ingress::HopperIngressMaps>(p.ingress->splitOperands) ||
             a.query.count != (index ? 2u : 1u) || a.stripeDegree || a.stripeRank || a.rawFinish.data != s.chunkKV ||
             !compact || !sameIndexer || f.arguments.resident != admission.maximumGrid() ||

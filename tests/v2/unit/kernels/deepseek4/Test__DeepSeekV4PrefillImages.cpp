@@ -62,6 +62,35 @@ TEST(DeepSeekV4PrefillImages, CompactWoGroupBounds)
     }
 }
 
+/** @test The terminal head borrows Q only after the actual sparse reader
+ * retires. Wo fusion removes both names the head previously searched for. */
+TEST(DeepSeekV4PrefillImages, TerminalQueryRetirement)
+{
+    struct Stage final : IComputeStage
+    {
+        Stage() : IComputeStage(DeviceId::cuda(0)) {}
+        bool execute(IDeviceContext *) override { throw std::logic_error("cold graph only"); }
+        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+    };
+    const auto device = DeviceId::cuda(0);
+    ComputeGraph graph;
+    GraphComposer composer(graph);
+    const auto sparse = composer.add({"sparse", std::make_unique<Stage>(), device});
+    const auto raw = composer.add({"raw", std::make_unique<Stage>(), device, {sparse}});
+    const auto wo = composer.add({"wo", std::make_unique<Stage>(), device, {sparse, raw}});
+    const auto sum = composer.add({"sum", std::make_unique<Stage>(), device, {wo}});
+    const auto trunk = composer.add({"trunk", std::make_unique<Stage>(), device, {sum}});
+    const auto unrelated = composer.add({"unrelated", std::make_unique<Stage>(), device});
+    const auto retired = contractNativeAttention(graph, {{sparse, raw, wo}, wo, std::make_unique<Stage>()});
+    EXPECT_EQ(retired, wo);
+    EXPECT_FALSE(graph.hasPath(sparse.name(), trunk.name()));
+    EXPECT_FALSE(graph.hasPath(raw.name(), trunk.name()));
+    EXPECT_TRUE(graph.hasPath(retired.name(), trunk.name()));
+    EXPECT_FALSE(graph.hasPath(retired.name(), unrelated.name()));
+}
+
 /** @test A single-tier F-shard starts ordinary. Only the peer cut requires a
  * timeline; existing ticket roles and the original projection sum survive. */
 TEST(DeepSeekV4PrefillImages, PeerStripeCaptureEnvelope)
@@ -124,7 +153,7 @@ TEST(DeepSeekV4PrefillImages, DecodedCSAFrontier)
     constexpr auto image = IndexQueryImage::SwizzledE4M3;
     const Grid terminal(device, rows, positions.data(), true, Cut::JoinedDecoded, family, image);
     EXPECT_TRUE(terminal.joinsIngress());
-    EXPECT_EQ(terminal.joinedIngress(), family);
+    EXPECT_EQ(terminal.joinedIngress(), cuda::pre_attention::Ingress::GroupedTerminal);
     EXPECT_TRUE(terminal.fusesProjection());
     EXPECT_FALSE(terminal.exchangesShortlist());
     EXPECT_EQ(terminal.sparseImage(), SparseQueryImage::FloatHeads);
@@ -140,6 +169,48 @@ TEST(DeepSeekV4PrefillImages, DecodedCSAFrontier)
     }
     EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedDecoded, family, image), std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedDecoded, family), std::invalid_argument);
+}
+
+/** @test FP32 query images can feed either sum. Never infer the reduction
+ * precision from the sparse reader, or stripe just one rank of a ragged TP. */
+TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
+{
+    using Grid = cuda::DenseTPPrefillGridControl;
+    using Cut = Grid::WoCut;
+    using Contract = cuda::pre_attention::Ingress;
+    const auto device = DeviceId::cuda(0);
+    int count = 0;
+    std::array<int, 64> positions{};
+    const auto rows = DeviceRowRange::deviceCounted(64, &count);
+    constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
+    for (int ratio : {0, 4, 128})
+    {
+        const auto image = ratio == 4 ? IndexQueryImage::SwizzledE4M3 : IndexQueryImage::FloatHeads;
+        const Grid end(device, rows, positions.data(), ratio == 4,
+            ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow, grouped, image);
+        const Grid middle(device, rows, positions.data(), ratio == 4,
+            ratio ? Cut::JoinedInteriorDecoded : Cut::JoinedWindow, grouped, image);
+        EXPECT_EQ(end.joinedIngress(), Contract::GroupedTerminal);
+        EXPECT_EQ(middle.joinedIngress(), Contract::GroupedInterior);
+        for (const auto *grid : {&end, &middle})
+        {
+            EXPECT_TRUE(grid->fusesProjection());
+            EXPECT_FALSE(grid->exchangesShortlist());
+            EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
+            EXPECT_EQ(grid->queryImage(), image);
+        }
+        for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+            EXPECT_NE(end.captureSignature(role), middle.captureSignature(role));
+    }
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedTerminalWindow, grouped,
+        IndexQueryImage::SwizzledE4M3), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedInteriorDecoded, grouped), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedInteriorDecoded,
+        CountedRoutedArithmetic::ExactQ8), std::invalid_argument);
+    EXPECT_TRUE(Grid::allReadStripedIDs(64, 8, 2));
+    EXPECT_FALSE(Grid::allReadStripedIDs(80, 10, 3)); // 32, 24, 24
+    EXPECT_FALSE(Grid::allReadStripedIDs(64, 8, 3));  // 24, 24, 16
+    EXPECT_FALSE(Grid::allReadStripedIDs(64, 8, 0));
 }
 
 /** @test The exact FP32-trunk roster must never accept a grouped head, stripe or controller. */
@@ -160,7 +231,7 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     EXPECT_FALSE(separate.joinedIngress());
     for (const auto *grid : {&window, &hca, &csa})
     {
-        EXPECT_EQ(grid->joinedIngress(), exact);
+        EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Exact);
         EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);

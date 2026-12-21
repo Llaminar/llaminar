@@ -7,7 +7,7 @@
  * contents. Never substitute probe kernels in the graph being checked.
  */
 
-void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
+void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
     llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation)
 {
@@ -16,17 +16,22 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
     namespace wo = backend::split_output;
     using Projection = ll::cuda::FloatingDecodeProjection;
     using Grid = backend::DenseTPPrefillGridControl;
-    constexpr int heads = 32, dim = 512, hidden = 4096, copies = 4, rank = 1024, mix = 24;
-    constexpr int window = 128, groups = 4, stripeK = heads * dim / groups;
-    constexpr int columns = 1024, fullK = groups * columns, indexHeads = 64, indexDim = 128, top = 512;
+    constexpr int dim = 512, hidden = 4096, copies = 4, rank = 1024, mix = 24;
+    constexpr int window = 128, stripeK = 8 * dim;
+    constexpr int columns = 1024, indexHeads = 64, indexDim = 128, top = 512;
+    const int groups = scenario == GroupedReplay::InteriorHCA ? 3 : scenario == GroupedReplay::InteriorCSA ? 2 : 4;
+    const int heads = groups * 8, fullK = groups * columns;
     constexpr PackedKVEntryFormat format{dim, 64};
     const bool exact = usesExactTrunk(scenario);
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
-    const bool terminal = scenario == GroupedReplay::JoinedDecoded;
+    using Contract = backend::pre_attention::Ingress;
+    const bool terminal = groupedTerminal(scenario);
     const bool fp32Sum = exact || terminal;
-    const bool csa = terminal || scenario == GroupedReplay::JoinedCSA || scenario == GroupedReplay::ExactCSA;
-    const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA;
-    const bool transposed = hasPool && !fp32Sum;
+    const bool csa = scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::JoinedCSA ||
+        scenario == GroupedReplay::InteriorCSA || scenario == GroupedReplay::ExactCSA;
+    const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA ||
+        scenario == GroupedReplay::TerminalHCA || scenario == GroupedReplay::InteriorHCA;
+    const bool transposed = hasPool && !fp32Sum && heads == 32;
     const int ratio = csa ? 4 : 128, poolRows = csa ? 768 : 8, wide = csa ? 2 * dim : dim;
     const auto device = ll::DeviceId::cuda(ordinal);
     const auto capacity = static_cast<int>(rows.physicalRows());
@@ -161,8 +166,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
     const auto ingress = backend::PrefillIngressProgram::prepare(device, source, generation, reserve);
     const RawStoreArgs raw{extent, format, window, positions.data, rawKV.data, ring.data};
     const auto cut = std::make_shared<wo::FusedWoOutputCut>(wo::FusedWoOutputCut{
-        {rows, raw, {attention.data, low.data, stripe.data, groups, columns, stripeK},
-            {stripe.data, high.data, partial.data, 1, hidden, fullK}, planes.data, !fp32Sum},
+        {rows, raw, {attention.data, low.data, stripe.data, unsigned(groups), columns, stripeK},
+            {stripe.data, high.data, partial.data, 1, hidden, unsigned(fullK)}, planes.data, !fp32Sum},
         FusedWoAOperandLayout::bind(capacity, heads, dim, groups, stripeK, attention.count * sizeof(float)),
         reinterpret_cast<std::uint16_t *>(attention.data)});
     backend::NativeAttentionBinding binding{.rows = rows,
@@ -172,7 +177,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
             hasPool ? pool.data : nullptr, csa ? selected.data : nullptr, sinks.data, attention.data},
         .raw = raw, .phase = backend::NativeAttentionPhase::CountedTensorParallelPrefill, .fusedWo = cut,
         .sparseImage = transposed ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads,
-        .joinedIngress = family};
+        .joinedIngress = exact ? Contract::Exact : terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
     if (hasPool) binding.decoded = backend::NativeDecodedKVBinding{decoded.data, decodedLayout};
     if (csa)
     {
@@ -188,12 +193,11 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
         bad.exchange = ll::PeerPushPrefixBinding{};
         EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
     }
-    if (fp32Sum)
     {
-        auto packed = std::make_shared<wo::FusedWoOutputCut>(*cut);
-        packed->projection.bf16Sum = true;
+        auto wrongSum = std::make_shared<wo::FusedWoOutputCut>(*cut);
+        wrongSum->projection.bf16Sum = fp32Sum;
         auto bad = binding;
-        bad.fusedWo = packed;
+        bad.fusedWo = wrongSum;
         EXPECT_THROW((void)backend::NativeAttentionProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
     }
     auto original = binding; // Each oracle scores every row, never consuming the peer image.
@@ -221,7 +225,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
     Grid grid(device, rows, positions.data, csa,
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
-        terminal ? Grid::WoCut::JoinedDecoded :
+        terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
+        hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
         peer_ ? Grid::WoCut::JoinedStriped : csa ? Grid::WoCut::JoinedIndexed :
         transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::JoinedWindow,
         family, binding.queryImage);
@@ -235,7 +240,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
     EXPECT_THROW(native.record(stream_, generation), std::logic_error);
     ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal);
     std::optional<Grid> oracle;
-    const bool fullReference = csa || exact;
+    const bool fullReference = csa || fp32Sum || (hasPool && !transposed);
     if (fullReference)
     {
         // Independent CSA reference: query-major 16-row IMMA or 8-row FP8,
@@ -244,7 +249,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
         if (fp32Sum) original.fusedWo.reset();
         const auto split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
         oracle.emplace(device, rows, positions.data, csa,
-            fp32Sum ? Grid::WoCut::ProjectionNode : Grid::WoCut::FusedTransposed,
+            fp32Sum ? Grid::WoCut::ProjectionNode : transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::FusedSparse,
             family, binding.queryImage);
         if (fp32Sum)
         {
@@ -317,6 +322,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
         };
         append(partial); append(ring); append(pool); append(carry); append(carryScores);
         append(factors); append(comb); append(trunk);
+        if (fullReference && !exact) append(postTrunk);
         if (csa) { append(ixPool); append(ixCarry); append(ixCarryScores); }
         // Check every residual slab word, including scores that did not win
         // and untouched cells after a smaller pass reuses the same storage.
@@ -356,6 +362,9 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario,
             stage(positions, pos);
             stage(live, std::vector<int>{int(count)});
             stage(trunk, trunkInput);
+            // Reset the independent in-place HC input before each launch. In
+            // particular, a terminal FP32 result is not another BF16 input.
+            if (!exact) CUDA_OK(cudaMemsetAsync(postTrunk.data, 0, postTrunk.count * sizeof(float), stream_));
             if (!pass)
             {
                 ASSERT_TRUE(separate.launch());

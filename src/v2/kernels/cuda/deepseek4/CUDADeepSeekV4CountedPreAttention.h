@@ -8,6 +8,12 @@
 
 namespace llaminar2::deepseek4::cuda::pre_attention
 {
+    /** @brief The residual and Wo partial have distinct physical lifetimes.
+     * A grouped terminal still reads a compact residual, but returns an FP32
+     * partial. Neither shortlist presence nor query layout identifies that edge.
+     */
+    enum class Ingress : std::uint8_t { Exact, GroupedInterior, GroupedTerminal };
+
     // Retired ingress, sparse and output rings overlap. Reserve the largest, not their sum.
     inline constexpr unsigned kDynamicBytes = 110u * 1024u;
 

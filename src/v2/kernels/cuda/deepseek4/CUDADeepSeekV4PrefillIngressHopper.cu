@@ -206,7 +206,8 @@ namespace
      * before sparse decoding borrows the ingress slab. All map operands remain references
      * to grid-constant storage for the whole TMA lifetime.
      */
-    template<CompressedAccess Access, CountedRoutedArithmetic Family>
+    template<CompressedAccess Access, CountedRoutedArithmetic Family,
+        SparseQueryImage Image = SparseQueryImage::FloatHeads>
     __global__ __launch_bounds__(256, 2) void countedUnindexedPreAttention(
         const __grid_constant__ ingress::PrefillIngressArgs a,
         const __grid_constant__ ingress::HopperIngressMaps maps,
@@ -225,8 +226,11 @@ namespace
             ingress::IngressRegion::JoinedUnindexed>(
             a, f.resident, maps, storage);
         cooperative_groups::this_grid().sync();
+        // A packed residual does not imply a transposed query. Exhaustive
+        // terminal and narrow shards consume the original decoded K16 image.
+        static_assert(Image == SparseQueryImage::FloatHeads || (packed && Access == CompressedAccess::All));
         constexpr auto reader = Access == CompressedAccess::None ? split_output::FusedWoMember::Window :
-            packed ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
+            Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
     }
     namespace wire = ::llaminar2::cuda::peer_push_row_sharded;
@@ -324,7 +328,14 @@ const void *prepareJoined(CompressedAccess access, SparseQueryImage image, Count
         if (family != grouped) throw std::invalid_argument("DeepSeek-V4 exact pre-sum requires the original FP32 query reader");
         switch (access)
         {
-        case CompressedAccess::All: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped>);
+        case CompressedAccess::All:
+            if (image == SparseQueryImage::TransposedBF16)
+                return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped, SparseQueryImage::TransposedBF16>);
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
+            if (image == SparseQueryImage::FloatHeads)
+                return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped>);
+#endif
+            throw std::invalid_argument("DeepSeek-V4 joined HCA requires a compiled sparse query reader");
         case CompressedAccess::None: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
         case CompressedAccess::Selected:
             if (image == SparseQueryImage::TransposedBF16)
