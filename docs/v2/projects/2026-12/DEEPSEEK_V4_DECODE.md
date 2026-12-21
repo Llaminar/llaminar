@@ -74,7 +74,7 @@ matched in 72 paired comparisons; 6,448 decode forwards per device across both a
 
 Per server subtract median two-ID decode time (requests 12 and 15) from median
 130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
-Report medians across four servers per arm. No profiling or device timestamps.
+Medians over four services per arm. PerfStats enabled: [diagnostic only](DEEPSEEK_V4_BENCHMARK.md).
 
 | Metric | Window191 | Stripe227 |
 |---|---:|---:|

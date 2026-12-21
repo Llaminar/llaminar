@@ -4,7 +4,7 @@ Two H100 NVLs, local TP2, `UD-Q8_K_XL`, text only, 1,048,576 positions, no MTP.
 For each phase divide useful resource time by exclusive Release wall time. Neither
 reaches 90%. See [sustained rates](#the-same-resources-held-for-1530-s) and
 [Peer236 trials and gaps](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
-The table below uses burst rates.
+Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSEEK_V4_BENCHMARK.md).
 
 | Phase | Useful time | 90% requires | Stripe227 | Fraction |
 |---|---:|---:|---:|---:|

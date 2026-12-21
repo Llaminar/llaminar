@@ -347,6 +347,11 @@ image + answer + next-question extension diverged cold-versus-cached at the tent
 
 ### TP2 candidate comparisons (Dec 21)
 
+**Diagnostic results only.** These services exported PerfStats JSON. The
+[benchmark contract and signoff matrix](DEEPSEEK_V4_BENCHMARK.md) separate clean
+Release timing from execution proof and the 512-token onboarding ladder from the
+original 32K acceptance test. Do not compare clean timings against this table.
+
 **Neither phase reaches 90%.** On the published Peer236 core `80f0f899b3f2c5b1`, the
 mirrored control in the head comparison reached **28.19% prefill and 26.07% decode**
 using the [sustained calibration](DEEPSEEK_V4_ROOFLINE.md#the-same-resources-held-for-1530-s).
