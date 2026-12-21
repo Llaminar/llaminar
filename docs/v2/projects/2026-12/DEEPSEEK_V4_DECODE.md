@@ -88,8 +88,8 @@ Report medians across four servers per arm. No profiling or device timestamps.
 +0.1007 ms/token). All three TTFT medians regressed (0.32–0.70%). These builds
 differ beyond fusion; no cause isolated. Narrative decode 10.692 → 10.799 ms.
 Results `f6fcac78bea4b9c2`, `83117827305c164e`; recount `199b59cf4dba7879`.
-The initial control-only run was discarded: its verifier misclassified unconditional
-KV cache geometry as diagnostic instrumentation. Both blocks started afresh.
+Discarded a control-only run: KV geometry was mistaken for instrumentation.
+[Later TP2 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
 
 Earlier: TC8 → Pairs1601 19.7845 → 10.6425 ms/token; Pairs1601 → Merge186
 10.6422 → 10.6418.

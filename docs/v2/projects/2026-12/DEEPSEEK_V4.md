@@ -345,6 +345,66 @@ image + answer + next-question extension diverged cold-versus-cached at the tent
 
 ## Validation
 
+### TP2 candidate comparisons (Dec 21)
+
+**Neither phase reaches 90%.** On the published Peer236 core `80f0f899b3f2c5b1`, the
+mirrored control in the head comparison reached **28.19% prefill and 26.07% decode**
+using the [sustained calibration](DEEPSEEK_V4_ROOFLINE.md#the-same-resources-held-for-1530-s).
+The useful work and rates are unchanged. Reaching 90% still requires removing **1,374.8 ms**
+from a cold 32K prefill and **7.652 ms** from each ordinary forward (3.19× and 3.45×).
+No candidate below is a new default or a mixed-topology result.
+
+Each row is a separate [exclusive Release comparison](DEEPSEEK_V4_DECODE.md#exclusive-release-timing)
+on both H100 NVLs, at 1M capacity without MTP. Values are arm medians in milliseconds,
+A → B. The first request uses 32,768 uncached tokens and six completion IDs. The decode
+slope is for 128 marginal ordinary forwards after full prefix restore. The last column
+counts B wins in four adjacent pairs, in the same order as the metrics. Compare **within**
+a row: the control was restarted and remeasured, not copied from the preceding trial.
+
+| A → B | Cold prefill | Decode per forward | First non-streaming TTFT | Wins |
+|---|---:|---:|---:|---:|
+| Peer236 → Exchange239 | 2,000.831 → 1,995.944 | 10.76990 → 10.74173 | 2,094.350 → 2,089.118 | 4 / 4 / 4 |
+| Exchange239 → Reuse243 | 1,994.202 → 1,994.782 | 10.74260 → 10.77558 | 2,086.651 → 2,088.629 | 2 / 0 / 2 |
+| Peer236 mirrored → vocabulary-sharded (Head244) | 2,001.910 → 2,002.442 | 10.77211 → 10.56205 | 2,096.807 → 2,184.902 | 3 / 4 / 0 |
+| Reuse243 → HC251 | 1,995.688 → 1,995.518 | 10.77331 → 10.76864 | 2,089.824 → 2,089.359 | 2 / 3 / 2 |
+
+- **Exchange239** (`efb4c00a5286ef95`) rearranged paired Gate/Up values in the
+  prefill tile's shared operand bank for SwiGLU. The cold median fell 0.24%. The small
+  decode difference does not establish a decode mechanism. This is not a comparison
+  with Window191. Recount `572e06dcc5cd7229`.
+- **Reuse243** (`29f140419d4e5b05`) staged paired decode projection inputs once
+  per CTA on top of Exchange239. Fewer logical input loads did not translate to
+  better latency: decode slowed 0.31%, including losses in all four pairs on the
+  separate 255-forward narrative. Reject. Recount `163ed5f79dccbf8b`.
+- **Head244** changed only the terminal-head policy on Peer236. Dropping the extra
+  mirrored weights saved 1,059,061,760 admitted bytes per GPU. Decode improved 1.95%
+  and the narrative improved 1.99%, but first TTFT regressed 4.20%. Reject as tested.
+  Recount `e531369c32ba1748`.
+- **HC251** (`00ac484a2cf95b8a`) reused prefill hyper-connection mixing results
+  from the RMS pass. The 0.17 ms difference is smaller than the variation between
+  pairs (−4.87 to +7.03 ms), with split wins. No demonstrated gain. This trial
+  measures only the increment over Reuse243. Recount `f531269e53cd29fa`.
+
+All 576 requests across 32 services matched prompt and completion IDs. Each GPU
+committed 25,792 ordinary forwards. Separate checks matched all 104 TC8 full-vocabulary
+FP32 rows including reset on each tested image and policy. Each new CUDA image passed
+43 hardware-selected replays; the portable non-Hopper case remains unqualified. A
+compiler-local symbol change interrupted HC251's offline inventory audit. The exact
+post specialization, linked 320,256-byte body (`56ae422b5cdcb137`) and resources
+matched Reuse243. Recounting the original cold and restored runs then reproduced
+both devices' grid totals and graph definitions (`bb883f9fb4cb11da`). These checks
+are not the 1,152-answer evaluation or the #84 byte comparison.
+
+**First-response diagnosis.** The sharded arm built two 183-node decode graphs per GPU
+before readiness and a separate 185-node graph **after readiness, before the first
+response**, in all four services. The mirrored arm built two 182-node graphs before
+readiness and none afterward. First-request decode rose from 67.780 to 154.901 ms;
+median time outside prefill and decode was 26.069 vs 26.367 ms. These are request
+telemetry and capture order, not a direct measurement of capture duration. Recount
+`796b53ac4f2e9190`. A startup capture must keep the full-logit family, account for the
+extra executable, submit no setup inference, and charge startup and shutdown rather
+than claim success by moving time outside the request.
+
 ### Evidence234: mixed execution audit (Dec 21)
 
 Release `ac8773b5e87869b2`, two H100 NVLs and two CPU shards, dynamic 192/64 placement,

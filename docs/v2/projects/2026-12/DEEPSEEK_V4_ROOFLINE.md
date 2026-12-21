@@ -1,12 +1,12 @@
 # DeepSeek-V4 CUDA performance targets — Dec 21
 
 Two H100 NVLs, local TP2, `UD-Q8_K_XL`, text only, 1,048,576 positions, no MTP.
-The [prefill](DEEPSEEK_V4_PREFILL.md) and [ordinary decode](DEEPSEEK_V4_DECODE.md)
-targets are independent. For each phase divide the useful resource time by the matched,
-exclusive Release wall time. Neither phase is at 90%. The tensor and HBM rates behind
-these bounds are burst rates; see [held for 15–30 s](#the-same-resources-held-for-1530-s).
+For each phase divide useful resource time by exclusive Release wall time. Neither
+reaches 90%. See [sustained rates](#the-same-resources-held-for-1530-s) and
+[Peer236 trials and gaps](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
+The table below uses burst rates.
 
-| Phase | Useful time | 90% requires | Last timed: Stripe227 | Fraction |
+| Phase | Useful time | 90% requires | Stripe227 | Fraction |
 |---|---:|---:|---:|---:|
 | Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,000.001 ms | 21.69% |
 | Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.77099 ms/step | 23.00% |
