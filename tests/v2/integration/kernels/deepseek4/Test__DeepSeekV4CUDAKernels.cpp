@@ -153,8 +153,9 @@ protected:
         return usesGeneralIngress(scenario) || scenario == GroupedReplay::ExactWindow ||
             scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
     }
-    void replayGroupedPost(GroupedReplay scenario, int capacity = 256);
-    void replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,
+    enum class WoReplay { Split, NativeDirect, NativeQ8 };
+    void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split);
+    void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
 #endif

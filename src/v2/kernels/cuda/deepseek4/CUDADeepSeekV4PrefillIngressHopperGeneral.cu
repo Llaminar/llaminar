@@ -58,9 +58,10 @@ namespace
     }
 }
 
+static const void *admitGeneralEntry(const void *entry);
+
 const void *prepareGeneralJoined(CompressedAccess access)
 {
-    if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 general pre-sum requires cold admission");
     const auto *entry = [access]() -> const void * {
         switch (access)
         {
@@ -70,6 +71,13 @@ const void *prepareGeneralJoined(CompressedAccess access)
         }
         throw std::invalid_argument("DeepSeek-V4 general pre-sum requires a known key source");
     }();
+    return admitGeneralEntry(entry);
+}
+
+/** @brief Both split and original Wo members require the RDC alignment envelope. */
+static const void *admitGeneralEntry(const void *entry)
+{
+    if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 general pre-sum requires cold admission");
     cudaFuncAttributes attr{};
     auto status = cudaFuncGetAttributes(&attr, entry);
     if (status == cudaSuccess && attr.maxDynamicSharedSizeBytes < int(kGeneralDynamicBytes))
@@ -80,4 +88,5 @@ const void *prepareGeneralJoined(CompressedAccess access)
     return entry;
 }
 }
+#include "CUDADeepSeekV4HopperNativeWo.cuh"
 #endif

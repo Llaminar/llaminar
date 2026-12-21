@@ -527,9 +527,42 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     const Grid portableCSA(device, rows, positions.data(), true, Cut::JoinedOriginal, exact);
     const Grid general(device, rows, positions.data(), false, Cut::JoinedHopperGeneral, exact);
     const Grid generalCSA(device, rows, positions.data(), true, Cut::JoinedHopperGeneral, exact);
+    using Ingress = cuda::pre_attention::Ingress;
+    for (bool selected : {false, true})
+    {
+        const Grid hot(device, rows, positions.data(), selected, Cut::JoinedNativeHot, exact);
+        const Grid mixed(device, rows, positions.data(), selected, Cut::JoinedNativeGeneral, exact);
+        EXPECT_EQ(hot.joinedIngress(), Ingress::HopperNativeHot);
+        EXPECT_EQ(mixed.joinedIngress(), Ingress::HopperNativeGeneral);
+        for (const auto *grid : {&hot, &mixed})
+        {
+            EXPECT_TRUE(grid->usesOriginalWo());
+            EXPECT_TRUE(grid->fusesProjection());
+            EXPECT_FALSE(grid->exchangesShortlist());
+            EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
+            EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
+            EXPECT_EQ(grid->indexerArithmetic(), IndexerArithmetic::Exact);
+        }
+        for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+        {
+            EXPECT_NE(hot.captureSignature(role), mixed.captureSignature(role));
+            for (const auto *grid : {&portable, &portableCSA, &window, &hca, &csa, &general, &generalCSA})
+            {
+                EXPECT_NE(hot.captureSignature(role), grid->captureSignature(role));
+                EXPECT_NE(mixed.captureSignature(role), grid->captureSignature(role));
+            }
+        }
+        for (auto cut : {Cut::JoinedNativeHot, Cut::JoinedNativeGeneral})
+        {
+            EXPECT_THROW(Grid(device, rows, positions.data(), selected, cut, grouped), std::invalid_argument);
+            EXPECT_THROW(Grid(device, rows, positions.data(), selected, cut, exact,
+                IndexQueryImage::SwizzledE4M3), std::invalid_argument);
+        }
+    }
     for (const auto *grid : {&general, &generalCSA})
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::HopperGeneral);
+        EXPECT_FALSE(grid->usesOriginalWo());
         EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
@@ -542,6 +575,7 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     for (const auto *grid : {&portable, &portableCSA})
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Original);
+        EXPECT_TRUE(grid->usesOriginalWo());
         EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);

@@ -39,6 +39,7 @@ namespace llaminar2::deepseek4::cuda
             JoinedInteriorDecoded, ///< Grouped K16 attention with an interior packed BF16 partial.
             JoinedOriginal, ///< Portable original dense waves, compact keys and FP32 Wo partial.
             JoinedHopperGeneral, ///< Device-linked native projection waves, exact selection and split BF16 Wo.
+            JoinedNativeHot, JoinedNativeGeneral, ///< Hopper original Wo, with hot or general ingress respectively.
         };
         /** @brief Striping requires a rank-major ID reader on every participant.
          * On ragged whole-group partitions, a local 32-head shard alone is
@@ -70,6 +71,12 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] bool joinsIngress() const noexcept;
         /** @return The residual and sum contract, absent for separate launch owners. */
         [[nodiscard]] std::optional<pre_attention::Ingress> joinedIngress() const noexcept;
+        /** @return True when the local Wo-A edge retains the original FP32 attention tensor. */
+        [[nodiscard]] bool usesOriginalWo() const noexcept
+        {
+            const auto joined = joinedIngress();
+            return joined && pre_attention::originalWo(*joined);
+        }
         /** @return Whether sparse readers retire inside the original local Wo producer. */
         [[nodiscard]] bool fusesProjection() const noexcept;
         /** @return Main query storage selected by the admitted sparse contraction. */

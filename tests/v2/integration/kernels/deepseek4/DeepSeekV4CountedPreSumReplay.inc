@@ -7,7 +7,7 @@
  * contents. Never substitute probe kernels in the graph being checked.
  */
 
-void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBuffer<float> &postTrunk,
+void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
     llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation)
 {
@@ -24,6 +24,10 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     constexpr PackedKVEntryFormat format{dim, 64};
     const bool exact = usesExactTrunk(scenario);
     const bool general = usesGeneralIngress(scenario);
+    const bool nativeWo = woMode != WoReplay::Split;
+    const bool pipelined = woMode == WoReplay::NativeQ8;
+    ASSERT_TRUE(!nativeWo || exact);
+    SCOPED_TRACE(::testing::Message() << "general=" << general << " nativeWo=" << nativeWo << " q8=" << pipelined);
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
     using Contract = backend::pre_attention::Ingress;
     const bool terminal = groupedTerminal(scenario);
@@ -222,6 +226,68 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         .joinedIngress = general ? Contract::HopperGeneral : exact ? Contract::Exact :
             terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
     if (hasPool) binding.decoded = backend::NativeDecodedKVBinding{decoded.data, decodedLayout};
+    // The oracle and the joined grid consume the very same archive weights.
+    // Keep every IQ owner and physical packet bank live through the last replay.
+    backend::AttentionOutputPartialBinding output{
+        .lowRank = {extent, groups, columns, stripeK, WeightFormat::BF16, low.data, attention.data, stripe.data},
+        .outputWeights = Projection{Projection::Encoding::BF16, high.data, hidden, fullK},
+        .partial = {partial.data, partial.count}, .columns = hidden, .raw = raw};
+    DeviceBuffer<std::uint8_t> lowQ8(pipelined ? low.count / 32u * 34u : 0u);
+    DeviceBuffer<float> lowFloat(nativeWo && !pipelined && !hasPool ? low.count : 0u);
+    DeviceBuffer<float> highFloat(nativeWo && pipelined && csa ? high.count : 0u);
+    DeviceBuffer<std::int8_t> woCodes(nativeWo && hasPool && !csa ? stripe.count : 0u);
+    DeviceBuffer<float> woScales(woCodes.count / 32u);
+    std::unique_ptr<ll::TensorBase> woSource;
+    std::optional<ll::test::GpuPreparedGemm> woWeight;
+    if (!nativeWo) output.splitPlanes = {planes.data, planes.count};
+    else
+    {
+        if (pipelined)
+        {
+            std::vector<std::uint8_t> bytes(lowQ8.count);
+            for (std::size_t offset = 0; offset < bytes.size(); offset += 34)
+            {
+                bytes[offset + 1] = 0x14; // FP16 2^-10, with independent signed digits.
+                for (int j = 2; j < 34; ++j) bytes[offset + j] = static_cast<std::uint8_t>(int(rng() % 33) - 16);
+            }
+            stage(lowQ8, bytes);
+            output.lowRank.format = WeightFormat::Q8_0;
+            output.lowRank.weight = lowQ8.data;
+        }
+        else if (!hasPool)
+        {
+            stage(lowFloat, randomVector(lowFloat.count, 764, 0.015625f));
+            output.lowRank.format = WeightFormat::FP32;
+            output.lowRank.weight = lowFloat.data;
+        }
+        if (hasPool && !csa)
+        {
+            const auto &formatCase = ll::test::quantizedVerifierFormat("IQ3_S");
+            woSource = ll::test::q8_all_formats::source(formatCase, hidden, fullK);
+            woWeight.emplace(ll::test::makeGpuPreparedGemm(woSource.get(), device, "dsv4.native.wo_b"));
+            ll::DeviceNativeQuantisedMatrixDesc desc{};
+            ASSERT_TRUE(woWeight->kernel->inspectPreparedNativeQuantisedMatrixDesc(desc));
+            ASSERT_EQ(desc.codebook_id, formatCase.device_execution_codebook_id);
+            output.outputWeights = ll::cuda::NativeDecodeProjection{desc};
+            output.codes = {woCodes.data, woCodes.count};
+            output.scales = {woScales.data, woScales.count};
+        }
+        else if (csa && pipelined)
+        {
+            stage(highFloat, randomVector(highFloat.count, 765, 0.015625f));
+            output.outputWeights = Projection{Projection::Encoding::FP32, highFloat.data, hidden, fullK};
+        }
+        else if (csa)
+        {
+            std::vector<std::uint16_t> fp16(high.count);
+            for (auto &x : fp16) x = static_cast<std::uint16_t>((rng() & 0x8000u) | 0x2400u);
+            stage(high, fp16);
+            output.outputWeights = Projection{Projection::Encoding::FP16, high.data, hidden, fullK};
+        }
+        binding.fusedWo.reset();
+        binding.originalWo = &output;
+        binding.joinedIngress = general ? Contract::HopperNativeGeneral : Contract::HopperNativeHot;
+    }
     if (csa)
     {
         binding.indexer = IndexerTopKArgs{extent, indexHeads, {indexDim, ix.indexerStorage}, ratio, top, poolRows,
@@ -273,6 +339,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     }
     const auto native = backend::NativeAttentionProgram::prepare(device, binding, generation, reserve);
     Grid grid(device, rows, positions.data, csa,
+        nativeWo ? (general ? Grid::WoCut::JoinedNativeGeneral : Grid::WoCut::JoinedNativeHot) :
         general ? Grid::WoCut::JoinedHopperGeneral :
         exact ? (hasPool ? Grid::WoCut::JoinedExactDecoded : Grid::WoCut::JoinedExactWindow) :
         terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
@@ -297,6 +364,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         // Independent CSA reference: query-major 16-row IMMA or 8-row FP8,
         // never the joined transposed IMMA or two-warpgroup score body.
         original.joinedIngress.reset();
+        original.originalWo = nullptr;
         if (fp32Sum) original.fusedWo.reset();
         const auto split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
         oracle.emplace(device, rows, positions.data, csa,
@@ -304,13 +372,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             family, binding.queryImage);
         if (fp32Sum)
         {
-            // No direct BF16 sparse or Wo-a publication in this reference.
-            // Each original FP32 intermediate is repacked by the split kernel.
-            const backend::AttentionOutputPartialBinding output{
-                .lowRank = {extent, groups, columns, stripeK, WeightFormat::BF16, low.data, attention.data, stripe.data},
-                .outputWeights = Projection{Projection::Encoding::BF16, high.data, hidden, fullK},
-                .partial = {partial.data, partial.count}, .columns = hidden, .raw = raw,
-                .splitPlanes = {planes.data, planes.count}};
+            // Standalone projection reads each original FP32 intermediate.
             const auto projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
                 PrefillWoPlacement::LocalTensorParallel, generation, reserve);
             oracle->bind(projection, stream_, generation);
@@ -381,6 +443,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         };
         append(partial); append(ring); append(pool); append(carry); append(carryScores);
         append(factors); append(comb); append(trunk);
+        if (nativeWo) { append(attention); append(stripe); }
+        if (woCodes.count) { append(woCodes); append(woScales); }
         if (fullReference && !exact) append(postTrunk);
         if (csa) { append(ixPool); append(ixCarry); append(ixCarryScores); }
         // Check every residual slab word, including scores that did not win
@@ -403,11 +467,18 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
             stage(ixPool, std::vector<std::uint8_t>(ixPool.count));
             for (auto *b : {&ixCarry, &ixCarryScores}) stage(*b, std::vector<float>(b->count));
         }
-        unsigned first = csa ? 2044u : 0u, index = 0;
+        // A short HCA replay must cross an actual R128 carry boundary.
+        unsigned first = csa ? 2044u : nativeWo && hasPool ? 124u : 0u, index = 0;
         std::vector<int> previousIDs(selected.count, -7);
-        // A short bucket has no physical M64 suffix. The original FP32
-        // backing's upper half must stay untouched on every joined replay.
-        if (shortBucket && pass) stage(attention, std::vector<float>(attention.count, -29.f));
+        // A short split bucket has no physical M64 suffix. Only this member
+        // leaves the upper half of the FP32 attention backing untouched.
+        if (nativeWo || (shortBucket && pass)) stage(attention, std::vector<float>(attention.count, -29.f));
+        if (nativeWo) stage(stripe, std::vector<float>(stripe.count, -31.f));
+        if (woCodes.count)
+        {
+            stage(woCodes, std::vector<std::int8_t>(woCodes.count, -53));
+            stage(woScales, std::vector<float>(woScales.count, -37.f));
+        }
         const auto counts = shortBucket ? std::vector<unsigned>{physical, 1, 0, physical, 1, physical} :
                             csa ? std::vector<unsigned>{3, 137, 0, 256, 127, 0, 1, 2, 3, 4, 5, 6, 7, 129, 63, 256}
                                 : std::vector<unsigned>{256, 127, 0, 1, 129, 63, 256};
@@ -517,7 +588,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
                     }
                 }
             }
-            if (shortBucket && pass)
+            if (shortBucket && pass && !nativeWo)
             {
                 const auto backing = download(attention);
                 ASSERT_TRUE(std::all_of(backing.begin() + backing.size() / 2, backing.end(),
@@ -549,8 +620,9 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
     ASSERT_TRUE(witness.endCapture());
     DeviceBuffer<unsigned> submitted(12);
     ASSERT_NO_FATAL_FAILURE(backend::test_detail::installPreSumWitness(witness.graph(), submitted.data,
-        general ? "selectJoinedGeneralPrefillLayer" : exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
-        general ? "countedGeneralPreAttention" : csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention",
+        general || nativeWo ? "selectJoinedGeneralPrefillLayer" : exact ? "selectJoinedExactPrefillLayer" : "selectJoinedPrefillLayer",
+        nativeWo ? "countedNativeWoPreAttention" : general ? "countedGeneralPreAttention" :
+            csa ? "countedSelectedPreAttention" : "countedUnindexedPreAttention",
         [exact](std::string_view name) {
             return exact ? (name.contains("nativePrefillPairedSharedPostAttentionKernel") ||
                 name.contains("nativePrefillInlinePostAttentionKernel")) : name.contains("groupedBF16SharedFP8Post");
@@ -568,8 +640,10 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, DeviceBu
         const auto actual = download(submitted);
         // Original HC K16384 packs 64 eight-warp CTAs per row. The
         // HCA/CSA cases retain all 24 FP32 mixer weight rows instead.
-        const auto generalBlocks = std::min(resident / 2, hasPool ? 384u : unsigned(count) * 64u);
-        EXPECT_EQ(actual[0], count ? (general ? generalBlocks : resident) : 0u);
+        // Native window Wo-A has 128 independent output tiles, even for one row.
+        const auto peak = general && !hasPool ? std::max(unsigned(count) * 64u, nativeWo ? 128u : 0u) : 384u;
+        const auto generalBlocks = std::min(resident / 2, peak);
+        EXPECT_EQ(actual[0], count ? (general || nativeWo ? generalBlocks : resident) : 0u);
         EXPECT_EQ(actual[3], count ? 256u : 0u);
         // Six unweighted H4096 slots per row dominate the exact mapped
         // member (96 CTAs/row vs 64 per M32 panel for its shared Down).

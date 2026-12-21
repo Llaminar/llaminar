@@ -291,6 +291,33 @@ struct PairedQueryRing
     }
 };
 
+/** @brief Execute an original non-BF16 projection from its physical input or
+ * a joined K32 packet bank. Both the ingress and Wo-B cuts borrow grid-constant
+ * bank and IQ descriptors: passing the bank by value spills it to the stack
+ * at the separately linked codebook call. */
+template<class Wave>
+__device__ __forceinline__ void projectNative(const Wave &w, const wave::ResidentProjection &p, unsigned rows,
+    Element *storage, const wave::ResidentDenseK32Bank &bank, const wave::bk::BorrowedResidentBK64IQ &iq)
+{
+    if (p.kind == wave::ResidentProjectionEncoding::Packed)
+    {
+        using Geometry = wave::bk::ResidentBK64Geometry;
+        using Scratch = wave::bk::ResidentBK64Scratch;
+        static_assert(sizeof(Scratch) <= kHopperIngressDynamicShared);
+        auto &scratch = *reinterpret_cast<Scratch *>(storage);
+        const auto cols = wave::bk::residentBK64Tiles(p.columns, Geometry::columns);
+        // Rows × columns fits INT_MAX at admission; so does its tile domain.
+        const auto total = wave::bk::residentBK64Tiles(rows, Geometry::rows) * cols;
+        for (auto task = blockIdx.x; task < total; task += gridDim.x)
+            wave::bk::publishResidentBK64Tile(p.packed, bank, rows, task / cols, task % cols, scratch, iq);
+    }
+    else if (p.kind == wave::ResidentProjectionEncoding::F32)
+        projectFloatingQ<wave::fp::NativeWeight::FP32>(p, w.input, rows, w.reduction, storage);
+    else if (p.kind == wave::ResidentProjectionEncoding::F16)
+        projectFloatingQ<wave::fp::NativeWeight::FP16>(p, w.input, rows, w.reduction, storage);
+    else cuda_detail::invalidDeviceState();
+}
+
 /** @brief Reuse one activation plane for BF16; general roles read original floats or consume original K32 packets. */
 template<IngressMember Member, class Wave>
 __device__ __forceinline__ void projectWave(const Wave &w,
@@ -307,28 +334,9 @@ __device__ __forceinline__ void projectWave(const Wave &w,
         const auto &p=w.projections[i];
         if constexpr (Member == IngressMember::HopperGeneral)
         {
-            if (p.kind == wave::ResidentProjectionEncoding::Packed)
+            if (p.kind != wave::ResidentProjectionEncoding::BF16)
             {
-                using Geometry = wave::bk::ResidentBK64Geometry;
-                using Scratch = wave::bk::ResidentBK64Scratch;
-                static_assert(sizeof(Scratch) <= kHopperIngressDynamicShared);
-                auto &scratch = *reinterpret_cast<Scratch *>(storage);
-                const auto cols = wave::bk::residentBK64Tiles(p.columns, Geometry::columns);
-                // The admitted wave bounds rows × columns to INT_MAX, so
-                // this strictly smaller tile domain fits unsigned arithmetic.
-                const auto total = wave::bk::residentBK64Tiles(rows, Geometry::rows) * cols;
-                for (auto task = blockIdx.x; task < total; task += gridDim.x)
-                    wave::bk::publishResidentBK64Tile(p.packed, bank, rows, task / cols, task % cols, scratch, iq);
-                continue;
-            }
-            if (p.kind == wave::ResidentProjectionEncoding::F32)
-            {
-                projectFloatingQ<wave::fp::NativeWeight::FP32>(p, w.input, rows, w.reduction, storage);
-                continue;
-            }
-            if (p.kind == wave::ResidentProjectionEncoding::F16)
-            {
-                projectFloatingQ<wave::fp::NativeWeight::FP16>(p, w.input, rows, w.reduction, storage);
+                projectNative(w, p, rows, storage, bank, iq);
                 continue;
             }
         }

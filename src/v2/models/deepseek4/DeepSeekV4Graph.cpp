@@ -1279,10 +1279,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const bool splitIngress = countedTP && deepseek4::deepSeekV4SplitIngressSelected(
         deepseek4::PrefillQueryArithmetic::CountedDenseTensorParallel,
         cudaHardwareMetadata().at(device.ordinal).sm_major, cudaHardwareMetadata().at(device.ordinal).sm_minor);
-    const bool splitWo = splitIngress &&
+    const bool hopperWo = splitIngress &&
         deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
         (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) &&
-        w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
+        w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor;
+    const bool splitWo = hopperWo &&
         deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
                                       deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
     const auto ingressFormats = [&] {
@@ -1310,10 +1311,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const bool groupedFloat = splitWo && family == deepseek4::CountedRoutedArithmetic::GroupedBF16 &&
             sparse == deepseek4::SparseQueryImage::FloatHeads && hd == 512 && layout.kv.ropeDim == 64 &&
             (!direct || image == deepseek4::IndexQueryImage::SwizzledE4M3);
-        // FP32 residual shards retain BF16 Q-B projections and the original
-        // MXFP4 index pool. They do not consume packed query planes, use a
-        // striped shortlist, or change the precision of the projection sum.
-        const bool exact = splitWo && family == deepseek4::CountedRoutedArithmetic::ExactQ8 &&
+        // FP32 residual shards retain the original Q-B and MXFP4 index
+        // operands. Only a pair of BF16 weights uses the split Wo bank.
+        const bool exact = hopperWo && family == deepseek4::CountedRoutedArithmetic::ExactQ8 &&
             m.hidden() == 4096 && m.hcMult() == 4 && hd == 512 && layout.kv.ropeDim == 64 &&
             (policy.ratio != 4 || (!layout.indexer.fp8() && m.indexerHeads() == 64 &&
                 m.indexerHeadDim() == 128 && m.indexerTopK() == 512));
@@ -1324,8 +1324,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             if (countedTP && !splitIngress) return Cut::JoinedOriginal;
             if (exact)
             {
-                if (deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() != deepseek4::HopperIngressKernel::HotBF16)
-                    return Cut::JoinedHopperGeneral;
+                const bool hot = deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() ==
+                    deepseek4::HopperIngressKernel::HotBF16;
+                if (!splitWo) return hot ? Cut::JoinedNativeHot : Cut::JoinedNativeGeneral;
+                if (!hot) return Cut::JoinedHopperGeneral;
                 return policy.ratio ? Cut::JoinedExactDecoded : Cut::JoinedExactWindow;
             }
             if (groupedFloat)

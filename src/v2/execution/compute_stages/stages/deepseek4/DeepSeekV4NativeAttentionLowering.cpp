@@ -70,7 +70,7 @@ namespace
             phase == cuda::NativeAttentionPhase::CountedTensorParallelPrefill; }
         /** @return Whether the counted pre-sum consumes the native FP32 sparse output rather than a split stripe. */
         bool originalPreSum() const noexcept
-        { return denseGrid && denseGrid->joinedIngress() == cuda::pre_attention::Ingress::Original; }
+        { return denseGrid && denseGrid->usesOriginalWo(); }
         bool publishesRaw() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
             phase == cuda::NativeAttentionPhase::FixedDecodePosition; }
     };

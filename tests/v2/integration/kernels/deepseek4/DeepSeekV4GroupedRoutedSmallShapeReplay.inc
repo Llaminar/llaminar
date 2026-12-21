@@ -109,7 +109,29 @@ TEST_F(DeepSeekV4CUDAKernels, CountedGeneralCSAReplay)
     replayGroupedPost(GroupedReplay::GeneralCSA, 7);
 }
 
-void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity)
+/** @test Exercise both compiled Wo-A readers and both ingress rosters per key source. */
+TEST_F(DeepSeekV4CUDAKernels, CountedNativeWoWindowReplay)
+{
+    for (auto scenario : {GroupedReplay::ExactWindow, GroupedReplay::GeneralWindow})
+        for (auto wo : {WoReplay::NativeDirect, WoReplay::NativeQ8})
+            ASSERT_NO_FATAL_FAILURE(replayGroupedPost(scenario, 7, wo));
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedNativeWoHCAReplay)
+{
+    for (auto scenario : {GroupedReplay::ExactHCA, GroupedReplay::GeneralHCA})
+        for (auto wo : {WoReplay::NativeDirect, WoReplay::NativeQ8})
+            ASSERT_NO_FATAL_FAILURE(replayGroupedPost(scenario, 16, wo));
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedNativeWoCSAReplay)
+{
+    for (auto scenario : {GroupedReplay::ExactCSA, GroupedReplay::GeneralCSA})
+        for (auto wo : {WoReplay::NativeDirect, WoReplay::NativeQ8})
+            ASSERT_NO_FATAL_FAILURE(replayGroupedPost(scenario, 7, wo));
+}
+
+void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity, WoReplay woMode)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -338,7 +360,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
             device, binding, span(rounded), generation,
             ll::NativeCoResidencyReservation::reserveProcessors(participant ? hardware.multiProcessorCount - 16u : 1u));
-        replayCountedPreSum(scenario, trunk, joinedPost, binding.rows, live, ordinal, generation);
+        replayCountedPreSum(scenario, woMode, trunk, joinedPost, binding.rows, live, ordinal, generation);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold

@@ -394,6 +394,7 @@ struct NativeAttentionProgram::Impl
     };
     std::optional<FusedWo> fusedWo;
     std::optional<post_attention::PrefillProjectionTiles> originalWo;
+    post_attention::tiles::BorrowedResidentBK64IQ woIQ{}; ///< Device-link-local view of the prepared Wo-B codebook.
     std::uint64_t generation;
     NativeAttentionPhase phase;
     IndexQueryImage queryImage = IndexQueryImage::FloatHeads;
@@ -516,11 +517,41 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
     p.joined = b.joinedIngress;
     const bool original = p.joined == pre_attention::Ingress::Original;
-    if (original != (b.originalWo != nullptr) || (original && (b.fusedWo || predecode || transposed ||
+    const bool nativeWo = p.joined && pre_attention::hopperNativeWo(*p.joined);
+    if ((original || nativeWo) != (b.originalWo != nullptr) || (b.originalWo && (b.fusedWo || transposed ||
+        (original && predecode) || (nativeWo && ((a.ratio != 0) != predecode)) ||
         b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || b.indexerArithmetic != IndexerArithmetic::Exact ||
         b.queryImage != IndexQueryImage::FloatHeads)))
-        throw std::invalid_argument("DeepSeek-V4 original counted pre-sum requires a portable TP projection and compact keys");
-    const bool general = p.joined == pre_attention::Ingress::HopperGeneral;
+        throw std::invalid_argument("DeepSeek-V4 original counted pre-sum requires a matching TP projection and key image");
+    const void *nativeEntry = nullptr;
+    if (b.originalWo)
+    {
+        const auto &output = *b.originalWo;
+        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->kv != raw.kv ||
+            output.raw->window != raw.window || output.raw->positions != raw.positions ||
+            output.raw->format.headDim != raw.format.headDim || output.raw->format.ropeDim != raw.format.ropeDim ||
+            !output.splitPlanes.empty() || output.lowRank.input != a.output ||
+            std::int64_t(output.lowRank.groups) * output.lowRank.groupWidth != std::int64_t(a.heads) * a.format.headDim)
+            throw std::invalid_argument("DeepSeek-V4 pre-sum lost its raw or attention-to-Wo edge");
+        auto &tiles = p.originalWo.emplace(post_attention::preparePrefillProjectionTiles(device, b.rows, output));
+        if (nativeWo)
+        {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
+            const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+            const auto &full = tiles.output.projections[0];
+            if (hardware.sm_major != 9 || hardware.sm_minor != 0 || (output.lowRank.format == WeightFormat::BF16 &&
+                full.kind == wave::ResidentProjectionEncoding::BF16))
+                throw std::invalid_argument("DeepSeek-V4 native Hopper Wo cannot replace the split BF16 pair");
+            if (tiles.output.packs && nativeCodebookUsesSourceIQGrids(full.packed.weights.codebook_id) &&
+                !prepareNativeIQGridViewCUDA(device.ordinal, p.woIQ.view))
+                throw std::invalid_argument("DeepSeek-V4 native Wo-B lost the owning device's prepared IQ grids");
+            nativeEntry = pre_attention::prepareNativeWoJoined(a.access, *p.joined, tiles.stripeReader);
+#else
+            throw std::invalid_argument("DeepSeek-V4 native Hopper Wo grid is absent from the compiled member");
+#endif
+        }
+    }
+    const bool general = nativeWo || p.joined == pre_attention::Ingress::HopperGeneral;
     const bool exact = general || p.joined == pre_attention::Ingress::Exact;
     // The device-linked projection loop has a single resident CTA, as in
     // standalone general ingress. The hot BF16 images retain their two-CTA gate.
@@ -528,15 +559,16 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     const auto minimumBlocks = general ? 1u : backend::kHopperCountedSparseMinBlocksPerSM;
     const bool packedSum = p.joined == pre_attention::Ingress::GroupedInterior;
     const auto family = exact ? CountedRoutedArithmetic::ExactQ8 : CountedRoutedArithmetic::GroupedBF16;
-    const bool decoded = !transposed && b.fusedWo && predecode && a.format.headDim == 512 &&
+    const bool decoded = !transposed && (b.fusedWo || nativeWo) && predecode && a.format.headDim == 512 &&
         a.format.ropeDim == 64 && a.rope.ropeDim == 64;
     const bool joinedHCA = a.access == CompressedAccess::All && a.ratio == 128 && (decoded || transposed);
     const bool joinedCSA = p.joined && a.access == CompressedAccess::Selected && a.ratio == 4 &&
         (exact ? decoded && b.queryImage == IndexQueryImage::FloatHeads && b.indexerArithmetic == IndexerArithmetic::Exact :
             (transposed || decoded) && b.queryImage == IndexQueryImage::SwizzledE4M3 &&
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
+    const bool nativeWindow = nativeWo && !a.ratio && a.access == CompressedAccess::None;
     if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
-        (p.joined && !original && !joinedHCA && !joinedCSA && (!fusedWindow || a.pool || a.format.headDim != 512 ||
+        (p.joined && !original && !joinedHCA && !joinedCSA && (!(fusedWindow || nativeWindow) || a.pool || a.format.headDim != 512 ||
             a.format.ropeDim != 64 || a.rope.ropeDim != 64)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
     if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
@@ -581,7 +613,12 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
             const void *entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
             auto shared = backend::decodedSparseTilesSharedBytes(a.format.headDim);
-            if (const auto &f = b.fusedWo)
+            if (nativeWo)
+            {
+                entry = nativeEntry;
+                shared = joinedBytes;
+            }
+            else if (const auto &f = b.fusedWo)
             {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
                 // Decoded KV and the split bank can share backing only across
@@ -620,7 +657,13 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         }
         else
 #endif
-        if (fusedWindow)
+        if (nativeWindow)
+        {
+            p.countedSparse.emplace(Native::prepare(device, nativeEntry, backend::kThreads, joinedBytes,
+                generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+            p.rows.windowResident = p.countedSparse->maximumGrid();
+        }
+        else if (fusedWindow)
         {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
@@ -737,18 +780,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 NativeResidentLaunchPolicy::Cooperative, reserve));
         }
     }
-    if (original)
-    {
-        const auto &output = *b.originalWo;
-        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->kv != raw.kv ||
-            output.raw->window != raw.window || output.raw->positions != raw.positions ||
-            output.raw->format.headDim != raw.format.headDim || output.raw->format.ropeDim != raw.format.ropeDim ||
-            !output.splitPlanes.empty() || output.lowRank.input != a.output ||
-            std::int64_t(output.lowRank.groups) * output.lowRank.groupWidth != std::int64_t(a.heads) * a.format.headDim)
-            throw std::invalid_argument("DeepSeek-V4 portable pre-sum lost its raw or attention-to-Wo edge");
-        p.originalWo.emplace(post_attention::preparePrefillProjectionTiles(device, b.rows, output));
-        p.countedSparse.emplace(preparePortablePreSum(device, a, p.indexed, generation, reserve));
-    }
+    if (original) p.countedSparse.emplace(preparePortablePreSum(device, a, p.indexed, generation, reserve));
     if (!prefill)
     {
         const bool rawOwner = b.phase == NativeAttentionPhase::FixedDecodePosition;

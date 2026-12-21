@@ -137,9 +137,9 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 ## Kernel architecture and limits
 
 On eligible Hopper shards a cooperative grid reads the prior FFN publication, runs
-ingress, reuses its 110 KiB shared slab for attention, retires raw KV and runs both
-Wo stages before the original TP sum. Empty chunks submit no compute. Even one row
-has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
+ingress, reuses the shared slab for attention, retires raw KV and runs both
+Wo stages before the TP sum. Empty chunks submit no compute. An FP32 mixer
+has 98,304 `float4` loads even for one row.
 
 - Grouped: windows retain K16/term order. Interior HCA and CSA use transposed BF16
   queries at 32 heads, otherwise FP32 heads and decoded K16, with packed BF16 sums.
@@ -152,16 +152,18 @@ has 98,304 mixer `float4` loads vs 264 × 256 resident threads on H100.
   loop across HC, normalized and query waves. Packed HC sizes its launch from
   live K32 work, not an absent FP32 mixer plane. The device-linked grid retains
   one CTA per SM. `ptxas` warns of WGMMA serialization around external calls.
-  The hot BF16 member retains two CTAs per SM.
+  The hot split BF16 member retains two CTAs per SM.
+- Output220: FP32 residual shards without a BF16 pair keep the FP32 attention
+  image. Separate compiled Wo-A readers for pipelined Q8 and direct tiles keep
+  all 12 pre-sums under 704 KiB each. Wo-B borrows IQ tables by reference;
+  a by-value K32 descriptor used 16 B of stack. One CTA per SM. GPU tests pending.
 
 Portable218: on non-Hopper dense TP, one grid owns HC through the FP32 Wo
 partial. It shares K32 scratch across projections and reads compact keys directly.
 SM80 stages all three Q terms after the key rows; SM86/89/121 keep Q in registers.
-`PortablePreSumReplay` compares the two grids against separate CUDA components
-and checks submitted dimensions. Not run. This does not change H100 arithmetic.
-Release SM80/86/89/90/121: 247/241/241/255/254 registers per thread, no spills,
-≤911,616 B text against a 917,504 B limit. The large code footprint and single
-resident CTA per SM are risks, not evidence of speed.
+`PortablePreSumReplay` checks arithmetic and submitted dimensions (not run).
+SM80/86/89/90/121: 247/241/241/255/254 registers, no spills, ≤911,616 B text
+against a 917,504 B limit. One CTA per SM is a performance risk.
 
 Fold215: peers send live GPU slots. After tickets and participant-ordered reduction,
 the next HC write weights GPU slots, folds with preweighted CPU slots, broadcasts
@@ -210,7 +212,7 @@ that indexer passed 42/47; grouped BF16 alone passed 45/47.
 
 ## Open work
 
-- Join remaining Hopper layouts. Verify mixed weighting, account for the head grid,
+- Join grouped native Wo and remaining geometries. Verify mixed weighting and the head grid,
   count launches and time both phases on both topologies.
 - Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
   See the [mixed example and correctness results](DEEPSEEK_V4.md).
