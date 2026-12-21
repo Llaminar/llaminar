@@ -136,6 +136,17 @@ ranking horizon was 4,096 prefill + 1,024 generated tokens, not a timing trial.
   `80f0f899b3f2c5b1`, plan `0a41ee9951a9d42b`, authored `caabd9b73cef1746`, direct auto
   `feb57471fc0c5b7e`, saved `51dd0585be7c1f87`, comparison `68be2012e6e71081`.
 
+**Execution control for #100.** Rebuilt the #84 revision named in #100 (`2bc28054f`)
+with only the observer's single-process membership check above. The compute sources were unchanged. On the
+same two H100s, both authored TP2 and the **unaltered Peer236 plan file** reproduced
+all 1,292,800 historical FP32 words and their resets. Both matched Peer236's actual
+and prepared rank plans and loaded tiers. The corresponding Peer236 runs still differ
+from #84 in every word. This rules out plan serialization and placement as the cause
+without identifying a single arithmetic change. It does not qualify Peer236 against
+#84 or demonstrate automatic discovery on #84. SHA-256 prefixes: rebuilt core
+`ba20a7758c120307`, plan file `50ab6fc948fd41ab`, authored and applied comparisons
+`feb39f3cfaf3b9fe` and `70de1728066418d8`.
+
 **Historical arithmetic check, not current-build qualification.** Re-read the three short
 [panel](DEEPSEEK_V4_ACCURACY.md) banks and resets at 4,096 rows (descriptor SHA-256 prefix
 `2371b998749c3506`). TC1 and TC2 defaults reproduced #84 exactly. On the same TC2 Release
