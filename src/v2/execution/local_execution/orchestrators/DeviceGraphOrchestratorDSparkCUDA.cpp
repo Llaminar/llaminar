@@ -25,7 +25,8 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     const auto &cold = dspark_cuda_cold_;
     auto *graph = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get());
     const auto model = std::dynamic_pointer_cast<ModelContext>(injected_model_ctx_);
-    const auto *frozen = frozenWeightSet();
+    // A tensor-parallel member keeps its vocabulary shard for ordinary decode and a whole copy beside it.
+    const auto *frozen = cold && cold->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
     const auto &pma = physical_memory_authority_;
     if (!cold || dspark_cuda_program_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
         !mpi_ctx_ || mpi_ctx_->world_size() != 1 || !state_.isInitialized() || state_.batch_size != 1 ||
@@ -37,7 +38,10 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA preparation requires the original cold CUDA continuation");
     const auto admitted = pma->admission();
     const auto *plan = admitted ? admitted->plan().find(cold->participant()) : nullptr;
-    if (!plan || plan->bytes(PhysicalMemoryOwner::AdditionalModelWeights) != cold->weights().retainedBytes() ||
+    // A tensor-parallel member also keeps whole vocabulary tables under the same owner.
+    const auto additional = plan ? plan->bytes(PhysicalMemoryOwner::AdditionalModelWeights) : 0;
+    if (!plan || (cold->members() > 1 ? additional <= cold->weights().retainedBytes()
+                                      : additional != cold->weights().retainedBytes()) ||
         plan->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory has no original paired PMA certificate");
     setBuffers(state_.toModelBuffers());

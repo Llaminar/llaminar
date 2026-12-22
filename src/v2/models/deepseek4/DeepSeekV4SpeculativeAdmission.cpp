@@ -34,6 +34,20 @@ void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &
             plan.retainedRows(), {.proposalSupport = proposals, .targetSupport = support},
             plan.depthPolicy() == SpeculativeDepthPolicy::ConfidenceCost
                 ? DSparkVerificationDepthMode::ConfidenceCost : DSparkVerificationDepthMode::Fixed, members);
+    if (members > 1)
+    {
+        // The drafter reads whole vocabulary tables. The mirrored head is already part of a GPU domain;
+        // the whole embedding is loaded beside it for the drafter.
+        using Set = AdditionalPersistentWeightSet;
+        auto &sets = participant.additional_weight_sets;
+        const auto has = [&](Set set) { return std::ranges::find(sets, set) != sets.end(); };
+        if (!has(Set::ReplicatedDenseDecode))
+        {
+            if (!has(Set::MirroredMTPTerminalHead))
+                throw std::invalid_argument("DeepSeek-V4 speculation requires the mirrored full-vocabulary head on every member");
+            if (!has(Set::MirroredDecodeEmbedding)) sets.push_back(Set::MirroredDecodeEmbedding);
+        }
+    }
     participant.source_tensor_index = target.tensorIndex();
 }
 } // namespace llaminar2::deepseek4

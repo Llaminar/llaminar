@@ -496,15 +496,16 @@ void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::Dee
 {
 #ifdef HAVE_CUDA
     if (!sidecar || cuda_prefill_tape_ || !std::holds_alternative<std::monostate>(cpu_capture_) || !core_.arena() || !core_.arena()->isAllocated() ||
-        !core_.config().deepseek_v4 || !core_.config().default_device.is_cuda() || sidecar->device() != core_.config().default_device || core_.config().tp_ctx ||
-        core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() || core_.config().moe.routed_expert_plan ||
-        core_.config().moe.owner_participant_count > 1 || core_.config().n_layers != core_.config().deepseek_v4->layers() || !core_.modelContext() ||
+        !core_.config().deepseek_v4 || !core_.config().default_device.is_cuda() || sidecar->device() != core_.config().default_device ||
+        (hasDenseAttentionTP() ? !core_.config().tp_ctx || !core_.config().tp_ctx->isLocal()
+                               : core_.config().tp_ctx || core_.config().moe.routed_expert_plan || core_.config().moe.owner_participant_count > 1) ||
+        core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() || core_.config().n_layers != core_.config().deepseek_v4->layers() || !core_.modelContext() ||
         core_.modelContext()->concreteLoader().drafterManifest() != &sidecar->manifest() ||
         core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
         sidecar->manifest().hidden() != core_.config().deepseek_v4->hidden() ||
         core_.config().max_seq_len > sidecar->manifest().contextLimit() ||
         sidecar->manifest().targetLayers().back() >= core_.config().n_layers)
-        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original admitted singleton pair before forward construction");
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original admitted pair before forward construction");
     if (sidecar->manifest().method() == DrafterMethod::LearnedNextN)
     {
         cuda_prefill_tape_ = std::move(sidecar);

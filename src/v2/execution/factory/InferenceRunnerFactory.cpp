@@ -4143,15 +4143,19 @@ namespace llaminar2
              needs_replicated_mtp_sidecar) &&
             graph_config.tp_config)
         {
+            // A DeepSeek-V4 drafter reads the target's whole vocabulary tables on every member.
+            const bool drafter_tables = static_cast<bool>(config.dspark_cuda);
+            if (drafter_tables && !needs_mirrored_mtp_head && !graph_config.dense_tp_decode_replicated)
+                throw std::invalid_argument("DeepSeek-V4 speculation requires the mirrored full-vocabulary head on every member");
             const bool replicated_terminal_lm_head_only =
                 needs_mirrored_mtp_head &&
                 !graph_config.dense_tp_decode_replicated &&
                 !graph_config.dense_tp_decode_mirrored_embedding &&
-                !needs_replicated_mtp_sidecar;
+                !needs_replicated_mtp_sidecar && !drafter_tables;
             const bool replicated_terminal_bindings_only =
                 needs_mirrored_mtp_head &&
                 !graph_config.dense_tp_decode_replicated &&
-                graph_config.dense_tp_decode_mirrored_embedding &&
+                (graph_config.dense_tp_decode_mirrored_embedding || drafter_tables) &&
                 !needs_replicated_mtp_sidecar;
             const FactoryPPStageConfig *decode_pp_config =
                 config.pp_stage_config.has_value()
@@ -4179,7 +4183,7 @@ namespace llaminar2
                         mtpRoutedExpertWeightAuthority(graph_config),
                     .include_replicated_embedding =
                         graph_config.dense_tp_decode_replicated ||
-                        graph_config.dense_tp_decode_mirrored_embedding,
+                        graph_config.dense_tp_decode_mirrored_embedding || drafter_tables,
                     .include_replicated_terminal_head =
                         graph_config.dense_tp_decode_replicated ||
                         needs_mirrored_mtp_head,
