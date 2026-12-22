@@ -46,11 +46,14 @@ public:
      * @param targetRows Largest retained exact verifier alternative, including its initial condition.
      * @param compact Separate immutable draft and target support capacities.
      * @param depth Resolved depth policy; every retained selector is captured with it.
+     * @param members Participants of the target's local tensor-parallel domain; 1 for a whole target.
+     * @details The drafter, the target banks and every decision are complete on each member. Only the
+     * verifier's attention heads follow the shard, and all members of the domain hold equal shares.
      */
     [[nodiscard]] static std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> declare(ModelLoader &loader,
         const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
         int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
-        DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed);
+        DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1);
 
     /** @return Frozen allocator identity, including original MPI rank. */
     [[nodiscard]] auto participant() const noexcept { return participant_; }

@@ -13,6 +13,7 @@
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4NextNCUDAGraph.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
@@ -32,7 +33,7 @@ namespace deepseek4
 {
 std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
-    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth)
+    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth, int members)
 {
     target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
@@ -41,6 +42,12 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     const auto &manifest = *loader.drafterManifest();
     if (contextLimit <= 0 || contextLimit > manifest.contextLimit() || targetRows <= 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA context or retained width exceeds the authenticated pair");
+
+    const auto partition = DeepSeekV4TensorParallelGeometry::partition(DeepSeekV4MemoryGeometry::fromConfig(model), members);
+    const int heads = partition.shard(0).head_count;
+    for (int member = 1; member < members; ++member)
+        if (partition.shard(member).head_count != heads)
+            throw std::invalid_argument("DeepSeek-V4 speculation requires equal attention shards on every tensor-parallel member");
 
     std::vector<GraphArenaStorageEntry> activations;
     const auto append = [&](const auto &inventory) {
@@ -59,7 +66,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     // Exact target verification shares the original target geometry and retained width.
     const DeepSeekV4VerifierWorkspace verifier(
         deepSeekV4ArchiveGeometry(model, contextLimit),
-        DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, model.heads(), model.headDim(),
+        DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
             model.indexerTopK()});
     // The verifier family executes serially on the original participant arena,
     // whose ordinary MoE scratch already covers every retained verifier row
@@ -67,7 +74,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     // ordinary graph storage, not additional DSpark roots.
     constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
         BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
-    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier);
+    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads);
     std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
         return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
     });

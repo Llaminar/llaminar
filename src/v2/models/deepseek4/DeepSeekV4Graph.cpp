@@ -584,12 +584,12 @@ void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &in
 }
 
 std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierActivations(
-    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending)
+    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads)
 {
     const auto &geometry = pending.geometry();
     const auto device = geometry.device;
     if (!device.is_cuda() || geometry.maxRows <= 0 ||
-        geometry.heads != model.heads() || geometry.headDim != model.headDim() ||
+        geometry.heads != localHeads || localHeads <= 0 || localHeads > model.heads() || geometry.headDim != model.headDim() ||
         pending.bankLayout().layers() != static_cast<std::size_t>(model.layers()))
         throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier activation quote does not match the target");
     const auto rows = static_cast<std::size_t>(geometry.maxRows);

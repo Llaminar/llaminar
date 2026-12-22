@@ -52,8 +52,14 @@ public:
     DeepSeekV4Graph(const DeepSeekV4Graph &) = delete;
     DeepSeekV4Graph &operator=(const DeepSeekV4Graph &) = delete;
 
+    /**
+     * @brief Declare the arena roots of the grouped CUDA verifier.
+     * @param model Target geometry.
+     * @param pending Workspace of the retained widths.
+     * @param localHeads Attention heads this participant owns; all heads for a whole target.
+     */
     [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareCUDAExactVerifierActivations(
-        const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending);
+        const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads);
 
     [[nodiscard]] std::unique_ptr<DeepSeekV4Graph> makeCUDAExactVerifier(
         BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const;

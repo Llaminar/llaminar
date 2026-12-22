@@ -704,7 +704,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         const DeepSeekV4Config targetConfig(loader.getModel());
         verifierLayout = std::make_shared<const DeepSeekV4VerifierWorkspace>(deepSeekV4ArchiveGeometry(targetConfig, context),
             DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
-        verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(targetConfig, *verifierLayout);
+        verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(targetConfig, *verifierLayout, targetConfig.heads());
         verifierRoots.push_back(tapeStorage);
         verifierRoots.push_back(ringStorage);
         for (const auto &entry : verifierRoots)
