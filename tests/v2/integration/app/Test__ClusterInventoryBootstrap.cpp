@@ -212,6 +212,10 @@ namespace
      */
     std::vector<int> cpuBearingNodes()
     {
+        // There are no libnuma node masks on a proven non-NUMA kernel.
+        // Its sole CPU-bearing endpoint is the implicit node used at startup.
+        if (nonNUMAKernelSingleNode(0))
+            return {0};
         std::vector<int> nodes;
         if (numa_available() < 0)
             return nodes;
