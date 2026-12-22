@@ -191,8 +191,13 @@ namespace llaminar2::deepseek4::cuda::post_attention
     [[nodiscard]] const void *groupedBF16PostSelectorEntry();
 #endif
 
-    /** @return Bounded useful grid size from the current row prefix and measured loaded entry residency. */
-    template<bool SingleTerm = false>
+    /**
+     * @return Bounded useful grid size from the current row prefix and measured loaded entry residency.
+     *
+     * Every resident post kernel repeats this check on entry. The floating verifier case is therefore compiled only
+     * where a verifier can run: in the ordinary sm_90 prefill kernels, which use every register, it caused spills.
+     */
+    template<bool SingleTerm = false, bool ExactVerifier = false>
     __device__ __host__ inline unsigned nativePrefillPostBlocks(const NativePrefillPostArguments &a,
         unsigned rows, unsigned resident)
     {
@@ -205,7 +210,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (a.compute.verifierShared.output)
         {
             const auto &shared = a.compute.verifierShared;
-            if (shared.floating())
+            if constexpr (ExactVerifier) if (shared.floating())
             {
                 const auto columns = static_cast<std::size_t>(rows) *
                     static_cast<unsigned>(shared.intermediate() > shared.width() ? shared.intermediate() : shared.width());
@@ -246,7 +251,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if constexpr (!ExactVerifier && Producer == AttentionHCProducer::Reduced) visitGrid<GridRegion::Post>(a.visit, rows);
-        if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
+        if (!rows || gridDim.x != nativePrefillPostBlocks<false, ExactVerifier>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
         executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier, false>(
             a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid());

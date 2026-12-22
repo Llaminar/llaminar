@@ -308,8 +308,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
         auto args = program.args;
         auto resident = program.admission.maximumGrid();
         void *parameters[]{&args, &resident};
+        // Only a verifier binds a floating shared triplet, so its case is inert for every other direct launch.
         NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(program.admission, parameters,
-            nativePrefillPostBlocks(args, args.rows.physicalRows(), resident), stream, generation);
+            nativePrefillPostBlocks<false, true>(args, args.rows.physicalRows(), resident), stream, generation);
     }
 
     /** @brief This work definition borrows only the row owner, local projections and scratch. */
@@ -823,7 +824,7 @@ namespace llaminar2::deepseek4::cuda
             requirePostSpan(v.swigluScales, cells / 32u, "verifier shared K32 scales");
             requirePostSpan(v.output, hiddenElements, "verifier shared FP32 output");
             verifierShared = {v.gate, v.up, v.down, v.gateUpParts, v.downParts, v.activation.operandLimit(),
-                v.swigluCodes.data(), v.swigluScales.data(), v.output.data(), MoEGroupedSourceRows::contiguous(rows)};
+                DeviceMoEWeightFormat::NativeQuantised, v.swigluCodes.data(), v.swigluScales.data(), v.output.data(), MoEGroupedSourceRows::contiguous(rows)};
         }
         post::HostedTicketEndpoints ticket{};
         auto role = post::NativePrefillPostRole::DeviceOnly;

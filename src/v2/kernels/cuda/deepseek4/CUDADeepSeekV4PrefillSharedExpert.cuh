@@ -27,26 +27,31 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float operandLimit;                     ///< Model-authored FP32 gate ceiling and symmetric up limit.
     };
 
-    /** @brief Original shared-expert preparation and its physically disjoint FP32 publication. */
+    /**
+     * @brief Original shared-expert preparation and its physically disjoint FP32 publication.
+     *
+     * Every resident post kernel receives this block in its arguments, so a floating triplet reuses the packed fields.
+     */
     struct NativeSharedVerifier
     {
-        DeviceNativeQuantisedMatrixDesc gate, up, down;
-        int gateParts, downParts;
-        float operandLimit;
-        std::int8_t *codes;
-        float *scales;
-        float *output;
+        union { DeviceNativeQuantisedMatrixDesc gate{}; DeviceMoEFloatingMatrixDesc floatingGate; };
+        union { DeviceNativeQuantisedMatrixDesc up{}; DeviceMoEFloatingMatrixDesc floatingUp; };
+        union { DeviceNativeQuantisedMatrixDesc down{}; DeviceMoEFloatingMatrixDesc floatingDown; };
+        int gateParts = 0, downParts = 0;
+        float operandLimit = 0.f;
+        DeviceMoEWeightFormat format = DeviceMoEWeightFormat::NativeQuantised; ///< Selects the live member of each union.
+        std::int8_t *codes = nullptr;                                          ///< Packed K32 SwiGLU codes; unused when floating.
+        union { float *scales = nullptr; float *middle; };                     ///< Packed K32 scales, or [rows, F] FP32 SwiGLU rows.
+        float *output = nullptr;
         MoEGroupedSourceRows sourceRows = MoEGroupedSourceRows::contiguous(1);
-        /// Original floating triplet, live only with a middle plane; the packed fields above are then unused.
-        DeviceMoEFloatingMatrixDesc floatingGate{}, floatingUp{}, floatingDown{};
-        DeviceMoEWeightFormat format{};
-        float *middle = nullptr; ///< [rows, F] FP32 SwiGLU rows.
 
         /** @return Whether this verifier reads original FP32 activations instead of K32 packets. */
-        __host__ __device__ bool floating() const { return middle != nullptr; }
+        __host__ __device__ bool floating() const { return format != DeviceMoEWeightFormat::NativeQuantised; }
         __host__ __device__ int intermediate() const { return floating() ? floatingUp.n : up.n; }
         __host__ __device__ int width() const { return floating() ? floatingDown.n : down.n; }
     };
+    static_assert(sizeof(NativeSharedVerifier) == 3u * sizeof(DeviceNativeQuantisedMatrixDesc) + 4u * sizeof(int) +
+        3u * sizeof(void *) + sizeof(MoEGroupedSourceRows), "the floating triplet must not grow the resident post arguments");
 
     /**
      * @brief Run the serial decode's original floating shared expert on every exact verifier row.
