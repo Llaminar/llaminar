@@ -1,4 +1,4 @@
-# DeepSeek-V4 benchmark contract — Dec 21
+# DeepSeek-V4 benchmark contract — Dec 22
 
 **No clean roofline pass yet.** The [onboarding checklist](../../../../.agents/new-model-onboarding/SKILL.md)
 adds a 512-token chunk scaling test and a theoretical silicon target. It does not
@@ -39,9 +39,9 @@ keep them as diagnostic comparisons, not canonical timing or a baseline for clea
   --moe-overlay-prefill-segment-rows 512`. Verify 2,048 / 8,192 / 16,384 / 32,768 /
   65,536 actual prompt IDs, no truncation or restored tokens, and 4 / 16 / 32 / 64 /
   128 live chunks. Report uncached tokens/s, retention versus 2K, TTFT and ordinary
-  decode ms per committed forward at every length. Divide decode duration by actual
-  steps, not generated IDs (the first ID comes from prefill). Investigate nonlinear
-  scaling; do not compare this no-cache duration to the cache-harvesting control.
+  decode ms per committed forward at every length. Use matched one-ID and 130-ID
+  terminal observations. The first ID comes from prefill, so their difference covers
+  129 forwards. Do not compare this no-cache duration to the cache-harvesting control.
 - **Mixed economics.** Compare movement off/on from identical admitted initial
   ownership with stable and changing requests. Separately test cold routing without
   a prior and warm routing with a measured prior. Report each context's actual
@@ -78,6 +78,67 @@ processed 249,856 prompt tokens in 488 chunks and committed 1,290 decode forward
 Device counters recorded 20,984 pre-sum and 20,984 post grids in prefill, then
 55,470 of each in decode. Recount `1162afcc7db92abd`. These are **untimed**
 correctness checks, not a clean benchmark, an all-format result or a mixed run.
+
+## No-cache TP2 timing (Dec 22)
+
+**Discard the HTTP phase split.** The handler timestamps the return of `prefill()`,
+not completion on the GPU. An 8K run reported 1.32 million tokens/s, 15.62× the
+silicon bound, and charged outstanding work to decode. This invalidates both phase
+rates, not the verified IDs or grid counts. Do not infer completion from an API
+return on a cache hit either.
+
+Use the interval from prefill start through terminal decode completion (sum of
+both fields). Charge the entire one-ID interval to prefill, including selection
+and publication. Subtract it from the matched 130-ID interval and divide by 129.
+Also difference independent client wall times. No synchronization was added to
+inference. HTTP TTFT is for a non-streaming response, not an earlier device event.
+
+Cache279, resident TP2, 1M context. Medians of 12 pairs per length across six
+exclusive Release services, reversing both length and endpoint order. Startup,
+shutdown and total service medians: 30.847 / 1.843 / 146.152 s. All 120 requests
+matched the 20-request proof including resets. Each GPU in that proof processed
+499,712 prompt IDs in 976 chunks and 1,290 ordinary forwards: 41,968 prefill and
+55,470 decode grids **of each kind**. Timing `d71366cce6c0c552`, independent raw
+recount `e560d603dadc3f4e`, proof `c40566f61588f0c9`.
+
+| IDs | tok/s | Retained | One-ID TTFT ms | ms/forward | Client ms/forward | Prefill / decode % of silicon |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2K | 5,457 | 100% | 381 | 10.614 | 10.604 | 6.14 / 21.42 |
+| 8K | 5,369 | 98.4% | 1,542 | 10.679 | 10.673 | 6.34 / 21.30 |
+| 16K | 5,282 | 96.8% | 3,132 | 10.699 | 10.690 | 6.36 / 21.28 |
+| 32K | 5,185 | 95.0% | 6,373 | 10.730 | 10.727 | 6.42 / 21.25 |
+| 64K | 4,965 | 91.0% | 13,312 | 12.431 | 12.407 | 6.47 / 18.39 |
+
+**All miss 85%.** Per card, the limiting silicon times are useful BF16 work /
+835.5 TFLOP/s plus E4M3 work / 1,670.5 TFLOP/s for prefill and one-use bytes /
+3.9 TB/s for decode (405.740 and 2.280 ms at 32K). No prior changes TP2 ownership.
+The 64K decode range (12.292–12.615 ms) is entirely above 32K (10.674–10.815).
+At 64K the indexer exceeds the 9,216-key shared threshold; causality is unproven.
+These 512-row numbers do not grade either 16K-chunk measured target.
+
+## Static mixed execution (Dec 22)
+
+Two H100s plus two CPU shards, 66,048 positions, the same prompts and 512-row
+chunks. Ten proof services each repeated one 130-ID request. All 43 layers held
+192 of 256 experts on the GPU tier. The second placement used a disjoint 32K
+training request. Count a packet served by both CPU shards once. Entries are
+**GPU route share / fraction of layer-rows requiring no CPU**, in percent.
+
+| Prompt | Prefill cold | Prefill prior | Decode cold | Decode prior |
+|---:|---:|---:|---:|---:|
+| 2K | 76.25 / 19.26 | 76.02 / 22.75 | 75.95 / 18.89 | 74.77 / 22.88 |
+| 8K | 76.00 / 19.03 | 78.98 / 29.52 | 76.09 / 19.16 | 76.10 / 23.87 |
+| 16K | 75.94 / 18.95 | 80.21 / 32.40 | 76.57 / 20.19 | 77.76 / 26.39 |
+| 32K | 75.66 / 18.61 | 81.30 / 35.49 | 76.50 / 20.16 | 76.57 / 24.39 |
+| 64K | 75.44 / 18.22 | 85.08 / 45.09 | 76.91 / 19.24 | 72.86 / 17.05 |
+
+Both GPUs recorded one pre-sum and one post grid per layer per chunk or forward.
+Peak fragment counts were 830 and 399 compute nodes. The prior helped 64K prefill
+but **reduced** decode locality. No migration occurred; this is not a profit test.
+Both placements matched each other and their resets. Against TP2 the first unequal
+completion IDs were at zero-based offsets 5, 19, 2, 2 and 17 respectively. This
+needs same-topology logit comparisons; it does not establish mixed accuracy.
+Terminal proof `d67988d16c96a96c`, recount `caaedad57b9efefd`.
 
 ## What still dominates the two grids (Dec 21)
 
@@ -153,7 +214,7 @@ is a passing speculative benchmark. ROCm is outside this CUDA change, not a PMA 
 
 | Placement | Placement evidence | Clean 512 / M=1 and 2K–64K | Numerical / stress status |
 |---|---|---|---|
-| 2×CUDA | H100 NVL TP2, fully resident, 1M admitted | Execution proof passed; clean timing pending. No CPU tier or routing-prior advantage | [Paired diagnostics and answers](DEEPSEEK_V4_ACCURACY.md), not shared KLD or 10-stage signoff |
-| 2×CUDA + 2×CPU | [Dynamic 192/64 at 33,024](DEEPSEEK_V4.md#evidence234-mixed-execution-audit-dec-21) | Pending; re-admit for 64K, no net saving claimed | Static paired rows only, not shared KLD or stress signoff |
+| 2×CUDA | H100 NVL TP2, fully resident, 1M admitted | Clean baseline misses 85% at all lengths; no CPU tier | [Paired diagnostics and answers](DEEPSEEK_V4_ACCURACY.md), not shared KLD or 10-stage signoff |
+| 2×CUDA + 2×CPU | [Dynamic 192/64 at 33,024](DEEPSEEK_V4.md#evidence234-mixed-execution-audit-dec-21) | Static proof at 66,048; timing and movement economics open | Static paired rows only, not shared KLD or stress signoff |
 | 4×MI50 | ROCm not implemented | Untested | Untested |
 | 4×ROCm + 2×CPU | ROCm not implemented | Untested | Untested |
