@@ -6143,6 +6143,15 @@ namespace llaminar2
             ComputeGraph &graph,
             const ForwardInput &input,
             std::string *error = nullptr);
+        /**
+         * @brief Acquire the published expert placement before a graph's first stage and release it after its last.
+         * @param graph Complete forward that reads the overlay runtime table; it gets the release as its terminal.
+         * @param error Receives the reason of a rejection.
+         * @return False without an epoch binding, or for a graph that already owns such a transaction.
+         * @details The routed-expert kernels trap without an acquired placement. A captured loop repeats both
+         * boundaries with every launch of the graph.
+         */
+        bool encloseInMoEOverlayEpochTransaction(ComputeGraph &graph, std::string *error);
 
         /**
          * @brief Resolve the persistent device-owned MoE controller record.

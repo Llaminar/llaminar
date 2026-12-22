@@ -79,7 +79,7 @@ DeepSeekV4DSparkCUDAGeneration::~DeepSeekV4DSparkCUDAGeneration()
     if (ticketEvent_) backend_->destroyEvent(ticketEvent_, device_.ordinal);
 }
 
-void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
+void DeepSeekV4DSparkCUDAGeneration::build(void *stream, const std::function<void(ComputeGraph &)> &enclose)
 {
     require(stream && !stream_ && !greedy_, "members are built once on the original stream before capture");
     stream_ = stream;
@@ -92,6 +92,7 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
     verifierBuilder_ = graph_.makeCUDAExactVerifier(arena_, verifier_);
     targets_ = verifierBuilder_->buildCUDAExactVerifierFamily(cache_, stream);
     require(targets_.size() == static_cast<std::size_t>(width_), "exact target family does not cover every retained width");
+    if (enclose) for (auto &leaf : targets_) enclose(leaf);
     ticketed_ = requiresHeterogeneousTicketSegmentation(targets_.front().nativeCaptureEnvelope());
     require(std::ranges::all_of(targets_, [&](const ComputeGraph &leaf) {
         return requiresHeterogeneousTicketSegmentation(leaf.nativeCaptureEnvelope()) == ticketed_;
@@ -237,16 +238,13 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     }
     else for (auto &leaf : targets_)
     {
-        const auto rendezvous = [&](const char *edge) {
-            const auto name = "dspark_exact_target_w" + std::to_string(forwards_.size() + 1) + '_' + edge;
-            if (host_ && !host_->rendezvous(name, stream))
-                throw std::runtime_error("DeepSeek-V4 speculation lost its tensor-parallel capture rendezvous at " + name);
-        };
+        // A sharded forward contains the domain's sums, so all members record it together.
+        std::function<bool(const std::string &, void *)> domain;
+        if (host_) domain = [this](const std::string &edge, void *exact) { return host_->rendezvous(edge, exact); };
+        const auto name = "dspark_exact_target_w" + std::to_string(forwards_.size() + 1);
         auto native = worker.createGraphCapture(stream);
-        rendezvous("begin");
-        if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), "dspark cuda exact target"))
+        if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), name.c_str(), domain))
             throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not capture an exact target leaf");
-        rendezvous("end");
         forwards_.push_back(std::move(native));
     }
 

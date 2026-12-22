@@ -1658,7 +1658,14 @@ namespace llaminar2
             {
                 auto *const worker = getWorkerGPUContext(state_.device_id);
                 if (!worker) throw std::logic_error("DSpark CUDA graphs require the original device worker");
-                dspark_cuda_program_->build(worker->defaultStream());
+                std::function<void(ComputeGraph &)> enclose;
+                if (dspark_cuda_cold_->members() > 1)
+                    enclose = [this](ComputeGraph &target) {
+                        std::string error;
+                        if (!encloseInMoEOverlayEpochTransaction(target, &error))
+                            throw std::logic_error("DeepSeek-V4 speculative target cannot read its expert placement: " + error);
+                    };
+                dspark_cuda_program_->build(worker->defaultStream(), enclose);
             }
             hints.serial_family_max_compact_rows = dspark_cuda_program_->retainedRows();
             paired_participants = exact_serial_participants;

@@ -128,11 +128,13 @@ public:
     /**
      * @brief Build every declarative member graph before the serial workspace family is sealed.
      * @param stream Exact non-null original stream that every member records on.
+     * @param enclose Adds the runner's boundaries around each target forward, such as acquiring and releasing the
+     *        expert placement that its routed experts read. Empty when the target has no shared placement.
      * @details Builds the fixed draft, each exact target width, the accepted-bank
      * publisher and the accepted draft-context stage. Nothing is captured here,
      * so the original orchestrator can size the shared serial workspace from them.
      */
-    void build(void *stream);
+    void build(void *stream, const std::function<void(ComputeGraph &)> &enclose = {});
     /** @return Whether build() has declared the member graphs. */
     [[nodiscard]] bool built() const noexcept { return stream_ != nullptr; }
     /** @brief Declare actual existing graph consumers for the original serial workspace binding. */

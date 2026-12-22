@@ -861,7 +861,7 @@ void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const Forward
         .rows = {input.seq_len, bind(B::PREFILL_CHUNK_GEOMETRY)},
         .operation = Stage::AdvanceSequenceFrontier{input.kv_cache, core_.config().n_layers - 1, bind(B::PREFILL_CHUNK_POSITION_IDS)}}), input.device);
     graph.addDependency(terminal, contextName);
-    graph.setTerminalNode(terminal);
+    graph.advanceTerminal(predecessor, terminal);
 }
 
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)

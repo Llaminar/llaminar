@@ -729,6 +729,17 @@ namespace llaminar2
         return order;
     }
 
+    ComputeGraph &ComputeGraph::advanceTerminal(
+        const std::string &current_terminal, const std::string &replacement_terminal)
+    {
+        if (requiresHeterogeneousTicketSegmentation(native_capture_envelope_))
+            return moveHeterogeneousTicketTransactionTerminal(current_terminal, replacement_terminal);
+        if (terminalNode() != current_terminal)
+            throw std::logic_error("Terminal move does not name the graph's current terminal");
+        setTerminalNode(replacement_terminal);
+        return *this;
+    }
+
     ComputeGraph &ComputeGraph::moveHeterogeneousTicketTransactionTerminal(
         const std::string &current_terminal,
         const std::string &replacement_terminal)

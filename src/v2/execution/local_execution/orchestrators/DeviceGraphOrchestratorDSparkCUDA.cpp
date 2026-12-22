@@ -141,6 +141,14 @@ deepseek4::DSparkCUDAWindowResult DeviceGraphOrchestrator::decodeDSparkCUDAWindo
     auto &program = requireDSparkCUDAContinuation();
     auto *context = getDeviceContext(state_.device_id);
     if (!context) throw std::logic_error("DeepSeek-V4 DSpark CUDA decode lost the original execution context");
+    // Every target forward acquires the expert placement itself, so the release of the forward before this window
+    // must come first. Without one, for example after a complete prefix hit, there is nothing to join.
+    if (moe_overlay_epoch_execution_binding_ && moe_overlay_epoch_lease_lifecycle_->load() != MoEOverlayEpochLeaseState::Idle)
+    {
+        auto *const worker = getWorkerGPUContext(state_.device_id);
+        if (!worker || !prepareMoEOverlayEpochForInternalParent(worker->defaultStream(), "speculative_window"))
+            throw std::runtime_error("DeepSeek-V4 speculative window could not join the previous expert placement release");
+    }
     const auto result = program.decode(executor_, *context, state_.positions.front(), budget);
     state_.sequence_lengths.front() = state_.positions.front();
     PerfStatsCollector::addCounter("dspark", "native_cuda_publication_windows", 1.0, "decode");

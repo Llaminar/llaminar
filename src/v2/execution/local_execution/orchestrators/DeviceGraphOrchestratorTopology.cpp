@@ -4009,6 +4009,33 @@ namespace llaminar2
             }
             return false;
         }
+        if (!encloseInMoEOverlayEpochTransaction(graph, error))
+            return false;
+        PerfStatsCollector::addCounter(
+            "moe_overlay_epoch",
+            "captured_main_forward_transactions_declared",
+            1.0,
+            input.execution_phase == ForwardExecutionPhase::Decode
+                ? "decode"
+                : "prefill",
+            state_.device_id.toString(),
+            {{"ownership", "device_graph_root_terminal"},
+             {"request_slot",
+              std::to_string(
+                  moe_overlay_epoch_execution_binding_.request_slot)}});
+        return true;
+    }
+
+    bool DeviceGraphOrchestrator::encloseInMoEOverlayEpochTransaction(
+        ComputeGraph &graph,
+        std::string *error)
+    {
+        if (!moe_overlay_epoch_execution_binding_)
+        {
+            if (error)
+                *error = "graph has no ExpertOverlay epoch binding to acquire";
+            return false;
+        }
         if (graph.size() == 0u)
         {
             if (error)
@@ -4100,20 +4127,10 @@ namespace llaminar2
             graph.addDependency(kReleaseNode, leaf);
         try
         {
-            if (requiresHeterogeneousTicketSegmentation(
-                    graph.nativeCaptureEnvelope()))
-            {
-                /* The model builder sealed its logical tensor producer before
-                 * this control-only decorator ran. Move the typed ticket-unit
-                 * terminal to Release as one graph mutation so capture cannot
-                 * close the heterogeneous transaction at the earlier LM head. */
-                graph.moveHeterogeneousTicketTransactionTerminal(
-                    prior_terminal, kReleaseNode);
-            }
-            else
-            {
-                graph.setTerminalNode(kReleaseNode);
-            }
+            /* The model builder sealed its logical tensor producer before
+             * this control-only decorator ran. Moving the terminal keeps capture
+             * from closing a heterogeneous transaction at the earlier LM head. */
+            graph.advanceTerminal(prior_terminal, kReleaseNode);
         }
         catch (const std::exception &exception)
         {
@@ -4122,18 +4139,6 @@ namespace llaminar2
             return false;
         }
 
-        PerfStatsCollector::addCounter(
-            "moe_overlay_epoch",
-            "captured_main_forward_transactions_declared",
-            1.0,
-            input.execution_phase == ForwardExecutionPhase::Decode
-                ? "decode"
-                : "prefill",
-            state_.device_id.toString(),
-            {{"ownership", "device_graph_root_terminal"},
-             {"request_slot",
-              std::to_string(
-                  moe_overlay_epoch_execution_binding_.request_slot)}});
         return true;
     }
 

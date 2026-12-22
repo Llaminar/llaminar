@@ -810,6 +810,14 @@ namespace llaminar2
         ComputeGraph &moveHeterogeneousTicketTransactionTerminal(
             const std::string &current_terminal,
             const std::string &replacement_terminal);
+        /**
+         * @brief Make a node appended after the current terminal the new terminal.
+         * @param current_terminal Current terminal of this graph.
+         * @param replacement_terminal Existing node that completes after it.
+         * @return This graph.
+         * @details In a heterogeneous ticket graph the terminal also owns the transaction contract, which moves with it.
+         */
+        ComputeGraph &advanceTerminal(const std::string &current_terminal, const std::string &replacement_terminal);
 
         /**
          * @brief Select the typed native-capture lifecycle for this graph.
