@@ -29,6 +29,7 @@
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.h"
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
 
@@ -137,6 +138,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         int routed_down_k_partitions = 1;
 
         float *route_partials = nullptr;
+
+        /** Optional device-resident inline colocated-CPU dispatch ticket publication (continuation root only). */
+        const mapped_overlay::MappedTicketPublishBinding *ticket_publish = nullptr;
 
         /** Optional inline multi-lane remote dispatch batch (continuation root only). */
         const MappedDispatchLaneDescriptor *dispatch_lanes = nullptr;

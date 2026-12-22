@@ -557,8 +557,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                            reinterpret_cast<std::uintptr_t>(dst_row)) & 15u) == 0u);
                     sm.src_row = src_row;
                     sm.dst_row = dst_row;
-                    sm.shared_bytes_out = reinterpret_cast<unsigned long long *>(
-                        &launch.grant->published_shared_hidden_bytes);
+                    sm.shared_bytes_out = (lanes[0].uses_shared_physical_hidden != 0u)
+                        ? reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes)
+                        : nullptr;
                     sm.width = width;
                     sm.hid_mode = can_fast ? 1u : 2u;
                 }
@@ -641,7 +642,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         __syncthreads();
                 }
             }
-            if (htid == 0u)
+            if (htid == 0u && sm.shared_bytes_out != nullptr)
             {
                 atomicAdd(sm.shared_bytes_out,
                           static_cast<unsigned long long>(protocol::exactQ8DispatchWireBytes(sm.width)));
@@ -1595,6 +1596,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 if (detail::gv::readCtaIdFresh() == 0)
                     protocol::phaseMappedDispatchReleaseTimelines(inv.dispatch_lanes, inv.dispatch_lane_count);
             }
+            if (inv.ticket_publish != nullptr && detail::gv::readCtaIdFresh() == 0)
+            {
+                protocol::phaseMappedTicketPublishSingleCta(inv.ticket_publish, 0);
+            }
             if (inv.has_node_local_publish)
             {
                 auto *nl_state = reinterpret_cast<protocol::NodeLocalPublishSharedState *>(
@@ -2064,6 +2069,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     protocol::canPrepackExactQ8MappedDispatch(
                         inv.dispatch_lanes, inv.dispatch_lane_count, 1,
                         inv.dispatch_has_begin_original, inv.dispatch_uses_shared_physical_hidden);
+                const int ticket_cta = use_prepack_hid ? (zero_end + 1) : zero_end;
+                const bool use_ticket_prepack =
+                    (inv.ticket_publish != nullptr) && (num_ctas > ticket_cta);
 
                 if (cta_id < kRtrCtas)
                 {
@@ -2092,6 +2100,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         {
                             ::cuda::atomic_ref<std::uint32_t, ::cuda::thread_scope_device> tk_ref(p2_ctrl[1]);
                             tk_ref.store(1u, ::cuda::memory_order_release);
+                        }
+                        if (inv.ticket_publish != nullptr && !use_ticket_prepack)
+                        {
+                            protocol::phaseMappedTicketPublishSingleCta(inv.ticket_publish, 1);
                         }
                         if (can_overlap_disp)
                         {
@@ -2152,6 +2164,92 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     protocol::phaseMappedDispatchHiddenPrepackAndFlushRow(
                         inv.dispatch_lanes, inv.dispatch_lane_count, 0u,
                         &p2_ctrl[1], &p2_ctrl[5], ~0u, &sh.hc_norm);
+                }
+                else if (use_ticket_prepack && cta_id == ticket_cta)
+                {
+                    // Overlap 0-ULP ExactQ8 CPU ticket hidden PCIe write (exact serial-vs-grouped
+                    // byte equivalence with M=2..16 `phaseMappedTicketPublishSingleCta`!) with
+                    // Router + TopK AND finish header + routes + ONE single __threadfence_system()
+                    // + publication_signal on this dedicated CTA so CPU:0 and CPU:1 wake together
+                    // with zero CPU-side FP32->Q8 re-quantization!
+                    const auto *tp = inv.ticket_publish;
+                    const bool use_exact_q8 =
+                        (tp != nullptr && tp->valid() && tp->bucket_rows >= 1 &&
+                         tp->hidden_wire_encoding_dst != nullptr && ((tp->d_model & 31) == 0));
+                    if (tp != nullptr && tp->valid() && tp->bucket_rows >= 1)
+                    {
+                        const std::size_t width = static_cast<std::size_t>(tp->d_model);
+                        if (use_exact_q8)
+                        {
+                            auto &sdisp = *reinterpret_cast<m1_mapped_detail::SuperDispSmem *>(&sh.hc_norm);
+                            if (threadIdx.x == 0u)
+                            {
+                                sdisp.src_row = tp->hidden_rows_src;
+                                sdisp.dst_row = tp->hidden_rows_dst;
+                                sdisp.width = static_cast<std::uint32_t>(width);
+                                sdisp.shared_bytes_out = nullptr;
+                            }
+                            __syncthreads();
+                            m1_mapped_detail::m1SuperDispPackExactQ8NoShfl(sdisp, threadIdx.x, blockDim.x);
+                        }
+                        else
+                        {
+                            const bool vec4_ok =
+                                ((tp->d_model & 3) == 0) &&
+                                (((reinterpret_cast<std::uintptr_t>(tp->hidden_rows_src) |
+                                   reinterpret_cast<std::uintptr_t>(tp->hidden_rows_dst)) & 15u) == 0u);
+                            if (vec4_ok)
+                            {
+                                const auto *src4 = reinterpret_cast<const uint4 *>(tp->hidden_rows_src);
+                                auto *dst4 = reinterpret_cast<uint4 *>(tp->hidden_rows_dst);
+                                const std::size_t vecs = width >> 2u;
+                                for (std::size_t i = threadIdx.x; i < vecs; i += blockDim.x)
+                                {
+                                    const uint4 v = src4[i];
+                                    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                                                 :: "l"(dst4 + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+                                }
+                            }
+                            else
+                            {
+                                for (std::size_t i = threadIdx.x; i < width; i += blockDim.x)
+                                    tp->hidden_rows_dst[i] = tp->hidden_rows_src[i];
+                            }
+                        }
+                    }
+                    m1_mapped_detail::waitDeviceCountAtLeast(&p2_ctrl[1], 1u);
+                    if (tp != nullptr && tp->valid() && tp->bucket_rows >= 1)
+                    {
+                        const std::size_t route_elems = static_cast<std::size_t>(tp->top_k);
+                        if (tp->routing_indices_src != nullptr && tp->routing_weights_src != nullptr &&
+                            threadIdx.x < route_elems)
+                        {
+                            tp->routing_indices_dst[threadIdx.x] = tp->routing_indices_src[threadIdx.x];
+                            tp->routing_weights_dst[threadIdx.x] = tp->routing_weights_src[threadIdx.x];
+                        }
+                        if (threadIdx.x == 0u)
+                        {
+                            if (tp->logical_row_count_dst != nullptr)
+                            {
+                                const std::int32_t pub_rows = tp->logical_row_count_src != nullptr
+                                    ? *tp->logical_row_count_src
+                                    : 1;
+                                *tp->logical_row_count_dst = pub_rows;
+                            }
+                            if (tp->residency_epoch_dst != nullptr && tp->residency_epoch_src != nullptr)
+                                *tp->residency_epoch_dst = *tp->residency_epoch_src;
+                            if (tp->hidden_wire_encoding_dst != nullptr)
+                                *tp->hidden_wire_encoding_dst = use_exact_q8 ? 1u : 0u;
+                        }
+                        __syncthreads();
+                        if (threadIdx.x == 0u)
+                        {
+                            __threadfence_system();
+                            ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> sig_ref(
+                                *tp->publication_signal_dst);
+                            sig_ref.store(std::uint64_t{1u}, ::cuda::memory_order_release);
+                        }
+                    }
                 }
                 else
                 {
@@ -2424,6 +2522,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     {
                         if (cta_id == 0)
                             m1_mapped_detail::invokePublishRuntimeLedgerSingleCta(&sh.hc_norm, inv, mapped_bank_sh, 1);
+                    }
+                    if (inv.ticket_publish != nullptr && cta_id == 0)
+                    {
+                        protocol::phaseMappedTicketPublishSingleCta(inv.ticket_publish, 1);
                     }
                 }
 

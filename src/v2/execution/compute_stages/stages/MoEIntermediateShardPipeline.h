@@ -108,6 +108,23 @@ namespace llaminar2
     /** @brief Match the other original stage to the same sealed source. */
     [[nodiscard]] bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute,
         const ICUDAMoEResidentShardSource &source);
+
+    /** @brief Read-only view of an original `LocalResult::RouteSlots` intermediate-shard compute stage. */
+    struct MoEIntermediateShardRouteSlotStageInfo
+    {
+        const MoEIntermediateShardPipelineParams *params = nullptr;
+        int layer = -1;
+        int d_model = 0;
+        int local_intermediate = 0;
+        DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeQuantised;
+        std::uint64_t signature = 0u;
+        std::uint64_t routed_gate_up_codebook_mask = 0u;
+        std::uint64_t routed_down_codebook_mask = 0u;
+    };
+
+    /** @brief Inspect a `MoEIntermediateShardStage` emitting `LocalResult::RouteSlots` (returns nullopt otherwise). */
+    [[nodiscard]] std::optional<MoEIntermediateShardRouteSlotStageInfo>
+    inspectMoEIntermediateShardRouteSlotStage(const IComputeStage *stage);
 #endif
 
     /**
