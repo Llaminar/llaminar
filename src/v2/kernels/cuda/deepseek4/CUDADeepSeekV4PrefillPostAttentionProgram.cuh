@@ -129,7 +129,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             packResidentExpertHidden(a.prefix.ffnRead.output, a.hiddenCodes, a.hiddenScales, rows,
                 static_cast<unsigned>(a.prefix.ffnRead.hidden), a.scatter.originalToGrouped,
-                static_cast<unsigned>(a.scatter.topK), ExactVerifier && a.verifierShared.output);
+                static_cast<unsigned>(a.scatter.topK), ExactVerifier && a.verifierShared.output && !a.verifierShared.floating());
             grid.sync();
             if constexpr (ExactVerifier)
                 publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
@@ -141,8 +141,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (a.commit.shared)
         {
             if constexpr (ExactVerifier)
-                publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
+            {
+                if (a.verifierShared.floating())
+                    publishFloatingVerifierShared(a.verifierShared, a.prefix.ffnRead.output, rows, grid);
+                else publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
                     rows, scratch.verifierShared, grid);
+            }
             else publishDenseSharedPrefill<Domain, PairedShared>(a.shared, rows, scratch.shared, grid);
         }
         if constexpr (Hosted)
@@ -201,6 +205,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (a.compute.verifierShared.output)
         {
             const auto &shared = a.compute.verifierShared;
+            if (shared.floating())
+            {
+                const auto columns = static_cast<std::size_t>(rows) *
+                    static_cast<unsigned>(shared.intermediate() > shared.width() ? shared.intermediate() : shared.width());
+                const auto blocks = (columns + device_moe_floating_warp::columns_per_block - 1u) / device_moe_floating_warp::columns_per_block;
+                if (blocks > useful) useful = blocks;
+                return useful < resident ? static_cast<unsigned>(useful) : resident;
+            }
             const auto gate = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.up.n, expert::kResidentGroupedGateUpColumns);
             const auto down = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.down.n, expert::kResidentGroupedDownColumns);
             const auto work = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, expert::kGroupedImmaTileRows) * (gate > down ? gate : down);

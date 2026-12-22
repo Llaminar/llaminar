@@ -172,6 +172,15 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> swigluScales, output;
     };
 
+    /** @brief The verifier's shared triplet in its original floating storage, evaluated with serial decode arithmetic. */
+    struct FloatingVerifierSharedBinding
+    {
+        DeviceMoEFloatingMatrixDesc gate, up, down;
+        DeviceMoEWeightFormat format;
+        ExpertSwiGLUActivationPolicy activation;
+        std::span<float> middle, output; ///< [rows, F] SwiGLU rows and [rows, D] result.
+    };
+
     /** @brief Cold views retained by the named workspace owner for one counted post. */
     struct GroupedBF16PostBinding
     {
@@ -191,7 +200,7 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs terminal; ///< Complete HC write; for a local F shard only hidden width is present (sum owns the frontier).
         PrefillPostAttentionBoundary boundary;
         std::optional<DSparkHCTape> dsparkTape; ///< Optional original local residual observation, never hosted or sharded.
-        std::optional<GroupedVerifierSharedBinding> verifierShared; ///< Mutually exclusive with ordinary dense shared.
+        std::optional<std::variant<GroupedVerifierSharedBinding, FloatingVerifierSharedBinding>> verifierShared; ///< Mutually exclusive with ordinary dense shared.
         std::optional<GroupedBF16PostBinding> groupedBF16; ///< Required by grouped BF16 only.
         CountedRoutedArithmetic routedArithmetic = kDefaultCountedRoutedArithmetic;
         bool bf16AttentionBlock = false; ///< the reduced attention block is compact BF16.

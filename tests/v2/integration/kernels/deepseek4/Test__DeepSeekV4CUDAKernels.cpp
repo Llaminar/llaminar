@@ -22,6 +22,7 @@
  *    the terminal layer, with device-owned real row counts.
  * Reset and repeated replay are covered by rerunning the same buffers.
  */
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"

@@ -12,6 +12,7 @@
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
+#include "kernels/cuda/moe/CUDAOriginalFloatingExpertDot.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
@@ -36,7 +37,64 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float *scales;
         float *output;
         MoEGroupedSourceRows sourceRows = MoEGroupedSourceRows::contiguous(1);
+        /// Original floating triplet, live only with a middle plane; the packed fields above are then unused.
+        DeviceMoEFloatingMatrixDesc floatingGate{}, floatingUp{}, floatingDown{};
+        DeviceMoEWeightFormat format{};
+        float *middle = nullptr; ///< [rows, F] FP32 SwiGLU rows.
+
+        /** @return Whether this verifier reads original FP32 activations instead of K32 packets. */
+        __host__ __device__ bool floating() const { return middle != nullptr; }
+        __host__ __device__ int intermediate() const { return floating() ? floatingUp.n : up.n; }
+        __host__ __device__ int width() const { return floating() ? floatingDown.n : down.n; }
     };
+
+    /**
+     * @brief Run the serial decode's original floating shared expert on every exact verifier row.
+     *
+     * One warp owns one (row, column): the same 256 ordered K partitions, FMA order and reduction tree as serial
+     * decode, so a row's bytes do not depend on how many rows are verified together.
+     */
+    template<DeviceMoEWeightFormat Format>
+    __device__ __forceinline__ void publishFloatingVerifierShared(const NativeSharedVerifier &a,
+        const float *hidden, unsigned rows, cooperative_groups::grid_group grid)
+    {
+        namespace warp = device_moe_floating_warp;
+        using expert::original_floating::projectWarp;
+        const auto first = blockIdx.x * warp::columns_per_block + threadIdx.x / warp::width;
+        const auto stride = gridDim.x * warp::columns_per_block;
+        const bool owner = threadIdx.x % warp::width == 0u;
+        const auto f = static_cast<unsigned>(a.floatingUp.n), width = static_cast<unsigned>(a.floatingDown.n);
+        for (auto work = first; work < rows * f; work += stride)
+        {
+            const auto *const row = hidden + static_cast<std::size_t>(work / f) * width;
+            const auto v = projectWarp<true>(a.floatingGate, a.floatingUp, static_cast<int>(work % f), Format,
+                [&](int k) { return row[k]; });
+            if (owner) a.middle[work] = device_swiglu_contract::swigluValue(v.first, v.second, a.operandLimit);
+        }
+        grid.sync();
+        for (auto work = first; work < rows * width; work += stride)
+        {
+            const auto *const row = a.middle + static_cast<std::size_t>(work / width) * f;
+            const auto v = projectWarp<false>(a.floatingDown, {}, static_cast<int>(work % width), Format,
+                [&](int k) { return row[k]; });
+            // The serial floating call folds one route of weight 1 from zero.
+            if (owner) a.output[work] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v.first));
+        }
+        grid.sync();
+    }
+
+    /** @brief Resolve the immutable storage format once, outside the projection loops. */
+    __device__ __forceinline__ void publishFloatingVerifierShared(const NativeSharedVerifier &a,
+        const float *hidden, unsigned rows, cooperative_groups::grid_group grid)
+    {
+        switch (a.format)
+        {
+        case DeviceMoEWeightFormat::BF16: return publishFloatingVerifierShared<DeviceMoEWeightFormat::BF16>(a, hidden, rows, grid);
+        case DeviceMoEWeightFormat::FP16: return publishFloatingVerifierShared<DeviceMoEWeightFormat::FP16>(a, hidden, rows, grid);
+        case DeviceMoEWeightFormat::FP32: return publishFloatingVerifierShared<DeviceMoEWeightFormat::FP32>(a, hidden, rows, grid);
+        default: __trap();
+        }
+    }
 
     /** @brief One CTA reuses its native argument storage after the Gate/Up grid join. */
     struct VerifierSharedTileScratch

@@ -1314,20 +1314,39 @@ namespace
                                        : preparation_->prepareOriginalResidentPrefillOperands(p->rows, ctx, stream);
             const auto &w = *prefillWorkspace_;
             std::optional<backend::DenseSharedPrefillBinding> shared;
-            std::optional<backend::GroupedVerifierSharedBinding> exactShared;
+            std::optional<std::variant<backend::GroupedVerifierSharedBinding, backend::FloatingVerifierSharedBinding>> exactShared;
             if (shared_ && verifier())
             {
                 using Policy = CUDAMoEBatchInvariantPolicy;
-                const auto native = [&](PreparedPostProjection &p) {
-                    const auto w = p.bind();
-                    const auto *descriptor = std::get_if<backend::NativeDecodeProjection>(&w);
-                    requirePost(descriptor, "Verifier shared projection requires original native quantised weights");
-                    return descriptor->weights;
-                };
                 const auto k32 = m * shared_->intermediate;
-                exactShared.emplace(backend::GroupedVerifierSharedBinding{native(sharedProjections_[0]),
-                    native(sharedProjections_[1]), native(sharedProjections_[2]), Policy::gate_up_k_partitions,
-                    Policy::down_k_partitions, shared_->swiglu_activation, code(k32), scale(k32), std::span<float>{sharedOutput(), m * width}});
+                const std::array weights{sharedProjections_[0].bind(), sharedProjections_[1].bind(), sharedProjections_[2].bind()};
+                if (const auto *gate = std::get_if<backend::FloatingDecodeProjection>(&weights[0]))
+                {
+                    // Serial decode evaluates a floating shared expert on FP32 activations; every verifier row must too.
+                    requirePost(shared_->gate_scratch != nullptr, "DeepSeek-V4 verifier post lost its shared SwiGLU rows");
+                    const auto matrix = [&](const backend::DecodeProjectionWeights &w) {
+                        const auto *p = std::get_if<backend::FloatingDecodeProjection>(&w);
+                        requirePost(p && p->encoding == gate->encoding, "DeepSeek-V4 verifier shared expert mixes weight formats");
+                        return DeviceMoEFloatingMatrixDesc{p->weights, p->columns, p->reduction};
+                    };
+                    using E = backend::FloatingDecodeProjection::Encoding;
+                    exactShared.emplace(backend::FloatingVerifierSharedBinding{matrix(weights[0]), matrix(weights[1]), matrix(weights[2]),
+                        gate->encoding == E::FP32 ? DeviceMoEWeightFormat::FP32 : gate->encoding == E::FP16 ? DeviceMoEWeightFormat::FP16
+                            : DeviceMoEWeightFormat::BF16, shared_->swiglu_activation,
+                        std::span<float>{f32({*shared_->gate_scratch, shared_->gate_scratch_buffer_id}, k32, true), k32},
+                        std::span<float>{sharedOutput(), m * width}});
+                }
+                else
+                {
+                    const auto native = [&](const backend::DecodeProjectionWeights &w) {
+                        const auto *descriptor = std::get_if<backend::NativeDecodeProjection>(&w);
+                        requirePost(descriptor, "DeepSeek-V4 verifier shared expert mixes weight formats");
+                        return descriptor->weights;
+                    };
+                    exactShared.emplace(backend::GroupedVerifierSharedBinding{native(weights[0]), native(weights[1]), native(weights[2]),
+                        Policy::gate_up_k_partitions, Policy::down_k_partitions, shared_->swiglu_activation, code(k32), scale(k32),
+                        std::span<float>{sharedOutput(), m * width}});
+                }
             }
             else if (shared_)
             {

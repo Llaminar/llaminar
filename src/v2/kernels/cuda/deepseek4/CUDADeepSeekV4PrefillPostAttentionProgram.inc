@@ -791,9 +791,27 @@ namespace llaminar2::deepseek4::cuda
                 b.combined.data(), b.routed.routed.data(),
                 !std::holds_alternative<ColocatedCPUPostAttention>(b.boundary));
         post::NativeSharedVerifier verifierShared{};
-        if (b.verifierShared)
+        if (const auto *f = b.verifierShared ? std::get_if<FloatingVerifierSharedBinding>(&*b.verifierShared) : nullptr)
         {
-            const auto &v = *b.verifierShared;
+            const int intermediate = f->up.n;
+            const auto matches = [](const DeviceMoEFloatingMatrixDesc &w, int n, int k) { return w.valid() && w.n == n && w.k == k; };
+            if (intermediate <= 0 || !matches(f->gate, intermediate, width) || !matches(f->up, intermediate, width) ||
+                !matches(f->down, width, intermediate) || deviceMoEFloatingElementBytes(f->format) == 0u ||
+                f->output.data() == b.combined.data() || f->output.data() == b.routed.routed.data() || f->output.data() == f->middle.data())
+                throw std::invalid_argument("DeepSeek-V4 verifier shared requires its original disjoint floating triplet");
+            requirePostSpan(f->middle, static_cast<std::size_t>(rows) * intermediate, "verifier shared FP32 SwiGLU");
+            requirePostSpan(f->output, hiddenElements, "verifier shared FP32 output");
+            verifierShared.operandLimit = f->activation.operandLimit();
+            verifierShared.output = f->output.data();
+            verifierShared.floatingGate = f->gate;
+            verifierShared.floatingUp = f->up;
+            verifierShared.floatingDown = f->down;
+            verifierShared.format = f->format;
+            verifierShared.middle = f->middle.data();
+        }
+        else if (b.verifierShared)
+        {
+            const auto &v = std::get<GroupedVerifierSharedBinding>(*b.verifierShared);
             const int intermediate = v.gate.n;
             if (!v.gate.valid() || !v.up.valid() || !v.down.valid() || intermediate <= 0 || intermediate % 32 ||
                 v.up.n != intermediate || v.gate.k != width || v.up.k != width || v.down.k != intermediate ||

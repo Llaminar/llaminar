@@ -551,7 +551,37 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         {
             // Reuse the recorded first trunk/input row without changing its
             // route law or borrowing the ordinary prefill count.
-            const auto captureExact = [&](int widthRows, llaminar2::CUDAGraphCapture &capture) {
+            using SharedFormat = llaminar2::DeviceMoEWeightFormat;
+            // The published Vision-Exp target keeps its shared expert in BF16; the original triplet is never requantised.
+            const auto floatingShared = [&](unsigned seed, std::size_t count) {
+                auto values = randomVector(count, seed, 0.03125f);
+                for (auto &v : values) v = std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xffff0000u);
+                return values;
+            };
+            const auto fsG = floatingShared(881u, static_cast<std::size_t>(intermediate) * width);
+            const auto fsU = floatingShared(882u, static_cast<std::size_t>(intermediate) * width);
+            const auto fsD = floatingShared(883u, static_cast<std::size_t>(intermediate) * width);
+            DeviceBuffer<float> wideG(fsG.size()), wideU(fsU.size()), wideD(fsD.size());
+            DeviceBuffer<std::uint16_t> halfG(fsG.size()), halfU(fsU.size()), halfD(fsD.size());
+            const auto uploadBoth = [&](DeviceBuffer<float> &wide, DeviceBuffer<std::uint16_t> &half, const std::vector<float> &values) {
+                std::vector<std::uint16_t> words(values.size());
+                for (std::size_t i = 0; i < values.size(); ++i)
+                    words[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(values[i]) >> 16u);
+                upload(wide, values);
+                upload(half, words);
+            };
+            uploadBoth(wideG, halfG, fsG);
+            uploadBoth(wideU, halfU, fsU);
+            uploadBoth(wideD, halfD, fsD);
+            // Serial decode's law on the host: 256 ordered K partitions of FMAs, then the 128, 64, ... 1 tree.
+            const auto serialDot = [](const float *x, const float *w, int reduction) {
+                std::array<float, 256> sums{};
+                for (int k = 0; k < reduction; ++k) sums[k % 256] = std::fma(x[k], w[k], sums[k % 256]);
+                for (int stride = 128; stride > 0; stride /= 2)
+                    for (int i = 0; i < stride; ++i) sums[i] += sums[i + stride];
+                return sums[0];
+            };
+            const auto captureExact = [&](int widthRows, llaminar2::CUDAGraphCapture &capture, std::optional<SharedFormat> format) {
                 auto exact = binding;
                 const RowExtent fixed{widthRows, nullptr};
                 exact.rows = llaminar2::DeviceRowRange::fullyActive(widthRows);
@@ -565,6 +595,17 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                     sharedG, sharedU, sharedD, gateParts, downParts,
                     llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp),
                     span(sharedCodes), span(sharedScales), span(shared)};
+                if (format)
+                {
+                    const auto matrix = [&](auto &wide, auto &half, int n, int k) {
+                        return llaminar2::DeviceMoEFloatingMatrixDesc{*format == SharedFormat::BF16
+                            ? static_cast<const void *>(half.data) : static_cast<const void *>(wide.data), n, k};
+                    };
+                    exact.verifierShared = backend::FloatingVerifierSharedBinding{
+                        matrix(wideG, halfG, intermediate, width), matrix(wideU, halfU, intermediate, width),
+                        matrix(wideD, halfD, width, intermediate), *format,
+                        llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp), span(sharedGate), span(shared)};
+                }
                 exact.shared.reset();
                 exact.dsparkTape = backend::DSparkHCTape{
                     span(hcTape).subspan(1, widthRows * tapeLayers * width), widthRows, tapeLayers, tapeOrdinal};
@@ -575,36 +616,60 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 EXPECT_EQ(capture.computeNodeCount(), 1u);
                 ASSERT_TRUE(capture.instantiate());
             };
-            llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
-            ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact));
-            ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact));
-            std::vector<float> first;
-            for (auto *capture : {&groupedExact, &singletonExact, &groupedExact})
+            for (const auto format : {std::optional<SharedFormat>{}, std::optional{SharedFormat::BF16}, std::optional{SharedFormat::FP32}})
             {
-                reset();
-                upload(attention, randomVector(attention.count, 541u, 0.71875f));
-                upload(residual, randomVector(residual.count, 542u, 0.21875f));
-                upload(hcTape, std::vector<float>(hcTape.count, guard));
-                ASSERT_TRUE(capture->launch());
-                const auto actual = download(layerTrunk);
-                auto expectedTape = std::vector<float>(hcTape.count, guard);
-                const int live = capture == &singletonExact ? 1 : 3;
-                for (int row = 0; row < live; ++row)
-                    for (int col = 0; col < width; ++col)
+                SCOPED_TRACE(format ? static_cast<int>(*format) : -1);
+                llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
+                ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact, format));
+                ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact, format));
+                std::vector<float> first;
+                for (auto *capture : {&groupedExact, &singletonExact, &groupedExact})
+                {
+                    reset();
+                    upload(attention, randomVector(attention.count, 541u, 0.71875f));
+                    upload(residual, randomVector(residual.count, 542u, 0.21875f));
+                    upload(hcTape, std::vector<float>(hcTape.count, guard));
+                    ASSERT_TRUE(capture->launch());
+                    const auto actual = download(layerTrunk);
+                    auto expectedTape = std::vector<float>(hcTape.count, guard);
+                    const int live = capture == &singletonExact ? 1 : 3;
+                    for (int row = 0; row < live; ++row)
+                        for (int col = 0; col < width; ++col)
+                        {
+                            float mean = actual[row * hc * width + col];
+                            for (int lane = 1; lane < hc; ++lane)
+                                mean += actual[(row * hc + lane) * width + col];
+                            expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                        }
+                    const auto tape = download(hcTape);
+                    EXPECT_EQ(std::memcmp(tape.data(), expectedTape.data(), tape.size() * sizeof(float)), 0);
+                    const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
+                    ASSERT_TRUE(std::isfinite(actual.front()));
+                    EXPECT_NE(actual.front(), guard);
+                    EXPECT_TRUE(std::all_of(actual.begin() + cells, actual.end(), [&](float v) { return v == guard; }));
+                    if (format)
                     {
-                        float mean = actual[row * hc * width + col];
-                        for (int lane = 1; lane < hc; ++lane)
-                            mean += actual[(row * hc + lane) * width + col];
-                        expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                        const auto input = download(normalized), output = download(shared);
+                        std::vector<float> middle(intermediate);
+                        for (int row = 0; row < live; ++row)
+                        {
+                            const auto *x = input.data() + row * width;
+                            for (int c = 0; c < intermediate; ++c)
+                                middle[c] = llaminar2::device_swiglu_contract::swigluValue(
+                                    serialDot(x, fsG.data() + static_cast<std::size_t>(c) * width, width),
+                                    serialDot(x, fsU.data() + static_cast<std::size_t>(c) * width, width), clamp);
+                            for (int c = 0; c < width; ++c)
+                            {
+                                const float want = 0.f + serialDot(middle.data(), fsD.data() + static_cast<std::size_t>(c) * intermediate, intermediate);
+                                ASSERT_EQ(std::bit_cast<std::uint32_t>(output[row * width + c]), std::bit_cast<std::uint32_t>(want))
+                                    << "floating shared expert differs from serial decode at row " << row << " column " << c;
+                            }
+                        }
+                        EXPECT_TRUE(std::all_of(output.begin() + live * width, output.end(), [&](float v) { return v == guard; }));
                     }
-                const auto tape = download(hcTape);
-                EXPECT_EQ(std::memcmp(tape.data(), expectedTape.data(), tape.size() * sizeof(float)), 0);
-                const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
-                ASSERT_TRUE(std::isfinite(actual.front()));
-                EXPECT_NE(actual.front(), guard);
-                EXPECT_TRUE(std::all_of(actual.begin() + cells, actual.end(), [&](float v) { return v == guard; }));
-                if (first.empty()) first = actual;
-                else EXPECT_EQ(std::memcmp(first.data(), actual.data(), cells * sizeof(float)), 0);
+                    if (first.empty()) first = actual;
+                    else EXPECT_EQ(std::memcmp(first.data(), actual.data(), cells * sizeof(float)), 0);
+                }
             }
         }
 
