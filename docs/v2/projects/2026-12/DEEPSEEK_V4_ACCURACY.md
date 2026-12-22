@@ -16,9 +16,22 @@ See `.agents/llaminar-testing/references/accuracy-panels.md` and [prefill arithm
   Exact: 469 vs vLLM 475/467/477. Paired difference −0.347 pp; one-sided 95% lower bound −1.389 pp
   clears −2 pp (40,000 question resamples, seed 20261218). Non-inferiority only. The Dec 18 control
   failed (460, lower bound −2.141 pp).
-- **Mixed CUDA TP2 + two CPU shards:** a separate coordinated observer using TC8
-  and static placement matched the prior mixed build on 10 short and 9 long full-vocabulary FP32 rows,
-  byte-for-byte including reset. This does not transfer the TP2 answer result to mixed service.
+- **Static TP2 + two CPU shards:** TC8 matched its prior mixed build, including resets.
+
+### Archived cross-topology comparison
+
+Auto100 `ac8773b5e87869b2`: TP2 and mixed agreed on all 19 winners but differed in
+2,456,319 of 2,456,320 FP32 words. Each reproduced its own reset bytes. Both missed
+`archive-b33:decode:1` against CPU. Prompt-balanced **KL(CPU ‖ native)** in nats:
+
+| CPU reference | TP2 prefill / decode | Mixed prefill / decode |
+|---|---:|---:|
+| Layer-major, 10 short rows | 0.007343 / 0.006384 | 0.008134 / 0.007587 |
+| Grouped BLAS, 9 long rows | 6.916e−6 / 2.472e−6 | 2.821e−7 / 9.051e−7 |
+
+Same 33,024 context, different chunks: TP2 12,288 / 16,384, mixed 4,096. Not a
+placement-only test, [512-row replay](DEEPSEEK_V4_BENCHMARK.md#static-mixed-execution-dec-22)
+or mixed answer qualification. Diagnostic `723ac01cd364073b`.
 
 ## Frozen-history paired panel
 
@@ -51,10 +64,8 @@ mean top-5 overlap decrease ≤ 0.10 and top-1 agreement decrease ≤ 0.34 — 4
 `cuda-tp2` and `cuda-hosted-cpu-experts` (94 checks). Missing offsets, including the pooled decode offset, are
 rejected.
 
-**Observer.** Requires the exact model file, one local rank, MTP off, prefix cache disabled and a fresh output
-directory. After the run it resets and re-observes every history and requires byte-equal logits; the score
-rejects missing, extra, misaligned, altered or aliased reset banks and receipts without per-history reset
-rows. A rejected request neither creates the output directory nor replaces a receipt.
+**Observer.** Exact model, one local rank (separate two-rank diagnostic for mixed), MTP and prefix cache
+off, fresh output. The scorer requires distinct, aligned, byte-equal reset banks for every history.
 
 **Reference bank.** CPU, FP32, PyTorch `2.11.0+cu128`, 4 threads, layer-major execution; banks
 `350dc6c39718…` (`archive-a15`), `d0e215a9f8b3…` (`archive-b33`), `00c45f0f31d5…` (`needle-127`); receipt
@@ -183,14 +194,11 @@ compensated profile scored 94.63% top-1 and 91.37% top-5; its top-1 delta was �
 
 ### Earlier single-term mixer evidence
 
-vLLM is a practical comparator, not an infallible oracle. On 8 × 256 teacher-forced rows with vLLM top-20
-logprobs (no full vLLM logits), equal-history top-1 agreement was vLLM against itself 95.19% (95% CI
-90.86–98.63) and the BF16 mixer profile against vLLM 95.27% (91.49–98.45); the difference (+0.08 pp,
-−3.61 to +3.23) shows neither superiority nor equivalence. Detecting a 5% regression in graded answers needs
-about 59 independent prompts, a 1% regression about 299. The required evaluation keeps full-logit teacher
-forcing separate from paired generated answers, captures the effective admission, stop and sampler
-provenance of both engines, and predeclares calibration and held-out prompts, sample sizes, margins and
-graders.
+On 8 × 256 teacher-forced rows (vLLM top-20 logprobs only), equal-history top-1 agreement was
+95.19% for vLLM vs itself (95% CI 90.86–98.63) and 95.27% for BF16 vs vLLM (91.49–98.45).
+The difference (+0.08 pp, −3.61 to +3.23) establishes neither superiority nor equivalence.
+Keep full-logit and generated-answer panels separate. Freeze prompts, sample sizes, margins and
+graders; record admission, stops and sampling.
 
 ## Reference-pack exposure
 
