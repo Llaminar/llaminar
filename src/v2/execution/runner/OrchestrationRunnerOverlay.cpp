@@ -3,6 +3,8 @@
  * @brief OrchestrationRunner MoE overlay residency authority, maintenance, sealing, and serving-family setup.
  */
 
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "OrchestrationRunnerInternal.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
@@ -395,6 +397,11 @@ namespace llaminar2
                         auto inputs = buildMoEOverlayMemoryPlanInputs(
                             memory_request, candidate_resident_rows);
                         inputs.local_capacity.retained_host_services=host_service_projection;
+                        if (plan_.speculation)
+                            inputs.local_capacity.declare_speculation = [this](DevicePlanConfig &member, int members) {
+                                deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(),
+                                    *plan_.speculation, config_.top_k, member, members);
+                            };
                         auto capacity = MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity);
                         local_candidate.emplace(LocalCapacityCandidate{
                             std::move(inputs), std::move(capacity)});
@@ -615,6 +622,9 @@ namespace llaminar2
                     plan_.runtime.resident_graph_rows =
                         selected_local_capacity->resident_graph_rows;
                     plan_.runtime.deepseek_v4_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::ExactQ8;
+                    dspark_cuda_requirements_.clear();
+                    for (const auto &cfg : selected_local_capacity->device_inputs)
+                        if (cfg.dspark_cuda) dspark_cuda_requirements_.push_back(cfg.dspark_cuda);
                     for (const auto &cfg : selected_local_capacity->device_inputs)
                         if (deepseek4::requiresGroupedRoutedPrefillWorkspace(cfg.deepseek_v4_resolved_routed_prefill_arithmetic))
                             plan_.runtime.deepseek_v4_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic;

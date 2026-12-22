@@ -1566,7 +1566,7 @@ namespace llaminar2
 
     void OrchestrationRunner::requireDSparkRequestSampling(const SamplingParams &sampling) const
     {
-        if (!plan_.speculation || (!dspark_cpu_requirements_ && !dspark_cuda_requirements_))
+        if (!plan_.speculation || (!dspark_cpu_requirements_ && dspark_cuda_requirements_.empty()))
             throw std::logic_error("DeepSeek-V4 DSpark sampling requires the original admitted pair");
         // The CPU target applies the ordinary sampler's complete law.
         if (dspark_cpu_requirements_)
@@ -1578,7 +1578,7 @@ namespace llaminar2
                     "greedy excludes sampled requests");
             return;
         }
-        const int targetSupport = std::min(sampling_math::kMaxTopK, dspark_cuda_requirements_->weights().manifest().block().vocab);
+        const int targetSupport = std::min(sampling_math::kMaxTopK, dspark_cuda_requirements_.front()->weights().manifest().block().vocab);
         if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f ||
             !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.has_penalties() || sampling.top_k < 0 ||
             (!sampling.is_greedy() && (plan_.speculation->verification() != MTPVerifyMode::SpeculativeSampling ||

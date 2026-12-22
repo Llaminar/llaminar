@@ -1554,7 +1554,7 @@ namespace llaminar2
             }
         }
         dspark_cpu_requirements_.reset();
-        dspark_cuda_requirements_.reset();
+        dspark_cuda_requirements_.clear();
         model_ctx_.reset();
 
         if (exports_reusable_model_context)
@@ -2998,12 +2998,12 @@ namespace llaminar2
         if (const auto &block = plan_.speculation)
         {
             if (device_configs.size() != 1 || imported_model_context_reuse_authority_ || dspark_cpu_requirements_ ||
-                dspark_cuda_requirements_ || snapshot_capture_setup_.enabled())
+                !dspark_cuda_requirements_.empty() || snapshot_capture_setup_.enabled())
                 return setError("DeepSeek-V4 DSpark requires its one fresh original continuation without diagnostic graph variants");
             auto &input = device_configs.front();
             deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(), *block, config_.top_k, input);
             dspark_cpu_requirements_ = input.dspark_cpu;
-            dspark_cuda_requirements_ = input.dspark_cuda;
+            if (input.dspark_cuda) dspark_cuda_requirements_.push_back(input.dspark_cuda);
         }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
@@ -3805,6 +3805,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.dspark_cuda = dspark_cuda_requirements_;
         mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
@@ -3968,7 +3969,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
-        if (plan_.speculation && !dspark_cpu_requirements_ && !dspark_cuda_requirements_)
+        if (plan_.speculation && !dspark_cpu_requirements_ && dspark_cuda_requirements_.size() != 1)
             return setError("DeepSeek-V4 DSpark requires its original admitted cold pair");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();
@@ -4029,7 +4030,7 @@ namespace llaminar2
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
         runner_config.dspark_cpu = dspark_cpu_requirements_;
         runner_config.mtp_draft_diet = config_.mtp_draft_diet;
-        runner_config.dspark_cuda = dspark_cuda_requirements_;
+        if (!dspark_cuda_requirements_.empty()) runner_config.dspark_cuda = dspark_cuda_requirements_.front();
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

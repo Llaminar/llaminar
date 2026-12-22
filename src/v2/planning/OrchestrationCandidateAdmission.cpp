@@ -390,6 +390,11 @@ namespace llaminar2
                     inputs.local_capacity.native_ordering_events=policy.native_ordering_events;
                     inputs.local_capacity.retained_host_services = projectPlanningHostServiceBudget(
                         policy.retained_host_services, candidate.membership, ranks[index].rank);
+                    if (ranks[index].speculation)
+                        inputs.local_capacity.declare_speculation = [&](DevicePlanConfig &member, int members) {
+                            deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *ranks[index].speculation,
+                                config.top_k, member, members);
+                        };
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());

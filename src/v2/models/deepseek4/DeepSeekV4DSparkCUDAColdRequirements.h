@@ -55,6 +55,8 @@ public:
         int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
         DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1);
 
+    /** @return Participants of the target's local tensor-parallel domain; 1 for a whole target. */
+    [[nodiscard]] int members() const noexcept { return members_; }
     /** @return Frozen allocator identity, including original MPI rank. */
     [[nodiscard]] auto participant() const noexcept { return participant_; }
     /** @return The same distinct source preparation used by the CUDA graph family. */
@@ -83,7 +85,7 @@ private:
     DeepSeekV4DSparkCUDAColdRequirements(PhysicalMemoryAllocatorIdentity participant,
         DrafterPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
         std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace,
-        DeepSeekV4VerifierWorkspace verifier, int contextLimit, DSparkVerificationDepthMode depth);
+        DeepSeekV4VerifierWorkspace verifier, int contextLimit, DSparkVerificationDepthMode depth, int members);
 
     const PhysicalMemoryAllocatorIdentity participant_;
     const DrafterPairedWeightRequirements weights_;
@@ -93,6 +95,7 @@ private:
     const DeepSeekV4VerifierWorkspace verifier_;
     const int context_limit_;
     const DSparkVerificationDepthMode depth_;
+    int members_; ///< Participants of the target's local tensor-parallel domain; 1 for a whole target.
 };
 } // namespace deepseek4
 } // namespace llaminar2

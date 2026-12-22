@@ -3145,9 +3145,12 @@ namespace llaminar2
         if (const auto &paired = config.dspark_cuda)
         {
             const auto &loader = model_ctx->concreteLoader();
+            // One whole continuation, or one equal member of a local tensor-parallel domain.
+            const bool sharded = paired->members() > 1;
             if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
-                config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
-                config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
+                config.batch_size != 1 || config.pp_stage_config || static_cast<bool>(config.tp_ctx) != sharded ||
+                (sharded && (!config.tp_ctx->isLocal() || config.tp_ctx->degree() != paired->members())) ||
+                static_cast<bool>(config.moe_routed_expert_plan) != sharded || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
                 retainsMTPGraphCapacity(config.mtp) || loader.drafterManifest() != &paired->weights().manifest() ||
                 loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");

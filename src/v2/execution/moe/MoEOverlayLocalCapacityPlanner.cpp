@@ -1308,6 +1308,17 @@ namespace llaminar2
                     for (auto &cfg : configs)
                         if (nativeShard(cfg)) cfg.deepseek_v4_resolved_routed_prefill_arithmetic = grouped;
             }
+            if (rank_plan.speculation)
+            {
+                const auto owner = [](const DevicePlanConfig &cfg) {
+                    return cfg.routed_projection_workspace == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+                };
+                const auto members = std::count_if(configs.begin(), configs.end(), owner);
+                if (!input.declare_speculation || members != static_cast<std::ptrdiff_t>(rank_plan.local_tp_devices.size()))
+                    throw std::invalid_argument("DeepSeek-V4 speculation requires every member of the local CUDA tensor-parallel domain");
+                for (auto &cfg : configs)
+                    if (owner(cfg)) input.declare_speculation(cfg, static_cast<int>(members));
+            }
             return {.device_inputs = std::move(configs), .resource_devices = std::move(resource_devices),
                 .endpoint_devices = std::move(endpoint_devices), .activation_channel_plan = std::move(activation_channel_plan),
                 .cpu_joint=std::move(cpu_joint)};

@@ -17,13 +17,15 @@
 namespace llaminar2::deepseek4
 {
 void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &target, const SpeculativePlan &plan,
-    int targetSupport, DevicePlanConfig &participant)
+    int targetSupport, DevicePlanConfig &participant, int members)
 {
     if (participant.dspark_cpu || participant.dspark_cuda)
         throw std::logic_error("DeepSeek-V4 speculation declared its memory twice");
     const int vocab = target.memoryProfile().vocab_size;
     const PhysicalMemoryAllocatorIdentity owner{participant.world_rank, participant.device};
     const int proposals = std::min(5, vocab), support = std::clamp(targetSupport, 1, vocab);
+    if (members < 1 || (participant.device.is_cpu() && members != 1))
+        throw std::invalid_argument("DeepSeek-V4 speculation is not tensor parallel on CPU");
     if (participant.device.is_cpu())
         participant.dspark_cpu = DSparkCPUColdExecutionRequirements::declare(loader, target, owner, plan.contextLimit(),
             plan.retainedRows(), {.proposalSupport = proposals, .targetSupport = support});
@@ -31,7 +33,7 @@ void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &
         participant.dspark_cuda = DeepSeekV4DSparkCUDAColdRequirements::declare(loader, target, owner, plan.contextLimit(),
             plan.retainedRows(), {.proposalSupport = proposals, .targetSupport = support},
             plan.depthPolicy() == SpeculativeDepthPolicy::ConfidenceCost
-                ? DSparkVerificationDepthMode::ConfidenceCost : DSparkVerificationDepthMode::Fixed);
+                ? DSparkVerificationDepthMode::ConfidenceCost : DSparkVerificationDepthMode::Fixed, members);
     participant.source_tensor_index = target.tensorIndex();
 }
 } // namespace llaminar2::deepseek4

@@ -2759,15 +2759,15 @@ namespace llaminar2
         }
         if (const auto &block = plan_.speculation)
         {
-            auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
-            const bool cuda = primaryDeviceId().is_gpu();
-            if (!native || (cuda ? !native->hasAdmittedDSparkCUDARequest() : !native->hasAdmittedDSparkCPURequest()) ||
+            auto *cuda = primaryDeviceId().is_gpu() ? dynamic_cast<ISpeculativeCUDAContinuation *>(runner_.get()) : nullptr;
+            auto *native = primaryDeviceId().is_cpu() ? dynamic_cast<DeviceGraphOrchestrator *>(runner_.get()) : nullptr;
+            if ((!cuda && !native) || (cuda ? !cuda->hasAdmittedDSparkCUDARequest() : !native->hasAdmittedDSparkCPURequest()) ||
                 (decode_step_token_budget_ > 0 && !decode_step_boundary_))
             {
                 result.error = "DeepSeek-V4 DSpark decode requires its original admitted request and an explicit publication boundary";
                 return result;
             }
-            if (native->get_position() == block->contextLimit())
+            if (runner_->get_position() == block->contextLimit())
             {
                 prefill_logits_ready_ = false;
                 result.is_complete = true;
@@ -2791,7 +2791,7 @@ namespace llaminar2
                 bool paused, stopped, contextExhausted;
                 if (cuda)
                 {
-                    const auto window = native->decodeDSparkCUDAWindow(budget);
+                    const auto window = cuda->decodeDSparkCUDAWindow(budget);
                     tokens = window.tokens;
                     transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
                     rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;

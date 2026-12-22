@@ -491,10 +491,11 @@ namespace llaminar2
         }
         if (plan_.speculation)
         {
-            const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
-            const bool cuda = primaryDeviceId().is_gpu();
-            if (!native || !(cuda ? native->hasPreparedDSparkCUDAProgram() : native->hasPreparedDSparkCPUProgram()) ||
-                (cuda ? native->hasAdmittedDSparkCUDARequest() : native->hasAdmittedDSparkCPURequest()))
+            const auto *cuda = primaryDeviceId().is_gpu() ? dynamic_cast<const ISpeculativeCUDAContinuation *>(runner_.get()) : nullptr;
+            const auto *native = primaryDeviceId().is_cpu() ? dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get()) : nullptr;
+            if ((!cuda && !native) ||
+                !(cuda ? cuda->hasPreparedDSparkCUDAProgram() : native->hasPreparedDSparkCPUProgram()) ||
+                (cuda ? cuda->hasAdmittedDSparkCUDARequest() : native->hasAdmittedDSparkCPURequest()))
                 return setError("DeepSeek-V4 DSpark prefill requires a fresh original paired request");
             try { requireDSparkRequestSampling(active_sampling_params_); }
             catch (const std::exception &error) { return setError(error.what()); }
@@ -709,10 +710,10 @@ namespace llaminar2
             {
                 try
                 {
-                    auto &native = dynamic_cast<DeviceGraphOrchestrator &>(*runner_);
                     const auto &sampling = active_sampling_params_;
                     if (runner_->primaryDeviceId().is_cpu())
                     {
+                        auto &native = dynamic_cast<DeviceGraphOrchestrator &>(*runner_);
                         deepseek4::DSparkCPUGenerationRequest request{.sampling = deepseek4::DSparkCPUGreedyRequest{},
                             .comparisons = block->comparisons(),
                             .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
@@ -740,7 +741,7 @@ namespace llaminar2
                             request.price = deepseek4::speculativeTransactionPrice(block->method(), DeviceType::CUDA);
                         if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDACompactRequest{
                             sampling.top_k, sampling.top_p, sampling.temperature};
-                        native.admitDSparkCUDARequest(request);
+                        dynamic_cast<ISpeculativeCUDAContinuation &>(*runner_).admitDSparkCUDARequest(request);
                     }
                 }
                 catch (const std::exception &error)

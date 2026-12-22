@@ -21,9 +21,10 @@ class SpeculativePlan;
  * @param target Published metadata of the same target and drafter pair.
  * @param plan Resolved method, depth policy and retained widths.
  * @param targetSupport Sampling support to retain, clamped to the vocabulary.
- * @param[in,out] participant The one continuation; it receives the declaration of its backend.
+ * @param[in,out] participant One continuation owner; it receives the declaration of its backend.
+ * @param members Owners in the target's local tensor-parallel domain. Each declares its own copy of the drafter.
  * @details Planner and runner must quote identical bytes, so neither builds this input itself.
  */
 void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &target, const SpeculativePlan &plan,
-    int targetSupport, DevicePlanConfig &participant);
+    int targetSupport, DevicePlanConfig &participant, int members = 1);
 } // namespace llaminar2::deepseek4

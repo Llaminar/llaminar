@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "ISpeculativeCUDAContinuation.h"
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
@@ -729,7 +730,8 @@ namespace llaminar2
                                     public ICPUCurrentBatchLLEPPhysicalExecutor,
                                     public IMoEOverlayDeviceInferenceBoundary,
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
-                                    public IPrefixRestoreSourceRetirement
+                                    public IPrefixRestoreSourceRetirement,
+                                    public ISpeculativeCUDAContinuation
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -1412,13 +1414,13 @@ namespace llaminar2
         /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
         void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
-        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
+        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
         /** @return Whether the program borrows the current request's immutable stop and sample policy. */
-        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept;
+        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
         /** @brief Bind the current request after its original prefill has retired. */
-        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request);
+        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
         /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
-        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget);
+        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.

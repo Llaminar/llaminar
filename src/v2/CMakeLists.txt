@@ -2029,6 +2029,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
+    execution/local_execution/orchestrators/RankOrchestratorSpeculation.cpp
     execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp

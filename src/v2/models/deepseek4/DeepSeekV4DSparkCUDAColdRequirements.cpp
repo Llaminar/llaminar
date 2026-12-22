@@ -132,17 +132,17 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
 
     auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
-        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth));
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth, members));
 }
 
 DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
     PhysicalMemoryAllocatorIdentity participant, DrafterPairedWeightRequirements weights,
     std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
     llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier, int contextLimit,
-    DSparkVerificationDepthMode depth)
+    DSparkVerificationDepthMode depth, int members)
     : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
       activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier)),
-      context_limit_(contextLimit), depth_(depth)
+      context_limit_(contextLimit), depth_(depth), members_(members)
 {}
 
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,
@@ -152,11 +152,11 @@ void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProf
         input.execution_role != DeviceExecutionMemoryRole::ContinuationGraph || input.first_layer != 0 ||
         (input.last_layer >= 0 && input.last_layer != profile.mainLayerCount() - 1) ||
         !input.owns_embedding || input.ordinary_terminal_projection.hasExplicitRows() ||
-        input.batch_size != 1 || input.total_shards != 1 || input.concurrent_workspace_owners != 1 ||
-        input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() ||
+        input.batch_size != 1 || input.total_shards != members_ || input.concurrent_workspace_owners != 1 ||
+        input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() != (members_ > 1) ||
         input.routed_expert_compact_buffer_lifetime != RoutedExpertCompactBufferLifetime::PerLayerGraphOwned ||
         input.mtp_enabled)
-        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original whole continuation");
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original continuation or its tensor-parallel share");
 }
 
 PhysicalMemoryPlanBuilder DeepSeekV4DSparkCUDAColdRequirements::extendColdPlan(
