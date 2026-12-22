@@ -188,6 +188,8 @@ void generate(const std::filesystem::path &path, const Case *speculation, std::a
     const auto &exec = debugEnv().execution;
     auto ladder = normalizePrefillGraphBuckets(exec.prefill_graph_bucket_sizes);
     if (paired) std::erase_if(ladder, [&](int rows) { return rows > speculation->chunkRows; });
+    // No default bucket is narrower than the draft window, so a case below it names its own.
+    if (ladder.empty()) ladder = {speculation->chunkRows};
     ASSERT_FALSE(ladder.empty());
     const auto resident = MemoryPlanner::planLargestFittingResidentGraphRows(meta.memoryProfile(), {input}, ladder);
     ASSERT_TRUE(resident.fits());
@@ -306,6 +308,12 @@ TEST_P(CUDADeepSeekV4Speculation, GreedyFixedDepthMatchesSerial) { check({.metho
  * once declared for the whole context and rejected the chunk-wide position rows.
  */
 TEST_P(CUDADeepSeekV4Speculation, ShortPrefillChunkMatchesSerial) { check({.method = GetParam(), .chunkRows = kContext / 4}, true); }
+
+/**
+ * @test Chunks narrower than the draft window declare a smaller committed-context workspace and append side by side.
+ * @details The 17-token prompt takes three chunks, and the last one wraps the 16-row window.
+ */
+TEST_P(CUDADeepSeekV4Speculation, NarrowPrefillChunksMatchSerial) { check({.method = GetParam(), .chunkRows = 8}, true); }
 
 /** @test The device's confidence-priced depth changes work, never greedy output. */
 TEST_P(CUDADeepSeekV4Speculation, GreedyAdaptiveDepthMatchesSerial)

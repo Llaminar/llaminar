@@ -11453,7 +11453,7 @@ if(HAVE_CUDA)
         REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf"
         MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
     foreach(method IN ITEMS dspark nextn)
-        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial ShortPrefillChunkMatchesSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays)
+        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial ShortPrefillChunkMatchesSerial NarrowPrefillChunksMatchSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays)
             add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_${case}
                 COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
                     --gtest_filter=Method/CUDADeepSeekV4Speculation.${case}/${method}
