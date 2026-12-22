@@ -78,11 +78,13 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     const HCWriteArgs terminal{extent, hc, width, combined.data + 1, ffnPost.data, ffnComb.data, trunk.data + 1, trunk.data + 1};
     const auto activation = llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp);
     const auto &format = llaminar2::test::quantizedMoEVerifierFormat("MXFP4");
-    // Eight distinct weight triplets suffice: both selected ranges contain
-    // unique sources, even when the 256-expert tournament reverses direction.
+    // Each selected slot must name a distinct triplet, including the second
+    // pass through the eight publisher warps. Equal weights eight slots apart
+    // would hide an overwrite before a warp retires its preceding descriptor.
+    constexpr int triplets = 16;
     std::vector<decltype(format.create({f, width}, 0u))> sources;
     std::vector<llaminar2::TensorBase *> views;
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < triplets; ++i)
     {
         sources.push_back(format.create({f, width}, 9281u + 3u * i));
         sources.push_back(format.create({f, width}, 9282u + 3u * i));
@@ -90,10 +92,10 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     }
     for (const auto &w : sources) views.push_back(w.get());
     auto prepared = llaminar2::test::makeGpuPreparedGemmBatch(views, device, "dsv4.qfn.decode.hopper");
-    for (int topK : {6, 7})
+    for (int topK : {6, 7, 9, 16})
     {
         SCOPED_TRACE(topK);
-        const int experts = topK == 6 ? 256 : 8;
+        const int experts = topK == 6 ? 256 : topK == 7 ? 8 : 32;
         DeviceBuffer<float> bias(experts), logits(experts), ids(topK), weights(topK), scales(topK * f / 32),
             gatePartials(f * gateParts * topK), upPartials(f * gateParts * topK),
             downPartials(width * downParts * topK), canonical(topK * width);
@@ -111,13 +113,25 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
         std::vector<Desc> g(experts), u(experts), d(experts);
         for (int i = 0; i < experts; ++i)
         {
-            const int j = 3 * (i % 8);
+            const int j = 3 * (i % triplets);
             ASSERT_TRUE(prepared[j].kernel->inspectPreparedNativeQuantisedMatrixDesc(g[i]));
             ASSERT_TRUE(prepared[j + 1].kernel->inspectPreparedNativeQuantisedMatrixDesc(u[i]));
             ASSERT_TRUE(prepared[j + 2].kernel->inspectPreparedNativeQuantisedMatrixDesc(d[i]));
             r.banks[0].local_compute_mask[i] = r.banks[0].resident_participant_mask[i] = 1;
             r.banks[0].experts[i] = {.gate = g[i], .up = u[i], .down = d[i], .logical_expert_id = i,
                 .owner_participant = 0, .local_slot = i};
+        }
+        // The second placement has the same logical IDs, but a different
+        // physical source for each. The oracle below always uses bank zero's
+        // tables, with the permutation applied independently to its input IDs.
+        r.banks[1] = r.banks[0];
+        for (int i = 0; i < experts; ++i)
+        {
+            auto &target = r.banks[1].experts[i];
+            const int next = (i + 1) % experts;
+            target.gate = g[next];
+            target.up = u[next];
+            target.down = d[next];
         }
         upload(gate, g); upload(up, u); upload(down, d);
         upload(router, std::vector<std::uint16_t>(router.count, 0));
@@ -169,9 +183,13 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
         ASSERT_EQ(params.gridDim.x, std::min(258u, unsigned(resident * (hardware.multiProcessorCount - 1))));
         ASSERT_TRUE(graph.instantiate());
         std::vector<float> first;
+        // The middle requests select the same IDs from different banks.
+        // Reuse the captured graph and finish on the original placement.
         for (int direction : {1, -1, 0, 1})
         {
             SCOPED_TRACE(direction);
+            r.active_bank = direction < 0 ? 1u : 0u;
+            r.banks[r.active_bank].epoch = ++r.active_epoch;
             std::vector<float> scores(experts);
             for (int e = 0; e < experts; ++e) scores[e] = direction * e * 0.125f;
             upload(bias, scores);
@@ -192,11 +210,26 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
                 ASSERT_EQ(values.front(), guard);
                 ASSERT_EQ(values.back(), guard);
             }
+            const auto ledger = download(runtime);
+            const auto probabilities = download(weights);
+            const int begin = direction > 0 ? experts - topK : 0;
+            std::vector<int> oracleIds(topK);
             for (int i = 0; i < topK; ++i)
-                ASSERT_EQ(selected[i], direction > 0 ? experts - topK + i : i);
+            {
+                ASSERT_EQ(selected[i], begin + i);
+                ASSERT_EQ(ledger.front().topk_expert_ids[i], begin + i);
+                ASSERT_EQ(qat::bitsOf(ledger.front().topk_weights[i]), qat::bitsOf(probabilities[i]));
+                oracleIds[i] = (begin + i + int(r.active_bank)) % experts;
+            }
+            for (int i = 0; i < experts; ++i)
+            {
+                const unsigned expected = i >= begin && i < begin + topK;
+                ASSERT_EQ(ledger.front().decode_histogram[i], expected);
+                ASSERT_EQ(ledger.front().decode_local_histogram[i], expected);
+            }
             ASSERT_EQ(download(owners), std::vector<int>(topK, 0));
             ASSERT_TRUE(std::all_of(x.begin(), x.end(), [](float v) { return v > 0.9f && v < 1.1f; }));
-            upload(control, std::vector<int>(selected.begin(), selected.end()));
+            upload(control, oracleIds);
             ASSERT_TRUE(cudaMoE_grouped_gate_up_native_quantised_decode_table_kpart(normalized.data,
                 gate.data, up.data, control.data, nullptr, nullptr, hiddenCodes.data, hiddenScales.data, true,
                 gatePartials.data, upPartials.data, topK, f, width, experts, g.front().codebook_id, gateParts,

@@ -111,3 +111,78 @@ Recount `a142d54b503c9b84`; Stage306 / Relay308 core digests `376e8b0b57f1821f` 
 `644aaf620555a2c6`; execution proofs `69cdb6116f9a0800` / `46cc5b26b85b8450`;
 logit receipts `fb6867198e6e2421`, `645882f2862a1369` / `0984afe81b9000d6`,
 `66eaeba5450689e2`.
+
+## Reusing a descriptor warp across slots and placements
+
+The existing [Hopper post replay](../../../../tests/v2/integration/kernels/deepseek4/DeepSeekV4HopperPostReplay.inc)
+now exercises 6, 7, 9 and 16 routes. A nine-slot plan reuses just warp zero;
+a sixteen-slot plan reuses all eight publisher warps. Sixteen distinct MXFP4
+weight triplets prevent a stale descriptor eight slots back from looking like
+the correct source. The two middle launches select the same logical IDs but
+use different physical tables. The last restores the first placement and
+checks the original output bytes. Each launch checks owners, IDs, weight bits,
+both demand histograms, buffer guards and the ordered fold against standalone
+expert projections with independently remapped IDs.
+
+The registered `V2_Integration_CUDA_DeepSeekV4HopperPostReplay` case passed on
+Cache279, Stage306, Wave314 and Split310: four retained graphs per core, four
+launches each, 64 launches total. The first harness attempt stopped on a Python
+import before any test ran. Its driver window was clean; it earned no credit.
+The isolated runner passed with test `209ad36d8b808fd7` and receipt
+`30807622db7a1d48`. This checks local placement reuse, not migration economics.
+
+## Second exclusive screen
+
+Same 19-request protocol and two RAM slopes as above. Wave314 stages the
+selected descriptor, then hands off its address and checked Down operands
+through the not-yet-written shared output. Split310 overlaps descriptor work
+with the softmax finish. Overlap312 changes the pre-sum instead: it moves key
+expansion ahead of the single-wave CSA join. The first multi-wave version
+spilled and was rejected before timing.
+
+| Build, in order | Both slopes (ms/step) | Mean | Cold TTFT (ms) | Lifetime (s) |
+|---|---:|---:|---:|---:|
+| Cache279 | 10.7742 / 10.7330 | 10.7536 | 2080.3 / 3411.2 / 4808.4 | 52.248 |
+| Overlap312 | 10.6533 / 10.6510 | 10.6522 | 2105.3 / 3400.3 / 4788.5 | 52.765 |
+| Stage306 | 10.1460 / 10.1518 | 10.1489 | 2088.3 / 3348.3 / 4655.9 | 51.794 |
+| Wave314 | 10.1386 / 10.0633 | 10.1009 | 2093.1 / 3343.0 / 4654.5 | 51.762 |
+| Split310 | 10.4046 / 10.4422 | 10.4234 | 2099.2 / 3381.3 / 4745.0 | 51.768 |
+| Cache279 | 10.8512 / 10.9239 | 10.8875 | 2088.8 / 3417.6 / 4821.4 | 52.731 |
+
+Wave314 used 6.07% less time per forward than the faster control. Its 0.048 ms
+advantage over Stage306 is smaller than the 0.134 ms control spread. Its short
+TTFT was worse than **both** controls. At 2.8085 ms of useful work it reaches
+27.80% and still needs to remove 6.980 ms/step to reach 90%. Do not infer a
+publisher winner or prefill non-regression. No candidate kernel promoted.
+
+Separate proofs for Split310, Wave314 and Overlap312 recorded 258 pre-sum and
+258 post grids for prefill and 34,701 of each for decode per GPU. Each matched
+all 660 rows of Cache279 logits at the corresponding chunk size, including
+reset. Stage306 also passed the focused 43-case CUDA set (`3321c258c597438e`).
+
+| Build | Core | Execution proof | 512 / 16K logit receipts |
+|---|---|---|---|
+| Split310 | `fb56dcfc4971ff8e` | `eafea1958fd28220` | `bf1002514a04409c` / `4593ecc5f4eeb73d` |
+| Wave314 | `8530bfa7ac7186c1` | `5705592c3f525848` | `6fe7fa9bfe4489c5` / `5bcf5e6295a18961` |
+| Overlap312 | `8fe2cf7ae8085ce8` | `d54499348597e73b` | `847609e725ec58e0` / `e6eb45b6befe1959` |
+
+Independent timing recount: `a10e94ac01f0c4e0`. These are TP2 screens only.
+
+## Reverse order check
+
+A third exclusive bracket reversed the two staged publishers. Panel320 stages
+normalized activations for a CTA; Trunk319 keeps the pre-sum trunk live across
+the mixer join. Neither pre-sum experiment established a gain over control.
+
+| Build, in order | Both slopes (ms/step) | Mean | Cold TTFT (ms) | Lifetime (s) |
+|---|---:|---:|---:|---:|
+| Cache279 | 10.7465 / 10.7340 | 10.7402 | 2081.1 / 3404.2 / 4821.6 | 52.337 |
+| Panel320 | 10.7914 / 10.6867 | 10.7390 | 2085.0 / 3419.0 / 4827.6 | 52.353 |
+| Wave314 | 10.1094 / 10.1377 | 10.1236 | 2078.3 / 3337.7 / 4656.9 | 51.842 |
+| Stage306 | 10.1238 / 10.1708 | 10.1473 | 2097.3 / 3338.8 / 4664.2 | 51.762 |
+| Trunk319 | 10.7630 / 10.7441 | 10.7535 | 2096.6 / 3421.8 / 4818.8 | 52.826 |
+| Cache279 | 10.7384 / 10.7721 | 10.7553 | 2090.8 / 3418.6 / 4843.4 | 52.823 |
+
+Wave314 beat both controls on all three first responses this time. The direction
+of the short TTFT delta changed between brackets, so repeat with adjacent
+pairs before deciding. Independent timing recount: `41d00d1631ae96e3`.
