@@ -12,9 +12,12 @@
 
 #ifdef HAVE_ROCM
 #include "backends/ExplicitGPUStream.h"
+#include "collective/ILocalTPContext.h"
+#include "collective/PeerPushReduction.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/IGraphOutputDemand.h"
 #include "execution/compute_stages/stages/FullNativeHCFFNOutputDemandResolver.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/compute_stages/stages/GDNProjectionStage.h"
 #include "execution/compute_stages/stages/GDNRecurrenceStage.h"
@@ -31,9 +34,11 @@
 #include "kernels/rocm/gdn/ROCmGatedDeltaNet.h"
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
+#include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -191,6 +196,7 @@ namespace
         std::size_t conv_slots_buf_bytes = 0;
         std::string rec_slots_buf_name;
         std::size_t rec_slots_buf_bytes = 0;
+        std::optional<PeerPushBinding> inline_out_peer_push;
     };
 
     class RetainedROCmGroupedVerifierGDNStage final
@@ -276,6 +282,12 @@ namespace
         std::string name() const override { return "RetainedROCmGroupedVerifierGDNStage"; }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return true; }
+        bool isCollectiveStage() const override { return decl_.inline_out_peer_push.has_value(); }
+        void attachInlineOutPeerPush(const PeerPushBinding &pp)
+        {
+            decl_.inline_out_peer_push = pp;
+            admission_.reset();
+        }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
         {
@@ -643,6 +655,11 @@ namespace
                         false, std::nullopt, inv.w_out),
                 "RetainedROCmGroupedVerifierGDN unsupported ssm_out operand");
             inv.attn_proj_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.out_proj.C)->gpu_data_ptr());
+            if (decl_.inline_out_peer_push)
+            {
+                inv.inline_out_peer_push_enabled = true;
+                inv.inline_out_peer_push = *decl_.inline_out_peer_push;
+            }
 
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
@@ -723,6 +740,17 @@ namespace
             mix(static_cast<uint64_t>(decl_.injection.has_value()));
             mix(reinterpret_cast<std::uintptr_t>(decl_.rec.request_seq_lens_device));
             mix(static_cast<std::uint64_t>(output_demand_.bits()));
+            mix(static_cast<uint64_t>(decl_.inline_out_peer_push.has_value() ? 1u : 0u));
+            if (decl_.inline_out_peer_push)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(decl_.inline_out_peer_push->endpoints));
+                mix(reinterpret_cast<std::uintptr_t>(decl_.inline_out_peer_push->abort));
+                mix(static_cast<uint64_t>(decl_.inline_out_peer_push->rank));
+                mix(static_cast<uint64_t>(decl_.inline_out_peer_push->layout.participants));
+                mix(static_cast<uint64_t>(decl_.inline_out_peer_push->layout.blocks));
+                mix(static_cast<uint64_t>(decl_.inline_out_peer_push->layout.bank_elements));
+                mix(static_cast<uint64_t>(decl_.inline_out_peer_push->layout.flag_stride));
+            }
             if (admission_)
             {
                 validateStorage(stream_);
@@ -1280,7 +1308,105 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         .rec_slots_buf_bytes = rec_slots_buf_bytes,
     };
 
+    std::optional<PeerPushBinding> inline_out_pp;
+    std::string inline_out_ar_name;
+    if (pp.m == 1 && !has_capture &&
+        ((pp.k == 2048 && dp.n == 256 && rp.n_k_heads == 4 && rp.n_heads == 8) ||
+         (pp.k == 2560 && dp.n == 320 && rp.n_k_heads == 4 && rp.n_heads == 12)) &&
+        !norm_stage->getParams().rows.liveRows.has_value() &&
+        rp.request_seq_lens_device == nullptr &&
+        rocm::grouped_verifier_qsa::supportsROCm60CUWave64GFX9InlinePeerPush(pp.device_id.ordinal))
+    {
+        auto expOp = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
+                         int n, int k, bool allow_float, bool two_term_kb1,
+                         common::VerifierMatrixOperand &out_op) -> bool {
+            return store && ref &&
+                   exportVerifierOperand(store->gemmKernel(*ref), n, n, k, allow_float, std::nullopt, out_op, two_term_kb1);
+        };
+        common::VerifierMatrixOperand op_hcd{}, op_hcu{}, op_qkv{}, op_z{}, op_a{}, op_b{}, op_out{}, op_inj{};
+        bool inj_ok = !inj_params.has_value();
+        if (inj_params && expOp(inj_params->prepared_store, inj_params->prepared_ref, 4, 4 * pp.k, true, false, op_inj))
+            inj_ok = (op_inj.encoding == common::WeightEncoding::FP32);
+        if (inj_ok &&
+            expOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * pp.k, false, false, op_hcd) &&
+            expOp(up.prepared_store, up.prepared_ref, 4 * pp.k, dp.n, false, true, op_hcu) &&
+            expOp(pp.prepared_store, pp.prepared_ref_qkv, pp.n_qkv, pp.k, false, false, op_qkv) &&
+            expOp(pp.prepared_store, pp.prepared_ref_z, pp.n_z, pp.k, false, false, op_z) &&
+            expOp(pp.prepared_store, pp.prepared_ref_a, pp.n_a, pp.k, true, false, op_a) &&
+            expOp(pp.prepared_store, pp.prepared_ref_b, pp.n_b, pp.k, true, false, op_b) &&
+            expOp(op.prepared_store, op.prepared_ref, pp.k, pp.n_z, false, false, op_out) &&
+            op_hcd.quantised.codebook_id == 19 && op_hcd.k_partitions == 16 &&
+            op_hcu.quantised.codebook_id == 19 && op_hcu.k_partitions == 1 &&
+            op_qkv.k_partitions == 16 && op_z.k_partitions == 16 && op_out.k_partitions == 16 &&
+            op_a.encoding == op_b.encoding)
+        {
+            const bool ab_float = (op_a.encoding == common::WeightEncoding::FP16 || op_a.encoding == common::WeightEncoding::FP32);
+            const bool ab_q8 = (op_a.encoding == common::WeightEncoding::NativeQuantised && op_a.quantised.codebook_id == 19);
+            const int qcb = op_qkv.quantised.codebook_id;
+            const int zcb = op_z.quantised.codebook_id;
+            const int ocb = op_out.quantised.codebook_id;
+            const bool cb_ok = (pp.k == 2048)
+                ? ((ab_float && ((qcb == 19 && zcb == 19 && ocb == 19) || (qcb == 8 && zcb == 8 && ocb == 19))) ||
+                   (ab_q8 && qcb == 19 && zcb == 19 && ocb == 19))
+                : ((ab_float && ((qcb == 19 && zcb == 19 && (ocb == 19 || ocb == 8)) ||
+                                 (qcb == 8 && zcb == 8 && (ocb == 19 || ocb == 8)) ||
+                                 (qcb == 19 && zcb == 8 && ocb == 19) ||
+                                 (qcb == 7 && zcb == 8 && (ocb == 19 || ocb == 7)))) ||
+                   (ab_q8 && qcb == 19 && zcb == 19 && ocb == 19));
+            if (cb_ok)
+            {
+                const auto consumers = graph.directConsumersOf(out_proj_name);
+                if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
+                {
+                    const auto *ar_node = graph.getNode(consumers.front());
+                    const auto *ar = ar_node ? dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get()) : nullptr;
+                    const auto *out_tensor = dynamic_cast<const TensorBase *>(op.C);
+                    if (ar_node && ar && out_tensor && ar_node->dependencies.size() == 1u &&
+                        ar_node->dependencies.front() == out_proj_name)
+                    {
+                        const auto &ap = ar->params();
+                        const std::size_t h_u = static_cast<std::size_t>(pp.k);
+                        const std::size_t eff_cnt = (ap.count > 0u) ? ap.count : out_tensor->numel();
+                        const std::string req_prec = ap.precision.empty() ? debugEnv().allreduce_precision : ap.precision;
+                        const auto *local_tp = dynamic_cast<const ILocalTPContext *>(ap.tp_ctx);
+                        if (ap.device_id == pp.device_id && ap.tensor == out_tensor &&
+                            out_tensor->native_type() == TensorType::FP32 && eff_cnt == h_u &&
+                            ap.sidebands.empty() && ap.sideband_workspace_bindings.empty() &&
+                            !ap.live_rows.has_value() && !ap.request_rows.has_value() &&
+                            req_prec != "fp16" && req_prec != "bf16" &&
+                            local_tp && local_tp->isLocal() && local_tp->degree() == 4)
+                        {
+                            int tp_idx = -1;
+                            const auto &devs = local_tp->devices();
+                            for (std::size_t i = 0; i < devs.size(); ++i)
+                            {
+                                if (devs[i].device_type == pp.device_id.type &&
+                                    devs[i].device_ordinal == pp.device_id.ordinal)
+                                {
+                                    tp_idx = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                            const std::size_t min_blocks = (h_u + 1023u) >> 10u;
+                            PeerPushBinding pp_bind{};
+                            if (tp_idx >= 0 && tp_idx < 4 &&
+                                local_tp->exportPeerPushBinding(tp_idx, pp_bind) &&
+                                pp_bind.endpoints != nullptr && pp_bind.abort != nullptr &&
+                                pp_bind.layout.participants == 4 && pp_bind.layout.blocks >= min_blocks &&
+                                pp_bind.layout.bank_elements >= h_u && pp_bind.rank == tp_idx)
+                            {
+                                inline_out_pp = pp_bind;
+                                inline_out_ar_name = consumers.front();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     auto replacement = std::make_unique<RetainedROCmGroupedVerifierGDNStage>(std::move(decl));
+    auto *replacement_raw = replacement.get();
     GraphComposer composer(graph);
     std::vector<GraphNodeRef> members;
     if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
@@ -1301,6 +1427,11 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         .terminal = terminal,
         .replacement = std::move(replacement),
     });
+    if (inline_out_pp && !inline_out_ar_name.empty())
+    {
+        replacement_raw->attachInlineOutPeerPush(*inline_out_pp);
+        graph.removeNodeAndBypass(inline_out_ar_name);
+    }
     return true;
 }
 

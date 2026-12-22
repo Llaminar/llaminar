@@ -206,14 +206,16 @@ namespace
         return exportVerifierOperand(eng, n, policy_n, k, allow_floating, slice, tmp, two_term_kb1);
     }
 
-    bool tryExtractInlineROCmPeerPushP4Small2560(
+    bool tryExtractInlineROCmPeerPushP4Small(
         const TPAllreduceStage *ar,
         DeviceId dev,
         const TensorBase *expected_tensor,
+        std::size_t expected_elems,
         PeerPushBinding &out_binding)
     {
         if (!ar || !dev.is_rocm() || !expected_tensor ||
-            expected_tensor->native_type() != TensorType::FP32)
+            expected_tensor->native_type() != TensorType::FP32 ||
+            (expected_elems != 2560u && expected_elems != 2048u))
             return false;
         const auto &p = ar->params();
         if (p.device_id != dev || p.tensor != expected_tensor)
@@ -222,7 +224,7 @@ namespace
             p.live_rows.has_value() || p.request_rows.has_value())
             return false;
         const std::size_t effective = (p.count > 0u) ? p.count : expected_tensor->numel();
-        if (effective != 2560u)
+        if (effective != expected_elems)
             return false;
         const std::string requested =
             p.precision.empty() ? debugEnv().allreduce_precision : p.precision;
@@ -243,11 +245,12 @@ namespace
         }
         if (tp_idx < 0 || tp_idx >= 4)
             return false;
+        const std::size_t min_blocks = (expected_elems + 1023u) >> 10u;
         PeerPushBinding pp{};
         if (!local_tp->exportPeerPushBinding(tp_idx, pp) ||
             pp.endpoints == nullptr || pp.abort == nullptr ||
-            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
-            pp.layout.bank_elements < 2560u || pp.rank != tp_idx)
+            pp.layout.participants != 4 || pp.layout.blocks < min_blocks ||
+            pp.layout.bank_elements < expected_elems || pp.rank != tp_idx)
             return false;
         out_binding = pp;
         return true;
@@ -1778,6 +1781,39 @@ bool lowerRetainedROCmGroupedVerifierQSA(
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
         {
+            std::optional<PeerPushBinding> inline_wo_pp;
+            std::string inline_wo_ar_name;
+            if (M == 1 &&
+                ((H == 2560 && (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536)) ||
+                 (H == 2048 && (gp.feature_dim == 4096 || gp.feature_dim == 2048 || gp.feature_dim == 1024))) &&
+                !post_live_rows_input.has_value() && post_live_rows_fallback == nullptr &&
+                native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
+            {
+                common::VerifierMatrixOperand wo_op{};
+                if (exportVerifierOperand(
+                        resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
+                        H, H, gp.feature_dim, false, std::nullopt, wo_op) &&
+                    wo_op.encoding == common::WeightEncoding::NativeQuantised &&
+                    wo_op.quantised.codebook_id == 19 && wo_op.k_partitions == 16)
+                {
+                    const auto consumers = graph.directConsumersOf(wo_name);
+                    if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
+                    {
+                        const auto *ar_node = graph.getNode(consumers.front());
+                        const auto *ar = ar_node ? dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get()) : nullptr;
+                        PeerPushBinding pp{};
+                        if (ar_node && ar_node->dependencies.size() == 1u &&
+                            ar_node->dependencies.front() == wo_name &&
+                            tryExtractInlineROCmPeerPushP4Small(
+                                ar, dev, dynamic_cast<const TensorBase *>(wp.C),
+                                static_cast<std::size_t>(H), pp))
+                        {
+                            inline_wo_pp = pp;
+                            inline_wo_ar_name = consumers.front();
+                        }
+                    }
+                }
+            }
             GroupedVerifierQSAPostDecl post_decl{
                 .device = dev,
                 .terminal_name = wo_name,
@@ -1788,16 +1824,24 @@ bool lowerRetainedROCmGroupedVerifierQSA(
                 .live_rows_fallback = post_live_rows_fallback,
                 .gate = gp,
                 .wo = wp,
+                .inline_out_peer_push = std::nullopt,
             };
             try
             {
                 GraphComposer composer(graph);
                 GraphNodeRef post_terminal = composer.ref(wo_name);
+                auto post_stage = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl));
+                auto *post_stage_raw = post_stage.get();
                 (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
                     .members = {composer.ref(gate_name), post_terminal},
                     .terminal = post_terminal,
-                    .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl)),
+                    .replacement = std::move(post_stage),
                 });
+                if (inline_wo_pp && !inline_wo_ar_name.empty())
+                {
+                    post_stage_raw->attachInlineOutPeerPush(*inline_wo_pp);
+                    graph.removeNodeAndBypass(inline_wo_ar_name);
+                }
             }
             catch (const std::exception &e)
             {
@@ -2096,7 +2140,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                     const auto *ar = dep_node ? dynamic_cast<const TPAllreduceStage *>(dep_node->stage.get()) : nullptr;
                     PeerPushBinding pp{};
                     if (dep != graph.terminalNode() &&
-                        tryExtractInlineROCmPeerPushP4Small2560(ar, dev, mtp_mix_opt->embedding_in, pp))
+                        tryExtractInlineROCmPeerPushP4Small(ar, dev, mtp_mix_opt->embedding_in, 2560u, pp))
                     {
                         const auto consumers = graph.directConsumersOf(dep);
                         if (consumers.size() == 1u && consumers.front() == mtp_mix_node_name)
@@ -2204,8 +2248,9 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         {
             std::optional<PeerPushBinding> inline_wo_pp;
             std::string inline_wo_ar_name;
-            if (M == 1 && H == 2560 &&
-                (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536) &&
+            if (M == 1 &&
+                ((H == 2560 && (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536)) ||
+                 (H == 2048 && (gp.feature_dim == 4096 || gp.feature_dim == 2048 || gp.feature_dim == 1024))) &&
                 !post_live_rows_input.has_value() && live_rows_fallback == nullptr &&
                 native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
             {
@@ -2224,8 +2269,9 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                         PeerPushBinding pp{};
                         if (ar_node && ar_node->dependencies.size() == 1u &&
                             ar_node->dependencies.front() == wo_name &&
-                            tryExtractInlineROCmPeerPushP4Small2560(
-                                ar, dev, dynamic_cast<const TensorBase *>(wp.C), pp))
+                            tryExtractInlineROCmPeerPushP4Small(
+                                ar, dev, dynamic_cast<const TensorBase *>(wp.C),
+                                static_cast<std::size_t>(H), pp))
                         {
                             inline_wo_pp = pp;
                             inline_wo_ar_name = consumers.front();

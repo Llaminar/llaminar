@@ -915,6 +915,8 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1SingleQwen4.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip

@@ -388,7 +388,12 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
 #ifdef HAVE_ROCM
-    if (device.is_rocm() && config_.usesMTPGroupedDecodeEquivalentRows() &&
+    if (device.is_rocm() &&
+        (config_.usesMTPGroupedDecodeEquivalentRows() ||
+         (rows == 1 && forward_input_construction_ &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition))) &&
         lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
     {
         return terminal;

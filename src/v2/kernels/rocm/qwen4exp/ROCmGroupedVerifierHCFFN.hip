@@ -34,6 +34,9 @@ namespace detail
     const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
     const void *getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() noexcept;
     const void *getHCFFNVerifierM1TP4FP32RouterQ8KernelFast() noexcept;
+    const void *getHCFFNVerifierM1TP4Qwen4KernelFast(bool router_fp16, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierM1SingleQwen4KernelFast(bool router_fp16, int r_gu, int r_dn) noexcept;
+    bool isHCFFNVerifierM1TP4Qwen4KernelFast(const void *fn) noexcept;
     const void *getHCFFNVerifierM1Q4KernelFast() noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
@@ -129,6 +132,45 @@ namespace
                                : detail::getHCFFNVerifierM1Q8KernelFast();
         }
 
+        const bool inj_m1q4_ok =
+            (inv.hc.injection.encoding == WeightEncoding::Absent) ||
+            (inv.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+             inv.hc.injection.quantised.codebook_id == 19 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 8192 &&
+             inv.hc.injection.k_partitions == 16) ||
+            (inv.hc.injection.encoding == WeightEncoding::FP32 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 8192);
+        if (arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+            inv.row_capacity == 1 &&
+            inv.hc.hidden == 2048 && inv.hc.low_rank == 256 &&
+            hcd == 19 && hcu == 19 &&
+            inv.hc.hc_down.k_partitions == 16 && inv.hc.hc_up.k_partitions == 1 &&
+            inj_m1q4_ok &&
+            inv.num_experts == 256 && inv.top_k == 8 &&
+            (inv.router_weights.encoding == WeightEncoding::FP16 ||
+             inv.router_weights.encoding == WeightEncoding::FP32) &&
+            inv.router_weights.n == 256 && inv.router_weights.k == 2048 &&
+            inv.shared_gate_inp != nullptr &&
+            sh_g == 19 && sh_u == 19 && sh_d == 19 &&
+            ((inv.routed_intermediate == 128 && inv.shared_intermediate == 128 &&
+              (inv.routed_down_k_partitions == 1 || inv.routed_down_k_partitions >= 4) &&
+              (inv.shared_down.k_partitions == 1 || inv.shared_down.k_partitions >= 4)) ||
+             (inv.routed_intermediate == 512 && inv.shared_intermediate == 512 &&
+              !inv.inline_out_peer_push_enabled &&
+              (inv.routed_down_k_partitions == 1 || inv.routed_down_k_partitions == 16) &&
+              (inv.shared_down.k_partitions == 1 || inv.shared_down.k_partitions == 16))) &&
+            inv.routed_gate_k_partitions == 16 && inv.routed_up_k_partitions == 16 &&
+            inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16)
+        {
+            const bool rfp16 = (inv.router_weights.encoding == WeightEncoding::FP16);
+            if (const void *q4_fn = (inv.routed_intermediate == 128)
+                    ? detail::getHCFFNVerifierM1TP4Qwen4KernelFast(rfp16, r_gu, r_dn)
+                    : detail::getHCFFNVerifierM1SingleQwen4KernelFast(rfp16, r_gu, r_dn))
+            {
+                return q4_fn;
+            }
+        }
+
         const bool inj_compact8_ok =
             (inv.hc.injection.encoding == WeightEncoding::Absent) ||
             (inv.hc.injection.encoding == WeightEncoding::FP32 &&
@@ -179,14 +221,14 @@ namespace
                             ((inv.shared_up.quantised.metadata_layout & 0x80u) != 0u)));
         const int compact_tier = compact8 ? 1 : (compact16 ? 2 : 0);
 
-        if (inj_ok && lds_fits && (hcd == 19 || hcd == 4 || hcd == 7 || hcd == 5) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        if (inj_ok && lds_fits && (hcd == 19 || hcd == 4 || hcd == 7 || hcd == 5 || hcd == 8) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
             if (hcd == 4)
             {
                 if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
             }
-            else if (hcd == 7 || hcd == 5)
+            else if (hcd == 7 || hcd == 5 || hcd == 8)
             {
                 if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
@@ -230,7 +272,8 @@ bool isROCmHCFFNM1TP4InlinePeerPushKernel(const void *fn) noexcept
 {
     return fn != nullptr &&
            (fn == detail::getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() ||
-            fn == detail::getHCFFNVerifierM1TP4FP32RouterQ8KernelFast());
+            fn == detail::getHCFFNVerifierM1TP4FP32RouterQ8KernelFast() ||
+            detail::isHCFFNVerifierM1TP4Qwen4KernelFast(fn));
 }
 
 const void *resolveROCmGroupedVerifierHCFFNKernel(
@@ -387,14 +430,16 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     if (bound.inline_out_peer_push_enabled)
     {
         const auto &pp = bound.inline_out_peer_push;
+        const std::size_t h_u = static_cast<std::size_t>(bound.hc.hidden);
+        const std::size_t min_blocks = (h_u + 1023u) >> 10u;
         if (!isROCmHCFFNM1TP4InlinePeerPushKernel(fn) ||
             resident != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
             launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||
-            bound.hc.hidden != 2560 ||
+            (bound.hc.hidden != 2560 && bound.hc.hidden != 2048) ||
             pp.endpoints == nullptr || pp.abort == nullptr ||
-            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
-            pp.layout.bank_elements < 2560u || pp.rank < 0 || pp.rank >= 4)
+            pp.layout.participants != 4 || pp.layout.blocks < min_blocks ||
+            pp.layout.bank_elements < h_u || pp.rank < 0 || pp.rank >= 4)
         {
             return hipErrorInvalidValue;
         }

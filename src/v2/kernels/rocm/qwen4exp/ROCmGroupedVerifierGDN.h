@@ -12,6 +12,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 #include "kernels/common/GatedNormActivation.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
@@ -83,6 +84,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn
         // Phase 7: ssm_out [H, N_z] -> attn_proj [M, H]
         VerifierMatrixOperand w_out{};
         float *attn_proj_out = nullptr; ///< [M, H]
+        bool inline_out_peer_push_enabled = false; ///< Fused Mode-1 P==4 inline PeerPush AR on attn_proj_out (last-CTA epilogue).
+        PeerPushBinding inline_out_peer_push{};
 
         // Workspace scratch & IQ tables
         void *scratch = nullptr;

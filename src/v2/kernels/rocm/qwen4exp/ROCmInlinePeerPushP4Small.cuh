@@ -44,6 +44,9 @@ namespace llaminar2::rocm::grouped_verifier::inline_pp
     inline constexpr std::size_t kInlinePeerPushElems2560 = 2560u;
     inline constexpr std::size_t kInlinePeerPushVecs2560 = 640u;
     inline constexpr unsigned kInlinePeerPushSubBlocks2560 = 3u;
+    inline constexpr std::size_t kInlinePeerPushElems2048 = 2048u;
+    inline constexpr std::size_t kInlinePeerPushVecs2048 = 512u;
+    inline constexpr unsigned kInlinePeerPushSubBlocks2048 = 2u;
 
     struct alignas(8) InlineMode1EpochState
     {
@@ -249,29 +252,33 @@ namespace llaminar2::rocm::grouped_verifier::inline_pp
      * @param lds_raw   Caller-provided 16B-aligned LDS scratch (`>= sizeof(InlineMode1Shared)` = 80 B).
      * @param lds_out4  Optional 640-element `float4` LDS mirror (e.g. `DenseFAM1WithInputMix` Phase 0a).
      */
-    template <bool LoadInputUncached>
-    __device__ __forceinline__ bool rocmInlinePeerPushP4Small2560(
+    template <bool LoadInputUncached, std::size_t Elems = kInlinePeerPushElems2560>
+    __device__ __forceinline__ bool rocmInlinePeerPushP4Small(
         const llaminar2::PeerPushBinding &binding,
         const float *__restrict__ input,
         float *__restrict__ output,
         void *lds_raw,
         float4 *lds_out4 = nullptr) noexcept
     {
+        static_assert(Elems == kInlinePeerPushElems2560 || Elems == kInlinePeerPushElems2048,
+                      "rocmInlinePeerPushP4Small supports 2560 or 2048 FP32 elements");
 #if defined(__HIP_DEVICE_COMPILE__)
         constexpr int P = 4;
+        constexpr std::size_t kVecs = Elems >> 2u;
+        constexpr unsigned kSubBlocks = static_cast<unsigned>((Elems + 1023u) >> 10u);
         const auto layout = binding.layout;
         if (layout.participants != P || !binding.endpoints || !binding.abort ||
-            layout.blocks < kInlinePeerPushSubBlocks2560 ||
-            layout.bank_elements < kInlinePeerPushElems2560)
+            layout.blocks < kSubBlocks ||
+            layout.bank_elements < Elems)
         {
             __builtin_trap();
         }
 
         const unsigned tid = threadIdx.x;
-        const unsigned sub_blk = tid >> 8u;   // 0, 1, 2 active; 3 idle
+        const unsigned sub_blk = tid >> 8u;   // 0..kSubBlocks-1 active; remaining idle
         const unsigned sub_tid = tid & 255u;  // 0..255
-        const bool active_blk = (sub_blk < kInlinePeerPushSubBlocks2560);
-        const bool has_vec = (tid < kInlinePeerPushVecs2560);
+        const bool active_blk = (sub_blk < kSubBlocks);
+        const bool has_vec = (tid < kVecs);
 
         const int r = binding.rank;
         const auto own = binding.endpoints[r];
@@ -354,8 +361,10 @@ namespace llaminar2::rocm::grouped_verifier::inline_pp
         std::uint64_t epoch = active_blk ? lds_state->ep[sub_blk].epoch : 0u;
         const bool my_transition = active_blk && (lds_state->ep[sub_blk].did_transition != 0);
         const bool any_transition =
-            ((lds_state->ep[0].did_transition | lds_state->ep[1].did_transition |
-              lds_state->ep[2].did_transition) != 0);
+            (kSubBlocks == 3u)
+                ? ((lds_state->ep[0].did_transition | lds_state->ep[1].did_transition |
+                    lds_state->ep[2].did_transition) != 0)
+                : ((lds_state->ep[0].did_transition | lds_state->ep[1].did_transition) != 0);
         if (__builtin_expect(any_transition, 0))
         {
             if (my_transition)
@@ -432,5 +441,17 @@ namespace llaminar2::rocm::grouped_verifier::inline_pp
         (void)lds_out4;
         return false;
 #endif
+    }
+
+    template <bool LoadInputUncached>
+    __device__ __forceinline__ bool rocmInlinePeerPushP4Small2560(
+        const llaminar2::PeerPushBinding &binding,
+        const float *__restrict__ input,
+        float *__restrict__ output,
+        void *lds_raw,
+        float4 *lds_out4 = nullptr) noexcept
+    {
+        return rocmInlinePeerPushP4Small<LoadInputUncached, kInlinePeerPushElems2560>(
+            binding, input, output, lds_raw, lds_out4);
     }
 } // namespace llaminar2::rocm::grouped_verifier::inline_pp

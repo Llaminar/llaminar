@@ -130,4 +130,88 @@ namespace llaminar2::test
         EXPECT_THROW(value.asInt64Array(), std::invalid_argument);
         EXPECT_TRUE(qwen4Array<uint64_t>(GGUFValueType::UINT64, {}).asUInt64Array().empty());
     }
+
+    TEST(GGUFIntegerArrays, Qwen4ExpPreservesBF16HyperconnectionUpAndCanonicalizes2DSharedGateInp)
+    {
+        auto writeTwoTensorGGUF = [](const std::filesystem::path &path, const std::string &arch) {
+            std::ofstream stream(path, std::ios::binary);
+            field(stream, uint32_t{0x46554747}); // GGUF magic
+            field(stream, uint32_t{3});          // version 3
+            field(stream, uint64_t{2});          // 2 tensors
+            const bool is_nemo = (arch == "nemochonk");
+            field(stream, uint64_t{is_nemo ? 4u : 1u}); // metadata KVs
+
+            stringField(stream, "general.architecture");
+            field(stream, static_cast<uint32_t>(GGUFValueType::STRING));
+            stringField(stream, arch);
+            if (is_nemo)
+            {
+                for (const char *k : {"nemochonk.ssm.group_count", "nemochonk.ssm.state_size", "nemochonk.ssm.inner_size"})
+                {
+                    stringField(stream, k);
+                    field(stream, static_cast<uint32_t>(GGUFValueType::UINT32));
+                    field(stream, uint32_t{4});
+                }
+            }
+
+            // Tensor 0: blk.0.hc_attn_up.weight BF16 [8, 4] (GGUF dims: ne0=8, ne1=4 -> 32 BF16 = 64 bytes)
+            stringField(stream, "blk.0.hc_attn_up.weight");
+            field(stream, uint32_t{2});
+            field(stream, uint64_t{8});
+            field(stream, uint64_t{4});
+            field(stream, uint32_t{30}); // GGML_TYPE_BF16
+            field(stream, uint64_t{0});  // offset 0
+
+            // Tensor 1: blk.40.ffn_gate_inp_shexp.weight F32 [64, 1] (GGUF dims: ne0=64, ne1=1 -> 2D [1, 64] -> 256 bytes)
+            stringField(stream, "blk.40.ffn_gate_inp_shexp.weight");
+            field(stream, uint32_t{2});
+            field(stream, uint64_t{64});
+            field(stream, uint64_t{1});
+            field(stream, uint32_t{0});  // GGML_TYPE_F32
+            field(stream, uint64_t{64}); // offset 64 (32B aligned)
+
+            // Pad header to 32-byte alignment
+            const auto pos = static_cast<std::size_t>(stream.tellp());
+            const std::size_t pad = (32u - (pos % 32u)) % 32u;
+            for (std::size_t i = 0; i < pad; ++i)
+                stream.put('\0');
+
+            // Payload: 64 bytes BF16 (1.0f = 0x3F80) + 256 bytes F32 (0.5f)
+            const std::vector<uint16_t> bf16_data(32u, uint16_t{0x3F80});
+            stream.write(reinterpret_cast<const char *>(bf16_data.data()), bf16_data.size() * sizeof(uint16_t));
+            const std::vector<float> f32_data(64u, 0.5f);
+            stream.write(reinterpret_cast<const char *>(f32_data.data()), f32_data.size() * sizeof(float));
+        };
+
+        // 1. qwen4exp preserves BF16 hc_attn_up (no NemoChonk FP32 upcast) and canonicalizes 2D [1, 64] ffn_gate_inp_shexp -> 1D [64].
+        {
+            IntegerMetadataFile fixture;
+            writeTwoTensorGGUF(fixture.path, "qwen4exp");
+            ModelLoader loader;
+            loader.setUseMmap(false);
+            ASSERT_TRUE(loader.loadModel(fixture.path.string()));
+            const auto hc_up = loader.loadTensor("blk.0.hc_attn_up.weight");
+            ASSERT_NE(hc_up, nullptr);
+            EXPECT_EQ(hc_up->native_type(), TensorType::BF16);
+            EXPECT_EQ(hc_up->size_bytes(), 64u);
+
+            const auto sh_gate = loader.loadTensor("blk.40.ffn_gate_inp_shexp.weight");
+            ASSERT_NE(sh_gate, nullptr);
+            EXPECT_EQ(sh_gate->native_type(), TensorType::FP32);
+            EXPECT_EQ(sh_gate->shape(), (std::vector<std::size_t>{64u}));
+        }
+
+        // 2. nemochonk retains FP32 control-tensor upcasting for BF16 hc_attn_up.
+        {
+            IntegerMetadataFile fixture;
+            writeTwoTensorGGUF(fixture.path, "nemochonk");
+            ModelLoader loader;
+            loader.setUseMmap(false);
+            ASSERT_TRUE(loader.loadModel(fixture.path.string()));
+            const auto hc_up = loader.loadTensor("blk.0.hc_attn_up.weight");
+            ASSERT_NE(hc_up, nullptr);
+            EXPECT_EQ(hc_up->native_type(), TensorType::FP32);
+            EXPECT_EQ(hc_up->size_bytes(), 128u);
+        }
+    }
 }

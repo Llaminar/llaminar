@@ -12,6 +12,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             if (qkv == 7)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 7>);
             if (qkv == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 5>);
         }
+        if (hcd == 8 && hcu == 8 && qkv == 8)
+            return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<8, 8>);
         if (hcd == 7 && hcu == 7 && qkv == 7)
             return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<7, 7>);
         if (hcd == 5 && hcu == 5 && qkv == 5)
@@ -69,6 +71,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
     {
         if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 19>);
         if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 8>);
+        return nullptr;
+    }
+
+    const void *getQSAPreVerifierCompact1Kernel2048Fast(int qkv, int local_q) noexcept
+    {
+        if (local_q == 4)
+        {
+            if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 19, 2048, 256, 4, 1>);
+            if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 8, 2048, 256, 4, 1>);
+        }
+        else if (local_q == 16)
+        {
+            if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 19, 2048, 256, 16, 2>);
+            if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 8, 2048, 256, 16, 2>);
+        }
         return nullptr;
     }
 

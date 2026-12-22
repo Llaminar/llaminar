@@ -863,6 +863,8 @@ TEST(ROCmRetainedQSAQ81Replay, Qwen4_35B_StandardM1CursorAdvanceAndGQA8Replay)
     const auto hc_up_q8 = prepareMatrix("Q8_0", 4 * kQ4Hidden, kQ4LowRank, 802, dev, "q4_qsa_hc_up_q8");
     const auto hc_dn_q5 = prepareMatrix("Q5_K", kQ4LowRank, 4 * kQ4Hidden, 803, dev, "q4_qsa_hc_dn_q5");
     const auto hc_up_q5 = prepareMatrix("Q5_K", 4 * kQ4Hidden, kQ4LowRank, 804, dev, "q4_qsa_hc_up_q5");
+    const auto hc_dn_q40 = prepareMatrix("Q4_0", kQ4LowRank, 4 * kQ4Hidden, 805, dev, "q4_qsa_hc_dn_q40");
+    const auto hc_up_q40 = prepareMatrix("Q4_0", 4 * kQ4Hidden, kQ4LowRank, 806, dev, "q4_qsa_hc_up_q40");
 
     DeviceBuf<float> d_hc_gamma(4u * kQ4Hidden);
     d_hc_gamma.upload(makeFloats(4u * kQ4Hidden, 811, 0.2f), stream.stream);
@@ -886,12 +888,15 @@ TEST(ROCmRetainedQSAQ81Replay, Qwen4_35B_StandardM1CursorAdvanceAndGQA8Replay)
 
     const Q4Case cases[] = {
         // M=1 Standard QSA decode with has_qsa_indexer=true must advance ring_head & cached_tokens
-        // across repeated captured launches on both Pre1024 (Q8_0) and ShardGen (Q5_K).
-        {"Q4_35B_TP1_Pre1024_Q8_M1_Standard",  "Q8_0", 1, 1, 16, 2, true,  true},
-        {"Q4_35B_TP2_Pre1024_Q8_M1_Standard",  "Q8_0", 1, 1, 8,  1, true,  true},
-        {"Q4_35B_TP2_ShardGen_Q5K_M1_Standard","Q5_K", 1, 1, 8,  1, true,  false},
+        // across repeated captured launches on Compact1 (TP1 & TP4), Pre1024 (Q8_0 & Q5_K), and ShardGen (Q4_0).
+        {"Q4_35B_TP1_Compact1_Q8_M1_Standard",  "Q8_0", 1, 1, 16, 2, true,  true},
+        {"Q4_35B_TP4_Compact1_Q8_M1_Standard",  "Q8_0", 1, 1, 4,  1, true,  true},
+        {"Q4_35B_TP2_Pre1024_Q8_M1_Standard",   "Q8_0", 1, 1, 8,  1, true,  true},
+        {"Q4_35B_TP2_Pre1024_Q5K_M1_Standard",  "Q5_K", 1, 1, 8,  1, true,  true},
         // M=2 DecodeEquivalentVerifier leaves cursors unmodified.
-        {"Q4_35B_TP2_ShardGen_Q5K_M2_Verifier","Q5_K", 2, 2, 8,  1, false, false},
+        {"Q4_35B_TP2_Pre1024_Q5K_M2_Verifier",  "Q5_K", 2, 2, 8,  1, false, true},
+        // Unspecialized codebook exercises ShardGen (256-thread) cursor advance.
+        {"Q4_35B_TP2_ShardGen_Q40_M1_Standard", "Q4_0", 1, 1, 8,  1, true,  false},
     };
 
     uint32_t seed_base = 850;
@@ -903,6 +908,9 @@ TEST(ROCmRetainedQSAQ81Replay, Qwen4_35B_StandardM1CursorAdvanceAndGQA8Replay)
         const int feature_dim = c.local_q_heads * kHeadDim;
         const int kv_dim = c.local_kv_heads * kHeadDim;
         const bool use_q5 = (std::string_view(c.qkv_fmt) == "Q5_K");
+        const bool use_q40 = (std::string_view(c.qkv_fmt) == "Q4_0");
+        const auto &hc_dn = use_q5 ? hc_dn_q5 : (use_q40 ? hc_dn_q40 : hc_dn_q8);
+        const auto &hc_up = use_q5 ? hc_up_q5 : (use_q40 ? hc_up_q40 : hc_up_q8);
 
         const auto wq = prepareMatrix(c.qkv_fmt, n_q_proj, kQ4Hidden, seed_base + 1, dev, std::string(c.label) + "_wq");
         const auto wk = prepareMatrix(c.qkv_fmt, kv_dim, kQ4Hidden, seed_base + 2, dev, std::string(c.label) + "_wk");
@@ -939,10 +947,10 @@ TEST(ROCmRetainedQSAQ81Replay, Qwen4_35B_StandardM1CursorAdvanceAndGQA8Replay)
         inv.hc.trunk_out = d_trunk.ptr;
         inv.hc.norm_gain = d_hc_gamma.ptr;
         inv.hc.normalized_out = d_norm_out.ptr;
-        inv.hc.hc_down = makeQOp(use_q5 ? hc_dn_q5.desc : hc_dn_q8.desc, kQ4LowRank, 4 * kQ4Hidden, 16);
+        inv.hc.hc_down = makeQOp(hc_dn.desc, kQ4LowRank, 4 * kQ4Hidden, 16);
         inv.hc.raw_down_out = d_raw_dn.ptr;
         inv.hc.activated_down_out = d_act_dn.ptr;
-        inv.hc.hc_up = makeQOp(use_q5 ? hc_up_q5.desc : hc_up_q8.desc, 4 * kQ4Hidden, kQ4LowRank, 1);
+        inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kQ4Hidden, kQ4LowRank, 1);
         inv.hc.read_logits_out = d_read_logits.ptr;
         inv.hc.mixed_out = d_mixed.ptr;
         inv.hc.hidden = kQ4Hidden;

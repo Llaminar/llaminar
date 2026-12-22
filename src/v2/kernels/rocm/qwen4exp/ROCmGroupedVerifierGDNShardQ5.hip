@@ -75,4 +75,17 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         }
         return nullptr;
     }
+
+    const void *getGDNVerifierCompact1Q6KFast2048Kernel(int out, bool ab_is_fp16) noexcept
+    {
+        if (out == 19)
+        {
+            return ab_is_fp16
+                ? reinterpret_cast<const void *>(
+                      groupedVerifierGDNCompact1FastKernel<8, true, 8, 19, GDNFastABMode::FP16, 2048, 256, 8>)
+                : reinterpret_cast<const void *>(
+                      groupedVerifierGDNCompact1FastKernel<8, false, 8, 19, GDNFastABMode::FP32, 2048, 256, 8>);
+        }
+        return nullptr;
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail

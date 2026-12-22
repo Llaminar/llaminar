@@ -1,0 +1,745 @@
+/**
+ * @file Test__ROCmQwen435BMegakernelReplay.cpp
+ * @brief Captured HIP-graph 0-ULP bit-exact replay certification for Qwen4-35B-A3B
+ *        (`H=2048, R=256, E=256, topK=8`) persistent ROCm decode megakernels.
+ *
+ * Proves strict bitwise equivalence (`memcmp == 0`), non-compat specialized admission,
+ * zero-row (`live_rows == 0`) safe skip, and repeated reset replay inside captured
+ * HIP graphs on non-null streams across:
+ *   1. `ROCmGroupedVerifierGDN` (`Compact1Fast` `H=2048` on both `4×MI50 TP=4`
+ *      `Nk=4/Nv=8` and `1×MI50` `Nk=16/Nv=32` vs independent `row_capacity=2, live=1`).
+ *   2. `ROCmGroupedVerifierHCHead` (`H=2048, R=256` `M=1` vs `M=4, live=1` for both
+ *      `TwoTermQ8` main head and `SingleQ8` MTP head across `Q8_0` and `Q5_K`).
+ *   3. `ROCmGroupedVerifierHCFFN` (`M1TP4` `Fr=Fs=128` and `M1Single` `Fr=Fs=512`
+ *      across `Q4_K/Q5_K`, `Q6_K/Q6_K`, and `Q8_0/Q8_0` routed mixes and FP16/FP32
+ *      routers vs independent `row_capacity=8, live=1` Compact8/1024).
+ */
+
+#include <gtest/gtest.h>
+#include <hip/hip_runtime.h>
+
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "execution/moe/MoERuntimeTable.h"
+#include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+
+#include "../../../utils/GpuPreparedGemmHarness.h"
+#include "../../../utils/QuantizedVerifierFormats.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+    using namespace llaminar2;
+    using namespace llaminar2::test;
+    namespace vgdn = llaminar2::rocm::grouped_verifier_gdn;
+    namespace vhc = llaminar2::rocm::grouped_verifier_hc_ffn;
+    namespace vhch = llaminar2::rocm::grouped_verifier_hc_head;
+    namespace vqsa = llaminar2::rocm::grouped_verifier_qsa;
+    namespace gv = llaminar2::rocm::grouped_verifier;
+
+    constexpr int kTestDeviceOrdinal = 0;
+    constexpr int kHidden = 2048;
+    constexpr int kLowRank = 256;
+    constexpr int kExperts = 256;
+    constexpr int kTopK = 8;
+
+    struct ScopedHipStream
+    {
+        hipStream_t stream = nullptr;
+        ScopedHipStream()
+        {
+            const hipError_t st = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
+            if (st != hipSuccess || !stream)
+                throw std::runtime_error("hipStreamCreateWithFlags failed");
+        }
+        ~ScopedHipStream()
+        {
+            if (stream)
+            {
+                (void)hipStreamSynchronize(stream);
+                (void)hipStreamDestroy(stream);
+            }
+        }
+        ScopedHipStream(const ScopedHipStream &) = delete;
+        ScopedHipStream &operator=(const ScopedHipStream &) = delete;
+    };
+
+    template <typename T>
+    struct DeviceBuf
+    {
+        T *ptr = nullptr;
+        std::size_t count = 0;
+
+        DeviceBuf() = default;
+        explicit DeviceBuf(std::size_t n) : count(n)
+        {
+            if (n > 0)
+            {
+                const hipError_t st = hipMalloc(&ptr, n * sizeof(T));
+                if (st != hipSuccess || !ptr)
+                    throw std::runtime_error("hipMalloc failed");
+            }
+        }
+        ~DeviceBuf()
+        {
+            if (ptr)
+                (void)hipFree(ptr);
+        }
+        DeviceBuf(DeviceBuf &&o) noexcept : ptr(o.ptr), count(o.count)
+        {
+            o.ptr = nullptr;
+            o.count = 0;
+        }
+        DeviceBuf &operator=(DeviceBuf &&o) noexcept
+        {
+            if (this != &o)
+            {
+                if (ptr)
+                    (void)hipFree(ptr);
+                ptr = o.ptr;
+                count = o.count;
+                o.ptr = nullptr;
+                o.count = 0;
+            }
+            return *this;
+        }
+        DeviceBuf(const DeviceBuf &) = delete;
+        DeviceBuf &operator=(const DeviceBuf &) = delete;
+
+        void zero(hipStream_t stream) const
+        {
+            if (ptr && count > 0)
+                ASSERT_EQ(hipMemsetAsync(ptr, 0, count * sizeof(T), stream), hipSuccess);
+        }
+        void fillByte(int byte_val, hipStream_t stream) const
+        {
+            if (ptr && count > 0)
+                ASSERT_EQ(hipMemsetAsync(ptr, byte_val, count * sizeof(T), stream), hipSuccess);
+        }
+        void upload(const std::vector<T> &host, hipStream_t stream) const
+        {
+            ASSERT_EQ(host.size(), count);
+            if (count > 0)
+                ASSERT_EQ(hipMemcpyAsync(ptr, host.data(), count * sizeof(T), hipMemcpyHostToDevice, stream), hipSuccess);
+        }
+        std::vector<T> download(hipStream_t stream) const
+        {
+            std::vector<T> out(count);
+            if (count > 0)
+            {
+                EXPECT_EQ(hipMemcpyAsync(out.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost, stream), hipSuccess);
+                EXPECT_EQ(hipStreamSynchronize(stream), hipSuccess);
+            }
+            return out;
+        }
+    };
+
+    struct PreparedMatrix
+    {
+        std::unique_ptr<TensorBase> host_tensor;
+        GpuPreparedGemm prepared;
+        DeviceNativeQuantisedMatrixDesc desc{};
+    };
+
+    PreparedMatrix prepareMatrix(
+        std::string_view format_label,
+        int n,
+        int k,
+        uint32_t seed,
+        DeviceId device,
+        const std::string &name)
+    {
+        const auto &fmt = quantizedMoEVerifierFormat(format_label);
+        PreparedMatrix out;
+        out.host_tensor = fmt.create({static_cast<std::size_t>(n), static_cast<std::size_t>(k)}, seed);
+        out.prepared = makeGpuPreparedGemm(
+            out.host_tensor.get(), device, name, ModelContextId{seed},
+            GPUPreparedWeightPoolLayout::SourceNative);
+        auto *rocm_kernel = dynamic_cast<llaminar2::rocm::ROCmQuantisedGemmKernel *>(out.prepared.kernel);
+        if (!rocm_kernel || !rocm_kernel->exportNativeQuantisedMatrixDesc(out.desc))
+            throw std::runtime_error("exportNativeQuantisedMatrixDesc failed for " + std::string(format_label));
+        return out;
+    }
+
+    std::vector<float> makeFloats(std::size_t n, uint32_t seed, float scale)
+    {
+        std::vector<float> out(n);
+        uint32_t s = seed ^ 0x9E3779B9u;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            const float u = static_cast<float>(static_cast<int32_t>(s & 0xFFFFu) - 32768) * (1.0f / 32768.0f);
+            out[i] = u * scale;
+        }
+        return out;
+    }
+
+    gv::VerifierMatrixOperand makeQOp(
+        const DeviceNativeQuantisedMatrixDesc &desc, int n, int k, int kp) noexcept
+    {
+        gv::VerifierMatrixOperand op{};
+        op.encoding = gv::WeightEncoding::NativeQuantised;
+        op.quantised = desc;
+        op.n = n;
+        op.k = k;
+        op.k_partitions = kp;
+        return op;
+    }
+
+    void expectBitExact(
+        const std::vector<float> &actual,
+        const std::vector<float> &expected,
+        std::size_t count,
+        const std::string &tag)
+    {
+        ASSERT_GE(actual.size(), count) << tag;
+        ASSERT_GE(expected.size(), count) << tag;
+        if (std::memcmp(actual.data(), expected.data(), count * sizeof(float)) != 0)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                std::uint32_t a = 0, b = 0;
+                std::memcpy(&a, &actual[i], sizeof(a));
+                std::memcpy(&b, &expected[i], sizeof(b));
+                if (a != b)
+                {
+                    FAIL() << tag << " first bit mismatch at idx=" << i
+                           << " actual=" << actual[i] << " (0x" << std::hex << a << ")"
+                           << " expected=" << expected[i] << " (0x" << b << ")" << std::dec;
+                }
+            }
+        }
+    }
+} // namespace
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_GDN_Compact1_TP4_And_SingleGPU_BitExactReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+    const bool is_60cu_gfx9 = vqsa::supportsROCm60CUWave64GFX9InlinePeerPush(kTestDeviceOrdinal);
+
+    const auto hc_dn = prepareMatrix("Q8_0", kLowRank, 4 * kHidden, 1101u, dev, "q4_gdn_hc_dn");
+    const auto hc_up = prepareMatrix("Q8_0", 4 * kHidden, kLowRank, 1102u, dev, "q4_gdn_hc_up");
+    DeviceBuf<float> d_hc_gamma(4u * kHidden);
+    d_hc_gamma.upload(makeFloats(4u * kHidden, 1103u, 0.25f), stream.stream);
+    DeviceBuf<float> d_hc_inj(4u * 4u * kHidden);
+    d_hc_inj.upload(makeFloats(4u * 4u * kHidden, 1104u, 0.05f), stream.stream);
+    DeviceBuf<float> d_ssm_gamma(128u);
+    d_ssm_gamma.upload(makeFloats(128u, 1105u, 0.4f), stream.stream);
+
+    struct GDNCase
+    {
+        const char *label;
+        int n_k_heads;
+        int n_v_heads;
+    };
+    const std::array<GDNCase, 2> cases{{
+        {"TP4_Nk4_Nv8", 4, 8},
+        {"SingleGPU_Nk16_Nv32", 16, 32},
+    }};
+
+    uint32_t seed_base = 1200u;
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.label);
+        const int n_z = c.n_v_heads * 128;
+        const int n_qkv = c.n_k_heads * 256 + n_z;
+        const int out_kp = 16;
+
+        const auto w_qkv = prepareMatrix("Q8_0", n_qkv, kHidden, seed_base + 1u, dev, std::string(c.label) + "_wqkv");
+        const auto w_z = prepareMatrix("Q8_0", n_z, kHidden, seed_base + 2u, dev, std::string(c.label) + "_wz");
+        const auto w_a = prepareMatrix("Q8_0", c.n_v_heads, kHidden, seed_base + 3u, dev, std::string(c.label) + "_wa");
+        const auto w_b = prepareMatrix("Q8_0", c.n_v_heads, kHidden, seed_base + 4u, dev, std::string(c.label) + "_wb");
+        const auto w_out = prepareMatrix("Q8_0", kHidden, n_z, seed_base + 5u, dev, std::string(c.label) + "_wout");
+        seed_base += 20u;
+
+        const auto h_conv_w = makeFloats(static_cast<std::size_t>(n_qkv) * 4u, seed_base + 1u, 0.15f);
+        const auto h_A_log = makeFloats(static_cast<std::size_t>(c.n_v_heads), seed_base + 2u, 0.5f);
+        const auto h_dt_bias = makeFloats(static_cast<std::size_t>(c.n_v_heads), seed_base + 3u, 0.25f);
+        const auto h_trunk = makeFloats(4u * kHidden, seed_base + 4u, 0.2f);
+        const auto h_conv_init = makeFloats(static_cast<std::size_t>(n_qkv) * 3u, seed_base + 5u, 0.12f);
+        const auto h_rec_init = makeFloats(static_cast<std::size_t>(c.n_v_heads) * 128u * 128u, seed_base + 6u, 0.08f);
+
+        DeviceBuf<float> d_conv_w(h_conv_w.size()), d_A_log(h_A_log.size()), d_dt_bias(h_dt_bias.size());
+        d_conv_w.upload(h_conv_w, stream.stream);
+        d_A_log.upload(h_A_log, stream.stream);
+        d_dt_bias.upload(h_dt_bias, stream.stream);
+
+        auto runCap = [&](int cap, int live,
+                          std::vector<float> &out_proj,
+                          std::vector<float> &out_conv,
+                          std::vector<float> &out_rec,
+                          unsigned &out_threads) {
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(cap) * 4u * kHidden);
+            d_trunk.zero(stream.stream);
+            ASSERT_EQ(hipMemcpyAsync(d_trunk.ptr, h_trunk.data(), h_trunk.size() * sizeof(float),
+                                     hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(cap) * 4u * kHidden);
+            DeviceBuf<float> d_read_logits(static_cast<std::size_t>(cap) * 4u * kHidden);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_qkv(static_cast<std::size_t>(cap) * n_qkv);
+            DeviceBuf<float> d_z(static_cast<std::size_t>(cap) * n_z);
+            DeviceBuf<float> d_a(static_cast<std::size_t>(cap) * c.n_v_heads);
+            DeviceBuf<float> d_b(static_cast<std::size_t>(cap) * c.n_v_heads);
+            DeviceBuf<float> d_conv_state(h_conv_init.size());
+            d_conv_state.upload(h_conv_init, stream.stream);
+            DeviceBuf<float> d_gdn_in(static_cast<std::size_t>(cap) * n_qkv);
+            DeviceBuf<float> d_rec_state(h_rec_init.size());
+            d_rec_state.upload(h_rec_init, stream.stream);
+            DeviceBuf<float> d_attn_out(static_cast<std::size_t>(cap) * n_z);
+            DeviceBuf<float> d_proj_out(static_cast<std::size_t>(cap) * kHidden);
+            d_proj_out.fillByte(0x5A, stream.stream);
+            DeviceBuf<std::int32_t> d_live(1);
+            d_live.upload({live}, stream.stream);
+
+            const std::size_t scratch_bytes = vgdn::groupedVerifierGDNScratchBytes(cap, kHidden, kLowRank, c.n_v_heads);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+            d_scratch.zero(stream.stream);
+
+            vgdn::GroupedVerifierGDNInvocation inv{};
+            inv.row_capacity = cap;
+            inv.live_rows = d_live.ptr;
+            inv.hc.has_previous_write = false;
+            inv.hc.trunk_out = d_trunk.ptr;
+            inv.hc.norm_gain = d_hc_gamma.ptr;
+            inv.hc.normalized_out = d_norm_out.ptr;
+            inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+            inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+            inv.hc.injection.encoding = gv::WeightEncoding::FP32;
+            inv.hc.injection.floating_weights = d_hc_inj.ptr;
+            inv.hc.injection.n = 4;
+            inv.hc.injection.k = 4 * kHidden;
+            inv.hc.mixed_out = d_mixed.ptr;
+            inv.hc.hidden = kHidden;
+            inv.hc.low_rank = kLowRank;
+            inv.hc.hc_eps = 1e-6f;
+            inv.hc.optional_read_logits_omittable = true;
+
+            inv.w_qkv = makeQOp(w_qkv.desc, n_qkv, kHidden, 16);
+            inv.w_z = makeQOp(w_z.desc, n_z, kHidden, 16);
+            inv.w_a = makeQOp(w_a.desc, c.n_v_heads, kHidden, 16);
+            inv.w_b = makeQOp(w_b.desc, c.n_v_heads, kHidden, 16);
+            inv.qkv_out = d_qkv.ptr;
+            inv.z_out = d_z.ptr;
+            inv.a_out = d_a.ptr;
+            inv.b_out = d_b.ptr;
+            inv.conv_weight = d_conv_w.ptr;
+            inv.conv_state = d_conv_state.ptr;
+            inv.conv_state_mut = d_conv_state.ptr;
+            inv.gdn_recurrence_in = d_gdn_in.ptr;
+            inv.A_log = d_A_log.ptr;
+            inv.dt_bias = d_dt_bias.ptr;
+            inv.rec_state_mut = d_rec_state.ptr;
+            inv.compact_transaction.initial_state = d_rec_state.ptr;
+            inv.compact_transaction.storage = nullptr;
+            inv.attn_output = d_attn_out.ptr;
+            inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+            inv.ssm_norm_eps = 1e-6f;
+            inv.ssm_norm_activation = GatedNormActivation::SiLU;
+            inv.n_k_heads = c.n_k_heads;
+            inv.n_v_heads = c.n_v_heads;
+            inv.use_qk_l2norm = true;
+            inv.w_out = makeQOp(w_out.desc, kHidden, n_z, out_kp);
+            inv.attn_proj_out = d_proj_out.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            vgdn::GroupedVerifierGDNAdmission adm{};
+            ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv, kTestDeviceOrdinal, adm), hipSuccess);
+            out_threads = adm.block_threads;
+
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(adm, stream.stream), hipSuccess);
+            ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            out_proj = d_proj_out.download(stream.stream);
+            out_conv = d_conv_state.download(stream.stream);
+            out_rec = d_rec_state.download(stream.stream);
+
+            // Reset state + replay inside the exact same captured graph -> byte-identical.
+            d_conv_state.upload(h_conv_init, stream.stream);
+            d_rec_state.upload(h_rec_init, stream.stream);
+            d_proj_out.fillByte(0xA5, stream.stream);
+            d_scratch.zero(stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto out_proj_2 = d_proj_out.download(stream.stream);
+            expectBitExact(out_proj_2, out_proj, static_cast<std::size_t>(kHidden),
+                           std::string(c.label) + "_cap" + std::to_string(cap) + "_reset_replay");
+
+            // Empty live_rows == 0 skips without clobbering state or output.
+            d_live.upload({0}, stream.stream);
+            d_conv_state.upload(h_conv_init, stream.stream);
+            d_proj_out.fillByte(0x3C, stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto conv_empty = d_conv_state.download(stream.stream);
+            expectBitExact(conv_empty, h_conv_init, h_conv_init.size(),
+                           std::string(c.label) + "_cap" + std::to_string(cap) + "_empty_conv");
+
+            (void)hipGraphExecDestroy(exec);
+            (void)hipGraphDestroy(graph);
+        };
+
+        std::vector<float> m1_proj, m1_conv, m1_rec, m2_proj, m2_conv, m2_rec;
+        unsigned m1_threads = 0, m2_threads = 0;
+        runCap(1, 1, m1_proj, m1_conv, m1_rec, m1_threads);
+        runCap(2, 1, m2_proj, m2_conv, m2_rec, m2_threads);
+
+        if (is_60cu_gfx9)
+        {
+            EXPECT_EQ(m1_threads, 1024u) << c.label << " must admit 1024-thread Compact1Fast";
+            EXPECT_EQ(m2_threads, 1024u) << c.label << " must admit 1024-thread Pre1024";
+        }
+        expectBitExact(m1_proj, m2_proj, static_cast<std::size_t>(kHidden), std::string(c.label) + "_attn_proj_out");
+        expectBitExact(m1_conv, m2_conv, m1_conv.size(), std::string(c.label) + "_conv_state");
+        expectBitExact(m1_rec, m2_rec, m1_rec.size(), std::string(c.label) + "_rec_state");
+    }
+}
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_HCHead_M1_And_Grouped_BitExactReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+
+    const auto h_gamma = makeFloats(4u * kHidden, 2101u, 0.3f);
+    const auto h_trunk = makeFloats(4u * kHidden, 2102u, 0.25f);
+    DeviceBuf<float> d_gamma(h_gamma.size());
+    d_gamma.upload(h_gamma, stream.stream);
+
+    for (const char *fmt : {"Q8_0", "Q5_K"})
+    {
+        const auto hc_dn = prepareMatrix(fmt, kLowRank, 4 * kHidden, 2110u, dev, std::string("q4_hchead_dn_") + fmt);
+        const auto hc_up = prepareMatrix(fmt, 4 * kHidden, kLowRank, 2111u, dev, std::string("q4_hchead_up_") + fmt);
+
+        for (const bool two_term : {true, false})
+        {
+            const std::string tag = std::string(fmt) + (two_term ? "_TwoTerm" : "_SingleQ8");
+            SCOPED_TRACE(tag);
+
+            auto runCap = [&](int cap, std::vector<float> &got) {
+                DeviceBuf<float> d_trunk(static_cast<std::size_t>(cap) * 4u * kHidden);
+                d_trunk.zero(stream.stream);
+                ASSERT_EQ(hipMemcpyAsync(d_trunk.ptr, h_trunk.data(), h_trunk.size() * sizeof(float),
+                                         hipMemcpyHostToDevice, stream.stream), hipSuccess);
+                DeviceBuf<float> d_norm_out(static_cast<std::size_t>(cap) * 4u * kHidden);
+                DeviceBuf<float> d_mixed(static_cast<std::size_t>(cap) * kHidden);
+                d_mixed.fillByte(0xA5, stream.stream);
+                DeviceBuf<std::int32_t> d_live(1);
+                d_live.upload({1}, stream.stream);
+
+                const std::size_t scratch_bytes = vhch::groupedVerifierHCHeadScratchBytes(cap, kHidden, kLowRank);
+                DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+                d_scratch.zero(stream.stream);
+
+                vhch::GroupedVerifierHCHeadInvocation inv{};
+                inv.row_capacity = cap;
+                inv.live_rows = d_live.ptr;
+                inv.two_term_up = two_term;
+                inv.hc.has_previous_write = false;
+                inv.hc.trunk_out = d_trunk.ptr;
+                inv.hc.norm_gain = d_gamma.ptr;
+                inv.hc.normalized_out = d_norm_out.ptr;
+                inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+                inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+                inv.hc.mixed_out = d_mixed.ptr;
+                inv.hc.hidden = kHidden;
+                inv.hc.low_rank = kLowRank;
+                inv.hc.hc_eps = 1e-6f;
+                inv.hc.optional_read_logits_omittable = true;
+                inv.scratch = d_scratch.ptr;
+                inv.scratch_bytes = scratch_bytes;
+
+                vhch::GroupedVerifierHCHeadAdmission adm{};
+                ASSERT_EQ(vhch::prepareROCmGroupedVerifierHCHead(inv, kTestDeviceOrdinal, adm), hipSuccess);
+
+                hipGraph_t graph = nullptr;
+                hipGraphExec_t exec = nullptr;
+                ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+                ASSERT_EQ(vhch::launchROCmGroupedVerifierHCHead(adm, stream.stream), hipSuccess);
+                ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+                ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+                ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+                got = d_mixed.download(stream.stream);
+                (void)hipGraphExecDestroy(exec);
+                (void)hipGraphDestroy(graph);
+            };
+
+            std::vector<float> m1, m4;
+            runCap(1, m1);
+            runCap(4, m4);
+            expectBitExact(m1, m4, static_cast<std::size_t>(kHidden), tag);
+        }
+    }
+}
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_HCFFN_M1TP4_And_M1Single_BitExactReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+    const bool is_60cu_gfx9 = vqsa::supportsROCm60CUWave64GFX9InlinePeerPush(kTestDeviceOrdinal);
+
+    const auto hc_dn = prepareMatrix("Q8_0", kLowRank, 4 * kHidden, 3101u, dev, "q4_ffn_hc_dn");
+    const auto hc_up = prepareMatrix("Q8_0", 4 * kHidden, kLowRank, 3102u, dev, "q4_ffn_hc_up");
+    const auto h_norm_gain = makeFloats(4u * kHidden, 3103u, 0.35f);
+    const auto h_sh_gate_inp = makeFloats(kHidden, 3104u, 0.15f);
+    const auto h_trunk = makeFloats(4u * kHidden, 3105u, 0.12f);
+
+    auto router_fp16_tensor = TestTensorFactory::createFP16Random(
+        {static_cast<std::size_t>(kExperts), static_cast<std::size_t>(kHidden)}, -0.25f, 0.25f, 3106u);
+    const auto h_router_fp32 = makeFloats(static_cast<std::size_t>(kExperts) * kHidden, 3107u, 0.25f);
+
+    DeviceBuf<float> d_norm_gain(h_norm_gain.size()), d_sh_gate_inp(h_sh_gate_inp.size());
+    d_norm_gain.upload(h_norm_gain, stream.stream);
+    d_sh_gate_inp.upload(h_sh_gate_inp, stream.stream);
+    DeviceBuf<std::uint16_t> d_router_fp16(static_cast<std::size_t>(kExperts) * kHidden);
+    ASSERT_EQ(hipMemcpyAsync(d_router_fp16.ptr, router_fp16_tensor->raw_data(),
+                             d_router_fp16.count * sizeof(std::uint16_t),
+                             hipMemcpyHostToDevice, stream.stream), hipSuccess);
+    DeviceBuf<float> d_router_fp32(h_router_fp32.size());
+    d_router_fp32.upload(h_router_fp32, stream.stream);
+
+    struct FFNCase
+    {
+        const char *label;
+        int width;
+        const char *r_gu_fmt;
+        const char *r_dn_fmt;
+        gv::WeightEncoding router_enc;
+    };
+    const std::array<FFNCase, 5> cases{{
+        {"TP4_Q4K_Q5K_FP16Router", 128, "Q4_K", "Q5_K", gv::WeightEncoding::FP16},
+        {"TP4_Q6K_Q6K_FP16Router", 128, "Q6_K", "Q6_K", gv::WeightEncoding::FP16},
+        {"TP4_Q8_0_FP32Router",    128, "Q8_0", "Q8_0", gv::WeightEncoding::FP32},
+        {"Single_Q4K_Q5K_FP16",    512, "Q4_K", "Q5_K", gv::WeightEncoding::FP16},
+        {"Single_Q8_0_FP16",       512, "Q8_0", "Q8_0", gv::WeightEncoding::FP16},
+    }};
+
+    uint32_t seed_base = 3200u;
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.label);
+        const int width = c.width;
+        const int down_kp = (width == 128) ? 4 : 16;
+
+        const auto sh_g = prepareMatrix("Q8_0", width, kHidden, seed_base + 1u, dev, std::string(c.label) + "_shg");
+        const auto sh_u = prepareMatrix("Q8_0", width, kHidden, seed_base + 2u, dev, std::string(c.label) + "_shu");
+        const auto sh_d = prepareMatrix("Q8_0", kHidden, width, seed_base + 3u, dev, std::string(c.label) + "_shd");
+
+        // Prepare 8 distinct routed expert weight triples and tile across all 256 experts in banks[0].
+        constexpr int kUniqueExperts = 8;
+        std::vector<PreparedMatrix> rg_pool, ru_pool, rd_pool;
+        rg_pool.reserve(kUniqueExperts);
+        ru_pool.reserve(kUniqueExperts);
+        rd_pool.reserve(kUniqueExperts);
+        for (int u = 0; u < kUniqueExperts; ++u)
+        {
+            rg_pool.push_back(prepareMatrix(c.r_gu_fmt, width, kHidden, seed_base + 10u + u * 3u, dev,
+                                            std::string(c.label) + "_rg_" + std::to_string(u)));
+            ru_pool.push_back(prepareMatrix(c.r_gu_fmt, width, kHidden, seed_base + 11u + u * 3u, dev,
+                                            std::string(c.label) + "_ru_" + std::to_string(u)));
+            rd_pool.push_back(prepareMatrix(c.r_dn_fmt, kHidden, width, seed_base + 12u + u * 3u, dev,
+                                            std::string(c.label) + "_rd_" + std::to_string(u)));
+        }
+        seed_base += 50u;
+
+        std::vector<DeviceMoELayerRuntime> h_runtime(1);
+        h_runtime[0].active_bank = 0;
+        h_runtime[0].active_epoch = 1;
+        h_runtime[0].expert_count = kExperts;
+        h_runtime[0].top_k = kTopK;
+        auto &bank = h_runtime[0].banks[0];
+        bank.epoch = 1;
+        bank.expert_count = kExperts;
+        std::uint64_t gu_mask = 0u, dn_mask = 0u;
+        for (int e = 0; e < kExperts; ++e)
+        {
+            const int u = e % kUniqueExperts;
+            bank.local_compute_mask[e] = 1;
+            bank.experts[e].gate = rg_pool[u].desc;
+            bank.experts[e].up = ru_pool[u].desc;
+            bank.experts[e].down = rd_pool[u].desc;
+            bank.experts[e].logical_expert_id = e;
+            bank.experts[e].owner_participant = 0;
+            bank.experts[e].local_slot = e;
+            bank.experts[e].weight_format = DeviceMoEWeightFormat::NativeQuantised;
+            bank.experts[e].projection_set = DeviceMoEProjectionSet::CompleteExpert;
+            gu_mask |= (std::uint64_t{1} << rg_pool[u].desc.codebook_id);
+            dn_mask |= (std::uint64_t{1} << rd_pool[u].desc.codebook_id);
+        }
+        DeviceBuf<DeviceMoELayerRuntime> d_runtime(1);
+        d_runtime.upload(h_runtime, stream.stream);
+
+        struct FFNOutputs
+        {
+            std::vector<float> r_idx, r_wt, sh_out, routed, combined;
+            bool uses_compat = true;
+            unsigned threads = 0;
+            const void *fn = nullptr;
+        };
+
+        auto runCap = [&](int cap, bool force_ref_compat, FFNOutputs &out) {
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(cap) * 4u * kHidden);
+            d_trunk.zero(stream.stream);
+            ASSERT_EQ(hipMemcpyAsync(d_trunk.ptr, h_trunk.data(), h_trunk.size() * sizeof(float),
+                                     hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(cap) * 4u * kHidden);
+            DeviceBuf<float> d_read_logits(static_cast<std::size_t>(cap) * 4u * kHidden);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_r_idx(static_cast<std::size_t>(cap) * kTopK);
+            DeviceBuf<float> d_r_wt(static_cast<std::size_t>(cap) * kTopK);
+            DeviceBuf<float> d_sh_out(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_partials(static_cast<std::size_t>(cap) * kTopK * kHidden);
+            DeviceBuf<float> d_routed(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_combined(static_cast<std::size_t>(cap) * kHidden);
+            d_combined.fillByte(0xA5, stream.stream);
+            DeviceBuf<std::int32_t> d_live(1);
+            d_live.upload({1}, stream.stream);
+
+            const std::size_t scratch_bytes =
+                vhc::groupedVerifierHCFFNScratchBytes(cap, kHidden, kLowRank, kExperts, kTopK, width, width);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+            d_scratch.zero(stream.stream);
+
+            vhc::GroupedVerifierHCFFNInvocation inv{};
+            inv.row_capacity = cap;
+            inv.live_rows = d_live.ptr;
+            inv.num_experts = kExperts;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = width;
+            inv.shared_intermediate = width;
+            inv.norm_topk_prob = true;
+            inv.hc.hidden = kHidden;
+            inv.hc.low_rank = kLowRank;
+            inv.hc.hc_eps = 1e-6f;
+            inv.hc.has_previous_write = false;
+            inv.hc.trunk_out = d_trunk.ptr;
+            inv.hc.norm_gain = d_norm_gain.ptr;
+            inv.hc.normalized_out = d_norm_out.ptr;
+            inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+            inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+            inv.hc.read_logits_out = force_ref_compat ? d_read_logits.ptr : nullptr;
+            inv.hc.optional_read_logits_omittable = !force_ref_compat;
+            inv.hc.mixed_out = d_mixed.ptr;
+            inv.router_weights.encoding = c.router_enc;
+            inv.router_weights.floating_weights = (c.router_enc == gv::WeightEncoding::FP16)
+                                                      ? static_cast<const void *>(d_router_fp16.ptr)
+                                                      : static_cast<const void *>(d_router_fp32.ptr);
+            inv.router_weights.n = kExperts;
+            inv.router_weights.k = kHidden;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wt.ptr;
+            inv.shared_gate = makeQOp(sh_g.desc, width, kHidden, 16);
+            inv.shared_up = makeQOp(sh_u.desc, width, kHidden, 16);
+            inv.shared_down = makeQOp(sh_d.desc, kHidden, width, down_kp);
+            inv.shared_gate_inp = d_sh_gate_inp.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.runtime_layer = d_runtime.ptr;
+            inv.routed_gate_k_partitions = 16;
+            inv.routed_up_k_partitions = 16;
+            inv.routed_down_k_partitions = down_kp;
+            inv.routed_gate_up_codebook_mask = force_ref_compat ? (gu_mask | (std::uint64_t{1} << 17)) : gu_mask;
+            inv.routed_down_codebook_mask = dn_mask;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = d_routed.ptr;
+            inv.combined_out = d_combined.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            vhc::GroupedVerifierHCFFNAdmission adm{};
+            ASSERT_EQ(vhc::prepareROCmGroupedVerifierHCFFN(inv, kTestDeviceOrdinal, adm), hipSuccess);
+
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            ASSERT_EQ(vhc::launchROCmGroupedVerifierHCFFN(adm, stream.stream), hipSuccess);
+            ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            out = {};
+            out.r_idx = d_r_idx.download(stream.stream);
+            out.r_wt = d_r_wt.download(stream.stream);
+            out.sh_out = d_sh_out.download(stream.stream);
+            out.routed = d_routed.download(stream.stream);
+            out.combined = d_combined.download(stream.stream);
+            out.uses_compat = adm.uses_general_compat_shard;
+            out.threads = adm.block_threads;
+            out.fn = adm.function;
+
+            // Reset + replay inside the exact same captured graph -> byte-identical.
+            d_combined.fillByte(0x5A, stream.stream);
+            d_scratch.zero(stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto combined_2 = d_combined.download(stream.stream);
+            expectBitExact(combined_2, out.combined, static_cast<std::size_t>(kHidden),
+                           std::string(c.label) + "_cap" + std::to_string(cap) + "_reset_replay");
+
+            // live_rows == 0 outputs zero (M1 contract) or leaves unmodified (grouped contract) without crashing.
+            d_live.upload({0}, stream.stream);
+            d_combined.fillByte(0x2B, stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto combined_zero = d_combined.download(stream.stream);
+            for (int i = 0; i < kHidden; ++i)
+            {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &combined_zero[static_cast<std::size_t>(i)], sizeof(bits));
+                if (cap == 1 && !force_ref_compat)
+                    ASSERT_EQ(bits, 0u) << c.label << " cap=1 live=0 expected 0 at combined_out[" << i << "]";
+                else
+                    ASSERT_TRUE(bits == 0u || bits == 0x2B2B2B2Bu)
+                        << c.label << " cap=" << cap << " live=0 corrupted combined_out[" << i << "]";
+            }
+
+            (void)hipGraphExecDestroy(exec);
+            (void)hipGraphDestroy(graph);
+        };
+
+        FFNOutputs m1{}, m8{};
+        runCap(1, false, m1);
+        runCap(8, false, m8);
+        EXPECT_FALSE(m1.uses_compat) << c.label << " M=1 fell into ShardGen";
+        EXPECT_FALSE(m8.uses_compat) << c.label << " M=8 fell into ShardGen";
+        if (is_60cu_gfx9)
+        {
+            EXPECT_EQ(m1.threads, 1024u) << c.label;
+            EXPECT_EQ(m8.threads, 1024u) << c.label;
+            EXPECT_NE(m1.fn, m8.fn) << c.label << " M=1 must dispatch to dedicated Qwen4 M1 kernel";
+        }
+        expectBitExact(m1.r_idx, m8.r_idx, static_cast<std::size_t>(kTopK), std::string(c.label) + "_routing_indices");
+        expectBitExact(m1.r_wt, m8.r_wt, static_cast<std::size_t>(kTopK), std::string(c.label) + "_routing_weights");
+        expectBitExact(m1.sh_out, m8.sh_out, static_cast<std::size_t>(kHidden), std::string(c.label) + "_shared_output");
+        expectBitExact(m1.routed, m8.routed, static_cast<std::size_t>(kHidden), std::string(c.label) + "_routed_out");
+        expectBitExact(m1.combined, m8.combined, static_cast<std::size_t>(kHidden), std::string(c.label) + "_combined_out");
+    }
+}

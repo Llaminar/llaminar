@@ -29,6 +29,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<7, 7, 7, 7, 7>);
         if (hc_cb == 5 && sh_gu == 5 && sh_dn == 5 && r_gu == 5 && r_dn == 5)
             return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<5, 5, 5, 5, 5>);
+        if (hc_cb == 8 && sh_gu == 8 && sh_dn == 8 && r_gu == 8 && r_dn == 8)
+            return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<8, 8, 8, 8, 8>);
         return nullptr;
     }
 } // namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail

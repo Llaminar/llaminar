@@ -2316,11 +2316,18 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     const std::string device_label = read_node->device.toString();
     std::optional<PeerPushBinding> inline_ar_pp;
     std::string inline_ar_name;
-    if (p.rows == 1 && H == 2560 && dp.n == 320 && Fr == 160 && shared_params.intermediate == 160 &&
-        r.num_experts == 512 && r.top_k == 10 &&
+    const bool is_qfn_m1_tp4 =
+        (H == 2560 && dp.n == 320 && Fr == 160 && shared_params.intermediate == 160 &&
+         r.num_experts == 512 && r.top_k == 10 &&
+         (routed_down_kb == 1 || routed_down_kb >= 5));
+    const bool is_qwen4_m1_tp4 =
+        (H == 2048 && dp.n == 256 && Fr == 128 && shared_params.intermediate == 128 &&
+         r.num_experts == 256 && r.top_k == 8 &&
+         (routed_down_kb == 1 || routed_down_kb >= 4));
+    if (binding && p.rows == 1 && (is_qfn_m1_tp4 || is_qwen4_m1_tp4) &&
         !norm_prim->getParams().rows.liveRows.has_value() && r.active_row_count_device == nullptr &&
         (r.gate_weights->native_type() == TensorType::FP16 || r.gate_weights->native_type() == TensorType::FP32) &&
-        routed_gate_kb == 16 && routed_up_kb == 16 && (routed_down_kb == 1 || routed_down_kb >= 5) &&
+        routed_gate_kb == 16 && routed_up_kb == 16 &&
         rocm::grouped_verifier_qsa::supportsROCm60CUWave64GFX9InlinePeerPush(read_node->device.ordinal))
     {
         auto checkOp = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
@@ -2349,8 +2356,17 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
             gu_mask |= binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
             dn_mask |= binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
         }
-        if (inj_ok &&
-            gu_mask == (1ull << 19) && dn_mask == (1ull << 19) &&
+        const bool router_fp16 = (r.gate_weights->native_type() == TensorType::FP16);
+        const bool routed_cb_ok = is_qfn_m1_tp4
+            ? (gu_mask == (1ull << 19) && dn_mask == (1ull << 19))
+            : (router_fp16
+                   ? ((gu_mask == (1ull << 5) && (dn_mask == (1ull << 8) || dn_mask == (1ull << 7))) ||
+                      (gu_mask == (1ull << 7) && (dn_mask == (1ull << 8) || dn_mask == (1ull << 7))) ||
+                      (gu_mask == (1ull << 8) && dn_mask == (1ull << 8)) ||
+                      (gu_mask == (1ull << 19) && dn_mask == (1ull << 19)))
+                   : (gu_mask == (1ull << 19) && dn_mask == (1ull << 19)));
+        const int min_sh_dn_kp = is_qfn_m1_tp4 ? 5 : 4;
+        if (inj_ok && routed_cb_ok &&
             checkOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false, false, op_hcd) &&
             checkOp(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true, false, op_hcu) &&
             checkOp(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, false, false, true, op_shg) &&
@@ -2360,7 +2376,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
             op_hcu.quantised.codebook_id == 19 && op_hcu.k_partitions == 1 &&
             op_shg.quantised.codebook_id == 19 && op_shg.k_partitions == 16 &&
             op_shu.quantised.codebook_id == 19 && op_shu.k_partitions == 16 &&
-            op_shd.quantised.codebook_id == 19 && (op_shd.k_partitions == 1 || op_shd.k_partitions >= 5))
+            op_shd.quantised.codebook_id == 19 && (op_shd.k_partitions == 1 || op_shd.k_partitions >= min_sh_dn_kp))
         {
             const auto consumers = graph.directConsumersOf(terminal_name);
             if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
@@ -2371,11 +2387,12 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
                     ar_node->dependencies.front() == terminal_name)
                 {
                     const auto &ap = ar->params();
+                    const std::size_t h_u = static_cast<std::size_t>(H);
                     const std::size_t eff_cnt = (ap.count > 0u) ? ap.count : combined_output->numel();
                     const std::string req_prec = ap.precision.empty() ? debugEnv().allreduce_precision : ap.precision;
                     const auto *local_tp = dynamic_cast<const ILocalTPContext *>(ap.tp_ctx);
                     if (ap.device_id == read_node->device && ap.tensor == combined_output &&
-                        combined_output->native_type() == TensorType::FP32 && eff_cnt == 2560u &&
+                        combined_output->native_type() == TensorType::FP32 && eff_cnt == h_u &&
                         ap.sidebands.empty() && ap.sideband_workspace_bindings.empty() &&
                         !ap.live_rows.has_value() && !ap.request_rows.has_value() &&
                         req_prec != "fp16" && req_prec != "bf16" &&
@@ -2392,12 +2409,13 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
                                 break;
                             }
                         }
+                        const std::size_t min_blocks = (h_u + 1023u) >> 10u;
                         PeerPushBinding pp{};
                         if (tp_idx >= 0 && tp_idx < 4 &&
                             local_tp->exportPeerPushBinding(tp_idx, pp) &&
                             pp.endpoints != nullptr && pp.abort != nullptr &&
-                            pp.layout.participants == 4 && pp.layout.blocks >= 3u &&
-                            pp.layout.bank_elements >= 2560u && pp.rank == tp_idx)
+                            pp.layout.participants == 4 && pp.layout.blocks >= min_blocks &&
+                            pp.layout.bank_elements >= h_u && pp.rank == tp_idx)
                         {
                             inline_ar_pp = pp;
                             inline_ar_name = consumers.front();
