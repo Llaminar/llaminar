@@ -15,6 +15,7 @@
 #include "backends/IBackend.h"
 #include "execution/prefix_cache/PrefixStorageBackend.h"
 #include "kernels/kvcache/CacheAuxiliaryState.h"
+#include "memory/BufferArena.h"
 #include "tensors/TensorClasses.h"
 #include "transfer/TransferEngine.h"
 
@@ -24,6 +25,18 @@
 
 namespace llaminar2::deepseek4
 {
+/** @return Whether the selected metadata contains the complete paired endpoint at this frontier. */
+inline bool hasDrafterPrefixEndpoint(const PrefixPayloadLayout &live,
+    const PrefixBlockHandle &record, int frontier)
+{
+    if (!live.drafter_endpoint) return !record.layout.drafter_endpoint;
+    const auto &stored = record.layout.drafter_endpoint;
+    return stored && live.drafter_endpoint->compatibleGeometry(*stored) &&
+        record.layout.main_auxiliary.includes_endpoint && stored->frontier() == frontier &&
+        record.key.token_start >= 0 && record.key.token_count > 0 && frontier >= record.key.token_count &&
+        frontier - record.key.token_count == record.key.token_start && record.layout.drafterEndpointBytes() > 0;
+}
+
 /** @brief One authenticated prefix section supplied by its original arena/tier owner. */
 struct DSparkEndpointMemory
 {
@@ -52,6 +65,20 @@ public:
         require(participant_.is_cpu() ? ring_->home_device() == participant_ && ring_->raw_data()
                                       : ring_->current_device() == participant_ && ring_->gpu_data_ptr(),
             "draft ring lacks original participant storage");
+    }
+
+    /**
+     * @brief Bind the drafter root of a runner's arena.
+     * @param arena Arena of the paired target; it outlives this codec.
+     * @param live Prefix layout that declares the drafter endpoint of the same participant.
+     * @throws std::invalid_argument Without a declared endpoint or its original ring.
+     */
+    [[nodiscard]] static DeepSeekV4DSparkEndpointArchive fromArena(BufferArena &arena, const PrefixPayloadLayout &live)
+    {
+        require(live.drafter_endpoint.has_value(), "prefix layout declares no drafter endpoint");
+        DeepSeekV4DSparkEndpointArchive archive(live.device, live.drafter_endpoint->geometry(), arena.getSharedTensor(BufferId::DSPARK_RING));
+        archive.arena_ = &arena;
+        return archive;
     }
 
     /** @return Compact endpoint bytes including exactly the live slot runs of every draft stage. */
@@ -157,11 +184,14 @@ private:
             }
         });
         if (copied != bytes) throw std::logic_error("DeepSeek-V4 DSpark compact endpoint copy extent changed");
-        if (gpu && !exporting) TransferEngine::publishDeviceWrite(ring_.get(), participant_, stream);
+        if (exporting) return;
+        if (gpu) TransferEngine::publishDeviceWrite(ring_.get(), participant_, stream);
+        else if (arena_) arena_->markWritten(BufferId::DSPARK_RING, participant_, nullptr);
     }
 
     DeviceId participant_;
     DeepSeekV4DrafterContextLayout layout_;
     std::shared_ptr<TensorBase> ring_;
+    BufferArena *arena_ = nullptr; ///< Records CPU writes; CUDA writes publish their own event.
 };
 } // namespace llaminar2::deepseek4

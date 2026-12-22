@@ -550,8 +550,6 @@ namespace llaminar2
         if (config.prefix_cache.enabled && config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered)
             return "its prefix cache requires RAM or tiered storage";
-        if (backend == DeviceType::CUDA && config.prefix_cache.enabled)
-            return "a CUDA prefix does not store the drafter's context yet; add --no-prefix-cache";
         if (config.mtp.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
             config.mtp.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary)
             return "it verifies with the whole-vocabulary target head";

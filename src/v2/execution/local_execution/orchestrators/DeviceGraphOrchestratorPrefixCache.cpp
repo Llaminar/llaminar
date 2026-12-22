@@ -3,6 +3,7 @@
  * @brief Retain original prefix cache identity and runtime/transfer observations.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -4543,8 +4544,9 @@ namespace llaminar2
             const auto *loader = model ? &model->concreteLoader() : nullptr;
             const auto *manifest = loader ? loader->drafterManifest() : nullptr;
             const auto identity = loader ? loader->drafterArtifactIdentity() : std::nullopt;
-            if (!manifest || !identity || !dspark_cpu_cold_ ||
-                manifest != &dspark_cpu_cold_->weights().manifest() ||
+            const auto *cold = dspark_cpu_cold_ ? &dspark_cpu_cold_->weights().manifest()
+                : dspark_cuda_cold_ ? &dspark_cuda_cold_->weights().manifest() : nullptr;
+            if (!manifest || !identity || !cold || manifest != cold ||
                 loader->predictorMaterialization() != SharedPredictorMaterialization::Active ||
                 draft->geometry() != manifest->contextLayout())
                 throw std::logic_error("Drafter prefix fingerprint lost the original paired source or layout");
