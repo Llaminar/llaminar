@@ -24,7 +24,7 @@ namespace llaminar2::deepseek4::cuda
         const std::int32_t *selectedLength = nullptr; ///< Original request length, only for the compact terminal head.
         std::span<std::int8_t> codes;
         std::span<float> scales;
-        std::optional<DSparkHCTape> tape; ///< Fixed rows only: DSpark mean of the trunk completed here.
+        std::optional<DSparkHCTape> tape; ///< DSpark mean of the trunk completed here.
     };
 
     /** @brief One exact producer of the original LM head input, with no row-copy launch. */

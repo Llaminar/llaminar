@@ -232,7 +232,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     if (!device.is_cuda() || !rows || (draftMixer && extent.count) ||
         (!extent.count && (inv.compressedAttention || inv.compressedIndexer || (inv.priorFFN &&
             (draftMixer || inv.priorFFN->routed || inv.priorFFN->cohort.present())))) ||
-        (inv.priorTape && (extent.count || !inv.priorFFN)) ||
+        (inv.priorTape && (inv.bf16Trunk || !inv.priorFFN)) ||
         extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||
         !b.read.output || !b.read.post || !b.read.comb || !b.read.gain || !b.read.scale || !b.read.base ||

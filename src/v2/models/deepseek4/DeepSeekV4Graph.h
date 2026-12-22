@@ -237,8 +237,13 @@ private:
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cpu_prefill_sidecar_;
     /** @brief Whether the forwards must publish HC means; NextN reads the final residual in place instead. */
     [[nodiscard]] bool capturesCUDATape() const noexcept;
-    /** @return The fixed-row DSpark observation of @p layer, or nullopt if that layer is not a tap. */
-    [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> verifierTape(int layer) const;
+    /**
+     * @brief Bind the DSpark observation of one layer.
+     * @param layer Global target layer.
+     * @param rows Live prefix of a counted prefill, or nullptr for fixed verifier rows.
+     * @return nullopt if no tape is captured or the layer is not a tap.
+     */
+    [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> layerTape(int layer, const DeviceRowRange *rows = nullptr) const;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };

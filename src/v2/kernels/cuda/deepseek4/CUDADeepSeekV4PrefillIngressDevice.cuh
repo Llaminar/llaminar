@@ -47,7 +47,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
         IngressFFN priorFFN;
-        DSparkHCTapeView priorTape{}; ///< Bound only for the fixed verifier rows of a sharded target.
+        DSparkHCTapeView priorTape{}; ///< Bound only for the tap layers of a sharded DSpark target.
         GridVisit visit{}; ///< Filled only when the parent seals the joined pre-sum.
     };
 

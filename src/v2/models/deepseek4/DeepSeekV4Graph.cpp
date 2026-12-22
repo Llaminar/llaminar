@@ -207,7 +207,7 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
             if (core_.config().deepseek_v4_verifier)
             {
                 deepseek4::lowerTerminalHeadIngress(graph, device, DeviceRowRange::fullyActive(input.seq_len),
-                    composer.ref(upstream), {}, composer.ref(kDeepSeekV4HeadNorm), verifierTape(last_layer));
+                    composer.ref(upstream), {}, composer.ref(kDeepSeekV4HeadNorm), layerTape(last_layer));
                 return head;
             }
             const auto stageRows = core_.modelExtensionRows(input.seq_len, device);
@@ -218,7 +218,8 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
                 throw std::invalid_argument("DeepSeek-V4 terminal head lost its original dense TP layer");
             const auto &combine = it->second.combine_node;
             deepseek4::lowerTerminalHeadIngress(graph, device, prefill ? prefill->rows : DeviceRowRange::fullyActive(1),
-                composer.ref(upstream), combine.empty() ? GraphNodeRef{} : composer.ref(combine), composer.ref(kDeepSeekV4HeadNorm));
+                composer.ref(upstream), combine.empty() ? GraphNodeRef{} : composer.ref(combine), composer.ref(kDeepSeekV4HeadNorm),
+                prefill ? layerTape(last_layer, &prefill->rows) : std::nullopt);
         }
 #endif
         return head;
@@ -1698,7 +1699,7 @@ DeepSeekV4Graph::postAttentionBoundaryFamily(DeviceId device) const
 }
 
 #ifdef HAVE_CUDA
-std::optional<deepseek4::DSparkPrefillHCTapeBinding> DeepSeekV4Graph::verifierTape(int layer) const
+std::optional<deepseek4::DSparkPrefillHCTapeBinding> DeepSeekV4Graph::layerTape(int layer, const DeviceRowRange *rows) const
 {
     if (!capturesCUDATape()) return std::nullopt;
     const auto &manifest = cuda_prefill_tape_->manifest();
@@ -1708,7 +1709,8 @@ std::optional<deepseek4::DSparkPrefillHCTapeBinding> DeepSeekV4Graph::verifierTa
     constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
     auto &root = dynamic_cast<TensorBase &>(*core_.arena()->getTensor(id));
     return deepseek4::DSparkPrefillHCTapeBinding{{root, id}, manifest.window(),
-        static_cast<int>(layers.size()), static_cast<int>(selected - layers.begin()), std::nullopt};
+        static_cast<int>(layers.size()), static_cast<int>(selected - layers.begin()),
+        rows ? std::optional{rows->captureIdentity()} : std::nullopt};
 }
 #endif
 
@@ -1727,7 +1729,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             // The next ingress, or the head, folds it and observes it for DSpark.
             if (layer.layer > 0)
                 deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
-                    composer.ref(recorded.q_norm_rope_node), {}, verifierTape(layer.layer - 1));
+                    composer.ref(recorded.q_norm_rope_node), {}, layerTape(layer.layer - 1));
             deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
                 {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
                  .projectionSum = composer.ref(recorded.projection_sum_node), .ffnSum = composer.ref(recorded.ffn_sum_node)}, {});
@@ -1735,7 +1737,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         }
         deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
             {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)},
-            verifierTape(layer.layer));
+            layerTape(layer.layer));
         return;
     }
     if (hasDenseAttentionTP())
@@ -1790,7 +1792,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         if (layer.layer > core_.config().pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(recorded.q_norm_rope_node),
-                mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{});
+                mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{},
+                prefill ? layerTape(layer.layer - 1, &prefill->rows) : std::nullopt);
         if (prefill)
         {
             // Preserve the original Wo sum as the collective boundary. The local

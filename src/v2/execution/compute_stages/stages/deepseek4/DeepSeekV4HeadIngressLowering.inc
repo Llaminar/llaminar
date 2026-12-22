@@ -64,12 +64,13 @@ namespace
             add(head.output, Access::Output);
             if (tape_)
             {
-                require(!rows.countOwner() && !tape_->rows && !prior_.routed && !prior_.cohort &&
+                require((rows.countOwner() ? tape_->rows && *tape_->rows == rows.captureIdentity()
+                                           : !tape_->rows && tape_->window >= rows.physicalRows()) &&
                     tape_->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
-                    tape_->window >= rows.physicalRows() && tape_->ordinal >= 0 && tape_->ordinal < tape_->layers &&
+                    tape_->window > 0 && tape_->ordinal >= 0 && tape_->ordinal < tape_->layers &&
                     tape_->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(tape_->window),
                         static_cast<std::size_t>(tape_->layers) * w.hidden},
-                    "DeepSeek-V4 terminal tape needs the fixed verifier rows and the original capture root");
+                    "DeepSeek-V4 terminal tape needs the trunk rows and the original capture root");
                 add(tape_->root, Access::Output);
             }
             for (auto weight : {head.scale, head.base, *head.gain})
@@ -164,8 +165,11 @@ namespace
                     .mixes = ptr(h.mixes), .scale = weight(h.scale), .base = weight(h.base), .gain = weight(*h.gain),
                     .outputEps = h.outputEps, .output = ptr(h.output)}, .selectedLength = selected_};
             if (tape_)
-                binding.tape = cuda::DSparkHCTape{{ptr(tape_->root), static_cast<std::size_t>(extent.rows) * tape_->layers * h.hidden},
-                    extent.rows, tape_->layers, tape_->ordinal};
+            {
+                const int retained = std::min(extent.rows, tape_->window);
+                binding.tape = cuda::DSparkHCTape{{ptr(tape_->root), static_cast<std::size_t>(retained) * tape_->layers * h.hidden},
+                    retained, tape_->layers, tape_->ordinal};
+            }
             if (codesCount_)
             {
                 require(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),

@@ -120,7 +120,7 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
     const int capacity = b.rows.physicalRows();
     const int outputs = b.selectedLength ? 1 : capacity;
     const auto extent = b.rows.captureIdentity();
-    if (!device.is_cuda() || capacity <= 0 || (b.tape && (extent.count || b.prior.routed || b.prior.cohort.present())) ||
+    if (!device.is_cuda() || capacity <= 0 ||
         extent.count_capacity != capacity || extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         w.extent.rows != capacity || w.extent.liveRows != b.rows.countOwner() ||
         !b.prior.validSources() || !w.post || !w.comb || !w.trunk || w.output != w.trunk || h.trunk != w.trunk ||

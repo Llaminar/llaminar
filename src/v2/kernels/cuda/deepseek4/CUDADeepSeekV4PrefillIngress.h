@@ -28,7 +28,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
         std::optional<IngressFFN> priorFFN; ///< Original FFN publications at this ingress boundary.
-        std::optional<DSparkHCTape> priorTape; ///< Fixed verifier rows only: DSpark mean of the completed trunk.
+        std::optional<DSparkHCTape> priorTape; ///< DSpark mean of the completed FP32 trunk.
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.

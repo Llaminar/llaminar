@@ -115,13 +115,13 @@ namespace llaminar2::deepseek4
     /** @brief Consume the preceding FFN at the next ingress. For mapped layers
      * retain both collective dependencies and fold the local FP32 combine into HC.
      * @param tape Optional DSpark observation of the preceding layer. A sharded layer
-     * has its complete residual only here, after the FFN sum. Exact verifier rows only. */
+     * has its complete residual only here, after the FFN sum. Its rows must be the ingress rows. */
     void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
         const GraphNodeRef &mappedCombine, std::optional<DSparkPrefillHCTapeBinding> tape = {});
 
     /** @brief Contract the last FFN write, optional row selection, head projection and normalized read.
      * The vocabulary projection consumes the same retained final node and FP32 output.
-     * @param tape Optional DSpark observation of the last layer, for fixed verifier rows only. */
+     * @param tape Optional DSpark observation of the last layer, with the same rows as the trunk. */
     void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRange rows,
         const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized,
         std::optional<DSparkPrefillHCTapeBinding> tape = {});

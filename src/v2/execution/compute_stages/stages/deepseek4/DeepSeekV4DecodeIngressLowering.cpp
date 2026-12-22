@@ -277,13 +277,15 @@ namespace
                         "prior_cohort_slot_sums", false);
                 if (const auto &t = decl_.priorTape)
                 {
-                    require(verifier() && !t->rows && !decl_.priorFFN->routed && !decl_.priorFFN->cohort &&
+                    const auto *counted = prefill();
+                    require((verifier() ? !t->rows && t->window >= extent().rows
+                                        : counted && !counted->bf16Trunk && t->rows && *t->rows == counted->rows.captureIdentity()) &&
                         t->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
-                        t->window >= extent().rows && t->ordinal >= 0 && t->ordinal < t->layers &&
+                        t->window > 0 && t->ordinal >= 0 && t->ordinal < t->layers &&
                         t->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(t->window),
                             static_cast<std::size_t>(t->layers) * h.hidden},
-                        "DeepSeek-V4 ingress tape needs the fixed verifier rows and the original capture root");
-                    add(t->root, t->layers * h.hidden, "prior_hc_tape", true);
+                        "DeepSeek-V4 ingress tape needs the ingress rows, an FP32 trunk and the original capture root");
+                    addExtent(t->root, tapeElements(*t), "prior_hc_tape", true);
                 }
             }
             addWeight(h.scale); addWeight(h.base); addWeight(*h.gain);
@@ -525,17 +527,14 @@ namespace
                 if (decl_.indexer && decl_.indexer->compressor.state)
                     binding.compressedIndexer = compactBinding(*decl_.indexer->compressor.state);
                 if (decl_.priorFFN) binding.priorFFN = priorBinding(row);
+                binding.priorTape = tapeBinding();
                 const auto &native = program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
                 if (p->denseGrid) p->denseGrid->bind(std::get<cuda::PrefillIngressProgram>(native), stream, workspace_id_);
             }
             else if (verifier())
             {
-                std::optional<cuda::DSparkHCTape> tape;
-                if (const auto &t = decl_.priorTape)
-                    tape = cuda::DSparkHCTape{{ptr(t->root), static_cast<std::size_t>(row.rows) * t->layers * h.hidden},
-                        row.rows, t->layers, t->ordinal};
                 if (decl_.priorFFN) inv.priorFFN = priorBinding(row);
-                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_, tape));
+                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_, tapeBinding()));
             }
             else
             {
@@ -844,6 +843,16 @@ namespace
                 weights_.push_back({w.tensor, {}});
         }
         /** @return The original collective edge(s) at their retained worker addresses. */
+        /** @return Elements of the retained suffix of the DSpark observation. */
+        std::size_t tapeElements(const DSparkPrefillHCTapeBinding &t) const
+        { return static_cast<std::size_t>(std::min(extent().rows, t.window)) * t.layers * decl_.read.hidden; }
+        /** @return The native observation, or nullopt for a layer that is no tap. */
+        std::optional<cuda::DSparkHCTape> tapeBinding() const
+        {
+            const auto &t = decl_.priorTape;
+            if (!t) return std::nullopt;
+            return cuda::DSparkHCTape{{ptr(t->root), tapeElements(*t)}, std::min(extent().rows, t->window), t->layers, t->ordinal};
+        }
         cuda::IngressFFN priorBinding(RowExtent row) const
         {
             const auto &prior = decl_.priorFFN.value();
