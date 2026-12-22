@@ -19,6 +19,8 @@
 #include <array>
 #include <limits>
 #include <utility>
+#include <random>
+#include <cmath>
 #include <vector>
 
 namespace llaminar2::test
@@ -464,5 +466,50 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, PricedConfidenceAndExactTargetWidth)
     auto gap = bands;
     ++gap.at(1).firstBatch;
     EXPECT_EQ(dsparkScheduledDepth(gap.data(), static_cast<int>(gap.size()), 1, width), -1);
+}
+
+/**
+ * @test Whether proposal j is verified never depends on a later confidence.
+ * @details Confidence j + 1 is computed from the value of proposal j. If it could
+ * decide that proposal j is tested, sampled output would no longer follow the target law.
+ */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, LaterConfidenceCannotDecideWhetherAProposalIsTested)
+{
+    constexpr int width = 6;
+    std::mt19937 random(23);
+    std::uniform_real_distribution<float> logit(-4.f, 6.f);
+    std::uniform_int_distribution<int> cost(1, 60);
+    int shorterThanGlobalOptimum = 0;
+    for (int trial = 0; trial < 4000; ++trial)
+    {
+        std::array<std::uint64_t, width + 1> prices{100};
+        for (int k = 1; k <= width; ++k) prices[k] = prices[k - 1] + cost(random);
+        std::array<float, width> confidence;
+        for (auto &c : confidence) c = logit(random);
+        const DSparkVerificationDepthInput live{width, width, 64, 64, DSparkAnchorVisibility::PendingOutput, false, 64};
+        const auto choose = [&](const auto &values) {
+            const auto depth = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live, values.data(),
+                {prices.data(), width + 1});
+            EXPECT_TRUE(depth.valid());
+            return depth.proposals;
+        };
+        const int chosen = choose(confidence);
+        for (int j = 0; j < width; ++j)
+        {
+            auto changed = confidence;
+            for (int later = j + 1; later < width; ++later) changed[later] = logit(random);
+            EXPECT_EQ(choose(changed) > j, chosen > j) << "trial " << trial << " proposal " << j;
+        }
+        // The rejected alternative, a maximum over the block, really differs on these inputs.
+        double survival = 1, progress = 1, best = 1.0 / prices[0];
+        int optimum = 0;
+        for (int k = 1; k <= width; ++k)
+        {
+            progress += survival *= 1 / (1 + std::exp(-static_cast<double>(confidence[k - 1])));
+            if (progress / prices[k] > best) { best = progress / prices[k]; optimum = k; }
+        }
+        shorterThanGlobalOptimum += chosen < optimum;
+    }
+    EXPECT_GT(shorterThanGlobalOptimum, 0);
 }
 } // namespace llaminar2::test

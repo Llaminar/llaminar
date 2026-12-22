@@ -3383,22 +3383,22 @@ namespace llaminar2
                         .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
                     throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
-            // A CUDA DSpark pair declares these four exact-width roots in its own cold
+            // A CUDA drafter pair declares some of these roots, sized for its widest verifier, in its own cold
             // inventory, registered before this point; they are not re-registered here.
             const auto pairedRoot = [&](BufferId id) {
                 return dspark_cuda_cold_ && std::ranges::any_of(dspark_cuda_cold_->activationEntries(),
                     [&](const auto &entry) { return entry.id == id; });
             };
-            if (!arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
+            if ((!pairedRoot(BufferId::STOCHASTIC_TARGET_TOKEN_IDS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
                                         "INT32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_PROBS,
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::STOCHASTIC_TARGET_PROBS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_PROBS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
                                         "FP32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_draft_row_capacity_),
                                         kStochasticDistributionMaxK,
@@ -3487,16 +3487,16 @@ namespace llaminar2
                         stochastic_batch_output_request_capacity_),
                     "INT32",
                     state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS,
+                (!pairedRoot(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS,
                                         1,
                                         stochastic_topk_partial_capacity,
                                         "FP32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS,
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS,
                                         1,
                                         stochastic_topk_partial_capacity,
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_DRAFT_TOPK_PARTIAL_VALS,
                                         1,
                                         stochastic_draft_topk_partial_capacity,

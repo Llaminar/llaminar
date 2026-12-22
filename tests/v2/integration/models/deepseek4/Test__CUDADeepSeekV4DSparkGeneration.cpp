@@ -144,7 +144,7 @@ void generate(const std::filesystem::path &path, bool paired, std::array<Generat
     ASSERT_TRUE(model);
     model->bindNativeContextPreparation(source);
     auto &loader = model->concreteLoader();
-    const auto meta = paired ? PlanningModelMetadata::fromDSparkTarget(loader) : PlanningModelMetadata::fromLoader(loader);
+    const auto meta = paired ? PlanningModelMetadata::fromPairedTarget(loader) : PlanningModelMetadata::fromLoader(loader);
     const PhysicalMemoryAllocatorIdentity owner{0, device};
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> cold;
     if (paired)

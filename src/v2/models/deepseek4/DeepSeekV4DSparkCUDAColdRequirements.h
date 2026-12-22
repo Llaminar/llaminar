@@ -8,9 +8,10 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkWeightPlan.h"
+#include "DeepSeekV4DrafterWeightPlan.h"
 #include "DeepSeekV4VerifierWorkspace.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "memory/GraphArenaStorageLayout.h"
 #include <memory>
 #include <vector>
@@ -44,10 +45,12 @@ public:
      * @param contextLimit Original admitted context including prefill and continuation.
      * @param targetRows Largest retained exact verifier alternative, including its initial condition.
      * @param compact Separate immutable draft and target support capacities.
+     * @param depth Resolved depth policy; every retained selector is captured with it.
      */
     [[nodiscard]] static std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> declare(ModelLoader &loader,
         const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
-        int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact);
+        int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
+        DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed);
 
     /** @return Frozen allocator identity, including original MPI rank. */
     [[nodiscard]] auto participant() const noexcept { return participant_; }
@@ -61,6 +64,8 @@ public:
     [[nodiscard]] const auto &workspace() const noexcept { return workspace_; }
     /** @return Original admitted target context, never the draft's larger positional extent. */
     [[nodiscard]] int contextLimit() const noexcept { return context_limit_; }
+    /** @return Depth policy of every selector in this family. */
+    [[nodiscard]] DSparkVerificationDepthMode depthMode() const noexcept { return depth_; }
     /** @return Exact verifier workspace layout used by the CUDA exact target family. */
     [[nodiscard]] const auto &verifierWorkspace() const noexcept { return verifier_; }
 
@@ -73,17 +78,18 @@ private:
 
     /** @brief Store declarations authenticated against the original loader and rank-local allocator. */
     DeepSeekV4DSparkCUDAColdRequirements(PhysicalMemoryAllocatorIdentity participant,
-        DSparkPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
+        DrafterPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
         std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace,
-        DeepSeekV4VerifierWorkspace verifier, int contextLimit);
+        DeepSeekV4VerifierWorkspace verifier, int contextLimit, DSparkVerificationDepthMode depth);
 
     const PhysicalMemoryAllocatorIdentity participant_;
-    const DSparkPairedWeightRequirements weights_;
+    const DrafterPairedWeightRequirements weights_;
     const std::vector<GraphArenaStorageEntry> activations_;
     const std::size_t activation_bytes_;
     const llaminar2::SerialWorkspaceFamilyPlan workspace_;
     const DeepSeekV4VerifierWorkspace verifier_;
     const int context_limit_;
+    const DSparkVerificationDepthMode depth_;
 };
 } // namespace deepseek4
 } // namespace llaminar2

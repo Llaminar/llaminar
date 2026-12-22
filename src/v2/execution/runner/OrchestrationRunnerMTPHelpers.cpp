@@ -4,7 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/DebugEnv.h"
@@ -2757,7 +2757,7 @@ namespace llaminar2
                 "use decodeStepBatch()";
             return result;
         }
-        if (const auto &block = plan_.dspark_block)
+        if (const auto &block = plan_.speculation)
         {
             auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
             const bool cuda = primaryDeviceId().is_gpu();
@@ -3654,7 +3654,7 @@ namespace llaminar2
                 "forceDecodeToken() cannot consume request-batched prefill state";
             return result;
         }
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
             if (!native || !prefill_logits_ready_ || !native->hasAdmittedDSparkCPURequest())
@@ -4427,7 +4427,7 @@ namespace llaminar2
          * so GPU request-input or prefix-restore publication can initialize the
          * graph-stable penalty policy on its exact reset-ordered stream.
          */
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             try { setSamplingParams(sampling); }
             catch (const std::exception &error) { result.error = error.what(); return result; }

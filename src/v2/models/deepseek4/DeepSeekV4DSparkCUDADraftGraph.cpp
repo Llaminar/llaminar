@@ -11,7 +11,7 @@
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -26,7 +26,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using G = DSparkGlobalWeight;
+using G = DrafterGlobalWeight;
 using Ops = DeepSeekV4PrimitiveStage;
 
 /** @brief Reject foreign operands before creating any retained stage. */
@@ -40,7 +40,7 @@ class DraftVocabularyStage final : public GEMMStage
 {
 public:
     /** @brief Pin the prepared sidecar and the target tensor owning the bound vocabulary reference. */
-    DraftVocabularyStage(Params p, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+    DraftVocabularyStage(Params p, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         std::shared_ptr<TensorBase> originalHead)
         : GEMMStage(std::move(p)), owner_(std::move(owner)), head_(std::move(originalHead)) {}
     /** @return Scratch for the exact physical draft bound, regardless of parent phase hints. */
@@ -50,13 +50,13 @@ public:
         return GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k);
     }
 private:
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::shared_ptr<TensorBase> head_;
 };
 } // namespace
 
 std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
-    const DeepSeekV4DSparkManifest &m, DeviceId device, int supportStride)
+    const DeepSeekV4DrafterManifest &m, DeviceId device, int supportStride)
 {
     verify(device.is_valid() && device.is_cuda(), "requires an admitted CUDA participant");
     std::vector<GraphArenaStorageEntry> entries;
@@ -69,7 +69,7 @@ std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
     return entries;
 }
 
-ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache)
 {
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");

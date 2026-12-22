@@ -16,6 +16,7 @@
 #include "../../deepseek4/DeepSeekV4Math.h"
 #include "../../deepseek4/DeepSeekV4VerifierCompressor.h"
 #include "../../deepseek4/DeepSeekV4VerifierIndexer.h"
+#include "../../deepseek4/DeepSeekV4NextNKernels.h"
 #include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include "../../../utils/OpenMPUtils.h"
 
@@ -984,6 +985,85 @@ void runCPUDeepSeekV4DSparkHCCapture(const DSparkHCCaptureArgs &a)
         a.output[(static_cast<std::size_t>(row) * a.captures + a.capture) * a.hidden + column] =
             value / static_cast<float>(a.hc);
     });
+}
+
+void runCPUDeepSeekV4NextNJoin(const NextNJoinArgs &a)
+{
+    require(a.rows > 0 && a.hc > 0 && a.hidden > 0 && a.rows <= std::numeric_limits<int>::max() / a.hc && a.positions &&
+            a.embedding && (a.leading || a.residuals) && (a.rows == 1 || a.residuals) && a.embeddingGain && a.hiddenGain && a.output,
+            "NextN input join requires complete rows and gains");
+    const auto normalize = [&](const float *in, const float *gain, float *out) {
+        double ss = 0.0;
+        for (int d = 0; d < a.hidden; ++d) ss += static_cast<double>(in[d]) * in[d];
+        const float inv = 1.0f / sqrtf(static_cast<float>(ss / a.hidden) + a.normEps);
+        for (int d = 0; d < a.hidden; ++d) out[d] = in[d] * inv * gain[d];
+    };
+    forTasks(a.rows, [&](int row) {
+        const auto width = static_cast<std::size_t>(a.hidden);
+        float *const out = a.output + static_cast<std::size_t>(row) * a.hc * 2 * width;
+        const int source = a.leading ? row - 1 : row;
+        const float *residual = source < 0 ? a.leading : a.residuals + static_cast<std::size_t>(source) * a.hc * width;
+        normalize(a.embedding + static_cast<std::size_t>(row) * width, a.embeddingGain, out);
+        if (a.positions[row] < 0)
+        {
+            // No residual precedes the first token. This row is never stored; its
+            // embedding fills both halves so output checks still catch dead rows.
+            for (int part = 1; part < 2 * a.hc; ++part) std::copy_n(out, width, out + static_cast<std::size_t>(part) * width);
+            return;
+        }
+        for (int stream = 0; stream < a.hc; ++stream)
+        {
+            float *const joined = out + static_cast<std::size_t>(stream) * 2 * width;
+            if (stream) std::copy_n(out, width, joined);
+            normalize(residual + static_cast<std::size_t>(stream) * width, a.hiddenGain, joined + width);
+        }
+    });
+}
+
+void runCPUDeepSeekV4NextNStore(const NextNStoreArgs &a)
+{
+    require(a.rows > 0 && a.rows <= a.window && a.format.valid() && a.format.headDim <= kMaxHeadDim && a.positions &&
+            a.latent && a.ring, "NextN store requires at most one window of exact rows");
+    const int first = a.positions[0];
+    require(first >= -1 && first <= std::numeric_limits<int>::max() - a.rows, "NextN store position range");
+    for (int row = 1; row < a.rows; ++row) require(a.positions[row] == first + row, "NextN store rows must be contiguous");
+    const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    forTasks(a.rows, [&](int row) {
+        const int position = a.positions[row];
+        if (position < 0) return;
+        qat::packKVEntry(a.format, a.latent + static_cast<std::size_t>(row) * a.format.headDim,
+                         a.ring + static_cast<std::size_t>(position % a.window) * stride);
+    });
+}
+
+void runCPUDeepSeekV4NextNAttention(const NextNAttentionArgs &a, std::span<float> decoded)
+{
+    require(a.heads > 0 && a.window > 1 && a.format.valid() && a.format.headDim <= kMaxHeadDim &&
+            a.format.ropeDim == a.rope.ropeDim && a.step >= 0 && a.step < a.window && a.position >= a.step,
+            "NextN attention geometry");
+    require(a.query && a.key && a.ring && a.pending && a.sinks && a.output && a.output != a.query,
+            "NextN attention requires bound context and distinct query/output operands");
+    const int dim = a.format.headDim, committed = a.position - a.step;
+    const int first = std::max(0, a.position - a.window + 1), live = a.position - first;
+    require(decoded.size() >= static_cast<std::size_t>(live) * dim, "NextN attention scratch does not cover its window");
+    const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    // Same chronological key order as the target's own decode row. A proposal
+    // record replaces the ring slot it would occupy without writing there.
+    if (live != 0)
+        forTasks(live, [&](int i) {
+            const int key = first + i;
+            const auto *record = key < committed ? a.ring + static_cast<std::size_t>(key % a.window) * stride
+                                                 : a.pending + static_cast<std::size_t>(key - committed) * stride;
+            decodeKVEntry(a.format, record, decoded.data() + static_cast<std::size_t>(i) * dim);
+        });
+    forTasks(a.heads, [&](int head) {
+        const auto offset = static_cast<std::size_t>(head) * dim;
+        SinkAttentionFold fold(a.query + offset, a.output + offset, dim, a.scale, a.sinks[head]);
+        for (int i = 0; i < live; ++i) fold.add(decoded.data() + static_cast<std::size_t>(i) * dim);
+        fold.add(a.key);
+        fold.finish(a.rope, a.position);
+    });
+    qat::packKVEntry(a.format, a.key, a.pending + static_cast<std::size_t>(a.step) * stride);
 }
 
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels()

@@ -6,8 +6,8 @@
 
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
-#include "DeepSeekV4DSparkManifest.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #ifdef HAVE_CUDA
@@ -29,7 +29,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using S = DSparkStageWeight;
+using S = DrafterStageWeight;
 constexpr auto kCodes = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 
@@ -40,7 +40,7 @@ void verify(bool ok, const char *why)
 }
 
 /** @brief Resolve reusable workspace from model-owned formats, independently of physical addresses. */
-std::size_t packCells(const DeepSeekV4DSparkManifest &m, std::size_t layer)
+std::size_t packCells(const DeepSeekV4DrafterManifest &m, std::size_t layer)
 {
     int maxWidth = 0;
     for (const auto &[role, width] : {std::pair{S::QueryA, m.hidden()}, {S::KV, m.hidden()}, {S::QueryB, m.block().queryRank}})
@@ -74,7 +74,7 @@ struct Weights
 };
 
 /** @brief Borrow the original native encoding without selecting another quantization or doing a copy. */
-cuda::DecodeProjectionOutput project(const DeepSeekV4DSparkPreparedSidecar &draft, std::size_t layer, S role,
+cuda::DecodeProjectionOutput project(const DeepSeekV4PreparedDrafter &draft, std::size_t layer, S role,
     float *output, int n, int k)
 {
     const auto &w = draft.stage(layer, role);
@@ -100,7 +100,7 @@ class DraftQKVWave final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
     /** @brief Pin the prepared sidecar and the exact physical activation roots. */
-    DraftQKVWave(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, std::size_t layer, Activations a, Weights w)
+    DraftQKVWave(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, Activations a, Weights w)
         : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), w_(w),
           cells_(packCells(owner_->manifest(), layer)), storage_(device(), roots()) {}
 
@@ -234,7 +234,7 @@ private:
             (!cells_ || (codes_->data() == workspace_->getBuffer(kCodes) && scales_->data() == workspace_->getBuffer(kScales))),
             "lost the original stream and serial workspace image");
     }
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::size_t layer_;
     const Activations a_;
     const Weights w_;
@@ -249,7 +249,7 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(const DeepSeekV4DSparkManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     verify(device.is_cuda() && device.is_valid(), "activation declaration needs an admitted CUDA participant");
     const auto &g = m.block();
@@ -262,7 +262,7 @@ std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(cons
         shape(B::DSPARK_NORMALIZED, m.hidden()), shape(B::DSPARK_QUERY_RANK, g.queryRank)};
 }
 
-WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DSparkManifest &m, std::size_t layer)
+WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer)
 {
     verify(layer < m.stages(), "draft ordinal is outside its original manifest");
     const auto cells = packCells(m, layer);
@@ -275,7 +275,7 @@ WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DSparkMa
     return req;
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+std::unique_ptr<IComputeStage> DSparkCUDAQKVWave::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     BufferArena &arena, std::size_t layer)
 {
 #ifdef HAVE_CUDA

@@ -2416,7 +2416,7 @@ namespace
     PrefixPayloadLayout dsparkArchiveRecord(int frontier)
     {
         auto layout = dsparkArchiveTarget();
-        layout.dspark_endpoint.emplace(deepseek4::DeepSeekV4DSparkContextLayout(512, 4, 3, 200), 128, frontier);
+        layout.drafter_endpoint.emplace(deepseek4::DeepSeekV4DrafterContextLayout(512, 4, 3, 200), 128, frontier);
         return layout;
     }
 
@@ -2430,14 +2430,14 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
     const auto directory = tempDir();
     const auto target = dsparkArchiveTarget();
     const auto layout = dsparkArchiveRecord(7);
-    const auto &draft = *layout.dspark_endpoint;
+    const auto &draft = *layout.drafter_endpoint;
     const auto &geometry = draft.geometry();
     const auto key = makePrefixCacheKey(201u, 13u, 1, 4, {5, 6, 7});
     const auto target_key = makePrefixCacheKey(202u, 0u, 0, 0, {1, 2});
     const auto block = layout.main_auxiliary.blockBytes();
-    const auto offset = layout.dsparkEndpointOffset();
+    const auto offset = layout.drafterEndpointOffset();
     ASSERT_EQ(offset, target.modelAuxiliaryBytes());
-    ASSERT_EQ(layout.dsparkEndpointBytes(), 4u * 3u * 200u);
+    ASSERT_EQ(layout.drafterEndpointBytes(), 4u * 3u * 200u);
     EXPECT_EQ(draft.atFrontier(2).bytes(), 2u * 3u * 200u);
     EXPECT_EQ(draft.atFrontier(0).bytes(), 0u);
     EXPECT_THROW(draft.atFrontier(129), std::invalid_argument);
@@ -2456,11 +2456,11 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
         std::fill_n(static_cast<uint8_t *>(ordinary.model_auxiliary_payload), target.modelAuxiliaryBytes(), 0x31);
         auto *auxiliary = static_cast<uint8_t *>(paired.model_auxiliary_payload);
         std::fill_n(auxiliary, offset, 0x6a);
-        geometry.forEachEndpointRun(draft.frontier(), [&](const deepseek4::DSparkArchiveRun &run) {
+        geometry.forEachEndpointRun(draft.frontier(), [&](const deepseek4::DrafterArchiveRun &run) {
             std::memcpy(auxiliary + offset + run.archiveOffset, original.data() + run.ringOffset, run.bytes);
         });
         auto wrong = paired;
-        wrong.layout.dspark_endpoint = draft.atFrontier(6);
+        wrong.layout.drafter_endpoint = draft.atFrontier(6);
         DiskPrefixStorageBackend writer(archivePath(directory), budget, kModelArtifactIdentity);
         ASSERT_TRUE(writer.ready()) << writer.initializationError();
         EXPECT_FALSE(writer.writeBlock(wrong, nullptr, nullptr, &error));
@@ -2473,14 +2473,14 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
     const auto second = first[2].offset + first[2].bytes;
     EXPECT_EQ(static_cast<unsigned char>(onDisk[88]), 6u);
     EXPECT_EQ(static_cast<unsigned char>(onDisk[second + 8]), 7u);
-    EXPECT_FALSE(authoredCPUArchiveLayout(archivePath(directory), target_key.fingerprint).contains("dspark_endpoint"));
+    EXPECT_FALSE(authoredCPUArchiveLayout(archivePath(directory), target_key.fingerprint).contains("drafter_endpoint"));
 
     {
         auto disk = std::make_shared<DiskPrefixStorageBackend>(archivePath(directory), budget, kModelArtifactIdentity);
         ASSERT_TRUE(disk->ready()) << disk->initializationError();
         PrefixBlockHandle v6;
         ASSERT_TRUE(disk->readBlock(target_key, target, &v6, &error)) << error;
-        EXPECT_FALSE(v6.layout.dspark_endpoint);
+        EXPECT_FALSE(v6.layout.drafter_endpoint);
         EXPECT_EQ(v6.layout.modelAuxiliaryBytes(), target.modelAuxiliaryBytes());
         EXPECT_FALSE(disk->captureLookupSource(target_key, layout, &error));
         EXPECT_FALSE(disk->captureLookupSource(key, target, &error));
@@ -2499,7 +2499,7 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
         ASSERT_TRUE(disk->hydrateSelected(*rows, blocks, &block_only, &error)) << error;
         EXPECT_EQ(rows->hydratedPayloadBytes(), block);
         EXPECT_EQ(block_only.layout.modelAuxiliaryBytes(), block);
-        EXPECT_EQ(block_only.layout.dsparkEndpointBytes(), 0u);
+        EXPECT_EQ(block_only.layout.drafterEndpointBytes(), 0u);
         EXPECT_EQ(blocks.usedBytes(), block);
         ASSERT_TRUE(disk->hydrateSelected(*whole, complete, &restored, &error)) << error;
         ASSERT_EQ(restored.layout, layout);
@@ -2508,11 +2508,11 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
         ASSERT_NE(auxiliary, nullptr);
         EXPECT_TRUE(std::all_of(auxiliary, auxiliary + offset, [](uint8_t b) { return b == 0x6a; }));
         std::vector<uint8_t> imported(geometry.ringBytes(), 0xa5);
-        geometry.forEachEndpointRun(restored.layout.dspark_endpoint->frontier(), [&](const deepseek4::DSparkArchiveRun &run) {
+        geometry.forEachEndpointRun(restored.layout.drafter_endpoint->frontier(), [&](const deepseek4::DrafterArchiveRun &run) {
             std::memcpy(imported.data() + run.ringOffset, auxiliary + offset + run.archiveOffset, run.bytes);
         });
         EXPECT_EQ(imported, original);
-        ASSERT_EQ(restored.layout.dspark_endpoint->frontier(), 7);
+        ASSERT_EQ(restored.layout.drafter_endpoint->frontier(), 7);
     }
     std::string foreign_artifact = kModelArtifactIdentity;
     foreign_artifact[0] = foreign_artifact[0] == '0' ? '1' : '0';
@@ -2544,11 +2544,11 @@ TEST(Test__DiskPrefixStorageBackend, DSparkEndpointRejectsCorruptOrTruncatedReco
             std::filesystem::resize_file(payload, std::filesystem::file_size(payload) - 1u);
         else
             reauthorCPUArchiveMetadata(archivePath(directory), key.fingerprint, [&](auto &record) {
-                auto &descriptor = record["dspark_endpoint"];
+                auto &descriptor = record["drafter_endpoint"];
                 if (defect == 0) descriptor["version"] = 91u;
                 if (defect == 1) descriptor["frontier"] = 6u;
                 if (defect == 2) descriptor["stages"] = std::numeric_limits<uint64_t>::max();
-                if (defect == 3) record.erase("dspark_endpoint");
+                if (defect == 3) record.erase("drafter_endpoint");
                 if (defect == 4) descriptor["entry_bytes"] = 199u;
             });
         const auto corrupt = authoredJournalBytes(archivePath(directory));

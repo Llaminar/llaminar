@@ -1,5 +1,5 @@
 /**
- * @file DeepSeekV4DSparkWeightPlan.h
+ * @file DeepSeekV4DrafterWeightPlan.h
  * @brief Translate the authenticated DSpark sidecar directory to the normal weight-planning contract.
  *
  * A draft plan is materialized by a WeightManager bound to the sidecar's
@@ -8,7 +8,7 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4DrafterManifest.h"
 #include "loaders/GPUVramPreflight.h"
 #include "loaders/WeightPlan.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -24,10 +24,10 @@ namespace llaminar2::deepseek4
  * @param device Exact admitted CPU or CUDA participant retaining the complete draft.
  * @return Immutable-source plan to be admitted/materialized by the ordinary weight authority.
  */
-WeightPlan makeDSparkWeightPlan(const DeepSeekV4DSparkManifest &manifest, ModelContextId draftModel, DeviceId device);
+WeightPlan makeDrafterWeightPlan(const DeepSeekV4DrafterManifest &manifest, ModelContextId draftModel, DeviceId device);
 
 /** @brief Immutable CPU-side draft BOM inputs; the rank PMA owns all bookings and allocations. */
-struct DSparkCPUWeightMemory
+struct DrafterCPUWeightMemory
 {
     std::size_t retainedBytes = 0;    ///< Concurrent final native dense/raw/expert roots of this sidecar.
     std::size_t stagingPeakBytes = 0; ///< Largest one serialized native-source window/scratch transaction.
@@ -42,11 +42,11 @@ struct DSparkCPUWeightMemory
  * @return AdditionalModelWeights and serialized WeightLoadStaging contributions, excluding borrowed
  *         target vocabulary tables, activation/workspace/graph lifetime, and source-file storage.
  */
-[[nodiscard]] DSparkCPUWeightMemory quoteDSparkCPUWeightMemory(
-    const DeepSeekV4DSparkManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
+[[nodiscard]] DrafterCPUWeightMemory quoteDrafterCPUWeightMemory(
+    const DeepSeekV4DrafterManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
 
 /** @brief One CUDA sidecar's immutable native load contributions, before admission. */
-struct DSparkCUDAWeightMemory
+struct DrafterCUDAWeightMemory
 {
     std::size_t retainedBytes = 0;    ///< Ordinary pool, explicitly leased raw operands and prepared lookups.
     std::size_t rawWeightBytes = 0;   ///< Raw operands alone, a subset of retainedBytes.
@@ -62,8 +62,8 @@ struct DSparkCUDAWeightMemory
  * @param device Exact CUDA participant.
  * @return Weight-related addition to the topology PMA BOM, excluding target table borrows and graph storage.
  */
-[[nodiscard]] DSparkCUDAWeightMemory quoteDSparkCUDAWeightMemory(
-    const DeepSeekV4DSparkManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
+[[nodiscard]] DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(
+    const DeepSeekV4DrafterManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
 
 /**
  * @brief Immutable weight-only inputs to the paired physical-memory plan.
@@ -72,7 +72,7 @@ struct DSparkCUDAWeightMemory
  * the quote owns no allocation or release ledger. The two staging sides retain
  * their actual resources (distinct device and pinned-host on CUDA).
  */
-class DSparkPairedWeightRequirements final
+class DrafterPairedWeightRequirements final
 {
 public:
     /**
@@ -81,7 +81,7 @@ public:
      * @param device Exact device resolving the complete block.
      * @return Immutable original draft loading requirements and native byte quotes.
      */
-    [[nodiscard]] static DSparkPairedWeightRequirements declare(ModelLoader &target, DeviceId device);
+    [[nodiscard]] static DrafterPairedWeightRequirements declare(ModelLoader &target, DeviceId device);
 
     /**
      * @brief Contribute paired native weights and one serial setup allowance to the original target plan.
@@ -96,7 +96,7 @@ public:
         PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging) const;
 
     /** @return Same original manifest used for the quote and program construction. */
-    const DeepSeekV4DSparkManifest &manifest() const noexcept { return manifest_; }
+    const DeepSeekV4DrafterManifest &manifest() const noexcept { return manifest_; }
     /** @return Original draft namespace; never the model's target name index. */
     ModelLoader &draftLoader() const noexcept { return draft_; }
     /** @return Frozen source identity and native roles for preparation. */
@@ -110,12 +110,12 @@ public:
 
 private:
     /** @brief Keep the authenticated original loaders and the projections of this one quote. */
-    DSparkPairedWeightRequirements(const DeepSeekV4DSparkManifest &manifest, ModelLoader &draft, WeightPlan weights,
+    DrafterPairedWeightRequirements(const DeepSeekV4DrafterManifest &manifest, ModelLoader &draft, WeightPlan weights,
         std::size_t retained, std::size_t host_staging, std::size_t device_staging)
         : manifest_(manifest), draft_(draft), weights_(std::move(weights)), retained_bytes_(retained),
           host_staging_bytes_(host_staging), device_staging_bytes_(device_staging) {}
 
-    const DeepSeekV4DSparkManifest &manifest_;
+    const DeepSeekV4DrafterManifest &manifest_;
     ModelLoader &draft_;
     WeightPlan weights_;
     std::size_t retained_bytes_, host_staging_bytes_, device_staging_bytes_;

@@ -3138,7 +3138,7 @@ namespace llaminar2
             if (!device.is_cpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
                 config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
                 config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
-                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                retainsMTPGraphCapacity(config.mtp) || loader.drafterManifest() != &paired->weights().manifest() ||
                 loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original single continuation and active pair");
         }
@@ -3148,7 +3148,7 @@ namespace llaminar2
             if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
                 config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
                 config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
-                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                retainsMTPGraphCapacity(config.mtp) || loader.drafterManifest() != &paired->weights().manifest() ||
                 loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");
         }

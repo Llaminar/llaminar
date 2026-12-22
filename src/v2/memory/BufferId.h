@@ -319,6 +319,14 @@ namespace llaminar2
         DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
         DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
         DSPARK_CUDA_CONTROL, ///< CUDA DSpark selector words, native predicates and admitted depth bands.
+        NEXTN_ROW_TOKENS, ///< Successor token of each committed or proposed NextN row.
+        NEXTN_ROW_POSITIONS, ///< Position of each NextN row; -1 before the first token.
+        NEXTN_EMBEDDING, ///< Target embeddings of these tokens.
+        NEXTN_JOINT, ///< Normalized [embedding | residual stream] inputs of the joint projection.
+        NEXTN_CONTEXT_TRUNK, ///< Joint projection output of committed rows.
+        NEXTN_CONTEXT_MIX, ///< HC mixing logits of committed rows.
+        NEXTN_CONTEXT_NORM, ///< Normalized attention input of committed rows.
+        NEXTN_PENDING_RAW, ///< Packed keys of the running proposal steps; never the committed ring.
 
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
@@ -754,6 +762,14 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
         case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
         case BufferId::DSPARK_CUDA_CONTROL: return "DSPARK_CUDA_CONTROL";
+        case BufferId::NEXTN_ROW_TOKENS: return "NEXTN_ROW_TOKENS";
+        case BufferId::NEXTN_ROW_POSITIONS: return "NEXTN_ROW_POSITIONS";
+        case BufferId::NEXTN_EMBEDDING: return "NEXTN_EMBEDDING";
+        case BufferId::NEXTN_JOINT: return "NEXTN_JOINT";
+        case BufferId::NEXTN_CONTEXT_TRUNK: return "NEXTN_CONTEXT_TRUNK";
+        case BufferId::NEXTN_CONTEXT_MIX: return "NEXTN_CONTEXT_MIX";
+        case BufferId::NEXTN_CONTEXT_NORM: return "NEXTN_CONTEXT_NORM";
+        case BufferId::NEXTN_PENDING_RAW: return "NEXTN_PENDING_RAW";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

@@ -6,7 +6,7 @@
  * original prepared sidecar owns every weight byte until graph retirement.
  */
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include <stdexcept>
 #ifdef HAVE_CUDA
@@ -28,7 +28,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using G = DSparkGlobalWeight;
+using G = DrafterGlobalWeight;
 /** @brief Reject foreign original operands before launch. */
 void verify(bool ok, const char *why)
 {
@@ -49,7 +49,7 @@ class MarkovStage final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
     /** @brief Pin the participant-local tensor roots and optional packed W1 handle. */
-    MarkovStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, Roots roots,
+    MarkovStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Roots roots,
         std::shared_ptr<const PreparedEmbeddingWeights> lookup, const int stride)
         : IComputeStage(owner->device()), owner_(std::move(owner)), roots_(std::move(roots)), lookup_(std::move(lookup)), stride_(stride),
           storage_(device(), addresses()), partials_(1u + (owner_->manifest().block().vocab - 1u) / 1024u),
@@ -147,7 +147,7 @@ private:
         leases_.push_back(std::move(lease));
         return {p, n};
     }
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const Roots roots_;
     const std::shared_ptr<const PreparedEmbeddingWeights> lookup_;
     const int stride_;
@@ -215,7 +215,7 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
 } // namespace
 
 std::array<GraphArenaStorageEntry, 10> DSparkCUDAMarkovStage::declareActivations(
-    const DeepSeekV4DSparkManifest &m, DeviceId device, int stride)
+    const DeepSeekV4DrafterManifest &m, DeviceId device, int stride)
 {
     verify(device.is_valid() && device.is_cuda() && stride > 0 && stride <= m.block().vocab, "invalid root geometry");
     const auto root = [&](B id, int rows, int cols, BufferTensorType type = BufferTensorType::FP32) -> GraphArenaStorageEntry {
@@ -231,7 +231,7 @@ std::array<GraphArenaStorageEntry, 10> DSparkCUDAMarkovStage::declareActivations
         root(B::DSPARK_PROBABILITY, rows, stride)};
 }
 
-WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DSparkManifest &m)
+WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DrafterManifest &m)
 {
 #ifdef HAVE_CUDA
     WorkspaceRequirements out;
@@ -253,7 +253,7 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DSpa
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::makeGreedy(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena)
 {
 #ifdef HAVE_CUDA
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing original materialized CUDA pair");

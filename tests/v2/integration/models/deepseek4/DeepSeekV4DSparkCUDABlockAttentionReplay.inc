@@ -9,7 +9,7 @@
 
 /** @brief Replay the three exact stage borrows across different live contexts without recapture. */
 void replayCUDADraftBlockAttention(BufferArena &arena,
-    const std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> &draft,
+    const std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> &draft,
     const PreparedGPUContextUsePermit &permit)
 {
     using namespace deepseek4;
@@ -126,7 +126,7 @@ void replayCUDADraftBlockAttention(BufferArena &arena,
             ASSERT_TRUE(upload(B::DSPARK_QUERY, q) && upload(B::DSPARK_KV, kv));
             ASSERT_TRUE(native[l]->launch());
             ASSERT_TRUE(read(B::DSPARK_ATTN, output));
-            const auto *sinks = draft->stage(l, DSparkStageWeight::AttentionSinks).tensor;
+            const auto *sinks = draft->stage(l, DrafterStageWeight::AttentionSinks).tensor;
             ASSERT_TRUE(sinks);
             runCUDADeepSeekV4DSparkBlockAttention({.blockRows = m.blockSize(), .heads = m.block().heads, .format = m.kvFormat(),
                 .window = m.window(), .scale = scale, .rope = m.rope(), .positions = static_cast<const std::int32_t *>(gpu(B::DSPARK_POSITIONS)),

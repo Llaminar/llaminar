@@ -6,7 +6,7 @@
 
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4Graph.h"
 #include "kernels/IKVCache.h"
 #include "loaders/ModelContext.h"
@@ -53,10 +53,10 @@ void requireOriginalBanks(const BufferArena &arena, const DeepSeekV4AuxiliarySta
 }
 } // namespace
 
-DSparkCPUExactTargetStorage::DSparkCPUExactTargetStorage(const DeepSeekV4DSparkManifest &manifest,
+DSparkCPUExactTargetStorage::DSparkCPUExactTargetStorage(const DeepSeekV4DrafterManifest &manifest,
     const DeepSeekV4Config &target, DeviceId device, int contextLimit, int maxRows)
 {
-    require(device.is_cpu() && device.is_valid() && maxRows > 0 && maxRows - 1 <= manifest.blockSize() &&
+    require(device.is_cpu() && device.is_valid() && maxRows > 0 && maxRows - 1 <= manifest.proposalLimit() &&
         maxRows <= manifest.window() && maxRows <= contextLimit && contextLimit <= manifest.contextLimit() &&
         target.hidden() == manifest.hidden() && target.vocab() == manifest.block().vocab &&
         !manifest.targetLayers().empty() && manifest.targetLayers().back() < target.layers(),
@@ -122,6 +122,7 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     buffers.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
     verifier_->setBuffers(buffers);
     manifest_ = *capture;
+    if (const auto *table = original.core_.weightBindings().embedding_table) embedding_ = table->tensor;
     verifier_->sealCPUTargetCapture(manifest_);
 
     const auto input = [&](BufferId id) { return dynamic_cast<const INT32Tensor &>(*arena.getTensor(id)).typed_data(); };

@@ -28,6 +28,7 @@
 #include "IModelLoader.h" // Interface
 #include "MmapRegion.h"   // RAII mmap wrapper for zero-copy loading
 #include "ModelPayloadAccessPattern.h"
+#include "DrafterDirectory.h"
 #include "SharedPredictorGGUFSource.h"
 #include "../backends/DeviceId.h"
 #include "../execution/config/RuntimeConfig.h" // for WeightPrecision
@@ -39,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -51,7 +53,7 @@ namespace llaminar2
     class TensorBase;
     class IMPIContext;
     class Qwen4ExpSidecarManifest;
-    namespace deepseek4 { class DeepSeekV4DSparkManifest; }
+    namespace deepseek4 { class DeepSeekV4DrafterManifest; }
     class NemoChonkSidecarManifest;
 
     // =============================================================================
@@ -361,6 +363,29 @@ namespace llaminar2
             SharedPredictorMaterialization materialization,
             bool repack_q4_0 = false);
 
+        /**
+         * @brief Bind the drafter packed inside this target, as its own directory over the same files.
+         * @param materialization Active, or metadata-only when speculation is off.
+         * @throws std::invalid_argument If the embedded directory is incomplete or belongs to another target.
+         */
+        void bindEmbeddedDrafter(SharedPredictorMaterialization materialization);
+
+        /**
+         * @brief Resolve and bind the one drafter source of a request.
+         * @param external Explicit `--mtp-model`; it replaces an embedded drafter as a whole.
+         * @param materialization Active, or metadata-only when speculation is off.
+         * @param repack_q4_0 Qwen predictor repack policy; rejected for DeepSeek-V4 drafters.
+         * @details Without either source nothing is bound. Tensors of two sources never mix.
+         */
+        void bindRequestedDrafter(const std::optional<SharedPredictorGGUFSource> &external,
+            SharedPredictorMaterialization materialization, bool repack_q4_0 = false);
+
+        /** @return Whether the loaded target file packs a drafter, bound or not. */
+        bool embedsDrafter() const noexcept { return embeds_drafter_ && directory_view_ == GGUFDirectoryView::Target; }
+
+        /** @return Origin of the bound V4 drafter, or nullopt without one. */
+        std::optional<DrafterOrigin> drafterOrigin() const noexcept;
+
         /** @brief Permanently seal metadata-time source selection before weight admission/preparation. */
         void sealTensorSources() override;
 
@@ -394,10 +419,10 @@ namespace llaminar2
         const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept override;
 
         /** @return Authenticated DSpark pair, including for metadata-only binding, or nullptr. */
-        const deepseek4::DeepSeekV4DSparkManifest *dsparkManifest() const noexcept;
+        const deepseek4::DeepSeekV4DrafterManifest *drafterManifest() const noexcept;
 
         /** @return Startup-sealed ordered target/draft filesystem revision, absent without a pair. */
-        std::optional<std::string_view> dsparkArtifactIdentity() const noexcept;
+        std::optional<std::string_view> drafterArtifactIdentity() const noexcept;
 
         /**
          * @brief Borrow the original separate loader for DSpark weight quotation and preparation.
@@ -405,7 +430,7 @@ namespace llaminar2
          * @throws std::logic_error If the target does not own an active DSpark source.
          * @note DSpark block names overlap the main directory and never enter its name lookup.
          */
-        ModelLoader &requireActiveDSparkSource();
+        ModelLoader &requireActiveDrafterSource();
 
 
         /**
@@ -713,8 +738,18 @@ namespace llaminar2
         std::unordered_map<std::string, GGUFTensorInfo> repacked_q4_0_tensor_infos_;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
-        struct DSparkSource;
-        std::unique_ptr<DSparkSource> dspark_source_; ///< Separate namespace, not routed by main tensor name.
+        /**
+         * @brief Read evenly spaced rows of borrowed tables as BF16 bytes for checkpoint identity.
+         * @return nullopt if a table is absent or its encoding does not hold BF16 exactly;
+         *         an empty string if an F32 table holds values BF16 cannot.
+         */
+        std::optional<std::string> sampledBF16Rows(std::span<const char *const> names, std::uint64_t rows) const;
+
+        GGUFDirectoryView directory_view_ = GGUFDirectoryView::Target; ///< Fixed before loadModel().
+        bool embeds_drafter_ = false;                                   ///< The container holds both directories.
+        std::optional<DrafterArtifactManifest> drafter_record_;         ///< Exporter record of this container.
+        struct DrafterSource;
+        std::unique_ptr<DrafterSource> drafter_source_; ///< Separate namespace, not routed by main tensor name.
         std::unique_ptr<NemoChonkSidecarManifest> nemochonk_predictor_manifest_;
 
         /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */

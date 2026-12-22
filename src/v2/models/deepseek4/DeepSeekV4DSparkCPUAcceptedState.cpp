@@ -5,6 +5,7 @@
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
+#include "DeepSeekV4NextNCPUGraph.h"
 #include "DeepSeekV4Graph.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
@@ -24,9 +25,10 @@ void require(bool valid, const char *why)
 }
 } // namespace
 
-std::array<GraphArenaStorageEntry, 4> makeDSparkCPUPairedContextWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device)
+std::vector<GraphArenaStorageEntry> makeCPUPairedContextWorkspace(
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device)
 {
+    if (manifest.method() == DrafterMethod::LearnedNextN) return makeNextNCPUContextWorkspace(manifest, device);
     auto scratch = makeDSparkCommittedContextWorkspace(manifest, device);
     const auto ringBytes = manifest.contextLayout().ringBytes();
     require(ringBytes > 0 && ringBytes % sizeof(std::int32_t) == 0, "original packed draft ring is not word-aligned");
@@ -37,7 +39,7 @@ std::array<GraphArenaStorageEntry, 4> makeDSparkCPUPairedContextWorkspace(
 }
 
 DSparkCPUAcceptedState::DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily &target,
-    DeepSeekV4VerifierBankReceipt receipt, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar)
+    DeepSeekV4VerifierBankReceipt receipt, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar)
     : arena_(*target.verifier_->arena()), receipt_(receipt), contextLimit_(target.verifier_->config().max_seq_len)
 {
     const auto &pending = *target.verifier_->config().deepseek_v4_verifier;
@@ -61,19 +63,31 @@ DSparkCPUAcceptedState::DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily 
     using B = BufferId;
     auto &positions = operand(B::MTP_VERIFIER_POSITION_IDS);
     positions_ = &dynamic_cast<const INT32Tensor &>(positions);
+    const auto expected = makeCPUPairedContextWorkspace(sidecar->manifest(), device);
+    for (const auto &entry : expected)
+        require(operand(entry.id).shape() == entry.descriptor.shape,
+            "capture or ring geometry differs from the original paired context quote");
+    banks_.addNode("dspark.target.accepted_banks", std::move(bank), device);
+    banks_.setTerminalNode("dspark.target.accepted_banks");
+    contextByRows_.resize(widths);
+    if (sidecar->manifest().method() == DrafterMethod::LearnedNextN)
+    {
+        require(target.embedding_, "NextN context needs the target's token embedding");
+        const auto &tokens = dynamic_cast<const INT32Tensor &>(operand(B::MTP_VERIFIER_INPUT_TOKENS));
+        for (int rows = 1; rows <= widths; ++rows)
+        {
+            auto &leaf = contextByRows_[static_cast<std::size_t>(rows - 1)];
+            leaf.setTerminalNode(appendNextNCPUCommittedContext(leaf, std::nullopt, "nextn.accepted_context", sidecar,
+                *target.embedding_, {tokens.typed_data(), positions_->typed_data(), rows}, arena_));
+        }
+        return;
+    }
     const DSparkContextAppendArena contextOperands{
         {operand(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
         {operand(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
         {operand(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
         {positions, B::MTP_VERIFIER_POSITION_IDS},
         {operand(B::DSPARK_RING), B::DSPARK_RING}};
-    const auto expected = makeDSparkCPUPairedContextWorkspace(sidecar->manifest(), device);
-    for (const auto &entry : expected)
-        require(arena_.getTensor(entry.id)->shape() == entry.descriptor.shape,
-            "capture or ring geometry differs from the original paired context quote");
-    banks_.addNode("dspark.target.accepted_banks", std::move(bank), device);
-    banks_.setTerminalNode("dspark.target.accepted_banks");
-    contextByRows_.resize(widths);
     for (int rows = 1; rows <= widths; ++rows)
     {
         auto &leaf = contextByRows_[static_cast<std::size_t>(rows - 1)];

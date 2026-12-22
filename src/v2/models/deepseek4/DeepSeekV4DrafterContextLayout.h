@@ -1,5 +1,5 @@
 /**
- * @file DeepSeekV4DSparkContextLayout.h
+ * @file DeepSeekV4DrafterContextLayout.h
  * @brief Allocation and exact live archive extents of the draft's committed context rings.
  *
  * The owning target frontier determines the single source of live positions.
@@ -18,7 +18,7 @@
 namespace llaminar2::deepseek4
 {
 /** @brief Two physically contiguous runs represent one logical window in order. */
-struct DSparkArchiveRun
+struct DrafterArchiveRun
 {
     std::size_t ringOffset;    ///< Bytes relative to the ring origin being described.
     std::size_t archiveOffset; ///< Bytes relative to the archive origin being described.
@@ -26,27 +26,37 @@ struct DSparkArchiveRun
 };
 
 /** @brief Exact committed endpoint extent, independent of the allocated ring capacity. */
-struct DSparkContextEndpoint
+struct DrafterContextEndpoint
 {
     int firstPosition;
     int frontier;
     std::size_t stageBytes;
     std::size_t totalBytes;
-    std::array<DSparkArchiveRun, 2> runs;
+    std::array<DrafterArchiveRun, 2> runs;
 };
 
 /** @brief Typed layout shared by per-stage packed storage, archive movement and fit calculation. */
-class DeepSeekV4DSparkContextLayout
+class DeepSeekV4DrafterContextLayout
 {
 public:
-    /** @brief Validate representable context coordinates and physical packed byte extents before allocation. */
-    DeepSeekV4DSparkContextLayout(int contextLimit, int window, std::size_t stages, std::size_t entryBytes)
-        : limit_(contextLimit), window_(window), stages_(stages), entryBytes_(entryBytes)
+    /**
+     * @brief Validate representable context coordinates and physical packed byte extents before allocation.
+     * @param contextLimit Largest absolute position extent.
+     * @param window Records retained per stage.
+     * @param stages Number of packed rings.
+     * @param entryBytes Bytes of one packed record.
+     * @param lag Positions by which the newest record trails the target frontier (1 for NextN).
+     * @param carryBytes Fixed state behind the rings that every positive frontier needs (NextN's residual).
+     */
+    DeepSeekV4DrafterContextLayout(int contextLimit, int window, std::size_t stages, std::size_t entryBytes,
+        int lag = 0, std::size_t carryBytes = 0)
+        : limit_(contextLimit), window_(window), stages_(stages), entryBytes_(entryBytes), lag_(lag), carryBytes_(carryBytes)
     {
         constexpr auto max = std::numeric_limits<std::size_t>::max();
         if (window_ <= 0 || limit_ < window_ || stages_ == 0 || entryBytes_ == 0 ||
-            static_cast<std::size_t>(window_) > max / entryBytes_ || stages_ > max / stageBytes())
-            throw std::invalid_argument("DeepSeek-V4 DSpark context layout exceeds admitted geometry");
+            static_cast<std::size_t>(window_) > max / entryBytes_ || stages_ > max / stageBytes() ||
+            lag_ < 0 || lag_ > 1 || carryBytes_ > max - stages_ * stageBytes())
+            throw std::invalid_argument("DeepSeek-V4 drafter context layout exceeds admitted geometry");
     }
 
     /** @return Original authenticated absolute-position limit of the paired artifacts. */
@@ -57,14 +67,20 @@ public:
     [[nodiscard]] std::size_t stages() const noexcept { return stages_; }
     /** @return Exact byte stride from the original packed KV record contract. */
     [[nodiscard]] std::size_t entryBytes() const noexcept { return entryBytes_; }
-    bool operator==(const DeepSeekV4DSparkContextLayout &) const = default;
+    bool operator==(const DeepSeekV4DrafterContextLayout &) const = default;
 
     /** @return Allocated bytes for one stage, which may exceed the live endpoint extent. */
     [[nodiscard]] std::size_t stageBytes() const noexcept { return static_cast<std::size_t>(window_) * entryBytes_; }
-    /** @return Allocated bytes for all stage rings. */
-    [[nodiscard]] std::size_t ringBytes() const noexcept { return stages_ * stageBytes(); }
+    /** @return Positions by which the newest committed record trails the target frontier. */
+    [[nodiscard]] int lag() const noexcept { return lag_; }
+    /** @return Bytes of the fixed state stored behind the rings. */
+    [[nodiscard]] std::size_t carryBytes() const noexcept { return carryBytes_; }
+    /** @return Root offset of that state. */
+    [[nodiscard]] std::size_t carryOffset() const noexcept { return stages_ * stageBytes(); }
+    /** @return Allocated bytes of the one root: all stage rings and the carried state. */
+    [[nodiscard]] std::size_t ringBytes() const noexcept { return carryOffset() + carryBytes_; }
     /** @return Oldest position still visible at the passed frontier (zero for a partial window). */
-    [[nodiscard]] int firstPosition(int frontier) const noexcept { return std::max(0, frontier - window_); }
+    [[nodiscard]] int firstPosition(int frontier) const noexcept { return std::max(0, frontier - lag_ - window_); }
     /** @return Packed-ring offset for one already-validated stage and live logical position. */
     [[nodiscard]] std::size_t offset(std::size_t stage, int position) const noexcept
     {
@@ -77,16 +93,16 @@ public:
      * runs, not the canonical archived record order. This never borrows a
      * target raw KV extent, whose causal visibility omits the oldest row.
      */
-    [[nodiscard]] DSparkContextEndpoint endpoint(int frontier) const
+    [[nodiscard]] DrafterContextEndpoint endpoint(int frontier) const
     {
         if (frontier < 0 || frontier > limit_)
-            throw std::invalid_argument("DeepSeek-V4 DSpark context archive frontier is out of range");
+            throw std::invalid_argument("DeepSeek-V4 drafter context archive frontier is out of range");
         const int first = firstPosition(frontier);
-        const int count = frontier - first;
+        const int count = std::max(0, frontier - lag_) - first;
         const int slot = first % window_;
         const auto firstBytes = static_cast<std::size_t>(std::min(count, window_ - slot)) * entryBytes_;
         const auto live = static_cast<std::size_t>(count) * entryBytes_;
-        return {first, frontier, live, live * stages_, {{{static_cast<std::size_t>(slot) * entryBytes_, 0, firstBytes},
+        return {first, frontier, live, live * stages_ + (frontier > 0 ? carryBytes_ : 0), {{{static_cast<std::size_t>(slot) * entryBytes_, 0, firstBytes},
                                                          {0, firstBytes, live - firstBytes}}}};
     }
 
@@ -104,8 +120,10 @@ public:
         for (std::size_t stage = 0; stage < stages_; ++stage)
             for (const auto &run : e.runs)
                 if (run.bytes != 0)
-                    copy(DSparkArchiveRun{stage * stageBytes() + run.ringOffset,
+                    copy(DrafterArchiveRun{stage * stageBytes() + run.ringOffset,
                                          stage * e.stageBytes + run.archiveOffset, run.bytes});
+        if (frontier > 0 && carryBytes_ != 0)
+            copy(DrafterArchiveRun{carryOffset(), stages_ * e.stageBytes, carryBytes_});
         return e.totalBytes;
     }
 
@@ -114,5 +132,7 @@ private:
     int window_;
     std::size_t stages_;
     std::size_t entryBytes_;
+    int lag_;
+    std::size_t carryBytes_;
 };
 } // namespace llaminar2::deepseek4

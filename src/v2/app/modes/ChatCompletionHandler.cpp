@@ -367,6 +367,7 @@ namespace llaminar2
                 {"bypass_reason", mtp.bypass_reason}, {"verify_mode", mtp.verify_mode},
                 {"stochastic_verify", mtp.stochastic_verify},
                 {"adaptive_depth_enabled", mtp.adaptive_depth_enabled},
+                {"method", mtp.method}, {"source", mtp.source},
                 {"depth_policy_mode", mtp.depth_policy_mode}, {"current_depth", mtp.current_depth},
                 {"min_depth", mtp.min_depth}, {"max_depth", mtp.max_depth},
                 {"depth_policy_updates", mtp.depth_policy_updates},

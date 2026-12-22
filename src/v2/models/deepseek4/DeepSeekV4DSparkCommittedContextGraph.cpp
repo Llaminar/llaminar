@@ -8,8 +8,8 @@
  */
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 
-#include "DeepSeekV4DSparkContextLayout.h"
-#include "DeepSeekV4DSparkWeightPlan.h"
+#include "DeepSeekV4DrafterContextLayout.h"
+#include "DeepSeekV4DrafterWeightPlan.h"
 #include "DeepSeekV4DSparkCPUExactProjectionStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -34,7 +34,7 @@ void require(bool valid, const char *why)
 } // namespace
 
 std::array<GraphArenaStorageEntry, 3> makeDSparkCommittedContextWorkspace(
-    const DeepSeekV4DSparkManifest &m, DeviceId device)
+    const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     require(device.is_valid() && device.is_cpu(), "context workspace requires its original CPU participant");
     const auto root = [&](BufferId id, int width, BufferRole role) -> GraphArenaStorageEntry {
@@ -49,7 +49,7 @@ std::array<GraphArenaStorageEntry, 3> makeDSparkCommittedContextWorkspace(
 }
 
 std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const std::optional<std::string> &predecessor,
-    const std::string &prefix, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+    const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     int liveRows, const DSparkContextAppendArena &a)
 {
     require(static_cast<bool>(owner), "missing original prepared sidecar owner");
@@ -61,7 +61,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
             "missing designated committed input edge or exact live extent");
     const auto &format = m.kvFormat();
     const int hidden = m.hidden(), hd = format.headDim;
-    const DeepSeekV4DSparkContextLayout layout(m.contextLimit(), m.window(), m.stages(), format.entryBytes());
+    const DeepSeekV4DrafterContextLayout layout(m.contextLimit(), m.window(), m.stages(), format.entryBytes());
     const auto resident = [&](const TensorBase *t) {
         return t && !t->is_view() && t->transferStorageOwner() == t && t->raw_data() && t->home_device() == device;
     };
@@ -106,8 +106,8 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         }
     }
     using Ops = DeepSeekV4PrimitiveStage;
-    using G = DSparkGlobalWeight;
-    using S = DSparkStageWeight;
+    using G = DrafterGlobalWeight;
+    using S = DrafterStageWeight;
     const auto add = [&](std::string name, std::unique_ptr<IComputeStage> stage, const std::optional<std::string> &dependency) {
         graph.addNode(name, std::move(stage), device);
         if (dependency) graph.addDependency(name, *dependency);
@@ -153,7 +153,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
 }
 
 void appendDSparkCPUCommittedPrefillSuffix(ComputeGraph &graph,
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, int livePromptRows, DSparkContextAppendArena arena)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, int livePromptRows, DSparkContextAppendArena arena)
 {
     require(static_cast<bool>(owner), "missing original prepared sidecar owner");
     const auto &manifest = owner->manifest();

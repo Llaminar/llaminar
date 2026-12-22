@@ -395,7 +395,7 @@ namespace llaminar2
             // geometry as the sealed execution roots, not another cache bank.
             if (!arena_ || !hasPreparedDSparkCPUProgram())
                 throw std::logic_error("DSpark prefix admission lost its original paired program");
-            prefix_layout_.dspark_endpoint.emplace(dspark_cpu_cold_->weights().manifest().contextLayout(),
+            prefix_layout_.drafter_endpoint.emplace(dspark_cpu_cold_->weights().manifest().contextLayout(),
                 state_.kv_cache->max_seq_len());
             (void)deepseek4::DeepSeekV4DSparkCPUPrefixArchive(*arena_, prefix_layout_);
         }
@@ -588,7 +588,7 @@ namespace llaminar2
         applyPrefixAuxiliaryLayout(live_layout,*state_.kv_cache,
             state_.mtp_kv_caches.empty()?nullptr:state_.mtp_kv_caches[0].get(),0,0,
             live_layout.block_size,live_layout.block_size,true);
-        live_layout.dspark_endpoint = prefix_layout_.dspark_endpoint;
+        live_layout.drafter_endpoint = prefix_layout_.drafter_endpoint;
 
         if (samePrefixPayloadShape(live_layout, prefix_layout_))
         {
@@ -835,8 +835,8 @@ namespace llaminar2
         {
             return (prefix_layout_.includes_hybrid_state && !block.has_hybrid_state) ||
                    (prefix_layout_.model_state_layers > 0 && !block.layout.main_auxiliary.includes_endpoint) ||
-                   !deepseek4::hasDSparkPrefixEndpoint(prefix_layout_, block,
-                       block.layout.dspark_endpoint ? block.layout.dspark_endpoint->frontier() : 0);
+                   !deepseek4::hasDrafterPrefixEndpoint(prefix_layout_, block,
+                       block.layout.drafter_endpoint ? block.layout.drafter_endpoint->frontier() : 0);
         };
         while (!result.blocks.empty() && lacks_restore_endpoint(result.blocks.back()))
         {
@@ -914,7 +914,7 @@ namespace llaminar2
         // now need only sequence rows; acquire no other recurrent snapshots.
         std::vector<PrefixBlockHandle> restore_blocks = hit.materializeRestoreBlocks();
         std::optional<deepseek4::DeepSeekV4DSparkCPUPrefixArchive> draft_archive;
-        if (prefix_layout_.dspark_endpoint)
+        if (prefix_layout_.drafter_endpoint)
         {
             if (!arena_ || restore_blocks.empty()) return fail("paired DSpark restore lost its original ring or endpoint");
             draft_archive.emplace(*arena_, prefix_layout_);
@@ -1578,7 +1578,7 @@ namespace llaminar2
 
         PrefixBlockHandle terminal = hit.payload_plan
             ? hit.payload_plan->terminal(hit.blocks.back().key) : hit.blocks.back();
-        if (!deepseek4::hasDSparkPrefixEndpoint(prefix_layout_, terminal, hit.cached_tokens)) return false;
+        if (!deepseek4::hasDrafterPrefixEndpoint(prefix_layout_, terminal, hit.cached_tokens)) return false;
         if (state_.device_id.is_gpu() &&
             prefix_cache_ &&
             terminal.tier != PrefixStorageTier::DeviceHot)
@@ -1994,7 +1994,7 @@ namespace llaminar2
             return false;
         }
         std::optional<deepseek4::DeepSeekV4DSparkCPUPrefixArchive> draft_archive;
-        if (prefix_layout_.dspark_endpoint)
+        if (prefix_layout_.drafter_endpoint)
         {
             if (!arena_) throw std::logic_error("DSpark prefix harvest lost its original draft ring");
             draft_archive.emplace(*arena_, prefix_layout_);

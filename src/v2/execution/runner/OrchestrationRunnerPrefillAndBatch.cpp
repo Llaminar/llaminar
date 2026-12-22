@@ -6,7 +6,9 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/DebugEnv.h"
@@ -487,10 +489,12 @@ namespace llaminar2
             setError("Empty prompt tokens");
             return false;
         }
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
-            if (!native || !native->hasPreparedDSparkCPUProgram() || native->hasAdmittedDSparkCPURequest())
+            const bool cuda = primaryDeviceId().is_gpu();
+            if (!native || !(cuda ? native->hasPreparedDSparkCUDAProgram() : native->hasPreparedDSparkCPUProgram()) ||
+                (cuda ? native->hasAdmittedDSparkCUDARequest() : native->hasAdmittedDSparkCPURequest()))
                 return setError("DeepSeek-V4 DSpark prefill requires a fresh original paired request");
             try { requireDSparkRequestSampling(active_sampling_params_); }
             catch (const std::exception &error) { return setError(error.what()); }
@@ -701,7 +705,7 @@ namespace llaminar2
 
         const auto complete_distributed_prefill = [&]() -> bool
         {
-            if (const auto &block = plan_.dspark_block)
+            if (const auto &block = plan_.speculation)
             {
                 try
                 {
@@ -713,8 +717,17 @@ namespace llaminar2
                             .comparisons = block->comparisons(),
                             .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
                             .stops = stop_tokens_};
-                        if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCPUCompactRequest{
+                        if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
+                        {
+                            request.depth = deepseek4::DSparkVerificationDepthMode::ConfidenceCost;
+                            request.price = deepseek4::speculativeTransactionPrice(block->method(), DeviceType::CPU);
+                        }
+                        const bool compact = !sampling.has_penalties() && sampling.top_k > 0 &&
+                            sampling.top_k <= dspark_cpu_requirements_->arena().targetSupport();
+                        if (sampling.is_greedy() && !sampling.has_penalties()) request.sampling = deepseek4::DSparkCPUGreedyRequest{};
+                        else if (compact) request.sampling = deepseek4::DSparkCPUCompactRequest{
                             sampling.top_k, sampling.top_p, sampling.temperature};
+                        else request.sampling = deepseek4::DSparkCPUSamplerRequest{sampling, &sampler_};
                         native.admitDSparkCPURequest(request);
                     }
                     else
@@ -723,6 +736,8 @@ namespace llaminar2
                             .comparisons = block->comparisons(),
                             .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
                             .stops = stop_tokens_};
+                        if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
+                            request.price = deepseek4::speculativeTransactionPrice(block->method(), DeviceType::CUDA);
                         if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDACompactRequest{
                             sampling.top_k, sampling.top_p, sampling.temperature};
                         native.admitDSparkCUDARequest(request);
@@ -1207,7 +1222,7 @@ namespace llaminar2
                     // Paired CPU prefill owns the HC capture and committed
                     // draft append even for one exact row; ordinary decode
                     // would advance only the restored target's banks.
-                    if (suffix_start > 0 && suffix_len == 1 && !plan_.dspark_block)
+                    if (suffix_start > 0 && suffix_len == 1 && !plan_.speculation)
                     {
                         /*
                          * A one-row suffix after a restored prefix is a serial
@@ -1453,7 +1468,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::supportsPrefillBatch(int request_batch) const
     {
-        if (!initialization_lifecycle_.readyForInference() || !runner_ || request_batch <= 1 || plan_.dspark_block)
+        if (!initialization_lifecycle_.readyForInference() || !runner_ || request_batch <= 1 || plan_.speculation)
             return false;
 
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();

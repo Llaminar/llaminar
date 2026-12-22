@@ -10,6 +10,7 @@
 #pragma once
 
 #include "planning/ModelMemoryProfile.h"
+#include "loaders/DrafterDirectory.h"
 #include "loaders/SharedPredictorGGUFSource.h"
 #include "planning/PlanningModelSample.h"
 #include "loaders/WeightIdentity.h"
@@ -95,18 +96,23 @@ namespace llaminar2
         std::map<std::pair<int,std::string_view>,size_t> layer_suffixes_;
     };
 
-    /** @brief Separate draft geometry and ordered filesystem-revision identity; never a target tensor directory. */
-    struct DSparkPlanningPair
+    /** @brief Resolved drafter descriptor: method, origin, geometry and source revision; never a target tensor directory. */
+    struct DrafterPlanningPair
     {
-        std::uint32_t stages, blockRows, window, contextLimit;
+        DrafterMethod method;       ///< From the drafter's own metadata.
+        DrafterOrigin origin;       ///< Embedded in the target, or an explicit replacement.
+        std::uint32_t stages;       ///< Draft layers.
+        std::uint32_t blockRows;    ///< Rows of one draft forward.
+        std::uint32_t proposalLimit;///< Largest proposals per transaction.
+        std::uint32_t window, contextLimit;
         std::string artifactIdentity; ///< Digest of the sealed ordered target/draft filesystem revision, not a byte-content hash.
         /** @return Whether this descriptor has representable native geometry and a valid ordered source stamp. */
         [[nodiscard]] bool validForTarget(int targetContext) const noexcept;
-        bool operator==(const DSparkPlanningPair &) const = default;
+        bool operator==(const DrafterPlanningPair &) const = default;
     };
 
     /** @brief Which caller may receive a separately authenticated DSpark capability descriptor. */
-    enum class PlanningPairPublication : std::uint8_t { RecurrentOnly, IncludeDSparkCapability };
+    enum class PlanningPairPublication : std::uint8_t { RecurrentOnly, IncludeDrafterCapability };
 
     /** @brief Validated, serializable planning geometry with no execution state. */
     class PlanningModelMetadata final
@@ -124,11 +130,11 @@ namespace llaminar2
         [[nodiscard]] static PlanningModelMetadata fromLoader(const ModelLoader &loader);
 
         /** @brief Publish the authenticated DSpark pair beside an unchanged target-only tensor directory. */
-        [[nodiscard]] static PlanningModelMetadata fromDSparkTarget(const ModelLoader &loader);
+        [[nodiscard]] static PlanningModelMetadata fromPairedTarget(const ModelLoader &loader);
         /** @return Authenticated draft capability, absent for ordinary or recurrent MTP descriptors. */
-        [[nodiscard]] const std::optional<DSparkPlanningPair> &dsparkPair() const noexcept { return dspark_pair_; }
+        [[nodiscard]] const std::optional<DrafterPlanningPair> &drafterPair() const noexcept { return drafter_pair_; }
         /** @brief Reject a changed source or draft shape before cold weight or arena quotation. */
-        void requireOriginalDSparkPair(const ModelLoader &loader) const;
+        void requireOriginalDrafterPair(const ModelLoader &loader) const;
 
         /** @return Exact immutable metadata consumed by canonical BOM construction. */
         [[nodiscard]] const ModelMemoryProfile &memoryProfile() const noexcept { return source_index_->profile(); }
@@ -154,7 +160,7 @@ namespace llaminar2
     private:
         std::shared_ptr<const PlanningTensorIndex> source_index_;
         int main_layer_count_;
-        std::optional<DSparkPlanningPair> dspark_pair_;
+        std::optional<DrafterPlanningPair> drafter_pair_;
     };
 
     /**

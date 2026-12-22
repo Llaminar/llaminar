@@ -84,7 +84,7 @@ namespace llaminar2
         constexpr uint32_t kRecordVersion = 6;
         // The journal envelope is unchanged. Only a DSpark PUT has a v7
         // record; ordinary PUT, touch and delete retain their exact v6 codec.
-        constexpr uint32_t kDSparkPutRecordVersion = 7;
+        constexpr uint32_t kDrafterPutRecordVersion = 7;
         constexpr uint32_t kPutRecord = 1;
         constexpr uint32_t kDeleteRecord = 2;
         constexpr uint32_t kTouchRecord = 3;
@@ -350,17 +350,17 @@ namespace llaminar2
         }
 
         /** @brief Bind a serialized draft endpoint to the same immutable prefix as the target banks. */
-        bool dsparkEndpointMatchesKey(const PrefixPayloadLayout &layout, const PrefixCacheKey &key)
+        bool drafterEndpointMatchesKey(const PrefixPayloadLayout &layout, const PrefixCacheKey &key)
         {
-            if (!layout.dspark_endpoint) return true;
-            const int frontier = layout.dspark_endpoint->frontier();
+            if (!layout.drafter_endpoint) return true;
+            const int frontier = layout.drafter_endpoint->frontier();
             if (!layout.main_auxiliary.includes_endpoint) return frontier == 0;
             return key.token_start >= 0 && key.token_count > 0 && frontier >= key.token_count &&
-                frontier - key.token_count == key.token_start && layout.dsparkEndpointBytes() != 0;
+                frontier - key.token_count == key.token_start && layout.drafterEndpointBytes() != 0;
         }
 
         /** @brief Read an explicitly bounded nonnegative wire integer, without JSON narrowing. */
-        uint64_t readDSparkGeometry(const json &value, const char *key, uint64_t maximum)
+        uint64_t readDrafterGeometry(const json &value, const char *key, uint64_t maximum)
         {
             const auto &field = value.at(key);
             if (!field.is_number_unsigned() || field.get<uint64_t>() > maximum)
@@ -368,21 +368,23 @@ namespace llaminar2
             return field.get<uint64_t>();
         }
 
-        /** @brief Decode the typed DSpark-only descriptor; byte extents are derived, not trusted fields. */
-        PrefixDSparkEndpointLayout dsparkLayoutFromJson(const json &value)
+        /** @brief Decode the typed drafter endpoint descriptor; byte extents are derived, not trusted fields. */
+        PrefixDrafterEndpointLayout drafterLayoutFromJson(const json &value)
         {
             constexpr auto intMax = static_cast<uint64_t>(std::numeric_limits<int>::max());
             constexpr auto sizeMax = std::numeric_limits<std::size_t>::max();
-            if (readDSparkGeometry(value, "version", std::numeric_limits<uint32_t>::max()) !=
-                PrefixDSparkEndpointLayout::kWireVersion)
-                throw std::invalid_argument("Unknown DSpark disk-prefix endpoint format");
-            return PrefixDSparkEndpointLayout(deepseek4::DeepSeekV4DSparkContextLayout(
-                static_cast<int>(readDSparkGeometry(value, "context_limit", intMax)),
-                static_cast<int>(readDSparkGeometry(value, "window", intMax)),
-                static_cast<std::size_t>(readDSparkGeometry(value, "stages", sizeMax)),
-                static_cast<std::size_t>(readDSparkGeometry(value, "entry_bytes", sizeMax))),
-                static_cast<int>(readDSparkGeometry(value, "context_capacity", intMax)),
-                static_cast<int>(readDSparkGeometry(value, "frontier", intMax)));
+            if (readDrafterGeometry(value, "version", std::numeric_limits<uint32_t>::max()) !=
+                PrefixDrafterEndpointLayout::kWireVersion)
+                throw std::invalid_argument("Unknown drafter disk-prefix endpoint format");
+            return PrefixDrafterEndpointLayout(deepseek4::DeepSeekV4DrafterContextLayout(
+                static_cast<int>(readDrafterGeometry(value, "context_limit", intMax)),
+                static_cast<int>(readDrafterGeometry(value, "window", intMax)),
+                static_cast<std::size_t>(readDrafterGeometry(value, "stages", sizeMax)),
+                static_cast<std::size_t>(readDrafterGeometry(value, "entry_bytes", sizeMax)),
+                static_cast<int>(readDrafterGeometry(value, "lag", intMax)),
+                static_cast<std::size_t>(readDrafterGeometry(value, "carry_bytes", sizeMax))),
+                static_cast<int>(readDrafterGeometry(value, "context_capacity", intMax)),
+                static_cast<int>(readDrafterGeometry(value, "frontier", intMax)));
         }
 
         json layoutToJson(const PrefixPayloadLayout &layout)
@@ -427,12 +429,13 @@ namespace llaminar2
                 {"includes_terminal_hidden", layout.includes_terminal_hidden},
                 {"includes_terminal_logits", layout.includes_terminal_logits},
             };
-            if (const auto &draft = layout.dspark_endpoint)
+            if (const auto &draft = layout.drafter_endpoint)
             {
                 const auto &geometry = draft->geometry();
-                result["dspark_endpoint"] = {{"version", PrefixDSparkEndpointLayout::kWireVersion},
+                result["drafter_endpoint"] = {{"version", PrefixDrafterEndpointLayout::kWireVersion},
                     {"context_limit", geometry.contextLimit()}, {"window", geometry.window()},
                     {"stages", geometry.stages()}, {"entry_bytes", geometry.entryBytes()},
+                    {"lag", geometry.lag()}, {"carry_bytes", geometry.carryBytes()},
                     {"context_capacity", draft->contextCapacity()}, {"frontier", draft->frontier()}};
             }
             if (layout.device.is_cpu() && layout.gdn_layers > 0 && layout.hybrid_host_state_bytes > 0)
@@ -470,7 +473,7 @@ namespace llaminar2
         LayoutDecodeStatus layoutFromJson(const json &value, PrefixPayloadLayout *layout,
             uint32_t record_version, const PrefixCacheKey &key)
         {
-            if (!layout || !value.is_object() || value.contains("dspark_endpoint") != (record_version == kDSparkPutRecordVersion))
+            if (!layout || !value.is_object() || value.contains("drafter_endpoint") != (record_version == kDrafterPutRecordVersion))
                 return LayoutDecodeStatus::Malformed;
             bool cpu_host = false;
             bool cpu_generation = false;
@@ -592,8 +595,8 @@ namespace llaminar2
                     value.at("terminal_logits_bytes").get<size_t>();
                 layout->main_auxiliary = auxiliaryLayoutFromJson(value.at("main_auxiliary"));
                 layout->mtp_auxiliary = auxiliaryLayoutFromJson(value.at("mtp_auxiliary"));
-                if (record_version == kDSparkPutRecordVersion)
-                    layout->dspark_endpoint = dsparkLayoutFromJson(value.at("dspark_endpoint"));
+                if (record_version == kDrafterPutRecordVersion)
+                    layout->drafter_endpoint = drafterLayoutFromJson(value.at("drafter_endpoint"));
                 layout->includes_hybrid_state =
                     value.at("includes_hybrid_state").get<bool>();
                 layout->includes_mtp_state =
@@ -609,7 +612,7 @@ namespace llaminar2
                     (cpu_generation && (layout->hybrid_host_state_bytes > std::numeric_limits<size_t>::max() - layout->hybrid_device_state_bytes ||
                      layout->hybrid_state_bytes != layout->hybrid_host_state_bytes + layout->hybrid_device_state_bytes)))
                     throw std::invalid_argument("Malformed prefix section geometry");
-                if (!dsparkEndpointMatchesKey(*layout, key))
+                if (!drafterEndpointMatchesKey(*layout, key))
                     throw std::invalid_argument("DSpark disk-prefix endpoint does not match the record frontier");
                 const auto common = PrefixPayloadAllocationPlan::archive(*layout);
                 if (!common.totalBytes())
@@ -649,7 +652,7 @@ namespace llaminar2
         {
             return lhs.compatiblePayloadShape(rhs) &&
                    lhs.main_auxiliary == rhs.main_auxiliary && lhs.mtp_auxiliary == rhs.mtp_auxiliary &&
-                   lhs.dspark_endpoint == rhs.dspark_endpoint && lhs.includes_hybrid_state == rhs.includes_hybrid_state &&
+                   lhs.drafter_endpoint == rhs.drafter_endpoint && lhs.includes_hybrid_state == rhs.includes_hybrid_state &&
                    lhs.includes_terminal_hidden == rhs.includes_terminal_hidden &&
                    lhs.includes_terminal_logits == rhs.includes_terminal_logits &&
                    lhs.totalBytes() == rhs.totalBytes();
@@ -1409,7 +1412,7 @@ namespace llaminar2
             const uint64_t sequence = loadU64(preamble.data() + 40);
             const uint64_t metadata_checksum = loadU64(preamble.data() + 48);
 
-            if ((version != kRecordVersion && !(version == kDSparkPutRecordVersion && type == kPutRecord)) ||
+            if ((version != kRecordVersion && !(version == kDrafterPutRecordVersion && type == kPutRecord)) ||
                 (type != kPutRecord &&
                  type != kDeleteRecord &&
                  type != kTouchRecord) ||
@@ -1562,7 +1565,7 @@ namespace llaminar2
                     section_total += section_bytes;
                 }
                 if (!sections_valid ||
-                    (layout.dspark_endpoint && record.sections[5].bytes != layout.modelAuxiliaryBytes()) ||
+                    (layout.drafter_endpoint && record.sections[5].bytes != layout.modelAuxiliaryBytes()) ||
                     section_total != stored_payload_bytes ||
                     section_total != parsed.value("total_bytes", uint64_t{0}) ||
                     section_total < (decoded == LayoutDecodeStatus::UnsupportedCPUHost
@@ -1810,7 +1813,7 @@ namespace llaminar2
                 *error = "invalid prefix block or block exceeds disk budget";
             return false;
         }
-        if (!dsparkEndpointMatchesKey(handle.layout, handle.key))
+        if (!drafterEndpointMatchesKey(handle.layout, handle.key))
         {
             if (error) *error = "DSpark disk-prefix endpoint does not match the record frontier";
             return false;
@@ -1971,7 +1974,7 @@ namespace llaminar2
 
         std::array<uint8_t, kRecordPreambleBytes> preamble{};
         std::memcpy(preamble.data(), kRecordMagic.data(), kRecordMagic.size());
-        storeU32(preamble.data() + 8, handle.layout.dspark_endpoint ? kDSparkPutRecordVersion : kRecordVersion);
+        storeU32(preamble.data() + 8, handle.layout.drafter_endpoint ? kDrafterPutRecordVersion : kRecordVersion);
         storeU32(preamble.data() + 12, kPutRecord);
         storeU64(preamble.data() + 16, record_bytes);
         storeU64(preamble.data() + 24, metadata.size());

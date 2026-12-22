@@ -1070,7 +1070,7 @@ namespace llaminar2
                 // The paired auxiliary lease's tail follows this key, not the
                 // nominal geometry of the first full block. Ancestors only
                 // contribute rows; a reusable checkpoint is itself a terminal.
-                record_layout.projectDSparkEndpoint(end, terminal);
+                record_layout.projectDrafterEndpoint(end, terminal);
                 const size_t extra = terminal ? runtime_capacity : 0u;
                 const size_t payload = record_layout.totalBytes();
                 if (payload > std::numeric_limits<size_t>::max() - extra)

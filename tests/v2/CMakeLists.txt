@@ -11021,6 +11021,14 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkSamplerReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkSamplerReplay)
 
+add_executable(v2_test_deepseek4_nextn_replay unit/models/deepseek4/Test__DeepSeekV4NextNReplay.cpp)
+target_link_libraries(v2_test_deepseek4_nextn_replay PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4NextNReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_nextn_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Replay;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4NextNReplay)
+
 set(DSV4_DSPARK_ATTN_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek4/fixtures/deepseek_v4_dspark_block_attention_replay.json")
 set(DSV4_DSPARK_ATTN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4DSparkBlockAttentionReplay.generated.h")
 add_custom_command(OUTPUT "${DSV4_DSPARK_ATTN_HEADER}"
@@ -11109,14 +11117,14 @@ if(HAVE_CUDA)
         V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract)
 endif()
 
-add_executable(v2_test_deepseek4_dspark_manifest_contract
-    unit/models/deepseek4/Test__DeepSeekV4DSparkManifestContract.cpp)
-target_link_libraries(v2_test_deepseek4_dspark_manifest_contract PRIVATE llaminar2_core GTest::gtest_main)
-add_v2_test(V2_Integration_DeepSeekV4DSparkManifestContract
-    COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_manifest_contract>
+add_executable(v2_test_deepseek4_drafter_manifest_contract
+    unit/models/deepseek4/Test__DeepSeekV4DrafterManifestContract.cpp)
+target_link_libraries(v2_test_deepseek4_drafter_manifest_contract PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4DrafterManifestContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_drafter_manifest_contract>
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkManifestContract)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DrafterManifestContract)
 
 set(DSV4_DSPARK_VERIFY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek4/fixtures/deepseek_v4_dspark_verification_replay.json")
 set(DSV4_DSPARK_VERIFY_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4DSparkVerificationReplay.generated.h")
@@ -11236,37 +11244,44 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerif
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
     V2_Integration_DeepSeekV4VerifierBankStageContract)
 
-set(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY "" CACHE PATH
-    "Directory with the authenticated target.gguf, draft.gguf and context.json for the native DSpark target replay")
-if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
-    add_executable(v2_test_deepseek4_cpu_exact_target_forward
+set(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY "" CACHE PATH
+    "Generated tiny DeepSeek-V4 fixture: target.gguf, dspark.gguf, nextn.gguf and context.json (DEEPSEEK_V4_SPECULATIVE.md)")
+if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
+    # Both drafter methods run the same cases: grouped rows against serial decode, public
+    # requests against ordinary decode, and prefix restore against cold generation.
+    add_executable(v2_test_deepseek4_cpu_speculation
         integration/models/deepseek4/Test__DeepSeekV4CPUExactTargetForward.cpp)
-    target_link_libraries(v2_test_deepseek4_cpu_exact_target_forward PRIVATE llaminar2_core GTest::gtest)
-    add_v2_test(V2_Integration_DeepSeekV4CPUExactTargetForwardReplay
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-            --gtest_filter=DeepSeekV4CPUExactTargetForwardReplay.OriginalGroupedLogitsHCTapeAndBanksMatchSingletonHistory
-        LABELS "V2;Integration;DeviceFree;CPU;DeepSeekV4;MTP;Replay;ByteExact"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    add_v2_test(V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-            --gtest_filter=DeepSeekV4CPUPairedFactoryLifecycle.OriginalRunnerSealsAndRetiresPairedProgram
-        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Lifecycle;Regression"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    # The public paired-runner suites in this executable (PairedRankAdmission,
-    # PublicGeneration, PairedPrefixLifecycle, run_dspark_public_ssd_lifecycle.py)
-    # admit `--mtp-model` through OrchestrationRunner. DSpark is admitted on no
-    # backend until it loads from the main GGUF (ModelCapabilities::dspark), so
-    # they are not registered; DeepSeekV4DSparkPlanning pins the rejection.
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUExactTargetForwardReplay
-        V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle)
+    target_link_libraries(v2_test_deepseek4_cpu_speculation PRIVATE llaminar2_core GTest::gtest)
+    set(_drafter_env "LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+    foreach(method IN ITEMS dspark nextn)
+        foreach(case IN ITEMS GroupedLogitsCaptureAndBanksMatchSerialHistory FactorySealsAndRetiresThePreparedProgram
+                PublicAdmissionChargesTheDrafterOnlyWhenActive PublicGenerationMatchesOrdinaryDecodeAcrossRequests
+                RestoredPrefixesMatchColdGeneration)
+            add_v2_test(V2_Integration_DeepSeekV4CPUSpeculation_${method}_${case}
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_speculation>
+                    --gtest_filter=Method/DeepSeekV4CPUSpeculation.${case}/${method}
+                LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Replay;ByteExact"
+                ENVIRONMENT "${_drafter_env}"
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 300)
+        endforeach()
+        add_v2_test(V2_Integration_DeepSeekV4CPUSpeculation_${method}_SSDPrefixAcrossProcesses
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_dspark_public_ssd_lifecycle.py
+                $<TARGET_FILE:v2_test_deepseek4_cpu_speculation> ${method}
+            LABELS "V2;Integration;CPU;DeepSeekV4;MTP;PrefixCache;Lifecycle"
+            ENVIRONMENT "${_drafter_env}"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 300)
+    endforeach()
+endif()
+
+set(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY "" CACHE PATH
+    "Directory with the authenticated target.gguf, draft.gguf and context.json for the native CUDA DSpark replays")
+if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
     if(HAVE_CUDA)
         add_executable(v2_test_cuda_deepseek4_dspark_prepared_sidecar
             integration/models/deepseek4/Test__CUDADeepSeekV4DSparkPreparedSidecar.cpp
             e2e/parity/gtest_mpi_main.cpp)
         target_link_libraries(v2_test_cuda_deepseek4_dspark_prepared_sidecar PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
-        add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkPreparedSidecarLifecycle
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4PreparedDrafterLifecycle
             COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
                 --gtest_filter=CUDADeepSeekV4DSparkPreparedSidecarLifecycle.OriginalPairClaimsRetiresExactNativeWeights
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Lifecycle;Regression"
@@ -11338,7 +11353,7 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
             MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkBankOwnerReplay
             V2_Integration_CUDA_DeepSeekV4DSparkWholeDraftReplay
-            V2_Integration_CUDA_DeepSeekV4DSparkPreparedSidecarLifecycle
+            V2_Integration_CUDA_DeepSeekV4PreparedDrafterLifecycle
             V2_Integration_CUDA_DeepSeekV4DSparkPrefillHCTapeContract
             V2_Integration_CUDA_DeepSeekV4DSparkCommittedContextReplay
             V2_Integration_CUDA_DeepSeekV4DSparkDraftIngressReplay
@@ -11383,24 +11398,27 @@ if(HAVE_CUDA)
     # Every above registration intentionally requires V2_Models. None is preflight.
 endif()
 
-set(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY "" CACHE PATH
-    "Read-only authenticated real CPU DSpark sources and text/Vision prompt observations")
-# Public real-weight CPU DSpark lifecycle: not admitted (ModelCapabilities::dspark)
-# until DSpark loads from the main GGUF; the directory option is rejected rather
-# than silently registering suites that cannot pass.
-if(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY)
-    message(FATAL_ERROR "LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY: public DeepSeek-V4 DSpark (--mtp-model) is not "
-        "admitted; these suites return with the main-GGUF DSpark redesign")
-    add_executable(v2_test_deepseek4_dspark_real_cpu_public
-        integration/models/deepseek4/Test__DeepSeekV4DSparkRealCPUPublic.cpp)
-    target_link_libraries(v2_test_deepseek4_dspark_real_cpu_public PRIVATE llaminar2_core GTest::gtest)
-    foreach(phase IN ITEMS Text Vision)
-        add_v2_test(V2_Integration_DeepSeekV4DSparkRealCPUPublic${phase}
-            COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_real_cpu_public>
-                --gtest_filter=DeepSeekV4DSparkRealCPUPublic${phase}.TargetOnlyAndPairedRAMRequestLifecycle
-            LABELS "V2;Integration;CPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
-            ENVIRONMENT "LLAMINAR_DSPARK_REAL_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 1800)
+set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
+    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter")
+set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
+    "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
+if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
+    add_executable(v2_test_deepseek4_real_drafter_cpu
+        integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
+    target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
+    # The learned NextN checkpoint has no vision tower.
+    foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
+        string(REPLACE "_" ";" _case ${case})
+        list(GET _case 0 _method)
+        list(GET _case 1 _phase)
+        if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY)
+            add_v2_test(V2_Integration_DeepSeekV4RealDrafterCPU_${case}
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
+                    --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
+                LABELS "V2;Integration;CPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
+                ENVIRONMENT "LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 7200)
+        endif()
     endforeach()
 endif()
 
@@ -41192,6 +41210,23 @@ if(Python3_FOUND)
         ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
     if(TEST V2_Integration_DeepSeek4SliceGgufLayers)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4SliceGgufLayers)
+    endif()
+    # Drafter export: both DeepSeek-V4 methods keep every source value, the
+    # embedded and external directories agree, and foreign pairs are rejected.
+    add_v2_test(V2_Unit_DeepSeek4ExportDrafterGguf
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_export_drafter_gguf.py
+        LABELS "V2;Unit;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    add_v2_test(V2_Integration_DeepSeek4ExportDrafterGguf
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_export_drafter_gguf.py
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    if(TEST V2_Integration_DeepSeek4ExportDrafterGguf)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4ExportDrafterGguf)
     endif()
     # DeepSeek-V4 chunk-invariance: the published verifier and byte comparator
     # replay safe and failing authored banks device-free. The full-vocabulary

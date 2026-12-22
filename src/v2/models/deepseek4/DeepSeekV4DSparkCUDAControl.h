@@ -15,9 +15,11 @@
  *   [4]                  window boundary (DSparkBudgetBoundary in its low byte)
  *   [5, 5 + R)           one exact-width predicate per retained target leaf
  *   [5 + R, 5 + R + 3B)  B contiguous DSparkDepthBand rows
+ *   then, 8-byte aligned: R UINT64 transaction prices (adaptive depth only reads
+ *   them) and R - 1 DSparkVerificationRow results (sampled requests only)
  *
- * Every word is 32 bits, so the predicate and band views need no stronger
- * alignment than the root itself. The layout is quoted by cold admission and
+ * The selector words are 32 bits; the two tail tables start on an 8-byte
+ * boundary of the root, whose allocation is aligned far beyond that. The layout is quoted by cold admission and
  * consumed unchanged by preparation; no second copy exists on the host.
  */
 #pragma once
@@ -31,6 +33,8 @@ namespace llaminar2::deepseek4
 {
 static_assert(sizeof(DSparkDepthBand) == 3 * sizeof(std::int32_t) && alignof(DSparkDepthBand) <= alignof(std::int32_t),
     "DSpark depth bands must be three packed INT32 words");
+static_assert(sizeof(DSparkVerificationRow) % sizeof(std::uint64_t) == 0 && alignof(DSparkVerificationRow) <= sizeof(std::uint64_t),
+    "comparison rows must pack behind an 8-byte aligned table");
 
 /**
  * @brief Admitted depth schedule rows for the single-request CUDA continuation.
@@ -70,7 +74,24 @@ public:
     /** @return Total INT32 words of the admitted root. */
     [[nodiscard]] std::size_t words() const noexcept
     {
-        return static_cast<std::size_t>(bandOffset()) + 3u * static_cast<std::size_t>(bands_);
+        return comparisonOffset() + static_cast<std::size_t>(rows_ - 1) * (sizeof(DSparkVerificationRow) / sizeof(std::int32_t));
+    }
+    /** @return First word of the price curve, K = 0 through rows - 1. */
+    [[nodiscard]] std::size_t priceOffset() const noexcept
+    {
+        return (static_cast<std::size_t>(bandOffset()) + 3u * static_cast<std::size_t>(bands_) + 1u) / 2u * 2u;
+    }
+    /** @return First word of the comparison rows; empty for an anchor-only family. */
+    [[nodiscard]] std::size_t comparisonOffset() const noexcept { return priceOffset() + 2u * static_cast<std::size_t>(rows_); }
+    /** @return Price curve view inside an admitted root. */
+    [[nodiscard]] std::uint64_t *prices(std::int32_t *root) const noexcept
+    {
+        return reinterpret_cast<std::uint64_t *>(root + priceOffset());
+    }
+    /** @return Comparison rows inside an admitted root, or null when no width compares. */
+    [[nodiscard]] DSparkVerificationRow *comparisons(std::int32_t *root) const noexcept
+    {
+        return rows_ > 1 ? reinterpret_cast<DSparkVerificationRow *>(root + comparisonOffset()) : nullptr;
     }
 
     /** @return Width predicate view inside an admitted root. */

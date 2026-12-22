@@ -8,6 +8,7 @@
 #pragma once
 
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "utils/Sampler.h"
 
 #include <span>
 #include <variant>
@@ -42,7 +43,21 @@ struct DSparkCPUCompactTarget
     std::span<DSparkVerificationRow> comparisons; ///< Actual compared laws; no slot at the bonus-only row.
 };
 
-/** @brief Cold-bound law; greedy and compact stochastic modes cannot substitute for each other. */
+/**
+ * @brief The ordinary CPU sampler's complete law: any top-k, full vocabulary and every penalty.
+ * @details Row i is evaluated as serial decode would: with the history that includes
+ * the anchor and the proposals before it. Rows after the first rejection are not built.
+ */
+struct DSparkCPUSamplerTarget
+{
+    SamplingParams law;
+    Sampler *history;                      ///< Request history; the program records each emitted token once.
+    const std::uint64_t *seed;             ///< Position-keyed draws, independent of the verified depth.
+    DSparkCPUProposalTable draft;
+    std::span<DSparkVerificationRow> comparisons;
+};
+
+/** @brief Cold-bound law; the modes cannot substitute for each other. */
 class DSparkCPUTargetSampler final
 {
 public:
@@ -52,7 +67,7 @@ public:
      * @param maxRows Retained exact target widths, including the anchor.
      * @param operands Fully typed caller-owned, disjoint publication and workspace addresses.
      */
-    DSparkCPUTargetSampler(int vocab, int maxRows, std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget> operands);
+    DSparkCPUTargetSampler(int vocab, int maxRows, std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget, DSparkCPUSamplerTarget> operands);
 
     /**
      * @brief Select the fresh condition from the ordinary prefill terminal logits.
@@ -72,8 +87,11 @@ public:
     [[nodiscard]] DSparkGenerationDecision decide(std::span<const float> logits,
         DSparkPublicationBounds bounds, DSparkDecisionInputs input) const;
 
+    /** @brief Add newly emitted tokens to a penalty history; a no-op for the other laws. */
+    void recordOutputs(std::span<const std::int32_t> tokens) const;
+
 private:
     int vocab_, maxRows_;
-    std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget> operands_;
+    std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget, DSparkCPUSamplerTarget> operands_;
 };
 } // namespace llaminar2::deepseek4

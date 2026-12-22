@@ -1,10 +1,10 @@
 /**
- * @file Test__DeepSeekV4DSparkManifestContract.cpp
+ * @file Test__DeepSeekV4DrafterManifestContract.cpp
  * @brief Authenticate explicit DSpark directory pairing without payloads or devices.
  */
 #include "DeepSeekV4MetadataFixture.h"
-#include "models/deepseek4/DeepSeekV4DSparkManifest.h"
-#include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
+#include "models/deepseek4/DeepSeekV4DrafterManifest.h"
+#include "models/deepseek4/DeepSeekV4PreparedDrafter.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.h"
@@ -12,6 +12,7 @@
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.h"
 #include "tensors/BlockStructures.h"
+#include "utils/Sha256.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "backends/BackendManager.h"
@@ -22,15 +23,14 @@
 #include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
 #include "utils/MPIContext.h"
-#include "models/deepseek4/DeepSeekV4DSparkWeightPlan.h"
+#include "models/deepseek4/DeepSeekV4DrafterWeightPlan.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "models/ModelCapabilities.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include <gtest/gtest.h>
-#include <algorithm>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <numeric>
 #include <span>
 #include <set>
@@ -119,6 +120,84 @@ GGUFModel draftDirectory(GGUFModel &target)
     return draft;
 }
 
+/** @return The same synthetic layer as a learned NextN directory, numbered after the target's three layers. */
+GGUFModel nextnDirectory(GGUFModel &target)
+{
+    const auto block = draftDirectory(target);
+    GGUFModel draft;
+    draft.architecture = "deepseek4";
+    draft.metadata = block.metadata;
+    std::erase_if(draft.metadata, [](const auto &kv) { return kv.first.starts_with("dflash.") || kv.first.ends_with("mask_token_id"); });
+    for (const auto &[key, value] : block.metadata)
+        if (key.starts_with("dflash.") && key != "dflash.block_size" && key != "dflash.target_layers")
+            draft.metadata["deepseek4." + key.substr(7)] = value;
+    draft.metadata["deepseek4.block_count"] = dsv4Scalar(GGUFValueType::UINT32, 4u);
+    draft.metadata["deepseek4.nextn_predict_layers"] = dsv4Scalar(GGUFValueType::UINT32, 1u);
+    draft.metadata["deepseek4.hash_layer_count"] = dsv4Scalar(GGUFValueType::UINT32, 1u);
+    draft.metadata["deepseek4.attention.compress_ratios"] = dsv4Array(GGUFValueType::UINT32, std::vector{0u, 4u, 128u, 0u});
+    for (const auto *key : {"deepseek4.swiglu_clamp_exp", "deepseek4.swiglu_clamp_shexp"})
+        draft.metadata[key] = dsv4Array(GGUFValueType::FLOAT32, std::vector(4, 10.0f));
+    const std::map<std::string, std::string> roots{{"fc.weight", "blk.3.nextn.eh_proj.weight"},
+        {"enc.output_norm.weight", "blk.3.nextn.enorm.weight"}, {"output_norm.weight", "blk.3.nextn.shared_head_norm.weight"}};
+    for (auto tensor : block.tensors)
+    {
+        if (tensor.name.starts_with("markov_") || tensor.name == "conf_proj.weight") continue;
+        if (const auto root = roots.find(tensor.name); root != roots.end()) tensor.name = root->second;
+        else if (tensor.name.starts_with("blk.0.")) tensor.name = "blk.3." + tensor.name.substr(6);
+        draft.tensors.push_back(tensor);
+        if (tensor.name.ends_with("nextn.enorm.weight"))
+        {
+            tensor.name = "blk.3.nextn.hnorm.weight";
+            draft.tensors.push_back(tensor);
+        }
+    }
+    return draft;
+}
+
+/** @brief One GGUF string scalar in its on-disk form, as PairFiles writes scalar payloads verbatim. */
+GGUFValue stringScalar(std::string_view text)
+{
+    GGUFValue value{.type = GGUFValueType::STRING, .data = std::vector<std::uint8_t>(8 + text.size())};
+    const std::uint64_t size = text.size();
+    std::memcpy(value.data.data(), &size, 8);
+    std::memcpy(value.data.data() + 8, text.data(), text.size());
+    return value;
+}
+
+/** @return Exporter manifest of a drafter whose source tables are all zero, like the sparse fixture's. */
+std::map<std::string, GGUFValue> drafterRecord(DrafterMethod method, std::size_t tensors)
+{
+    constexpr std::size_t hidden = 64;
+    GGUFValue borrowed{.type = GGUFValueType::ARRAY, .array_length = 2, .array_element_type = GGUFValueType::STRING};
+    borrowed.string_array_value = {"token_embd.weight", "output.weight"};
+    std::map<std::string, GGUFValue> record{
+        {"drafter.manifest.version", dsv4Scalar(GGUFValueType::UINT32, 1u)},
+        {"drafter.manifest.method", stringScalar(drafterMethodName(method))},
+        {"drafter.manifest.tensor_count", dsv4Scalar(GGUFValueType::UINT64, std::uint64_t(tensors))},
+        {"drafter.manifest.borrowed_tensors", borrowed},
+        {"drafter.manifest.target_rows_sha256", stringScalar(*sha256BytesHex(
+            std::string(2 * DrafterArtifactManifest::kDigestRows * hidden * sizeof(std::uint16_t), '\0')))}};
+    if (method == DrafterMethod::DSparkBlock)
+        record["drafter.manifest.target_layers_base"] = dsv4Scalar(GGUFValueType::UINT32, 1u);
+    return record;
+}
+
+/** @return The exporter's embedded form: one directory holding the target and the prefixed drafter. */
+GGUFModel packedDirectory(const GGUFModel &target, const GGUFModel &draft, DrafterMethod method)
+{
+    auto packed = target;
+    for (const auto &[key, value] : draft.metadata)
+        if (!key.starts_with("tokenizer.") || key.ends_with("mask_token_id")) packed.metadata["drafter." + key] = value;
+    packed.metadata["drafter.general.architecture"] = stringScalar(draft.architecture);
+    packed.metadata.merge(drafterRecord(method, draft.tensors.size()));
+    for (auto tensor : draft.tensors)
+    {
+        tensor.name = "drafter." + tensor.name;
+        packed.tensors.push_back(std::move(tensor));
+    }
+    return packed;
+}
+
 /** @brief Serialize only the tiny contract's metadata and sparse logical payload. */
 class PairFiles final
 {
@@ -142,6 +221,21 @@ public:
             write(sidecar(), draft, content);
         }
         catch (...) { retire(); throw; }
+    }
+    /**
+     * @brief Pack one method's drafter inside the target, optionally damaged first.
+     * @param edit Mutation of the packed directory before it is written.
+     * @return Path of the packed target.
+     */
+    std::string pack(DrafterMethod method, const std::function<void(GGUFModel &)> &edit = {}) const
+    {
+        auto main = deepSeekV4MetadataFixture();
+        const auto draft = method == DrafterMethod::DSparkBlock ? draftDirectory(main) : nextnDirectory(main);
+        auto packed = packedDirectory(main, draft, method);
+        if (edit) edit(packed);
+        const auto path = (root_ / ("packed-" + std::to_string(packs_++) + ".gguf")).string();
+        write(path, packed, Content::Sparse);
+        return path;
     }
     /** @brief Retire only the fixture's own files. */
     ~PairFiles() { retire(); }
@@ -277,37 +371,231 @@ private:
         if (!out) throw std::runtime_error("Failed to write DSpark pair fixture");
     }
     std::filesystem::path root_;
+    mutable int packs_ = 0;
 };
 }
 
-TEST(DeepSeekV4DSparkManifestContract, SharesVocabularyButNotPaddingOrWeightOwnership)
+TEST(DeepSeekV4DrafterManifestContract, SharesVocabularyButNotPaddingOrWeightOwnership)
 {
     using namespace deepseek4;
     auto target = deepSeekV4MetadataFixture();
     auto draft = draftDirectory(target);
-    const DeepSeekV4DSparkManifest manifest(target, draft);
+    const DeepSeekV4DrafterManifest manifest(target, draft);
     EXPECT_EQ(manifest.noiseToken(), 31);
     EXPECT_EQ(manifest.stages(), 1u);
     EXPECT_TRUE(std::ranges::equal(manifest.targetLayers(), std::array{0,2}));
-    EXPECT_EQ(manifest.global(DSparkGlobalWeight::TargetEmbedding).file, DSparkFile::Target);
-    EXPECT_EQ(manifest.global(DSparkGlobalWeight::TargetOutput).file, DSparkFile::Target);
-    EXPECT_EQ(manifest.stage(0, DSparkStageWeight::KV).file, DSparkFile::Draft);
+    EXPECT_EQ(manifest.global(DrafterGlobalWeight::TargetEmbedding).file, DrafterFile::Target);
+    EXPECT_EQ(manifest.global(DrafterGlobalWeight::TargetOutput).file, DrafterFile::Target);
+    EXPECT_EQ(manifest.stage(0, DrafterStageWeight::KV).file, DrafterFile::Draft);
     draft.metadata.at("tokenizer.ggml.tokens").string_array_value[0] = "different";
-    EXPECT_THROW(DeepSeekV4DSparkManifest(target, draft), std::invalid_argument);
+    EXPECT_THROW(DeepSeekV4DrafterManifest(target, draft), std::invalid_argument);
 }
 
-TEST(DeepSeekV4DSparkManifestContract, RejectsInvalidCaptureBoundariesAndTensorExtent)
+TEST(DeepSeekV4DrafterManifestContract, RejectsInvalidCaptureBoundariesAndTensorExtent)
 {
     using namespace deepseek4;
     auto target = deepSeekV4MetadataFixture();
     auto draft = draftDirectory(target);
     const auto valid = draft;
     draft.metadata.at("dflash.target_layers") = dsv4Array(GGUFValueType::UINT32, std::vector{1u, 4u});
-    EXPECT_THROW(DeepSeekV4DSparkManifest(target, draft), std::invalid_argument);
+    EXPECT_THROW(DeepSeekV4DrafterManifest(target, draft), std::invalid_argument);
     draft = valid;
     --draft.findTensor("blk.0.attn_kv.weight")->size_bytes;
-    EXPECT_THROW(DeepSeekV4DSparkManifest(target, draft), std::invalid_argument);
-    EXPECT_THROW(DeepSeekV4DSparkManifest(target, target), std::invalid_argument);
+    EXPECT_THROW(DeepSeekV4DrafterManifest(target, draft), std::invalid_argument);
+    EXPECT_THROW(DeepSeekV4DrafterManifest(target, target), std::invalid_argument);
+}
+
+/** @test A NextN directory binds its own roles after the target's layers and is never read as DSpark. */
+TEST(DeepSeekV4DrafterManifestContract, BindsLearnedNextNAsItsOwnMethod)
+{
+    using namespace deepseek4;
+    using G = DrafterGlobalWeight;
+    auto target = deepSeekV4MetadataFixture();
+    const auto valid = nextnDirectory(target);
+    const DeepSeekV4DrafterManifest manifest(target, valid);
+    EXPECT_EQ(manifest.method(), DrafterMethod::LearnedNextN);
+    EXPECT_EQ(manifest.stages(), 1u);
+    EXPECT_EQ(manifest.sourceLayer(0), 3);
+    EXPECT_THROW((void)manifest.sourceLayer(1), std::out_of_range);
+    EXPECT_EQ(manifest.blockSize(), 1);
+    EXPECT_EQ(manifest.proposalLimit(), kMaxNextNProposals);
+    EXPECT_EQ(manifest.captureWidth(), 4 * 64);
+    EXPECT_TRUE(std::ranges::equal(manifest.targetLayers(), std::array{2}));
+    EXPECT_EQ(manifest.ownedTensors(), valid.tensors.size());
+    EXPECT_EQ(manifest.global(G::JointProjection).tensor.name, "blk.3.nextn.eh_proj.weight");
+    EXPECT_EQ(manifest.stage(0, DrafterStageWeight::KV).tensor.name, "blk.3.attn_kv.weight");
+    for (const auto role : {G::MainProjection, G::MainNorm, G::MarkovInput, G::MarkovOutput, G::Confidence})
+    {
+        EXPECT_FALSE(manifest.has(role));
+        EXPECT_THROW((void)manifest.global(role), std::invalid_argument);
+    }
+    const auto plan = makeDrafterWeightPlan(manifest, ModelContextId{12}, DeviceId::cpu());
+    EXPECT_EQ(plan.size(), valid.tensors.size());
+
+    // llama.cpp's MTP-only file repeats the target's tables; they are recognized, never owned.
+    auto repeated = valid;
+    for (const auto *name : {"token_embd.weight", "output.weight", "output_norm.weight"})
+        repeated.tensors.push_back(*target.findTensor(name));
+    EXPECT_EQ(DeepSeekV4DrafterManifest(target, repeated).ownedTensors(), valid.tensors.size());
+
+    const auto rejects = [&](const char *why, const std::function<void(GGUFModel &)> &edit) {
+        auto draft = valid;
+        edit(draft);
+        EXPECT_THROW(DeepSeekV4DrafterManifest(target, draft), std::invalid_argument) << why;
+    };
+    rejects("missing role", [](auto &d) { std::erase_if(d.tensors, [](const auto &t) { return t.name.ends_with("hnorm.weight"); }); });
+    rejects("unknown tensor", [](auto &d) { auto t = d.tensors.front(); t.name = "blk.3.extra.weight"; d.tensors.push_back(t); });
+    rejects("two learned layers", [](auto &d) { d.metadata["deepseek4.nextn_predict_layers"] = dsv4Scalar(GGUFValueType::UINT32, 2u); });
+    rejects("another target depth", [](auto &d) { d.metadata["deepseek4.block_count"] = dsv4Scalar(GGUFValueType::UINT32, 5u); });
+    rejects("compressed draft layer", [](auto &d) {
+        d.metadata["deepseek4.attention.compress_ratios"] = dsv4Array(GGUFValueType::UINT32, std::vector{0u, 4u, 128u, 4u}); });
+    rejects("DSpark weights under a NextN name", [&](auto &d) { d.tensors = draftDirectory(target).tensors; });
+    rejects("an ordinary target", [&](auto &d) { d = target; });
+}
+
+/** @test The NextN endpoint trails the target by one row and always carries the pending residual. */
+TEST(DeepSeekV4DrafterManifestContract, NextNEndpointCarriesTheUnpairedResidual)
+{
+    using namespace deepseek4;
+    auto target = deepSeekV4MetadataFixture();
+    const auto layout = DeepSeekV4DrafterManifest(target, nextnDirectory(target)).contextLayout();
+    const auto entry = layout.entryBytes(), carry = layout.carryBytes();
+    EXPECT_EQ(layout.lag(), 1);
+    EXPECT_EQ(carry, 4u * 64 * sizeof(float));
+    EXPECT_EQ(layout.ringBytes(), 4 * entry + carry);
+    const std::array<std::pair<int, std::size_t>, 6> live{{{0, 0}, {1, 0}, {2, 1}, {5, 4}, {6, 4}, {11, 4}}};
+    for (const auto &[frontier, rows] : live)
+    {
+        SCOPED_TRACE(frontier);
+        std::vector<int> ring(layout.ringBytes(), -1);
+        std::vector<char> archive;
+        const auto bytes = layout.forEachEndpointRun(frontier, [&](const DrafterArchiveRun &run) {
+            archive.resize(std::max(archive.size(), run.archiveOffset + run.bytes), 0);
+            for (std::size_t i = 0; i < run.bytes; ++i)
+            {
+                EXPECT_EQ(ring[run.ringOffset + i], -1) << "a byte is copied twice";
+                ring[run.ringOffset + i] = static_cast<int>(run.archiveOffset + i);
+                ++archive[run.archiveOffset + i];
+            }
+        });
+        EXPECT_EQ(bytes, rows * entry + (frontier > 0 ? carry : 0));
+        EXPECT_EQ(archive.size(), bytes);
+        EXPECT_TRUE(std::ranges::all_of(archive, [](char n) { return n == 1; }));
+        // Records leave in position order, whatever their slot; the newest is frontier - 2.
+        for (std::size_t i = 0; i < rows; ++i)
+            EXPECT_EQ(ring[layout.offset(0, frontier - 1 - static_cast<int>(rows - i))], static_cast<int>(i * entry));
+        if (frontier > 0) EXPECT_EQ(ring[layout.carryOffset()], static_cast<int>(rows * entry));
+    }
+}
+
+/** @test A packed target loads exactly as before packing; its drafter is a separate directory of the same file. */
+TEST(DeepSeekV4EmbeddedDrafter, SplitsOneFileIntoTargetAndDrafter)
+{
+    const PairFiles pair;
+    ModelLoader plain;
+    plain.setUseMmap(false);
+    ASSERT_TRUE(plain.loadModel(pair.target()));
+    EXPECT_FALSE(plain.embedsDrafter());
+    EXPECT_NO_THROW(plain.bindRequestedDrafter(std::nullopt, SharedPredictorMaterialization::Active));
+    EXPECT_FALSE(plain.drafterOrigin());
+    const auto expected = PlanningModelMetadata::fromLoader(plain).serialize();
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    {
+        SCOPED_TRACE(std::string(drafterMethodName(method)));
+        const auto path = pair.pack(method);
+        ModelLoader main;
+        main.setUseMmap(true);
+        main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+        ASSERT_TRUE(main.loadModel(path));
+        EXPECT_TRUE(main.embedsDrafter());
+        EXPECT_FALSE(main.drafterOrigin()) << "discovery must not bind before the request is resolved";
+        EXPECT_EQ(PlanningModelMetadata::fromLoader(main).serialize(), expected);
+        EXPECT_EQ(main.tensorCount(), plain.tensorCount());
+        EXPECT_TRUE(std::ranges::none_of(main.getModel().metadata, [](const auto &kv) { return kv.first.starts_with("drafter."); }));
+        main.bindRequestedDrafter(std::nullopt, SharedPredictorMaterialization::Active);
+        ASSERT_EQ(main.drafterOrigin(), DrafterOrigin::Embedded);
+        ASSERT_NE(main.drafterManifest(), nullptr);
+        EXPECT_EQ(main.drafterManifest()->method(), method);
+        EXPECT_EQ(main.artifactPaths(), std::vector{path});
+        EXPECT_EQ(main.tensorCount(), plain.tensorCount());
+        auto &draft = main.requireActiveDrafterSource();
+        EXPECT_FALSE(draft.embedsDrafter());
+        EXPECT_EQ(draft.tensorCount(), main.drafterManifest()->ownedTensors());
+        const auto *weight = draft.tensorInfo(main.drafterManifest()->stage(0, deepseek4::DrafterStageWeight::KV).tensor.name);
+        ASSERT_NE(weight, nullptr);
+        EXPECT_EQ(draft.getMmapRegion(weight)->path(), path);
+        EXPECT_NE(main.tensorInfo("blk.0.attn_kv.weight")->offset, weight->offset);
+        const auto described = PlanningModelMetadata::fromPairedTarget(main);
+        ASSERT_TRUE(described.drafterPair());
+        EXPECT_EQ(described.drafterPair()->method, method);
+        EXPECT_EQ(described.drafterPair()->origin, DrafterOrigin::Embedded);
+        EXPECT_EQ(PlanningModelMetadata::deserialize(described.serialize()).drafterPair(), described.drafterPair());
+        EXPECT_NO_THROW(main.requireSharedPredictorSource(std::nullopt, SharedPredictorMaterialization::Active));
+        EXPECT_THROW(main.requireSharedPredictorSource(std::nullopt, SharedPredictorMaterialization::Inactive), std::invalid_argument);
+    }
+}
+
+/** @test An external drafter replaces the whole embedded one, even of another method; nothing is mixed. */
+TEST(DeepSeekV4EmbeddedDrafter, ExternalSourceReplacesTheWholeDirectory)
+{
+    const PairFiles pair;
+    const auto path = pair.pack(DrafterMethod::LearnedNextN);
+    const SharedPredictorGGUFSource external(pair.sidecar());
+    ModelLoader main;
+    main.setUseMmap(true);
+    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+    ASSERT_TRUE(main.loadModel(path));
+    main.bindRequestedDrafter(external, SharedPredictorMaterialization::Active);
+    ASSERT_EQ(main.drafterOrigin(), DrafterOrigin::External);
+    EXPECT_EQ(main.drafterManifest()->method(), DrafterMethod::DSparkBlock);
+    EXPECT_EQ(main.artifactPaths(), (std::vector{path, pair.sidecar()}));
+    auto &draft = main.requireActiveDrafterSource();
+    EXPECT_FALSE(draft.hasTensor("blk.3.nextn.eh_proj.weight"));
+    EXPECT_FALSE(main.hasTensor("drafter.blk.3.nextn.eh_proj.weight"));
+    EXPECT_NO_THROW(main.requireSharedPredictorSource(external, SharedPredictorMaterialization::Active));
+    EXPECT_THROW(main.requireSharedPredictorSource(std::nullopt, SharedPredictorMaterialization::Active), std::invalid_argument);
+
+    ModelLoader embedded;
+    embedded.setUseMmap(false);
+    ASSERT_TRUE(embedded.loadModel(path));
+    embedded.bindRequestedDrafter(std::nullopt, SharedPredictorMaterialization::Active);
+    EXPECT_THROW(embedded.requireSharedPredictorSource(external, SharedPredictorMaterialization::Active), std::invalid_argument);
+    EXPECT_NE(*embedded.drafterArtifactIdentity(), *main.drafterArtifactIdentity());
+}
+
+/** @test Damaged, foreign or contradictory containers fail before any tensor is read. */
+TEST(DeepSeekV4EmbeddedDrafter, RejectsForeignAndDamagedContainers)
+{
+    const PairFiles pair;
+    const auto fails = [&](const char *why, const char *text, const std::function<void(GGUFModel &)> &edit) {
+        SCOPED_TRACE(why);
+        const auto path = pair.pack(DrafterMethod::DSparkBlock, edit);
+        ModelLoader main;
+        main.setUseMmap(false);
+        try
+        {
+            main.loadModel(path);
+            main.bindRequestedDrafter(std::nullopt, SharedPredictorMaterialization::Active);
+            ADD_FAILURE() << "accepted";
+        }
+        catch (const std::invalid_argument &error)
+        {
+            EXPECT_NE(std::string(error.what()).find(text), std::string::npos) << error.what();
+        }
+        EXPECT_FALSE(main.drafterOrigin());
+    };
+    fails("same shapes, other checkpoint", "another target checkpoint", [](auto &m) {
+        m.metadata["drafter.manifest.target_rows_sha256"] = stringScalar(std::string(64, 'a')); });
+    fails("newer layout", "unsupported layout version", [](auto &m) {
+        m.metadata["drafter.manifest.version"] = dsv4Scalar(GGUFValueType::UINT32, 2u); });
+    fails("unknown method", "unknown method", [](auto &m) { m.metadata["drafter.manifest.method"] = stringScalar("eagle"); });
+    fails("method and weights disagree", "names method 'nextn'", [](auto &m) {
+        m.metadata["drafter.manifest.method"] = stringScalar("nextn"); });
+    fails("dropped tensor", "tensor_count", [](auto &m) { m.tensors.pop_back(); });
+    fails("tensors without records", "no drafter metadata", [](auto &m) {
+        std::erase_if(m.metadata, [](const auto &kv) { return kv.first.starts_with("drafter."); }); });
+    fails("records without manifest", "no manifest", [](auto &m) {
+        std::erase_if(m.metadata, [](const auto &kv) { return kv.first.starts_with("drafter.manifest."); }); });
 }
 
 TEST(DeepSeekV4DSparkSourceBinding, KeepsDuplicateBlockNamesAndActivePayloadInSeparateSources)
@@ -322,14 +610,14 @@ TEST(DeepSeekV4DSparkSourceBinding, KeepsDuplicateBlockNamesAndActivePayloadInSe
     ASSERT_NE(original, nullptr);
     const SharedPredictorGGUFSource requested(pair.sidecar());
     main.bindSharedPredictor(requested, SharedPredictorMaterialization::Active);
-    ASSERT_NE(main.dsparkManifest(), nullptr);
+    ASSERT_NE(main.drafterManifest(), nullptr);
     EXPECT_EQ(main.predictorManifest(), nullptr);
     EXPECT_EQ(main.tensorCount(), count);
     EXPECT_FALSE(main.hasTensor("fc.weight"));
     EXPECT_EQ(main.tensorInfo("blk.0.attn_kv.weight"), original);
     ASSERT_TRUE(main.getMmapRegion(original));
     EXPECT_EQ(main.getMmapRegion(original)->path(), pair.target());
-    auto &draft = main.requireActiveDSparkSource();
+    auto &draft = main.requireActiveDrafterSource();
     EXPECT_EQ(main.ggufPredictorDirectory(), nullptr);
     EXPECT_EQ(draft.getModel().architecture, "dflash");
     EXPECT_THROW(PlanningModelMetadata::fromLoader(main), std::invalid_argument);
@@ -338,8 +626,8 @@ TEST(DeepSeekV4DSparkSourceBinding, KeepsDuplicateBlockNamesAndActivePayloadInSe
     ASSERT_TRUE(draft.getMmapRegion(separate));
     EXPECT_EQ(draft.getMmapRegion(separate)->path(), pair.sidecar());
     EXPECT_EQ(main.artifactPaths(), (std::vector{pair.target(), pair.sidecar()}));
-    ASSERT_TRUE(main.dsparkArtifactIdentity());
-    EXPECT_EQ(main.dsparkArtifactIdentity()->size(), 64u);
+    ASSERT_TRUE(main.drafterArtifactIdentity());
+    EXPECT_EQ(main.drafterArtifactIdentity()->size(), 64u);
     EXPECT_NO_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Active));
     EXPECT_THROW(main.bindSharedPredictor(requested, SharedPredictorMaterialization::Active), std::logic_error);
     EXPECT_THROW(main.loadModel(pair.target()), std::logic_error);
@@ -356,19 +644,19 @@ TEST(DeepSeekV4DSparkSourceBinding, FailedPairDoesNotPublishAndInactiveHasNoPayl
     const auto targetPlanning = PlanningModelMetadata::fromLoader(main).serialize();
     const SharedPredictorGGUFSource foreign(bad.sidecar());
     EXPECT_THROW(main.bindSharedPredictor(foreign, SharedPredictorMaterialization::Inactive), std::invalid_argument);
-    EXPECT_EQ(main.dsparkManifest(), nullptr);
-    EXPECT_FALSE(main.dsparkArtifactIdentity());
+    EXPECT_EQ(main.drafterManifest(), nullptr);
+    EXPECT_FALSE(main.drafterArtifactIdentity());
     EXPECT_EQ(main.artifactPaths(), std::vector{good.target()});
     const SharedPredictorGGUFSource requested(good.sidecar());
     main.bindSharedPredictor(requested, SharedPredictorMaterialization::Inactive);
-    ASSERT_NE(main.dsparkManifest(), nullptr);
+    ASSERT_NE(main.drafterManifest(), nullptr);
     EXPECT_EQ(main.ggufPredictorDirectory(), nullptr);
     EXPECT_EQ(main.predictorManifest(), nullptr);
     EXPECT_EQ(PlanningModelMetadata::fromLoader(main).serialize(), targetPlanning);
-    ASSERT_TRUE(main.dsparkArtifactIdentity());
+    ASSERT_TRUE(main.drafterArtifactIdentity());
     EXPECT_NO_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Inactive));
     EXPECT_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Active), std::invalid_argument);
-    EXPECT_THROW(main.requireActiveDSparkSource(), std::logic_error);
+    EXPECT_THROW(main.requireActiveDrafterSource(), std::logic_error);
 }
 
 TEST(DeepSeekV4DSparkSourceBinding, PairedPlanningWireAuthenticatesSourceWithoutChangingTargetEstimate)
@@ -377,27 +665,27 @@ TEST(DeepSeekV4DSparkSourceBinding, PairedPlanningWireAuthenticatesSourceWithout
     ModelLoader main, foreign;
     ASSERT_TRUE(main.loadModel(original.target()));
     const auto unpaired = PlanningModelMetadata::fromLoader(main);
-    EXPECT_THROW((void)PlanningModelMetadata::fromDSparkTarget(main), std::invalid_argument);
+    EXPECT_THROW((void)PlanningModelMetadata::fromPairedTarget(main), std::invalid_argument);
     ASSERT_TRUE(foreign.loadModel(other.target()));
     main.bindSharedPredictor(SharedPredictorGGUFSource(original.sidecar()), SharedPredictorMaterialization::Active);
     foreign.bindSharedPredictor(SharedPredictorGGUFSource(other.sidecar()), SharedPredictorMaterialization::Active);
-    const auto paired = PlanningModelMetadata::fromDSparkTarget(main);
-    ASSERT_TRUE(paired.dsparkPair());
+    const auto paired = PlanningModelMetadata::fromPairedTarget(main);
+    ASSERT_TRUE(paired.drafterPair());
     EXPECT_EQ(paired.memoryProfile().serialize(), unpaired.memoryProfile().serialize());
     EXPECT_EQ(paired.mainLayerCount(), unpaired.mainLayerCount());
     const auto wire = paired.serialize();
     const auto decoded = PlanningModelMetadata::deserialize(wire);
-    ASSERT_TRUE(decoded.dsparkPair());
+    ASSERT_TRUE(decoded.drafterPair());
     EXPECT_EQ(decoded.serialize(), wire);
-    EXPECT_EQ(decoded.dsparkPair(), paired.dsparkPair());
-    EXPECT_NO_THROW(decoded.requireOriginalDSparkPair(main));
-    EXPECT_THROW(decoded.requireOriginalDSparkPair(foreign), std::invalid_argument);
-    EXPECT_THROW(unpaired.requireOriginalDSparkPair(main), std::invalid_argument);
+    EXPECT_EQ(decoded.drafterPair(), paired.drafterPair());
+    EXPECT_NO_THROW(decoded.requireOriginalDrafterPair(main));
+    EXPECT_THROW(decoded.requireOriginalDrafterPair(foreign), std::invalid_argument);
+    EXPECT_THROW(unpaired.requireOriginalDrafterPair(main), std::invalid_argument);
     auto malformed = wire;
-    malformed[24] = '_'; // First digest byte in the paired descriptor, independent from the target profile.
+    malformed[8 + 7 * 4] = '_'; // First digest byte in the paired descriptor, independent from the target profile.
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
     malformed = wire;
-    std::fill_n(malformed.begin() + 8, 4, 0); // Missing draft stages.
+    std::fill_n(malformed.begin() + 16, 4, 0); // Missing draft stages.
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(std::span(wire).first(48)), std::runtime_error);
 }
@@ -440,64 +728,110 @@ OrchestrationConfig dsparkPlanningConfig(const std::string &device, const PairFi
     return OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
 }
 
-/**
- * @test DSpark is implemented but admitted on no backend: a DeepSeek-V4
- * target with an authenticated `--mtp-model` pair is rejected by public rank
- * planning with the capability record's precise message, on an explicit CPU
- * and an explicit CUDA continuation, with active and disabled (`--no-mtp`)
- * speculation, before any weight or arena quote. The target alone still
- * plans, so a default run never reaches DSpark.
- */
-TEST(DeepSeekV4DSparkPlanning, PublicPairIsRejectedOnEveryBackend)
+/** @return Production CLI parse of one target without `--mtp-model`. */
+OrchestrationConfig embeddedPlanningConfig(const std::string &model, const std::string &device, std::vector<std::string> extra = {})
 {
-    const PairFiles pair;
-    ModelLoader main;
-    main.setUseMmap(true);
-    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
-    ASSERT_TRUE(main.loadModel(pair.target()));
-    const auto targetOnly = PlanningModelMetadata::fromLoader(main);
-    main.bindSharedPredictor(SharedPredictorGGUFSource(pair.sidecar()), SharedPredictorMaterialization::Active);
-    const auto paired = PlanningModelMetadata::fromDSparkTarget(main);
-    ASSERT_TRUE(paired.dsparkPair());
-    ASSERT_FALSE(modelCapabilitiesOf(kDeepSeekV4Architecture).dspark.any());
-    const std::string expected(modelCapabilitiesOf(kDeepSeekV4Architecture).dspark_message);
-    ASSERT_FALSE(expected.empty());
-    const auto cluster = dsparkPlanningInventory(2);
-    ExecutionPlanBuilder builder;
-    for (const auto &device : {std::string("cpu:0"), std::string("cuda:1")})
-        for (const auto &extra : {std::vector<std::string>{}, std::vector<std::string>{"--no-mtp"},
-                                  std::vector<std::string>{"--mtp-sidecar-dense-policy", "replicated-per-participant"}})
-        {
-            SCOPED_TRACE(device + (extra.empty() ? "" : " " + extra.front()));
-            try
-            {
-                (void)ResolvedRankOrchestration::resolve(dsparkPlanningConfig(device, pair, extra), paired, cluster, builder, 0);
-                ADD_FAILURE() << "a DeepSeek-V4 --mtp-model pair was admitted";
-            }
-            catch (const std::invalid_argument &error)
-            {
-                EXPECT_EQ(std::string(error.what()), expected);
-            }
-        }
-    std::vector<std::string> arguments{"llaminar2", "--model", pair.target(), "--device", "cpu:0", "--no-mtp",
-        "--context-length", "256", "--moe-residency-maintenance", "off"};
+    std::vector<std::string> arguments{"llaminar2", "--model", model, "--device", device, "--context-length", "256"};
+    arguments.insert(arguments.end(), extra.begin(), extra.end());
     std::vector<char *> argv;
     for (auto &argument : arguments) argv.push_back(argument.data());
-    const auto plain = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
-    const auto resolved = ResolvedRankOrchestration::resolve(plain, targetOnly, cluster, builder, 0);
-    EXPECT_FALSE(resolved.rankPlan().dspark_block);
+    return OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner)
+/**
+ * @test One resolution decides speculation from the descriptor and the authored intent.
+ * An embedded drafter is used without a flag where its method is admitted, runs
+ * nowhere else unless demanded, and a demanded or external one is a hard error there.
+ */
+TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
+{
+    using deepseek4::SpeculativeDepthPolicy;
+    const PairFiles pair;
+    const auto cluster = dsparkPlanningInventory(2);
+    ExecutionPlanBuilder builder;
+    const auto capabilities = modelCapabilitiesOf(kDeepSeekV4Architecture);
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+        for (const auto &device : {std::string("cpu:0"), std::string("cuda:1")})
+        {
+            SCOPED_TRACE(std::string(drafterMethodName(method)) + " on " + device);
+            const auto path = pair.pack(method);
+            const auto metadata = readPlanningModelMetadata(path, std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
+            const auto resolve = [&](std::vector<std::string> extra) {
+                return ResolvedRankOrchestration::resolve(embeddedPlanningConfig(path, device, std::move(extra)), metadata, cluster, builder, 0);
+            };
+            const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
+            const bool admitted = backends.admits(device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA);
+            const auto automatic = resolve({}).rankPlan().speculation;
+            EXPECT_EQ(static_cast<bool>(automatic), admitted);
+            EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
+            EXPECT_THROW((void)resolve({"--no-mtp", "--mtp-graph-capacity-draft-tokens", "2"}), std::invalid_argument);
+            if (!admitted)
+            {
+                EXPECT_THROW((void)resolve({"--mtp"}), std::invalid_argument);
+                continue;
+            }
+            EXPECT_EQ(automatic->method(), method);
+            EXPECT_EQ(automatic->origin(), DrafterOrigin::Embedded);
+            EXPECT_EQ(automatic->depthPolicy(), SpeculativeDepthPolicy::ConfidenceCost);
+            EXPECT_EQ(automatic->contextLimit(), 256);
+            const auto fixed = resolve({"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2",
+                "--mtp-graph-capacity-draft-tokens", "3"}).rankPlan().speculation;
+            ASSERT_TRUE(fixed);
+            EXPECT_EQ(fixed->depthPolicy(), SpeculativeDepthPolicy::Fixed);
+            EXPECT_EQ(fixed->comparisons(), 2);
+            EXPECT_EQ(fixed->retainedRows(), 4);
+            // The window of this fixture holds four rows, so four proposals plus the anchor cannot be retained.
+            EXPECT_THROW((void)resolve({"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "4"}), std::invalid_argument);
+            EXPECT_THROW((void)resolve({"--mtp", "--batch-size", "2"}), std::invalid_argument);
+        }
+}
+
+/** @test An external drafter is always a requirement, and `--no-mtp` still wins over it. */
+TEST(DeepSeekV4SpeculationPlanning, ExternalDrafterIsRequiredUnlessDisabled)
+{
+    const PairFiles pair;
+    const auto metadata = readPlanningModelMetadata(pair.target(), SharedPredictorGGUFSource(pair.sidecar()),
+        PlanningPairPublication::IncludeDrafterCapability);
+    ASSERT_TRUE(metadata.drafterPair());
+    EXPECT_EQ(metadata.drafterPair()->origin, DrafterOrigin::External);
+    const auto cluster = dsparkPlanningInventory(2);
+    ExecutionPlanBuilder builder;
+    const auto support = modelCapabilitiesOf(kDeepSeekV4Architecture).dspark;
+    for (const auto &[device, admitted] : {std::pair{std::string("cpu:0"), support.cpu}, {std::string("cuda:1"), support.cuda}})
+    {
+        SCOPED_TRACE(device);
+        const auto resolve = [&](std::vector<std::string> extra) {
+            return ResolvedRankOrchestration::resolve(dsparkPlanningConfig(device, pair, std::move(extra)), metadata, cluster, builder, 0);
+        };
+        EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
+        if (!admitted) EXPECT_THROW((void)resolve({}), std::invalid_argument);
+        else
+        {
+            const auto plan = resolve({}).rankPlan().speculation;
+            ASSERT_TRUE(plan);
+            EXPECT_EQ(plan->origin(), DrafterOrigin::External);
+            EXPECT_EQ(plan->comparisons(), 3);
+        }
+    }
+    // A target without any drafter keeps running, and names the missing artifact when speculation is demanded.
+    const auto plain = readPlanningModelMetadata(pair.target(), std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
+    EXPECT_FALSE(plain.drafterPair());
+    const auto ordinary = ResolvedRankOrchestration::resolve(embeddedPlanningConfig(pair.target(), "cpu:0"), plain, cluster, builder, 0);
+    EXPECT_FALSE(ordinary.rankPlan().speculation);
+    EXPECT_THROW((void)ResolvedRankOrchestration::resolve(embeddedPlanningConfig(pair.target(), "cpu:0", {"--mtp"}),
+        plain, cluster, builder, 0), std::invalid_argument);
+}
+
+TEST(DeepSeekV4DrafterWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner)
 {
     using namespace deepseek4;
     auto target = deepSeekV4MetadataFixture();
     auto draft = draftDirectory(target);
-    const DeepSeekV4DSparkManifest manifest(target, draft);
+    const DeepSeekV4DrafterManifest manifest(target, draft);
     const ModelContextId id{387};
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0)})
     {
-        const auto plan = makeDSparkWeightPlan(manifest, id, device);
+        const auto plan = makeDrafterWeightPlan(manifest, id, device);
         EXPECT_EQ(plan.physicalMemoryOwner(), PhysicalMemoryOwner::AdditionalModelWeights);
         EXPECT_EQ(plan.strategy().model_id, id);
         EXPECT_EQ(plan.strategy().devices, (std::vector<DeviceId>{device}));
@@ -509,8 +843,8 @@ TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner
             EXPECT_TRUE(seen.insert(req.source_name).second);
             EXPECT_EQ(req.canonical_name, req.source_name);
             EXPECT_NE(draft.findTensor(req.source_name), nullptr);
-            EXPECT_NE(req.source_name, manifest.global(DSparkGlobalWeight::TargetEmbedding).tensor.name);
-            EXPECT_NE(req.source_name, manifest.global(DSparkGlobalWeight::TargetOutput).tensor.name);
+            EXPECT_NE(req.source_name, manifest.global(DrafterGlobalWeight::TargetEmbedding).tensor.name);
+            EXPECT_NE(req.source_name, manifest.global(DrafterGlobalWeight::TargetOutput).tensor.name);
             EXPECT_TRUE(req.bypass_tensor_parallel);
             EXPECT_EQ(req.target_device, device);
             if (isRoutedExpertRole(req.role))
@@ -534,11 +868,11 @@ TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner
         }
         EXPECT_EQ(experts, 3 * manifest.stages());
     }
-    EXPECT_THROW((void)makeDSparkWeightPlan(manifest, ModelContextId{0}, DeviceId::cpu()), std::invalid_argument);
-    EXPECT_THROW((void)makeDSparkWeightPlan(manifest, id, DeviceId::rocm(0)), std::invalid_argument);
+    EXPECT_THROW((void)makeDrafterWeightPlan(manifest, ModelContextId{0}, DeviceId::cpu()), std::invalid_argument);
+    EXPECT_THROW((void)makeDrafterWeightPlan(manifest, id, DeviceId::rocm(0)), std::invalid_argument);
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLocalStagingPhase)
+TEST(DeepSeekV4DrafterWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLocalStagingPhase)
 {
     using namespace deepseek4;
     const PairFiles pair;
@@ -550,7 +884,7 @@ TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLoc
     ASSERT_TRUE(inactive.loadModel(pair.target()));
     const SharedPredictorGGUFSource source(pair.sidecar());
     inactive.bindSharedPredictor(source, SharedPredictorMaterialization::Inactive);
-    EXPECT_THROW((void)DSparkPairedWeightRequirements::declare(inactive, DeviceId::cpu()), std::logic_error);
+    EXPECT_THROW((void)DrafterPairedWeightRequirements::declare(inactive, DeviceId::cpu()), std::logic_error);
     main.bindSharedPredictor(source, SharedPredictorMaterialization::Active);
 
     constexpr size_t capacity = 1u << 28;
@@ -569,7 +903,7 @@ TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLoc
         const auto allocator = PhysicalMemoryAllocatorIdentity{execution.world_rank, execution.device};
         const auto hostId = PhysicalMemoryAllocatorIdentity{host.world_rank, host.device};
         const auto otherId = PhysicalMemoryAllocatorIdentity{other.world_rank, other.device};
-        const auto paired = DSparkPairedWeightRequirements::declare(main, execution.device);
+        const auto paired = DrafterPairedWeightRequirements::declare(main, execution.device);
         EXPECT_EQ(paired.weightPlan().strategy().devices, (std::vector<DeviceId>{execution.device}));
         EXPECT_EQ(paired.weightPlan().size(), paired.draftLoader().tensorCount());
         EXPECT_GT(paired.retainedBytes(), 0u);
@@ -597,7 +931,7 @@ TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLoc
     }
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWritesOnlyLiveSlots)
+TEST(DeepSeekV4DrafterWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWritesOnlyLiveSlots)
 {
     using namespace deepseek4;
     const PairFiles pair(false, PairFiles::Content::ContextProjection);
@@ -608,7 +942,7 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     auto model = ModelContext::create(pair.target(), config);
     ASSERT_TRUE(model);
     const auto device = DeviceId::cpu();
-    const auto quote = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
+    const auto quote = DrafterPairedWeightRequirements::declare(model->concreteLoader(), device);
     constexpr size_t capacity = 1u << 28;
     const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
         .total_bytes = capacity, .admission_available_bytes = capacity};
@@ -633,7 +967,7 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     const auto ordinary = model->concreteWeightManager();
     ASSERT_NE(ordinary, nullptr);
     ordinary->installPhysicalMemoryAuthority(memory);
-    EXPECT_THROW((void)DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory), std::logic_error);
+    EXPECT_THROW((void)DeepSeekV4PreparedDrafter::materializeCPU(model, quote, device, memory), std::logic_error);
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
 
     const ModelContextId targetId{356};
@@ -647,21 +981,21 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     const auto targetRemaining = memory->remainingAdmittedNewAllocationBytes(device, primary);
     EXPECT_LT(targetRemaining, 4096u);
     {
-        auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
-            DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory));
+        auto sidecar = std::make_shared<const DeepSeekV4PreparedDrafter>(
+            DeepSeekV4PreparedDrafter::materializeCPU(model, quote, device, memory));
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), 0u);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, staging), joined.find(allocator)->bytes(staging));
-        const auto &fc = sidecar->global(DSparkGlobalWeight::MainProjection);
+        const auto &fc = sidecar->global(DrafterGlobalWeight::MainProjection);
         ASSERT_TRUE(fc.prepared);
         EXPECT_EQ(fc.identity.model_id, quote.weightPlan().strategy().model_id);
         EXPECT_NE(fc.identity.model_id, targetId);
-        auto &gemm = sidecar->globalGemm(DSparkGlobalWeight::MainProjection);
-        EXPECT_EQ(&sidecar->globalGemm(DSparkGlobalWeight::MainProjection), &gemm);
-        EXPECT_EQ(sidecar->stage(0, DSparkStageWeight::KV).identity.canonical_name, "blk.0.attn_kv.weight");
-        EXPECT_THROW(sidecar->stage(quote.manifest().stages(), DSparkStageWeight::KV), std::out_of_range);
-        EXPECT_THROW(sidecar->global(DSparkGlobalWeight::TargetEmbedding), std::invalid_argument);
-        EXPECT_THROW(sidecar->globalGemm(DSparkGlobalWeight::MainNorm), std::invalid_argument);
+        auto &gemm = sidecar->globalGemm(DrafterGlobalWeight::MainProjection);
+        EXPECT_EQ(&sidecar->globalGemm(DrafterGlobalWeight::MainProjection), &gemm);
+        EXPECT_EQ(sidecar->stage(0, DrafterStageWeight::KV).identity.canonical_name, "blk.0.attn_kv.weight");
+        EXPECT_THROW(sidecar->stage(quote.manifest().stages(), DrafterStageWeight::KV), std::out_of_range);
+        EXPECT_THROW(sidecar->global(DrafterGlobalWeight::TargetEmbedding), std::invalid_argument);
+        EXPECT_THROW(sidecar->globalGemm(DrafterGlobalWeight::MainNorm), std::invalid_argument);
 
         initCPUBackend(-1);
         MPIContext mpi(0, 1);
@@ -730,7 +1064,7 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealizedMarkovPredecessor)
+TEST(DeepSeekV4DrafterWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealizedMarkovPredecessor)
 {
     using namespace deepseek4;
     using B = BufferId;
@@ -742,7 +1076,7 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     auto model = ModelContext::create(pair.target(), config);
     ASSERT_TRUE(model);
     const auto device = DeviceId::cpu();
-    const auto quote = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
+    const auto quote = DrafterPairedWeightRequirements::declare(model->concreteLoader(), device);
     const auto &m = quote.manifest();
     const auto layout = m.contextLayout();
     const auto attention = makeDSparkCPUDraftAttentionWorkspace(m, device);
@@ -774,7 +1108,7 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     ordinary->installPhysicalMemoryAuthority(memory);
     const ModelContextId targetId{356};
     WeightPlan target({.mode = WeightInferenceMode::SingleDevice, .model_id = targetId, .devices = {device}}, primary);
-    using G = DSparkGlobalWeight;
+    using G = DrafterGlobalWeight;
     for (const auto role : {G::TargetEmbedding, G::TargetOutput})
     {
         const auto &name = m.global(role).tensor.name;
@@ -787,8 +1121,8 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     ordinary->setPreparedWeightStore(std::make_shared<PreparedWeightStore>(targetId));
     const auto targetWeights = ordinary->materialize(target);
     ASSERT_TRUE(ordinary->prepareWeightsForDevice(targetWeights, device, false));
-    auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
-        DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory));
+    auto sidecar = std::make_shared<const DeepSeekV4PreparedDrafter>(
+        DeepSeekV4PreparedDrafter::materializeCPU(model, quote, device, memory));
 
     initCPUBackend(-1);
     MPIContext mpi(0, 1);
@@ -947,13 +1281,13 @@ protected:
 };
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, CPUExactTargetStorageRejectsMissingWrongAndAliasedRoots)
+TEST(DeepSeekV4DrafterWeightPlan, CPUExactTargetStorageRejectsMissingWrongAndAliasedRoots)
 {
     using namespace deepseek4;
     using B = BufferId;
     auto model = deepSeekV4MetadataFixture();
     const auto draft = draftDirectory(model);
-    const DeepSeekV4DSparkManifest manifest(model, draft);
+    const DeepSeekV4DrafterManifest manifest(model, draft);
     const DeepSeekV4Config target(model);
     const auto device = DeviceId::cpu();
     constexpr int width = 3, contextLimit = 256;
@@ -1012,12 +1346,12 @@ TEST(DeepSeekV4DSparkWeightPlan, CPUExactTargetStorageRejectsMissingWrongAndAlia
     }
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, CPUCanonicalStorageBindsItsExactPMAAndRetiresTypedControls)
+TEST(DeepSeekV4DrafterWeightPlan, CPUCanonicalStorageBindsItsExactPMAAndRetiresTypedControls)
 {
     using namespace deepseek4;
     auto model = deepSeekV4MetadataFixture();
     const auto draft = draftDirectory(model);
-    const DeepSeekV4DSparkManifest manifest(model, draft);
+    const DeepSeekV4DrafterManifest manifest(model, draft);
     const DeepSeekV4Config target(model);
     const auto device = DeviceId::cpu();
     constexpr int context = 256, qSupport = 2, pSupport = 4;
@@ -1078,13 +1412,13 @@ TEST(DeepSeekV4DSparkWeightPlan, CPUCanonicalStorageBindsItsExactPMAAndRetiresTy
     }
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuffix)
+TEST(DeepSeekV4DrafterWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuffix)
 {
     using namespace deepseek4;
     using B = BufferId;
     auto target = deepSeekV4MetadataFixture();
     const auto draft = draftDirectory(target);
-    const DeepSeekV4DSparkManifest m(target, draft);
+    const DeepSeekV4DrafterManifest m(target, draft);
     const auto device = DeviceId::cpu();
     const int rows = m.window() + 3, hc = 4, hidden = m.hidden();
     const auto root = [&](B id, int n, int width) -> GraphArenaStorageEntry {

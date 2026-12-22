@@ -22,8 +22,8 @@ class IKVCache;
 
 namespace llaminar2::deepseek4
 {
-class DeepSeekV4DSparkManifest;
-class DeepSeekV4DSparkPreparedSidecar;
+class DeepSeekV4DrafterManifest;
+class DeepSeekV4PreparedDrafter;
 
 /** @brief Cold declarations and immutable recording for the original draft block bootstrap. */
 class DSparkCUDADraftIngress final
@@ -36,7 +36,7 @@ public:
      * @return Position, token ID, gathered vector and HC trunk roots in declaration order.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 4> declareOutputs(
-        const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
     /**
      * @brief Authenticate the original target embedding and borrow canonical request controls.
@@ -47,7 +47,7 @@ public:
      * @return One capture-only stage, ordered by the parent after frontier and anchor publication.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache);
 };
 } // namespace llaminar2::deepseek4

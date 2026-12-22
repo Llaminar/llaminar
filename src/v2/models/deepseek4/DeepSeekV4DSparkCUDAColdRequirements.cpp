@@ -16,12 +16,14 @@
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "kernels/common/SamplingMath.h"
+#include "execution/mtp/MTPGraphOwnerPlan.h"
 #include "loaders/ModelLoader.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
 
 #include <algorithm>
 #include <array>
+#include <tuple>
 
 namespace llaminar2
 {
@@ -29,13 +31,13 @@ namespace deepseek4
 {
 std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
-    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact)
+    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth)
 {
-    target.requireOriginalDSparkPair(loader);
+    target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
     if (participant.world_rank < 0 || !participant.device.is_cuda() || target.mainLayerCount() != model.layers())
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires the original whole CUDA continuation and MPI rank");
-    const auto &manifest = *loader.dsparkManifest();
+    const auto &manifest = *loader.drafterManifest();
     if (contextLimit <= 0 || contextLimit > manifest.contextLimit() || targetRows <= 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA context or retained width exceeds the authenticated pair");
 
@@ -77,6 +79,16 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     activations.push_back({BufferId::MTP_VERIFIER_STOP_TOKENS, {.name = "dspark_stop_tokens", .role = BufferRole::INPUT,
         .shape = {1u, static_cast<std::size_t>(sampling_math::kSpeculativeBatchMaxStopTokens)}, .tensor_type = control,
         .device = participant.device}});
+    // Sampled requests build one compact target law per verified row. The ordinary
+    // runner registers the same roots for fewer rows and skips those declared here.
+    const auto lawRows = static_cast<std::size_t>(std::max(targetRows, MTPGraphOwnerPlan::kMinimumStochasticTargetRows));
+    constexpr std::size_t support = sampling_math::kMaxTopK, partialsPerRow = 128u * 64u;
+    for (const auto &[id, rows, columns, type] : {std::tuple{BufferId::STOCHASTIC_TARGET_TOKEN_IDS, lawRows, support, control},
+             std::tuple{BufferId::STOCHASTIC_TARGET_PROBS, lawRows, support, BufferTensorType::FP32},
+             std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS, std::size_t{1}, lawRows * partialsPerRow, control},
+             std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_VALS, std::size_t{1}, lawRows * partialsPerRow, BufferTensorType::FP32}})
+        activations.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH, .shape = {rows, columns},
+            .tensor_type = type, .device = participant.device}});
     // Selector words, native predicates and the depth schedule share one typed root.
     const DSparkCUDAControlLayout selector(targetRows, kDSparkCUDADepthBandCapacity);
     activations.push_back({BufferId::DSPARK_CUDA_CONTROL, {.name = "dspark_cuda_control", .role = BufferRole::INOUT,
@@ -100,18 +112,19 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     if (!workspace.valid())
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA workspace family: " + workspace.error);
 
-    auto weights = DSparkPairedWeightRequirements::declare(loader, participant.device);
+    auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
-        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit));
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth));
 }
 
 DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
-    PhysicalMemoryAllocatorIdentity participant, DSparkPairedWeightRequirements weights,
+    PhysicalMemoryAllocatorIdentity participant, DrafterPairedWeightRequirements weights,
     std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
-    llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier, int contextLimit)
+    llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier, int contextLimit,
+    DSparkVerificationDepthMode depth)
     : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
       activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier)),
-      context_limit_(contextLimit)
+      context_limit_(contextLimit), depth_(depth)
 {}
 
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,

@@ -1,0 +1,96 @@
+# DeepSeek-V4 speculative decoding
+
+Two drafters exist for DeepSeek-V4. They are separate methods, and neither is ever read as the other.
+
+| | DSpark | Learned NextN |
+|---|---|---|
+| Checkpoint | Vision-Exp, `mtp.0`–`mtp.2` (`dspark_*` config keys) | V4-Flash, `mtp.0` with `e_proj` and `h_proj` |
+| Input from the target | Mean residual streams after layers 40, 41 and 42 | Full residual streams after the last layer |
+| One transaction | One forward proposes the whole block | One forward per proposal, each fed by the one before |
+| Confidence for the adaptive depth | Learned head | Log-odds of the drafter's own top token |
+| Shared with the target | Token embedding and output head | Token embedding and output head |
+
+The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a drafter once, as below.
+
+## Placement support
+
+`src/v2/models/ModelCapabilities.h` holds one record per method (`dspark`, `nextn`).
+
+| Placement | DSpark | NextN |
+|---|---|---|
+| One CPU participant | Admitted | Admitted |
+| One CUDA participant | Implemented, not admitted: no run on a GPU since the changes described here | Not implemented |
+| CUDA tensor parallelism, ExpertOverlay (including 2 CUDA + 2 CPU) | Not implemented | Not implemented |
+| ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
+
+An embedded drafter is used automatically where its method is admitted. Elsewhere the target runs without it and
+one warning says why. `--mtp`, `--mtp-model FILE` or an enabled configuration makes the same reason a startup
+error. `--no-mtp` turns speculation off and loads no drafter weight.
+
+## Export
+
+```bash
+# Standalone drafter, used with --mtp-model
+python3 scripts/deepseek4/export_drafter_gguf.py --source HF_DIR --target TARGET-00001-of-N.gguf --external drafter.gguf
+# Target with the drafter packed inside
+python3 scripts/deepseek4/export_drafter_gguf.py --source HF_DIR --target TARGET-00001-of-N.gguf --embed OUT_DIR
+```
+
+A packed drafter is a second GGUF directory in the same file: every key and tensor name carries the prefix
+`drafter.`, and the target's own directory does not change. An external file replaces an embedded drafter as a
+whole; the two are never mixed. Both carry a manifest with the method, the borrowed target tensors, the source
+revision and a digest of sampled embedding and head rows. The exporter and the loader compare that digest with the
+target, so a drafter from another checkpoint with equal shapes is rejected.
+
+Weights keep their exact values by default (FP4 experts as MXFP4, FP8 matrices as BF16). `--dense q8_0` quantizes
+the FP8 matrices; the CUDA DSpark context projections require it.
+
+## Transaction
+
+1. The drafter proposes up to K tokens from committed state only. Proposal keys live in separate storage.
+2. The target evaluates the anchor and the proposals in one grouped forward of K + 1 rows. Its new cache records
+   stay pending.
+3. Each row is accepted, corrected or sampled under the request's law. Draws are keyed by position and purpose, never
+   by how many were made before.
+4. The accepted rows are published to the target banks and the drafter context, and only then does the frontier
+   move. The rejected suffix is never written.
+
+There is no serial verifier replay. A correction or bonus becomes the next anchor and is emitted once.
+
+The adaptive depth (`--mtp-depth-policy dynamic`, the default) takes the K with the most expected progress per cost.
+It stops at the first proposal that does not improve the ratio. A search over the whole block would let a proposal's
+value decide whether it is tested, which changes the sampled distribution. Costs are a fixed table in
+`DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. **The CPU
+table is provisional.**
+
+A streamed response is published in windows of 16 tokens, and the end of a window can shorten a transaction. With
+sampling and adaptive depth, the same seed can therefore give different text with and without `stream`. Both follow the
+same distribution. Greedy output and fixed depth were identical in every check.
+
+NextN pairs the residual at position p with the token at p + 1. The last committed residual is therefore carried
+until its token is known, and prefix-cache endpoints store it with the context ring.
+
+Sampling on the CPU supports the ordinary sampler's complete law, including penalties. The CUDA program supports
+greedy and top-k (up to 256) with top-p, without penalties.
+
+## Tiny fixtures
+
+The byte-equivalence tests use generated checkpoints: one target, both drafters, and one recorded prompt. The
+drafters are authored to follow the target's greedy continuation with one wrong link, which gives fully accepted,
+partly accepted and corrected transactions.
+
+```bash
+CHAIN=79673,50639,92025,3925,126411,69187,71533,5,20076,75969,24143,125501,35602,2758,34445,84742,111995,68127
+python3 scripts/deepseek4/make_tiny_checkpoint.py --dspark --dspark-markov-chain $CHAIN --ref REF --out hf-dspark --seed 1234
+python3 scripts/deepseek4/make_tiny_checkpoint.py --nextn --nextn-chain $CHAIN --ref REF --out hf-nextn --seed 1234
+for m in dspark nextn; do
+  python3 scripts/deepseek4/export_drafter_gguf.py --source hf-$m --target target.gguf --external $m.gguf
+done
+```
+
+Configure with `-DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR`. The tests check every file by SHA-256.
+`python/reference/deepseek4_nextn.py` is the independent PyTorch reference of the NextN method.
+
+## Evidence
+
+RESULTS_PENDING

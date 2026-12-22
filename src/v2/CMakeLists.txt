@@ -2196,6 +2196,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/HttpProcessStats.cpp
     app/modes/HttpPrefixCacheStats.cpp
     app/modes/CompletionMode.cpp
+    loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp
@@ -2309,9 +2310,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
-    models/deepseek4/DeepSeekV4DSparkManifest.cpp
-    models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
-    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
+    models/deepseek4/DeepSeekV4DrafterManifest.cpp
+    models/deepseek4/DeepSeekV4DrafterWeightPlan.cpp
+    models/deepseek4/DeepSeekV4PreparedDrafter.cpp
     models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
@@ -2333,6 +2334,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
     models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
+    models/deepseek4/DeepSeekV4NextNCPUGraph.cpp
     models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp

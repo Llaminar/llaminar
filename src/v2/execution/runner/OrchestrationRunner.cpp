@@ -53,7 +53,7 @@
 
 
 #include "OrchestrationRunnerInternal.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
@@ -1748,7 +1748,7 @@ namespace llaminar2
         {
             planning_model_metadata_.emplace(exchangePlanningModelMetadata(mpi_ctx_, [&] {
                 return readPlanningModelMetadata(config_.model_path, config_.shared_predictor,
-                    PlanningPairPublication::IncludeDSparkCapability);
+                    PlanningPairPublication::IncludeDrafterCapability);
             }));
         }
         catch (const std::exception &error)
@@ -2036,7 +2036,7 @@ namespace llaminar2
         weight_config.weight_precision = WeightPrecision::NATIVE;
         weight_config.use_mmap = config_.use_mmap;
         weight_config.shared_predictor = config_.shared_predictor;
-        weight_config.predictor_materialization = plan_.dspark_block || retainsMTPGraphCapacity(config_.mtp)
+        weight_config.predictor_materialization = plan_.speculation || retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
         weight_config.predictor_repack_q4_0 =
             retainsMTPGraphCapacity(config_.mtp) &&
@@ -2987,7 +2987,7 @@ namespace llaminar2
             .local_runtime_device_policy = true,
         });
 
-        if (const auto &block = plan_.dspark_block)
+        if (const auto &block = plan_.speculation)
         {
             if (device_configs.size() != 1 || imported_model_context_reuse_authority_ || dspark_cpu_requirements_ ||
                 dspark_cuda_requirements_ || snapshot_capture_setup_.enabled())
@@ -3009,7 +3009,9 @@ namespace llaminar2
                 dspark_cuda_requirements_ = deepseek4::DeepSeekV4DSparkCUDAColdRequirements::declare(model_ctx_->concreteLoader(),
                     metadata, original, block->contextLimit(), block->retainedRows(),
                     {.proposalSupport = std::min(5, profile.vocab_size),
-                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
+                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)},
+                    block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost
+                        ? deepseek4::DSparkVerificationDepthMode::ConfidenceCost : deepseek4::DSparkVerificationDepthMode::Fixed);
                 input.source_tensor_index = metadata.tensorIndex();
                 input.dspark_cuda = dspark_cuda_requirements_;
             }
@@ -3977,7 +3979,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
-        if (plan_.dspark_block && !dspark_cpu_requirements_ && !dspark_cuda_requirements_)
+        if (plan_.speculation && !dspark_cpu_requirements_ && !dspark_cuda_requirements_)
             return setError("DeepSeek-V4 DSpark requires its original admitted cold pair");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();

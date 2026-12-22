@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4DrafterManifest.h"
 #include "execution/compute_stages/StageValueBindings.h"
 
 namespace llaminar2 { class ComputeGraph; }
@@ -31,6 +31,6 @@ enum class DSparkCPUCaptureRows { FixedRows, CommittedSuffix };
  * @return New layer terminal, or unchanged terminal if the layer is not selected.
  */
 [[nodiscard]] std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
     FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count = std::nullopt);
 } // namespace llaminar2::deepseek4

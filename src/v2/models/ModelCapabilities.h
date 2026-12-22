@@ -71,7 +71,7 @@ enum class ModelChatTemplateSource : std::uint8_t
 enum class ModelPredictorPairing : std::uint8_t
 {
     LearnedSidecar, ///< Learned MTP layers resolved through the target's sidecar manifest.
-    DSparkBlock,    ///< DSpark block drafter: own file, own context; validated as a pair.
+    TargetOwnedDrafter, ///< DeepSeek-V4 drafter directory (DSpark or NextN), embedded or external; validated as a pair.
 };
 
 /** @brief Dense tensor-parallel contract of the main layers. */
@@ -127,10 +127,12 @@ struct ModelCapabilities
     std::string_view learned_mtp_message{};
     /** @brief How a separate predictor GGUF pairs with the target. */
     ModelPredictorPairing predictor_pairing = ModelPredictorPairing::LearnedSidecar;
-    /** @brief Continuation backends on which a DSpark block drafter is admitted (greedy). */
+    /** @brief Continuation backends on which a DSpark block drafter is admitted. */
     ModelBackendSupport dspark{false, false, false};
-    /** @brief Admission diagnostic for a predictor GGUF (`--mtp-model`) on a backend without DSpark admission. */
-    std::string_view dspark_message{};
+    /** @brief Continuation backends on which a V4 learned NextN drafter is admitted. */
+    ModelBackendSupport nextn{false, false, false};
+    /** @brief Admission diagnostic for a drafter on a backend that does not admit its method. */
+    std::string_view drafter_message{};
     /** @brief Continuation backends on which a vision projector (`--mmproj`) and image rows are supported. */
     ModelBackendSupport prompt_images{false, false, false};
     /** @brief Admission diagnostic for `--mmproj` on a continuation backend without image support. */
@@ -184,16 +186,15 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.learned_mtp = false;
-        caps.learned_mtp_message = "DeepSeek V4: learned MTP (--mtp) is not supported";
-        caps.predictor_pairing = ModelPredictorPairing::DSparkBlock;
-        // The CPU and CUDA DSpark implementations (and their component and
-        // tiny-pair replays) are retained but admitted nowhere: the official
-        // checkpoint stores the drafter under its own mtp.* namespace, so
-        // DSpark must load from the main GGUF rather than a separate
-        // `--mtp-model` file. Flip a backend once that redesign is qualified.
-        caps.dspark = {.cpu = false, .cuda = false, .rocm = false};
-        caps.dspark_message = "DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will "
-                              "load from the main GGUF (see issue #94)";
+        caps.learned_mtp_message = "DeepSeek V4: --mtp needs a drafter, and this target embeds none; pack one with "
+                                   "scripts/deepseek4/export_drafter_gguf.py or name it with --mtp-model";
+        caps.predictor_pairing = ModelPredictorPairing::TargetOwnedDrafter;
+        // The two methods are admitted separately. A backend enters one of these
+        // records only with its own proposal graph, grouped target verification
+        // and accepted-state publication qualified on that backend.
+        caps.dspark = {.cpu = true, .cuda = false, .rocm = false};
+        caps.nextn = {.cpu = true, .cuda = false, .rocm = false};
+        caps.drafter_message = "DeepSeek V4: this drafter method is not admitted on the continuation backend";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};

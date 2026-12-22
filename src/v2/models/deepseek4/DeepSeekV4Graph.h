@@ -38,7 +38,7 @@
 namespace llaminar2
 {
 class DeviceGraphOrchestrator;
-namespace deepseek4 { class DeepSeekV4DSparkManifest; class DeepSeekV4DSparkPreparedSidecar; class DSparkCPUExactTargetFamily; }
+namespace deepseek4 { class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -102,12 +102,12 @@ public:
     bool setComputeRowIndexedAllPositionLogits(bool enabled, int row_count) override { return core_.setComputeRowIndexedAllPositionLogits(enabled, row_count); }
     bool setRowIndexedAllPositionLogitRows(const std::vector<int> &selected_rows) override { return core_.setRowIndexedAllPositionLogitRows(selected_rows); }
 
-    void sealCPUTargetCapture(std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest> manifest);
-    void sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
+    void sealCPUTargetCapture(std::shared_ptr<const deepseek4::DeepSeekV4DrafterManifest> manifest);
+    void sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
     [[nodiscard]] static GraphArenaStorageEntry declareCUDAPrefillHCTape(
-        const deepseek4::DeepSeekV4DSparkManifest &manifest, DeviceId device);
-    void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
-    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
+        const deepseek4::DeepSeekV4DrafterManifest &manifest, DeviceId device);
+    void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
+    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -220,14 +220,14 @@ private:
 
     struct UnpairedDefinitionStarted {};
     struct CPUPairedDefinitionRetired {};
-    using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
+    using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DrafterManifest>;
 
     ParticipantGraphCore core_;
     MoERoutedFFNService moe_;
     std::unordered_map<int, LayerFrontiers> layer_frontiers_; ///< Construction-only typed producer handles per layer.
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
-    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_;
-    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cuda_prefill_tape_;
+    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cpu_prefill_sidecar_;
+    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_;
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
     CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
 };

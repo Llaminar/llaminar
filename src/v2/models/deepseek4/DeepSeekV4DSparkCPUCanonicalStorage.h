@@ -21,6 +21,7 @@ namespace llaminar2::deepseek4
 struct DSparkCPUTransactionWords
 {
     std::int32_t before, evaluated, accepted; ///< Stable graph inputs; none is the live runner frontier.
+    std::int32_t step; ///< Running proposal of a recurrent drafter; unused by a block drafter.
     std::uint64_t seed; ///< Original request RNG seed, constant during one request.
 };
 
@@ -71,7 +72,7 @@ public:
      * @param proposalSupport Physical compact q stride used by the authored stochastic draft law.
      * @param targetSupport Maximum admitted target sampler support; independent of q.
      */
-    DSparkCPUCanonicalStorage(const DeepSeekV4DSparkManifest &manifest, const DeepSeekV4Config &target,
+    DSparkCPUCanonicalStorage(const DeepSeekV4DrafterManifest &manifest, const DeepSeekV4Config &target,
         DeviceId device, int contextLimit, int maxRows, int proposalSupport, int targetSupport);
 
     /** @return Exact additive bytes of arena and typed controller roots, not a live reservation. */

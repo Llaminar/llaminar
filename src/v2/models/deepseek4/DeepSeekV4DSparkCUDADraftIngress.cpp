@@ -8,8 +8,8 @@
  */
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
 
-#include "DeepSeekV4DSparkManifest.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4AuxiliaryState.h"
@@ -48,11 +48,11 @@ struct TargetEmbedding
 };
 
 /** @brief Resolve representation by original tensor type, never by availability of a substitute. */
-TargetEmbedding resolveEmbedding(const DeepSeekV4DSparkManifest &m, DeviceId device,
+TargetEmbedding resolveEmbedding(const DeepSeekV4DrafterManifest &m, DeviceId device,
     const FrozenModelWeightSet &frozen, std::shared_ptr<PreparedWeightStore> store)
 {
     frozen.validateForGraph();
-    const auto &source = m.global(DSparkGlobalWeight::TargetEmbedding).tensor;
+    const auto &source = m.global(DrafterGlobalWeight::TargetEmbedding).tensor;
     const auto *binding = frozen.optionalLayerForDevice(-1, source.name, device);
     verify(store && frozen.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights &&
         frozen.strategy().model_id == store->modelId() && binding && binding->tensor && binding->tensor_owner &&
@@ -79,7 +79,7 @@ class DraftIngress final : public IComputeStage
 {
 public:
     /** @brief Pin all owners while executable definitions borrow their raw native addresses. */
-    DraftIngress(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, TargetEmbedding source,
+    DraftIngress(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, TargetEmbedding source,
         Roots roots, const IKVCache &cache)
         : IComputeStage(owner->device()), owner_(std::move(owner)), source_(std::move(source)),
           roots_(std::move(roots)), cache_(cache), storage_(device(), rootAddresses()), bound_(image()) {}
@@ -213,7 +213,7 @@ private:
             current.embedding == bound_.embedding && current.trunk == bound_.trunk, "recorded source or device root changed");
     }
 
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const TargetEmbedding source_;
     const Roots roots_;
     const IKVCache &cache_;
@@ -224,7 +224,7 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DSparkManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     verify(device.is_cuda() && device.is_valid(), "output roots require an admitted CUDA participant");
     const auto rows = static_cast<std::size_t>(m.blockSize());
@@ -236,7 +236,7 @@ std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(con
         root(B::DSPARK_EMBEDDING, m.hidden(), BufferTensorType::FP32), root(B::DSPARK_TRUNK, m.block().hcWidth, BufferTensorType::FP32)};
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache)
 {
 #ifdef HAVE_CUDA

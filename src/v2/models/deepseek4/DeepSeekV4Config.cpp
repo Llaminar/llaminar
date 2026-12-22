@@ -91,7 +91,8 @@ DeepSeekV4Config::DeepSeekV4Config(const GGUFModel &model)
         reject("general.architecture", "requires deepseek4, got " + model.architecture);
     layers_ = positiveInt(model, "block_count");
     if (model.hasMetadata(std::string(kPrefix) + "nextn_predict_layers"))
-        reject("deepseek4.nextn_predict_layers", "embedded MTP blocks are not supported yet");
+        reject("deepseek4.nextn_predict_layers", "this layout cannot tell the learned layer's residual head from the target's; "
+            "pack the drafter with scripts/deepseek4/export_drafter_gguf.py");
     hidden_ = positiveInt(model, "embedding_length");
     heads_ = positiveInt(model, "attention.head_count");
     if (positiveInt(model, "attention.head_count_kv") != 1)

@@ -45,19 +45,18 @@ builds tiny random checkpoints that carry every structural feature, and
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts can be tensor-sharded on these GPUs alone or distributed between this cohort and an aligned, same-host CPU expert tier (below). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
-| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported`. |
-| DSpark (`--mtp-model`) | Implemented but **not admitted** on any backend, pending a redesign: rejected at rank planning, before weights load, with `DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will load from the main GGUF (see issue #94)` (also with `--no-mtp`). Redesign: [#94](https://github.com/Llaminar/llaminar/issues/94). The official checkpoint stores the DSpark drafter under its own `mtp.*` namespace (vLLM and SGLang load target and draft from one checkpoint); the separate draft GGUF used so far is a converter artefact. The CPU and CUDA DSpark code, its model-free replays and the CUDA tiny-pair tests (which construct the runner directly) are retained; `DeepSeekV4DSparkPlanning.PublicPairIsRejectedOnEveryBackend` (preflight, device-free) pins the rejection. |
+| Speculative decoding | One CPU participant, with either drafter: DSpark (Vision-Exp) or learned NextN (V4-Flash). An embedded drafter is used automatically; on every other placement the target runs without it and a warning says why, and an explicit `--mtp` or `--mtp-model` is a startup error. Methods, export and evidence: [speculative decoding](DEEPSEEK_V4_SPECULATIVE.md). |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
 Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
 (`modelCapabilitiesOf()`), never from the architecture name: attention-state owner, chat-template source,
 planning geometry, compute backends (the ROCm flag), pipeline support, the dense TP contract with FP32
-collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on (none yet), the continuation backends with
+collectives, drafter pairing and the backends each drafter method is admitted on, and the continuation backends with
 image prompts. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
 DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
-ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` after the main-GGUF DSpark redesign). Automatic
+ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` or `nextn.*` for a drafter method). Automatic
 planning never substitutes another backend for an unimplemented one: naming it in `--only-backends`,
 `--prefer-backend` or `--auto-device-counts` fails with the model's message, excluded endpoints are logged, and
 planning fails when nothing else remains.
@@ -563,6 +562,8 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Fold215 moves mixed slot weighting and rooted publication into these consumers. `HeadIngressReplay`, `CountedPeerCSAReplay` and `CUDAMappedOverlayPrefillHCFFNReplay` cover the new endpoints and transfer. These endpoint replays passed on H100 ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
 | CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier and verifier bank publication |
 | CUDA DSpark (real-model lane) | `V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference`, `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` on the tiny pair below: greedy DSpark windows equal serial greedy decode, with accepted multi-row commits, and replay identically after a request reset |
+| Speculation, device-free (preflight) | `V2_Integration_DeepSeekV4NextNReplay`, `V2_Integration_DeepSeekV4DSpark{Sampler,BlockAttention,Verification}Replay`, `V2_Integration_DeepSeek4ExportDrafterGguf` |
+| Speculation, CPU programs | `V2_Integration_DeepSeekV4CPUSpeculation_{dspark,nextn}_*` on the [generated fixture](DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures), `V2_Integration_DeepSeekV4RealDrafterCPU_*` on real checkpoints |
 | Accuracy tooling | `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay`, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |
 
 Last real-weight end-to-end cells on one GB10 (UD-IQ3_XXS, Release, 32,768 context, greedy, 768 tokens,
@@ -631,9 +632,9 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
 
 ## Open items
 
-- DSpark admission ([#94](https://github.com/Llaminar/llaminar/issues/94)): load the drafter from the main GGUF's `mtp.*` layers (as vLLM/SGLang do), then
-  re-admit DSpark per backend in `ModelCapabilities` and re-register the public CPU DSpark suites
-  (`Test__DeepSeekV4CPUExactTargetForward` paired runners, `Test__DeepSeekV4DSparkRealCPUPublic`).
+- Speculation beyond one CPU participant ([#94](https://github.com/Llaminar/llaminar/issues/94)): qualify CUDA
+  DSpark on a GPU and admit it, implement CUDA NextN, then both methods on CUDA TP and on 2 CUDA + 2 CPU
+  ([placement support](DEEPSEEK_V4_SPECULATIVE.md#placement-support)).
 - CUDA DSpark controller replay (with #94): a model-free preflight replay of the recorded transactions (proposal ids,
   verifier rows, accept counts, committed tokens and bank state, then reset) through the CUDA
   accept/commit/bank-publication path. The window API used by the real-model test runs the captured
@@ -645,8 +646,7 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
 - [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): resolve the
   #84 byte mismatch above. Matching the current
   authored run does not satisfy the historical arithmetic gate.
-- ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
-  sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an
+- ROCm graph, PP, CPU dense TP, per-sequence state and batching, multi-rank image requests and an
   eight-image GPU-tower workspace.
 - Image follow-ups after prefix restore (above) and partial-stem prefix reuse.
 - Nonfinite FFN-norm snapshot words in layers 39–42 were seen in an early CUDA checkpoint diagnostic; a CPU
@@ -656,6 +656,5 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   workaround is applied.
 - Real-weight CPU-only decode was 0.45 tok/s (UD-IQ1_M, 4K context, GB10); CPU activations at 32K were
   34.4 GB. See the CPU note.
-- Production vLLM features without an equivalent: paged per-sequence pools, 8 concurrent sequences, DSpark
-  dynamic depth, an FP8 E4M3 block weight type rebuilt from the BF16 copy, cached-token usage reporting, and
+- Production vLLM features without an equivalent: paged per-sequence pools, 8 concurrent sequences, an FP8 E4M3 block weight type rebuilt from the BF16 copy, cached-token usage reporting, and
   a row-sharded indexer under TP (`indexer_tp_shard_min_rows`).

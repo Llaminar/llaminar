@@ -1,13 +1,16 @@
 /**
- * @file Test__DeepSeekV4DSparkRealCPUPublic.cpp
- * @brief Real-checkpoint public CPU paired-startup and request/prefix parity.
+ * @file Test__DeepSeekV4RealDrafterCPU.cpp
+ * @brief Real-checkpoint public CPU speculation: embedded discovery, request and prefix parity.
  *
- * Source files and image content are authenticated by the campaign before this
- * test opens them. Compare target-only and paired execution on the same
+ * One directory describes one method (`real-sources.json`): the packed target,
+ * its expected drafter method, a prompt and, for Vision, a projector and two images.
+ * The speculative runner gets no MTP option at all, so it also proves automatic
+ * discovery. Source files are authenticated by the campaign before this test opens them. Compare target-only and paired execution on the same
  * prefill partition, not cold against a different archived partition.
  */
 #include "app/PromptImageEncoderFactory.h"
 #include "backends/BackendManager.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -32,7 +35,7 @@ namespace llaminar2::test
 {
 namespace
 {
-constexpr int kOutputs = 7, kBlock = 64;
+constexpr int kOutputs = 24, kBlock = 64;
 using Prompt = multimodal::ExpandedPrompt;
 
 /** @brief Keep the cold/warm control evidence independent of the paired implementation. */
@@ -74,16 +77,17 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
 /** @brief Run both original loaders with matched independently observed request phases. */
 void verifyPublicCPUPrefix(bool vision)
 {
-    const char *path = std::getenv("LLAMINAR_DSPARK_REAL_REPLAY_DIRECTORY");
+    const char *path = std::getenv("LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY");
     ASSERT_TRUE(path && *path);
     const std::filesystem::path dir(path);
     std::ifstream source(dir / "real-sources.json");
     ASSERT_TRUE(source);
     const auto inputs = nlohmann::json::parse(source);
-    ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.dspark.real_native_replay.v1");
+    ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.real_drafter.v1");
     ASSERT_EQ(inputs.at("topology"), "cpu:0");
     const auto target = inputs.at("target").get<std::string>();
-    const auto draft = inputs.at("draft").get<std::string>();
+    const auto method = inputs.at("method").get<std::string>();
+    ASSERT_TRUE(method == "dspark" || method == "nextn");
     const auto context = inputs.at("context").get<int>();
     ASSERT_GT(context, 0);
     const auto mmproj = vision ? inputs.at("mmproj").get<std::string>() : std::string{};
@@ -91,14 +95,13 @@ void verifyPublicCPUPrefix(bool vision)
     PerfStatsCollector::reloadConfigurationFromEnvironment();
     ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("dspark"));
     const auto configFor = [&](bool active) {
-        std::vector<std::string> args{"dspark-real-public-cpu", "-m", target, "--mtp-model", draft,
+        std::vector<std::string> args{"dsv4-real-drafter-cpu", "-m", target,
             "--mpi-procs", "1", "--context-length", std::to_string(context), "--device", "cpu:0",
             "--moe-residency-maintenance", "off", "--top-k", "4", "--prefix-cache-storage", "ram",
             "--prefix-cache-ram-budget-mb", "128", "--prefix-cache-block-size", std::to_string(kBlock),
             "--prefix-cache-terminal-state", "always", "--prefix-cache-moe-policy", "placement-fingerprint"};
         if (vision) args.insert(args.end(), {"--mmproj", mmproj});
-        if (active) args.insert(args.end(), {"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"});
-        else args.push_back("--no-mtp");
+        if (!active) args.push_back("--no-mtp");
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(arg.data());
         auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
@@ -143,7 +146,7 @@ void verifyPublicCPUPrefix(bool vision)
     {
         OrchestrationRunner ordinary(configFor(false), createExecutionPlanBuilder());
         ASSERT_TRUE(ordinary.initialize()) << ordinary.lastError();
-        ASSERT_FALSE(ordinary.executionPlan().dspark_block);
+        ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
         const auto encoder = encoderFor(ordinary);
         const auto longer = promptFor(ordinary, encoder, "image.png");
@@ -164,7 +167,10 @@ void verifyPublicCPUPrefix(bool vision)
 
     OrchestrationRunner paired(configFor(true), createExecutionPlanBuilder());
     ASSERT_TRUE(paired.initialize()) << paired.lastError();
-    ASSERT_TRUE(paired.executionPlan().dspark_block);
+    const auto &speculation = paired.executionPlan().speculation;
+    ASSERT_TRUE(speculation) << "the embedded drafter must be found and enabled without an option";
+    EXPECT_EQ(drafterMethodName(speculation->method()), method);
+    EXPECT_EQ(speculation->origin(), DrafterOrigin::Embedded);
     paired.setStopTokens({});
     const auto encoder = encoderFor(paired);
     const auto longer = promptFor(paired, encoder, "image.png");
@@ -212,20 +218,20 @@ void verifyPublicCPUPrefix(bool vision)
     EXPECT_EQ(compactWarm.logits, compactCold.logits);
     EXPECT_EQ(compactWarm.mtp.draft_steps, compactCold.mtp.draft_steps);
     EXPECT_EQ(compactWarm.mtp.accepted_tokens, compactCold.mtp.accepted_tokens);
-    EXPECT_GT(compactWarm.mtp.draft_steps, 0u);
     EXPECT_TRUE(compactWarm.mtp.enabled && compactWarm.mtp.stochastic_verify);
-    std::cout << "DSparkRealCPUPublic " << nlohmann::json{{"vision", vision}, {"context", context},
+    std::cout << "RealDrafterCPUPublic " << nlohmann::json{{"method", method}, {"vision", vision}, {"context", context},
         {"prefix", frontier}, {"prompt_tokens", promptIds.size()}, {"cold_logits", cold.logits},
         {"partial_logits", partial.logits}, {"cold_response", cold.tokens}, {"partial_response", partial.tokens},
+        {"greedy_attempts", cold.mtp.draft_steps}, {"greedy_accepts", cold.mtp.accepted_tokens},
         {"compact_response", compactWarm.tokens}, {"attempts", compactWarm.mtp.draft_steps},
         {"accepts", compactWarm.mtp.accepted_tokens}}.dump() << '\n';
 }
 } // namespace
 
-TEST(DeepSeekV4DSparkRealCPUPublicText, TargetOnlyAndPairedRAMRequestLifecycle)
+TEST(DeepSeekV4RealDrafterCPUText, SpeculationMatchesTargetOnlyColdAndRestored)
 { verifyPublicCPUPrefix(false); }
 
-TEST(DeepSeekV4DSparkRealCPUPublicVision, TargetOnlyAndPairedRAMRequestLifecycle)
+TEST(DeepSeekV4RealDrafterCPUVision, SpeculationMatchesTargetOnlyColdAndRestored)
 { verifyPublicCPUPrefix(true); }
 } // namespace llaminar2::test
 

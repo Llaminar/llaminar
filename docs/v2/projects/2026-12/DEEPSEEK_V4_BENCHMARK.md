@@ -219,8 +219,8 @@ earlier build. Queue time, not inference speed. Recount `19e81c35674fcb45`.
 
 The installed text workload is `UD-Q8_K_XL`. Other quants are **untested**, not
 capacity rejections. An oversized cell needs an actual PMA rejection with required
-and available bytes. Learned MTP is unsupported and DSpark is not admitted; neither
-is a passing speculative benchmark. ROCm is outside this CUDA change, not a PMA miss.
+and available bytes. Speculation is admitted on one CPU participant only, so no GPU
+cell has a speculative result. ROCm is outside this CUDA change, not a PMA miss.
 
 | Placement | Placement evidence | Clean 512 / M=1 and 2K–64K | Numerical / stress status |
 |---|---|---|---|

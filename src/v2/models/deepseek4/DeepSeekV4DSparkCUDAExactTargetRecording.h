@@ -5,8 +5,10 @@
 #pragma once
 
 #include "backends/IGPUGraphCapture.h"
-#include "DeepSeekV4DSparkCUDAGreedyTarget.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <array>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -33,26 +35,23 @@ inline void sealDSparkCUDAExactTargetBody(IGPUGraphCapture &owner, const IGPUGra
         throw std::runtime_error("DeepSeek-V4 exact CUDA target body exceeds its native graph budget");
 }
 /**
- * @brief Record the greedy suffix and seal its ordered edge after the exact forward definition.
+ * @brief Record one decision suffix and seal its ordered edge after the exact forward definition.
  * @param owner Pristine original CUDA owner for the composed body.
  * @param forward Already recorded exact-width target definition.
- * @param backend Original sampler backend.
- * @param device Owning CUDA participant.
- * @param arena Materialized native verifier roots.
  * @param decision Width and resident request controls; arena outputs must be unbound.
- * @param stream Explicit original launch stream.
  * @param computeBudget Existing model-specific native compute node limit.
+ * @param decide Records the sampling law and decision of this width on the original stream.
  */
-inline void recordDSparkCUDAGreedyTargetBody(IGPUGraphCapture &owner, const IGPUGraphCapture &forward,
-    IBackend &backend, DeviceId device, const BufferArena &arena, DSparkCUDAGenerationDecisionArgs decision,
-    ExplicitGPUStream stream, std::size_t computeBudget)
+template <class Decide>
+void recordDSparkCUDATargetBody(IGPUGraphCapture &owner, const IGPUGraphCapture &forward,
+    const DSparkCUDAGenerationDecisionArgs &decision, std::size_t computeBudget, Decide &&decide)
 {
     auto suffix = owner.createOrderedTimelineFragment();
     if (!suffix || !suffix->beginCapture())
-        throw std::runtime_error("DeepSeek-V4 failed to begin greedy target suffix capture");
+        throw std::runtime_error("DeepSeek-V4 failed to begin target decision capture");
     try
     {
-        recordDSparkCUDAArenaGreedyTargetDecision(backend, device, arena, decision, stream);
+        decide(decision);
     }
     catch (...)
     {
@@ -60,39 +59,35 @@ inline void recordDSparkCUDAGreedyTargetBody(IGPUGraphCapture &owner, const IGPU
         throw;
     }
     if (!suffix->endCapture())
-        throw std::runtime_error("DeepSeek-V4 failed to seal greedy target suffix capture");
+        throw std::runtime_error("DeepSeek-V4 failed to seal target decision capture");
     sealDSparkCUDAExactTargetBody(owner, forward, *suffix, computeBudget);
 }
 /**
  * @brief Record one decision body per exact forward width, in ascending order.
  * @param createOwner Cold factory for pristine captures on the original stream.
  * @param forwards Exact contiguous forward definitions, indexed by width minus one.
- * @param backend Original participant sampler.
- * @param device Original CUDA participant.
- * @param arena Shared serial verifier storage retained by the parent.
  * @param decision Common device controls; width is supplied by each definition.
- * @param stream Explicit original stream.
  * @param computeBudget Unchanged per-body compute ceiling.
+ * @param decide Records one width's sampling law and decision on the original stream.
  * @return Uninstantiated definitions to import into the native generation parent.
  */
-template <class OwnerFactory>
-[[nodiscard]] auto recordDSparkCUDAGreedyTargetFamily(OwnerFactory createOwner,
-    std::span<const std::unique_ptr<IGPUGraphCapture>> forwards, IBackend &backend, DeviceId device,
-    const BufferArena &arena, DSparkCUDAGenerationDecisionArgs decision, ExplicitGPUStream stream,
-    std::size_t computeBudget)
+template <class OwnerFactory, class Decide>
+[[nodiscard]] auto recordDSparkCUDATargetFamily(OwnerFactory createOwner,
+    std::span<const std::unique_ptr<IGPUGraphCapture>> forwards, DSparkCUDAGenerationDecisionArgs decision,
+    std::size_t computeBudget, Decide decide)
 {
     if (forwards.empty() || decision.width != 0 || decision.contextLimit <= 0 ||
         forwards.size() > static_cast<std::size_t>(decision.contextLimit))
-        throw std::invalid_argument("DeepSeek-V4 greedy target family requires admitted contiguous widths");
+        throw std::invalid_argument("DeepSeek-V4 target family requires admitted contiguous widths");
     std::vector<std::unique_ptr<IGPUGraphCapture>> result;
     result.reserve(forwards.size());
     for (const auto &forward : forwards)
     {
         auto owner = createOwner();
         if (!owner || !forward)
-            throw std::invalid_argument("DeepSeek-V4 greedy target family lost an exact native definition");
+            throw std::invalid_argument("DeepSeek-V4 target family lost an exact native definition");
         ++decision.width;
-        recordDSparkCUDAGreedyTargetBody(*owner, *forward, backend, device, arena, decision, stream, computeBudget);
+        recordDSparkCUDATargetBody(*owner, *forward, decision, computeBudget, decide);
         result.push_back(std::move(owner));
     }
     return result;

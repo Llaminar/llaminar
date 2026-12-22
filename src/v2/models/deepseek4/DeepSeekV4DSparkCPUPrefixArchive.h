@@ -18,15 +18,15 @@
 namespace llaminar2::deepseek4
 {
 /** @return Whether the selected metadata contains the complete paired endpoint at this frontier. */
-inline bool hasDSparkPrefixEndpoint(const PrefixPayloadLayout &live,
+inline bool hasDrafterPrefixEndpoint(const PrefixPayloadLayout &live,
     const PrefixBlockHandle &record, int frontier)
 {
-    if (!live.dspark_endpoint) return !record.layout.dspark_endpoint;
-    const auto &stored = record.layout.dspark_endpoint;
-    return stored && live.dspark_endpoint->compatibleGeometry(*stored) &&
+    if (!live.drafter_endpoint) return !record.layout.drafter_endpoint;
+    const auto &stored = record.layout.drafter_endpoint;
+    return stored && live.drafter_endpoint->compatibleGeometry(*stored) &&
         record.layout.main_auxiliary.includes_endpoint && stored->frontier() == frontier &&
         record.key.token_start >= 0 && record.key.token_count > 0 && frontier >= record.key.token_count &&
-        frontier - record.key.token_count == record.key.token_start && record.layout.dsparkEndpointBytes() > 0;
+        frontier - record.key.token_count == record.key.token_start && record.layout.drafterEndpointBytes() > 0;
 }
 
 /** @brief Non-owning codec for one original CPU ring and its admitted prefix layout. */
@@ -37,7 +37,7 @@ public:
     DeepSeekV4DSparkCPUPrefixArchive(BufferArena &arena, const PrefixPayloadLayout &live)
         : arena_(arena), live_(live), ring_(dynamic_cast<TensorBase *>(arena.getTensor(BufferId::DSPARK_RING)))
     {
-        if (!live_.dspark_endpoint || !live_.device.is_cpu() || !ring_ ||
+        if (!live_.drafter_endpoint || !live_.device.is_cpu() || !ring_ ||
             ring_->home_device() != live_.device || ring_->is_view() || ring_->isMapped() ||
             ring_->transferStorageOwner() != ring_ || ring_->native_type() != TensorType::INT32 ||
             !ring_->raw_data() || ring_->size_bytes() != geometry().ringBytes())
@@ -53,7 +53,7 @@ public:
     {
         const auto *const root = static_cast<const std::byte *>(ring_->raw_data());
         auto *const bytes = section(record, frontier);
-        geometry().forEachEndpointRun(frontier, [&](const DSparkArchiveRun &run) {
+        geometry().forEachEndpointRun(frontier, [&](const DrafterArchiveRun &run) {
             std::memcpy(bytes + run.archiveOffset, root + run.ringOffset, run.bytes);
         });
     }
@@ -63,7 +63,7 @@ public:
     {
         auto *const root = static_cast<std::byte *>(ring_->raw_mutable_data());
         const auto *const bytes = section(record, frontier);
-        geometry().forEachEndpointRun(frontier, [&](const DSparkArchiveRun &run) {
+        geometry().forEachEndpointRun(frontier, [&](const DrafterArchiveRun &run) {
             std::memcpy(root + run.ringOffset, bytes + run.archiveOffset, run.bytes);
         });
         arena_.markWritten(BufferId::DSPARK_RING, live_.device, nullptr);
@@ -71,17 +71,17 @@ public:
 
 private:
     /** @return The original decoder's typed draft layout, bound at construction. */
-    const DeepSeekV4DSparkContextLayout &geometry() const noexcept { return live_.dspark_endpoint->geometry(); }
+    const DeepSeekV4DrafterContextLayout &geometry() const noexcept { return live_.drafter_endpoint->geometry(); }
 
     /** @return Checked disjoint DSpark subview at the end of one hydrated archive section. */
     std::byte *section(const PrefixBlockHandle &record, int frontier) const
     {
         if (!record.valid() || record.tier != PrefixStorageTier::Ram || record.layout.device != live_.device ||
-            !record.model_auxiliary_payload || !hasDSparkPrefixEndpoint(live_, record, frontier))
+            !record.model_auxiliary_payload || !hasDrafterPrefixEndpoint(live_, record, frontier))
             throw std::invalid_argument("DeepSeek-V4 DSpark restore requires an exact paired hydrated endpoint lease");
         const auto total = record.layout.modelAuxiliaryBytes();
-        const auto offset = record.layout.dsparkEndpointOffset();
-        const auto count = record.layout.dsparkEndpointBytes();
+        const auto offset = record.layout.drafterEndpointOffset();
+        const auto count = record.layout.drafterEndpointBytes();
         if (total > record.total_bytes || offset > total || count != total - offset)
             throw std::invalid_argument("DeepSeek-V4 DSpark archive tail has an invalid byte extent");
         auto *const bytes = static_cast<std::byte *>(record.model_auxiliary_payload) + offset;

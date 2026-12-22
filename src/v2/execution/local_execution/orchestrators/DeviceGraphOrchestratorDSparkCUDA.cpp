@@ -52,8 +52,8 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         if (!arena_->allocateDeviceStorage(id, state_.device_id))
             throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize ordinary root ") + bufferIdName(id));
     auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, pma);
-    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4DSparkPreparedSidecar>(
-        deepseek4::DeepSeekV4DSparkPreparedSidecar::materializeCUDA(model, cold->weights(), permit));
+    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4PreparedDrafter>(
+        deepseek4::DeepSeekV4PreparedDrafter::materializeCUDA(model, cold->weights(), permit));
     dspark_cuda_program_ = std::make_unique<deepseek4::DeepSeekV4DSparkCUDAGeneration>(*cold, *graph,
         *state_.kv_cache, *frozen, std::move(sidecar),
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->weights().manifest().block().vocab, .topP = 1.f, .temperature = 1.f}, pma);
@@ -128,7 +128,9 @@ deepseek4::DeepSeekV4DSparkCUDAGeneration &DeviceGraphOrchestrator::requireDSpar
 
 void DeviceGraphOrchestrator::admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request)
 {
-    requireDSparkCUDAContinuation().admit(std::move(request));
+    auto &program = requireDSparkCUDAContinuation();
+    auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, physical_memory_authority_);
+    program.admit(std::move(request), *permit.worker());
 }
 
 deepseek4::DSparkCUDAWindowResult DeviceGraphOrchestrator::decodeDSparkCUDAWindow(DecodeStepBudget budget)

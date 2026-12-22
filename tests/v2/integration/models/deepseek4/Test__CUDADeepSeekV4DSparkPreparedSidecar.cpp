@@ -49,7 +49,7 @@
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "loaders/gpu_pipeline/LoadOrchestrator.h"
-#include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
+#include "models/deepseek4/DeepSeekV4PreparedDrafter.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
 #include "tensors/TensorKernels.h"
@@ -99,7 +99,7 @@ struct OriginalSourceRetirement
 };
 /** @brief Native replay and independent exact-row control for the two production publication nodes. */
 void replayCUDACommittedContext(ComputeGraph &observed, const std::string &predecessor, ForwardInput input,
-    BufferArena &arena, const deepseek4::DeepSeekV4DSparkPreparedSidecar &draft, IWorkerGPUContext &worker,
+    BufferArena &arena, const deepseek4::DeepSeekV4PreparedDrafter &draft, IWorkerGPUContext &worker,
     const std::shared_ptr<PhysicalMemoryAuthority> &memory, const SerialWorkspaceFamilyPlan &plan)
 {
     using namespace deepseek4;
@@ -190,8 +190,8 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
     std::uint8_t *control = nullptr;
     ASSERT_EQ(cudaMalloc(reinterpret_cast<void **>(&control), initial.size()), cudaSuccess);
     const auto controlOwner = std::unique_ptr<std::uint8_t, decltype(&cudaFree)>(control, cudaFree);
-    using G = DSparkGlobalWeight;
-    using S = DSparkStageWeight;
+    using G = DrafterGlobalWeight;
+    using S = DrafterStageWeight;
     const auto pack = [&](const float *values, int used, int width) {
         return cudaQuantGemm_quantizeActivationsBlockwise_rows(values, a, sa, used, width, device.ordinal, stream, nullptr);
     };
@@ -318,7 +318,7 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
 /** @brief Borrow the original arena machine and compare cold peer graph definitions with/without an HC tape. */
 void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena &arena,
     const std::shared_ptr<ModelContext> &model, const std::shared_ptr<IMPIContext> &mpi,
-    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar, int bucket, IWorkerGPUContext &worker,
+    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar, int bucket, IWorkerGPUContext &worker,
     const std::shared_ptr<PhysicalMemoryAuthority> &memory, const SerialWorkspaceFamilyPlan &workspace)
 {
     void *const stream = worker.defaultStream();
@@ -411,7 +411,7 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
 
 /** @brief Replay the original recorded request against the established native embedding entry. */
 void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &arena,
-    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> draft,
+    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> draft,
     const PreparedGPUContextUsePermit &permit, const std::shared_ptr<PhysicalMemoryAuthority> &memory,
     const SerialWorkspaceFamilyPlan &oraclePlan)
 {
@@ -426,7 +426,7 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
     const auto *frozen = original.frozenWeightSet();
     auto *store = original.preparedWeightStore();
     ASSERT_TRUE(backend && cache && frozen && store && stream);
-    const auto &source = m.global(DSparkGlobalWeight::TargetEmbedding).tensor;
+    const auto &source = m.global(DrafterGlobalWeight::TargetEmbedding).tensor;
     const auto *embedding = frozen->optionalLayerForDevice(-1, source.name, device);
     ASSERT_TRUE(embedding && embedding->tensor);
     ASSERT_EQ(embedding->tensor->native_type(), ggufToTensorType(source.type));
@@ -530,7 +530,7 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
 
 /** @brief Replay recorded QAT input through the typed retained raw-bank stage. */
 void replayCUDAVerifierBankOwner(DeviceGraphOrchestrator &runner, BufferArena &arena,
-    const deepseek4::DeepSeekV4DSparkManifest &m, const PreparedGPUContextUsePermit &permit)
+    const deepseek4::DeepSeekV4DrafterManifest &m, const PreparedGPUContextUsePermit &permit)
 {
     using namespace deepseek4;
     using B = BufferId;
@@ -642,8 +642,8 @@ void verifyOriginalCUDAOwners(Proof proof)
     ASSERT_TRUE(model);
     model->bindNativeContextPreparation(source);
     auto &loader = model->concreteLoader();
-    const auto meta = PlanningModelMetadata::fromDSparkTarget(loader);
-    const auto quote = DSparkPairedWeightRequirements::declare(loader, device);
+    const auto meta = PlanningModelMetadata::fromPairedTarget(loader);
+    const auto quote = DrafterPairedWeightRequirements::declare(loader, device);
     const auto staging = resolveGPUWeightLoadMemoryGeometry(maximumGGUFTensorPayloadBytes(loader.getModel()),
         configuredGPUWeightLoadMemoryPolicy());
     constexpr int context = 256, activations = 20;
@@ -736,7 +736,7 @@ void verifyOriginalCUDAOwners(Proof proof)
             participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(m, l));
             participants.push_back(DSparkCUDADraftPost::quoteWorkspace(m, l));
         }
-        const auto sourceType = ggufToTensorType(m.global(DSparkGlobalWeight::TargetOutput).tensor.type);
+        const auto sourceType = ggufToTensorType(m.global(DrafterGlobalWeight::TargetOutput).tensor.type);
         ASSERT_TRUE(sourceType == TensorType::BF16 || sourceType == TensorType::FP32);
         participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(m.blockSize(), m.block().vocab));
         participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(m));
@@ -780,7 +780,7 @@ void verifyOriginalCUDAOwners(Proof proof)
     model->concreteWeightManager()->installPhysicalMemoryAuthority(memory);
     constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
     constexpr auto owner = PhysicalMemoryOwner::AdditionalModelWeights;
-    EXPECT_THROW((void)DeepSeekV4DSparkPreparedSidecar::materializeCUDA(model, quote, worker), std::logic_error);
+    EXPECT_THROW((void)DeepSeekV4PreparedDrafter::materializeCUDA(model, quote, worker), std::logic_error);
     EXPECT_EQ(memory->claimedBytes(device, owner, fresh), 0u);
 
     auto original = createInferenceRunner(model, mpi, device, config);
@@ -789,25 +789,25 @@ void verifyOriginalCUDAOwners(Proof proof)
     EXPECT_EQ(memory->claimedBytes(device, stagingOwner, fresh), 0u);
     EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), stagingOwner, fresh), 0u);
     {
-        auto sidecar = DeepSeekV4DSparkPreparedSidecar::materializeCUDA(model, quote, worker);
+        auto sidecar = DeepSeekV4PreparedDrafter::materializeCUDA(model, quote, worker);
         EXPECT_EQ(&sidecar.manifest(), &quote.manifest());
         EXPECT_EQ(sidecar.device(), device);
         EXPECT_EQ(memory->claimedBytes(device, owner, fresh), quote.retainedBytes());
         EXPECT_EQ(memory->claimedBytes(device, stagingOwner, fresh), 0u);
         EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), stagingOwner, fresh), 0u);
-        const auto &raw = sidecar.global(DSparkGlobalWeight::MainNorm);
+        const auto &raw = sidecar.global(DrafterGlobalWeight::MainNorm);
         ASSERT_TRUE(raw.tensor);
         EXPECT_TRUE(raw.tensor->gpu_data_ptr());
         EXPECT_TRUE(raw.tensor->is_on_device(device));
-        EXPECT_EQ(raw.tensor->native_type(), ggufToTensorType(sidecar.manifest().global(DSparkGlobalWeight::MainNorm).tensor.type));
-        EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
-        EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
+        EXPECT_EQ(raw.tensor->native_type(), ggufToTensorType(sidecar.manifest().global(DrafterGlobalWeight::MainNorm).tensor.type));
+        EXPECT_TRUE(sidecar.globalGemm(DrafterGlobalWeight::MainProjection).weights_converted());
+        EXPECT_THROW((void)sidecar.global(DrafterGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
         if (attention || qkv || whole || bankOwner)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
             ASSERT_TRUE(runner);
-            const auto draftOwner = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            const auto draftOwner = std::make_shared<const DeepSeekV4PreparedDrafter>(std::move(sidecar));
             const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
             const auto before = memory->claimedBytes(device, arenaOwner, fresh);
             const auto &native = worker.worker();
@@ -833,7 +833,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
             ASSERT_TRUE(runner);
-            auto retainedDraft = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            auto retainedDraft = std::make_shared<const DeepSeekV4PreparedDrafter>(std::move(sidecar));
             const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
             const auto bytesBefore = memory->claimedBytes(device, arenaOwner, fresh);
             const auto &native = worker.worker();
@@ -886,7 +886,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                     TransferEngine::publishDeviceWrite(pool, device, stream);
                 }
                 auto verifier = target->makeCUDAExactVerifier(arena, verifierLayout);
-                auto paired = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+                auto paired = std::make_shared<const DeepSeekV4PreparedDrafter>(std::move(sidecar));
                 verifier->sealCUDAPrefillHCTape(paired);
                 auto *draftRing = dynamic_cast<TensorBase *>(arena.getTensor(ringStorage.id));
                 ASSERT_TRUE(draftRing && draftRing->gpu_data_ptr());
@@ -1089,11 +1089,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                 const auto createOwner = [&] { return worker.worker()->createGraphCapture(stream); };
                 const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
                 ASSERT_TRUE(i);
-                auto exact = recordDSparkCUDAGreedyTargetFamily(createOwner, children, *backend, device, arena,
+                auto exact = recordDSparkCUDATargetFamily(createOwner, children,
                     {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 0, words, nullptr, joinedFrontier,
                      c + kDeviceGenerationControlRemainingTokenCount, c + kDeviceGenerationControlNextLeadingCommittedOutputCount,
-                     nullptr, 0, nullptr, nullptr, nullptr, nullptr}, ExplicitGPUStream(stream),
-                    std::min(1024, 32 + 8 * grouped.n_layers));
+                     nullptr, 0, nullptr, nullptr, nullptr, nullptr}, std::min(1024, 32 + 8 * grouped.n_layers),
+                    [&](const DSparkCUDAGenerationDecisionArgs &bound) {
+                        recordDSparkCUDAArenaGreedyTargetDecision(*backend, device, arena, bound, ExplicitGPUStream(stream));
+                    });
                 const std::array steps{
                     GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.at(2).get()},
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
@@ -1167,7 +1169,7 @@ void verifyOriginalCUDAOwners(Proof proof)
             auto *targetGraph = runner ? dynamic_cast<DeepSeekV4Graph *>(runner->graphBuilder()) : nullptr;
             ASSERT_TRUE(targetGraph && targetGraph->arena());
             ASSERT_TRUE(runner->getWorkerGPUContext(device));
-            auto retainedDraft = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            auto retainedDraft = std::make_shared<const DeepSeekV4PreparedDrafter>(std::move(sidecar));
             BufferArena view({.factory = runner->tensorFactory(), .physical_memory_authority = memory});
             targetGraph->arena()->forEachRegistered([&](BufferId id) {
                 auto *root = dynamic_cast<TensorBase *>(targetGraph->arena()->getTensor(id));

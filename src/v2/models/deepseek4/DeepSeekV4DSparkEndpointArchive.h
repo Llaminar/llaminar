@@ -9,7 +9,7 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkContextLayout.h"
+#include "DeepSeekV4DrafterContextLayout.h"
 #include "backends/BackendManager.h"
 #include "backends/ExplicitGPUStream.h"
 #include "backends/IBackend.h"
@@ -41,7 +41,7 @@ public:
      * @param layout Exact admitted draft stage/slot/record geometry.
      * @param ring Cow-free original arena root, not an archive, view or packed duplicate.
      */
-    DeepSeekV4DSparkEndpointArchive(DeviceId participant, DeepSeekV4DSparkContextLayout layout,
+    DeepSeekV4DSparkEndpointArchive(DeviceId participant, DeepSeekV4DrafterContextLayout layout,
         std::shared_ptr<TensorBase> ring)
         : participant_(participant), layout_(std::move(layout)), ring_(std::move(ring))
     {
@@ -58,8 +58,8 @@ public:
     [[nodiscard]] std::size_t endpointBytes(int frontier) const { return layout_.endpoint(frontier).totalBytes; }
 
     /** @return One prefix layout declaration over this original admitted ring and target horizon. */
-    [[nodiscard]] PrefixDSparkEndpointLayout prefixLayout(int contextCapacity) const
-    { return PrefixDSparkEndpointLayout(layout_, contextCapacity); }
+    [[nodiscard]] PrefixDrafterEndpointLayout prefixLayout(int contextCapacity) const
+    { return PrefixDrafterEndpointLayout(layout_, contextCapacity); }
 
     /** @brief Verify the original endpoint lease and native extent before any restore mutation. */
     void requireRecord(const PrefixBlockHandle &record, int frontier) const
@@ -94,13 +94,13 @@ private:
     /** @brief Authenticate the paired frontier and bind the DSpark subview without a second lease or transfer authority. */
     DSparkEndpointMemory recordMemory(const PrefixBlockHandle &record, int frontier) const
     {
-        const auto &descriptor = record.layout.dspark_endpoint;
+        const auto &descriptor = record.layout.drafter_endpoint;
         require(record.valid() && descriptor && descriptor->geometry() == layout_ && record.layout.main_auxiliary.includes_endpoint &&
             record.key.token_start >= 0 && record.key.token_count > 0 && frontier >= record.key.token_count &&
             frontier - record.key.token_count == record.key.token_start && frontier == descriptor->frontier(),
             "paired record does not own the original prefix frontier");
-        const auto bytes = record.layout.dsparkEndpointBytes();
-        const auto offset = record.layout.dsparkEndpointOffset();
+        const auto bytes = record.layout.drafterEndpointBytes();
+        const auto offset = record.layout.drafterEndpointOffset();
         const auto total = record.layout.modelAuxiliaryBytes();
         const bool native = record.tier == PrefixStorageTier::DeviceHot;
         auto *base = static_cast<std::byte *>(native ? record.deviceModelAuxiliaryData() : record.model_auxiliary_payload);
@@ -143,7 +143,7 @@ private:
             if (exporting) TransferEngine::requireDeviceInput(ring_.get(), participant_, stream);
             else TransferEngine::requireDeviceOutput(ring_.get(), participant_, stream);
         }
-        const auto copied = layout_.forEachEndpointRun(frontier, [&](const DSparkArchiveRun &run) {
+        const auto copied = layout_.forEachEndpointRun(frontier, [&](const DrafterArchiveRun &run) {
             auto *dest = exporting ? payload + run.archiveOffset : ring + run.ringOffset;
             const auto *source = exporting ? ring + run.ringOffset : payload + run.archiveOffset;
             if (!gpu) std::memcpy(dest, source, run.bytes);
@@ -161,7 +161,7 @@ private:
     }
 
     DeviceId participant_;
-    DeepSeekV4DSparkContextLayout layout_;
+    DeepSeekV4DrafterContextLayout layout_;
     std::shared_ptr<TensorBase> ring_;
 };
 } // namespace llaminar2::deepseek4

@@ -20,7 +20,9 @@
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4NextNCPUGraph.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
@@ -35,6 +37,7 @@
 #include "utils/Sha256.h"
 
 #include <gtest/gtest.h>
+#include <omp.h>
 #include <mpi.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -44,6 +47,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <string_view>
 
@@ -60,25 +64,36 @@ constexpr auto tapeRole = B::DSPARK_CONTEXT_CAPTURE;
 constexpr std::array durable{B::DSV4_RAW_RING, B::DSV4_COMP_POOL, B::DSV4_IDX_POOL,
     B::DSV4_COMP_RING_KV, B::DSV4_COMP_RING_SCORE, B::DSV4_IDX_RING_KV, B::DSV4_IDX_RING_SCORE, B::DSPARK_RING};
 
-/** @brief Authenticate all original target, draft and recorded prompt inputs before execution. */
-void authenticateFixture(const std::filesystem::path &path)
+/** @return Directory of the generated fixture (docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE.md, "Tiny fixtures"). */
+std::filesystem::path fixtureDirectory()
 {
-    const std::array<std::pair<std::string_view, std::string_view>, 3> artifacts{{
-        {"target.gguf", "f69fb8dd2e50a1766bdc8315825aedc80f4220bb7be3b99705e91f7297ddcc5b"},
-        {"draft.gguf", "1afca4faf63f3ba3d4362e5b17564fcf568dde820dd0b36a14baeaea97541f10"},
-        {"context.json", "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2"}}};
-    for (const auto &[name, hash] : artifacts)
+    const auto *directory = std::getenv("LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY");
+    return directory ? directory : "";
+}
+
+/** @return File name of one method's external drafter. */
+std::string drafterFile(DrafterMethod method) { return std::string(drafterMethodName(method)) + ".gguf"; }
+
+/** @brief Authenticate the target, this method's drafter and the recorded prompt before execution. */
+void authenticateFixture(const std::filesystem::path &path, DrafterMethod method)
+{
+    const std::map<std::string, std::string_view> artifacts{
+        {"target.gguf", "c1505f74a7ce2a67ca7065ae1332393d956af46fbb00874889a999ab9557871b"},
+        {"dspark.gguf", "bae7eb4573ea6fc13a69bd463b522f321cdcec1df7fce97370f4bf6fb2cf0df9"},
+        {"nextn.gguf", "0437bba96369b2f462bca52226cbf89cf699a244c22a48bd962ebec5b4f56c4e"},
+        {"context.json", "80ecca6f0697ad19e304a5d39b0e889bf55db2b9cc34e74683f76d03201225e1"}};
+    for (const auto &name : {std::string("target.gguf"), drafterFile(method), std::string("context.json")})
     {
         const auto actual = sha256FileHex(path / name);
         ASSERT_TRUE(actual) << name;
-        ASSERT_EQ(*actual, hash) << name;
+        ASSERT_EQ(*actual, artifacts.at(name)) << name;
     }
 }
 
 /** @brief Compare native target leaves at one recorded history and exact acceptance widths. */
-void compareOriginalForward(const std::filesystem::path &path)
+void compareOriginalForward(const std::filesystem::path &path, DrafterMethod method)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     std::ifstream file(path / "context.json");
     const auto recorded = nlohmann::json::parse(file);
     ASSERT_EQ(recorded.at("version"), 2);
@@ -112,16 +127,16 @@ void compareOriginalForward(const std::filesystem::path &path)
     auto mpi = MPIContextFactory::self();
     ModelContextConfig load;
     load.mpi_ctx = mpi;
-    load.shared_predictor.emplace((path / "draft.gguf").string());
+    load.shared_predictor.emplace((path / drafterFile(method)).string());
     load.predictor_materialization = SharedPredictorMaterialization::Active;
     auto model = ModelContext::create((path / "target.gguf").string(), load);
     ASSERT_TRUE(model);
-    std::shared_ptr<const DeepSeekV4DSparkManifest> manifest(model, model->concreteLoader().dsparkManifest());
+    std::shared_ptr<const DeepSeekV4DrafterManifest> manifest(model, model->concreteLoader().drafterManifest());
     ASSERT_TRUE(manifest);
     const DeepSeekV4Config target(model->model());
     const DSparkDraftHeadPolicy draftLaw{.topK = 5, .topP = 1.f, .temperature = 1.f};
     const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
-    const auto localMetadata = PlanningModelMetadata::fromDSparkTarget(model->concreteLoader());
+    const auto localMetadata = PlanningModelMetadata::fromPairedTarget(model->concreteLoader());
     const auto metadata = PlanningModelMetadata::deserialize(localMetadata.serialize());
     const auto cold = DSparkCPUColdExecutionRequirements::declare(model->concreteLoader(), metadata, placement,
         contextLimit, width, {.proposalSupport = draftLaw.topK, .targetSupport = 4});
@@ -150,7 +165,7 @@ void compareOriginalForward(const std::filesystem::path &path)
     input.device = device;
     input.device_total_bytes = resource->resource().total_bytes;
     input.device_free_bytes = resource->resource().admission_available_bytes;
-    input.device_compute_units = 1;
+    input.device_compute_units = omp_get_max_threads(); // The rank planner quotes the same team.
     input.cpu_execution = CPUExecutionGeometry::local();
     input.max_seq_len = contextLimit;
     input.activation_seq_len = prefixRows;
@@ -190,8 +205,8 @@ void compareOriginalForward(const std::filesystem::path &path)
     auto *original = dynamic_cast<DeepSeekV4Graph *>(ordinary->graphBuilder());
     ASSERT_TRUE(original && original->arena());
     ASSERT_TRUE(ordinary->frozenWeightSet() && ordinary->preparedWeightStore());
-    auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
-        DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, draftPlan, device, pma));
+    auto sidecar = std::make_shared<const DeepSeekV4PreparedDrafter>(
+        DeepSeekV4PreparedDrafter::materializeCPU(model, draftPlan, device, pma));
 
     // Diagnostic arena imports the original root objects, not a byte copy or
     // second bank owner. Only the exact verifier additions consume new bytes.
@@ -252,12 +267,18 @@ void compareOriginalForward(const std::filesystem::path &path)
     // Diagnostic singleton draft-context oracle reads only the row committed by
     // the unchanged singleton target and does not invoke the paired join.
     const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    const auto projectedRole = method == DrafterMethod::LearnedNextN ? B::NEXTN_CONTEXT_TRUNK : B::DSPARK_CONTEXT_PROJECTED;
     const DSparkContextAppendArena singletonOperands{{tensor(tapeRole), tapeRole},
-        {tensor(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED}, {tensor(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+        {tensor(projectedRole), projectedRole}, {tensor(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
         {tensor(positionsRole), positionsRole}, {tensor(B::DSPARK_RING), B::DSPARK_RING}};
     ComputeGraph singleContext;
-    singleContext.setTerminalNode(DSparkCPUCommittedContextGraph::append(singleContext, std::nullopt, "fixture.singleton_context",
-        sidecar, 1, singletonOperands));
+    const bool nextn = method == DrafterMethod::LearnedNextN;
+    singleContext.setTerminalNode(nextn
+        ? appendNextNCPUCommittedContext(singleContext, std::nullopt, "fixture.singleton_context", sidecar,
+              *borrowedTargetTable(*manifest, *ordinary->frozenWeightSet(), DrafterGlobalWeight::TargetEmbedding, device).tensor,
+              {tokens, positions, 1}, arena)
+        : DSparkCPUCommittedContextGraph::append(singleContext, std::nullopt, "fixture.singleton_context",
+              sidecar, 1, singletonOperands));
     using W = WorkspaceGraphParticipantRole;
     std::vector<WorkspaceGraphParticipant> graphs{{.graph = &m1, .role = W::Decode}, {.graph = &singleContext, .role = W::Prefill}};
     acceptedState.appendWorkspaceParticipants(graphs);
@@ -354,10 +375,19 @@ void compareOriginalForward(const std::filesystem::path &path)
         ASSERT_NE(actualRing, initialRing);
         const auto bytes = rootBytes(tapeRole);
         const std::vector tape(bytes.begin(), bytes.end());
-        const int surviving = std::min(count, manifest->window());
+        const int surviving = std::min(count, manifest->captureRows());
         ASSERT_TRUE(std::ranges::all_of(bytes.subspan(surviving * rowTape), [](std::byte b) { return b == std::byte{0xa5}; }));
         packedRing(initialRing);
-        for (int row = 0; row < surviving; ++row)
+        int replay = 0;
+        if (nextn && surviving < count)
+        {
+            // The first retained residual only completes the next row; its own key is outside the window.
+            auto seeded = initialRing;
+            std::memcpy(seeded.data() + manifest->contextLayout().carryOffset(), tape.data(), rowTape);
+            packedRing(seeded);
+            replay = 1;
+        }
+        for (int row = replay; row < surviving; ++row)
         {
             bind(begin + count - surviving + row, 1);
             std::memcpy(mutableRaw(tapeRole), tape.data() + row * rowTape, rowTape);
@@ -446,17 +476,34 @@ void compareOriginalForward(const std::filesystem::path &path)
         arena.markWritten(tokensRole, device, nullptr);
         arena.markWritten(positionsRole, device, nullptr);
     };
-    constexpr int outputs = 6;
+    // Ten outputs cover full acceptance, a wrong first proposal and the carried correction after it.
+    constexpr int outputs = 10;
     const DSparkCPUGenerationRequest greedy{.sampling = DSparkCPUGreedyRequest{}, .comparisons = 2, .seed = 42, .stops = {}};
-    for (bool split : {false, true})
+    auto adaptive = greedy;
+    adaptive.depth = DSparkVerificationDepthMode::ConfidenceCost;
+    adaptive.price = speculativeTransactionPrice(method, DeviceType::CPU);
+    // Equal cost for every depth always drafts to the cap; a steep one never pays for a proposal.
+    constexpr std::array<std::uint64_t, 3> free{10, 10, 10}, steep{10, 1000, 2000};
+    auto eager = adaptive, reluctant = adaptive;
+    eager.price = {free.data(), 3};
+    reluctant.price = {steep.data(), 3};
+    auto penalized = greedy;
+    Sampler penaltyHistory(1);
+    const SamplingParams penaltyLaw{.temperature = 0.f, .presence_penalty = 1.5f, .frequency_penalty = 0.5f};
+    penalized.sampling = DSparkCPUSamplerRequest{penaltyLaw, &penaltyHistory};
+    struct Case { const char *name; const DSparkCPUGenerationRequest &request; bool split; };
+    for (const auto &[name, request, split] : {Case{"fixed", greedy, false}, Case{"fixed split", greedy, true},
+             Case{"adaptive", adaptive, false}, Case{"eager", eager, false}, Case{"reluctant", reluctant, false},
+             Case{"penalized", penalized, true}})
     {
-        SCOPED_TRACE(split);
+        SCOPED_TRACE(name);
+        penaltyHistory.reset_history();
         ASSERT_NO_FATAL_FAILURE(restart());
         std::int32_t position = prefillRows;
-        generation.admit(greedy);
-        EXPECT_THROW(generation.admit(greedy), std::invalid_argument);
+        generation.admit(request);
+        EXPECT_THROW(generation.admit(request), std::invalid_argument);
         std::vector<std::int32_t> generated;
-        int attempted = 0;
+        int attempted = 0, agreed = 0, rejected = 0;
         if (split)
         {
             const auto one = generation.decode(executor, *context, position, DecodeStepBudget::window(2));
@@ -464,25 +511,44 @@ void compareOriginalForward(const std::filesystem::path &path)
             ASSERT_EQ(one.tokens.size(), 2u);
             generated.assign(one.tokens.begin(), one.tokens.end());
             attempted = one.attempted;
+            agreed = one.accepted;
+            rejected = one.rejectedTransactions;
         }
-        const auto final = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(split ? 4 : outputs));
+        const auto final = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(split ? outputs - 2 : outputs));
         EXPECT_FALSE(final.paused);
         EXPECT_FALSE(final.stopped);
         generated.insert(generated.end(), final.tokens.begin(), final.tokens.end());
         ASSERT_EQ(generated.size(), outputs);
-        EXPECT_GT(attempted + final.attempted, 0);
+        agreed += final.accepted;
+        rejected += final.rejectedTransactions;
+        if (&request == &reluctant) EXPECT_EQ(final.attempted, 0);
+        else EXPECT_GT(attempted + final.attempted, 0);
+        if (&request == &greedy || &request == &eager)
+        {
+            // python/reference/deepseek4_nextn.py records the same four transactions with two proposals each:
+            // both accepted, both accepted, the wrong link rejected first, both accepted.
+            EXPECT_EQ(agreed, 6) << "the authored drafter must commit multi-row windows";
+            EXPECT_EQ(rejected, 1) << "the authored wrong link must reject a proposal";
+            if (!split) EXPECT_EQ(attempted + final.attempted, 8);
+        }
         const auto actualBanks = snapshot();
         const auto committed = position - prefillRows;
         ASSERT_GE(committed, outputs - 1);
         ASSERT_LE(committed, outputs);
         EXPECT_THROW((void)generation.decode(executor, *context, position, DecodeStepBudget::window(1)), std::invalid_argument);
         ASSERT_NO_FATAL_FAILURE(restart());
+        Sampler serialHistory(1);
         for (int row = 0; row < outputs; ++row)
         {
             int expected = -1;
             float value = 0.f;
-            ASSERT_EQ(cpu_sampling::select_topk(static_cast<const float *>(arena.getTensor(B::LOGITS)->raw_data()),
-                target.vocab(), 1, &value, &expected), 1);
+            const auto *logits = static_cast<const float *>(arena.getTensor(B::LOGITS)->raw_data());
+            if (&request == &penalized)
+            {
+                expected = serialHistory.sample(logits, target.vocab(), penaltyLaw);
+                serialHistory.record_token(expected);
+            }
+            else ASSERT_EQ(cpu_sampling::select_topk(logits, target.vocab(), 1, &value, &expected), 1);
             EXPECT_EQ(generated[row], expected);
             if (row < committed)
             {
@@ -499,11 +565,16 @@ void compareOriginalForward(const std::filesystem::path &path)
         .comparisons = 2, .seed = 42, .stops = {}};
     std::vector<std::int32_t> seeded;
     Snapshot seededBanks;
-    for (int pass : {0, 1})
+    auto general = stochastic;
+    Sampler generalHistory(1);
+    general.sampling = DSparkCPUSamplerRequest{{.temperature = 0.8f, .top_k = 0, .top_p = 0.94f, .repetition_penalty = 1.1f}, &generalHistory};
+    for (const auto &[fullVocabulary, pass] : {std::pair{false, 0}, {false, 1}, {true, 0}, {true, 1}})
     {
+        SCOPED_TRACE(fullVocabulary ? "full vocabulary with penalties" : "compact");
+        generalHistory.reset_history();
         ASSERT_NO_FATAL_FAILURE(restart());
         std::int32_t position = prefillRows;
-        generation.admit(stochastic);
+        generation.admit(fullVocabulary ? general : stochastic);
         const auto observed = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(outputs));
         ASSERT_EQ(observed.tokens.size(), outputs);
         EXPECT_GT(observed.attempted, 0);
@@ -539,9 +610,9 @@ void compareOriginalForward(const std::filesystem::path &path)
     EXPECT_EQ(forceBanks, snapshot());
 }
 /** @brief Materialize a real prepared pair on the ordinary factory and retire all its physical borrowers. */
-void checkPairedFactory(const std::filesystem::path &path)
+void checkPairedFactory(const std::filesystem::path &path, DrafterMethod method)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     std::ifstream file(path / "context.json");
     const auto recorded = nlohmann::json::parse(file);
     const auto prompt = recorded.at("prompt").get<std::vector<std::int32_t>>();
@@ -572,12 +643,12 @@ void checkPairedFactory(const std::filesystem::path &path)
     auto mpi = MPIContextFactory::self();
     ModelContextConfig load;
     load.mpi_ctx = mpi;
-    load.shared_predictor.emplace((path / "draft.gguf").string());
+    load.shared_predictor.emplace((path / drafterFile(method)).string());
     load.predictor_materialization = SharedPredictorMaterialization::Active;
     auto model = ModelContext::create((path / "target.gguf").string(), load);
     ASSERT_TRUE(model);
     auto &loader = model->concreteLoader();
-    const auto metadata = PlanningModelMetadata::fromDSparkTarget(loader);
+    const auto metadata = PlanningModelMetadata::fromPairedTarget(loader);
     const auto cold = DSparkCPUColdExecutionRequirements::declare(loader, metadata, placement, context, width,
         {.proposalSupport = 5, .targetSupport = 4});
     DevicePlanConfig input;
@@ -587,7 +658,7 @@ void checkPairedFactory(const std::filesystem::path &path)
     input.device = device;
     input.device_total_bytes = observation.total_bytes;
     input.device_free_bytes = observation.admission_available_bytes;
-    input.device_compute_units = 1;
+    input.device_compute_units = omp_get_max_threads(); // The rank planner quotes the same team.
     input.cpu_execution = CPUExecutionGeometry::local();
     input.max_seq_len = context;
     input.activation_seq_len = prefix;
@@ -638,15 +709,15 @@ void checkPairedFactory(const std::filesystem::path &path)
     EXPECT_EQ(pma->claimedBytes(device, workspaceOwner, fresh), 0u);
 }
 /** @brief Drive the actual public fixed CPU pair through request boundaries on recorded original weights. */
-void checkPublicCPUGeneration(const std::filesystem::path &path)
+void checkPublicCPUGeneration(const std::filesystem::path &path, DrafterMethod method)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     initCPUBackend(-1);
     std::ifstream file(path / "context.json");
     const auto prompt = nlohmann::json::parse(file).at("prompt").get<std::vector<std::int32_t>>();
     const auto request = [&](bool active) {
         std::vector<std::string> arguments{"dspark-cpu-public", "-m", (path / "target.gguf").string(),
-            "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+            "--mtp-model", (path / drafterFile(method)).string(), "--mpi-procs", "1", "--context-length", "256",
             "--device", "cpu:0", "--no-prefix-cache", "--moe-residency-maintenance", "off", "--top-k", "4",
             active ? "--mtp" : "--no-mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"};
         std::vector<char *> argv;
@@ -655,7 +726,7 @@ void checkPublicCPUGeneration(const std::filesystem::path &path)
         publishOrchestrationStartupPolicy(config);
         return config;
     };
-    constexpr int outputs = 6;
+    constexpr int outputs = 10;
     const SamplingParams greedy{.temperature = 0.f, .seed = 42};
     std::vector<std::int32_t> expected;
     {
@@ -743,11 +814,11 @@ void checkPublicCPUGeneration(const std::filesystem::path &path)
 }
 
 /** @brief Construct the public paired CPU rank with its authored RAM or SSD prefix owner. */
-OrchestrationConfig pairedPrefixConfig(const std::filesystem::path &path,
+OrchestrationConfig pairedPrefixConfig(const std::filesystem::path &path, DrafterMethod method,
     const std::filesystem::path &archive = {}, bool enabled = true)
 {
     std::vector<std::string> arguments{"dspark-cpu-prefix", "-m", (path / "target.gguf").string(),
-        "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+        "--mtp-model", (path / drafterFile(method)).string(), "--mpi-procs", "1", "--context-length", "256",
         "--device", "cpu:0", "--moe-residency-maintenance", "off", "--top-k", "4", "--mtp",
         "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"};
     if (!enabled) arguments.push_back("--no-prefix-cache");
@@ -767,9 +838,9 @@ OrchestrationConfig pairedPrefixConfig(const std::filesystem::path &path,
 }
 
 /** @brief Compare complete, singleton-suffix and partial warm restores to cold paired requests. */
-void checkPublicCPUPrefix(const std::filesystem::path &path)
+void checkPublicCPUPrefix(const std::filesystem::path &path, DrafterMethod method)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     initCPUBackend(-1);
     const SamplingParams sampling{.temperature = 0.f, .seed = 42};
     constexpr int outputs = 7, boundary = 16;
@@ -780,7 +851,7 @@ void checkPublicCPUPrefix(const std::filesystem::path &path)
         {prompt.begin(), prompt.begin() + boundary + 1}, prompt};
     std::vector<std::vector<std::int32_t>> expected;
     {
-        OrchestrationRunner cold(pairedPrefixConfig(path, {}, false), createExecutionPlanBuilder());
+        OrchestrationRunner cold(pairedPrefixConfig(path, method, {}, false), createExecutionPlanBuilder());
         ASSERT_TRUE(cold.initialize()) << cold.lastError();
         cold.setStopTokens({});
         for (const auto &tokens : prompts)
@@ -793,7 +864,7 @@ void checkPublicCPUPrefix(const std::filesystem::path &path)
         }
         cold.shutdown();
     }
-    OrchestrationRunner warm(pairedPrefixConfig(path), createExecutionPlanBuilder());
+    OrchestrationRunner warm(pairedPrefixConfig(path, method), createExecutionPlanBuilder());
     ASSERT_TRUE(warm.initialize()) << warm.lastError();
     warm.setStopTokens({});
     const auto seed = warm.generate(prompts.front(), outputs, sampling);
@@ -832,9 +903,9 @@ void checkPublicCPUPrefix(const std::filesystem::path &path)
 enum class CPUPairedSSDPhase { Persist, Reopen };
 
 /** @brief Check archive hydration traffic in addition to response and prefix identity. */
-void checkPublicCPUSSD(const std::filesystem::path &path, const std::filesystem::path &archive, CPUPairedSSDPhase phase)
+void checkPublicCPUSSD(const std::filesystem::path &path, DrafterMethod method, const std::filesystem::path &archive, CPUPairedSSDPhase phase)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     ASSERT_TRUE(std::filesystem::is_directory(archive));
     initCPUBackend(-1);
     std::ifstream file(path / "context.json");
@@ -843,7 +914,7 @@ void checkPublicCPUSSD(const std::filesystem::path &path, const std::filesystem:
     ASSERT_GT(prompt.size(), boundary);
     prompt.resize(boundary);
     const SamplingParams sampling{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
-    OrchestrationRunner runner(pairedPrefixConfig(path, archive), createExecutionPlanBuilder());
+    OrchestrationRunner runner(pairedPrefixConfig(path, method, archive), createExecutionPlanBuilder());
     ASSERT_TRUE(runner.initialize()) << runner.lastError();
     runner.setStopTokens({});
     const auto generated = runner.generate(prompt, outputs, sampling);
@@ -887,13 +958,13 @@ void checkPublicCPUSSD(const std::filesystem::path &path, const std::filesystem:
 }
 
 /** @brief Exercise public apply parsing, distributed metadata, and the original rank admission before graph allocation. */
-void checkPublicColdAdmission(const std::filesystem::path &path)
+void checkPublicColdAdmission(const std::filesystem::path &path, DrafterMethod method)
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
     initCPUBackend(-1);
     const auto request = [&](bool active, const char *depth) {
         std::vector<std::string> arguments{"dspark-cpu-rank-cold", "-m", (path / "target.gguf").string(),
-            "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+            "--mtp-model", (path / drafterFile(method)).string(), "--mpi-procs", "1", "--context-length", "256",
             "--device", "cpu:0", "--no-prefix-cache", "--moe-residency-maintenance", "off",
             active ? "--mtp" : "--no-mtp", "--mtp-depth-policy", depth, "--mtp-draft-tokens", "2"};
         std::vector<char *> argv;
@@ -908,7 +979,7 @@ void checkPublicColdAdmission(const std::filesystem::path &path)
         OrchestrationRunner runner(request(paired, "fixed"), createExecutionPlanBuilder());
         ASSERT_TRUE(runner.initializeForDryRun()) << runner.lastError();
         const auto &execution = runner.executionPlan();
-        ASSERT_EQ(static_cast<bool>(execution.dspark_block), paired);
+        ASSERT_EQ(static_cast<bool>(execution.speculation), paired);
         EXPECT_FALSE(retainsMTPGraphCapacity(execution.runtime.mtp));
         const auto pma = runner.physicalMemoryAuthority();
         ASSERT_TRUE(pma && pma->admission());
@@ -922,69 +993,64 @@ void checkPublicColdAdmission(const std::filesystem::path &path)
         activations[paired ? 1 : 0] = planned->bytes(PhysicalMemoryOwner::ActivationArena);
         if (paired)
         {
-            EXPECT_EQ(execution.dspark_block->comparisons(), 2);
-            EXPECT_EQ(execution.dspark_block->retainedRows(), 3);
-            EXPECT_EQ(execution.dspark_block->contextLimit(), 256);
+            EXPECT_EQ(execution.speculation->comparisons(), 2);
+            EXPECT_EQ(execution.speculation->retainedRows(), 3);
+            EXPECT_EQ(execution.speculation->contextLimit(), 256);
         }
         runner.shutdown();
     }
     EXPECT_GT(activations[1], activations[0]);
-    OrchestrationRunner unsupported(request(true, "dynamic"), createExecutionPlanBuilder());
+    OrchestrationRunner adaptive(request(true, "dynamic"), createExecutionPlanBuilder());
+    ASSERT_TRUE(adaptive.initializeForDryRun()) << adaptive.lastError();
+    ASSERT_TRUE(adaptive.executionPlan().speculation);
+    EXPECT_EQ(adaptive.executionPlan().speculation->depthPolicy(), SpeculativeDepthPolicy::ConfidenceCost);
+    adaptive.shutdown();
+    OrchestrationRunner unsupported(request(true, "observe"), createExecutionPlanBuilder());
     EXPECT_FALSE(unsupported.initializeForDryRun());
-    EXPECT_NE(unsupported.lastError().find("DSpark requires fixed depth"), std::string::npos);
+    EXPECT_NE(unsupported.lastError().find("depth policy"), std::string::npos) << unsupported.lastError();
 }
 } // namespace
 
-TEST(DeepSeekV4CPUPairedRankAdmission, PublicApplySealsOriginalPairOnlyWhenActive)
+/** @brief Every case runs once per drafter method, in its own process under CTest. */
+class DeepSeekV4CPUSpeculation : public ::testing::TestWithParam<DrafterMethod>
 {
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    ASSERT_TRUE(path && *path) << "This paired rank admission requires its authenticated fixture directory";
-    checkPublicColdAdmission(path);
+protected:
+    void SetUp() override
+    { ASSERT_FALSE(fixtureDirectory().empty()) << "set LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY to the generated fixture"; }
+};
+
+TEST_P(DeepSeekV4CPUSpeculation, GroupedLogitsCaptureAndBanksMatchSerialHistory)
+{ compareOriginalForward(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, FactorySealsAndRetiresThePreparedProgram)
+{ checkPairedFactory(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, PublicAdmissionChargesTheDrafterOnlyWhenActive)
+{ checkPublicColdAdmission(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, PublicGenerationMatchesOrdinaryDecodeAcrossRequests)
+{ checkPublicCPUGeneration(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, RestoredPrefixesMatchColdGeneration)
+{ checkPublicCPUPrefix(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, SSDPrefixPersists)
+{
+    const char *archive = std::getenv("LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY");
+    if (!archive || !*archive) GTEST_SKIP() << "driven in two processes by run_dspark_public_ssd_lifecycle.py";
+    checkPublicCPUSSD(fixtureDirectory(), GetParam(), archive, CPUPairedSSDPhase::Persist);
 }
 
-TEST(DeepSeekV4CPUPairedPrefixLifecycle, WarmTerminalAndExactSuffixMatchColdGeneration)
+TEST_P(DeepSeekV4CPUSpeculation, SSDPrefixReopens)
 {
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    ASSERT_TRUE(path && *path);
-    checkPublicCPUPrefix(path);
+    const char *archive = std::getenv("LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY");
+    if (!archive || !*archive) GTEST_SKIP() << "driven in two processes by run_dspark_public_ssd_lifecycle.py";
+    checkPublicCPUSSD(fixtureDirectory(), GetParam(), archive, CPUPairedSSDPhase::Reopen);
 }
 
-TEST(DeepSeekV4DSparkCPUPairedSSDLifecycle, Persist)
-{
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    const char *archive = std::getenv("LLAMINAR_DSPARK_PREFIX_ARCHIVE_REOPEN_TEST_DIRECTORY");
-    ASSERT_TRUE(path && *path && archive && *archive);
-    checkPublicCPUSSD(path, archive, CPUPairedSSDPhase::Persist);
-}
-
-TEST(DeepSeekV4DSparkCPUPairedSSDLifecycle, Reopen)
-{
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    const char *archive = std::getenv("LLAMINAR_DSPARK_PREFIX_ARCHIVE_REOPEN_TEST_DIRECTORY");
-    ASSERT_TRUE(path && *path && archive && *archive);
-    checkPublicCPUSSD(path, archive, CPUPairedSSDPhase::Reopen);
-}
-
-TEST(DeepSeekV4CPUPublicGeneration, OriginalPairPublishesAndRetiresPublicRequests)
-{
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    ASSERT_TRUE(path && *path) << "Public paired generation requires its authenticated fixture directory";
-    checkPublicCPUGeneration(path);
-}
-
-TEST(DeepSeekV4CPUPairedFactoryLifecycle, OriginalRunnerSealsAndRetiresPairedProgram)
-{
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    ASSERT_TRUE(path && *path) << "This original factory regression requires its authenticated fixture directory";
-    checkPairedFactory(path);
-}
-
-TEST(DeepSeekV4CPUExactTargetForwardReplay, OriginalGroupedLogitsHCTapeAndBanksMatchSingletonHistory)
-{
-    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
-    ASSERT_TRUE(path && *path) << "This original-weight replay requires its authenticated fixture directory";
-    compareOriginalForward(path);
-}
+INSTANTIATE_TEST_SUITE_P(Method, DeepSeekV4CPUSpeculation,
+    ::testing::Values(DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN),
+    [](const auto &info) { return std::string(drafterMethodName(info.param)); });
 } // namespace llaminar2::test
 
 /** @brief Own the exact fixture's MPI initialization and process retirement. */

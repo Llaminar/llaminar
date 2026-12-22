@@ -39,6 +39,7 @@
 #include "DeepSeekV4DSparkCPUTargetCapture.h"
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
+#include "DeepSeekV4NextNCPUGraph.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include "loaders/ModelContext.h"
@@ -436,7 +437,7 @@ void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
 {
     if (!std::holds_alternative<std::monostate>(cpu_capture_) || !manifest || !core_.arena() || !core_.arena()->isAllocated() ||
         !core_.config().default_device.is_cpu() || core_.config().tp_ctx || core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() ||
-        !core_.modelContext() || core_.modelContext()->concreteLoader().dsparkManifest() != manifest.get() ||
+        !core_.modelContext() || core_.modelContext()->concreteLoader().drafterManifest() != manifest.get() ||
         core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
         manifest->hidden() != core_.config().deepseek_v4->hidden() || manifest->targetLayers().back() >= core_.config().deepseek_v4->layers())
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original admitted active pair before forward construction");
@@ -444,18 +445,18 @@ void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
     auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(role));
     if (!root || root->transferStorageOwner() != root || root->home_device() != core_.config().default_device ||
         root->native_type() != TensorType::FP32 || root->shape() !=
-            std::vector<std::size_t>{static_cast<std::size_t>(manifest->window()), static_cast<std::size_t>(manifest->captureWidth())})
+            std::vector<std::size_t>{static_cast<std::size_t>(manifest->captureRows()), static_cast<std::size_t>(manifest->captureWidth())})
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape lacks its admitted FP32 root");
     core_.mutableBuffers().layer_buffers.extensions.insert_or_assign(role, root);
     cpu_capture_.emplace<CaptureManifest>(std::move(manifest));
 }
 
-void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar)
 {
     if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || core_.config().deepseek_v4_verifier ||
         core_.config().default_device != sidecar->device() || core_.config().max_seq_len > sidecar->manifest().contextLimit())
         throw std::invalid_argument("DeepSeek-V4 CPU paired prefill requires its original admitted ordinary target");
-    for (const auto &entry : deepseek4::makeDSparkCPUPairedContextWorkspace(sidecar->manifest(), sidecar->device()))
+    for (const auto &entry : deepseek4::makeCPUPairedContextWorkspace(sidecar->manifest(), sidecar->device()))
     {
         const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(entry.id));
         const auto type = entry.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
@@ -463,12 +464,15 @@ void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::Deep
             root->native_type() != type || root->shape() != entry.descriptor.shape)
             throw std::invalid_argument("DeepSeek-V4 CPU paired prefill lacks its exact prepared context root");
     }
+    const auto *embedding = core_.weightBindings().embedding_table;
+    if (sidecar->manifest().method() == DrafterMethod::LearnedNextN && (!embedding || !embedding->tensor))
+        throw std::invalid_argument("DeepSeek-V4 NextN prefill needs the target's token embedding");
     sealCPUTargetCapture(CaptureManifest(sidecar, &sidecar->manifest()));
     cpu_prefill_sidecar_ = std::move(sidecar);
 }
 
 GraphArenaStorageEntry DeepSeekV4Graph::declareCUDAPrefillHCTape(
-    const deepseek4::DeepSeekV4DSparkManifest &manifest, DeviceId device)
+    const deepseek4::DeepSeekV4DrafterManifest &manifest, DeviceId device)
 {
     const auto window = static_cast<std::size_t>(manifest.window());
     const auto width = static_cast<std::size_t>(manifest.captureWidth());
@@ -480,14 +484,14 @@ GraphArenaStorageEntry DeepSeekV4Graph::declareCUDAPrefillHCTape(
         .tensor_type = BufferTensorType::FP32, .device = device}};
 }
 
-void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar)
 {
 #ifdef HAVE_CUDA
     if (!sidecar || cuda_prefill_tape_ || !std::holds_alternative<std::monostate>(cpu_capture_) || !core_.arena() || !core_.arena()->isAllocated() ||
         !core_.config().deepseek_v4 || !core_.config().default_device.is_cuda() || sidecar->device() != core_.config().default_device || core_.config().tp_ctx ||
         core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() || core_.config().moe.routed_expert_plan ||
         core_.config().moe.owner_participant_count > 1 || core_.config().n_layers != core_.config().deepseek_v4->layers() || !core_.modelContext() ||
-        core_.modelContext()->concreteLoader().dsparkManifest() != &sidecar->manifest() ||
+        core_.modelContext()->concreteLoader().drafterManifest() != &sidecar->manifest() ||
         core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
         sidecar->manifest().hidden() != core_.config().deepseek_v4->hidden() ||
         core_.config().max_seq_len > sidecar->manifest().contextLimit() ||
@@ -509,7 +513,7 @@ void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::Dee
 #endif
 }
 
-void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar)
 {
     if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || !core_.modelContext())
         throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs an original admitted model and arena");
@@ -749,6 +753,12 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
         // Only the same source position suffix may enter the paired draft ring.
         using B = BufferId;
         const auto root = [&](B role) -> TensorBase & { return dynamic_cast<TensorBase &>(*core_.arena()->getTensor(role)); };
+        if (cpu_prefill_sidecar_->manifest().method() == DrafterMethod::LearnedNextN)
+        {
+            deepseek4::appendNextNCPUPrefillSuffix(graph, cpu_prefill_sidecar_, *core_.arena(),
+                *core_.weightBindings().embedding_table->tensor, input.token_ids, input.position_ids, input.seq_len);
+            return graph;
+        }
         deepseek4::appendDSparkCPUCommittedPrefillSuffix(graph, cpu_prefill_sidecar_, input.seq_len,
             {{root(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
              {root(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},

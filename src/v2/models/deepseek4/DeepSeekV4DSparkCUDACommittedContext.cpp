@@ -9,8 +9,8 @@
  */
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 
-#include "DeepSeekV4DSparkContextLayout.h"
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4DrafterContextLayout.h"
+#include "DeepSeekV4DrafterManifest.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -40,15 +40,15 @@ void require(bool valid, const char *why)
 }
 
 /** @brief Canonical allocation and archive geometry for the sidecar's packed rings. */
-DeepSeekV4DSparkContextLayout ringLayout(const DeepSeekV4DSparkManifest &m)
+DeepSeekV4DrafterContextLayout ringLayout(const DeepSeekV4DrafterManifest &m)
 {
     return m.contextLayout();
 }
 
 #ifdef HAVE_CUDA
 namespace backend = ::llaminar2::cuda;
-using G = DSparkGlobalWeight;
-using S = DSparkStageWeight;
+using G = DrafterGlobalWeight;
+using S = DrafterStageWeight;
 using B = BufferId;
 constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
@@ -75,7 +75,7 @@ struct Footprint
 };
 
 /** @brief Validate original formats and calculate actual maximum simultaneously live planes. */
-Footprint quote(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRows)
+Footprint quote(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketRows)
 {
     require(device.is_cuda() && device.is_valid() && bucketRows > 0 && bucketRows <= m.contextLimit(),
         "requires its exact original CUDA bucket and participant");
@@ -127,7 +127,7 @@ class CountedContext final : public IComputeStage, public IWorkspaceConsumer, pu
 {
 public:
     /** @brief Pin matching cold quote, prepared weight encodings and original device roles. */
-    CountedContext(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, Operands operands, int bucketRows)
+    CountedContext(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Operands operands, int bucketRows)
         : IComputeStage(owner->device()), owner_(std::move(owner)), operands_(operands), bucket_(bucketRows),
           footprint_(quote(owner_->manifest(), device(), bucket_)), layout_(ringLayout(owner_->manifest())),
           projections_(resolveProjections()), storage_(device(), roots()) {}
@@ -301,11 +301,11 @@ private:
         }
     }
 
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const Operands operands_;
     const int bucket_;
     const Footprint footprint_;
-    const DeepSeekV4DSparkContextLayout layout_;
+    const DeepSeekV4DrafterContextLayout layout_;
     const std::vector<Projection> projections_;
     PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
@@ -316,7 +316,7 @@ private:
 #endif
 } // namespace
 
-GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4DSparkManifest &m, DeviceId device)
+GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     const auto bytes = ringLayout(m).ringBytes();
     require(device.is_cuda() && device.is_valid() && bytes % sizeof(std::int32_t) == 0, "invalid CUDA ring extent");
@@ -325,7 +325,7 @@ GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4D
         .tensor_type = BufferTensorType::INT32, .device = device}};
 }
 
-WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRows)
+WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketRows)
 {
 #ifdef HAVE_CUDA
     return quote(m, device, bucketRows).requirements();
@@ -336,19 +336,19 @@ WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows)
 {
     return bindStage(std::move(owner), arena, bucketRows, Source::CountedPrefill);
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeAcceptedStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int maxRows)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows)
 {
     return bindStage(std::move(owner), arena, maxRows, Source::AcceptedVerifier);
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows, Source source)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows, Source source)
 {
 #ifdef HAVE_CUDA
     require(owner && arena.isAllocated(), "context requires its materialized paired arena and sidecar");
