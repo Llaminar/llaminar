@@ -20,7 +20,8 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: no GPU run since the changes described here | Implemented, not admitted: compiled, never run on a GPU |
-| CUDA tensor parallelism, ExpertOverlay (including 2 CUDA + 2 CPU) | Not implemented | Not implemented |
+| One local CUDA tensor-parallel domain | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
+| ExpertOverlay with CPU experts (including 2 CUDA + 2 CPU) | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
 An embedded drafter is used automatically where its method is admitted. Elsewhere the target runs without it and
@@ -49,6 +50,17 @@ target, so a drafter from another checkpoint with equal shapes is rejected.
 Weights keep their exact values by default (FP4 experts as MXFP4, FP8 matrices as BF16). `--dense q8_0` quantizes
 the FP8 matrices. The CUDA programs require that form, because their device-counted context append exists for Q8_0
 only.
+
+## Tensor parallelism
+
+Each member holds the whole drafter, all target banks and whole vocabulary tables, so proposals, depth and acceptance
+need no collective. The target verifies K + 1 rows on its shards: every member contributes its attention heads and
+expert columns, and the two sums per layer use the FP32 rank order of ordinary decode. A sharded layer completes its
+residual in the next layer's ingress, or in the head for the last layer. DSpark observes it there.
+
+`RankOrchestrator` runs all members at once, because their captured parents meet in those sums. It then compares
+tokens, counts and frontiers, and any difference is fatal. A speculative service keeps the exact Q8 arithmetic: the
+grouped BF16 prefill of two H100s writes index keys that the verifier cannot read.
 
 ## Transaction
 
