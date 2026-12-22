@@ -77,15 +77,18 @@ std::filesystem::path fixtureDirectory()
 /** @return File name of one method's external drafter. */
 std::string drafterFile(DrafterMethod method) { return std::string(drafterMethodName(method)) + ".gguf"; }
 
-/** @brief Authenticate the target, this method's drafter and the recorded prompt before execution. */
-void authenticateFixture(const std::filesystem::path &path, DrafterMethod method)
+/** @brief Authenticate the target, this method's drafter and the recorded prompt before execution. @p variant names a subdirectory. */
+void authenticateFixture(const std::filesystem::path &path, DrafterMethod method, const std::string &variant = {})
 {
     const std::map<std::string, std::string_view> artifacts{
         {"target.gguf", "c1505f74a7ce2a67ca7065ae1332393d956af46fbb00874889a999ab9557871b"},
         {"dspark.gguf", "bae7eb4573ea6fc13a69bd463b522f321cdcec1df7fce97370f4bf6fb2cf0df9"},
         {"nextn.gguf", "0437bba96369b2f462bca52226cbf89cf699a244c22a48bd962ebec5b4f56c4e"},
-        {"context.json", "80ecca6f0697ad19e304a5d39b0e889bf55db2b9cc34e74683f76d03201225e1"}};
-    for (const auto &name : {std::string("target.gguf"), drafterFile(method), std::string("context.json")})
+        {"context.json", "80ecca6f0697ad19e304a5d39b0e889bf55db2b9cc34e74683f76d03201225e1"},
+        {"bf16/target.gguf", "32764401e389fd1deeafc94ec0c2e4bcff0ba412f63bbc70af9d623977c1ce92"},
+        {"bf16/dspark.gguf", "6613e194aebf3c447877c1c929d62c7cc3cd1bf78911b711068d105893d98ccb"},
+        {"bf16/nextn.gguf", "3bf16ca258077bf49eba4cde12a6c301016e95a9b479d53dc789a5288e151e43"}};
+    for (const auto &name : {variant + "target.gguf", variant + drafterFile(method), std::string("context.json")})
     {
         const auto actual = sha256FileHex(path / name);
         ASSERT_TRUE(actual) << name;
@@ -100,6 +103,7 @@ struct ForwardSource
     std::string target, drafter;
     std::vector<History> histories; ///< The first one also sizes the prefill graphs; the last three tokens are verified.
     std::filesystem::path output;   ///< Published weights: directory of the grouped logits. Empty for the tiny fixture.
+    bool authored = true;           ///< The tiny drafter follows the target's greedy chain, so acceptance counts are known.
 };
 
 /** @brief Compare native target leaves at recorded histories and exact acceptance widths. */
@@ -500,8 +504,8 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
         else EXPECT_EQ(committed, initial);
     }
     }
-    // What follows needs the fixture's authored drafter; the public real-weight tests cover generation.
-    if (published) return;
+    // What follows needs the fixture's authored drafter; the public tests cover generation with others.
+    if (published || !source.authored) return;
     history = prompt.data();
     first = frontier;
 
@@ -1022,6 +1026,8 @@ void checkPublicCPUSSD(const std::filesystem::path &path, DrafterMethod method, 
  * @brief Open the archive of one drafter with the other drafter and with none, and require a cold start.
  * @details A restored prefix carries the drafter's own context. Under another drafter that context has another meaning,
  * and without one it is absent. Greedy output does not depend on the drafter, so all three services must agree on it.
+ * Each changed service then restores its own prefix from the same store, so its first miss was a refusal and not an
+ * unused disk tier.
  */
 void checkPublicCPUChangedSources(const std::filesystem::path &path, DrafterMethod method, const std::filesystem::path &archive)
 {
@@ -1034,21 +1040,24 @@ void checkPublicCPUChangedSources(const std::filesystem::path &path, DrafterMeth
     const auto prompt = control.at("prompt").get<std::vector<std::int32_t>>();
     const auto expected = control.at("greedy").get<std::vector<std::int32_t>>();
     for (const bool speculate : {true, false})
-    {
-        SCOPED_TRACE(speculate ? "the other drafter" : "no drafter");
-        OrchestrationRunner runner(pairedPrefixConfig(path, speculate ? other : method, archive, true, speculate), createExecutionPlanBuilder());
-        ASSERT_TRUE(runner.initialize()) << runner.lastError();
-        EXPECT_EQ(static_cast<bool>(runner.executionPlan().speculation), speculate);
-        runner.setStopTokens({});
-        const auto response = runner.generate(prompt, static_cast<int>(expected.size()), {.temperature = 0.f, .seed = 42});
-        ASSERT_TRUE(response.success()) << response.error;
-        const auto outcome = runner.requestRuntimeSummary().prefix_request;
-        EXPECT_TRUE(outcome.enabled && !outcome.bypassed) << outcome.bypass_reason;
-        EXPECT_FALSE(outcome.hit || outcome.partial_hit);
-        EXPECT_EQ(outcome.matched_tokens, 0) << "a prefix of another source was restored";
-        EXPECT_EQ(response.tokens, expected);
-        runner.shutdown();
-    }
+        for (const bool own : {false, true})
+        {
+            SCOPED_TRACE(std::string(speculate ? "the other drafter" : "no drafter") + (own ? ", its own prefix" : ", the foreign prefix"));
+            OrchestrationRunner runner(pairedPrefixConfig(path, speculate ? other : method, archive, true, speculate), createExecutionPlanBuilder());
+            ASSERT_TRUE(runner.initialize()) << runner.lastError();
+            EXPECT_EQ(static_cast<bool>(runner.executionPlan().speculation), speculate);
+            runner.setStopTokens({});
+            const auto response = runner.generate(prompt, static_cast<int>(expected.size()), {.temperature = 0.f, .seed = 42});
+            ASSERT_TRUE(response.success()) << response.error;
+            const auto outcome = runner.requestRuntimeSummary().prefix_request;
+            EXPECT_TRUE(outcome.enabled && !outcome.bypassed) << outcome.bypass_reason;
+            EXPECT_EQ(outcome.hit, own);
+            EXPECT_FALSE(outcome.partial_hit);
+            EXPECT_EQ(outcome.matched_tokens, own ? static_cast<int>(prompt.size()) : 0);
+            if (own) EXPECT_EQ(outcome.storage_tier, "disk-hydrated");
+            EXPECT_EQ(response.tokens, expected);
+            runner.shutdown();
+        }
 }
 
 /** @brief Exercise public apply parsing, distributed metadata, and the original rank admission before graph allocation. */
@@ -1206,6 +1215,17 @@ TEST_P(DeepSeekV4CPUSpeculation, GroupedLogitsCaptureAndBanksMatchSerialHistory)
     ASSERT_EQ(recorded.at("version"), 2);
     compareOriginalForward({.target = (path / "target.gguf").string(), .drafter = (path / drafterFile(GetParam())).string(),
         .histories = {{"fixture", recorded.at("prompt").get<std::vector<std::int32_t>>()}}, .output = {}}, GetParam());
+}
+
+/** @test The same transitions on a target with BF16 dense weights, the storage of the published Vision-Exp target. */
+TEST_P(DeepSeekV4CPUSpeculation, BF16TargetGroupedRowsMatchSerialHistory)
+{
+    const auto path = fixtureDirectory();
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, GetParam(), "bf16/"));
+    std::ifstream file(path / "context.json");
+    const auto recorded = nlohmann::json::parse(file);
+    compareOriginalForward({.target = (path / "bf16/target.gguf").string(), .drafter = (path / "bf16" / drafterFile(GetParam())).string(),
+        .histories = {{"bf16", recorded.at("prompt").get<std::vector<std::int32_t>>()}}, .output = {}, .authored = false}, GetParam());
 }
 
 /**

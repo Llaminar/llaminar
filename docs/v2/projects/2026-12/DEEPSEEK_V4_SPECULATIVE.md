@@ -123,6 +123,9 @@ done
 python3 LLAMA_CPP/convert_hf_to_gguf.py hf-dspark --mmproj --outtype f32 --outfile mmproj.gguf
 ```
 
+The published Vision-Exp target stores its dense matrices in BF16, the fixture above in Q8_0. `bf16/` holds the same
+target and drafters with BF16 matrices: repeat the commands with `--bf16-dense` and without a chain.
+
 The CUDA tests read `dspark-q8.gguf` and `nextn-q8.gguf`: the same commands with `--dense q8_0` and the chain that
 CUDA serial decode produces for its own prompt, `113805,55517,119894,84708,125925,3764,121113,5061,112733,128900,123286,37046`.
 CPU decode leaves that chain at its eleventh token, so the two backends need separate fixtures.
@@ -179,7 +182,8 @@ All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has
 - **Two cards, V4-Flash with NextN (`73cae250c`):** 96 readable tokens in 30 transactions, 65 of 90 proposals
   accepted. The same request with `--no-mtp` was not run, so equality with ordinary decode is unproven.
 - **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
-  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode; no GPU has run that path.
+  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode. The kernel replay of BF16 and FP32
+  passed on an H100 at a small shape (`V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay`); no model has run it.
 - **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width has 606 nodes,
   the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
 - Pinning host memory failed during the two-card runs, so they give no load or first-token times.

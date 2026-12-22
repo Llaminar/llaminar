@@ -547,7 +547,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         };
         ASSERT_NO_FATAL_FAILURE(replayRegisterDown());
 
-        if (!floating && !scheduleOnly)
+        // The published two-card shard has 4096 activations and so sixteen ordered terms in each of 256 partitions.
+        const bool publishedVerifier = mode == PackedPostReplay::PublishedVerifier;
+        if (!floating && (!scheduleOnly || publishedVerifier))
         {
             // Reuse the recorded first trunk/input row without changing its
             // route law or borrowing the ordinary prefill count.
@@ -555,7 +557,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             // The published Vision-Exp target keeps its shared expert in BF16; the original triplet is never requantised.
             const auto floatingShared = [&](unsigned seed, std::size_t count) {
                 auto values = randomVector(count, seed, 0.03125f);
-                for (auto &v : values) v = std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xffff0000u);
+                for (auto &v : values)
+                    // FP16 has a smaller exponent range, so its cases keep only values that all three encodings hold exactly.
+                    v = publishedVerifier && std::fabs(v) < 0x1p-13f ? 0.f : std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xffff0000u);
                 return values;
             };
             const auto fsG = floatingShared(881u, static_cast<std::size_t>(intermediate) * width);
@@ -563,16 +567,19 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             const auto fsD = floatingShared(883u, static_cast<std::size_t>(intermediate) * width);
             DeviceBuffer<float> wideG(fsG.size()), wideU(fsU.size()), wideD(fsD.size());
             DeviceBuffer<std::uint16_t> halfG(fsG.size()), halfU(fsU.size()), halfD(fsD.size());
-            const auto uploadBoth = [&](DeviceBuffer<float> &wide, DeviceBuffer<std::uint16_t> &half, const std::vector<float> &values) {
+            upload(wideG, fsG);
+            upload(wideU, fsU);
+            upload(wideD, fsD);
+            const auto uploadHalf = [&](DeviceBuffer<std::uint16_t> &half, const std::vector<float> &values, SharedFormat format) {
                 std::vector<std::uint16_t> words(values.size());
                 for (std::size_t i = 0; i < values.size(); ++i)
-                    words[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(values[i]) >> 16u);
-                upload(wide, values);
+                {
+                    const auto bits = std::bit_cast<std::uint32_t>(values[i]), magnitude = bits & 0x7fffffffu;
+                    const auto rebiased = magnitude ? (magnitude - (112u << 23u)) >> 13u : 0u;
+                    words[i] = static_cast<std::uint16_t>(format == SharedFormat::BF16 ? bits >> 16u : ((bits >> 16u) & 0x8000u) | rebiased);
+                }
                 upload(half, words);
             };
-            uploadBoth(wideG, halfG, fsG);
-            uploadBoth(wideU, halfU, fsU);
-            uploadBoth(wideD, halfD, fsD);
             // Serial decode's law on the host: 256 ordered K partitions of FMAs, then the 128, 64, ... 1 tree.
             const auto serialDot = [](const float *x, const float *w, int reduction) {
                 std::array<float, 256> sums{};
@@ -598,8 +605,8 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 if (format)
                 {
                     const auto matrix = [&](auto &wide, auto &half, int n, int k) {
-                        return llaminar2::DeviceMoEFloatingMatrixDesc{*format == SharedFormat::BF16
-                            ? static_cast<const void *>(half.data) : static_cast<const void *>(wide.data), n, k};
+                        return llaminar2::DeviceMoEFloatingMatrixDesc{*format == SharedFormat::FP32
+                            ? static_cast<const void *>(wide.data) : static_cast<const void *>(half.data), n, k};
                     };
                     exact.verifierShared = backend::FloatingVerifierSharedBinding{
                         matrix(wideG, halfG, intermediate, width), matrix(wideU, halfU, intermediate, width),
@@ -616,9 +623,17 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 EXPECT_EQ(capture.computeNodeCount(), 1u);
                 ASSERT_TRUE(capture.instantiate());
             };
-            for (const auto format : {std::optional<SharedFormat>{}, std::optional{SharedFormat::BF16}, std::optional{SharedFormat::FP32}})
+            using Formats = std::vector<std::optional<SharedFormat>>;
+            for (const auto format : publishedVerifier ? Formats{SharedFormat::BF16, SharedFormat::FP16, SharedFormat::FP32}
+                                                       : Formats{std::nullopt, SharedFormat::BF16, SharedFormat::FP32})
             {
                 SCOPED_TRACE(format ? static_cast<int>(*format) : -1);
+                if (format && *format != SharedFormat::FP32)
+                {
+                    uploadHalf(halfG, fsG, *format);
+                    uploadHalf(halfU, fsU, *format);
+                    uploadHalf(halfD, fsD, *format);
+                }
                 llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
                 ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact, format));
                 ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact, format));
@@ -672,6 +687,8 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 }
             }
         }
+
+        if (publishedVerifier) return;
 
         struct RecordedRowPrefix { int active; unsigned seed; std::uint32_t writer; };
         constexpr auto collectDemand = history::makeHistogramWriterState(0, true);
@@ -1062,6 +1079,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRouterTileReplay)
         SCOPED_TRACE(experts);
         ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(67, false, experts));
     }
+}
+
+/** @test At the published two-card shape, BF16, FP16 and FP32 shared experts of the exact verifier equal serial arithmetic. */
+TEST_F(DeepSeekV4CUDAKernels, ExactVerifierPublishedSharedReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(67, false, 0, RoutedMXFP4Shape{4096, 1024}, PackedPostReplay::PublishedVerifier));
 }
 
 /** @test Live MXFP4 fixed K32 partitions and adjacent generic tails preserve the original words. */

@@ -197,6 +197,10 @@ def run_images(binary: Path, target: Path, mmproj: Path) -> None:
             for limit, expected in control.items():
                 expect(f"{name}: complete, {limit} tokens", server.complete(first, limit, GREEDY), expected)
                 expect(f"{name}: streamed, {limit} tokens", server.stream(first, limit, GREEDY), expected)
+            # Every request so far carried a picture, so this work cannot come from a text request.
+            runs, drafted = server.work()
+            if runs <= 0 or (options and drafted <= 0):
+                raise RuntimeError(f"{name}: pictures were not speculated on ({runs} verifier runs, {drafted} tokens drafted)")
             # Same tokens, other pixels: neither the target prefix nor the drafter context may survive.
             expect(f"{name}: another picture", server.complete(second, IMAGE_LIMITS[-1], GREEDY), changed)
             expect(f"{name}: text after a picture", server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY), text)
@@ -204,8 +208,6 @@ def run_images(binary: Path, target: Path, mmproj: Path) -> None:
             sampled = server.complete(first, IMAGE_LIMITS[-1], SAMPLED)
             expect(f"{name}: seeded request, streamed", server.stream(first, IMAGE_LIMITS[-1], SAMPLED), sampled)
             runs, drafted = server.work()
-            if runs <= 0 or (options and drafted <= 0):
-                raise RuntimeError(f"{name}: speculation was not active ({runs} verifier runs, {drafted} tokens drafted)")
             print(f"{name}: {2 * len(control) + 4} requests match; {runs} verifier runs, {drafted} tokens drafted")
 
 
