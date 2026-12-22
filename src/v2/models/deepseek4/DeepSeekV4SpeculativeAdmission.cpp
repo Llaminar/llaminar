@@ -1,0 +1,37 @@
+/**
+ * @file DeepSeekV4SpeculativeAdmission.cpp
+ * @brief Backend selection of the drafter's cold memory declaration.
+ */
+#include "DeepSeekV4SpeculativeAdmission.h"
+
+#include "DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "DeepSeekV4SpeculativePlan.h"
+#include "loaders/ModelLoader.h"
+#include "planning/MemoryPlanner.h"
+#include "planning/PlanningModelMetadata.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace llaminar2::deepseek4
+{
+void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &target, const SpeculativePlan &plan,
+    int targetSupport, DevicePlanConfig &participant)
+{
+    if (participant.dspark_cpu || participant.dspark_cuda)
+        throw std::logic_error("DeepSeek-V4 speculation declared its memory twice");
+    const int vocab = target.memoryProfile().vocab_size;
+    const PhysicalMemoryAllocatorIdentity owner{participant.world_rank, participant.device};
+    const int proposals = std::min(5, vocab), support = std::clamp(targetSupport, 1, vocab);
+    if (participant.device.is_cpu())
+        participant.dspark_cpu = DSparkCPUColdExecutionRequirements::declare(loader, target, owner, plan.contextLimit(),
+            plan.retainedRows(), {.proposalSupport = proposals, .targetSupport = support});
+    else
+        participant.dspark_cuda = DeepSeekV4DSparkCUDAColdRequirements::declare(loader, target, owner, plan.contextLimit(),
+            plan.retainedRows(), {.proposalSupport = proposals, .targetSupport = support},
+            plan.depthPolicy() == SpeculativeDepthPolicy::ConfidenceCost
+                ? DSparkVerificationDepthMode::ConfidenceCost : DSparkVerificationDepthMode::Fixed);
+    participant.source_tensor_index = target.tensorIndex();
+}
+} // namespace llaminar2::deepseek4

@@ -11265,7 +11265,7 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
     set(_drafter_env "LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
     foreach(method IN ITEMS dspark nextn)
         foreach(case IN ITEMS GroupedLogitsCaptureAndBanksMatchSerialHistory FactorySealsAndRetiresThePreparedProgram
-                PublicAdmissionChargesTheDrafterOnlyWhenActive PublicGenerationMatchesOrdinaryDecodeAcrossRequests
+                PublicAdmissionChargesTheDrafterOnlyWhenActive AutomaticPlanningChargesAndPreservesTheDrafter PublicGenerationMatchesOrdinaryDecodeAcrossRequests
                 RestoredPrefixesMatchColdGeneration)
             add_v2_test(V2_Integration_DeepSeekV4CPUSpeculation_${method}_${case}
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_speculation>

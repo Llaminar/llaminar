@@ -202,6 +202,13 @@ namespace llaminar2
         const PlanningModelMetadata &metadata() const;
         /** @return Const metadata loader; payload-loading APIs remain unavailable. */
         const ModelLoader &loader() const;
+        /**
+         * @return The same loader for declaring its bound drafter's memory.
+         * @throws std::logic_error Without an active drafter source.
+         * @details Drafter declarations take the loader that will later prepare the
+         * weights, hence mutable. They read directories only and may run concurrently.
+         */
+        ModelLoader &drafterLoader() const;
         /** @return Exact source-path intent used to authenticate a candidate's model. */
         const std::string &path() const;
         /** @return Exact optional separate predictor selection authenticated with the target. */

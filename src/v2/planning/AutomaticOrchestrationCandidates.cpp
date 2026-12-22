@@ -21,6 +21,7 @@
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "planning/DeepSeekV4DenseTPAdmission.h"
 #include "config/OrchestrationStartupPolicy.h"
+#include "planning/ResolvedRankOrchestration.h"
 #include "config/GDNHeadAssignment.h"
 #include "models/ModelCapabilities.h"
 #include "config/TensorParallelConfig.h"
@@ -962,7 +963,13 @@ namespace llaminar2
         bool emitted = false;
         std::optional<std::pair<bool, int>> rejected_shard_degree;
         std::map<std::pair<bool, int>, bool> source_degree_support;
-        const auto rejectUnsliceableExactRequest = [&] {
+        // A demanded drafter constrains the placement like any other hard request.
+        const bool speculation_required = ResolvedRankOrchestration::speculationRequired(request, model);
+        std::optional<std::string> rejected_speculation;
+        const auto rejectUnsupportedExactRequest = [&] {
+            if (!emitted && rejected_speculation)
+                throw std::invalid_argument("DeepSeek V4: no automatic placement can use the requested drafter: " +
+                    *rejected_speculation + ". Name one supported device, or use --no-mtp");
             if (!emitted && policy->options().device_counts && rejected_shard_degree)
             {
                 const auto [gpu, degree] = *rejected_shard_degree;
@@ -983,6 +990,13 @@ namespace llaminar2
                     nodes.insert(inventory.ranks.at(rank).node_id);
                 if (nodes != required_nodes) return;
             }
+            if (speculation_required)
+                if (auto reason = ResolvedRankOrchestration::speculationUnsupported(proposal.config, model,
+                        static_cast<int>(proposal.membership.discoveryRanks().size())))
+                {
+                    rejected_speculation = std::move(reason);
+                    return;
+                }
             emitted = true;
             visit(std::move(proposal));
         };
@@ -1162,7 +1176,7 @@ namespace llaminar2
             policy->allows(OrchestrationStrategy::ExpertOverlay);
         if (!pipelines && !overlays)
         {
-            rejectUnsliceableExactRequest();
+            rejectUnsupportedExactRequest();
             return;
         }
         if (pipelines)
@@ -1329,7 +1343,7 @@ namespace llaminar2
         }
         if (!overlays)
         {
-            rejectUnsliceableExactRequest();
+            rejectUnsupportedExactRequest();
             return;
         }
         using PoolKey = std::vector<std::pair<int, std::string>>;
@@ -1449,7 +1463,7 @@ namespace llaminar2
             }
         };
         visitDeeper(visitDeeper);
-        rejectUnsliceableExactRequest();
+        rejectUnsupportedExactRequest();
         if (!emitted && excluded_endpoints > 0)
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
         if (!emitted && unservable_cuda > 0)

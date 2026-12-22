@@ -58,6 +58,7 @@
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include <iostream>
 #include <chrono>
 #include <filesystem>
@@ -291,7 +292,9 @@ namespace llaminar2
             // Automatic intent is resolved by the SAME metadata-only startup
             // authority used during planning, against this retained source inventory.
             auto predictor_request=config_;
-            resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
+            // A drafter directory is not a recurrent MTP block; its own resolver decides later.
+            if(!original_loader.drafterManifest())
+                resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
             const bool requested_predictor_active = retainsMTPGraphCapacity(predictor_request.mtp);
             const bool requested_predictor_repack_q4_0 =
                 requested_predictor_active &&
@@ -1762,6 +1765,11 @@ namespace llaminar2
             const auto resolved = ResolvedRankOrchestration::resolve(
                 config_, *planning_model_metadata_, cluster_inventory_, *plan_builder_, rank,
                 ordinary_terminal_projection_setup_);
+            if (const auto &note = resolved.speculationNote(); note && rank == 0)
+            {
+                if (note->used) LOG_INFO("DeepSeek V4: " << note->text);
+                else LOG_WARN("DeepSeek V4: " << note->text);
+            }
             if (!resolved.pipelineStages().empty())
             {
                 // Movement storage is not the authority locus. Singleton
@@ -2993,28 +3001,9 @@ namespace llaminar2
                 dspark_cuda_requirements_ || snapshot_capture_setup_.enabled())
                 return setError("DeepSeek-V4 DSpark requires its one fresh original continuation without diagnostic graph variants");
             auto &input = device_configs.front();
-            const auto &metadata = planningModelMetadata();
-            const auto original = PhysicalMemoryAllocatorIdentity{input.world_rank, input.device};
-            if (input.device.is_cpu())
-            {
-                dspark_cpu_requirements_ = deepseek4::DSparkCPUColdExecutionRequirements::declare(model_ctx_->concreteLoader(),
-                    metadata, original, block->contextLimit(), block->retainedRows(),
-                    {.proposalSupport = std::min(5, profile.vocab_size),
-                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
-                input.source_tensor_index = metadata.tensorIndex();
-                input.dspark_cpu = dspark_cpu_requirements_;
-            }
-            else
-            {
-                dspark_cuda_requirements_ = deepseek4::DeepSeekV4DSparkCUDAColdRequirements::declare(model_ctx_->concreteLoader(),
-                    metadata, original, block->contextLimit(), block->retainedRows(),
-                    {.proposalSupport = std::min(5, profile.vocab_size),
-                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)},
-                    block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost
-                        ? deepseek4::DSparkVerificationDepthMode::ConfidenceCost : deepseek4::DSparkVerificationDepthMode::Fixed);
-                input.source_tensor_index = metadata.tensorIndex();
-                input.dspark_cuda = dspark_cuda_requirements_;
-            }
+            deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(), *block, config_.top_k, input);
+            dspark_cpu_requirements_ = input.dspark_cpu;
+            dspark_cuda_requirements_ = input.dspark_cuda;
         }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM

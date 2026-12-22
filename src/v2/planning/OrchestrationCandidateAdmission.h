@@ -8,6 +8,7 @@
  * state, hardware discovery or performance ranking.
  */
 #pragma once
+#include "planning/ResolvedRankOrchestration.h"
 #include "backends/NativeGraphObjectGeometry.h"
 #include "planning/PlanningNativeContextEvidence.h"
 #include "planning/PlanningCUDAPeerPush.h"
@@ -120,7 +121,14 @@ namespace llaminar2
          */
         std::optional<AdmittedMoELayerView> expertLayer(int model_layer) const;
 
+        /** @return What became of the model's drafter in this placement; nullopt without one or with `--no-mtp`. */
+        const std::optional<ResolvedRankOrchestration::SpeculationNote> &speculationNote() const noexcept { return speculation_note_; }
+
     private:
+        /** @brief Compile and admit @p candidate after its serving policy was fixed. */
+        static AdmittedOrchestrationCandidate admitResolved(AutomaticOrchestrationCandidate candidate,
+            const PlanningModelSource &source, const OrchestrationCandidateMemoryPolicy &policy,
+            PlanningAdmissionPreparation *preparation, std::optional<ResolvedRankOrchestration::SpeculationNote> &note);
         /** @brief Only successful complete admission may create a selectable candidate. */
         AdmittedOrchestrationCandidate(AutomaticOrchestrationCandidate candidate,
             std::vector<RankExecutionPlan> ranks,
@@ -134,5 +142,6 @@ namespace llaminar2
         std::shared_ptr<const PhysicalMemoryPlanAdmissionCertificate> admission_;
         std::shared_ptr<const MoEOverlayResolvedCapacityPlan> overlay_;
         std::shared_ptr<const AdmittedMoEPipelineMemory> pipeline_;
+        std::optional<ResolvedRankOrchestration::SpeculationNote> speculation_note_;
     };
 }

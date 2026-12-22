@@ -27,6 +27,10 @@ An embedded drafter is used automatically where its method is admitted. Elsewher
 one warning says why. `--mtp`, `--mtp-model FILE` or an enabled configuration makes the same reason a startup
 error. `--no-mtp` turns speculation off and loads no drafter weight.
 
+`llaminar2 plan` and automatic placement read the same descriptor. Each candidate placement resolves the drafter for
+itself and charges its memory; the ranking still compares the target's own speed. With `--mtp`, placements that cannot
+run the drafter are left out of the search. The saved plan keeps the request, so `serve --config` resolves it again.
+
 ## Export
 
 ```bash
@@ -91,7 +95,7 @@ done
 
 The CUDA tests read `dspark-q8.gguf` and `nextn-q8.gguf`: the same commands with `--dense q8_0` and the chain that
 CUDA serial decode produces for its own prompt, `113805,55517,119894,84708,125925,3764,121113,5061,112733,128900,123286,37046`.
-CPU arithmetic leaves that chain at its eleventh token, a near tie, so the two backends need separate fixtures.
+CPU decode leaves that chain at its eleventh token, so the two backends need separate fixtures.
 
 Configure with `-DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR`. The tests check every file by SHA-256. Recipe versions:
 Torch 2.15.0+cpu, llama.cpp `15fcfc7357f8de73671d39e7d8c594e1beb3052d` for `target.gguf` (`convert_hf_to_gguf.py --no-nextn`),
@@ -100,4 +104,22 @@ and `REF` with the DeepSeek-V4-Flash `config.json`, tokenizer files and `generat
 
 ## Evidence
 
-RESULTS_PENDING
+All results are from one CPU NUMA node (32 cores, AVX-512). **No GPU has run this code.**
+
+Published weights, greedy, 48 tokens after "Binary search on a sorted array works by", adaptive depth:
+
+| Target and drafter | Output with and without `--no-mtp` | Transactions | Proposals accepted |
+|---|---|---|---|
+| V4-Flash `60d8d707` with its embedded NextN layer | Identical | 20 | 28 of 28 |
+| Vision-Exp UD-Q8_K_XL with its embedded DSpark stages | Identical | 22 | 26 of 26 |
+
+That is one easy prompt per model. It shows that the exported drafters work with their targets. It is no estimate of the
+usual acceptance rate, and it contains no rejection.
+
+Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
+banks equal serial decode bit for bit at the same history, with accepted, partly accepted and corrected
+transactions; public generation equals ordinary decode; RAM and SSD prefixes restore to cold results; planning,
+admission and the prepared program charge and retire the drafter exactly. `V2_Integration_DeepSeekV4NextNReplay` and
+`V2_Integration_DeepSeekV4DSparkVerificationReplay` are in `ProductionTestPreflight`.
+
+Open: speed against `--no-mtp`, the CPU cost table, every GPU placement.

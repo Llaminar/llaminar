@@ -142,18 +142,20 @@ namespace llaminar2
             const bool predictor_repack_q4_0 =
                 resolveEffectiveMTPDraftDiet(shared.mtp_draft_diet, observed_cuda && cuda_allowed)
                     .repack_predictor_q4_0;
-            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0);
+            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0,
+                PlanningPairPublication::IncludeDrafterCapability);
             // Root authenticates learned weights before any hardware samples,
             // BOM search or rank selection. This fallible work stays inside the
             // metadata publication transaction so every discovery rank rejects
             // the same request rather than leaving followers in a collective.
-            if (retainsMTPGraphCapacity(shared.mtp))
+            if (retainsMTPGraphCapacity(shared.mtp) && !source->metadata().drafterPair())
                 (void)requireMTPWeightManifest(source->loader(),
                     source->loader().architecture(),
                     static_cast<int>(source->loader().blockCount()));
             return source->metadata();
         });
-        resolveMTPStartupPolicy(shared, metadata.memoryProfile());
+        // A drafter directory is resolved per candidate: only some placements support it.
+        if (!metadata.drafterPair()) resolveMTPStartupPolicy(shared, metadata.memoryProfile());
         resolveModelCollectiveStartupPolicy(shared, metadata.memoryProfile());
         phase("model_read_and_metadata");
         std::optional<PlanningCUDAPeerPushBudgets> peer_output;

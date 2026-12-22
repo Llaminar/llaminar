@@ -313,9 +313,9 @@ namespace llaminar2
             loader.setUseMmap(false);
             if (!loader.loadModel(path))
                 throw std::runtime_error("Cannot read planning metadata from " + path);
-            // Rank planning resolves the one drafter source here. The automatic
-            // search still prices target-only placements, so it leaves an
-            // embedded drafter unbound; an explicit one is never dropped.
+            // Startup and the automatic search resolve the one drafter source here.
+            // Measurements of the target alone leave an embedded drafter unbound;
+            // an explicit one is never dropped.
             if (publication == PlanningPairPublication::IncludeDrafterCapability || predictor)
                 loader.bindRequestedDrafter(predictor, SharedPredictorMaterialization::Active, predictor_repack_q4_0);
             loader.sealTensorSources();
@@ -344,6 +344,13 @@ namespace llaminar2
     const ModelLoader &PlanningModelSource::loader() const
     {
         if (!storage_) throw std::logic_error("Planning model source was moved from");
+        return storage_->loader;
+    }
+
+    ModelLoader &PlanningModelSource::drafterLoader() const
+    {
+        if (!storage_) throw std::logic_error("Planning model source was moved from");
+        (void)storage_->loader.requireActiveDrafterSource();
         return storage_->loader;
     }
 

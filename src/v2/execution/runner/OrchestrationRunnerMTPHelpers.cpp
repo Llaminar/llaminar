@@ -2817,6 +2817,13 @@ namespace llaminar2
                 mtp_stats_.draft_steps += attempted;
                 mtp_stats_.accepted_tokens += accepted;
                 mtp_stats_.rejected_tokens += rejectedTransactions;
+                if (!active_sampling_params_.is_greedy())
+                {
+                    // Each transaction tests its accepted proposals and at most the one that ended it.
+                    mtp_stats_.stochastic_accept_tests += accepted + rejectedTransactions;
+                    mtp_stats_.stochastic_accepts += accepted;
+                    mtp_stats_.stochastic_residual_samples += rejectedTransactions;
+                }
                 mtp_stats_.verifier_token_count += verifierRows;
                 mtp_stats_.transaction_commits += transactions;
                 mtp_stats_.last_transaction_draft_depth = lastDepth;

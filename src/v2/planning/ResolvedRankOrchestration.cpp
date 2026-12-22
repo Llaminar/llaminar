@@ -490,17 +490,30 @@ namespace llaminar2
         return policy == MTPSidecarDensePolicy::Automatic || policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
     }
 
-    /**
-     * @brief Name the first reason why this placement cannot run the drafter.
-     * @return nullopt if the drafter's method is implemented for the complete request.
-     * @details Speculation currently owns one unsharded continuation. The reasons
-     * are the same for a required and an automatic request; only their effect differs.
-     */
-    static std::optional<std::string> speculationUnsupported(const OrchestrationConfig &config,
-        const DrafterPlanningPair &pair, const ModelCapabilities &capabilities, int worldSize)
+    /** @return "embedded nextn drafter" and the like, as used in every message about it. */
+    static std::string drafterLabel(const DrafterPlanningPair &pair)
     {
+        return std::string(drafterOriginName(pair.origin)) + ' ' + std::string(drafterMethodName(pair.method)) + " drafter";
+    }
+
+    bool ResolvedRankOrchestration::speculationRequired(const OrchestrationConfig &config, const PlanningModelMetadata &model)
+    {
+        const auto &pair = model.drafterPair();
+        return pair && config.mtp_activation_policy != MTPActivationPolicy::Disabled &&
+            (config.mtp_activation_policy == MTPActivationPolicy::Enabled || config.mtp.enabled ||
+             pair->origin == DrafterOrigin::External);
+    }
+
+    // Speculation currently owns one unsharded continuation. The reasons are the
+    // same for a required and an automatic request; only their effect differs.
+    std::optional<std::string> ResolvedRankOrchestration::speculationUnsupported(
+        const OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize)
+    {
+        if (!model.drafterPair()) throw std::logic_error("Speculation support was asked of a model without a drafter");
+        const auto &pair = *model.drafterPair();
+        const auto capabilities = modelCapabilitiesOf(model.memoryProfile().architecture);
         if (config.planning_mode == OrchestrationPlanningMode::Automatic)
-            return "automatic placement prices the target alone; name the device";
+            return "its placement is not resolved yet";
         if (worldSize != 1 || !config.device_for_this_rank || config.cpu_global_tp_all_local || !config.device_map.empty() ||
             config.usesNamedDomains() || config.tp_degree != 1 || config.tp_local_degree != 1 || config.tp_global_degree != 1 ||
             config.pp_degree != 1 || !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan)
@@ -524,19 +537,22 @@ namespace llaminar2
     /**
      * @brief Resolve speculation once: off, or one method, source and width family.
      * @param config Rank configuration; the recurrent MTP projection is cleared because the plan replaces it.
-     * @param pair Authenticated descriptor of the one drafter source.
+     * @param model Metadata with the authenticated descriptor of the one drafter source.
+     * @param worldSize Execution ranks of the placement.
+     * @param note Receives what became of the drafter; the caller decides whether to print it.
      * @return The plan, or nullptr when speculation is off.
      * @throws std::invalid_argument If speculation is required (`--mtp`, `--mtp-model` or
      *         enabled configuration) but unsupported, or if an authored width is invalid.
      * @details An embedded drafter without a request is used wherever it is supported.
-     * Elsewhere the target runs as if no drafter were packed, and the log says why.
+     * Elsewhere the target runs as if no drafter were packed, and the note says why.
      */
     static std::shared_ptr<const deepseek4::SpeculativePlan> resolveSpeculation(
-        OrchestrationConfig &config, const DrafterPlanningPair &pair, const ModelCapabilities &capabilities, int worldSize)
+        OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize,
+        std::optional<ResolvedRankOrchestration::SpeculationNote> &note)
     {
+        const auto &pair = *model.drafterPair();
         const auto authored = config.mtp;
-        const std::string drafter = std::string(drafterOriginName(pair.origin)) + ' ' +
-            std::string(drafterMethodName(pair.method)) + " drafter";
+        const std::string drafter = drafterLabel(pair);
         if (config.mtp_activation_policy == MTPActivationPolicy::Disabled)
         {
             if (authored.graph_capacity_draft_tokens != 0)
@@ -544,13 +560,11 @@ namespace llaminar2
             config.mtp = {};
             return nullptr;
         }
-        const bool required = config.mtp_activation_policy == MTPActivationPolicy::Enabled || authored.enabled ||
-            pair.origin == DrafterOrigin::External;
-        if (const auto reason = speculationUnsupported(config, pair, capabilities, worldSize))
+        if (const auto reason = ResolvedRankOrchestration::speculationUnsupported(config, model, worldSize))
         {
-            if (required) throw std::invalid_argument("DeepSeek V4: cannot use the " + drafter + ": " + *reason);
-            LOG_WARN("DeepSeek V4: running without speculation. The " << drafter << " is not used: " << *reason
-                << ". --no-mtp silences this message; --mtp makes it an error");
+            if (ResolvedRankOrchestration::speculationRequired(config, model)) throw std::invalid_argument("DeepSeek V4: cannot use the " + drafter + ": " + *reason);
+            note = {false, "running without speculation. The " + drafter + " is not used: " + *reason +
+                ". --no-mtp silences this message; --mtp makes it an error"};
             config.mtp = {};
             config.mtp_activation_policy = MTPActivationPolicy::Disabled;
             return nullptr;
@@ -575,8 +589,8 @@ namespace llaminar2
         // Clear only the recurrent-layer capacity projection. The plan remains
         // active in the rank, and all weight, cache and factory quotes use it.
         config.mtp = {};
-        LOG_INFO("DeepSeek V4: speculative decoding with the " << drafter << ", " << (fixed ? "fixed depth " : "at most ")
-            << proposals << " draft tokens per step");
+        note = {true, "speculative decoding with the " + drafter + ", " + (fixed ? "fixed depth " : "at most ") +
+            std::to_string(proposals) + " draft tokens per step"};
         return std::make_shared<const deepseek4::SpeculativePlan>(std::move(plan));
     }
 
@@ -596,8 +610,9 @@ namespace llaminar2
 
         auto config = requested;
         std::shared_ptr<const deepseek4::SpeculativePlan> speculation;
-        if (const auto &pair = model.drafterPair())
-            speculation = resolveSpeculation(config, *pair, modelCapabilitiesOf(model.memoryProfile().architecture), inventory.world_size);
+        std::optional<SpeculationNote> speculation_note;
+        if (model.drafterPair())
+            speculation = resolveSpeculation(config, model, inventory.world_size, speculation_note);
         else
             resolveMTPStartupPolicy(config, model.memoryProfile());
         resolveModelCollectiveStartupPolicy(config, model.memoryProfile());
@@ -636,6 +651,7 @@ namespace llaminar2
             ResolvedRankOrchestration result(config, rank_plan, std::nullopt,
                 MoEExpertOverlayAuthorityPlanDisposition::SynthesizedPipeline);
             result.global_pipeline_ = global;
+            result.speculation_note_ = speculation_note;
             for (const auto *action : actions.executeStages())
             {
                 const auto original_stage=std::find_if(global.stages.begin(),global.stages.end(),
@@ -842,7 +858,9 @@ namespace llaminar2
             throw std::logic_error("DeepSeek-V4 speculation lost its original single continuation");
         rank_plan.speculation = std::move(speculation);
         requireValid(rank_plan.validate(), "Plan validation failed");
-        return ResolvedRankOrchestration(std::move(config), std::move(rank_plan),
+        ResolvedRankOrchestration result(std::move(config), std::move(rank_plan),
                                          std::move(overlay_execution), authority.disposition);
+        result.speculation_note_ = std::move(speculation_note);
+        return result;
     }
 }

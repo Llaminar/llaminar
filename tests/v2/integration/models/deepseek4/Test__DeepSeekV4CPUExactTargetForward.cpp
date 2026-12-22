@@ -7,6 +7,7 @@
  * one cold-quoted workspace for draft, grouped verifier and state publication.
  */
 #include "backends/BackendManager.h"
+#include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "execution/factory/InferenceRunnerFactory.h"
@@ -29,12 +30,14 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/OrchestrationCandidateAdmission.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
 #include "utils/MPISessionOwner.h"
 #include "utils/Sha256.h"
+#include "../../../utils/CPUExecutionTestGeometry.h"
 
 #include <gtest/gtest.h>
 #include <omp.h>
@@ -1012,6 +1015,90 @@ void checkPublicColdAdmission(const std::filesystem::path &path, DrafterMethod m
 } // namespace
 
 /** @brief Every case runs once per drafter method, in its own process under CTest. */
+/**
+ * @brief The automatic search must see the packed drafter, charge it, and keep the request in the saved plan.
+ * @details Search and admission read metadata only, so the described cards need not exist.
+ */
+void checkAutomaticPlanning(const std::filesystem::path &directory, DrafterMethod method)
+{
+    const auto target = directory / ("packed-" + std::string(drafterMethodName(method))) / "target.gguf";
+    const PlanningModelSource source(target.string(), {}, false, PlanningPairPublication::IncludeDrafterCapability);
+    ASSERT_TRUE(source.metadata().drafterPair());
+    ClusterInventory cluster;
+    cluster.world_size = 1;
+    auto &rank = cluster.ranks.emplace_back();
+    rank.rank = rank.local_rank = rank.node_id = 0;
+    rank.hostname = "node";
+    rank.numa_nodes = 1;
+    rank.cpu.numa_node = 0;
+    rank.cpu.memory_bytes = rank.cpu.free_memory_bytes = rank.cpu_memory_bytes = std::size_t{64} << 30;
+    rank.cpu_cores = rank.cpu_worker_threads = 8;
+    rank.cpu_execution = kSyntheticCPUExecutionGeometry;
+    for (int ordinal = 0; ordinal < 2; ++ordinal)
+    {
+        auto &card = rank.gpus.emplace_back();
+        card.type = DeviceType::CUDA;
+        card.local_device_id = ordinal;
+        card.numa_node = 0;
+        card.uuid = "cuda" + std::to_string(ordinal);
+        card.name = "NVIDIA GeForce RTX 3090";
+        card.memory_bytes = card.free_memory_bytes = std::size_t{24} << 30;
+        card.compute_units = 82;
+    }
+    rank.p2p_cuda.assign(4, true);
+    cluster.buildNodeAggregations();
+    const auto singleCPU = [&](MTPActivationPolicy policy, bool fixed) {
+        OrchestrationConfig request;
+        request.model_path = target.string();
+        request.max_seq_len = 256;
+        request.prefix_cache.enabled = false;
+        request.planning_mode = OrchestrationPlanningMode::Automatic;
+        request.mtp_activation_policy = policy;
+        request.mtp.enabled = policy == MTPActivationPolicy::Enabled;
+        if (fixed)
+        {
+            request.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+            request.mtp.draft_tokens = 2;
+        }
+        std::optional<AdmittedOrchestrationCandidate> found;
+        std::size_t proposals = 0;
+        visitAutomaticOrchestrationCandidates(request, source.metadata(), cluster, [&](auto candidate) {
+            ++proposals;
+            if (found || candidate.strategy != OrchestrationStrategy::SingleDevice ||
+                !candidate.config.device_for_this_rank || !candidate.config.device_for_this_rank->isCPU()) return;
+            found.emplace(AdmittedOrchestrationCandidate::admit(std::move(candidate), source,
+                {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8}));
+        });
+        if (!found) throw std::runtime_error("no single CPU placement was proposed");
+        return std::pair{std::move(*found), proposals};
+    };
+    const auto bytes = [](const AdmittedOrchestrationCandidate &candidate) {
+        return candidate.physicalAdmission().plan().find({0, DeviceId::cpu()})->bytes(PhysicalMemoryOwner::AdditionalModelWeights);
+    };
+    const auto [off, offProposals] = singleCPU(MTPActivationPolicy::Disabled, false);
+    EXPECT_FALSE(off.rankPlans().front().speculation);
+    EXPECT_FALSE(off.speculationNote());
+    EXPECT_EQ(bytes(off), 0u);
+    const auto [automatic, automaticProposals] = singleCPU(MTPActivationPolicy::Automatic, false);
+    ASSERT_TRUE(automatic.rankPlans().front().speculation);
+    EXPECT_EQ(automatic.rankPlans().front().speculation->method(), method);
+    ASSERT_TRUE(automatic.speculationNote());
+    EXPECT_TRUE(automatic.speculationNote()->used);
+    EXPECT_GT(bytes(automatic), 0u) << "the search must charge the drafter it enables";
+    EXPECT_EQ(automaticProposals, offProposals) << "an optional drafter must not remove placements";
+    const auto [required, requiredProposals] = singleCPU(MTPActivationPolicy::Enabled, true);
+    EXPECT_LT(requiredProposals, automaticProposals) << "a demanded drafter excludes placements that cannot run it";
+    // The saved document must resolve to the same speculation on the applying host.
+    const auto saved = deserializeOrchestrationConfig(serializeOrchestrationConfig(required.config()));
+    EXPECT_EQ(saved.mtp_activation_policy, MTPActivationPolicy::Enabled);
+    ExecutionPlanBuilder builder;
+    const auto again = ResolvedRankOrchestration::resolve(saved, source.metadata(), cluster, builder, 0);
+    ASSERT_TRUE(again.rankPlan().speculation);
+    EXPECT_EQ(again.rankPlan().speculation->comparisons(), 2);
+    EXPECT_EQ(again.rankPlan().speculation->depthPolicy(), SpeculativeDepthPolicy::Fixed);
+    EXPECT_EQ(automatic.config().mtp_activation_policy, MTPActivationPolicy::Automatic);
+}
+
 class DeepSeekV4CPUSpeculation : public ::testing::TestWithParam<DrafterMethod>
 {
 protected:
@@ -1027,6 +1114,9 @@ TEST_P(DeepSeekV4CPUSpeculation, FactorySealsAndRetiresThePreparedProgram)
 
 TEST_P(DeepSeekV4CPUSpeculation, PublicAdmissionChargesTheDrafterOnlyWhenActive)
 { checkPublicColdAdmission(fixtureDirectory(), GetParam()); }
+
+TEST_P(DeepSeekV4CPUSpeculation, AutomaticPlanningChargesAndPreservesTheDrafter)
+{ checkAutomaticPlanning(fixtureDirectory(), GetParam()); }
 
 TEST_P(DeepSeekV4CPUSpeculation, PublicGenerationMatchesOrdinaryDecodeAcrossRequests)
 { checkPublicCPUGeneration(fixtureDirectory(), GetParam()); }
