@@ -384,6 +384,7 @@ namespace llaminar2
             bool cancelled = false;
             int cached_prompt_tokens = 0;    ///< Prompt tokens restored from the prefix cache.
             int prefix_matched_blocks = 0;   ///< §8.3 matched logical blocks.
+            bool pooled_lookup_enabled = false; ///< Independent of the ring lookup/harvest contract.
             bool pooled_hit = false;         ///< §8.3 pooled hit observation.
             std::string pooled_source_tier;  ///< §8.3 pooled source tier ("disk"/"-").
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.

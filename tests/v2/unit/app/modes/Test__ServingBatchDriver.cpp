@@ -172,6 +172,16 @@ namespace llaminar2::test
                 {
                     ServingBatchEvent event;
                     event.id = it->request.id;
+                    event.prompt_tokens = static_cast<int>(it->request.prompt.size());
+                    // Only this namespace and retention class have a warm prefix.
+                    if (it->request.prompt_cache_key == "warm" && it->request.prompt_cache_retention == "24h")
+                    {
+                        event.prefix_cache_enabled = true;
+                        event.pooled_hit = true;
+                        event.pooled_source_tier = "ram";
+                        event.prefix_matched_blocks = 1;
+                        event.cached_prompt_tokens = 4;
+                    }
                     if (!it->forced.empty())
                     {
                         event.tokens.push_back(it->forced.front());
@@ -584,6 +594,59 @@ namespace llaminar2::test
         EXPECT_TRUE(next) << "row finished: the execution claim is free while the response publishes";
     }
 
+    /** @brief A single seat uses the same handler, session and transport as
+     *         multiple seats. The request key must reach the row and both HTTP
+     *         formats must publish the row's cached-token count exactly once. */
+    TEST(BatchedServingEndpoint, OneSeatPublishesRequestScopedPrefixInJSONAndSSE)
+    {
+        FakeServingRunner runner;
+        runner.simulateInitialized();
+        runner.resident_capacity = 1;
+        EXPECT_CALL(runner, prefill(::testing::_)).Times(0);
+        EXPECT_CALL(runner, decodeStep()).Times(0);
+        ::testing::NiceMock<MockTokenizer> tokenizer;
+        ON_CALL(tokenizer, encodeChat(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+            .WillByDefault(::testing::Return(prompt(8)));
+        ON_CALL(tokenizer, decode_token(::testing::_)).WillByDefault(::testing::Return("x"));
+        ChatCompletionHandler handler(runner, tokenizer, "fixture-model");
+        ServingBatchDriver driver(runner, 1, kContext);
+        handler.setGenerationLaneFactory(
+            [&driver] { return driver.makeLane(); },
+            [&driver](const std::function<void(IOrchestrationRunner &)> &access) { driver.call(access); });
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        ServingResponseLeasePool leases(resolveInstalledServingCapacity(ServingCapacityRequest::authored(1, 2, 1)));
+        httplib::Server server;
+        configureInferenceHttpServer(server, std::size_t{4});
+        registerChatCompletionEndpoint(server, handler, leases, {}, [&driver] { return driver.failure(); });
+        const int port = server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        std::thread listener([&] { listenInferenceHttpServer(server); });
+        httplib::Client client("127.0.0.1", port);
+        nlohmann::json body = {{"messages", {{{"role", "user"}, {"content", "hello"}}}},
+                               {"max_tokens", 2}, {"prompt_cache_key", "warm"}, {"prompt_cache_retention", "24h"}};
+        auto ordinary = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        body["stream"] = true;
+        body["stream_options"] = {{"include_usage", true}};
+        auto stream = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        server.stop();
+        listener.join();
+        driver.stop();
+        ASSERT_TRUE(ordinary);
+        ASSERT_TRUE(stream);
+        ASSERT_EQ(ordinary->status, 200) << ordinary->body;
+        ASSERT_EQ(stream->status, 200) << stream->body;
+        EXPECT_EQ(nlohmann::json::parse(ordinary->body)["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        EXPECT_NE(stream->body.find(R"("cached_tokens":4)"), std::string::npos) << stream->body;
+        EXPECT_NE(stream->body.find("data: [DONE]"), std::string::npos);
+        const auto stats = handler.runtimeStats();
+        EXPECT_EQ(stats["prefix_cache"]["lookups"], 2);
+        EXPECT_EQ(stats["prefix_cache"]["partial_hits"], 2);
+        EXPECT_EQ(stats["prefix_cache"]["matched_tokens"], 8);
+        EXPECT_EQ(leases.snapshot().responses, 0u);
+        EXPECT_EQ(leases.snapshot().executing, 0u);
+    }
+
     TEST(BatchedServingEndpoint, DisconnectWhileQueuedReleasesAdmissionWithinABound)
     {
         // Real HTTP serving over the scripted runner: the request can never
@@ -605,7 +668,7 @@ namespace llaminar2::test
         ServingResponseLeasePool leases(resolveInstalledServingCapacity(ServingCapacityRequest::authored(2, 4, 2)));
         httplib::Server server;
         configureInferenceHttpServer(server, std::size_t{6});
-        registerBatchedChatCompletionEndpoint(server, handler, leases, {}, [] { return std::string{}; });
+        registerChatCompletionEndpoint(server, handler, leases, {}, [] { return std::string{}; });
         const int port = server.bind_to_any_port("127.0.0.1");
         ASSERT_GT(port, 0);
         std::thread listener([&] { listenInferenceHttpServer(server); });

@@ -446,9 +446,10 @@ By default the server runs one request at a time. `--parallel N` runs N
 requests at the same time with continuous batching. Up to 32 more requests
 wait in arrival order (or are still being delivered); beyond that the server
 answers HTTP 503. N is exact: if the system cannot run N requests at once,
-startup fails instead of serializing. Continuous batching is currently
-available for a single CPU participant; other topologies keep the serialized
-path.
+startup fails instead of serializing. Supported single-CPU runners use
+continuous batching even at `--parallel 1`. Runners without serving rows,
+including GPU and multi-rank configurations, still use single-request
+execution and reject larger values. Both use one HTTP route for JSON and SSE.
 
 On a single CPU participant running a dense model without MTP, with fp32 or
 q16_1 KV storage, the server keeps the KV cache of all requests in one shared
@@ -1420,9 +1421,12 @@ curl -X PUT http://localhost:8080/stats
 active/queued requests; cumulative and last-request token counts, timings,
 prefix reuse and MTP acceptance; and actual HTTP status-code counts. It reads
 bounded host observations and never queries or synchronizes the GPU. The
-inference worker stays serialized; up to 32 generation responses may be
-admitted, with excess requests receiving HTTP 503. Independent HTTP capacity
-keeps stats and discovery available while generations wait.
+response lease stays charged until the HTTP writer finishes or disconnects,
+even if generation has already released its slot. Independent HTTP capacity
+keeps stats and discovery available while generations wait. On pooled CPU
+runners, `prompt_cache_key` selects the prefix namespace; enabled lookups
+count both hits and misses. The per-request `usage.prompt_tokens_details.cached_tokens`
+and `prefix_cache.matched_tokens` count restored tokens, not allocated pages.
 
 `resources` contains process RSS/peak RSS, anonymous/file/shared RSS, swap,
 threads, open descriptors, CPU time/interval utilization and I/O counters;

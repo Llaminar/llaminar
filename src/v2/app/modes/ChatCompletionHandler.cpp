@@ -1345,7 +1345,7 @@ namespace llaminar2
         HttpRuntimeStats::Request &observation)
     {
         // Fresh generation state for this request
-        lane.beginRequest();
+        lane.beginRequest(request.prompt_cache_retention, request.prompt_cache_key);
 
         // Per-field merge of model-recommended defaults: the model defaults apply to
         // any field the client did NOT explicitly set. Use the loaded revision

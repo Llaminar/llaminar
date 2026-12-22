@@ -588,353 +588,220 @@ namespace llaminar2
                     {"disk_budget_bytes", runtime.prefix_cache.disk_budget_bytes}}}}}};
     }
 
-    void registerChatCompletionEndpoint(httplib::Server &server, ChatCompletionHandler &handler,
-                                        SerializedInferenceExecutor &inference_executor,
-                                        HttpStreamObserver stream_observer)
+    namespace
     {
-        server.Post("/v1/chat/completions",
-                 [&handler, &inference_executor, stream_observer = std::move(stream_observer)](const httplib::Request &req, httplib::Response &res)
-                 {
-                     const HttpRequestArrival arrival;
-                     // Parse before spending an inference reservation.
-                     ChatCompletionResponse parse_error;
-                     auto parsed_request = ChatCompletionHandler::parseRequest(req.body, parse_error);
+        /**
+         * @brief One response reservation retained by the transport, not by the
+         *        handler stack. The runner owner alone decides where work runs.
+         *        No request may change owners after admission.
+         */
+        class ChatAdmission
+        {
+            using Row = std::shared_ptr<ServingResponseLeasePool::Lease>;
+            using Worker = std::shared_ptr<SerializedInferenceExecutor::Reservation>;
+            std::variant<Row, Worker> claim_;
 
-                     if (!parsed_request)
-                     {
-                         res.status = parse_error.http_status;
-                         res.set_content(parse_error.json_body, "application/json");
-                         return;
-                     }
+        public:
+            explicit ChatAdmission(ChatAdmissionSource source)
+            {
+                if (auto *pool = std::get_if<std::reference_wrapper<ServingResponseLeasePool>>(&source))
+                    claim_ = pool->get().tryAcquire();
+                else
+                    claim_ = std::get<std::reference_wrapper<SerializedInferenceExecutor>>(source).get().tryReserve();
+            }
 
-                     auto admission = inference_executor.tryReserve();
-                     if (!admission)
-                     {
-                         res.status = 503;
-                         res.set_content(json{{"error", {{"message", "Inference request capacity is full"},
-                             {"type", "server_busy"}, {"code", "inference_queue_full"}}}}.dump(),
-                             "application/json");
-                         return;
-                     }
+            explicit operator bool() const
+            {
+                return std::visit([](const auto &claim) { return bool(claim); }, claim_);
+            }
 
-                     if (parsed_request->stream)
-                     {
-                         auto streamed_response_body = traceAccessLoggingEnabled()
-                                                           ? std::make_shared<std::string>()
-                                                           : nullptr;
-                         if (stream_observer) stream_observer(req, streamed_response_body);
+            template <typename Work>
+            ChatCompletionResponse run(const std::shared_ptr<ServingRequestCancellation> &cancel, Work &&work) const
+            {
+                if (const auto *row = std::get_if<Row>(&claim_))
+                {
+                    ServingBatchDriver::RequestScope scope(cancel, *row);
+                    return work();
+                }
+                return std::get<Worker>(claim_)->run(std::forward<Work>(work));
+            }
 
-                         // SSE streaming response
-                         // §10.1 INDEPENDENT WRITERS (v52, accepted channel):
-                         // run() is ONLY the producer (enqueue, no socket); the
-                         // httplib PROVIDER THREAD is the network writer (drains,
-                         // owns every sink.write). The WRITER LIFECYCLE is a
-                         // NONCOPYABLE owner/state allocated BEFORE the producer
-                         // launch (no unowned thread on any throw), close+join
-                         // exactly once, and the terminal verdict joins the
-                         // producer outcome with the transport outcome: an
-                         // exception mid-stream can never falsely Drain.
-                         auto retained_admission = admission;
-                         auto stream_request = std::move(*parsed_request);
-                         // QUEUED-PAYLOAD WINDOW QUOTA (PROVISIONAL POLICY):
-                         // max_entries = response-limit tokens x 2 (reasoning and
-                         // answer can both publish per token) + a provisional
-                         // framing-line allowance (role/finish/usage/DONE/tool-
-                         // flush). This is an honest provisional quota policy:
-                         // exact handler publication geometry is an OPEN
-                         // derivation — NOT certified. Bytes are UNBOUNDED here
-                         // (no guessed per-token byte constant; physical/admitted
-                         // byte authority (PMA-backed output window) is a
-                         // separate open admission piece, NOT claimed).
-                         auto channel = std::make_shared<SSEPublishChannel>(
-                             SSEPublishChannelBudget::forRequest(
-                                 stream_request.max_tokens));
-                         auto transport_open = std::make_shared<std::atomic<bool>>(true);
-                         auto writer_finished = std::make_shared<std::atomic<bool>>(false);
-                         auto writer_failed = std::make_shared<std::atomic<bool>>(false);
-                         auto producer_error = std::make_shared<std::exception_ptr>(nullptr);
-                         struct SSEWriterLifecycle
-                         {
-                             std::shared_ptr<SSEPublishChannel> channel;
-                             std::shared_ptr<std::atomic<bool>> retired;
-                             std::unique_ptr<std::thread> producer;
-                             SSEWriterLifecycle(std::shared_ptr<SSEPublishChannel> ch)
-                                 : channel(std::move(ch)),
-                                   retired(std::make_shared<std::atomic<bool>>(false)) {}
-                             ~SSEWriterLifecycle()
-                             {
-                                 if (!retired->exchange(true))
-                                 {
-                                     channel->close();
-                                     if (producer && producer->joinable())
-                                         producer->join();
-                                 }
-                             }
-                             SSEWriterLifecycle(const SSEWriterLifecycle &) = delete;
-                             SSEWriterLifecycle &operator=(const SSEWriterLifecycle &) = delete;
-                         };
-                         // OWNER/STATE FIRST (retired flag + channel ownership);
-                         // the thread is installed into it only afterwards, so a
-                         // failed launch never leaves an unowned joinable thread.
-                         auto lifecycle = std::make_shared<SSEWriterLifecycle>(channel);
-                         lifecycle->producer = std::make_unique<std::thread>(
-                             [&handler, producer_error, retained_admission, channel, transport_open,
-                              stream_request = std::move(stream_request), arrival] mutable {
-                                 try
-                                 {
-                                     retained_admission->run([&] {
-                                         auto enqueue = [channel, transport_open](const std::string &line) -> bool
-                                         {
-                                             if (!transport_open->load())
-                                                 return false;
-                                             return channel->push(line);
-                                         };
-                                         return handler.publishStreamingRequest(stream_request, enqueue, arrival);
-                                     });
-                                 }
-                                 catch (...)
-                                 {
-                                     *producer_error = std::current_exception();
-                                 }
-                                 channel->close();
-                             });
-                         res.set_chunked_content_provider(
-                             "text/event-stream",
-                             [channel, transport_open, writer_finished, writer_failed,
-                              streamed_response_body](size_t /*offset*/, httplib::DataSink &sink) -> bool
-                             {
-                                 for (;;)
-                                 {
-                                     auto line = channel->popOrClosed();
-                                     if (!line)
-                                         break;
-                                     if (streamed_response_body)
-                                         streamed_response_body->append(*line);
-                                     if (!sink.write(line->c_str(), line->size()))
-                                     {
-                                         writer_failed->store(true);
-                                         transport_open->store(false);
-                                         channel->close();
-                                         return false;
-                                     }
-                                 }
-                                 sink.done();
-                                 writer_finished->store(true);
-                                 return true;
-                             },
-                             [retained_admission, lifecycle, transport_open,
-                              writer_finished, writer_failed, producer_error](bool native_success)
-                             {
-                                 if (!lifecycle->retired->exchange(true))
-                                 {
-                                     transport_open->store(false);
-                                     lifecycle->channel->close();
-                                     if (lifecycle->producer && lifecycle->producer->joinable())
-                                         lifecycle->producer->join();
-                                 }
-                                 // Join the PRODUCER outcome with the TRANSPORT
-                                 // outcome: an exception mid-stream (truncated or
-                                 // empty output with successful native framing)
-                                 // must never be reported as Drained. Fatal
-                                 // invalid-state/join semantics are NOT
-                                 // suppressed here (no try/catch around close or
-                                 // join); only the terminal verdict is computed
-                                 // without throwing.
-                                 const bool producer_ok =
-                                     (producer_error == nullptr || *producer_error == nullptr);
-                                 const bool writer_ok =
-                                     writer_finished->load() && !writer_failed->load();
-                                 retained_admission->publicationTerminal(
-                                     native_success && writer_ok && producer_ok);
-                             });
-                     }
-                     else
-                     {
-                         // Non-streaming response
-                         auto response = admission->run([&] { return handler.handleRequest(*parsed_request, arrival); });
-                         res.status = response.http_status;
-                         // §10.1 TERMINAL OWNERSHIP (S2): the body is handed to the
-                         // transport as a ONE-SHOT provider, so the reservation is
-                         // RETAINED through write_response_core and the typed close runs
-                         // at the provider boundary only when the body write was
-                         // accepted. A rejected write leaves the reservation on the
-                         // honest abandoned path (destructor release) — never a
-                         // fabricated success close.
-                         const auto body = std::make_shared<std::string>(response.json_body);
-                         // The reservation is RETAINED through the transport write
-                         // (captured by the provider). NON-CHUNKED VERDICT: the close
-                         // runs inside the provider, gated on the accepted body write;
-                         // a rejected write leaves the honest abandoned path.
-                         res.set_content_provider(
-                             "application/json",
-                             [admission = std::move(admission), body](size_t, httplib::DataSink &sink) -> bool
-                             {
-                                 if (!sink.write(body->data(), body->size()))
-                                     return false;
-                                 sink.done();
-                                 admission->publicationInFlight();
-                                 admission->publicationDetached();
-                                 admission->publicationFinished();
-                                 return true;
-                             },
-                             [](bool) {});
-                     }
-                 });
+            void terminal(bool drained) const
+            {
+                if (const auto *worker = std::get_if<Worker>(&claim_))
+                    (*worker)->publicationTerminal(drained);
+                // Row execution is retired by the driver, independently of
+                // the last reference to this response's publication lease.
+            }
+        };
+
+        /**
+         * @brief Own the SSE producer before installing any provider callbacks.
+         *        Closing the channel releases a blocked enqueue before join.
+         *        The thread never retains its owner; unwinding provider setup
+         *        must be able to destroy this object and join that thread.
+         */
+        struct ChatPublication
+        {
+            ChatAdmission admission;
+            std::shared_ptr<SSEPublishChannel> channel;
+            std::shared_ptr<ServingRequestCancellation> cancellation = std::make_shared<ServingRequestCancellation>();
+            bool produced = false; // observed only after join
+            bool written = false;  // provider and releaser run on the HTTP thread
+            std::thread producer;
+
+            ChatPublication(ChatAdmission claim, SSEPublishChannelBudget budget)
+                : admission(std::move(claim)), channel(std::make_shared<SSEPublishChannel>(budget)) {}
+            ChatPublication(const ChatPublication &) = delete;
+            ChatPublication &operator=(const ChatPublication &) = delete;
+            ~ChatPublication() { stop(); }
+
+            void cancel()
+            {
+                channel->close();
+                cancellation->cancel();
+            }
+
+            void stop()
+            {
+                if (producer.joinable())
+                {
+                    cancel();
+                    producer.join();
+                }
+            }
+        };
     }
 
-    /**
-     * @brief Chat endpoint for continuous batching.
-     *
-     * Each request runs its chat handler on its own thread; generation goes
-     * through the handler's batched lane into the runner-owned serving
-     * session, so concurrent requests share execution. Admission takes a
-     * PMA-backed response lease from @p leases (R responses, S + Q executing);
-     * beyond that the server answers 503 without queueing.
-     */
-    void registerBatchedChatCompletionEndpoint(
-        httplib::Server &server, ChatCompletionHandler &handler, ServingResponseLeasePool &leases,
-        HttpStreamObserver stream_observer, std::function<std::string()> serving_failure)
+    void registerChatCompletionEndpoint(httplib::Server &server, ChatCompletionHandler &handler,
+                                        ChatAdmissionSource source, HttpStreamObserver stream_observer,
+                                        std::function<std::string()> serving_failure)
     {
         server.Post("/v1/chat/completions",
-                 [&handler, &leases, stream_observer = std::move(stream_observer),
-                  serving_failure = std::move(serving_failure)](
-                     const httplib::Request &req, httplib::Response &res)
-                 {
-                     if (const auto failure = serving_failure(); !failure.empty())
-                     {
-                         res.status = 503;
-                         res.set_content(json{{"error", {{"message", failure}, {"type", "server_error"},
-                             {"code", "serving_failed"}}}}.dump(), "application/json");
-                         return;
-                     }
-                     const HttpRequestArrival arrival;
-                     ChatCompletionResponse parse_error;
-                     auto parsed_request = ChatCompletionHandler::parseRequest(req.body, parse_error);
-                     if (!parsed_request)
-                     {
-                         res.status = parse_error.http_status;
-                         res.set_content(parse_error.json_body, "application/json");
-                         return;
-                     }
-                     // Response lease (R) + execution claim (S + Q); the last
-                     // owner (handler call or streaming producer) releases it.
-                     auto admitted = leases.tryAcquire();
-                     if (!admitted)
-                     {
-                         res.status = 503;
-                         res.set_content(json{{"error", {{"message", "Inference request capacity is full"},
-                             {"type", "server_busy"}, {"code", "inference_queue_full"}}}}.dump(),
-                             "application/json");
-                         return;
-                     }
+            [&handler, source, stream_observer = std::move(stream_observer),
+             serving_failure = std::move(serving_failure)](const httplib::Request &req, httplib::Response &res)
+        {
+            if (const auto failure = serving_failure ? serving_failure() : std::string{}; !failure.empty())
+            {
+                res.status = 503;
+                res.set_content(json{{"error", {{"message", failure}, {"type", "server_error"},
+                    {"code", "serving_failed"}}}}.dump(), "application/json");
+                return;
+            }
+            const HttpRequestArrival arrival;
+            ChatCompletionResponse parse_error;
+            auto request = ChatCompletionHandler::parseRequest(req.body, parse_error);
+            if (!request)
+            {
+                res.status = parse_error.http_status;
+                res.set_content(parse_error.json_body, "application/json");
+                return;
+            }
+            // Validate malformed requests independently of model occupancy.
+            ChatAdmission admission(source);
+            if (!admission)
+            {
+                res.status = 503;
+                res.set_content(json{{"error", {{"message", "Inference request capacity is full"},
+                    {"type", "server_busy"}, {"code", "inference_queue_full"}}}}.dump(), "application/json");
+                return;
+            }
 
-                     if (!parsed_request->stream)
-                     {
-                         // Non-streaming clients are never written to while
-                         // waiting: probe the socket so a disconnect cancels.
-                         auto cancellation = std::make_shared<ServingRequestCancellation>();
-                         cancellation->setConnectionProbe(req.is_connection_closed);
-                         ServingBatchDriver::RequestScope scope(cancellation, admitted);
-                         const auto response = handler.handleRequest(*parsed_request, arrival);
-                         res.status = response.http_status;
-                         res.set_content(response.json_body, "application/json");
-                         return;
-                     }
+            if (!request->stream)
+            {
+                auto cancellation = std::make_shared<ServingRequestCancellation>();
+                cancellation->setConnectionProbe(req.is_connection_closed);
+                auto response = admission.run(cancellation, [&] { return handler.handleRequest(*request, arrival); });
+                res.status = response.http_status;
+                // Retain the response even after generation has released its slot.
+                // Only the native releaser knows whether the complete write succeeded.
+                auto body = std::make_shared<std::string>(std::move(response.json_body));
+                res.set_content_provider(body->size(), "application/json",
+                    [body](size_t offset, size_t length, httplib::DataSink &sink) {
+                        return sink.write(body->data() + offset, length);
+                    },
+                    [admission = std::move(admission)](bool success) { admission.terminal(success); });
+                return;
+            }
 
-                     auto streamed_response_body = traceAccessLoggingEnabled()
-                                                       ? std::make_shared<std::string>()
-                                                       : nullptr;
-                     if (stream_observer) stream_observer(req, streamed_response_body);
-                     auto stream_request = std::move(*parsed_request);
-                     // Producer line + queued lines + the writer's in-flight
-                     // line stay within the per-response budget the PMA
-                     // serving pool committed: the handler splits text into
-                     // deltas of at most kMaxEventBytes, and a slow reader
-                     // blocks only its own producer (and so its grants).
-                     auto budget = SSEPublishChannelBudget::forRequest(stream_request.max_tokens);
-                     budget.max_buffered_bytes = SSEPublishChannelBudget::queuedBytesWithin(
-                         static_cast<std::size_t>(ServingPoolPerResponseBudget::defaultPolicy().bytes_per_response));
-                     auto channel = std::make_shared<SSEPublishChannel>(budget);
-                     auto transport_open = std::make_shared<std::atomic<bool>>(true);
-                     // The producer runs the handler; the provider thread is the
-                     // only socket writer. Closing the channel or the transport
-                     // retires the producer, which cancels its serving request.
-                     // Transport close cancels the serving request at once,
-                     // even while it is queued or waiting for its consumer.
-                     auto cancellation = std::make_shared<ServingRequestCancellation>();
-                     auto producer = std::make_shared<std::thread>(
-                         [&handler, channel, transport_open, admitted, arrival, cancellation,
-                          stream_request = std::move(stream_request)]() mutable {
-                             ServingBatchDriver::RequestScope scope(cancellation, admitted);
-                             try
-                             {
-                                 auto enqueue = [channel, transport_open](const std::string &line) -> bool {
-                                     return transport_open->load() && channel->push(line);
-                                 };
-                                 (void)handler.publishStreamingRequest(stream_request, enqueue, arrival);
-                             }
-                             catch (const std::exception &error)
-                             {
-                                 LOG_ERROR("[Server] batched streaming request failed: " << error.what());
-                             }
-                             channel->close();
-                         });
-                     res.set_chunked_content_provider(
-                         "text/event-stream",
-                         [channel, transport_open, cancellation, streamed_response_body](size_t, httplib::DataSink &sink) -> bool {
-                             // Idle polls between SSE keep-alive comments (10 s).
-                             constexpr int kHeartbeatPolls = 50;
-                             int idle_polls = 0;
-                             for (;;)
-                             {
-                                 std::string line;
-                                 const auto status =
-                                     channel->popOrClosedFor(std::chrono::milliseconds(200), line);
-                                 if (status == SSEPublishChannel::PopStatus::Closed)
-                                     break;
-                                 // While the request waits (queued, prefilling or
-                                 // paced) probe the client (writability plus a
-                                 // socket liveness peek) so a disconnect frees
-                                 // its slot without waiting for the next token,
-                                 // and periodically send an SSE comment, which a
-                                 // reset connection turns into a write error.
-                                 bool alive = true;
-                                 if (status == SSEPublishChannel::PopStatus::Line)
-                                 {
-                                     idle_polls = 0;
-                                     alive = sink.write(line.c_str(), line.size());
-                                 }
-                                 else if (++idle_polls >= kHeartbeatPolls)
-                                 {
-                                     idle_polls = 0;
-                                     static constexpr char kHeartbeat[] = ": keep-alive\n\n";
-                                     alive = sink.write(kHeartbeat, sizeof(kHeartbeat) - 1);
-                                 }
-                                 else
-                                 {
-                                     alive = sink.is_writable();
-                                 }
-                                 if (!alive)
-                                 {
-                                     transport_open->store(false);
-                                     cancellation->cancel();
-                                     channel->close();
-                                     return false;
-                                 }
-                                 if (status == SSEPublishChannel::PopStatus::Line && streamed_response_body)
-                                     streamed_response_body->append(line);
-                             }
-                             sink.done();
-                             return true;
-                         },
-                         [producer, channel, transport_open, cancellation](bool) {
-                             transport_open->store(false);
-                             cancellation->cancel();
-                             channel->close();
-                             if (producer->joinable())
-                                 producer->join();
-                         });
-                 });
+            auto streamed_response_body = traceAccessLoggingEnabled() ? std::make_shared<std::string>() : nullptr;
+            if (stream_observer) stream_observer(req, streamed_response_body);
+            auto budget = SSEPublishChannelBudget::forRequest(request->max_tokens);
+            budget.max_buffered_bytes = SSEPublishChannelBudget::queuedBytesWithin(
+                static_cast<std::size_t>(ServingPoolPerResponseBudget::defaultPolicy().bytes_per_response));
+            auto publication = std::make_shared<ChatPublication>(std::move(admission), budget);
+            publication->producer = std::thread(
+                [&handler, state = publication.get(), arrival, request = std::move(*request)] {
+                    try
+                    {
+                        state->admission.run(state->cancellation, [&] {
+                            return handler.publishStreamingRequest(request, [state](const std::string &line) {
+                                return state->channel->push(line);
+                            }, arrival);
+                        });
+                        state->produced = true;
+                    }
+                    catch (const std::exception &error)
+                    {
+                        LOG_ERROR("[Server] streaming request failed: " << error.what());
+                    }
+                    catch (...)
+                    {
+                        LOG_ERROR("[Server] unknown streaming request failure");
+                    }
+                    state->channel->close();
+                });
+            res.set_chunked_content_provider("text/event-stream",
+                [publication, streamed_response_body](size_t, httplib::DataSink &sink) {
+                    // Idle polls between SSE keep-alive comments (10 s).
+                    constexpr int kHeartbeatPolls = 50;
+                    int idle_polls = 0;
+                    for (;;)
+                    {
+                        std::string line;
+                        const auto status =
+                            publication->channel->popOrClosedFor(std::chrono::milliseconds(200), line);
+                        if (status == SSEPublishChannel::PopStatus::Closed)
+                            break;
+                        // While the request waits (queued, prefilling or
+                        // paced) probe the client (writability plus a
+                        // socket liveness peek) so a disconnect frees
+                        // its slot without waiting for the next token,
+                        // and periodically send an SSE comment, which a
+                        // reset connection turns into a write error.
+                        bool alive = true;
+                        if (status == SSEPublishChannel::PopStatus::Line)
+                        {
+                            idle_polls = 0;
+                            alive = sink.write(line.c_str(), line.size());
+                        }
+                        else if (++idle_polls >= kHeartbeatPolls)
+                        {
+                            idle_polls = 0;
+                            static constexpr char kHeartbeat[] = ": keep-alive\n\n";
+                            alive = sink.write(kHeartbeat, sizeof(kHeartbeat) - 1);
+                        }
+                        else
+                        {
+                            alive = sink.is_writable();
+                        }
+                        if (!alive)
+                        {
+                            publication->cancel();
+                            return false;
+                        }
+                        if (status == SSEPublishChannel::PopStatus::Line && streamed_response_body)
+                            streamed_response_body->append(line);
+                    }
+                    sink.done();
+                    publication->written = true;
+                    return true;
+                },
+                [publication](bool success) {
+                    publication->stop();
+                    publication->admission.terminal(success && publication->written && publication->produced);
+                });
+        });
     }
 
     int ServerMode::execute(AppContext &ctx)
@@ -1242,8 +1109,6 @@ namespace llaminar2
                     return 1;
                 }
                 *serving_failure = [driver = batch_driver.get()] { return driver->failure(); };
-                registerBatchedChatCompletionEndpoint(svr, handler, *response_leases, stream_observer,
-                                                      [driver = batch_driver.get()] { return driver->failure(); });
                 *queue_stats = [leases = response_leases.get(), driver = batch_driver.get()] {
                     const auto lease_state = leases->snapshot();
                     const auto occupancy = driver->occupancy();
@@ -1261,10 +1126,10 @@ namespace llaminar2
                          << resolved_capacity->queueCapacity() << ", response buffers="
                          << response_leases->snapshot().committed_bytes << " bytes)");
             }
-            else
-            {
-                registerChatCompletionEndpoint(svr, handler, *serialized_executor, stream_observer);
-            }
+            const ChatAdmissionSource source = response_leases
+                ? ChatAdmissionSource{std::ref(*response_leases)}
+                : ChatAdmissionSource{std::ref(*serialized_executor)};
+            registerChatCompletionEndpoint(svr, handler, source, stream_observer, *serving_failure);
 
             // Bind the socket before announcing readiness. cpp-httplib combines
             // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()

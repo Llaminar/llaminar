@@ -244,6 +244,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     PooledServingObservation seen;
     ASSERT_TRUE(owner.admitSlot(0, 401, "24h", "k", prompt, restored, error, &seen))
         << error;
+    EXPECT_TRUE(seen.lookup_enabled);
     EXPECT_FALSE(seen.hit);
     auto *first = owner.bindingFor(0);
     ASSERT_NE(first, nullptr);
@@ -255,6 +256,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     seen = {};
     ASSERT_TRUE(owner.admitSlot(1, 402, "24h", "k", prompt, restored, error, &seen))
         << error;
+    EXPECT_TRUE(seen.lookup_enabled);
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.restored_rows, 11);
     EXPECT_EQ(seen.matched_blocks, 2);
@@ -1002,6 +1004,7 @@ public:
         }
         restored = full_hit_restored > 0 ? full_hit_restored : (slot == 0 ? 2 : 0);
         observation = PooledServingObservation{};
+        observation.lookup_enabled = true;
         observation.hit = slot == 0;
         observation.restored_rows = restored;
         observation.matched_blocks = slot == 0 ? 1 : 0;
@@ -1053,6 +1056,8 @@ TEST(PooledServingSlotOwner, MixedParticipantsCarryOwnPooledObservation)
     const auto *hit = &terminal[0];
     const auto *miss = &terminal[1];
     if (hit->id == 22u) std::swap(hit, miss);
+    EXPECT_TRUE(hit->prefix_cache_enabled);
+    EXPECT_TRUE(miss->prefix_cache_enabled);
     EXPECT_EQ(hit->id, 21u);
     EXPECT_TRUE(hit->pooled_hit) << "slot 0 hit observation";
     EXPECT_EQ(hit->pooled_source_tier, "disk");
@@ -1149,7 +1154,10 @@ TEST(PooledServingSlotOwner, PlanStepHoldsRowsToKeepACompletionOrder)
         std::vector<int32_t> prompt(16);
         for (int i = 0; i < 16; ++i) prompt[i] = 100 * (slot + 1) + i;
         ASSERT_EQ(owner.admissionVerdict(128, error), PooledAdmission::Admit) << error;
-        ASSERT_TRUE(owner.admitSlot(slot, 70 + slot, "", "", prompt, restored, error)) << error;
+        PooledServingObservation observed;
+        observed.lookup_enabled = true; // admission must reset the previous observation
+        ASSERT_TRUE(owner.admitSlot(slot, 70 + slot, "", "", prompt, restored, error, &observed)) << error;
+        EXPECT_FALSE(observed.lookup_enabled);
         owner.setPeakRows(slot, 128);
     }
     // Lockstep growth of both seats, 16 rows per step; a seat that reaches

@@ -21492,7 +21492,7 @@ add_v2_test(V2_Unit_ServingBatchDriver
 )
 add_v2_test(V2_Integration_ServingBatchDriverLifecycle
     COMMAND $<TARGET_FILE:v2_test_serving_batch_driver>
-        --gtest_filter=ServingBatchDriverLifecycle.*
+        --gtest_filter=ServingBatchDriverLifecycle.*:BatchedServingEndpoint.*:ServingResponseLeasePool.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Server;ContinuousBatching;Regression"
     MPI_PROCS 1
     NO_MODELS

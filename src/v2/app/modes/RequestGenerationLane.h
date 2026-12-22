@@ -28,7 +28,7 @@ namespace llaminar2
         virtual ~IRequestGenerationLane() = default;
 
         /** @brief Start a fresh request (empty generation state). */
-        virtual void beginRequest() = 0;
+        virtual void beginRequest(const std::string &retention = {}, const std::string &cache_key = {}) = 0;
 
         /** @brief Install the request's sampling law (may throw on unsupported laws). */
         virtual void setSamplingParams(const SamplingParams &params) = 0;
@@ -80,7 +80,7 @@ namespace llaminar2
         DirectGenerationLane(const DirectGenerationLane &) = delete;
         DirectGenerationLane &operator=(const DirectGenerationLane &) = delete;
 
-        void beginRequest() override { runner_.clearCache(); }
+        void beginRequest(const std::string &, const std::string &) override { runner_.clearCache(); }
         void setSamplingParams(const SamplingParams &params) override { runner_.setSamplingParams(params); }
         void setStopTokens(const std::vector<int32_t> &tokens) override { runner_.setStopTokens(tokens); }
         bool prefill(const std::vector<int32_t> &tokens) override { return runner_.prefill(tokens); }

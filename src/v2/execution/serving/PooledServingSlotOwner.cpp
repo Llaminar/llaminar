@@ -352,6 +352,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         return true;
     }
 
+    if (observation)
+        observation->lookup_enabled = true;
+
     // Typed identity policy: namespace = the resolver's key namespace (single
     // authority); prefix = prompt content hash. STEAM/ANCESTRY is proven by
     // exact token bytes, never by these hashes alone.

@@ -581,7 +581,11 @@ namespace llaminar2
         BatchedGenerationLane(const BatchedGenerationLane &) = delete;
         BatchedGenerationLane &operator=(const BatchedGenerationLane &) = delete;
 
-        void beginRequest() override {}
+        void beginRequest(const std::string &retention, const std::string &cache_key) override
+        {
+            retention_ = retention;
+            cache_key_ = cache_key;
+        }
         void setSamplingParams(const SamplingParams &params) override { sampling_ = params; }
         void setStopTokens(const std::vector<int32_t> &tokens) override { stop_tokens_ = tokens; }
 
@@ -599,6 +603,8 @@ namespace llaminar2
             request.stop_tokens = stop_tokens_;
             request.max_new_tokens = std::max(1, context_tokens_ - static_cast<int>(tokens.size()));
             request.paced = true;
+            request.prompt_cache_retention = retention_;
+            request.prompt_cache_key = cache_key_;
             if (cancellation_ && cancellation_->cancelled())
             {
                 error_ = "request cancelled by the client";
@@ -753,6 +759,8 @@ namespace llaminar2
         const int context_tokens_;
         std::shared_ptr<ServingRequestCancellation> cancellation_;
         std::shared_ptr<ServingResponseLeasePool::Lease> lease_;
+        std::string retention_;
+        std::string cache_key_;
         SamplingParams sampling_;
         std::vector<int32_t> stop_tokens_;
         std::uint64_t id_ = 0;

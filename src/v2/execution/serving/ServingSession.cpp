@@ -343,7 +343,10 @@ namespace llaminar2
             event.id = row.request.id;
             event.prompt_tokens = static_cast<int>(row.request.prompt.size());
             event.cached_prompt_tokens = row.cached_prompt_tokens;
-            event.prefix_cache_enabled = row.prefix_admission.cache_enabled && row.prefix_admission.supported;
+            // Pooled seats never consult the ring admission. Count both a
+            // lookup miss and a restored prefix, but not a disabled pool.
+            event.prefix_cache_enabled = row.pooled_lookup_enabled ||
+                (row.prefix_admission.cache_enabled && row.prefix_admission.supported);
             event.prefix_matched_blocks = row.prefix_matched_blocks > 0
                 ? row.prefix_matched_blocks
                 : (row.cached_prompt_tokens > 0 && row.prefix_admission.block_size > 0
@@ -540,6 +543,7 @@ namespace llaminar2
                 ? pooled_obs.matched_blocks
                 : (restored > 0 && row.prefix_admission.block_size > 0
                     ? 1 + (restored - 1) / row.prefix_admission.block_size : 0);
+            row.pooled_lookup_enabled = pooled_obs.lookup_enabled;
             row.pooled_hit = pooled_obs.hit;
             row.pooled_source_tier = pooled_obs.source_tier;
             if (executor_.pooledConfigured())

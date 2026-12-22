@@ -61,6 +61,7 @@ struct PooledServingObservation
     int restored_rows = 0;
     int matched_blocks = 0;
     std::string source_tier;
+    bool lookup_enabled = false; ///< Includes misses, excludes --no-prefix-cache.
 };
 
 /** @brief Whether a queued request may enter the pool now. */
