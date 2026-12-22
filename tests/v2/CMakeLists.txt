@@ -11446,6 +11446,7 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
     # Metadata only: recorded cards, no device and no weight payload.
     add_executable(v2_test_deepseek4_speculative_admission
         integration/models/deepseek4/Test__DeepSeekV4SpeculativeAdmission.cpp)
+    target_include_directories(v2_test_deepseek4_speculative_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(v2_test_deepseek4_speculative_admission PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     foreach(_method IN ITEMS DSPARK NEXTN)
         if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY)

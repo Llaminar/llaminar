@@ -102,13 +102,19 @@ namespace
     {
         const unsigned rows = a.rows.activeRows();
         visitGrid<GridRegion::PreSum>(a.visit, rows);
-        if (!rows || a.member != IngressMember::Original || a.bf16Trunk || a.query.fixedKDouble ||
+        // Dense TP on SM90 always takes the split entry, which owns its tape. No other member has a preceding sum.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        constexpr bool tape = false;
+#else
+        constexpr bool tape = true;
+#endif
+        if (!rows || (!tape && a.priorTape.bank) || a.member != IngressMember::Original || a.bf16Trunk || a.query.fixedKDouble ||
             (sparse.access == CompressedAccess::Selected) != (index.indexer.selected != nullptr))
             backend::invalidDeviceState();
         extern __shared__ __align__(16) std::uint8_t portableBank[];
         auto &scratch = *reinterpret_cast<PortablePreSumScratch *>(portableBank);
         auto grid = cooperative_groups::this_grid();
-        publishPriorFFN(a, rows, grid);
+        publishPriorFFN<tape>(a, rows, grid);
         constexpr auto domain = wave::bk::ResidentBK64TileDomain::AllCodebooks;
         constexpr auto form = wave::ResidentFloatingTileForm::CompactWarpColumn;
 #if defined(__CUDA_ARCH__)
