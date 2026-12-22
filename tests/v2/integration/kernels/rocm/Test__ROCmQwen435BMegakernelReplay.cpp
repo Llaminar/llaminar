@@ -20,8 +20,24 @@
 
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+
+extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
+    const int8_t *d_A_int8,
+    const uint8_t *d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float *d_output,
+    const float *d_scales_A,
+    const float *d_scales_A_blockwise,
+    int M, int N, int K,
+    uint8_t codebook_id,
+    uint8_t arithmetic_policy_codebook_id,
+    int device_id, void *stream,
+    float *d_gsk_partials,
+    std::size_t gsk_partials_bytes,
+    const int *d_live_rows);
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
@@ -742,4 +758,302 @@ TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_HCFFN_M1TP4_And_M1Single_BitExactRe
         expectBitExact(m1.routed, m8.routed, static_cast<std::size_t>(kHidden), std::string(c.label) + "_routed_out");
         expectBitExact(m1.combined, m8.combined, static_cast<std::size_t>(kHidden), std::string(c.label) + "_combined_out");
     }
+}
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_HCFFN_MixedQ8_HalfIntegerBoundary_BitExactReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+
+    // Zero norm_gain forces hc_down(0) = 0, hc_up(0) = 0 -> exact power-of-two read
+    // weights across all 4 streams so mixed_out[j] preserves exact mantissa bits of
+    // trunk[0, j], placing block elements squarely on (k + 0.5) * scale half-integer
+    // rintf boundaries where approximate v_rcp_f32 diverges from IEEE-754 RN reciprocal.
+    const auto hc_dn = prepareMatrix("Q8_0", kLowRank, 4 * kHidden, 4101u, dev, "q4_hi_hc_dn");
+    const auto hc_up = prepareMatrix("Q8_0", 4 * kHidden, kLowRank, 4102u, dev, "q4_hi_hc_up");
+    const std::vector<float> h_zero_gain(4u * kHidden, 0.0f);
+    const auto h_sh_gate_inp = makeFloats(kHidden, 4104u, 0.15f);
+
+    std::vector<float> h_trunk(4u * kHidden, 0.0f);
+    for (int blk = 0; blk < kHidden / 32; ++blk)
+    {
+        const float amax = 0.3f + 0.137f * static_cast<float>(blk);
+        for (int t = 0; t < 32; ++t)
+        {
+            float v = 0.0f;
+            if (t == 0)
+            {
+                v = amax;
+            }
+            else
+            {
+                const int k = (t * 4 + blk) % 126;
+                const float sign = ((t + blk) & 1) ? -1.0f : 1.0f;
+                v = sign * amax * (static_cast<float>(k) + 0.5f) / 127.0f;
+            }
+            const int j = blk * 32 + t;
+            for (int s = 0; s < 4; ++s)
+                h_trunk[static_cast<std::size_t>(s) * kHidden + j] = v;
+        }
+    }
+
+    auto router_fp16_tensor = TestTensorFactory::createFP16Random(
+        {static_cast<std::size_t>(kExperts), static_cast<std::size_t>(kHidden)}, -0.25f, 0.25f, 4106u);
+
+    DeviceBuf<float> d_norm_gain(h_zero_gain.size()), d_sh_gate_inp(h_sh_gate_inp.size());
+    d_norm_gain.upload(h_zero_gain, stream.stream);
+    d_sh_gate_inp.upload(h_sh_gate_inp, stream.stream);
+    DeviceBuf<std::uint16_t> d_router_fp16(static_cast<std::size_t>(kExperts) * kHidden);
+    ASSERT_EQ(hipMemcpyAsync(d_router_fp16.ptr, router_fp16_tensor->raw_data(),
+                             d_router_fp16.count * sizeof(std::uint16_t),
+                             hipMemcpyHostToDevice, stream.stream), hipSuccess);
+
+    struct BoundaryCase
+    {
+        const char *label;
+        int width;
+        const char *r_gu_fmt;
+        const char *r_dn_fmt;
+    };
+    const std::array<BoundaryCase, 4> cases{{
+        {"TP4_HalfInt_Q4K_Q5K",    128, "Q4_K", "Q5_K"},
+        {"Single_HalfInt_Q4K_Q5K", 512, "Q4_K", "Q5_K"},
+        {"Single_HalfInt_Q5K_Q6K", 512, "Q5_K", "Q6_K"},
+        {"Single_HalfInt_Q41_Q51", 512, "Q4_1", "Q5_1"},
+    }};
+
+    uint32_t seed_base = 4200u;
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.label);
+        const int width = c.width;
+        const int down_kp = (width == 128) ? 4 : 16;
+
+        const auto sh_g = prepareMatrix("Q8_0", width, kHidden, seed_base + 1u, dev, std::string(c.label) + "_shg");
+        const auto sh_u = prepareMatrix("Q8_0", width, kHidden, seed_base + 2u, dev, std::string(c.label) + "_shu");
+        const auto sh_d = prepareMatrix("Q8_0", kHidden, width, seed_base + 3u, dev, std::string(c.label) + "_shd");
+
+        constexpr int kUniqueExperts = 8;
+        std::vector<PreparedMatrix> rg_pool, ru_pool, rd_pool;
+        for (int u = 0; u < kUniqueExperts; ++u)
+        {
+            rg_pool.push_back(prepareMatrix(c.r_gu_fmt, width, kHidden, seed_base + 10u + u * 3u, dev,
+                                            std::string(c.label) + "_rg_" + std::to_string(u)));
+            ru_pool.push_back(prepareMatrix(c.r_gu_fmt, width, kHidden, seed_base + 11u + u * 3u, dev,
+                                            std::string(c.label) + "_ru_" + std::to_string(u)));
+            rd_pool.push_back(prepareMatrix(c.r_dn_fmt, kHidden, width, seed_base + 12u + u * 3u, dev,
+                                            std::string(c.label) + "_rd_" + std::to_string(u)));
+        }
+        seed_base += 50u;
+
+        std::vector<DeviceMoELayerRuntime> h_runtime(1);
+        h_runtime[0].active_bank = 0;
+        h_runtime[0].active_epoch = 1;
+        h_runtime[0].expert_count = kExperts;
+        h_runtime[0].top_k = kTopK;
+        auto &bank = h_runtime[0].banks[0];
+        bank.epoch = 1;
+        bank.expert_count = kExperts;
+        std::uint64_t gu_mask = 0u, dn_mask = 0u;
+        for (int e = 0; e < kExperts; ++e)
+        {
+            const int u = e % kUniqueExperts;
+            bank.local_compute_mask[e] = 1;
+            bank.experts[e].gate = rg_pool[u].desc;
+            bank.experts[e].up = ru_pool[u].desc;
+            bank.experts[e].down = rd_pool[u].desc;
+            bank.experts[e].logical_expert_id = e;
+            bank.experts[e].owner_participant = 0;
+            bank.experts[e].local_slot = e;
+            bank.experts[e].weight_format = DeviceMoEWeightFormat::NativeQuantised;
+            bank.experts[e].projection_set = DeviceMoEProjectionSet::CompleteExpert;
+            gu_mask |= (std::uint64_t{1} << rg_pool[u].desc.codebook_id);
+            dn_mask |= (std::uint64_t{1} << rd_pool[u].desc.codebook_id);
+        }
+        DeviceBuf<DeviceMoELayerRuntime> d_runtime(1);
+        d_runtime.upload(h_runtime, stream.stream);
+
+        auto runCap = [&](int cap, std::vector<float> &sh_out, std::vector<float> &routed, std::vector<float> &combined) {
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(cap) * 4u * kHidden);
+            d_trunk.zero(stream.stream);
+            ASSERT_EQ(hipMemcpyAsync(d_trunk.ptr, h_trunk.data(), h_trunk.size() * sizeof(float),
+                                     hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(cap) * 4u * kHidden);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_r_idx(static_cast<std::size_t>(cap) * kTopK);
+            DeviceBuf<float> d_r_wt(static_cast<std::size_t>(cap) * kTopK);
+            DeviceBuf<float> d_sh_out(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_partials(static_cast<std::size_t>(cap) * kTopK * kHidden);
+            DeviceBuf<float> d_routed(static_cast<std::size_t>(cap) * kHidden);
+            DeviceBuf<float> d_combined(static_cast<std::size_t>(cap) * kHidden);
+            d_combined.fillByte(0xA5, stream.stream);
+            DeviceBuf<std::int32_t> d_live(1);
+            d_live.upload({1}, stream.stream);
+
+            const std::size_t scratch_bytes =
+                vhc::groupedVerifierHCFFNScratchBytes(cap, kHidden, kLowRank, kExperts, kTopK, width, width);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+            d_scratch.zero(stream.stream);
+
+            vhc::GroupedVerifierHCFFNInvocation inv{};
+            inv.row_capacity = cap;
+            inv.live_rows = d_live.ptr;
+            inv.num_experts = kExperts;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = width;
+            inv.shared_intermediate = width;
+            inv.norm_topk_prob = true;
+            inv.hc.hidden = kHidden;
+            inv.hc.low_rank = kLowRank;
+            inv.hc.hc_eps = 1e-6f;
+            inv.hc.has_previous_write = false;
+            inv.hc.trunk_out = d_trunk.ptr;
+            inv.hc.norm_gain = d_norm_gain.ptr;
+            inv.hc.normalized_out = d_norm_out.ptr;
+            inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+            inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+            inv.hc.optional_read_logits_omittable = true;
+            inv.hc.mixed_out = d_mixed.ptr;
+            inv.router_weights.encoding = gv::WeightEncoding::FP16;
+            inv.router_weights.floating_weights = d_router_fp16.ptr;
+            inv.router_weights.n = kExperts;
+            inv.router_weights.k = kHidden;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wt.ptr;
+            inv.shared_gate = makeQOp(sh_g.desc, width, kHidden, 16);
+            inv.shared_up = makeQOp(sh_u.desc, width, kHidden, 16);
+            inv.shared_down = makeQOp(sh_d.desc, kHidden, width, down_kp);
+            inv.shared_gate_inp = d_sh_gate_inp.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.runtime_layer = d_runtime.ptr;
+            inv.routed_gate_k_partitions = 16;
+            inv.routed_up_k_partitions = 16;
+            inv.routed_down_k_partitions = down_kp;
+            inv.routed_gate_up_codebook_mask = gu_mask;
+            inv.routed_down_codebook_mask = dn_mask;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = d_routed.ptr;
+            inv.combined_out = d_combined.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            vhc::GroupedVerifierHCFFNAdmission adm{};
+            ASSERT_EQ(vhc::prepareROCmGroupedVerifierHCFFN(inv, kTestDeviceOrdinal, adm), hipSuccess);
+            EXPECT_FALSE(adm.uses_general_compat_shard) << c.label << " cap=" << cap;
+
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            ASSERT_EQ(vhc::launchROCmGroupedVerifierHCFFN(adm, stream.stream), hipSuccess);
+            ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            sh_out = d_sh_out.download(stream.stream);
+            routed = d_routed.download(stream.stream);
+            combined = d_combined.download(stream.stream);
+            (void)hipGraphExecDestroy(exec);
+            (void)hipGraphDestroy(graph);
+        };
+
+        std::vector<float> m1_sh, m1_r, m1_c, m8_sh, m8_r, m8_c;
+        runCap(1, m1_sh, m1_r, m1_c);
+        runCap(8, m8_sh, m8_r, m8_c);
+        expectBitExact(m1_sh, m8_sh, static_cast<std::size_t>(kHidden), std::string(c.label) + "_shared_output");
+        expectBitExact(m1_r, m8_r, static_cast<std::size_t>(kHidden), std::string(c.label) + "_routed_out");
+        expectBitExact(m1_c, m8_c, static_cast<std::size_t>(kHidden), std::string(c.label) + "_combined_out");
+    }
+}
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_Prefill_Q6K_LiveRows_FullTileAligned_BitExactReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+
+    // Exact blk.40 MTP0_hc_attn_read_down geometry on Qwen4-35B-A3B UD-Q5_K_M:
+    // M=512 (%32==0), N=256 (%128==0), K=8192 (%64==0) in Q6_K with non-null d_live_rows.
+    // Regression: full_tiles must be gated on d_live_rows == nullptr so live-row capture
+    // never routes Q6_K into the rejected Q6_CHECKED_SPILLS (128x32 MB=2 checked) slot.
+    constexpr int M = 512;
+    constexpr int N = 256;
+    constexpr int K = 4 * kHidden; // 8192
+    constexpr int BPR = K / 32;
+
+    const auto w_q6k = prepareMatrix("Q6_K", N, K, 5101u, dev, "q4_mtp0_hc_down_q6k");
+    const auto h_a_raw = makeFloats(static_cast<std::size_t>(M) * K, 5102u, 1.0f);
+    std::vector<int8_t> h_a_i8(static_cast<std::size_t>(M) * K);
+    std::vector<float> h_scales_row(M, 0.01f);
+    std::vector<float> h_scales_blk(static_cast<std::size_t>(M) * BPR, 0.01f);
+    for (int r = 0; r < M; ++r)
+    {
+        for (int b = 0; b < BPR; ++b)
+        {
+            float amax = 0.0f;
+            for (int t = 0; t < 32; ++t)
+                amax = std::max(amax, std::fabs(h_a_raw[static_cast<std::size_t>(r) * K + b * 32 + t]));
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            h_scales_blk[static_cast<std::size_t>(r) * BPR + b] = sc;
+            const float inv = 1.0f / sc;
+            for (int t = 0; t < 32; ++t)
+            {
+                const float v = h_a_raw[static_cast<std::size_t>(r) * K + b * 32 + t] * inv;
+                h_a_i8[static_cast<std::size_t>(r) * K + b * 32 + t] =
+                    static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, std::nearbyintf(v))));
+            }
+        }
+    }
+
+    DeviceBuf<int8_t> d_a_i8(h_a_i8.size());
+    DeviceBuf<float> d_scales_row(h_scales_row.size());
+    DeviceBuf<float> d_scales_blk(h_scales_blk.size());
+    DeviceBuf<float> d_out_full(static_cast<std::size_t>(M) * N);
+    DeviceBuf<float> d_out_live(static_cast<std::size_t>(M) * N);
+    DeviceBuf<int> d_live(1);
+    d_a_i8.upload(h_a_i8, stream.stream);
+    d_scales_row.upload(h_scales_row, stream.stream);
+    d_scales_blk.upload(h_scales_blk, stream.stream);
+    d_out_full.zero(stream.stream);
+    d_out_live.zero(stream.stream);
+
+    const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(w_q6k.desc);
+    const uint8_t cb = w_q6k.desc.codebook_id;
+
+    // 1. Reference full-tile launch (d_live_rows == nullptr).
+    ASSERT_TRUE(rocmGemm_native_quantised_fp32_with_policy_ex(
+        d_a_i8.ptr, static_cast<const uint8_t *>(w_q6k.desc.payload), meta,
+        d_out_full.ptr, d_scales_row.ptr, d_scales_blk.ptr,
+        M, N, K, cb, cb, kTestDeviceOrdinal, stream.stream, nullptr, 0, nullptr));
+    const auto h_full = d_out_full.download(stream.stream);
+
+    // 2. Captured live-row launch (d_live_rows != nullptr) with replay across live=512 and live=17.
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+    ASSERT_TRUE(rocmGemm_native_quantised_fp32_with_policy_ex(
+        d_a_i8.ptr, static_cast<const uint8_t *>(w_q6k.desc.payload), meta,
+        d_out_live.ptr, d_scales_row.ptr, d_scales_blk.ptr,
+        M, N, K, cb, cb, kTestDeviceOrdinal, stream.stream, nullptr, 0, d_live.ptr));
+    ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+    ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+    d_live.upload({M}, stream.stream);
+    ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+    const auto h_live_512 = d_out_live.download(stream.stream);
+    expectBitExact(h_live_512, h_full, static_cast<std::size_t>(M) * N, "Q6K_live512_vs_full");
+
+    d_out_live.fillByte(0x5A, stream.stream);
+    d_live.upload({17}, stream.stream);
+    ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+    const auto h_live_17 = d_out_live.download(stream.stream);
+    expectBitExact(h_live_17, h_full, static_cast<std::size_t>(17) * N, "Q6K_live17_vs_full");
+
+    (void)hipGraphExecDestroy(exec);
+    (void)hipGraphDestroy(graph);
 }

@@ -28,12 +28,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         std::uint32_t col_u,
         int b0,
         const int4 *lds_q8_i4,
-        const float2 *lds_meta) noexcept
+        const float2 *lds_meta,
+        float init_acc) noexcept
     {
         const auto r_p = fast_cb::makeSlcBufferRsrc(payload);
         const auto r_s = fast_cb::makeSlcBufferRsrc(scales);
         const auto r_m = fast_cb::makeSlcBufferRsrc(mins);
-        float acc = 0.0f;
+        float acc = init_acc;
 #pragma unroll 1
         for (int j = 0; j < 4; ++j)
         {
@@ -276,8 +277,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             else
             {
-                acc = device_fp32_contract::add(
-                    acc, q4m1Dot4BlocksPerBlockCold(7, N, up.payload, up.scales, up.mins, col_u, b0, lds_q8_i4, lds_meta));
+                acc = q4m1Dot4BlocksPerBlockCold(
+                    7, N, up.payload, up.scales, up.mins, col_u, b0, lds_q8_i4, lds_meta, acc);
             }
         }
         else if constexpr (CB == 5)
@@ -336,8 +337,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             else
             {
-                acc = device_fp32_contract::add(
-                    acc, q4m1Dot4BlocksPerBlockCold(5, N, up.payload, up.scales, up.mins, col_u, b0, lds_q8_i4, lds_meta));
+                acc = q4m1Dot4BlocksPerBlockCold(
+                    5, N, up.payload, up.scales, up.mins, col_u, b0, lds_q8_i4, lds_meta, acc);
             }
         }
         return acc;
@@ -797,11 +798,11 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 m = fmaxf(m, __shfl_xor(m, 1, 8));
 #endif
                 const float scale = fastCanonicalQ8Scale(m);
-                const float inv_s = 1.0f / scale;
-                const int q0 = rocm::decode_equivalent::quantizeQ8(x4.x, inv_s);
-                const int q1 = rocm::decode_equivalent::quantizeQ8(x4.y, inv_s);
-                const int q2 = rocm::decode_equivalent::quantizeQ8(x4.z, inv_s);
-                const int q3 = rocm::decode_equivalent::quantizeQ8(x4.w, inv_s);
+                const float inv_s = device_fp32_contract::reciprocalPositive(scale);
+                const int q0 = device_q8_activation_contract::quantizePreparedInverse(x4.x, inv_s);
+                const int q1 = device_q8_activation_contract::quantizePreparedInverse(x4.y, inv_s);
+                const int q2 = device_q8_activation_contract::quantizePreparedInverse(x4.z, inv_s);
+                const int q3 = device_q8_activation_contract::quantizePreparedInverse(x4.w, inv_s);
                 lds_mq8_u32[tid] = (static_cast<unsigned>(q0) & 0xFFu) | ((static_cast<unsigned>(q1) & 0xFFu) << 8u) |
                                    ((static_cast<unsigned>(q2) & 0xFFu) << 16u) | ((static_cast<unsigned>(q3) & 0xFFu) << 24u);
                 int sum = (q0 + q1) + (q2 + q3);
