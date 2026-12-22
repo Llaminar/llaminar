@@ -10,6 +10,7 @@
  * never see the drafter, which is complete on every GPU.
  */
 #include "DeviceGraphOrchestrator.h"
+#include "collective/ILocalTPContext.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
@@ -33,6 +34,15 @@ public:
         ForwardInput input;
         input.device = owner_.state_.device_id;
         return owner_.waitAtDecodeGraphCaptureBoundary(input, input.device, name, stream);
+    }
+
+    const volatile std::uint32_t *abortWord() const override
+    {
+        const auto &config = owner_.graph_builder_->config();
+        auto *domain = dynamic_cast<ILocalTPContext *>(config.tp_ctx);
+        const auto authority = domain ? domain->nativeCompletionAuthority(config.tp_device_idx) : NativeCompletionAuthority{};
+        require(authority.valid(), "tensor-parallel domain exposes no native abort word");
+        return authority.binding().abortFlag;
     }
 
     void materialize(int width, ComputeGraph &graph, void *stream) override

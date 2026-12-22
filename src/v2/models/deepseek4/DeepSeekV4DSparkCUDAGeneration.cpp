@@ -256,6 +256,7 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     publishMember_ = &kernelMember("dspark response", [&] {
         runCUDADeepSeekV4DSparkFinalizeResponse(receipt, targetTokens, frontier,
             {control, response, anchor, responseCapacity, vocab}, stream);
+        if (host_) runCUDADeepSeekV4DSparkStopOnAbort(host_->abortWord(), control + kDeviceGenerationControlOk, stream);
     });
 
     greedy_ = record(DSparkCUDAGreedyRequest{}, worker);

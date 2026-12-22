@@ -86,6 +86,8 @@ public:
     virtual ~ISpeculativeTargetHost() = default;
     /** @brief Meet all members of the domain at one native capture edge. @return False if a member is missing. */
     [[nodiscard]] virtual bool rendezvous(const std::string &name, void *stream) = 0;
+    /** @return The communicator's device-readable abort word; nonzero after a member of the domain failed. */
+    [[nodiscard]] virtual const volatile std::uint32_t *abortWord() const = 0;
     /**
      * @brief Retain one serviced forward without launching it.
      * @param width Rows of this forward, in ascending order from one.

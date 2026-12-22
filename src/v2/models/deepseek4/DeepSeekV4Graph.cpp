@@ -847,8 +847,12 @@ void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const Forward
         : deepseek4::NextNCUDAGraph::makeContextStage(cuda_prefill_tape_, *cuda_prefill_target_, *core_.arena(), input.seq_len,
               deepseek4::NextNCUDAGraph::Source::CountedPrefill);
     const auto contextName = context->name();
+    // The frontier becomes the graph's only leaf, so the context waits for every branch and not just the terminal.
+    const auto leaves = graph.getLeafNodes(GraphLeafScope::MainExecution);
     graph.addNode(contextName, std::move(context), input.device);
     graph.addDependency(contextName, predecessor);
+    for (const auto &leaf : leaves)
+        if (leaf != predecessor) graph.addDependency(contextName, leaf);
 
     // Every selected HC store precedes the original terminal. The paired
     // context store must complete before the sole cache frontier is visible.

@@ -9,6 +9,9 @@
  */
 #include "RankOrchestratorInternal.h"
 #include "ISpeculativeCUDAContinuation.h"
+#include "SpeculativeDomainFinish.h"
+#include "collective/CollectiveTimeoutPolicy.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
@@ -63,18 +66,32 @@ void RankOrchestrator::runSpeculativeMembers(const char *operation,
     if (!tp_worker_pool_)
     {
         tp_worker_pool_ = makeParticipantWorkerPool(device_runners_);
-        if (tp_ctx_) tp_worker_pool_->setFailureCallback([this] { tp_ctx_->requestAbort(); });
     }
+    // A failed member must release its siblings from everything they can wait for: the domain's sums, and with CPU
+    // experts also the lanes that exchange routed results between the GPUs. Another operation may own the pool.
+    tp_worker_pool_->setFailureCallback([this] {
+        if (tp_ctx_) tp_ctx_->requestAbort();
+        if (config_.moe_node_local_route_exchange) config_.moe_node_local_route_exchange->abortForShutdown();
+    });
     if (tp_worker_pool_->numWorkers() != device_runners_.size())
         throw std::logic_error("DeepSeek-V4 speculation changed its tensor-parallel worker roster");
-    tp_worker_pool_->dispatch([this, &work](std::size_t member) -> bool {
-        work(member, *continuation(device_runners_[member]));
+    SpeculativeDomainFinish finish(device_runners_.size(),
+        std::chrono::milliseconds(collective_timeout_policy::kDefaultCollectiveTimeoutMs));
+    tp_worker_pool_->dispatch([this, &work, &finish](std::size_t member) -> bool {
+        finish.run([&] { work(member, *continuation(device_runners_[member])); });
         return true;
     });
     const int timeout = effectiveTPWorkerJoinTimeoutMs();
     const auto results = tp_worker_pool_->collectAll(timeout);
     if (timeout > 0 && std::ranges::any_of(results, [](const auto &r) { return !r.completed; }))
         abortAfterTPWorkerTimeout(operation, timeout, tp_worker_pool_->completedCount(), tp_worker_pool_->numWorkers());
+    // One failure cancels the others, so log all of them; the first one listed is not always the cause.
+    for (std::size_t member = 0; member < results.size(); ++member)
+        if (results[member].exception)
+            try { std::rethrow_exception(results[member].exception); }
+            catch (const std::exception &error)
+            { LOG_ERROR("[RankOrchestrator] " << operation << " failed on member " << member << ": " << error.what()); }
+            catch (...) { LOG_ERROR("[RankOrchestrator] " << operation << " failed on member " << member); }
     for (const auto &r : results)
         if (r.exception) std::rethrow_exception(r.exception);
     if (results.size() != device_runners_.size() ||

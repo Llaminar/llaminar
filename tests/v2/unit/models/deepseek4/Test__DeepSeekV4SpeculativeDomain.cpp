@@ -8,6 +8,7 @@
  */
 #include "execution/local_execution/orchestrators/ISpeculativeCUDAContinuation.h"
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
+#include "execution/local_execution/orchestrators/SpeculativeDomainFinish.h"
 #include "../../../mocks/MockModelContext.h"
 #include "../../../mocks/MockRankOrchestrator.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
@@ -18,6 +19,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace llaminar2::test
@@ -158,5 +160,27 @@ TEST(DeepSeekV4SpeculativeDomain, FailuresKeepTheirReason)
     EXPECT_THROW(cold.rank->admitDSparkCUDARequest({.sampling = deepseek4::DSparkCUDAGreedyRequest{}, .comparisons = 2,
         .seed = 0, .stops = {}}), std::logic_error);
     EXPECT_FALSE(cold.members[0]->admitted) << "admission is all or none";
+}
+
+/** @test A member that never finishes ends the wait of its sibling, and a failure ends it at once. */
+TEST(DeepSeekV4SpeculativeDomain, FinishedMembersWaitOnlyForALimitedTime)
+{
+    using namespace std::chrono_literals;
+    SpeculativeDomainFinish lonely(2, 20ms);
+    EXPECT_THROW(lonely.run([] {}), std::runtime_error);
+
+    SpeculativeDomainFinish together(2, 10s);
+    std::thread sibling([&] { EXPECT_NO_THROW(together.run([] {})); });
+    EXPECT_NO_THROW(together.run([] {}));
+    sibling.join();
+
+    SpeculativeDomainFinish broken(2, 10s);
+    const auto start = std::chrono::steady_clock::now();
+    std::thread failing([&] {
+        EXPECT_THROW(broken.run([] { throw std::invalid_argument("cause"); }), std::invalid_argument);
+    });
+    EXPECT_NO_THROW(broken.run([] {})) << "the failed member reports the reason";
+    failing.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
 }
 } // namespace llaminar2::test

@@ -240,6 +240,16 @@ void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &a
  */
 void runCUDADeepSeekV4DSparkGateDraft(const DSparkCUDAVerificationDepthArgs &args,
     std::uint32_t *draftPredicate, void *exactStream);
+
+/**
+ * @brief End a generation loop whose tensor-parallel domain was cancelled.
+ * @param abortWord Communicator abort word; nonzero after any member failed.
+ * @param controllerOk Health word of this member's generation controller; cleared on abort and never set.
+ * @param exactStream Required original stream of this control edge.
+ * @details Recorded after the response of each transaction. A cancelled sum returns without data, so the loop must not
+ * start another transaction. The window then ends as unhealthy.
+ */
+void runCUDADeepSeekV4DSparkStopOnAbort(const volatile std::uint32_t *abortWord, std::int32_t *controllerOk, void *exactStream);
 } // namespace llaminar2::deepseek4
 
 #undef LLAMINAR_DSPARK_DEPTH_HD

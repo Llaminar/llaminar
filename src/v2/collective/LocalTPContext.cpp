@@ -733,7 +733,9 @@ namespace llaminar2
     {
         if (!lock.owns_lock() || lock.mutex() != &host_allgather_mutex_)
             throw std::logic_error("LocalTP abort publication requires its owning HOST gather lock");
-        const bool was_set = abort_requested_.exchange(true, std::memory_order_acq_rel);
+        abort_requested_.store(true, std::memory_order_release);
+        // A failed rendezvous only sets the request. Its owner still has to publish the native abort once.
+        const bool was_set = abort_published_.exchange(true, std::memory_order_acq_rel);
         // Publish and wake under the exact predicate mutex, then consume the
         // lock before tracing/logging or waking unrelated rendezvous owners.
         host_allgather_cv_.notify_all();

@@ -233,6 +233,14 @@ __global__ void gateDraftBlock(DSparkCUDAVerificationDepthArgs a, std::uint32_t 
     *predicate = possible > 0 ? 1u : 0u;
 }
 
+/** @brief Bound control work only: a cancelled domain runs no further transaction. */
+__global__ void stopOnAbort(const volatile std::uint32_t *abortWord, std::int32_t *controllerOk)
+{
+    std::uint32_t aborted;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(aborted) : "l"(abortWord) : "memory");
+    if (aborted) *controllerOk = 0;
+}
+
 /** @brief Bound control work only: read the real proposal confidence and select one exact target leaf. */
 __global__ void selectTargetDepth(DSparkCUDAVerificationDepthArgs a)
 {
@@ -269,6 +277,15 @@ void runCUDADeepSeekV4DSparkGateDraft(const DSparkCUDAVerificationDepthArgs &a, 
             throw std::invalid_argument("DeepSeek-V4 DSpark draft predicate aliases an input control");
     gateDraftBlock<<<1, 1, 0, native>>>(a, predicate);
     verifyLaunch("gateDraftBlock");
+}
+
+void runCUDADeepSeekV4DSparkStopOnAbort(const volatile std::uint32_t *abortWord, std::int32_t *controllerOk, void *stream)
+{
+    const auto native = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(stream).get());
+    if (!abortWord || !controllerOk)
+        throw std::invalid_argument("DeepSeek-V4 speculation needs the domain's abort word and its own controller");
+    stopOnAbort<<<1, 1, 0, native>>>(abortWord, controllerOk);
+    verifyLaunch("stopOnAbort");
 }
 
 void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &a, void *stream)
