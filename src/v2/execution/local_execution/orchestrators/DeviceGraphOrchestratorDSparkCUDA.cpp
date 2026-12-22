@@ -29,7 +29,7 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     const auto *frozen = cold && cold->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
     const auto &pma = physical_memory_authority_;
     if (!cold || dspark_cuda_program_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
-        !mpi_ctx_ || (mpi_ctx_->world_size() != 1 && cold->members() == 1) || !state_.isInitialized() || state_.batch_size != 1 ||
+        (cold->members() == 1 && (!mpi_ctx_ || mpi_ctx_->world_size() != 1)) || !state_.isInitialized() || state_.batch_size != 1 ||
         !state_.device_id.is_gpu() || cold->participant() != PhysicalMemoryAllocatorIdentity{pma->worldRank(), state_.device_id} ||
         state_.max_seq_len != cold->contextLimit() ||
         state_.activation_seq_len < cold->verifierWorkspace().geometry().maxRows ||
@@ -81,15 +81,18 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         }
         // The exact target leaves read the original cache banks before the first
         // request prefill writes them; publish their empty image the same way.
-        for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-                 BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
-                 BufferId::DSV4_IDX_RING_SCORE})
+        std::vector<BufferId> borrowed{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
+            BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
+            BufferId::DSV4_IDX_RING_SCORE};
+        // Learned NextN has no residual tape of its own: its context stage reads the target's final trunk.
+        if (cold->weights().manifest().method() == DrafterMethod::LearnedNextN) borrowed.push_back(BufferId::HIDDEN_STATE);
+        for (const auto id : borrowed)
         {
             if (!arena_->isRegistered(id)) continue;
             if (!arena_->allocateDeviceStorage(id, state_.device_id))
-                throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize cache bank ") + bufferIdName(id));
+                throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize target root ") + bufferIdName(id));
             auto *bank = dynamic_cast<TensorBase *>(arena_->getTensor(id));
-            if (!bank || !bank->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA cache bank lost its storage");
+            if (!bank || !bank->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA target root lost its storage");
             kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), stream);
             TransferEngine::publishDeviceWrite(bank, state_.device_id, stream);
         }

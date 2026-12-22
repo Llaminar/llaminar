@@ -191,7 +191,8 @@ PackedDraftPostAttentionProgram PackedDraftPostAttentionProgram::prepare(DeviceI
 {
     const int rows = b.rows, width = b.ffnRead.hidden, experts = b.router.experts, topK = b.router.topK;
     const auto fixed = [&](RowExtent e) { return e.rows == rows && !e.liveRows; };
-    if (!device.is_cuda() || rows <= 1 || width <= 0 || width % 32 || b.ffnRead.hc <= 0 || b.ffnRead.hc > 4 ||
+    // A block drafter runs all its rows at once; learned NextN runs one row per proposal.
+    if (!device.is_cuda() || rows <= 0 || width <= 0 || width % 32 || b.ffnRead.hc <= 0 || b.ffnRead.hc > 4 ||
         width > std::numeric_limits<int>::max() / b.ffnRead.hc || experts <= 0 || experts > 1024 || topK <= 0 ||
         topK > experts || topK > 16 || rows > std::numeric_limits<int>::max() / experts ||
         rows > static_cast<int>(moe_grouped_directory::kMaximumRows) / topK || !b.router.selectionBias ||

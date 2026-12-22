@@ -105,6 +105,7 @@ namespace llaminar2
         std::uint32_t blockRows;    ///< Rows of one draft forward.
         std::uint32_t proposalLimit;///< Largest proposals per transaction.
         std::uint32_t window, contextLimit;
+        std::uint32_t q8Context;    ///< 1 if every context projection is Q8_0, which the CUDA append requires; else 0.
         std::string artifactIdentity; ///< Digest of the sealed ordered target/draft filesystem revision, not a byte-content hash.
         /** @return Whether this descriptor has representable native geometry and a valid ordered source stamp. */
         [[nodiscard]] bool validForTarget(int targetContext) const noexcept;

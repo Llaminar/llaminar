@@ -685,7 +685,7 @@ TEST(DeepSeekV4DSparkSourceBinding, PairedPlanningWireAuthenticatesSourceWithout
     EXPECT_THROW(decoded.requireOriginalDrafterPair(foreign), std::invalid_argument);
     EXPECT_THROW(unpaired.requireOriginalDrafterPair(main), std::invalid_argument);
     auto malformed = wire;
-    malformed[8 + 7 * 4] = '_'; // First digest byte in the paired descriptor, independent from the target profile.
+    malformed[8 + 8 * 4] = '_'; // First digest byte in the paired descriptor, independent from the target profile.
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
     malformed = wire;
     std::fill_n(malformed.begin() + 16, 4, 0); // Missing draft stages.
@@ -764,7 +764,8 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             };
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
             const auto backend = device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA;
-            const bool admitted = backends.admits(backend);
+            // The CUDA context append reads Q8_0 projections; any other drafter is reported, not started.
+            const bool admitted = backends.admits(backend) && (backend == DeviceType::CPU || metadata.drafterPair()->q8Context);
             // The default depth is adaptive, and that needs a measured cost curve on the backend.
             const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(method, backend);
             const auto automatic = resolve({}).rankPlan().speculation;
@@ -826,10 +827,12 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
         out.buildNodeAggregations();
         return out;
     };
-    // Whole Q8_0 blocks on both sides of the expert cut, as the released checkpoint has.
+    // Whole Q8_0 blocks on both sides of the expert cut, as the released checkpoint has, and in the drafter's context.
     const auto quantize = [](GGUFModel &packed) {
         for (auto &tensor : packed.tensors)
-            if (tensor.name.starts_with("blk.") && tensor.name.ends_with("_exps.weight"))
+            if ((tensor.name.starts_with("blk.") && tensor.name.ends_with("_exps.weight")) ||
+                (tensor.name.starts_with("drafter.") && (tensor.name.ends_with("attn_kv.weight") ||
+                    tensor.name.ends_with("fc.weight") || tensor.name.ends_with("eh_proj.weight"))))
             {
                 const auto cells = std::accumulate(tensor.dimensions.begin(), tensor.dimensions.end(), uint64_t{1}, std::multiplies<>{});
                 tensor.type = GGUFTensorType::Q8_0;
@@ -842,6 +845,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
         const auto path = pair.pack(method, quantize, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
         const auto metadata = readPlanningModelMetadata(path, std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
         ASSERT_TRUE(metadata.drafterPair());
+        ASSERT_TRUE(metadata.drafterPair()->q8Context);
         for (const int ranks : {1, 2})
         {
             SCOPED_TRACE(std::string(drafterMethodName(method)) + " on " + std::to_string(ranks) + " ranks");
@@ -863,7 +867,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             auto demanded = fixed;
             demanded.push_back("--mtp");
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
-            const bool admitted = backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
+            const bool admitted = metadata.drafterPair()->q8Context && backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
                 (ranks == 1 || capabilities.drafter_cuda_cpu_experts);
             for (int rank = 0; rank < ranks; ++rank)
             {

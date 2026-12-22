@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 namespace llaminar2::test
 {
@@ -73,7 +74,7 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
     std::ifstream source(std::filesystem::path(directory) / "real-sources.json");
     ASSERT_TRUE(source);
     const auto target = nlohmann::json::parse(source).at("target").get<std::string>();
-    const PlanningModelSource model(target);
+    const PlanningModelSource model(target, {}, false, PlanningPairPublication::IncludeDrafterCapability);
     ASSERT_TRUE(model.metadata().drafterPair());
     const auto capabilities = modelCapabilitiesOf(kDeepSeekV4Architecture);
     const auto &backends = model.metadata().drafterPair()->method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
@@ -124,6 +125,11 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
             const auto *plan = paired.physicalAdmission().plan().find(owner);
             ASSERT_NE(plan, nullptr);
             EXPECT_GT(plan->bytes(additional), device.dspark_cuda->weights().retainedBytes());
+            // What a member needs with and without its drafter decides whether a real card can hold the pair.
+            const auto gib = [](std::size_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
+            std::cout << "ranks " << ranks << " cuda:" << device.device.ordinal << " GiB: ordinary "
+                << gib(ordinary.physicalAdmission().plan().find(owner)->totalBytes()) << ", speculative " << gib(plan->totalBytes())
+                << ", drafter " << gib(device.dspark_cuda->weights().retainedBytes()) << '\n';
             const auto *before = ordinary.physicalAdmission().plan().find(owner);
             ASSERT_NE(before, nullptr);
             EXPECT_GT(plan->bytes(PhysicalMemoryOwner::ExecutionWorkspace), 0u);

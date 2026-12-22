@@ -154,6 +154,17 @@ namespace llaminar2
             return true;
         }
 
+        /** @brief Accept a dense root by element count when its declared rows group several output rows. */
+        bool validateDenseCapacity(const TensorBase *tensor, const char *tensor_name, int required_rows, int required_cols)
+        {
+            const auto required = static_cast<size_t>(required_rows) * static_cast<size_t>(required_cols);
+            if (tensor && tensor->numel() >= required)
+                return true;
+            LOG_ERROR("[GEMMStage] Dense root " << tensor_name << " holds " << (tensor ? tensor->numel() : 0)
+                                                << " elements, required " << required);
+            return false;
+        }
+
         ITensorGemm *resolvePreparedGemmForStage(
             const char *caller,
             const GEMMStage::Params &params,
@@ -1299,7 +1310,8 @@ namespace llaminar2
         const auto *A_extent = requireTensorBase(params_.A, "input A");
         auto *C_extent = asTensorBase(params_.C, "output C");
         if (!validateMatrixExtent(A_extent, "A", params_.m, params_.k) ||
-            !validateMatrixExtent(C_extent, "C", params_.m, effective_n))
+            !(params_.dense_output_root ? validateDenseCapacity(C_extent, "C", params_.m, effective_n)
+                                        : validateMatrixExtent(C_extent, "C", params_.m, effective_n)))
         {
             return false;
         }

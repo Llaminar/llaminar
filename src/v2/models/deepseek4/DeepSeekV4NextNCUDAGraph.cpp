@@ -172,8 +172,9 @@ public:
     Root root(B id, TensorType type) const
     {
         auto t = arena_.getSharedTensor(id);
-        require(t && !t->is_view() && t->transferStorageOwner() == t.get() && t->native_type() == type && t->gpu_data_ptr(),
-            "missing canonical device root");
+        const char *problem = !t ? "is not registered" : t->is_view() || t->transferStorageOwner() != t.get() ? "borrows its storage"
+            : t->native_type() != type ? "has another element type" : !t->gpu_data_ptr() ? "has no device storage" : nullptr;
+        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 NextN CUDA graph: ") + bufferIdName(id) + " " + problem);
         return t;
     }
     /** @return A root this program declared, with its exact admitted shape and claim. */
@@ -563,7 +564,8 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
             "projection has no prepared matrix");
         append(name, std::make_unique<ProjectionStage>(GEMMStage::Params{.device_id = device, .A = f(from).tensor, .B = w.tensor,
             .C = f(to).tensor, .m = m_, .n = static_cast<int>(w.tensor->shape()[0]), .k = static_cast<int>(w.tensor->shape()[1]),
-            .a_buffer_id = from, .c_buffer_id = to, .prepared_ref = w.prepared, .prepared_store = &store}, owner));
+            .a_buffer_id = from, .c_buffer_id = to, .prepared_ref = w.prepared, .prepared_store = &store,
+            .dense_output_root = m_ > 1}, owner));
     };
     append("nextn.ring", std::make_unique<RecordedStage>(owner, "nextn_cuda_private_ring",
         Sealed{.inputs = {ring}, .outputs = {pending}, .weights = {},

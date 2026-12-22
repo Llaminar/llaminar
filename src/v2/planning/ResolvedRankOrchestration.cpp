@@ -525,6 +525,8 @@ namespace llaminar2
         const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
+        if (backend == DeviceType::CUDA && !pair.q8Context)
+            return "its dense matrices must be Q8_0 on CUDA; export the drafter with --dense q8_0";
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
         if (sharded && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
             return "its experts must stay in place; add --moe-residency-maintenance off";

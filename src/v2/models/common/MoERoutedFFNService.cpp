@@ -216,7 +216,10 @@ namespace llaminar2
         {
             if (!core_.modelContext() || !core_.config().tp_ctx || !core_.config().tp_ctx->isLocal())
                 throw std::invalid_argument("GPU F-shard arena requires its original source and native TP declaration");
-            const auto profile = ModelMemoryProfile::fromLoader(core_.modelContext()->concreteLoader());
+            const auto &loader = core_.modelContext()->concreteLoader();
+            // A target-owned drafter keeps its experts whole and declares its own memory; only the target's are sharded here.
+            const auto profile = loader.drafterManifest() ? ModelMemoryProfile::fromGGUF(loader.getModel())
+                                                          : ModelMemoryProfile::fromLoader(loader);
             const auto assignment = core_.config().tp_config ? std::optional{core_.config().tp_config->forRank(core_.config().tp_device_idx)}
                                                      : std::optional<DeviceShardingAssignment>{};
             const int last = core_.config().pp_layer_offset + core_.config().n_layers - 1;

@@ -37,10 +37,10 @@ namespace llaminar2
     namespace
     {
         constexpr std::array<uint8_t, 4> kDescriptorMagic{'L', 'P', 'M', 1};
-        constexpr std::array<uint8_t, 4> kPairedDescriptorMagic{'L', 'P', 'M', 3};
+        constexpr std::array<uint8_t, 4> kPairedDescriptorMagic{'L', 'P', 'M', 4};
         constexpr size_t kDescriptorHeaderBytes = 8;
         constexpr size_t kPairDigestBytes = 64;
-        constexpr size_t kPairWords = 7;
+        constexpr size_t kPairWords = 8;
         constexpr size_t kPairHeaderBytes = 4 * kPairWords + kPairDigestBytes;
 
         /** @brief Whether the target architecture pairs with a target-owned drafter directory. */
@@ -57,9 +57,15 @@ namespace llaminar2
             const auto origin = loader.drafterOrigin();
             if (!manifest || !artifact || !origin || loader.predictorManifest() || loader.ggufPredictorDirectory())
                 throw std::invalid_argument("Planning metadata requires a target with its bound drafter");
+            const auto q8 = [](const deepseek4::DrafterWeightSource &source) { return source.tensor.type == GGUFTensorType::Q8_0; };
+            bool q8Context = q8(manifest->global(manifest->method() == DrafterMethod::LearnedNextN
+                ? deepseek4::DrafterGlobalWeight::JointProjection : deepseek4::DrafterGlobalWeight::MainProjection));
+            for (std::size_t stage = 0; stage < manifest->stages(); ++stage)
+                q8Context = q8Context && q8(manifest->stage(stage, deepseek4::DrafterStageWeight::KV));
             return {manifest->method(), *origin, static_cast<std::uint32_t>(manifest->stages()),
                 static_cast<std::uint32_t>(manifest->blockSize()), static_cast<std::uint32_t>(manifest->proposalLimit()),
-                static_cast<std::uint32_t>(manifest->window()), static_cast<std::uint32_t>(manifest->contextLimit()), std::string(*artifact)};
+                static_cast<std::uint32_t>(manifest->window()), static_cast<std::uint32_t>(manifest->contextLimit()),
+                q8Context ? 1u : 0u, std::string(*artifact)};
         }
 
         /** @brief Pair fields use the same explicit little-endian integer wire as the main layer count. */
@@ -82,7 +88,7 @@ namespace llaminar2
         constexpr auto ceiling = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
         return targetContext > 0 && (method == DrafterMethod::DSparkBlock || method == DrafterMethod::LearnedNextN) &&
             (origin == DrafterOrigin::Embedded || origin == DrafterOrigin::External) &&
-            proposalLimit > 0 && proposalLimit <= ceiling && stages > 0 && stages <= ceiling && blockRows > 0 && window > 0 &&
+            q8Context <= 1 && proposalLimit > 0 && proposalLimit <= ceiling && stages > 0 && stages <= ceiling && blockRows > 0 && window > 0 &&
             contextLimit <= static_cast<std::uint32_t>(targetContext) && blockRows <= contextLimit && window <= contextLimit &&
             window <= ceiling - blockRows && artifactIdentity.size() == kPairDigestBytes &&
             std::ranges::all_of(artifactIdentity, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
@@ -253,7 +259,7 @@ namespace llaminar2
             const auto start = kDescriptorHeaderBytes;
             const std::array<std::uint32_t, kPairWords> words{static_cast<std::uint32_t>(pair->method),
                 static_cast<std::uint32_t>(pair->origin), pair->stages, pair->blockRows, pair->proposalLimit,
-                pair->window, pair->contextLimit};
+                pair->window, pair->contextLimit, pair->q8Context};
             for (size_t i = 0; i < words.size(); ++i) writeU32(bytes, start + 4 * i, words[i]);
             std::copy(pair->artifactIdentity.begin(), pair->artifactIdentity.end(), bytes.begin() + start + 4 * kPairWords);
         }
@@ -277,9 +283,9 @@ namespace llaminar2
         {
             const auto start = kDescriptorHeaderBytes;
             const auto word = [&](size_t i) { return readU32(bytes, start + 4 * i); };
-            if (word(0) > 1 || word(1) > 1) throw std::runtime_error("Planning drafter descriptor has an unknown method or origin");
+            if (word(0) > 1 || word(1) > 1 || word(7) > 1) throw std::runtime_error("Planning drafter descriptor has an unknown method or origin");
             DrafterPlanningPair pair{static_cast<DrafterMethod>(word(0)), static_cast<DrafterOrigin>(word(1)), word(2), word(3),
-                word(4), word(5), word(6), std::string(bytes.begin() + start + 4 * kPairWords, bytes.begin() + header)};
+                word(4), word(5), word(6), word(7), std::string(bytes.begin() + start + 4 * kPairWords, bytes.begin() + header)};
             const auto &profile = metadata.memoryProfile();
             if (!pairsBlockDrafter(profile) || profile.mtp_layer_count != 0 || metadata.mainLayerCount() != profile.mainLayerCount() ||
                 !pair.validForTarget(profile.max_seq_len))
