@@ -896,7 +896,9 @@ TEST(DeepSeekV4SpeculationPlanning, ExternalDrafterIsRequiredUnlessDisabled)
     const auto cluster = dsparkPlanningInventory(2);
     ExecutionPlanBuilder builder;
     const auto support = modelCapabilitiesOf(kDeepSeekV4Architecture).dspark;
-    for (const auto &[device, admitted] : {std::pair{std::string("cpu:0"), support.cpu}, {std::string("cuda:1"), support.cuda}})
+    // CUDA appends its context from Q8_0 projections only, so another drafter is an error even on an admitted placement.
+    const bool cuda = support.cuda && metadata.drafterPair()->q8Context;
+    for (const auto &[device, admitted] : {std::pair{std::string("cpu:0"), support.cpu}, {std::string("cuda:1"), cuda}})
     {
         SCOPED_TRACE(device);
         const auto resolve = [&](std::vector<std::string> extra) {

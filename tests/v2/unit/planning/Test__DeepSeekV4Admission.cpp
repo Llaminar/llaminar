@@ -75,7 +75,7 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 using namespace llaminar2;
 
 #if defined(HAVE_CUDA) && defined(__linux__)
-#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "fixtures/backends/RecordedCUDAHardware.h"
 
 namespace llaminar2
 {
@@ -92,22 +92,7 @@ namespace llaminar2
      */
     const CUDAHardwareInventory &cudaHardwareMetadata()
     {
-        static const CUDAHardwareInventory inventory([] {
-            std::vector<CUDADeviceHardware> cards;
-            for (int ordinal = 0; ordinal < 5; ++ordinal)
-                cards.push_back(CUDADeviceHardware{
-                    .ordinal = ordinal, .name = "Recorded A100",
-                    .pci_address = "0000:0" + std::to_string(ordinal + 1) + ":00.0",
-                    .uuid = {static_cast<std::uint8_t>(ordinal + 1)}, .pci_domain = 0,
-                    .pci_bus = ordinal + 1, .pci_device = 0, .sm_major = 8, .sm_minor = 0,
-                    .sm_count = 108, .native_warp_width = 32, .maximum_threads_per_block = 1024,
-                    .maximum_threads_per_sm = 2048, .maximum_blocks_per_sm = 32,
-                    .registers_per_block = 65536, .registers_per_sm = 65536,
-                    .shared_memory_per_block = 49152, .shared_memory_optin_per_block = 166912,
-                    .shared_memory_per_sm = 167936, .total_memory = 80ull << 30,
-                    .maximum_grid_y = 65535});
-            return cards;
-        }());
+        static const auto inventory = test::recordedCUDAHardware(5, 8, 0, "Recorded A100");
         return inventory;
     }
 }

@@ -5,6 +5,8 @@
  * Only GGUF metadata is read. The two cards and the host are a recorded
  * inventory, so no device is opened and no weight is loaded. While
  * ModelCapabilities.h keeps a placement closed, the same request must fail.
+ * Only a build with CUDA can size the CUDA programs, so another build must
+ * refuse the request too.
  */
 #include "config/OrchestrationConfigParser.h"
 #include "fixtures/backends/NativeGraphObjectGeometryRecordedAccess.h"
@@ -22,10 +24,30 @@
 #include <fstream>
 #include <iostream>
 
+#if defined(HAVE_CUDA) && defined(__linux__)
+#include "fixtures/backends/RecordedCUDAHardware.h"
+
+namespace llaminar2
+{
+/** @brief The same two sm_86 cards as recordedInventory(), for the weightless graphs that admission builds. */
+const CUDAHardwareInventory &cudaHardwareMetadata()
+{
+    static const auto inventory = test::recordedCUDAHardware(2, 8, 6, "recorded card");
+    return inventory;
+}
+} // namespace llaminar2
+#endif
+
 namespace llaminar2::test
 {
 namespace
 {
+#ifdef HAVE_CUDA
+constexpr bool kSizesCUDAPrograms = true;
+#else
+constexpr bool kSizesCUDAPrograms = false;
+#endif
+
 /** @return Two 96 GiB cards on rank 0 and one NUMA node with 512 GiB per rank. */
 ClusterInventory recordedInventory(int ranks)
 {
@@ -107,7 +129,7 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
                     .native_graph_objects = NativeGraphObjectGeometryRecordedAccess::uniform()});
         };
         const auto ordinary = admit(false);
-        if (!backends.cuda || !capabilities.drafter_cuda_tensor_parallel || (ranks == 2 && !capabilities.drafter_cuda_cpu_experts))
+        if (!kSizesCUDAPrograms || !backends.cuda || !capabilities.drafter_cuda_tensor_parallel || (ranks == 2 && !capabilities.drafter_cuda_cpu_experts))
         {
             EXPECT_THROW((void)admit(true), std::invalid_argument);
             continue;

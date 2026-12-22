@@ -11508,7 +11508,7 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                         COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
                             --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
                         LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
-                        ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                        ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                         MPI_PROCS ${_ranks} ${_mpi} NO_MODELS CUDA_DEVICES ${_cards} RESOURCE_LOCK ${_gpus} TIMEOUT 7200)
                 endforeach()
             endif()
@@ -33359,6 +33359,7 @@ add_executable(v2_test_activation_memory_estimator
     unit/models/deepseek4/Test__DeepSeekV4PrefillIngressPlan.cpp
     unit/planning/Test__CPUGraphArenaDeclarations.cpp
     unit/planning/Test__MoEProjectionArenaGeometry.cpp)
+target_include_directories(v2_test_activation_memory_estimator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_test_activation_memory_estimator llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_ActivationMemoryEstimator
     COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>

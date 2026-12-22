@@ -19,8 +19,8 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | Placement | DSpark | NextN |
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
-| One CUDA participant | Implemented, not admitted: no GPU run since the changes described here | Implemented, not admitted: compiled, never run on a GPU |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
+| One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
+| One local CUDA tensor-parallel domain | Implemented, not admitted: no output with published weights yet | Implemented, not admitted: published weights generate text, not compared with ordinary decode |
 | That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
@@ -61,7 +61,9 @@ residual in the next layer's ingress, or in the head for the last layer. DSpark 
 
 `RankOrchestrator` runs all members at once, because their captured parents meet in those sums. It then compares
 tokens, counts and frontiers, and any difference is fatal. A speculative service keeps the exact Q8 arithmetic: the
-grouped BF16 prefill of two H100s writes index keys that the verifier cannot read. Its experts must stay in place
+grouped BF16 prefill of two H100s writes index keys that the verifier cannot read. Vision-Exp without speculation does
+use grouped BF16 there, so its text can differ although neither is wrong. For a byte comparison run the control with
+`LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1`; for speed compare with the ordinary default. The experts must stay in place
 (`--moe-residency-maintenance off`).
 
 **With CPU experts** the host has to arm the expert service before each target forward, so the request cannot run as one
@@ -130,7 +132,7 @@ and `REF` with the DeepSeek-V4-Flash `config.json`, tokenizer files and `generat
 
 ## Evidence
 
-All results are from one CPU NUMA node (32 cores, AVX-512). **No GPU has run this code.**
+The CPU results are from one NUMA node (32 cores, AVX-512). The GPU results are at the end of this section.
 
 Published weights, greedy, 48 tokens after "Binary search on a sorted array works by", adaptive depth:
 
@@ -164,4 +166,18 @@ It fails until `ModelCapabilities.h` admits the placement. The mixed cases skip 
 Device-free, in `ProductionTestPreflight`: `V2_Integration_DeepSeekV4SpeculativeDomainReplay` (members run together and
 must agree) and `V2_Integration_DeepSeekV4SpeculativeTicketReplay` (every accepted and rejected ticket sequence).
 
-Open: speed against `--no-mtp`, the CPU cost table, every GPU placement.
+### GPU runs, December 22
+
+All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
+
+- **One card, tiny models (`73cae250c` without its prefill-chunk fix):** 9 of 9 `V2_Integration_CUDA_DeepSeekV4Speculation_*` cases passed.
+  Fixed and adaptive greedy output, and the sampled program restricted to one token, equal serial decode for both drafters.
+- **Two cards, V4-Flash with NextN (`73cae250c`):** 96 readable tokens in 30 transactions, 65 of 90 proposals
+  accepted. The same request with `--no-mtp` was not run, so equality with ordinary decode is unproven.
+- **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
+  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode; no GPU has run that path.
+- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width has 606 nodes,
+  the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
+- Pinning host memory failed during the two-card runs, so they give no load or first-token times.
+
+Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs, the mixed placement.
