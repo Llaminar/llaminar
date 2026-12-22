@@ -11254,6 +11254,16 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerif
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
     V2_Integration_DeepSeekV4VerifierBankStageContract)
 
+add_executable(v2_test_deepseek4_speculative_domain
+    unit/models/deepseek4/Test__DeepSeekV4SpeculativeDomain.cpp)
+target_include_directories(v2_test_deepseek4_speculative_domain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_deepseek4_speculative_domain PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4SpeculativeDomainReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_domain>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MTP;LocalTP;Replay;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeDomainReplay)
+
 set(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY "" CACHE PATH
     "Generated tiny DeepSeek-V4 fixture: target.gguf, dspark.gguf, nextn.gguf and context.json (DEEPSEEK_V4_SPECULATIVE.md)")
 if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
