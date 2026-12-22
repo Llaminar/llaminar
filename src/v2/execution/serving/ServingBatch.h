@@ -91,6 +91,7 @@ namespace llaminar2
         /// read ("disk", "ram" or "-" on a miss) and the matched logical
         /// blocks at the pooled page granularity.
         bool pooled_hit = false;
+        bool recurrent_restored = false; ///< The pooled hit restored a recurrent checkpoint too.
         std::string pooled_source_tier;
         /// FNV-1a digests of the logits bytes of each decision in this step
         /// (only with ServingBatchRequest::record_logit_digests).

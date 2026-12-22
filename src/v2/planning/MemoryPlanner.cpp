@@ -71,6 +71,7 @@
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
+#include "execution/serving/PooledRecurrentCheckpoints.h"
 #include "memory/CPUStorageRoot.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
@@ -3111,24 +3112,59 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
         else
         {
-            auto limits = request.tiers;
-            const auto checkpoints = allocator->bom().bytes(PhysicalMemoryOwner::PrefixHostTier);
-            if (limits.pool_cap_bytes && checkpoints)
+            // Recurrent checkpoints of a hybrid model are optional cache
+            // content. They take at most a quarter of what the pool could
+            // use, and none when one full-context request then no longer fits.
+            const auto terminal_bytes = allocator->bom().bytes(PhysicalMemoryOwner::PrefixHostTier);
+            const std::size_t seat_bytes = cfg.prefix_cache.enabled
+                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size)
+                : 0u;
+            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens,
+                cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On};
+            const std::size_t images_per_record = seat_bytes
+                ? checkpoint_policy.imagesPerRecord(allocator->max_seq_len()) : 0u;
+            const auto pool_budget = request.tiers.pool_cap_bytes
+                ? std::min(request.tiers.pool_cap_bytes, allocator->bom().remainingBytes())
+                : allocator->bom().remainingBytes();
+            std::size_t images = seat_bytes
+                ? std::min(checkedMultiply(static_cast<std::size_t>(cfg.batch_size), images_per_record,
+                               "pooled recurrent checkpoints"), pool_budget / 4 / seat_bytes)
+                : 0u;
+            std::optional<PagedKVInstancePlan> packed;
+            std::size_t image_bytes = 0;
+            for (;; images = 0)
             {
-                if (limits.pool_cap_exact && limits.pool_cap_bytes <= checkpoints)
-                    throw PhysicalMemoryCapacityExhausted("Packed terminal rows exhaust --prefix-cache-ram-budget-mb");
-                // The PMA already subtracts the rows from physical availability;
-                // the user limit independently covers both rows and KV pages.
-                limits.pool_cap_bytes = limits.pool_cap_bytes > checkpoints
-                    ? limits.pool_cap_bytes - checkpoints : 1;
+                image_bytes = images ? CPUStorageRoot<float>(images * (seat_bytes / sizeof(float)),
+                    PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0u;
+                PhysicalMemoryBOMBuilder with_checkpoints(allocator->bom());
+                if (image_bytes)
+                    with_checkpoints.add(PhysicalMemoryOwner::PrefixHostTier, image_bytes);
+                auto limits = request.tiers;
+                const auto retained = terminal_bytes + image_bytes;
+                if (limits.pool_cap_bytes && retained)
+                {
+                    if (!images && limits.pool_cap_exact && limits.pool_cap_bytes <= retained)
+                        throw PhysicalMemoryCapacityExhausted("Packed terminal rows exhaust --prefix-cache-ram-budget-mb");
+                    // The PMA already subtracts these rows from physical availability;
+                    // the user limit independently covers them and the KV pages.
+                    limits.pool_cap_bytes = limits.pool_cap_bytes > retained
+                        ? limits.pool_cap_bytes - retained : 1;
+                }
+                packed = planPackedCPUServingKV(with_checkpoints.build(), limits, request.geometry,
+                    cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
+                    parseKVStorageFormat(cfg.kv_precision));
+                if (packed || !images) break;
             }
-            auto packed = planPackedCPUServingKV(allocator->bom(), limits, request.geometry,
-                cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
-                parseKVStorageFormat(cfg.kv_precision));
             if (!packed)
                 throw PhysicalMemoryCapacityExhausted(
                     "Packed CPU KV cannot hold one full-context request within "
                     "--prefix-cache-ram-budget-mb and the remaining physical capacity");
+            if (image_bytes) complete.add(PhysicalMemoryOwner::PrefixHostTier, image_bytes);
+            packed->recurrent_checkpoint_images = images;
+            // Each stored record adds one extent per recurrent layer and boundary.
+            if (images && packed->disk_route)
+                packed->disk_route->admitted_extent_membership += (static_cast<std::size_t>(cfg.batch_size) + 1) *
+                    images_per_record * static_cast<std::size_t>(profile.mainLayerCount() - attention_layers);
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
         }

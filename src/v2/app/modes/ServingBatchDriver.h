@@ -55,6 +55,7 @@ namespace llaminar2
         /// §8.3 pooled observations (pooled serving): the request was
         /// restored from the pooled store and the source tier it read.
         bool pooled_hit = false;
+        bool recurrent_restored = false;
         std::string pooled_source_tier;
         /// Response lease whose execution claim ends at the terminal event.
         std::shared_ptr<ServingResponseLeasePool::Lease> lease;
@@ -517,6 +518,7 @@ namespace llaminar2
             mailbox->prefix_cache_enabled = event.prefix_cache_enabled;
             mailbox->prefix_matched_blocks = event.prefix_matched_blocks;
             mailbox->pooled_hit = event.pooled_hit;
+            mailbox->recurrent_restored = event.recurrent_restored;
             mailbox->pooled_source_tier = event.pooled_source_tier;
             if (event.finished() && mailbox->finish == ServingFinishReason::None)
             {
@@ -714,6 +716,7 @@ namespace llaminar2
             prefix.hit = mailbox_->pooled_hit && mailbox_->prompt_tokens > 0 &&
                 mailbox_->cached_prompt_tokens == mailbox_->prompt_tokens;
             prefix.terminal_logits_restored = prefix.hit;
+            prefix.hybrid_state_restored = mailbox_->recurrent_restored;
             prefix.partial_hit = !prefix.hit && (mailbox_->pooled_hit || mailbox_->cached_prompt_tokens > 0);
             prefix.storage_tier = mailbox_->pooled_hit
                 ? mailbox_->pooled_source_tier

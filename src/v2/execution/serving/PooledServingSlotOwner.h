@@ -62,6 +62,7 @@ struct PooledServingObservation
     int restored_rows = 0;
     int matched_blocks = 0;
     std::string source_tier;
+    bool recurrent_restored = false; ///< The hit also restored a complete recurrent checkpoint.
     bool lookup_enabled = false; ///< Includes misses, excludes --no-prefix-cache.
     std::span<const float> terminal_logits; ///< Borrowed until the seat releases its exact record.
 };
@@ -115,6 +116,21 @@ public:
         std::string_view retention, std::string_view key,
         const std::vector<int32_t> &prompt, int &restored_tokens,
         std::string &error, PooledServingObservation *observation = nullptr);
+
+    /**
+     * @brief Bind the recurrent seats of a hybrid model, before the first admission.
+     *
+     * Every prefix hit then restores attention pages and recurrent state at
+     * one saved boundary, and prefill stops at each boundary to save it.
+     */
+    void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+        std::shared_ptr<PhysicalMemoryAuthority> authority);
+
+    /** @return @p chunk, shortened so the next prefill step ends at the next checkpoint boundary. */
+    std::size_t prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const noexcept;
+
+    /** @brief Save the seat's recurrent state if its committed rows end at a planned boundary. */
+    void captureBoundary(int slot);
 
     /** @brief Capture the prompt's unsampled output before decode can overwrite it. */
     bool publishTerminal(int slot, std::span<const float> logits);
@@ -207,6 +223,9 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> identities_;
     /** @brief Peak KV rows of each seat's request (0 when no request is admitted). */
     std::vector<int> peak_rows_;
+    /** @brief Recurrent boundaries each seat's prefill still has to save (hybrid models only). */
+    std::vector<std::vector<int>> checkpoint_plans_;
+    CPUServingRecurrentStateBank *recurrent_ = nullptr;
     /** @brief Plan entries of the running seats and the frames available to them. */
     struct PlanState
     {

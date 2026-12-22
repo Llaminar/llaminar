@@ -235,22 +235,20 @@ TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
     }
 }
 
-/** @test A hybrid model (recurrent layers beside attention) takes the pool
- * when prefix reuse is off, on both pooled codecs, and keeps the ring with a
- * reason while prefix reuse is on: the pool keeps no recurrent checkpoint at
- * prefix boundaries yet. Prefix reuse alone never moves a dense model. */
-TEST(PagedKVTierConfig, HybridModelTakesThePoolOnlyWithoutPrefixReuse)
+/** @test A hybrid model (recurrent layers beside attention) takes the pool on
+ * both pooled codecs, with and without prefix reuse: its prefixes end at
+ * saved recurrent checkpoints. */
+TEST(PagedKVTierConfig, HybridModelTakesThePoolWithAndWithoutPrefixReuse)
 {
     auto facts = eligibleServing();
     facts.recurrent_layers = true;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-    facts.kv_storage = ActivationPrecision::FP32;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-    facts.prefix_reuse = true;
-    EXPECT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("recurrent checkpoints"), std::string::npos);
-    facts.recurrent_layers = false;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "dense prefix reuse stays on the pool";
+    for (const bool reuse : {false, true})
+        for (const auto codec : {ActivationPrecision::Q16_1, ActivationPrecision::FP32})
+        {
+            facts.prefix_reuse = reuse;
+            facts.kv_storage = codec;
+            EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+        }
 }
 
 /** @test Routed experts are not a model refusal: a hybrid MoE model (qwen35moe)
@@ -263,7 +261,7 @@ TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
     facts.recurrent_layers = true;
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
     facts.prefix_reuse = true;
-    EXPECT_TRUE(selectsRing(facts));
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
     facts = eligibleServing();
     facts.routed_experts = true;
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "a dense MoE model takes the pool";
@@ -337,8 +335,7 @@ TEST(PagedKVTierConfig, PackedMTPKeepsNoRingCheckpointPool)
  * off, on both pooled codecs. With prefix reuse (the shifted history is not
  * retained with prefix entries yet) or recurrent layers (no rollback of
  * recurrent state for rejected verifier rows yet) it keeps the ring with its
- * reason; the hybrid prefix reason still wins for a hybrid model with prefix
- * reuse. */
+ * reason, whether or not a hybrid model also reuses prefixes. */
 TEST(PagedKVTierConfig, MTPTakesThePoolOnlyForAttentionModelsWithoutPrefixReuse)
 {
     auto facts = eligibleServing();
@@ -358,5 +355,5 @@ TEST(PagedKVTierConfig, MTPTakesThePoolOnlyForAttentionModelsWithoutPrefixReuse)
 
     facts.prefix_reuse = true;
     ASSERT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("recurrent checkpoints"), std::string::npos);
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("rewind recurrent state"), std::string::npos);
 }

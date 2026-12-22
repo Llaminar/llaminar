@@ -119,6 +119,9 @@ namespace llaminar2
         /** @brief Publish real prefill logits, never a sampled token or decode row. */
         virtual bool publishPooledTerminal(int, std::span<const float>) { return true; }
 
+        /** @brief Bound a prefill step so it ends where recurrent state must be saved. */
+        virtual std::size_t pooledPrefillChunk(int, std::size_t, std::size_t chunk) const { return chunk; }
+
         /** @brief Retain the completed prompt before releasing a pooled seat. */
         virtual bool pooledDemote(int slot) { (void)slot; return true; }
 
@@ -390,6 +393,7 @@ namespace llaminar2
             int prefix_matched_blocks = 0;   ///< §8.3 matched logical blocks.
             bool pooled_lookup_enabled = false; ///< Independent of the ring lookup/harvest contract.
             bool pooled_hit = false;         ///< §8.3 pooled hit observation.
+            bool recurrent_restored = false; ///< The hit restored recurrent state too.
             std::string pooled_source_tier;  ///< §8.3 pooled source tier ("disk"/"-").
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
             std::vector<int32_t> sampler_decisions; ///< Every committed decision (RNG history).

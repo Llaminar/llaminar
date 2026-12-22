@@ -31,6 +31,7 @@
 #include "execution/prefix_cache/PagedKVDemotionExecutor.h"
 #include "execution/prefix_cache/RetentionIntentResolver.h"
 #include "execution/prefix_cache/RetentionOwner.h"
+#include "execution/serving/PooledRecurrentCheckpoints.h"
 #include "planning/PagedKVInstance.h"
 
 #include <cstddef>
@@ -41,6 +42,19 @@
 
 namespace llaminar2
 {
+/**
+ * @brief One reusable recurrent boundary of a hybrid prefix record.
+ *
+ * It exists in RAM (image), in the record's disk extents (stored), or both.
+ * A boundary with neither is erased, never kept as a promise.
+ */
+struct PooledRecurrentCheckpoint
+{
+    int tokens = 0;
+    PooledRecurrentCheckpointBank::Image image;
+    bool stored = false;
+};
+
 /** @brief One bounded prefix record: resident head + stamped tail extents. */
 struct PooledPrefixRecord
 {
@@ -51,6 +65,8 @@ struct PooledPrefixRecord
      * moves this index, never a live vocabulary row. */
     std::size_t terminal_index = 0;
     bool terminal_ready = false;
+    /** @brief Recurrent boundaries in increasing token order (hybrid models only). */
+    std::vector<PooledRecurrentCheckpoint> checkpoints;
     /** @brief Rows still resident in the RAM tier (the hybrid head). */
     int resident_head_rows = 0;
     /** @brief Total store-resident rows of the demoted prefix (head+tail
@@ -181,6 +197,30 @@ public:
     bool publishTerminal(RetentionEntryKey key, std::span<const float> logits);
     /** @brief Borrow until holder release. Empty for off/unpublished rows. */
     std::span<const float> terminalRow(const PooledPrefixRecord &record) const;
+
+    /**
+     * @brief Require a recurrent checkpoint at every reuse boundary of this flow.
+     *
+     * Called once, before the first admission, when the participant has
+     * recurrent layers. The flow then reuses a prefix only at a boundary
+     * with a complete saved state, and its layer map names those layers.
+     * @param images Admitted image count; zero serves every request fresh.
+     */
+    void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+        std::shared_ptr<PhysicalMemoryAuthority> authority);
+    /** @return The checkpoint bank of a hybrid participant, else null. */
+    const PooledRecurrentCheckpointBank *recurrent() const noexcept { return recurrent_.get(); }
+    /** @return Largest reusable boundary of @p record at or below @p matched rows (0 = none). */
+    std::size_t reusableRows(const PooledPrefixRecord &record, std::size_t matched) const noexcept;
+    /** @brief Save the committed state of @p seat as the record's boundary at @p tokens.
+     * Under image pressure idle records yield first, in retention order.
+     * @return False when no image could be freed; the boundary is then not reusable. */
+    bool captureCheckpoint(RetentionEntryKey key, int tokens, int seat);
+    /** @brief Restore the complete recurrent state of one boundary, from RAM or disk.
+     * @return False with the seat unchanged when any section is missing or incompatible. */
+    bool restoreCheckpoint(RetentionEntryKey key, int tokens, int seat, std::string *refusal);
+    /** @brief Give a new branch the resident boundaries it shares with its source. */
+    bool adoptCheckpoints(RetentionEntryKey key, std::vector<PooledRecurrentCheckpoint> inherited);
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
@@ -356,6 +396,8 @@ private:
      * so ownership transfer always re-locates before mutation. @return False
      * with the backing INTACT (never discarded) when any step fails. */
     bool storeRamBacking(std::uint64_t ns, std::uint64_t prefix);
+    /** @brief Free one image from the lowest-ranked idle record that uniquely holds one. */
+    bool reclaimCheckpointImage();
     /** @brief Would the distinct retained frames including this prompt fit? */
     bool backingFits(const PooledKVBlockForward &binding, int rows) const;
     /** @param replacement Equal-exact backing already present (strict identity). */
@@ -371,6 +413,8 @@ private:
     const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
     AlignedVector<float> terminal_rows_;
     std::size_t vocab_ = 0;
+    /** @brief Declared before records_: every image reference dies first. */
+    std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
     std::vector<PooledLiveStem> live_stems_;
     std::vector<PooledPrefixRecord> records_;
     std::size_t count_ = 0;

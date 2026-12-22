@@ -1288,6 +1288,7 @@ namespace llaminar2
      */
     class PooledKVBlockForward;
     class IServingMTPExecutor;
+    class CPUServingRecurrentStateBank;
     class IInferenceRunner
     {
     public:
@@ -3399,6 +3400,12 @@ namespace llaminar2
             (void)kv_heads; (void)head_dim; (void)layers;
             return false;
         }
+
+        /**
+         * @brief Request-owned recurrent state of the pooled serving route.
+         * @return The seat bank of a hybrid model on its packed pool, else null.
+         */
+        virtual CPUServingRecurrentStateBank *servingRecurrentStateBank() { return nullptr; }
 
         /**
          * @brief Seat-addressed MTP rounds of the pooled serving route.

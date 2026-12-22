@@ -89,6 +89,156 @@ void PooledKVPrefixFlow::bindTerminalRows(int vocab, DeviceId device,
     for (std::size_t i = 0; i < capacity(); ++i) records_[i].terminal_index = i;
 }
 
+void PooledKVPrefixFlow::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images,
+    DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority)
+{
+    if (count_ || recurrent_ ||
+        static_cast<std::size_t>(seats.attentionLayers()) != instance_.pool().geometry().layers)
+        throw std::invalid_argument("Recurrent checkpoints require a fresh flow with the same attention layers");
+    recurrent_ = std::make_unique<PooledRecurrentCheckpointBank>(seats, images, device, std::move(authority));
+    layer_map_identity_ = pagedKVLayerMapIdentity(seats.attentionLayerIds(), seats.recurrentLayerIds());
+}
+
+std::size_t PooledKVPrefixFlow::reusableRows(const PooledPrefixRecord &record, std::size_t matched) const noexcept
+{
+    if (!recurrent_) return matched;
+    std::size_t rows = 0;
+    for (const auto &checkpoint : record.checkpoints)
+        if (static_cast<std::size_t>(checkpoint.tokens) <= matched)
+            rows = static_cast<std::size_t>(checkpoint.tokens);
+    return rows;
+}
+
+bool PooledKVPrefixFlow::reclaimCheckpointImage()
+{
+    const auto owned = [](const PooledRecurrentCheckpoint &c) { return c.image.use_count() == 1; };
+    for (const auto &key : owner_.selectVictims(now(), count_))
+    {
+        auto *rec = findRecord(key.namespace_id, key.entry_id);
+        if (!rec || rec->live || rec->holders ||
+            std::none_of(rec->checkpoints.begin(), rec->checkpoints.end(), owned))
+            continue;
+        // A disk tier keeps the whole prefix; its images then leave RAM
+        // together with its pages, as one unit.
+        if (rec->ram && instance_.diskStore() && storeRamBacking(key.namespace_id, key.entry_id) &&
+            recurrent_->available())
+            return true;
+        rec = findRecord(key.namespace_id, key.entry_id);
+        if (!rec) continue;
+        // The shortest boundary saves the least work.
+        const auto victim = std::find_if(rec->checkpoints.begin(), rec->checkpoints.end(), owned);
+        if (victim == rec->checkpoints.end()) continue;
+        if (victim->stored) victim->image.reset();
+        else rec->checkpoints.erase(victim);
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_drops", 1.0, "pooled_prefix", "cpu");
+        return true;
+    }
+    return false;
+}
+
+bool PooledKVPrefixFlow::captureCheckpoint(RetentionEntryKey key, int tokens, int seat)
+{
+    auto *rec = findRecord(key.namespace_id, key.entry_id);
+    if (!recurrent_ || !recurrent_->capacity() || !rec || !rec->holders || tokens <= 0 ||
+        static_cast<std::size_t>(tokens) > rec->record_tokens.size())
+        return false;
+    const auto at = [&](PooledPrefixRecord &r) {
+        return std::lower_bound(r.checkpoints.begin(), r.checkpoints.end(), tokens,
+            [](const PooledRecurrentCheckpoint &c, int value) { return c.tokens < value; });
+    };
+    if (const auto found = at(*rec); found != rec->checkpoints.end() && found->tokens == tokens && found->image)
+        return true; // Another holder of the same prompt saved these bytes.
+    auto image = recurrent_->capture(seat);
+    if (!image && reclaimCheckpointImage()) image = recurrent_->capture(seat);
+    rec = findRecord(key.namespace_id, key.entry_id); // A reclaim may compact the records.
+    if (!image && rec && static_cast<std::size_t>(tokens) < rec->record_tokens.size())
+    {
+        // Every image belongs to running requests. A later page boundary
+        // replaces this request's own earlier one; the prompt end never
+        // displaces the tail boundary that the next turn needs.
+        const auto own = std::find_if(rec->checkpoints.begin(), rec->checkpoints.end(),
+            [&](const PooledRecurrentCheckpoint &c) {
+                return c.tokens < tokens && !c.stored && c.image.use_count() == 1; });
+        if (own != rec->checkpoints.end())
+        {
+            rec->checkpoints.erase(own);
+            image = recurrent_->capture(seat);
+        }
+    }
+    if (!image || !rec)
+    {
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_skips", 1.0, "pooled_prefix", "cpu");
+        return false;
+    }
+    const auto position = at(*rec);
+    if (position != rec->checkpoints.end() && position->tokens == tokens)
+        position->image = std::move(image);
+    else
+        rec->checkpoints.insert(position, {tokens, std::move(image), false});
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_captures", 1.0, "pooled_prefix", "cpu");
+    return true;
+}
+
+bool PooledKVPrefixFlow::adoptCheckpoints(RetentionEntryKey key,
+    std::vector<PooledRecurrentCheckpoint> inherited)
+{
+    auto *rec = findRecord(key.namespace_id, key.entry_id);
+    if (!recurrent_ || !rec || !rec->holders || !rec->checkpoints.empty()) return false;
+    for (auto &checkpoint : inherited)
+    {
+        if (!checkpoint.image) return false;
+        checkpoint.stored = false; // Disk sections stay bound to their source's ancestry.
+    }
+    rec->checkpoints = std::move(inherited);
+    return true;
+}
+
+bool PooledKVPrefixFlow::restoreCheckpoint(RetentionEntryKey key, int tokens, int seat, std::string *refusal)
+{
+    const auto refuse = [&](const char *why) {
+        if (refusal && refusal->empty()) *refusal = why;
+        return false;
+    };
+    if (refusal) refusal->clear();
+    const auto *rec = findRecord(key.namespace_id, key.entry_id);
+    if (!recurrent_ || !rec) return refuse("pooled recurrent checkpoint has no source record");
+    std::size_t ordinal = 0; // Among the stored boundaries, in extent order.
+    const PooledRecurrentCheckpoint *source = nullptr;
+    for (const auto &checkpoint : rec->checkpoints)
+    {
+        if (checkpoint.tokens == tokens) { source = &checkpoint; break; }
+        ordinal += checkpoint.stored;
+    }
+    if (!source) return refuse("pooled prefix has no recurrent checkpoint at this boundary");
+    if (source->image)
+        return recurrent_->restore(seat, source->image) || refuse("pooled recurrent image does not fit its seat");
+    auto *store = instance_.diskStore();
+    if (!source->stored || !store) return refuse("pooled recurrent checkpoint is in no tier");
+    std::vector<const PagedKVArchiveExtentKey *> extents;
+    for (const auto &extent : rec->head_extents)
+        if (extent.kind == PagedKVSectionKind::RecurrentState) extents.push_back(&extent);
+    const auto layers = static_cast<std::size_t>(rec->expected_recurrent_layers);
+    if (extents.size() < (ordinal + 1) * layers)
+        return refuse("pooled recurrent checkpoint is missing a layer extent");
+    std::vector<PagedKVSection> sections;
+    sections.reserve(layers);
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < layers; ++i)
+    {
+        auto section = store->getSection(*extents[ordinal * layers + i], refusal);
+        if (!section) return refuse("pooled recurrent checkpoint read-back refused");
+        bytes += section->body().size();
+        sections.push_back(std::move(*section));
+    }
+    // The bank validates every layer against the route before it writes one.
+    if (!recurrent_->seats().importPrefix(seat,
+            {static_cast<std::uint64_t>(tokens), trust_domain_, key.entry_id}, sections))
+        return refuse("pooled recurrent checkpoint belongs to another boundary, ancestry or geometry");
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_restore_bytes",
+        static_cast<double>(bytes), "pooled_prefix", "cpu");
+    return true;
+}
+
 bool PooledKVPrefixFlow::publishTerminal(RetentionEntryKey key, std::span<const float> logits)
 {
     auto *rec = findRecord(key.namespace_id, key.entry_id);
@@ -168,6 +318,7 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     rec.owner_key = owner_key;
     rec.terminal_index = records_[count_].terminal_index;
     rec.layer_map_identity = layer_map_identity_;
+    rec.expected_recurrent_layers = recurrent_ ? recurrent_->seats().gdnLayers() : 0;
     rec.live = true;
     records_[count_++] = rec;
     return rec;
@@ -363,8 +514,17 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         rec->ram_rows = 0;
         rec->ram_tokens.clear();
         rec->terminal_ready = false;
+        std::erase_if(rec->checkpoints, [](const auto &c) { return !c.stored; });
+        for (auto &checkpoint : rec->checkpoints) checkpoint.image.reset();
         return true;
     }
+    // Only resident images can be written. A hybrid prefix without one has
+    // no reusable boundary, so its pages are not worth a disk extent.
+    std::vector<PooledRecurrentCheckpoint> checkpoints;
+    for (const auto &checkpoint : rec->checkpoints)
+        if (checkpoint.image) checkpoints.push_back(checkpoint);
+    if (recurrent_ && checkpoints.empty()) return false;
+    const auto recurrent_layers = static_cast<std::size_t>(rec->expected_recurrent_layers);
     const auto layers = rec->ram->layerCount();
     std::vector<PagedKVArchive> sections;
     for (int layer = 0; layer < layers; ++layer)
@@ -385,7 +545,12 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     }
     // Prove the complete transaction before the first write. An extra
     // terminal section needs its own journal slot as well as rounded bytes.
-    const auto slots = sections.size() + (terminal ? 1u : 0u);
+    for (const auto &checkpoint : checkpoints)
+        for (std::size_t layer = 0; layer < recurrent_layers; ++layer)
+            total_needed += pagedKVArchiveExtentBytes(
+                recurrent_->sectionBytes(checkpoint.image, static_cast<int>(layer)));
+    const auto fixed = sections.size() + (terminal ? 1u : 0u);
+    const auto slots = fixed + checkpoints.size() * recurrent_layers;
     const auto &quota = store->quota();
     if ((total_needed > quota.byteCapacity() - quota.bytesAdmitted() ||
          slots > quota.capacity() - quota.count()) &&
@@ -395,9 +560,20 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     published.reserve(slots);
     for (std::size_t i = 0; i < slots; ++i)
     {
-        auto key = i < sections.size()
-            ? store->put(sections[i], prefix, ns, nullptr, static_cast<int>(i), 0)
-            : store->putCheckpoint(*terminal, prefix, ns);
+        std::optional<PagedKVArchiveExtentKey> key;
+        if (i < sections.size())
+            key = store->put(sections[i], prefix, ns, nullptr, static_cast<int>(i), 0);
+        else if (i < fixed)
+            key = store->putCheckpoint(*terminal, prefix, ns);
+        else
+        {
+            // One layer is serialized at a time: the staging copy never
+            // reaches the size of a complete image.
+            const auto &checkpoint = checkpoints[(i - fixed) / recurrent_layers];
+            key = store->putCheckpoint(recurrent_->section(checkpoint.image,
+                static_cast<int>((i - fixed) % recurrent_layers),
+                {static_cast<std::uint64_t>(checkpoint.tokens), trust_domain_, prefix}), prefix, ns);
+        }
         if (!key)
         {
             rollbackPublishedExtents(*this, *store, ns, prefix, published);
@@ -414,6 +590,12 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         return false;
     }
     retireReplacedExtents(*this, *rec, *store, published, {});
+    for (auto &checkpoint : checkpoints)
+    {
+        checkpoint.image.reset();
+        checkpoint.stored = true;
+    }
+    rec->checkpoints = std::move(checkpoints);
     rec->stored_rows = rec->ram_rows;
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
@@ -547,8 +729,8 @@ PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
         const auto cap = rec.ram != nullptr ? rec.ram->rows()
             : rec.stored_rows;
         if (cap <= 0) continue;
-        const auto common = std::min(cheapest(rec.record_tokens, prompt),
-            static_cast<std::size_t>(cap));
+        const auto common = reusableRows(rec, std::min(cheapest(rec.record_tokens, prompt),
+            static_cast<std::size_t>(cap)));
         if (common > shared_rows || (common > 0 && best == nullptr))
         {
             shared_rows = common;
@@ -751,6 +933,8 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         if (any_failure)
         {
             rec->pending_retire = std::move(failed);
+            std::erase_if(rec->checkpoints, [](const auto &c) { return !c.image; });
+            for (auto &checkpoint : rec->checkpoints) checkpoint.stored = false;
             rec->head_extents.clear();
             rec->tail_extents.clear();
             rec->stored_rows = 0;
@@ -793,6 +977,11 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
     if (store == nullptr)
     {
         outcome.refusal = "demotion requires a composed disk route (disk-off retains RAM backing only)";
+        return outcome;
+    }
+    if (recurrent_)
+    {
+        outcome.refusal = "a hybrid prefix is demoted whole, with its recurrent checkpoints";
         return outcome;
     }
     retryPendingRetire(*rec, *store); // Before ANY operation gate.
@@ -990,6 +1179,11 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         if (refusal) *refusal = "storeFullPrefix requires a composed disk route";
         return false;
     }
+    if (recurrent_)
+    {
+        if (refusal) *refusal = "a hybrid prefix is stored from its retained backing, with its recurrent checkpoints";
+        return false;
+    }
     retryPendingRetire(*rec, *store); // Before ANY gate (R51 contract).
     const auto layers = binding.layerCount();
     std::vector<PagedKVArchive> sections;
@@ -1104,7 +1298,8 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         if (refusal) *refusal = "restore requires the composed instance's binding";
         return false;
     }
-    if (rec->layer_map_identity != layer_map_identity_ || rec->expected_recurrent_layers != 0)
+    if (rec->layer_map_identity != layer_map_identity_ ||
+        rec->expected_recurrent_layers != (recurrent_ ? recurrent_->seats().gdnLayers() : 0))
     {
         if (refusal)
             *refusal = "pooled prefix belongs to another layer map or needs recurrent sections "
@@ -1149,6 +1344,9 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
                 terminal_key = &extent;
                 continue;
             }
+            if (extent.kind == PagedKVSectionKind::RecurrentState && recurrent_ && !part &&
+                extent.namespace_id == ns && extent.generation == prefix)
+                continue; // restoreCheckpoint() reads and authenticates these.
             if (extent.kind != PagedKVSectionKind::AttentionPages || extent.layer < 0)
             {
                 why = "restore requires typed layer extents (legacy untyped section)";

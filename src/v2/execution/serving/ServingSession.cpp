@@ -353,6 +353,7 @@ namespace llaminar2
                     ? (row.cached_prompt_tokens + row.prefix_admission.block_size - 1) / row.prefix_admission.block_size
                     : 0);
             event.pooled_hit = row.pooled_hit;
+            event.recurrent_restored = row.recurrent_restored;
             event.pooled_source_tier = row.pooled_source_tier;
             event.completion_tokens = row.completion_tokens;
             return event;
@@ -572,6 +573,7 @@ namespace llaminar2
                     ? 1 + (restored - 1) / row.prefix_admission.block_size : 0);
             row.pooled_lookup_enabled = pooled_obs.lookup_enabled;
             row.pooled_hit = pooled_obs.hit;
+            row.recurrent_restored = pooled_obs.recurrent_restored;
             row.pooled_source_tier = pooled_obs.source_tier;
             if (executor_.pooledConfigured())
                 executor_.pooledBindPeak(slot, head_peak);
@@ -628,9 +630,9 @@ namespace llaminar2
             {
                 if (!prefill_work.empty())
                     continue; // a later request's chunk waits for a following step
-                const std::size_t chunk =
+                const std::size_t chunk = executor_.pooledPrefillChunk(row.slot, row.prompt_consumed,
                     std::min<std::size_t>(static_cast<std::size_t>(chunk_tokens_),
-                        row.request.prompt.size() - row.prompt_consumed);
+                        row.request.prompt.size() - row.prompt_consumed));
                 prefill_work.push_back(
                     {r, std::vector<int>(
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed),

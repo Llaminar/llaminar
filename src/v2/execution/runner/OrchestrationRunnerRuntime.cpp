@@ -2476,7 +2476,12 @@ namespace llaminar2
                         runner->setPooledServingBinding(nullptr);
                     }
                 } detach{pooled_ ? &runner_ : nullptr};
-                return runner_.forwardServingRows(slots, rows);
+                if (!runner_.forwardServingRows(slots, rows)) return false;
+                // The seat now holds exactly its committed rows. Save a planned
+                // recurrent boundary before any later row can advance it.
+                if (pooled_)
+                    for (const int slot : slots) pooled_->captureBoundary(slot);
+                return true;
             }
             bool pooledConfigured() const override { return pooled_ != nullptr; }
             bool pooledAdmit(int slot, std::uint64_t request_id,
@@ -2490,6 +2495,10 @@ namespace llaminar2
                     return false;
                 return pooled_->admitSlot(slot, request_id, retention, key,
                     prompt, restored_tokens, pooled_error_, &observation);
+            }
+            std::size_t pooledPrefillChunk(int slot, std::size_t consumed, std::size_t chunk) const override
+            {
+                return pooled_ ? pooled_->prefillChunk(slot, consumed, chunk) : chunk;
             }
             bool publishPooledTerminal(int slot, std::span<const float> logits) override
             {
@@ -2668,6 +2677,9 @@ namespace llaminar2
             const auto &prefix = plan_.runtime.prefix_cache;
             if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
                 slots->flow().bindTerminalRows(vocabSize(), runner_->primaryDeviceId(), physical_memory_authority_);
+            if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
+                slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
+                    runner_->primaryDeviceId(), physical_memory_authority_);
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
                 error = runner_->servingRowError();

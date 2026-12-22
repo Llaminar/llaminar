@@ -22,6 +22,7 @@
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/BlockHash.h"
 #include "execution/serving/ServingSession.h"
+#include "kernels/cpu/attention/PagedKVSection.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "planning/PagedKVInstanceFactory.h"
@@ -647,6 +648,261 @@ TEST(PooledServingSlotOwner, LongestMatchUsesItsOwnFramesAndKeepsBothBranches)
     ASSERT_EQ(restored, 11);
     parent_hit();
     owner.releaseSlot(1);
+}
+
+namespace
+{
+/** @brief One attention layer in the pool beside two recurrent layers in a real seat bank. */
+struct HybridSlotFixture
+{
+    static constexpr int kSeats = 2;
+    static constexpr int kVocab = 4;
+    SlotFixture fx{kSeats};
+    HybridKVCacheConfig config;
+    std::shared_ptr<PhysicalMemoryAuthority> live, host;
+    std::unique_ptr<CPUServingRecurrentStateBank> bank;
+    std::unique_ptr<PooledServingSlotOwner> owner;
+    std::string error;
+    int restored = -1;
+    PooledServingObservation seen;
+
+    static std::shared_ptr<PhysicalMemoryAuthority> admit(PhysicalMemoryOwner owner, std::size_t bytes)
+    {
+        PhysicalMemoryPlanBuilder builder;
+        builder.add({.world_rank=0, .device=DeviceId::cpu(), .total_bytes=bytes,
+            .admission_available_bytes=bytes}, owner, bytes);
+        return std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+    }
+
+    explicit HybridSlotFixture(std::size_t images)
+    {
+        config.layer_types = {"gdn", "full_attention", "gdn"};
+        config.gdn_conv_kernel_size = 4;
+        config.gdn_state_size = 16;
+        config.gdn_inner_size = 64;
+        config.gdn_group_count = 2;
+        config.gdn_time_step_rank = 4;
+        config.n_heads = config.local_n_heads = 4;
+        live = admit(PhysicalMemoryOwner::RecurrentLiveState,
+            CPUServingRecurrentStateBank::physicalBytes(config, kSeats));
+        bank = std::make_unique<CPUServingRecurrentStateBank>(config, kSeats, DeviceId::cpu(), *live);
+        host = admit(PhysicalMemoryOwner::PrefixHostTier, 1u << 20);
+        owner = std::make_unique<PooledServingSlotOwner>(*fx.instance, kSeats, 42, kSeats, kSeats, fx.pool_frames);
+        owner->flow().bindTerminalRows(kVocab, DeviceId::cpu(), host);
+        owner->bindRecurrent(*bank, images, DeviceId::cpu(), host);
+    }
+
+    /** @brief Deterministic recurrent state after @p rows rows of history @p tag. */
+    void setState(int slot, int rows, int tag)
+    {
+        for (const int layer : {0, 2})
+        {
+            auto &state = *bank->getGDNSequenceState(layer, slot);
+            const CPUGDNStateLayout layout(state.n_v_heads, state.d_k, state.d_v);
+            std::fill(state.recurrence_state.begin(), state.recurrence_state.end(),
+                static_cast<float>(1000 * tag + 10 * rows + layer));
+            std::fill(state.conv_state.begin(), state.conv_state.end(), static_cast<float>(-rows - tag));
+            for (int h = 0; h < layout.heads(); ++h)
+                state.recurrence_state[h * layout.headFloats()] = static_cast<float>(rows % CPUGDNStateLayout::kPeriod);
+        }
+    }
+    /** @brief The durable bytes of a seat, which exclude only inactive history. */
+    std::vector<std::byte> stateBytes(int slot) const
+    {
+        std::vector<std::byte> bytes;
+        for (const auto &section : bank->exportPrefix(slot, {1, 1, 1}))
+            bytes.insert(bytes.end(), section.body().begin(), section.body().end());
+        return bytes;
+    }
+    std::vector<std::byte> expected(int rows, int tag)
+    {
+        CPUServingRecurrentStateBank &b = *bank;
+        std::vector<float> saved(b.seatFloats());
+        EXPECT_TRUE(b.copySeat(1, saved));
+        setState(1, rows, tag);
+        auto bytes = stateBytes(1);
+        EXPECT_TRUE(b.loadSeat(1, saved));
+        return bytes;
+    }
+    /** @brief One committed forward: attention rows and recurrent state advance together. */
+    void forward(int slot, int rows, int tag)
+    {
+        auto &seat = *owner->bindingFor(slot);
+        const int total = seat.position() + rows;
+        ASSERT_TRUE(seat.prepare(rows));
+        std::vector<float> values(static_cast<std::size_t>(rows) * 8, static_cast<float>(total));
+        seat.writeLayer({0}, values, values);
+        ASSERT_TRUE(seat.consumeLayer({0}, [&](const auto &view) { return view.rows() == total; }));
+        seat.commit();
+        setState(slot, total, tag);
+        owner->captureBoundary(slot);
+    }
+    bool admit(int slot, std::uint64_t id, const std::vector<int32_t> &prompt)
+    {
+        seen = {};
+        return owner->admitSlot(slot, id, "", "", prompt, restored, error, &seen);
+    }
+    /** @brief Finish the prompt in session-sized steps. @return The step widths. */
+    std::vector<int> prefill(int slot, const std::vector<int32_t> &prompt, int tag, int until = 0)
+    {
+        std::vector<int> widths;
+        const int end = until ? until : static_cast<int>(prompt.size());
+        while (owner->bindingFor(slot)->position() < end)
+        {
+            const auto at = static_cast<std::size_t>(owner->bindingFor(slot)->position());
+            widths.push_back(static_cast<int>(owner->prefillChunk(slot, at, std::min<std::size_t>(16, prompt.size() - at))));
+            forward(slot, widths.back(), tag);
+        }
+        if (!until)
+        {
+            const float logits[kVocab] = {static_cast<float>(tag), 1.f, 2.f, 3.f};
+            EXPECT_TRUE(owner->publishTerminal(slot, logits));
+        }
+        return widths;
+    }
+    static std::vector<int32_t> prompt(int shared, int size, int salt)
+    {
+        std::vector<int32_t> tokens(size);
+        for (int i = 0; i < size; ++i) tokens[i] = i < shared ? 100 + i : 1000 * salt + i;
+        return tokens;
+    }
+};
+} // namespace
+
+/** @test A hybrid prefix is reusable only where recurrent state was saved:
+ * from a live peer, from RAM and from disk, always both halves at one
+ * boundary. A refused restore leaves neither half in the seat. */
+TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundary)
+{
+    HybridSlotFixture h(6);
+    auto &owner = *h.owner;
+    const auto *images = owner.flow().recurrent();
+    const auto prompt = h.prompt(20, 20, 0);
+    ASSERT_TRUE(h.admit(0, 1, prompt)) << h.error;
+    ASSERT_EQ(h.restored, 0);
+    EXPECT_EQ(h.prefill(0, prompt, 1, /*until=*/16), std::vector<int>({16}));
+
+    // Live: the producer saved row 16. Row 18 matches but has no state.
+    ASSERT_TRUE(h.admit(1, 2, h.prompt(18, 24, 7))) << h.error;
+    EXPECT_EQ(h.restored, 16);
+    EXPECT_TRUE(h.seen.recurrent_restored);
+    EXPECT_TRUE(h.seen.terminal_logits.empty());
+    EXPECT_EQ(h.stateBytes(1), h.stateBytes(0));
+    owner.releaseSlot(1);
+    ASSERT_TRUE(h.bank->resetSeat(1));
+
+    // The prompt end is saved before generated rows advance the state.
+    EXPECT_EQ(h.prefill(0, prompt, 1), std::vector<int>({4}));
+    h.forward(0, 1, 9);
+    ASSERT_TRUE(owner.demoteSlot(0, h.error)) << h.error;
+    ASSERT_TRUE(h.bank->resetSeat(0));
+    const auto zero = h.stateBytes(0);
+    const auto at16 = h.expected(16, 1), at20 = h.expected(20, 1);
+    ASSERT_NE(at16, at20);
+    EXPECT_EQ(images->available(), 4u);
+
+    const auto check = [&](const std::vector<int32_t> &request, int rows, const std::vector<std::byte> &state,
+                           std::string_view tier) {
+        SCOPED_TRACE(tier);
+        ASSERT_TRUE(h.admit(0, 3, request)) << h.error;
+        EXPECT_EQ(h.restored, rows);
+        EXPECT_EQ(h.seen.source_tier, tier);
+        EXPECT_EQ(h.seen.recurrent_restored, rows > 0);
+        EXPECT_EQ(h.seen.terminal_logits.empty(), rows != static_cast<int>(request.size()));
+        EXPECT_EQ(h.stateBytes(0), state);
+        owner.releaseSlot(0);
+        ASSERT_TRUE(h.bank->resetSeat(0));
+    };
+    check(prompt, 20, at20, "ram");
+    check(h.prompt(20, 30, 3), 20, at20, "ram");
+    check(h.prompt(19, 30, 4), 16, at16, "ram");
+    check(h.prompt(15, 30, 5), 0, zero, "-");
+
+    // Disk: one attention layer, the terminal row, two boundaries of two layers.
+    ASSERT_TRUE(owner.flow().reclaimIdleFrames(h.fx.pool_frames).satisfied);
+    const auto &quota = h.fx.instance->diskStore()->quota();
+    ASSERT_EQ(quota.count(), 6u);
+    EXPECT_EQ(quota.bytesAdmitted(), owner.flow().diskOwnedBytes());
+    EXPECT_EQ(images->available(), images->capacity());
+    const auto id = hashPrefixBytes(prompt.data(), prompt.size() * sizeof(int32_t));
+    auto *record = owner.flow().mutableRecord(0, id);
+    ASSERT_NE(record, nullptr);
+    const auto extents = record->head_extents;
+    std::swap(record->head_extents[4], record->head_extents[5]); // Layer order of the prompt end.
+    ASSERT_FALSE(h.admit(0, 4, prompt));
+    EXPECT_NE(h.error.find("recurrent checkpoint"), std::string::npos) << h.error;
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    EXPECT_EQ(h.stateBytes(0), zero);
+    record->head_extents = extents;
+    record->head_extents.pop_back();
+    ASSERT_FALSE(h.admit(0, 5, prompt));
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    EXPECT_EQ(h.stateBytes(0), zero);
+    record->head_extents = extents;
+    EXPECT_EQ(quota.count(), 6u);
+
+    check(h.prompt(19, 30, 6), 16, at16, "disk");
+    check(prompt, 20, at20, "disk");
+    EXPECT_EQ(quota.count(), 6u) << "a hit only reads its durable copy";
+}
+
+/** @test Checkpoint images are optional cache content. Without a free one a
+ * request still runs, identical live prompts run independently, and an idle
+ * prefix yields its image to a newer request. */
+TEST(PooledServingSlotOwner, HybridImagePressureOnlyShortensReuse)
+{
+    {
+        HybridSlotFixture h(0);
+        const auto prompt = h.prompt(20, 20, 0);
+        ASSERT_TRUE(h.admit(0, 1, prompt)) << h.error;
+        EXPECT_EQ(h.prefill(0, prompt, 1), std::vector<int>({16, 4})); // Session chunks only.
+        ASSERT_TRUE(h.admit(1, 2, prompt)) << h.error;
+        EXPECT_EQ(h.restored, 0);
+        EXPECT_FALSE(h.seen.hit);
+        (void)h.prefill(1, prompt, 1);
+        ASSERT_TRUE(h.owner->demoteSlot(0, h.error)) << h.error;
+        ASSERT_TRUE(h.owner->demoteSlot(1, h.error)) << h.error;
+    }
+    HybridSlotFixture h(1);
+    auto &owner = *h.owner;
+    const auto prompt = h.prompt(20, 20, 0);
+    ASSERT_TRUE(h.admit(0, 1, prompt)) << h.error;
+    (void)h.prefill(0, prompt, 1);
+    // The prompt end does not displace the tail boundary the next turn needs.
+    ASSERT_TRUE(h.admit(1, 2, prompt)) << h.error;
+    EXPECT_EQ(h.restored, 16);
+    EXPECT_EQ(h.stateBytes(1), h.expected(16, 1));
+    (void)h.prefill(1, prompt, 1);
+    ASSERT_TRUE(owner.demoteSlot(1, h.error)) << h.error;
+    ASSERT_TRUE(owner.demoteSlot(0, h.error)) << h.error;
+
+    const auto other = h.prompt(0, 20, 8);
+    ASSERT_TRUE(h.admit(0, 3, other)) << h.error;
+    (void)h.prefill(0, other, 2);
+    ASSERT_TRUE(owner.demoteSlot(0, h.error)) << h.error;
+    ASSERT_TRUE(h.admit(0, 4, prompt)) << h.error;
+    EXPECT_EQ(h.restored, 16);
+    EXPECT_EQ(h.seen.source_tier, "disk") << "the older idle prefix moved down as one unit";
+    EXPECT_EQ(h.stateBytes(0), h.expected(16, 1));
+    owner.releaseSlot(0);
+}
+
+/** @test Boundary policy: page-aligned tail, sparse frontiers, prompt end. */
+TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChunk)
+{
+    const PooledCheckpointPolicy on{64, true}, off{64, false};
+    EXPECT_EQ(on.boundaries(150, 0), std::vector<int>({128, 150}));
+    EXPECT_EQ(off.boundaries(150, 0), std::vector<int>({128}));
+    EXPECT_EQ(on.boundaries(150, 128), std::vector<int>({150}));
+    EXPECT_TRUE(on.boundaries(150, 150).empty());
+    EXPECT_EQ(on.boundaries(128, 0), std::vector<int>({64, 128}));
+    EXPECT_EQ(on.boundaries(40, 0), std::vector<int>({40}));
+    EXPECT_EQ(on.boundaries(20000, 5000), std::vector<int>({8192, 16384, 19968, 20000}));
+    EXPECT_TRUE(on.sparseFrontier(8192));
+    EXPECT_FALSE(on.sparseFrontier(12288));
+    EXPECT_EQ(on.imagesPerRecord(4096), 3u);
+    EXPECT_EQ(off.imagesPerRecord(20000), 5u);
 }
 
 /** @test A single seat can replace an unrelated short stem with a longer

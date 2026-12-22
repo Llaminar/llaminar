@@ -12,10 +12,10 @@
  * take the pool on that participant: every expert is resident there and its
  * placement is instance state that no seat, page or prefix carries; an
  * ExpertOverlay placement plan is not a single participant. A
- * hybrid model (recurrent layers beside attention) takes the pool when prefix
- * reuse is off: the pool holds its attention layers and a request-owned bank
- * holds its recurrent state. Hybrid prefix reuse needs recurrent checkpoints
- * at prefix boundaries, which the pool does not keep yet. MTP takes the pool
+ * hybrid model (recurrent layers beside attention) takes the pool too: the
+ * pool holds its attention layers and a request-owned bank holds its recurrent
+ * state. Its prefixes are reusable only at boundaries where a recurrent
+ * checkpoint was saved. MTP takes the pool
  * on an attention-only model with prefix reuse off: the predictor's shifted
  * history is a second page class beside the main history. MTP with prefix
  * reuse needs the shifted history retained with each prefix entry, and MTP on
@@ -115,9 +115,6 @@ namespace llaminar2
         else if (facts.mtp && facts.routed_experts)
             ring_reason = "the packed pool does not yet serve MTP rounds of a routed-expert model, "
                           "so MTP on a MoE model keeps the ring";
-        else if (facts.recurrent_layers && facts.prefix_reuse)
-            ring_reason = "the packed pool does not yet keep recurrent checkpoints at prefix boundaries, "
-                          "so a hybrid model with prefix reuse keeps the ring";
         else if (facts.mtp && facts.recurrent_layers)
             ring_reason = "the packed pool does not yet rewind recurrent state for rejected MTP verifier rows, "
                           "so MTP on a hybrid model keeps the ring";

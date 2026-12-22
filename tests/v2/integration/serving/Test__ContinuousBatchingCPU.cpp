@@ -1640,6 +1640,112 @@ namespace llaminar2::test
             }
         };
 
+        /**
+         * @brief Prefix reuse of a hybrid (or routed-expert hybrid) model on the pool.
+         *
+         * Every hit restores attention pages and the complete recurrent state
+         * of one saved boundary. The oracle is each request alone in a fresh
+         * session, and the same requests with the prefix cache off, so neither
+         * the extra checkpoint split nor a restored state may change a byte.
+         */
+        template <class Base, bool kQ16, bool kDisk>
+        class PooledPrefix : public Base
+        {
+        protected:
+            const char *codec() const override { return kQ16 ? "q16_1" : "fp32"; }
+            bool prefixCache() const override { return true; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                Base::adjust(config);
+                // RAM: room for every record's images. Disk: about two images,
+                // so a third prompt moves the oldest idle prefix down.
+                config.prefix_cache.ram_budget_bytes = (kDisk ? 320ull : 2048ull) << 20;
+                config.prefix_cache.storage_mode =
+                    kDisk ? PrefixCacheStorageMode::Tiered : PrefixCacheStorageMode::Ram;
+                config.prefix_cache.disk_budget_bytes = 2ull << 30;
+            }
+
+            static ServingBatchRequest branch(std::uint64_t id, const ServingBatchRequest &source,
+                                              int shared, int length, float temperature, unsigned int seed)
+            {
+                auto request = makeRequest(id, length, 5, temperature, seed);
+                std::copy_n(source.prompt.begin(), shared, request.prompt.begin());
+                request.record_logit_digests = true;
+                return request;
+            }
+
+            void expectCold(const std::map<std::uint64_t, Outcome> &got,
+                            const std::vector<ServingBatchRequest> &requests)
+            {
+                for (const auto &request : requests)
+                {
+                    const auto cold = this->solo(request);
+                    ASSERT_EQ(cold.cached_prompt_tokens, 0);
+                    ASSERT_EQ(cold.logit_digests.size(), cold.tokens.size());
+                    ASSERT_FALSE(cold.tokens.empty());
+                    const auto &warm = got.at(request.id);
+                    EXPECT_EQ(warm.finish, cold.finish) << "request " << request.id;
+                    EXPECT_EQ(warm.tokens, cold.tokens) << "request " << request.id;
+                    EXPECT_EQ(warm.logit_digests, cold.logit_digests) << "request " << request.id;
+                }
+            }
+
+            /** @brief The same requests on a pool that never saves or restores state. */
+            void expectCacheOff(const std::map<std::uint64_t, Outcome> &got,
+                                const std::vector<ServingBatchRequest> &requests)
+            {
+                auto config = this->runner_->config();
+                this->runner_.reset(); // One model instance at a time.
+                config.prefix_cache.enabled = false;
+                this->runner_ = TestOrchestrationHelper::create(config);
+                ASSERT_NE(this->runner_, nullptr);
+                ASSERT_TRUE(this->runner_->initialize()) << this->runner_->lastError();
+                for (const auto &request : requests)
+                {
+                    const auto off = this->solo(request);
+                    EXPECT_FALSE(off.pooled_hit);
+                    EXPECT_EQ(got.at(request.id).tokens, off.tokens) << "request " << request.id;
+                    EXPECT_EQ(got.at(request.id).logit_digests, off.logit_digests) << "request " << request.id;
+                }
+            }
+
+            void runRamContract()
+            {
+                auto a = makeRequest(1, 150, 6, 0.0f, 1); // Pages of 16: saved at 144 and 150.
+                a.record_logit_digests = true;
+                const auto duplicate = branch(2, a, 150, 150, 0.8f, 9);
+                const auto next_turn = branch(3, a, 150, 190, 0.0f, 3);
+                const auto question = branch(4, a, 147, 170, 0.8f, 4);
+                const auto early = branch(5, a, 60, 100, 0.0f, 5);
+                const auto again = branch(6, a, 150, 150, 0.9f, 6);
+                const auto got = this->run({{0, {a, duplicate}}, {30, {next_turn, question}}, {60, {early, again}}});
+                ASSERT_EQ(got.size(), 6u);
+                const std::map<std::uint64_t, int> reused{{1, 0}, {2, 150}, {3, 150}, {4, 144}, {5, 0}, {6, 150}};
+                for (const auto &[id, tokens] : reused)
+                {
+                    EXPECT_EQ(got.at(id).cached_prompt_tokens, tokens) << "request " << id;
+                    EXPECT_EQ(got.at(id).pooled_source_tier, tokens ? "ram" : "-") << "request " << id;
+                }
+                const std::vector<ServingBatchRequest> all{a, duplicate, next_turn, question, early, again};
+                expectCold(got, all);
+                expectCacheOff(got, all);
+            }
+
+            void runDiskContract()
+            {
+                auto a = makeRequest(1, 150, 4, 0.0f, 1);
+                a.record_logit_digests = true;
+                const auto b = branch(2, a, 0, 150, 0.0f, 2);
+                const auto c = branch(3, a, 0, 100, 0.0f, 3);
+                const auto question = branch(4, a, 147, 170, 0.8f, 4);
+                const auto got = this->run({{0, {a}}, {20, {b}}, {40, {c}}, {60, {question}}}, {}, 4);
+                ASSERT_EQ(got.size(), 4u);
+                EXPECT_EQ(got.at(4).pooled_source_tier, "disk");
+                EXPECT_EQ(got.at(4).cached_prompt_tokens, 144);
+                expectCold(got, {a, b, c, question});
+            }
+        };
+
         class PooledCPUBatchingMoEFP32 : public PooledCPUBatchingMoE
         {
         protected:
@@ -1664,6 +1770,95 @@ namespace llaminar2::test
     {
         runHybridPoolContract();
     }
+
+    /** @brief First-decision logits of one prompt for each session chunk width, cache off. */
+    template <class Base>
+    class PooledChunkWidth : public Base
+    {
+    protected:
+        bool prefixCache() const override { return false; }
+        void adjust(OrchestrationConfig &config) const override
+        {
+            Base::adjust(config);
+            config.kv_cache_precision = "fp32";
+            config.prefix_cache.block_size = 16;
+            config.prefill_max_bucket_size = 512;
+            config.prefix_cache.ram_budget_bytes = 1ull << 30;
+        }
+        /** @brief A prompt may be split after any row, so no split may change a byte. */
+        void sweep()
+        {
+            std::map<int, std::vector<std::uint64_t>> digests;
+            auto config = this->runner_->config();
+            for (const int width : {512, 192, 80, 64, 16})
+            {
+                this->runner_.reset();
+                config.prefill_max_bucket_size = width;
+                this->runner_ = TestOrchestrationHelper::create(config);
+                ASSERT_TRUE(this->runner_ && this->runner_->initialize());
+                auto request = makeRequest(1, 240, 3, 0.0f, 1);
+                request.record_logit_digests = true;
+                digests[width] = this->solo(request).logit_digests;
+                ASSERT_EQ(digests[width].size(), 3u);
+            }
+            for (const auto &[width, bytes] : digests)
+                EXPECT_EQ(bytes, digests.at(16)) << "chunk width " << width;
+        }
+    };
+    using PooledCPUBatchingHybridChunkWidth = PooledChunkWidth<PooledCPUBatchingHybridFP32>;
+    using PooledCPUBatchingMoEChunkWidth = PooledChunkWidth<PooledCPUBatchingMoEFP32>;
+    using PooledCPUBatchingDenseChunkWidth = PooledChunkWidth<PooledCPUBatching>;
+    TEST_F(PooledCPUBatchingHybridChunkWidth, PrefillBytesDoNotDependOnTheSplit) { sweep(); }
+    TEST_F(PooledCPUBatchingMoEChunkWidth, PrefillBytesDoNotDependOnTheSplit) { sweep(); }
+    TEST_F(PooledCPUBatchingDenseChunkWidth, PrefillBytesDoNotDependOnTheSplit) { sweep(); }
+
+    /** @brief Hybrid prefix reuse at the server's default page and chunk sizes. */
+    template <bool kQ16>
+    class PooledHybridServerGeometry : public PooledPrefix<PooledCPUBatchingHybrid, kQ16, false>
+    {
+    protected:
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledPrefix<PooledCPUBatchingHybrid, kQ16, false>::adjust(config);
+            config.prefix_cache.block_size = 64;
+            config.prefill_max_bucket_size = 512;
+        }
+        /** @brief Wide steps: cold 256+13, warm 192 restored, then 64+13; cache off 269 at once. */
+        void runWideChunkContract()
+        {
+            auto first = makeRequest(1, 240, 6, 0.0f, 1);
+            first.record_logit_digests = true;
+            const auto next = this->branch(2, first, 230, 269, 0.0f, 2);
+            const auto got = this->run({{0, {first}}, {30, {next}}});
+            ASSERT_EQ(got.at(2).cached_prompt_tokens, 192);
+            this->expectCold(got, {first, next});
+            this->expectCacheOff(got, {first, next});
+        }
+    };
+    using PooledCPUBatchingHybridWideFP32 = PooledHybridServerGeometry<false>;
+    using PooledCPUBatchingHybridWideQ16 = PooledHybridServerGeometry<true>;
+
+    /** @test Wide prefill steps and a restored boundary give the bytes of one cold prompt. */
+    TEST_F(PooledCPUBatchingHybridWideFP32, RestoredBoundariesMatchColdRequests) { runWideChunkContract(); }
+    TEST_F(PooledCPUBatchingHybridWideQ16, RestoredBoundariesMatchColdRequests) { runWideChunkContract(); }
+
+    using PooledCPUBatchingHybridPrefixFP32 = PooledPrefix<PooledCPUBatchingHybrid, false, false>;
+    using PooledCPUBatchingHybridPrefixQ16 = PooledPrefix<PooledCPUBatchingHybrid, true, false>;
+    using PooledCPUBatchingHybridDiskFP32 = PooledPrefix<PooledCPUBatchingHybrid, false, true>;
+    using PooledCPUBatchingHybridDiskQ16 = PooledPrefix<PooledCPUBatchingHybrid, true, true>;
+    using PooledCPUBatchingMoEPrefixFP32 = PooledPrefix<PooledCPUBatchingMoE, false, false>;
+    using PooledCPUBatchingMoEPrefixQ16 = PooledPrefix<PooledCPUBatchingMoE, true, false>;
+    using PooledCPUBatchingMoEDiskQ16 = PooledPrefix<PooledCPUBatchingMoE, true, true>;
+
+    /** @test Shared, extended, changed and repeated prompts reuse saved boundaries and keep cold bytes. */
+    TEST_F(PooledCPUBatchingHybridPrefixFP32, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingHybridPrefixQ16, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMoEPrefixFP32, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMoEPrefixQ16, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    /** @test Image pressure moves a whole hybrid prefix to disk and back. */
+    TEST_F(PooledCPUBatchingHybridDiskFP32, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
+    TEST_F(PooledCPUBatchingHybridDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
+    TEST_F(PooledCPUBatchingMoEDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
 
     /** @test MoE fp32 on the pool: grouped, seat-reuse and maintained rows equal solo and the scalar path. */
     TEST_F(PooledCPUBatchingMoEFP32, RoutedExpertRowsMatchSoloAndScalar)

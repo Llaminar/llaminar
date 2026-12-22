@@ -3523,6 +3523,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                              ? "--prefix-cache-ram-budget-mb"
                              : "adaptive default, set --prefix-cache-ram-budget-mb to fix it")
                      << ")");
+            if (const auto images = admitted_packed_serving_kv_->recurrent_checkpoint_images)
+                LOG_INFO("Recurrent prefix checkpoints: " << images << " images in the same RAM budget");
         }
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);

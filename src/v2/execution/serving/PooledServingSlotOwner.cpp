@@ -45,6 +45,7 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     identities_.resize(static_cast<std::size_t>(slots_));
     prompt_tokens_.resize(static_cast<std::size_t>(slots_));
     peak_rows_.assign(static_cast<std::size_t>(slots_), 0);
+    checkpoint_plans_.resize(static_cast<std::size_t>(slots_));
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, trust_domain_,
         ram_capacity, clock);
@@ -308,8 +309,16 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     struct PendingSeat
     {
         PooledKVBlockForward *binding;
-        ~PendingSeat() { if (binding) binding->clear(); }
-    } pending{binding};
+        CPUServingRecurrentStateBank *recurrent;
+        int slot;
+        // Neither half of a refused hybrid restore may outlive the refusal.
+        ~PendingSeat()
+        {
+            if (!binding) return;
+            binding->clear();
+            if (recurrent) (void)recurrent->resetSeat(slot);
+        }
+    } pending{binding, recurrent_, slot};
 
     if (reuse_ == PooledPrefixReuse::Disabled)
     {
@@ -382,7 +391,8 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // Only the exact prompt owns its first-decision logits. A longer
     // matching entry supplies KV, never the shorter prompt's decision.
     const bool exact = rec && flow_->terminalEnabled() &&
-        (rec->terminal_ready || (!rec->head_extents.empty() && rec->stored_rows == static_cast<int>(prompt.size())));
+        (rec->terminal_ready || (!rec->head_extents.empty() && rec->stored_rows == static_cast<int>(prompt.size()))) &&
+        flow_->reusableRows(*rec, prompt.size()) == prompt.size();
     const auto need = exact ? prompt.size() : prompt.size() - 1;
     std::size_t stored_rows = 0;
     auto *stem = flow_->findSharedStem(ns, key, prompt, stored_rows);
@@ -405,6 +415,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             static_cast<std::size_t>(peer->position())});
         std::size_t matched = 0;
         while (matched < limit && entry.tokens[matched] == prompt[matched]) ++matched;
+        // A running hybrid peer is reusable only up to a boundary it saved.
+        const auto *peer_record = flow_->record(entry.namespace_id, entry.prefix_id);
+        matched = peer_record ? flow_->reusableRows(*peer_record, matched) : 0;
         if (matched > 0 && (matched > attach_rows || (!live && matched == attach_rows)))
         {
             live = peer;
@@ -418,6 +431,20 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = "pooled terminal checkpoint lacks a complete prompt or decision destination";
         return false;
     }
+    // Recurrent state is the second half of a hybrid hit: both halves come
+    // from one record at one boundary, or the seat stays closed.
+    std::vector<PooledRecurrentCheckpoint> inherited;
+    const auto restore_recurrent = [&](RetentionEntryKey source) {
+        if (!recurrent_) return true;
+        const auto boundary = static_cast<int>(attach_rows);
+        if (!flow_->restoreCheckpoint(source, boundary, slot, &error)) return false;
+        const PooledCheckpointPolicy policy{page_tokens_, flow_->terminalEnabled()};
+        for (const auto &checkpoint : flow_->record(source.namespace_id, source.entry_id)->checkpoints)
+            if (checkpoint.image && (checkpoint.tokens == boundary ||
+                    (checkpoint.tokens < boundary && policy.sparseFrontier(checkpoint.tokens))))
+                inherited.push_back(checkpoint);
+        return true;
+    };
     bool hit = false;
     bool disk = false;
     if (attach_rows > 0 && (live || stem->ram))
@@ -429,9 +456,12 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             error = "pooled prefix could not attach its matching rows";
             return false;
         }
-        flow_->recordUse(live ? live_key : stem->owner_key, start, *resolution.intent);
+        const auto source = live ? live_key : stem->owner_key;
+        if (!restore_recurrent(source)) return false;
+        flow_->recordUse(source, start, *resolution.intent);
     }
-    else if (attach_rows > 0 || (need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
+    else if (attach_rows > 0 ||
+        (!recurrent_ && need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
     {
         // Pin the source during reclaim, which can compact the record array
         // or evict disk records. A one-token hit authenticates zero rows.
@@ -455,18 +485,20 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             return false;
         }
         if (!flow_->restore(source_ns, source_prefix, *binding, &error, attach_rows, nullptr,
-                start, *resolution.intent))
+                start, *resolution.intent) ||
+            !restore_recurrent({source_ns, source_prefix}))
             return false;
         hit = disk = true;
     }
-    else if (need == 0 && rec && rec->ram)
+    else if (!recurrent_ && need == 0 && rec && rec->ram)
     {
         flow_->recordUse(rec->owner_key, start, *resolution.intent);
         hit = true;
     }
-    // One-token prompts have no pre-terminal history to share. Each
-    // holder can compute its own terminal row without aliasing a peer.
-    else if (need > 0 && rec && rec->live)
+    // One-token prompts have no pre-terminal history to share, and a hybrid
+    // peer may have saved no boundary. Each holder then computes its own
+    // rows without aliasing a peer.
+    else if (!recurrent_ && need > 0 && rec && rec->live)
     {
         error = "pooled prefix is in active use by another slot (concurrent identical prompt)";
         return false;
@@ -499,6 +531,19 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = "pooled prefix could not be marked live";
         return false;
     }
+    if (recurrent_ && flow_->recurrent()->capacity())
+    {
+        // The new branch shares its source's images. After a disk hit the
+        // seat itself holds the restored state, so save it for the next hit.
+        const RetentionEntryKey own{ns, prefix};
+        if (flow_->record(ns, prefix)->checkpoints.empty())
+            (void)flow_->adoptCheckpoints(own, std::move(inherited));
+        if (attach_rows > 0)
+            (void)flow_->captureCheckpoint(own, static_cast<int>(attach_rows), slot);
+        checkpoint_plans_[static_cast<std::size_t>(slot)] =
+            PooledCheckpointPolicy{page_tokens_, flow_->terminalEnabled()}
+                .boundaries(static_cast<int>(prompt.size()), static_cast<int>(attach_rows));
+    }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
     prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
     flow_->registerLiveStem(ns, prefix, slot, key, prompt);
@@ -510,11 +555,40 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     if (observation)
     {
         observation->hit = hit;
+        observation->recurrent_restored = hit && recurrent_;
         observation->restored_rows = restored_tokens;
         observation->matched_blocks = static_cast<int>((attach_rows + page_tokens_ - 1) / page_tokens_);
         observation->source_tier = hit ? (disk ? "disk" : "ram") : "-";
     }
     return true;
+}
+
+void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images,
+    DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority)
+{
+    if (reuse_ != PooledPrefixReuse::Enabled || shifted_ || seats.seats() < slots_)
+        throw std::invalid_argument("Recurrent prefix reuse requires every serving seat and no MTP history");
+    flow_->bindRecurrent(seats, images, device, std::move(authority));
+    recurrent_ = &seats;
+}
+
+std::size_t PooledServingSlotOwner::prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const noexcept
+{
+    if (slot >= 0 && slot < slots_)
+        for (const int boundary : checkpoint_plans_[static_cast<std::size_t>(slot)])
+            if (static_cast<std::size_t>(boundary) > consumed)
+                return std::min(chunk, static_cast<std::size_t>(boundary) - consumed);
+    return chunk;
+}
+
+void PooledServingSlotOwner::captureBoundary(int slot)
+{
+    if (!recurrent_ || slot < 0 || slot >= slots_) return;
+    const auto &plan = checkpoint_plans_[static_cast<std::size_t>(slot)];
+    const auto *seat = bindingFor(slot);
+    if (!seat || !std::binary_search(plan.begin(), plan.end(), seat->position())) return;
+    const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
+    (void)flow_->captureCheckpoint({ns, prefix}, seat->position(), slot);
 }
 
 bool PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> logits)
@@ -523,6 +597,10 @@ bool PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> lo
     const auto *seat = bindingFor(slot);
     if (!seat || seat->position() != static_cast<int>(prompt_tokens_[slot].size())) return false;
     const auto [ns, prefix] = identities_[slot];
+    // A hybrid prompt whose boundary images were dropped is computed again
+    // under the same record. Its immutable terminal row already exists.
+    if (const auto *record = flow_->record(ns, prefix); recurrent_ && record && record->terminal_ready)
+        return true;
     return flow_->publishTerminal({ns, prefix}, logits);
 }
 
@@ -584,6 +662,7 @@ void PooledServingSlotOwner::clearSeat(int slot) noexcept
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_tokens_[static_cast<std::size_t>(slot)].clear();
     peak_rows_[static_cast<std::size_t>(slot)] = 0;
+    checkpoint_plans_[static_cast<std::size_t>(slot)].clear();
 }
 
 void PooledServingSlotOwner::releaseSlot(int slot)

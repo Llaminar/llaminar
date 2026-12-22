@@ -2534,6 +2534,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/CPUServingRecurrentStateBank.cpp
     execution/serving/CPUServingMTPState.cpp
     execution/serving/PooledServingSlotOwner.cpp
+    execution/serving/PooledRecurrentCheckpoints.cpp
     execution/serving/ServingContinuationManifest.cpp
     execution/serving/AdmissionPressureGate.cpp
     execution/runner/OrchestrationRunnerPrefillAndBatch.cpp

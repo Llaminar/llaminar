@@ -75,6 +75,10 @@ struct PagedKVInstancePlan
      * still fails closed in planning, never at a silent boundary.
      */
     std::optional<PagedKVDiskRoute> disk_route;
+    /** @brief Complete-seat recurrent images priced beside the pool on the
+     * PrefixHostTier line (hybrid prefix reuse only). Zero is valid: every
+     * request then prefills fresh. */
+    std::size_t recurrent_checkpoint_images = 0;
 };
 
 /**

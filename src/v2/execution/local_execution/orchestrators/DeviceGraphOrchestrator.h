@@ -7473,6 +7473,8 @@ namespace llaminar2
          */
         // ----- Pooled serving MTP (DeviceGraphOrchestratorServingMTP.cpp) -----
     public:
+        /** @copydoc IInferenceRunner::servingRecurrentStateBank */
+        CPUServingRecurrentStateBank *servingRecurrentStateBank() override { return serving_recurrent_bank_.get(); }
         /** @copydoc IInferenceRunner::servingMTPExecutor */
         IServingMTPExecutor *servingMTPExecutor() override;
         /** @copydoc IServingMTPExecutor::bindServingMTP */

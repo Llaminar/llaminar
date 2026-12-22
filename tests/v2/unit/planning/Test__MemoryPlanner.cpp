@@ -535,6 +535,68 @@ TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
     }
 }
 
+/** @test Hybrid prefix checkpoints are priced beside the pool, inside the RAM
+ * budget, and give way when the budget only holds one full context. */
+TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudget)
+{
+    auto profile = createQwen36HybridMTPStateProfile();
+    profile.n_layers = 64; // The same main model without its MTP block.
+    profile.mtp_layer_count = 0;
+    profile.tensors.pop_back();
+    const auto cpu = DeviceId::cpu();
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = cpu;
+    cfg.device_total_bytes = 256ull << 30;
+    cfg.device_free_bytes = cfg.device_total_bytes;
+    cfg.max_seq_len = 4096;
+    cfg.batch_size = 2;
+    cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    cfg.device_compute_units = 4;
+    cfg.kv_precision = "Q16_1";
+    cfg.prefix_cache.enabled = true;
+    PagedKVTierLimits limits;
+    limits.pool_cap_bytes = 32ull << 30;
+    limits.pool_cap_exact = true;
+    limits.disk_cap_bytes = 1ull << 30;
+    limits.disk_dir = "/unused-packed-hybrid-route";
+    cfg.packed_cpu_serving_request = PackedCPUServingRequest{limits, ServingGeometry{64, 512}};
+    const auto on = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(on.fits());
+    ASSERT_TRUE(on.packedCPUServingKV());
+    const auto &pool = *on.packedCPUServingKV();
+    EXPECT_EQ(pool.recurrent_checkpoint_images, 6u) << "two records of inherited, tail and prompt end";
+    const auto *bom = on.physicalPlan().find({0, cpu});
+    const auto live = bom->bytes(PhysicalMemoryOwner::RecurrentLiveState);
+    ASSERT_GT(live, 0u);
+    const auto host = bom->bytes(PhysicalMemoryOwner::PrefixHostTier);
+    EXPECT_EQ(host, CPUStorageRoot<float>(2ull * profile.vocab_size, PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes() +
+        CPUStorageRoot<float>(3 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
+    EXPECT_LE(host + pool.total_bytes, limits.pool_cap_bytes);
+    EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), pool.total_bytes);
+    EXPECT_GE(pool.disk_route->admitted_extent_membership, pool.pool_geometry.frames + 4 + 3 * 3 * 48u)
+        << "three records of three boundaries and 48 recurrent layers";
+
+    // The smallest budget that serves without images must still serve.
+    cfg.prefix_cache.enabled = false;
+    auto fits = [&](std::size_t bytes) {
+        cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = bytes;
+        try { return MemoryPlanner::plan(profile, {cfg}).fits(); }
+        catch (const PhysicalMemoryCapacityExhausted &) { return false; }
+    };
+    std::size_t low = 1u << 20, high = limits.pool_cap_bytes;
+    ASSERT_TRUE(fits(high));
+    while (high - low > (1u << 16))
+        (fits((low + high) / 2) ? high : low) = (low + high) / 2;
+    cfg.prefix_cache.enabled = true;
+    cfg.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+    cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = high;
+    const auto tight = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(tight.fits());
+    EXPECT_EQ(tight.packedCPUServingKV()->recurrent_checkpoint_images, 0u);
+    EXPECT_EQ(tight.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
+}
+
 /** @test Native Q16_1 uses one KV owner with or without a disk route. */
 TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
 {
