@@ -471,7 +471,7 @@ void PooledKVBlockForward::advanceCursorEpoch() noexcept
 std::optional<PagedKVArchive> PooledKVBlockForward::exportLayer(int layer) const
 {
     // Rows committed inside a speculation scope are not history.
-    if (format() != KVStorageFormat::FP32 || role() != PagedKVPageRole::Main || layer < 0 ||
+    if (!PagedKVArchive::supports(format()) || role() != PagedKVPageRole::Main || layer < 0 ||
         layer >= layerCount() || !current_.live() || speculation_.open)
         return std::nullopt;
     return PagedKVArchive::fromView(current_.snapshot.view(
@@ -555,7 +555,7 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
 std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
 {
     // Archive sections carry no page class yet: only main history leaves the pool.
-    if (format() != KVStorageFormat::FP32 || role_ != PagedKVPageRole::Main || !rows() ||
+    if (!PagedKVArchive::supports(format()) || role_ != PagedKVPageRole::Main || !rows() ||
         layer < 0 || layer >= layerCount())
         return std::nullopt;
     return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
@@ -634,7 +634,7 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     std::uint64_t trust_domain, std::uint64_t ancestry, std::optional<std::size_t> max_visible_rows)
 {
     // Archive sections carry no page class yet: only main history is imported.
-    if (format() != KVStorageFormat::FP32 || role() != PagedKVPageRole::Main || !request_ ||
+    if (!PagedKVArchive::supports(format()) || role() != PagedKVPageRole::Main || !request_ ||
         current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
         return false;
     const auto &first = layers.front().meta();
@@ -646,7 +646,7 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     for (const auto &section : layers)
     {
         const auto &meta = section.meta();
-        if (meta.family != KVCacheFamily::AttentionOnly || meta.format != KVStorageFormat::FP32 ||
+        if (meta.family != KVCacheFamily::AttentionOnly || meta.format != format() ||
             meta.heads != heads_ || meta.dimension != dimension_ || meta.page_tokens != block_ ||
             meta.rows != first.rows || meta.terminal_boundary != first.terminal_boundary ||
             meta.trust_domain != trust_domain || meta.ancestry_id != ancestry ||
@@ -676,7 +676,7 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
         if (rows == static_cast<std::size_t>(block_))
             replacement->appendShared(complete.share(), heads_, dimension_);
         else
-            replacement->append(CPUFP32KVPage(std::move(complete), heads_, dimension_));
+            replacement->append(CPUNativeKVPage(std::move(complete), heads_, dimension_, format()));
         at += rows;
     }
     install(replacement->commit(), static_cast<int>(visible));

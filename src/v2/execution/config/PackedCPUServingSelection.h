@@ -30,8 +30,7 @@
  * and FP16 is the general production codec once its pooled view, append and
  * archive exist. Q16_1 is CPU-only (the CPU Auto default). Every codec a
  * user can select keeps a route: codecs whose pooled path has not landed yet
- * keep the ring. Until the Q16_1 archive lands, a Q16_1 instance requires the
- * disk tier off.
+ * keep the ring. FP32 and Q16_1 preserve their native bytes on disk.
  *
  * The codec is not chosen here. The planner seals the resolved KV precision
  * into the packed table geometry; this file only decides whether the packed
@@ -74,20 +73,16 @@ namespace llaminar2
         bool prefix_reuse = false;
         /** Resolved KV storage precision (never AUTO here). */
         ActivationPrecision kv_storage = ActivationPrecision::FP32;
-        /** The prefix-cache configuration requests a disk tier. */
-        bool disk_enabled = false;
     };
 
-    /** @brief One selection result: a route or a precise refusal. */
+    /** @brief KV owner selection; tier limits are admitted by the selected owner. */
     struct PackedCPUServingSelection
     {
         PackedCPUServingRoute route = PackedCPUServingRoute::Ring;
         /** Why the facts select the ring (diagnostic; empty for packed). */
         std::string ring_reason;
-        std::string refusal;
 
-        bool ok() const noexcept { return refusal.empty(); }
-        bool packed() const noexcept { return ok() && route == PackedCPUServingRoute::Packed; }
+        bool packed() const noexcept { return route == PackedCPUServingRoute::Packed; }
     };
 
     /**
@@ -105,8 +100,7 @@ namespace llaminar2
     /**
      * @brief Resolve the CPU serving KV route from typed startup facts.
      * @param facts Resolved startup facts.
-     * @return The selected route, or a refusal for a disk tier the packed
-     *         codec cannot consume.
+     * @return The graph-compatible route, independent of its tier limits.
      */
     inline PackedCPUServingSelection resolvePackedCPUServingRoute(const PackedCPUServingFacts &facts)
     {
@@ -117,7 +111,7 @@ namespace llaminar2
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
         else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)
             return {PackedCPUServingRoute::Ring,
-                    "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages", {}};
+                    "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages"};
         else if (facts.mtp && facts.routed_experts)
             ring_reason = "the packed pool does not yet serve MTP rounds of a routed-expert model, "
                           "so MTP on a MoE model keeps the ring";
@@ -134,12 +128,8 @@ namespace llaminar2
             ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
                           "(the other codecs keep the ring until their pooled path lands)";
         if (ring_reason != nullptr)
-            return PackedCPUServingSelection{PackedCPUServingRoute::Ring, ring_reason, {}};
-        if (facts.disk_enabled && facts.kv_storage != ActivationPrecision::FP32)
-            return PackedCPUServingSelection{PackedCPUServingRoute::Ring, {},
-                "Packed CPU q16_1 KV has no disk archive yet, and prefix-cache storage "
-                "'tiered' (the default) or 'disk' requests a disk tier; use --prefix-cache-storage ram"};
-        return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}, {}};
+            return {PackedCPUServingRoute::Ring, ring_reason};
+        return {PackedCPUServingRoute::Packed, {}};
     }
 
     /**

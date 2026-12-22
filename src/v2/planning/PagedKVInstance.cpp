@@ -31,8 +31,8 @@ std::optional<PagedKVInstance> PagedKVInstance::create(
     // never leaves a pool without its table (or vice versa).
     plan.pool_geometry.validate();
     plan.table_geometry.validate();
-    if (plan.disk_route && plan.table_geometry.format != KVStorageFormat::FP32)
-        throw std::invalid_argument("Packed CPU Q16_1 KV cannot materialize an FP32 archive route");
+    if (plan.disk_route && !PagedKVArchive::supports(plan.table_geometry.format))
+        throw std::invalid_argument("Packed CPU KV cannot materialize this archive encoding");
     // The plan's complete BOM must be EXACTLY what the factories charge;
     // a mismatched plan (stale/zero/hand-edited bytes) is never admitted.
     const auto exact_pool = PhysicalPagePool::physicalBytes(plan.pool_geometry, device, placement);

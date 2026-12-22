@@ -534,7 +534,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
     }
 }
 
-/** @test Exact native Q16_1 plan replaces the ring without another KV owner or a disk route. */
+/** @test Native Q16_1 uses one KV owner with or without a disk route. */
 TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
 {
     const auto profile = createTestProfile();
@@ -587,15 +587,14 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
 
         tiers.disk_cap_bytes = 1u << 20;
         tiers.disk_dir = "/unused-packed-q16-archive-route";
-        EXPECT_THROW({
-            try { (void)MemoryPlanner::plan(profile, {cfg}); }
-            catch (const std::invalid_argument &error)
-            {
-                EXPECT_NE(std::string_view(error.what()).find("Q16_1 KV does not support disk archives"),
-                    std::string_view::npos);
-                throw;
-            }
-        }, std::invalid_argument);
+        const auto tiered = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(tiered.fits());
+        ASSERT_TRUE(tiered.packedCPUServingKV());
+        EXPECT_TRUE(tiered.packedCPUServingKV()->disk_route);
+        EXPECT_EQ(tiered.packedCPUServingKV()->table_geometry.format, KVStorageFormat::Q16_1);
+        EXPECT_EQ(tiered.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+        tiers.disk_cap_bytes = 1;
+        EXPECT_THROW((void)MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
     }
 }
 

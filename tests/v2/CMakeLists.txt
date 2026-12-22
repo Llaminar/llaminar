@@ -22977,7 +22977,7 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 )
 add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*:PooledCPUBatchingMTP*.*
+        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool*.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*:PooledCPUBatchingMTP*.*
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
@@ -22986,7 +22986,7 @@ add_v2_test(V2_Integration_ContinuousBatchingCPU
 # Keep these separate from the ordinary CPU integration registration above.
 add_v2_test(V2_Integration_PooledContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatching.*:PooledCPUBatchingTightPool.*
+        --gtest_filter=PooledCPUBatching.*:PooledCPUBatchingTightPool*.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Regression"
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)

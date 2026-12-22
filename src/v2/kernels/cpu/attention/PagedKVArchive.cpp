@@ -63,14 +63,14 @@ KVStorageFormat formatFromCode(std::uint32_t code)
 }
 } // namespace
 
-PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view,
+PagedKVArchive PagedKVArchive::fromView(const CPUNativePagedKVView &view,
     int canonical_page_tokens)
 {
     if (view.hasStagedLayers())
         throw std::invalid_argument("Uncommitted CPU block layers cannot be archived");
     PagedKVArchiveMeta meta{
         .family = KVCacheFamily::AttentionOnly,
-        .format = KVStorageFormat::FP32,
+        .format = view.format(),
         .heads = view.heads(),
         .dimension = view.dimension(),
         .page_tokens = view.pageCount() == 0 ? 0 : view.rows(),
@@ -88,16 +88,24 @@ PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view,
     meta.page_tokens = canonical_page_tokens > 0 ? canonical_page_tokens
         : view.pageAt(0).rows();
     const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-        meta.heads, meta.dimension, "fp32", DeviceId::cpu());
+        meta.heads, meta.dimension, meta.format, DeviceId::cpu());
     const auto stride = layout.pagePayload(1).totalBytes();
     if (meta.rows > std::numeric_limits<std::size_t>::max() / stride)
         throw std::overflow_error("Paged archive payload size overflows");
     std::vector<std::byte> payload(meta.rows * stride);
-    for (int row = 0; row < view.rows(); ++row)
+    // Copy the published native bytes, including each Q16 scale and code.
+    // operandAt clips the last logical page and excludes physical padding.
+    std::size_t offset = 0;
+    for (std::size_t page = 0; page < view.pageCount(); ++page)
     {
-        std::memcpy(payload.data() + static_cast<std::size_t>(row) * stride,
-            view.key(row, 0), stride);
+        const auto operand = view.operandAt(page);
+        if (operand.token_stride_bytes != stride || operand.storage.size() > payload.size() - offset)
+            throw std::logic_error("Archive native page and declared layout disagree");
+        std::memcpy(payload.data() + offset, operand.storage.data(), operand.storage.size());
+        offset += operand.storage.size();
     }
+    if (offset != payload.size())
+        throw std::logic_error("Archive native pages do not cover the visible rows");
     return PagedKVArchive(meta, std::move(payload));
 }
 
@@ -169,11 +177,11 @@ std::size_t PagedKVArchive::pageCount(int page_tokens) const
     return (total_bytes + page_bytes - 1) / page_bytes;
 }
 
-std::vector<CPUFP32KVPage> PagedKVArchive::materialize(PhysicalPagePool::Grant &grant, int page_tokens) const
+std::vector<CPUNativeKVPage> PagedKVArchive::materialize(PhysicalPagePool::Grant &grant, int page_tokens) const
 {
-    if (empty() || meta_.format != KVStorageFormat::FP32 ||
+    if (empty() || !supports(meta_.format) ||
         meta_.family != KVCacheFamily::AttentionOnly)
-        throw std::invalid_argument("Paged archive materialization requires a nonempty FP32 attention section");
+        throw std::invalid_argument("Paged archive materialization requires a nonempty supported native attention section");
     const auto layout = KVNativeStorageLayout::resolve(meta_.family, meta_.heads,
         meta_.dimension, KVStorageFormatName(meta_.format), DeviceId::cpu());
     const auto stride = layout.pagePayload(1).totalBytes();
@@ -193,7 +201,7 @@ std::vector<CPUFP32KVPage> PagedKVArchive::materialize(PhysicalPagePool::Grant &
         throw std::invalid_argument("Paged archive materialization grant lacks protected growth for every page");
     // All rollback storage is reserved BEFORE any frame is assigned, so a bad
     // allocation cannot lose track of a newly converted frame.
-    std::vector<CPUFP32KVPage> pages;
+    std::vector<CPUNativeKVPage> pages;
     std::vector<PhysicalPagePool::FrameHandle> handles;
     pages.reserve(pages_needed);
     handles.reserve(pages_needed);
@@ -213,7 +221,7 @@ std::vector<CPUFP32KVPage> PagedKVArchive::materialize(PhysicalPagePool::Grant &
             if (!plan)
                 throw std::logic_error("Paged archive materialization destination is not writable");
             plan->copyFrom({payload_.data() + offset, count});
-            pages.emplace_back(plan->commit(), meta_.heads, meta_.dimension);
+            pages.emplace_back(plan->commit(), meta_.heads, meta_.dimension, meta_.format);
             offset += count;
         }
         // Success: publish the complete page set; frames belong to the caller now.

@@ -26,6 +26,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -172,12 +173,13 @@ std::vector<float> runRing(const RecordedSeat &seat, bool rotated)
 }
 
 /** @brief Materialize one exact Q16 owner and replay the recorded packed graph-stage operations. */
-std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, bool rotated)
+std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, bool rotated,
+    const PagedKVTierLimits &tiers)
 {
     Participant fx;
     constexpr std::size_t available = 4u << 20;
     const PhysicalMemoryResource resource{0, fx.cpu, available, available};
-    const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
+    const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), tiers, {kPage, kChunk},
         seats, kContext, 1, kKVHeads, kDimension, KVStorageFormat::Q16_1);
     require(plan.has_value(), "Recorded packed plan refused");
     PhysicalMemoryPlanBuilder admitted;
@@ -185,7 +187,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     auto authority = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(admitted.build()), 0);
     auto instance = PagedKVInstance::create(authority, *plan, fx.cpu);
-    require(instance && !instance->diskStore() && authority->rankComplete(), "Packed exact PMA BOM not materialized");
+    require(instance && (instance->diskStore() != nullptr) == tiers.diskEnabled() && authority->rankComplete(), "Packed exact PMA BOM not materialized");
     const auto *basis = rotated ? &fx.rotation : nullptr;
     std::vector<std::vector<float>> outputs(seats);
     const auto step = [&](int first, int count, int rows, bool prefill) {
@@ -246,6 +248,28 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     {
         instance->forwardSeat(i).open(100 + i);
         step(i, 1, trace[i].prefix, true);
+        if (auto *disk = instance->diskStore())
+        {
+            // Retire the originating seat before reading the section. Subsequent
+            // attention must consume restored native pages, never the old root.
+            auto &seat = instance->forwardSeat(i);
+            const auto exported = seat.exportLayer(0);
+            require(exported && exported->meta().format == KVStorageFormat::Q16_1,
+                "Q16 prompt export lost its codec");
+            const auto archive = exported->withProvenance(7, 42);
+            auto key = disk->put(archive, 1 + i, 7, nullptr, 0);
+            require(key.has_value(), "Q16 prompt disk publication failed");
+            seat.clear();
+            seat.open(200 + i);
+            const auto loaded = disk->get(*key);
+            require(loaded && loaded->serialize() == archive.serialize(), "Q16 disk payload changed");
+            const std::span<const PagedKVArchive> layers(&*loaded, 1);
+            require(!seat.importPrefix(layers, 7, 43) && seat.position() == 0,
+                "Q16 import accepted foreign ancestry");
+            require(seat.importPrefix(layers, 7, 42) && seat.position() == trace[i].prefix,
+                "Q16 restore changed the prompt frontier");
+            require(disk->retire(*key), "Q16 archive quota did not retire");
+        }
     }
     for (int repeat = 0; repeat < kDecode; ++repeat)
         step(0, seats, 1, false);
@@ -256,10 +280,14 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     require(backing && backing->format() == KVStorageFormat::Q16_1, "Retained backing lost its codec");
     const auto base = instance->pool().physicalBaseOccupancy();
     const auto live = instance->pool().liveWitnessRequests();
-    require(!source.exportLayer(0) && !backing->exportLayer(0), "Q16 publication exported an FP32 archive");
+    const auto direct = source.exportLayer(0);
+    const auto retained = backing->exportLayer(0);
+    require(direct && retained && direct->meta().format == KVStorageFormat::Q16_1 &&
+        retained->serialize() == direct->serialize(), "Q16 backing differs from committed native bytes");
     require(source.publication().ref == ref && backing->rows() == source.position() &&
         instance->pool().physicalBaseOccupancy() == base && instance->pool().liveWitnessRequests() == live &&
-        !instance->diskStore() && authority->rankComplete(), "Archive refusal changed the binding, custody or occupancy");
+        (instance->diskStore() != nullptr) == tiers.diskEnabled() && authority->rankComplete(),
+        "Archive export changed the binding, custody or occupancy");
     return outputs;
 }
 
@@ -311,6 +339,13 @@ TEST(CPUQ16PagedKV, RecordedRingBoundariesReplayAtOneAndThreeSeats)
         ASSERT_TRUE(output.good());
         return;
     }
+    char path[] = "/tmp/llaminar-q16-replay-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    struct Scratch
+    {
+        std::filesystem::path dir;
+        ~Scratch() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    } scratch{path};
     std::istringstream input(test::pagedQ16AttentionTrace);
     const auto trace = parse(input);
     for (const bool rotated : {false, true})
@@ -326,11 +361,14 @@ TEST(CPUQ16PagedKV, RecordedRingBoundariesReplayAtOneAndThreeSeats)
         for (const int seats : {1, 3})
         {
             SCOPED_TRACE(seats);
-            // Start a fresh PMA instance each replay. Decode steps exercise
-            // the retained instance rather than rebuilding the page table.
+            // Both retained and disk-restored histories must match the same
+            // independent frozen ring oracle across fresh PMA instances.
+            for (const auto &tiers : {PagedKVTierLimits{},
+                     PagedKVTierLimits{.disk_cap_bytes = 1u << 20, .disk_dir = path}})
             for (int replay = 0; replay < 2; ++replay)
             {
-                const auto packed = runPacked(trace, seats, rotated);
+                SCOPED_TRACE(tiers.diskEnabled());
+                const auto packed = runPacked(trace, seats, rotated, tiers);
                 for (int i = 0; i < seats; ++i)
                 {
                     SCOPED_TRACE(i);

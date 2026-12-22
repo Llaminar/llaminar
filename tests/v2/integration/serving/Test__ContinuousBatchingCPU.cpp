@@ -292,6 +292,8 @@ namespace llaminar2::test
         class PooledCPUBatchingTightPool : public PooledCPUBatching
         {
         protected:
+            void checkIdlePrefixReclaim();
+
             void adjust(OrchestrationConfig &config) const override
             {
                 PooledCPUBatching::adjust(config);
@@ -367,7 +369,7 @@ namespace llaminar2::test
          * whose restore again needs frames that idle state gives back, and its
          * tokens equal the cold run.
          */
-        TEST_F(PooledCPUBatchingTightPool, IdlePrefixesYieldFramesToRunningRequests)
+        void PooledCPUBatchingTightPool::checkIdlePrefixReclaim()
         {
             setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
             setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv", 1);
@@ -436,6 +438,29 @@ namespace llaminar2::test
             unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
             unsetenv("LLAMINAR_PERF_STATS_FILTER");
             PerfStatsCollector::reset();
+        }
+
+        TEST_F(PooledCPUBatchingTightPool, IdlePrefixesYieldFramesToRunningRequests)
+        {
+            checkIdlePrefixReclaim();
+        }
+
+        /** @brief The default CPU codec uses about half the bytes per frame.
+         * Keep room for one full context but not three 480-token histories. */
+        class PooledCPUBatchingTightPoolQ16 : public PooledCPUBatchingTightPool
+        {
+        protected:
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingTightPool::adjust(config);
+                config.kv_cache_precision = "auto";
+                config.prefix_cache.ram_budget_bytes = 15ull * 1024ull * 1024ull;
+            }
+        };
+
+        TEST_F(PooledCPUBatchingTightPoolQ16, IdlePrefixesYieldFramesToRunningRequests)
+        {
+            checkIdlePrefixReclaim();
         }
 
         /**

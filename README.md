@@ -473,9 +473,10 @@ the topology and model alone. The prefix-cache flags size that pool:
 The table describes the shared pool. Runs that do not use it yet keep the
 previous prefix cache: `ram` and `tiered` behave as before, `device` leaves
 the cache off, and `disk` is refused. To disable prefix caching, use
-`--no-prefix-cache`; `disabled` is not a storage mode. The shared pool does not have a q16_1 disk tier yet, so with the
-default `tiered` storage and the default q16_1 KV codec the server refuses to
-start and asks for `--prefix-cache-storage ram`.
+`--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool stores
+both FP32 and Q16_1 attention pages in their original encoding. The default
+`tiered` storage works with the default CPU Q16_1 codec; choose `ram` to
+keep all retained prefixes in memory.
 
 See `llaminar2 serve --help` for the exact syntax.
 

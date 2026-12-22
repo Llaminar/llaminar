@@ -54,8 +54,8 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 {
     std::string error;
     if (!config.valid(&error)) throw std::invalid_argument(error);
-    if (config.diskEnabled() && policy.format != KVStorageFormat::FP32)
-        throw std::invalid_argument("Packed CPU Q16_1 KV does not support disk archives; disk must be disabled");
+    if (config.diskEnabled() && !PagedKVArchive::supports(policy.format))
+        throw std::invalid_argument("Packed CPU KV has no native archive for this encoding");
     if (policy.page_tokens <= 0 || !policy.bank_count || !policy.readers_per_bank ||
         !policy.request_records)
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");

@@ -254,12 +254,11 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     const auto clear_refusal = [&]() {
         if (refusal) refusal->clear();
     };
-    // Provenance gate before any quota mutation or byte: only an FP32
-    // attention section is a storable extent (the plan's typed archive rule).
-    if (archive.empty() || archive.meta().format != KVStorageFormat::FP32 ||
+    // Validate native attention provenance before any quota mutation.
+    if (archive.empty() || !PagedKVArchive::supports(archive.meta().format) ||
         archive.meta().family != KVCacheFamily::AttentionOnly)
     {
-        if (refusal) *refusal = "only nonempty FP32 attention sections are storable";
+        if (refusal) *refusal = "only nonempty supported native attention sections are storable";
         return std::nullopt;
     }
     // The file is one typed section: the header names its kind, role,

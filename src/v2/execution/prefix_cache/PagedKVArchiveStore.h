@@ -86,7 +86,7 @@ public:
 
     /**
      * @brief Durably publish one section under an exact extent identity.
-     * @param archive The immutable section (provenance must be FP32 attention).
+     * @param archive The immutable section (provenance must be supported native attention).
      * @param generation Monotonic replacement generation for this namespace.
      * @param namespace_id Engine-chosen namespace (content partition).
      * @return The admitted extent key (digest + rounded bytes), or empty with

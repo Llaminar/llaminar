@@ -67,23 +67,18 @@ TEST(PagedKVTierConfig, DiskSubdirectoryIsPerInstanceIdentity)
     EXPECT_NE(base, packedCPUServingDiskSubdirectory("abc123", ActivationPrecision::FP32, 24, 4, 64, 8));
 }
 
-/** @test Interim default (until the device default lands): default tiered
- * storage on the CPU pool asks for a disk tier, so the default q16_1 codec
- * refuses with one remedy, and --prefix-cache-storage ram starts. */
-TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16RefusesWithOneRemedy)
+/** @test Default tiered storage and explicit RAM admit the native CPU codec. */
+TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16UsesNativePool)
 {
-    const PrefixCacheRuntimeConfig defaults;
-    ASSERT_EQ(defaults.storage_mode, PrefixCacheStorageMode::Tiered);
-    PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .architecture = "qwen2", .kv_storage = ActivationPrecision::Q16_1,
-        .disk_enabled = resolvePackedCPUServingLimits(defaults).diskEnabled()};
-    const auto refused = resolvePackedCPUServingRoute(facts);
-    ASSERT_FALSE(refused.ok());
-    EXPECT_NE(refused.refusal.find("--prefix-cache-storage ram"), std::string::npos) << refused.refusal;
-    auto ram = defaults;
-    ram.storage_mode = PrefixCacheStorageMode::Ram;
-    facts.disk_enabled = resolvePackedCPUServingLimits(ram).diskEnabled();
+    PrefixCacheRuntimeConfig prefix;
+    ASSERT_EQ(prefix.storage_mode, PrefixCacheStorageMode::Tiered);
+    ASSERT_TRUE(resolvePackedCPUServingLimits(prefix).diskEnabled());
+    const PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
+        .architecture = "qwen2", .kv_storage = resolveKVCacheStoragePrecision(KVCachePrecision::AUTO, true)};
+    ASSERT_EQ(facts.kv_storage, ActivationPrecision::Q16_1);
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    prefix.storage_mode = PrefixCacheStorageMode::Ram;
+    EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).diskEnabled());
 }
 
 /** @test The serving page is the prefix-cache block and the prefill chunk is
@@ -179,7 +174,6 @@ PackedCPUServingFacts eligibleServing()
         .single_cpu_participant = true,
         .architecture = "qwen2",
         .kv_storage = ActivationPrecision::Q16_1,
-        .disk_enabled = false,
     };
 }
 
@@ -187,21 +181,18 @@ PackedCPUServingFacts eligibleServing()
 bool selectsRing(const PackedCPUServingFacts &facts)
 {
     const auto selection = resolvePackedCPUServingRoute(facts);
-    return selection.ok() && selection.route == PackedCPUServingRoute::Ring &&
+    return selection.route == PackedCPUServingRoute::Ring &&
            !selection.ring_reason.empty();
 }
 } // namespace
 
 /** @test The packed pool follows from facts alone: dense single-participant
- * CPU HTTP serving with the production default Q16_1 codec and disk off, and
- * FP32 with or without disk. */
+ * CPU HTTP serving with the production default Q16_1 codec or FP32. */
 TEST(PagedKVTierConfig, PackedRouteFollowsEligibleServingFacts)
 {
     EXPECT_TRUE(resolvePackedCPUServingRoute(eligibleServing()).packed());
     auto fp32 = eligibleServing();
     fp32.kv_storage = ActivationPrecision::FP32;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
-    fp32.disk_enabled = true;
     EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
 }
 
@@ -239,12 +230,8 @@ TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
     for (const auto architecture : {"deepseek4", "nemochonk", "qwen4exp", "unknown"})
     {
         facts.architecture = architecture;
-        for (bool disk : {false, true})
-        {
-            facts.disk_enabled = disk;
-            EXPECT_TRUE(selectsRing(facts)) << architecture;
-            EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(architecture), std::string::npos);
-        }
+        EXPECT_TRUE(selectsRing(facts)) << architecture;
+        EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(architecture), std::string::npos);
     }
 }
 
@@ -290,34 +277,21 @@ TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
     EXPECT_NE(reason.find("qwen4exp"), std::string::npos) << reason;
 }
 
-/** @test No config value selects the implementation: a configured disk tier
- * on a ring run belongs to the ring prefix cache and is not a refusal or a
- * forced packed route. */
+/** @test Disk retention is independent of the graph's choice of KV owner.
+ * No disk route may survive disabled prefix reuse. */
 TEST(PagedKVTierConfig, DiskTierDoesNotSelectTheRoute)
 {
+    PrefixCacheRuntimeConfig prefix;
+    prefix.storage_mode = PrefixCacheStorageMode::Disk;
+    EXPECT_TRUE(resolvePackedCPUServingLimits(prefix).diskEnabled());
     auto facts = eligibleServing();
     facts.serving = false;
-    facts.disk_enabled = true;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
-    facts.disk_enabled = true;
     EXPECT_TRUE(selectsRing(facts));
-}
-
-/** @test Until the Q16_1 archive lands, a configured disk tier refuses
- * instead of being left unconsumed. */
-TEST(PagedKVTierConfig, Q16PackedServingRefusesDiskTier)
-{
-    auto facts = eligibleServing();
-    facts.disk_enabled = true;
-    const auto selection = resolvePackedCPUServingRoute(facts);
-    EXPECT_FALSE(selection.ok());
-    // One cause and exactly one remedy: fp32 is not suggested because the
-    // default tiered storage would then enable the disk tier.
-    EXPECT_NE(selection.refusal.find("no disk archive yet"), std::string::npos) << selection.refusal;
-    EXPECT_NE(selection.refusal.find("--prefix-cache-storage ram"), std::string::npos) << selection.refusal;
-    EXPECT_EQ(selection.refusal.find("fp32"), std::string::npos) << selection.refusal;
+    prefix.enabled = false;
+    EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).diskEnabled());
 }
 
 /** @test Regression (M1 real-model run): a qwen35 model whose layers are all

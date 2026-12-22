@@ -1,6 +1,6 @@
 /**
  * @file PagedKVArchive.h
- * @brief Typed immutable archive section for pooled FP32 page sequences.
+ * @brief Typed immutable archive section for pooled native page sequences.
  *
  * The archive is a portable, neutral container of native payload: it carries
  * one immutable page sequence plus exact format/geometry provenance. It never
@@ -40,8 +40,13 @@ class PagedKVArchive final
 {
 public:
     /** @brief Build from an exact view; payload is copied out of retained pages once. */
-    static PagedKVArchive fromView(const CPUFP32PagedKVView &view,
+    static PagedKVArchive fromView(const CPUNativePagedKVView &view,
                                    int canonical_page_tokens = 0);
+    /** @return Whether the CPU pool can restore this native attention encoding. */
+    static constexpr bool supports(KVStorageFormat format) noexcept
+    {
+        return format == KVStorageFormat::FP32 || format == KVStorageFormat::Q16_1;
+    }
     /** @brief Parse a previously serialized section; verifies geometry before copy. */
     static PagedKVArchive parse(std::span<const std::byte> bytes);
     /** @brief Serialize with a fixed layout header, provenance and exact native payload. */
@@ -156,11 +161,11 @@ public:
      * @param page_tokens Native logical block size for page slicing.
      * @return One committed immutable page per logical block, exact live rows.
      * @throws std::invalid_argument If the archive is empty, its provenance is
-     * not FP32 attention, or the grant has insufficient protected growth.
+     * not supported native attention, or the grant has insufficient protected growth.
      * @note This is private materialization; it never restores another request's
      * sampler/history/placement and does not adopt any shared referent.
      */
-    std::vector<CPUFP32KVPage> materialize(PhysicalPagePool::Grant &grant, int page_tokens) const;
+    std::vector<CPUNativeKVPage> materialize(PhysicalPagePool::Grant &grant, int page_tokens) const;
     /**
      * @brief Exact number of logical pages this archive occupies at @p page_tokens.
      * @throws std::invalid_argument for empty sections or nonpositive geometry.

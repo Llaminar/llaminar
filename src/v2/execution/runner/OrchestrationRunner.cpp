@@ -3091,10 +3091,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 .recurrent_layers = attention_layers != profile.mainLayerCount(),
                 .prefix_reuse = prefix.enabled,
                 .kv_storage = kv_storage,
-                .disk_enabled = limits.diskEnabled(),
             });
-            if (!selection.ok())
-                return setError(selection.refusal);
             // The zero-budget refusal belongs to the pool only; ring routes
             // keep develop's handling of small RAM budgets.
             if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix);
