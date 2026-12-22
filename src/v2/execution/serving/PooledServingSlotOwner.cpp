@@ -70,6 +70,7 @@ bool PooledServingSlotOwner::reclaimForStep(const std::vector<int> &slots,
         needed += seat->freshFramesFor(static_cast<int>(rows[i].size()));
     }
     const auto reclaim = flow_->reclaimIdleFrames(needed);
+    if (reclaim.records) flow_->publishOccupancy();
     if (reclaim.satisfied)
         return true;
     error = "pooled KV pool is out of frames for this step: it needs " + std::to_string(needed) +
@@ -272,7 +273,7 @@ PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcep
 }
 
 bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
-    std::string_view retention, std::string_view key,
+    std::string_view retention,
     const std::vector<int32_t> &prompt, int &restored_tokens,
     std::string &error, PooledServingObservation *observation)
 {
@@ -287,7 +288,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     const auto start = flow_->now();
     // D1 correction: retention intent resolves BEFORE any mutation — the
     // resolver gate applies to misses, disk hits AND ram stem hits.
-    const auto resolution = flow_->resolveIntent(retention, key);
+    const auto resolution = flow_->resolveIntent(retention);
     if (!resolution.ok())
     {
         error = resolution.refusal;
@@ -337,10 +338,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     if (observation)
         observation->lookup_enabled = true;
 
-    // Typed identity policy: namespace = the resolver's key namespace (single
-    // authority); prefix = prompt content hash. Ancestry is proven by
+    // Typed identity policy: one trust partition; prefix = prompt content hash. Ancestry is proven by
     // exact token bytes, never by these hashes alone.
-    const std::uint64_t ns = resolution.namespace_id.value_or(0);
+    constexpr std::uint64_t ns = 0;
     const auto prefix = contentHash(prompt.data(),
         prompt.size() * sizeof(int32_t));
 
@@ -380,7 +380,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
 
     // Never overwrite a different prompt on a hash collision.
     rec = flow_->record(ns, prefix);
-    if (rec && (rec->record_tokens != prompt || rec->record_key != key))
+    if (rec && rec->record_tokens != prompt)
     {
         error = "pooled prefix identity conflicts with its recorded ancestry";
         return false;
@@ -395,7 +395,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         flow_->reusableRows(*rec, prompt.size()) == prompt.size();
     const auto need = exact ? prompt.size() : prompt.size() - 1;
     std::size_t stored_rows = 0;
-    auto *stem = flow_->findSharedStem(ns, key, prompt, stored_rows);
+    auto *stem = flow_->findSharedStem(ns, prompt, stored_rows);
     if (exact)
     {
         stem = flow_->mutableRecord(ns, prefix);
@@ -406,7 +406,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     RetentionEntryKey live_key{};
     for (const auto &entry : flow_->liveStems())
     {
-        if (entry.namespace_id != ns || entry.cache_key != key || entry.slot == slot)
+        if (entry.namespace_id != ns || entry.slot == slot)
             continue;
         if (exact && entry.prefix_id != prefix) continue;
         const auto *peer = bindingFor(entry.slot);
@@ -519,12 +519,12 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // identical prompts share a record; each branch owns its own suffix.
     if (!flow_->record(ns, prefix))
     {
-        if (!flow_->admit(ns, prefix, retention, key, start))
+        if (!flow_->admit(ns, prefix, retention, start))
         {
             error = "pooled retention admission refused (unsupported value, duplicate or full metadata)";
             return false;
         }
-        (void)flow_->setRecordTokens(ns, prefix, prompt, key);
+        (void)flow_->setRecordTokens(ns, prefix, prompt);
     }
     if (!flow_->takeHolder(ns, prefix))
     {
@@ -546,7 +546,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
     prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-    flow_->registerLiveStem(ns, prefix, slot, key, prompt);
+    flow_->registerLiveStem(ns, prefix, slot, prompt);
     pending.binding = nullptr;
     restored_tokens = static_cast<int>(attach_rows);
     if (hit)
@@ -560,6 +560,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         observation->matched_blocks = static_cast<int>((attach_rows + page_tokens_ - 1) / page_tokens_);
         observation->source_tier = hit ? (disk ? "disk" : "ram") : "-";
     }
+    flow_->publishOccupancy(); // Admission may have evicted or restored a prefix.
     return true;
 }
 
@@ -649,6 +650,7 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
         (void)flow_->dropHolder(ns, prefix);
     }
     clearSeat(slot);
+    flow_->publishOccupancy();
     return true;
 }
 
@@ -689,5 +691,6 @@ void PooledServingSlotOwner::releaseSlot(int slot)
         }
     }
     clearSeat(slot);
+    flow_->publishOccupancy();
 }
 } // namespace llaminar2

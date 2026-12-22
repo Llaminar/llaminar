@@ -424,7 +424,6 @@ namespace llaminar2
                 for (const auto &peer : rows_)
                 {
                     if (!peer.pooled_lookup_enabled ||
-                        peer.request.prompt_cache_key != head.prompt_cache_key ||
                         peer.request.prompt != head.prompt)
                         continue;
                     waiting_for_prefix = peer.prompt_consumed < peer.request.prompt.size();
@@ -503,8 +502,7 @@ namespace llaminar2
                 // — a refusal is a precise request error, never a silent
                 // ring-restore mode change inside a pooled session.
                 if (!executor_.pooledAdmit(slot, row.request.id,
-                        row.request.prompt_cache_retention,
-                        row.request.prompt_cache_key, row.request.prompt,
+                        row.request.prompt_cache_retention, row.request.prompt,
                         restored, pooled_obs))
                 {
                     ServingBatchEvent event;

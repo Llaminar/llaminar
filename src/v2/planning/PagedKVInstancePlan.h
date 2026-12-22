@@ -79,6 +79,8 @@ struct PagedKVInstancePlan
      * PrefixHostTier line (hybrid prefix reuse only). Zero is valid: every
      * request then prefills fresh. */
     std::size_t recurrent_checkpoint_images = 0;
+    /** @brief Terminal rows and recurrent images priced beside the pool for retained prefixes. */
+    std::size_t retained_state_bytes = 0;
 };
 
 /**

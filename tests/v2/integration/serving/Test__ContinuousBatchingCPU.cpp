@@ -231,6 +231,9 @@ namespace llaminar2::test
             first.record_logit_digests = true;
             auto second = first;
             second.id = 2;
+            // The key labels a client's request group; it never blocks reuse.
+            first.prompt_cache_key = "session-a";
+            second.prompt_cache_key = "session-b";
             const auto batch = run({{0, {first, second}}});
             ASSERT_EQ(batch.size(), 2u);
             const auto &a = batch.at(1);

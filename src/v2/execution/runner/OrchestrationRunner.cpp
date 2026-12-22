@@ -3509,6 +3509,18 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             return false;
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
         admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
+        if (const auto &packed = admitted_packed_serving_kv_; packed && plan_.runtime.prefix_cache.enabled)
+        {
+            // Retained prefixes share the pool with running requests, so the
+            // whole pool is the capacity they can reach.
+            const auto &pool = packed->pool_geometry;
+            pooled_ram_telemetry_ = std::make_shared<PrefixCacheTierTelemetry>(
+                pool.frames * pool.layerBytes() * pool.layers + packed->retained_state_bytes);
+            pooled_disk_telemetry_ = packed->disk_route
+                ? std::make_shared<PrefixCacheTierTelemetry>(packed->disk_route->quota_bytes) : nullptr;
+            pooled_prefix_telemetry_ = std::make_shared<PrefixCacheTelemetry>();
+            pooled_prefix_telemetry_->bind(pooled_ram_telemetry_, pooled_disk_telemetry_);
+        }
         if (admitted_packed_serving_shifted_kv_)
             LOG_INFO("Packed CPU MTP-shifted KV pool: " << (admitted_packed_serving_shifted_kv_->total_bytes >> 20)
                      << " MB (" << admitted_packed_serving_shifted_kv_->pool_geometry.frames << " pages)");

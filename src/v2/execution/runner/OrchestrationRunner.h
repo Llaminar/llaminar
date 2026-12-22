@@ -2524,6 +2524,9 @@ namespace llaminar2
         /** @brief R52 pooled serving: the composed instance + per-slot pool
          * binding owner (present only when the operator configured an
          * explicit paged-KV pool cap; the default ring path is untouched). */
+        /** @brief Passive tier observers of the packed pool; they outlive each serving session. */
+        std::shared_ptr<PrefixCacheTierTelemetry> pooled_ram_telemetry_, pooled_disk_telemetry_;
+        std::shared_ptr<PrefixCacheTelemetry> pooled_prefix_telemetry_;
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_kv_; ///< Frozen rank BOM input, never repriced per session.
         /// Frozen MTP-shifted pool geometry beside the main pool; null without pooled MTP.
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_shifted_kv_;

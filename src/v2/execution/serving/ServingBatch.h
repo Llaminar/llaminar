@@ -54,6 +54,8 @@ namespace llaminar2
          * Empty = absent. The serving session forwards them verbatim to the
          * pooled prefix flow at slot admission. */
         std::string prompt_cache_retention;
+        /** @brief Client's accounting label for a group of requests. It never
+         * affects which prefixes the request may reuse. */
         std::string prompt_cache_key;
     };
 

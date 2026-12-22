@@ -19,6 +19,14 @@ namespace llaminar2
 // the SAME functions): the public members may be defined before them.
 namespace
 {
+/** @brief Admitted disk bytes of one record's published extents. */
+std::size_t total_stored_bytes(const PooledPrefixRecord &record)
+{
+    std::size_t bytes = 0;
+    for (const auto &extent : record.head_extents) bytes += extent.bytes;
+    for (const auto &extent : record.tail_extents) bytes += extent.bytes;
+    return bytes;
+}
 void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store);
 bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
     PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
@@ -78,6 +86,77 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
           trust_domain, retention_capacity)
 {}
 
+PooledKVPrefixFlow::~PooledKVPrefixFlow()
+{
+    if (ram_telemetry_) ram_telemetry_->publishUsage(0, 0);
+    if (disk_telemetry_) disk_telemetry_->publishUsage(0, 0);
+}
+
+void PooledKVPrefixFlow::bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> ram,
+    std::shared_ptr<PrefixCacheTierTelemetry> disk)
+{
+    if (count_ || ram_telemetry_ || disk_telemetry_)
+        throw std::logic_error("Pooled prefix telemetry binds once, before the first admission");
+    ram_telemetry_ = std::move(ram);
+    disk_telemetry_ = std::move(disk);
+    publishOccupancy();
+}
+
+void PooledKVPrefixFlow::observeRam(PrefixTierEvent event, std::size_t bytes) const
+{
+    if (ram_telemetry_) ram_telemetry_->record(event, bytes);
+}
+
+void PooledKVPrefixFlow::observeDisk(PrefixTierEvent event, std::size_t bytes) const
+{
+    if (disk_telemetry_) disk_telemetry_->record(event, bytes);
+}
+
+std::size_t PooledKVPrefixFlow::residentBytes(const PooledPrefixRecord &record) const
+{
+    const auto &geometry = instance_.pool().geometry();
+    std::size_t bytes = record.ram ? record.ram->framePages() * geometry.layerBytes() * geometry.layers : 0;
+    if (record.terminal_ready) bytes += vocab_ * sizeof(float);
+    for (const auto &checkpoint : record.checkpoints)
+        if (checkpoint.image) bytes += recurrent_->seats().seatFloats() * sizeof(float);
+    return bytes;
+}
+
+void PooledKVPrefixFlow::publishOccupancy()
+{
+    if (ram_telemetry_)
+    {
+        const auto &geometry = instance_.pool().geometry();
+        std::vector<std::pair<std::size_t, std::uint64_t>> frames;
+        std::size_t entries = 0, rows = 0;
+        for (std::size_t i = 0; i < count_; ++i)
+        {
+            rows += records_[i].terminal_ready;
+            const auto &ram = records_[i].ram;
+            if (!ram) continue;
+            ++entries;
+            for (std::size_t page = 0; page < ram->snapshot().pageCount(); ++page)
+            {
+                const auto frame = ram->snapshot().pageAt(page)->frameIdentity();
+                frames.emplace_back(frame.index, frame.generation);
+            }
+        }
+        std::sort(frames.begin(), frames.end());
+        const auto distinct = static_cast<std::size_t>(
+            std::unique(frames.begin(), frames.end()) - frames.begin());
+        const auto images = recurrent_ ? recurrent_->capacity() - recurrent_->available() : 0;
+        ram_telemetry_->publishUsage(distinct * geometry.layerBytes() * geometry.layers +
+            rows * vocab_ * sizeof(float) +
+            (images ? images * recurrent_->seats().seatFloats() * sizeof(float) : 0), entries);
+    }
+    if (disk_telemetry_ && instance_.diskStore())
+    {
+        std::size_t entries = 0;
+        for (std::size_t i = 0; i < count_; ++i) entries += !records_[i].head_extents.empty();
+        disk_telemetry_->publishUsage(instance_.diskStore()->quota().bytesAdmitted(), entries);
+    }
+}
+
 void PooledKVPrefixFlow::bindTerminalRows(int vocab, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
@@ -109,10 +188,11 @@ std::size_t PooledKVPrefixFlow::reusableRows(const PooledPrefixRecord &record, s
     return rows;
 }
 
-bool PooledKVPrefixFlow::reclaimCheckpointImage()
+bool PooledKVPrefixFlow::reclaimCheckpointImage(bool for_prompt_end)
 {
     const auto owned = [](const PooledRecurrentCheckpoint &c) { return c.image.use_count() == 1; };
-    for (const auto &key : owner_.selectVictims(now(), count_))
+    const auto victims = owner_.selectVictims(now(), count_);
+    for (const auto &key : victims)
     {
         auto *rec = findRecord(key.namespace_id, key.entry_id);
         if (!rec || rec->live || rec->holders ||
@@ -123,15 +203,25 @@ bool PooledKVPrefixFlow::reclaimCheckpointImage()
         if (rec->ram && instance_.diskStore() && storeRamBacking(key.namespace_id, key.entry_id) &&
             recurrent_->available())
             return true;
-        rec = findRecord(key.namespace_id, key.entry_id);
-        if (!rec) continue;
-        // The shortest boundary saves the least work.
-        const auto victim = std::find_if(rec->checkpoints.begin(), rec->checkpoints.end(), owned);
-        if (victim == rec->checkpoints.end()) continue;
-        if (victim->stored) victim->image.reset();
-        else rec->checkpoints.erase(victim);
-        PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_drops", 1.0, "pooled_prefix", "cpu");
-        return true;
+    }
+    for (const bool prompt_end : {true, false})
+    {
+        if (for_prompt_end && !prompt_end) break;
+        for (const auto &key : victims)
+        {
+            auto *rec = findRecord(key.namespace_id, key.entry_id);
+            if (!rec || rec->live || rec->holders) continue;
+            // Among page boundaries the shortest saves the least work.
+            const auto victim = std::find_if(rec->checkpoints.begin(), rec->checkpoints.end(),
+                [&](const PooledRecurrentCheckpoint &c) {
+                    return owned(c) && (static_cast<std::size_t>(c.tokens) == rec->record_tokens.size()) == prompt_end;
+                });
+            if (victim == rec->checkpoints.end()) continue;
+            if (victim->stored) victim->image.reset();
+            else rec->checkpoints.erase(victim);
+            PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_drops", 1.0, "pooled_prefix", "cpu");
+            return true;
+        }
     }
     return false;
 }
@@ -149,7 +239,7 @@ bool PooledKVPrefixFlow::captureCheckpoint(RetentionEntryKey key, int tokens, in
     if (const auto found = at(*rec); found != rec->checkpoints.end() && found->tokens == tokens && found->image)
         return true; // Another holder of the same prompt saved these bytes.
     auto image = recurrent_->capture(seat);
-    if (!image && reclaimCheckpointImage()) image = recurrent_->capture(seat);
+    if (!image && reclaimCheckpointImage(static_cast<std::size_t>(tokens) == rec->record_tokens.size())) image = recurrent_->capture(seat);
     rec = findRecord(key.namespace_id, key.entry_id); // A reclaim may compact the records.
     if (!image && rec && static_cast<std::size_t>(tokens) < rec->record_tokens.size())
     {
@@ -234,6 +324,7 @@ bool PooledKVPrefixFlow::restoreCheckpoint(RetentionEntryKey key, int tokens, in
     if (!recurrent_->seats().importPrefix(seat,
             {static_cast<std::uint64_t>(tokens), trust_domain_, key.entry_id}, sections))
         return refuse("pooled recurrent checkpoint belongs to another boundary, ancestry or geometry");
+    observeDisk(PrefixTierEvent::Read, bytes);
     PerfStatsCollector::addCounter("prefix_kv", "pooled_checkpoint_restore_bytes",
         static_cast<double>(bytes), "pooled_prefix", "cpu");
     return true;
@@ -266,11 +357,11 @@ PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
 
 std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     std::uint64_t namespace_id, std::uint64_t prefix_id,
-    std::string_view cache_retention, std::string_view cache_key,
+    std::string_view cache_retention,
     std::optional<std::uint64_t> start_seconds)
 {
     const auto start = start_seconds ? *start_seconds : now();
-    const auto resolution = resolver_.resolve(cache_retention, cache_key);
+    const auto resolution = resolver_.resolve(cache_retention);
     if (!resolution.ok())
         return std::nullopt;
     if (const auto *existing = findRecord(namespace_id, prefix_id); existing != nullptr)
@@ -418,9 +509,9 @@ bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool li
 }
 
 RetentionIntentResolution PooledKVPrefixFlow::resolveIntent(
-    std::string_view cache_retention, std::string_view cache_key) const
+    std::string_view cache_retention) const
 {
-    return resolver_.resolve(cache_retention, cache_key);
+    return resolver_.resolve(cache_retention);
 }
 
 bool PooledKVPrefixFlow::takeHolder(std::uint64_t ns, std::uint64_t prefix)
@@ -485,12 +576,11 @@ bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) co
 }
 
 bool PooledKVPrefixFlow::setRecordTokens(std::uint64_t ns, std::uint64_t prefix,
-    const std::vector<int32_t> &tokens, std::string_view cache_key)
+    const std::vector<int32_t> &tokens)
 {
     auto *rec = findRecord(ns, prefix);
     if (!rec) return false;
     rec->record_tokens = tokens;
-    rec->record_key = cache_key;
     return true;
 }
 
@@ -510,6 +600,8 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     if (rec->stored_rows == rec->ram_rows && !rec->head_extents.empty() &&
         rec->pending_retire.empty() && rec->tail_extents.empty())
     {
+        observeDisk(PrefixTierEvent::BackingReuse, total_stored_bytes(*rec));
+        observeRam(PrefixTierEvent::Eviction, residentBytes(*rec));
         rec->ram.reset();
         rec->ram_rows = 0;
         rec->ram_tokens.clear();
@@ -589,12 +681,15 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         rollbackPublishedExtents(*this, *store, ns, prefix, published);
         return false;
     }
+    const auto demoted_bytes = residentBytes(*rec);
     retireReplacedExtents(*this, *rec, *store, published, {});
     for (auto &checkpoint : checkpoints)
     {
         checkpoint.image.reset();
         checkpoint.stored = true;
     }
+    observeRam(PrefixTierEvent::Demotion, demoted_bytes);
+    observeDisk(PrefixTierEvent::Write, total_stored_bytes(*rec));
     rec->checkpoints = std::move(checkpoints);
     rec->stored_rows = rec->ram_rows;
     rec->trust_domain = trust_domain_;
@@ -705,8 +800,7 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     return true;
 }
 
-PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
-    std::string_view cache_key, const std::vector<int32_t> &prompt,
+PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns, const std::vector<int32_t> &prompt,
     std::size_t &shared_rows)
 {
     // LP: p0 = p0; p1 = p1; p2 = p2; p3 = p3
@@ -722,7 +816,7 @@ PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
     for (std::size_t i = 0; i < count_; ++i)
     {
         auto &rec = records_[i];
-        if (rec.namespace_id != ns || rec.record_key != cache_key) continue;
+        if (rec.namespace_id != ns) continue;
         const bool has_content = rec.ram != nullptr ||
             !rec.head_extents.empty() || rec.stored_rows > 0;
         if (!has_content || rec.record_tokens.empty()) continue;
@@ -741,7 +835,7 @@ PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
 }
 
 void PooledKVPrefixFlow::registerLiveStem(std::uint64_t ns,
-    std::uint64_t prefix, int slot, std::string_view cache_key,
+    std::uint64_t prefix, int slot,
     const std::vector<int32_t> &tokens)
 {
     for (auto &entry : live_stems_)
@@ -749,11 +843,9 @@ void PooledKVPrefixFlow::registerLiveStem(std::uint64_t ns,
             entry.slot == slot)
         {
             entry.tokens = tokens;
-            entry.cache_key = cache_key;
             return;
         }
-    live_stems_.push_back(PooledLiveStem{ns, prefix, slot,
-        std::string(cache_key), tokens});
+    live_stems_.push_back(PooledLiveStem{ns, prefix, slot, tokens});
 }
 
 void PooledKVPrefixFlow::unregisterLiveStem(std::uint64_t ns,
@@ -780,6 +872,7 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
             // admission could otherwise persist through the owner channel
             // and keep the prefix permanently unservable).
             (void)owner_.remove(records_[i].owner_key);
+            if (records_[i].ram) observeRam(PrefixTierEvent::Eviction, residentBytes(records_[i]));
             const auto freed = records_[i].terminal_index;
             --count_;
             if (i != count_) records_[i] = std::move(records_[count_]);
@@ -947,6 +1040,7 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         rec->stored_rows = 0;
         rec->resident_head_rows = 0;
         const bool any = any_success;
+        if (victim_bytes) flow.observeDisk(PrefixTierEvent::Eviction, victim_bytes);
         const bool expired_victim = owner.expired(key, now);
         PerfStatsCollector::addCounter("prefix_kv",
             expired_victim ? "pooled_expired_discards" : "pooled_class_discards",
@@ -1498,6 +1592,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     // lifetime receipt under the same ordered path (an expired entry gains
     // its class back; the value score/sequence advance with it).
     recordUse(rec->owner_key, start, requested);
+    observeDisk(PrefixTierEvent::Read, bytes_read);
     PerfStatsCollector::addCounter("prefix_kv", "pooled_restore_bytes",
         static_cast<double>(bytes_read), "pooled_prefix", "cpu");
     PerfStatsCollector::addCounter("prefix_kv",

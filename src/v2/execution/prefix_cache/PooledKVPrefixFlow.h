@@ -29,6 +29,7 @@
 #pragma once
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/PagedKVDemotionExecutor.h"
+#include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "execution/prefix_cache/RetentionIntentResolver.h"
 #include "execution/prefix_cache/RetentionOwner.h"
 #include "execution/serving/PooledRecurrentCheckpoints.h"
@@ -95,10 +96,6 @@ struct PooledPrefixRecord
      * (any class). Used by the canonical stem index and by disk-restore
      * identity verification; a hash is only an accelerator. */
     std::vector<int32_t> record_tokens;
-    /** @brief D1 exact cache-key bytes that created this namespace partition
-     * (the namespace hash is only an accelerator; sharing and restore require
-     * the exact key bytes, collision-resolving access control). */
-    std::string record_key;
     /** @return True while the record holds a cache-owned immutable backing. */
     bool ramResident() const noexcept { return ram != nullptr; }
     int ram_rows = 0;
@@ -147,7 +144,6 @@ struct PooledLiveStem
     std::uint64_t namespace_id = 0;
     std::uint64_t prefix_id = 0;
     int slot = -1;
-    std::string cache_key;
     std::vector<int32_t> tokens;
 };
 
@@ -180,6 +176,8 @@ public:
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,
         std::uint64_t trust_domain);
+    /** @brief Nothing stays retained once the session closes. */
+    ~PooledKVPrefixFlow();
 
     /**
      * @brief Admit one request's retention intent (standard fields).
@@ -188,7 +186,7 @@ public:
      */
     std::optional<PooledPrefixRecord> admit(std::uint64_t namespace_id,
         std::uint64_t prefix_id, std::string_view cache_retention,
-        std::string_view cache_key, std::optional<std::uint64_t> start_seconds = std::nullopt);
+        std::optional<std::uint64_t> start_seconds = std::nullopt);
 
     /** @brief Materialize the immutable terminal row bank once before admission. */
     void bindTerminalRows(int vocab, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
@@ -221,6 +219,19 @@ public:
     bool restoreCheckpoint(RetentionEntryKey key, int tokens, int seat, std::string *refusal);
     /** @brief Give a new branch the resident boundaries it shares with its source. */
     bool adoptCheckpoints(RetentionEntryKey key, std::vector<PooledRecurrentCheckpoint> inherited);
+
+    /** @brief Publish this flow's tiers through passive observers (null = unobserved). */
+    void bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> ram,
+        std::shared_ptr<PrefixCacheTierTelemetry> disk);
+    /** @brief Publish retained bytes and entries after a serving-boundary mutation.
+     * A frame shared by several records counts once; frames only a running
+     * request holds are not retained prefixes and are not counted. */
+    void publishOccupancy();
+    /** @brief Retained bytes of one record's pages, terminal row and recurrent images. */
+    std::size_t residentBytes(const PooledPrefixRecord &record) const;
+    /** @brief Record one completed tier operation. */
+    void observeRam(PrefixTierEvent event, std::size_t bytes) const;
+    void observeDisk(PrefixTierEvent event, std::size_t bytes) const;
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
@@ -307,8 +318,7 @@ public:
     /** @brief Pure retention resolution — no mutation, no record. The
      * serving boundary validates on EVERY path (miss, disk hit, RAM stem hit)
      * before any seat/record/storage mutation. */
-    RetentionIntentResolution resolveIntent(std::string_view cache_retention,
-        std::string_view cache_key) const;
+    RetentionIntentResolution resolveIntent(std::string_view cache_retention) const;
     /** @brief Take one live holder of an admitted record (miss / restore /
      * RAM stem attach). @return False when no record exists. */
     bool takeHolder(std::uint64_t namespace_id, std::uint64_t prefix_id);
@@ -331,17 +341,17 @@ public:
      * @return The record whose content shares the LONGEST exact-token prefix
      * with the request (collision-resolved by byte compare; hashes only
      * accelerate record lookup), plus the shared row count capped by the
-     * record's content rows. Namespace partitions the index. A request with
+     * record's content rows. The namespace is the trust partition; a request's
+     * prompt_cache_key never enters it. A request with
      * a LONGER different suffix shares the common stem and prefills the rest
      * fresh; no partial-prefix alias ever shares beyond the common prefix.
      */
-    PooledPrefixRecord *findSharedStem(std::uint64_t namespace_id,
-        std::string_view cache_key, const std::vector<int32_t> &prompt,
+    PooledPrefixRecord *findSharedStem(std::uint64_t namespace_id, const std::vector<int32_t> &prompt,
         std::size_t &shared_rows);
     /** @brief Register the exact token ancestry of a live seat (canonical
      * live-stem index). */
     void registerLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        int slot, std::string_view cache_key, const std::vector<int32_t> &tokens);
+        int slot, const std::vector<int32_t> &tokens);
     /** @brief Retire a live-stem index entry (seat closed). */
     void unregisterLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
         int slot);
@@ -352,7 +362,7 @@ public:
      * at admission/demotion time). Records without tokens refuse shared
      * attaches (fail closed). */
     bool setRecordTokens(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        const std::vector<int32_t> &tokens, std::string_view cache_key);
+        const std::vector<int32_t> &tokens);
 
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
@@ -396,8 +406,16 @@ private:
      * so ownership transfer always re-locates before mutation. @return False
      * with the backing INTACT (never discarded) when any step fails. */
     bool storeRamBacking(std::uint64_t ns, std::uint64_t prefix);
-    /** @brief Free one image from the lowest-ranked idle record that uniquely holds one. */
-    bool reclaimCheckpointImage();
+    /**
+     * @brief Free one image from the lowest-ranked idle record that uniquely holds one.
+     *
+     * A disk tier takes the whole prefix, so nothing is lost. Otherwise
+     * prompt-end images go first: they serve only an exact repeat, which the
+     * page boundary before them also serves for less than one page of prefill.
+     * @param for_prompt_end The free image will hold a prompt end, which must
+     *        not displace a page boundary of another prefix.
+     */
+    bool reclaimCheckpointImage(bool for_prompt_end);
     /** @brief Would the distinct retained frames including this prompt fit? */
     bool backingFits(const PooledKVBlockForward &binding, int rows) const;
     /** @param replacement Equal-exact backing already present (strict identity). */
@@ -413,6 +431,7 @@ private:
     const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
     AlignedVector<float> terminal_rows_;
     std::size_t vocab_ = 0;
+    std::shared_ptr<PrefixCacheTierTelemetry> ram_telemetry_, disk_telemetry_;
     /** @brief Declared before records_: every image reference dies first. */
     std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
     std::vector<PooledLiveStem> live_stems_;

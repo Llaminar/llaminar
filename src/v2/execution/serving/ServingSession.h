@@ -105,12 +105,11 @@ namespace llaminar2
          */
         virtual bool pooledAdmit(int slot, std::uint64_t request_id,
                                  std::string_view retention,
-                                 std::string_view key,
                                  const std::vector<int32_t> &prompt,
                                  int &restored_tokens,
                                  PooledServingObservation &observation)
         {
-            (void)slot; (void)request_id; (void)retention; (void)key;
+            (void)slot; (void)request_id; (void)retention;
             (void)prompt;
             restored_tokens = 0;
             observation = PooledServingObservation{};

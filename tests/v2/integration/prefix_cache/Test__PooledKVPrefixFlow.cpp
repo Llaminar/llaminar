@@ -124,12 +124,12 @@ TEST(PooledKVPrefixFlow, AdmissionResolvesAndRefuses)
     FlowFixture fx;
     PooledKVPrefixFlow flow(*fx.instance, /*metadata_capacity=*/4,
         /*retention_capacity=*/8, /*trust=*/42);
-    auto rec = flow.admit(3, 99, "in_memory", "shared-key");
+    auto rec = flow.admit(3, 99, "in_memory");
     ASSERT_TRUE(rec.has_value());
     EXPECT_EQ(rec->live, true);
     EXPECT_EQ(flow.count(), 1u);
-    EXPECT_FALSE(flow.admit(3, 99, "in_memory", "k").has_value()); // Duplicate.
-    EXPECT_FALSE(flow.admit(3, 98, "48h", "k").has_value());       // Unsupported.
+    EXPECT_FALSE(flow.admit(3, 99, "in_memory").has_value()); // Duplicate.
+    EXPECT_FALSE(flow.admit(3, 98, "48h").has_value());       // Unsupported.
 }
 
 /** @test FULL ROUND TRIP: demoteTail stores the complete prefix (head+tail,
@@ -142,7 +142,7 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/4);
     {
         PooledKVPrefixFlow flow(*fx.instance, 4, 8, /*trust=*/42);
-        auto rec = flow.admit(3, 99, "24h", "key");
+        auto rec = flow.admit(3, 99, "24h");
         ASSERT_TRUE(rec.has_value());
         ASSERT_TRUE(flow.setLive(3, 99, false));
         auto &binding = fx.open(801);
@@ -197,7 +197,7 @@ TEST(PooledKVPrefixFlow, DiskOffRefusesArchiveOperationsWithoutMutation)
     ASSERT_EQ(fx.instance->diskStore(), nullptr);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/7);
-    ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
+    ASSERT_TRUE(flow.admit(3, 96, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 96, false));
     auto &binding = fx.open(830);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -230,7 +230,7 @@ TEST(PooledKVPrefixFlow, RestoreReadsOnlyRequiredSections)
     FlowFixture fx;
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/6);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
+    ASSERT_TRUE(flow.admit(3, 95, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 95, false));
     auto &binding = fx.open(820);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -270,7 +270,7 @@ TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
     FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
+    ASSERT_TRUE(flow.admit(3, 99, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto &binding = fx.open(803);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -329,7 +329,7 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
+    ASSERT_TRUE(flow.admit(3, 99, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto &binding = fx.open(803);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -383,7 +383,7 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
                    /*disk_cap=*/4 * FlowFixture::kSectionBytes);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, 42);
     auto a = publishArchive(fx, 12, 2);
-    ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
+    ASSERT_TRUE(flow.admit(3, 99, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto &ba = fx.open(810);
     ASSERT_TRUE(ba.importPrefix(std::array{a}, 0, 0));
@@ -401,7 +401,7 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     // B's demotion: 2 more extents overflow the 3-extent cap; the cascade
     // discards A (its receipt ordinal is older than B's recent store).
     auto b = publishArchive(fx, 12, 3);
-    ASSERT_TRUE(flow.admit(4, 100, "24h", "b").has_value());
+    ASSERT_TRUE(flow.admit(4, 100, "24h").has_value());
     ASSERT_TRUE(flow.setLive(4, 100, false));
     auto &bb = fx.open(813);
     ASSERT_TRUE(bb.importPrefix(std::array{b}, 0, 0));
@@ -410,7 +410,7 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     // receipt (the refreshed no-copy hit), keeping the newest prefix (B)
     // while the re-stored generation retires exactly.
     auto c = publishArchive(fx, 12, 4);
-    ASSERT_TRUE(flow.admit(5, 101, "24h", "c").has_value());
+    ASSERT_TRUE(flow.admit(5, 101, "24h").has_value());
     ASSERT_TRUE(flow.setLive(5, 101, false));
     auto &bc = fx.open(815);
     ASSERT_TRUE(bc.importPrefix(std::array{c}, 0, 0));
@@ -442,7 +442,7 @@ TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
     // B and C store first (2 extents each = the 4-extent cap), both idle.
     auto store = [&](std::uint64_t ns, std::uint64_t prefix, int seed) {
         auto source = publishArchive(fx, 16, seed);
-        ASSERT_TRUE(flow.admit(ns, prefix, "", "").has_value());
+        ASSERT_TRUE(flow.admit(ns, prefix, "").has_value());
         ASSERT_TRUE(flow.setLive(ns, prefix, false));
         auto &b = fx.open(static_cast<std::uint64_t>(900 + seed));
         ASSERT_TRUE(b.importPrefix(std::array{source}, 0, 0));
@@ -456,7 +456,7 @@ TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
     // cap, discard the lowest idle victim (B, index 0), and the swap moves
     // A into B's slot — record identity is re-located, not stale.
     auto sourceA = publishArchive(fx, 16, 3);
-    ASSERT_TRUE(flow.admit(2, 300, "", "").has_value());
+    ASSERT_TRUE(flow.admit(2, 300, "").has_value());
     ASSERT_TRUE(flow.setLive(2, 300, false));
     auto &ba = fx.open(903);
     ASSERT_TRUE(ba.importPrefix(std::array{sourceA}, 0, 0));
@@ -489,7 +489,7 @@ TEST(PooledKVPrefixFlow, MultiLayerDemoteMidPutRefusalLeavesNoPersistence)
     FlowFixture fx(/*frames=*/12, /*records=*/8,
                    /*disk_cap=*/3 * FlowFixture::kSectionBytes, /*layers=*/2);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
+    ASSERT_TRUE(flow.admit(3, 99, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     // Two layers share one root, but each has its own head/tail disk section.
     auto source0 = publishArchive(fx, 12, 2);
@@ -569,7 +569,7 @@ TEST(PooledKVPrefixFlow, WholePrefixDemotionRefusalLeavesEverything)
     FlowFixture fx;
     auto source = publishArchive(fx, 12, 5);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
+    ASSERT_TRUE(flow.admit(3, 95, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 95, false));
     auto &binding = fx.open(807);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -614,7 +614,7 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
     FlowFixture fx;
     auto source = publishArchive(fx, 12, 7);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
+    ASSERT_TRUE(flow.admit(3, 96, "24h").has_value());
     ASSERT_TRUE(flow.setLive(3, 96, false));
     auto &binding = fx.open(808);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
@@ -645,7 +645,7 @@ TEST(PooledKVPrefixFlow, GateNegatives)
 {
     FlowFixture fx;
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
-    ASSERT_TRUE(flow.admit(3, 98, "24h", "k").has_value());
+    ASSERT_TRUE(flow.admit(3, 98, "24h").has_value());
     auto &binding = fx.open(805);
     auto source = publishArchive(fx, 12, 3);
     ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));

@@ -3161,6 +3161,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     "--prefix-cache-ram-budget-mb and the remaining physical capacity");
             if (image_bytes) complete.add(PhysicalMemoryOwner::PrefixHostTier, image_bytes);
             packed->recurrent_checkpoint_images = images;
+            packed->retained_state_bytes = terminal_bytes + image_bytes;
             // Each stored record adds one extent per recurrent layer and boundary.
             if (images && packed->disk_route)
                 packed->disk_route->admitted_extent_membership += (static_cast<std::size_t>(cfg.batch_size) + 1) *

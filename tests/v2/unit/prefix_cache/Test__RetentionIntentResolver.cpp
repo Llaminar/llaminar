@@ -5,38 +5,22 @@
 #include "execution/prefix_cache/RetentionIntentResolver.h"
 
 #include <gtest/gtest.h>
+#include <utility>
 
 namespace llaminar2
 {
-/** @test The two standard fields resolve to the exact typed intent; absent
- * values select the code-owned default and keyless requests carry no
- * namespace. */
+/** @test Each supported value resolves to its exact typed intent; an absent
+ * value selects the code-owned default. */
 TEST(RetentionIntentResolver, StandardFieldsResolvePrecisely)
 {
     RetentionIntentResolver resolver;
-    auto r = resolver.resolve("in_memory", "my-key");
-    ASSERT_TRUE(r.ok()) << r.refusal;
-    EXPECT_EQ(r.intent->cls, RetentionClass::InMemory);
-    ASSERT_TRUE(r.namespace_id.has_value());
-    EXPECT_GT(*r.namespace_id, 0u);
-    // Same key -> same namespace (stable partition), different key -> different.
-    EXPECT_EQ(resolver.resolve("in_memory", "my-key").namespace_id, r.namespace_id);
-    EXPECT_NE(resolver.resolve("in_memory", "other-key").namespace_id, r.namespace_id);
-    // Absent retention -> default class; keyless -> no namespace.
-    r = resolver.resolve("", "");
-    ASSERT_TRUE(r.ok()) << r.refusal;
-    EXPECT_EQ(r.intent->cls, RetentionClass::Default);
-    EXPECT_FALSE(r.namespace_id.has_value());
-    // Retention without a key is accepted (keyless namespace, P0 §5).
-    r = resolver.resolve("24h", "");
-    ASSERT_TRUE(r.ok()) << r.refusal;
-    EXPECT_EQ(r.intent->cls, RetentionClass::TieredDay);
-    EXPECT_FALSE(r.namespace_id.has_value());
-    // Key without retention is accepted (default class).
-    r = resolver.resolve("", "k");
-    ASSERT_TRUE(r.ok()) << r.refusal;
-    EXPECT_EQ(r.intent->cls, RetentionClass::Default);
-    EXPECT_TRUE(r.namespace_id.has_value());
+    for (const auto &[value, expected] : {std::pair{"in_memory", RetentionClass::InMemory},
+             std::pair{"24h", RetentionClass::TieredDay}, std::pair{"", RetentionClass::Default}})
+    {
+        const auto resolved = resolver.resolve(value);
+        ASSERT_TRUE(resolved.ok()) << resolved.refusal;
+        EXPECT_EQ(resolved.intent->cls, expected) << value;
+    }
 }
 
 /** @test A recognized field with an unsupported value refuses precisely —
@@ -44,11 +28,11 @@ TEST(RetentionIntentResolver, StandardFieldsResolvePrecisely)
 TEST(RetentionIntentResolver, UnsupportedValueRefuses)
 {
     RetentionIntentResolver resolver;
-    auto r = resolver.resolve("48h", "k");
+    auto r = resolver.resolve("48h");
     EXPECT_FALSE(r.ok());
     EXPECT_FALSE(r.refusal.empty());
     EXPECT_NE(r.refusal.find("accepted values"), std::string::npos);
-    EXPECT_FALSE(resolver.resolve("forever", "k").ok());
+    EXPECT_FALSE(resolver.resolve("forever").ok());
 }
 
 /** @test The server does not cap the retention a client may ask for: every
@@ -56,8 +40,8 @@ TEST(RetentionIntentResolver, UnsupportedValueRefuses)
 TEST(RetentionIntentResolver, EverySupportedValueResolvesWithoutServerCap)
 {
     RetentionIntentResolver resolver;
-    EXPECT_TRUE(resolver.resolve("24h", "k").ok());
-    EXPECT_TRUE(resolver.resolve("in_memory", "k").ok());
-    EXPECT_TRUE(resolver.resolve("", "k").ok());
+    EXPECT_TRUE(resolver.resolve("24h").ok());
+    EXPECT_TRUE(resolver.resolve("in_memory").ok());
+    EXPECT_TRUE(resolver.resolve("").ok());
 }
 } // namespace llaminar2

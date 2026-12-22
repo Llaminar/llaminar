@@ -11,8 +11,10 @@
  * The typed identity policy is the WIRING's single authority (byte identity
  * only — trust isolation is the outer HTTP layer's job, exactly as the
  * RetentionIntentResolver documents):
- *   namespace_id = hash(provider prompt_cache_key) when present, else 0
- *                  (the unkeyed domain);
+ *   namespace_id = the trust partition. The server authenticates no caller,
+ *                  so every request shares partition 0. A client's
+ *                  prompt_cache_key is an accounting label and never
+ *                  separates or joins prefixes (design 7.3);
  *   prefix_id    = hash(prompt token bytes) — the content identity; a later
  *                  request with the same prompt bytes restores the stored
  *                  prefix. A divergent prompt inherits only matching rows and
@@ -113,7 +115,7 @@ public:
      * file header for the identity policy. @p restored_tokens is the restored
      * prefix row count on a hit, 0 on a miss. */
     bool admitSlot(int slot, std::uint64_t request_id,
-        std::string_view retention, std::string_view key,
+        std::string_view retention,
         const std::vector<int32_t> &prompt, int &restored_tokens,
         std::string &error, PooledServingObservation *observation = nullptr);
 

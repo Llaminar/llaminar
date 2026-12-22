@@ -2328,6 +2328,16 @@ namespace llaminar2
 
     PrefixCacheTelemetrySources OrchestrationRunner::prefixCacheTelemetrySources() const
     {
+        if (pooled_prefix_telemetry_)
+        {
+            const auto &route = admitted_packed_serving_kv_->disk_route;
+            return {{.participant = runner_ ? runner_->primaryDeviceId().toString() : DeviceId::cpu().toString(),
+                .ram_enabled = true, .disk_enabled = route.has_value(),
+                .ram_capacity_bytes = pooled_ram_telemetry_->snapshot().capacity_bytes,
+                .disk_capacity_bytes = route ? route->quota_bytes : 0,
+                .disk_namespace = route ? route->directory : std::string{},
+                .publisher = pooled_prefix_telemetry_}};
+        }
         return runner_ ? runner_->prefixCacheTelemetrySources() : PrefixCacheTelemetrySources{};
     }
 
@@ -2485,7 +2495,7 @@ namespace llaminar2
             }
             bool pooledConfigured() const override { return pooled_ != nullptr; }
             bool pooledAdmit(int slot, std::uint64_t request_id,
-                             std::string_view retention, std::string_view key,
+                             std::string_view retention,
                              const std::vector<int32_t> &prompt,
                              int &restored_tokens,
                              PooledServingObservation &observation) override
@@ -2493,7 +2503,7 @@ namespace llaminar2
                 pooled_error_.clear();
                 if (!pooled_)
                     return false;
-                return pooled_->admitSlot(slot, request_id, retention, key,
+                return pooled_->admitSlot(slot, request_id, retention,
                     prompt, restored_tokens, pooled_error_, &observation);
             }
             std::size_t pooledPrefillChunk(int slot, std::size_t consumed, std::size_t chunk) const override
@@ -2680,6 +2690,7 @@ namespace llaminar2
             if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
                 slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);
+            if (prefix.enabled) slots->flow().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
                 error = runner_->servingRowError();

@@ -190,7 +190,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     std::string error;
     int restored = -1;
     // MISS.
-    ASSERT_TRUE(owner.admitSlot(0, 801, "24h", "k", prompt, restored, error))
+    ASSERT_TRUE(owner.admitSlot(0, 801, "24h", prompt, restored, error))
         << error;
     EXPECT_EQ(restored, 0);
     EXPECT_TRUE(owner.bindingFor(0) != nullptr);
@@ -208,7 +208,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     // the exact boundary from the backing (P-1 restored; the session
     // re-computes the last prompt row — no duplicated token, Fable §I).
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 802, "24h", "k", prompt, restored, error, &seen))
+    ASSERT_TRUE(owner.admitSlot(1, 802, "24h", prompt, restored, error, &seen))
         << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
@@ -243,7 +243,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     std::string error;
     int restored = -1;
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(0, 401, "24h", "k", prompt, restored, error, &seen))
+    ASSERT_TRUE(owner.admitSlot(0, 401, "24h", prompt, restored, error, &seen))
         << error;
     EXPECT_TRUE(seen.lookup_enabled);
     EXPECT_FALSE(seen.hit);
@@ -255,7 +255,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     // Concurrent identical prompt: attach from the LIVE prefix.
     restored = -1;
     seen = {};
-    ASSERT_TRUE(owner.admitSlot(1, 402, "24h", "k", prompt, restored, error, &seen))
+    ASSERT_TRUE(owner.admitSlot(1, 402, "24h", prompt, restored, error, &seen))
         << error;
     EXPECT_TRUE(seen.lookup_enabled);
     EXPECT_TRUE(seen.hit);
@@ -307,7 +307,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     PooledServingObservation third_seen;
     restored = -1;
     error.clear();
-    ASSERT_TRUE(owner.admitSlot(2, 403, "24h", "k", prompt, restored, error, &third_seen))
+    ASSERT_TRUE(owner.admitSlot(2, 403, "24h", prompt, restored, error, &third_seen))
         << error;
     EXPECT_TRUE(third_seen.hit);
     EXPECT_EQ(third_seen.source_tier, "ram");
@@ -350,10 +350,10 @@ TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 411, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 411, "24h", prompt, restored, error)) << error;
     auto *first = owner.bindingFor(0);
     ASSERT_TRUE(first->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
-    ASSERT_TRUE(owner.admitSlot(1, 412, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 412, "24h", prompt, restored, error)) << error;
     EXPECT_EQ(restored, 11);
     // Cancellation of the co-holder first: slot 0's live record stays intact
     // and a THIRD identical request still shares the live prefix (the record
@@ -362,7 +362,7 @@ TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
     restored = -1;
     error.clear();
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 413, "24h", "k", prompt, restored, error, &seen))
+    ASSERT_TRUE(owner.admitSlot(1, 413, "24h", prompt, restored, error, &seen))
         << error;
     EXPECT_EQ(restored, 11);
     EXPECT_TRUE(seen.hit);
@@ -394,7 +394,7 @@ TEST(PooledServingSlotOwner, InvalidRetentionWarmRequestLeavesEverythingUnchange
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 501, "in_memory", "k", prompt, restored, error))
+    ASSERT_TRUE(owner.admitSlot(0, 501, "in_memory", prompt, restored, error))
         << error;
     auto *first = owner.bindingFor(0);
     ASSERT_TRUE(first->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
@@ -405,7 +405,7 @@ TEST(PooledServingSlotOwner, InvalidRetentionWarmRequestLeavesEverythingUnchange
     // Unsupported value: no mutation.
     restored = -1;
     error.clear();
-    EXPECT_FALSE(owner.admitSlot(1, 503, "not-a-value", "k", prompt, restored, error));
+    EXPECT_FALSE(owner.admitSlot(1, 503, "not-a-value", prompt, restored, error));
     EXPECT_NE(error.find("unsupported"), std::string::npos) << error;
     EXPECT_TRUE(owner.bindingFor(1) == nullptr);
     EXPECT_EQ(owner.flow().count(), 1u);
@@ -425,7 +425,7 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     std::string error;
     int restored = -1;
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(0, 511, "", "", full, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 511, "", full, restored, error, &seen)) << error;
     auto *base = owner.bindingFor(0);
     ASSERT_TRUE(base->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
     const auto shared_frame = base->publication().snapshot.pageAt(0)->frameIdentity();
@@ -438,7 +438,7 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     restored = -1;
     error.clear();
     seen = {};
-    ASSERT_TRUE(owner.admitSlot(1, 512, "", "", stem, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 512, "", stem, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.restored_rows, 8);
     EXPECT_EQ(seen.source_tier, "ram");
@@ -461,7 +461,7 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     restored = -1;
     error.clear();
     seen = {};
-    ASSERT_TRUE(owner.admitSlot(2, 514, "", "", longer, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(2, 514, "", longer, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.restored_rows, 8); // shared full block (stem < P-1).
     EXPECT_EQ(seen.source_tier, "ram");
@@ -501,7 +501,7 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     std::string error;
     int restored = -1;
     const auto seed = [&](int token) {
-        ASSERT_TRUE(owner.admitSlot(0, token, "", "", std::vector<int32_t>(8, token),
+        ASSERT_TRUE(owner.admitSlot(0, token, "", std::vector<int32_t>(8, token),
             restored, error)) << error;
         ASSERT_EQ(restored, 0);
         ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
@@ -520,7 +520,7 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_TRUE(owner.flow().removeRecord(0, identity(first)));
     seed(3); // Reuses only the vacated row.
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(0, 4, "", "", second, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 4, "", second, restored, error, &seen)) << error;
     ASSERT_EQ(restored, 8);
     ASSERT_EQ(seen.terminal_logits.size(), 4u);
     EXPECT_EQ(seen.terminal_logits.front(), 2.f);
@@ -540,14 +540,14 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     for (int copies : {0, 2})
     {
         rec->head_extents.resize(1 + copies, terminal);
-        ASSERT_FALSE(owner.admitSlot(0, 5, "", "", second, restored, error, &seen));
+        ASSERT_FALSE(owner.admitSlot(0, 5, "", second, restored, error, &seen));
         EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
         EXPECT_EQ(owner.bindingFor(0), nullptr);
         EXPECT_EQ(quota.bytesAdmitted(), charge);
         EXPECT_FALSE(rec->terminal_ready);
     }
     rec->head_extents.resize(2);
-    ASSERT_TRUE(owner.admitSlot(0, 6, "", "", second, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 6, "", second, restored, error, &seen)) << error;
     ASSERT_EQ(restored, 8);
     EXPECT_EQ(seen.source_tier, "disk");
     ASSERT_EQ(seen.terminal_logits.size(), 4u);
@@ -575,7 +575,7 @@ TEST(PooledServingSlotOwner, AttachRenewsWallTimePriorityBeforeNextEviction)
         const std::vector<int32_t> first(8, 1);
         const auto prefix = hashPrefixBytes(first.data(), first.size() * sizeof(int32_t));
         const auto seed = [&](int token, std::string_view ttl) {
-            ASSERT_TRUE(owner.admitSlot(0, token, ttl, "", std::vector<int32_t>(8, token),
+            ASSERT_TRUE(owner.admitSlot(0, token, ttl, std::vector<int32_t>(8, token),
                 restored, error)) << error;
             ASSERT_EQ(restored, 0);
             ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
@@ -588,7 +588,7 @@ TEST(PooledServingSlotOwner, AttachRenewsWallTimePriorityBeforeNextEviction)
             ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
         seconds = 1800;
         PooledServingObservation seen;
-        ASSERT_TRUE(owner.admitSlot(0, 20, "", "", first, restored, error, &seen)) << error;
+        ASSERT_TRUE(owner.admitSlot(0, 20, "", first, restored, error, &seen)) << error;
         ASSERT_EQ(restored, 7);
         EXPECT_EQ(seen.source_tier, disk ? "disk" : "ram");
         owner.releaseSlot(0);
@@ -614,12 +614,12 @@ TEST(PooledServingSlotOwner, LongestMatchUsesItsOwnFramesAndKeepsBothBranches)
     const std::vector<int32_t> branch{1,2,3,4,5,6,7,8,20,21,22,23};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", parent, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", parent, restored, error)) << error;
     const auto original = publishArchive(*fx.instance, 12);
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{original}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
 
-    ASSERT_TRUE(owner.admitSlot(0, 2, "", "", branch, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 2, "", branch, restored, error)) << error;
     ASSERT_EQ(restored, 8);
     auto &seat = *owner.bindingFor(0);
     ASSERT_TRUE(seat.prepare(4));
@@ -632,7 +632,7 @@ TEST(PooledServingSlotOwner, LongestMatchUsesItsOwnFramesAndKeepsBothBranches)
         auto &view = owner.bindingFor(1)->publication().snapshot;
         EXPECT_EQ(view.view().key(8, 0)[0], static_cast<float>((8 * 16 + 1) % 13 - 6) * 0.5f);
     };
-    ASSERT_TRUE(owner.admitSlot(1, 3, "", "", parent, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 3, "", parent, restored, error)) << error;
     ASSERT_EQ(restored, 11);
     parent_hit();
     owner.releaseSlot(1);
@@ -640,11 +640,11 @@ TEST(PooledServingSlotOwner, LongestMatchUsesItsOwnFramesAndKeepsBothBranches)
     EXPECT_EQ(owner.flow().count(), 2u);
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 
-    ASSERT_TRUE(owner.admitSlot(1, 4, "", "", branch, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 4, "", branch, restored, error)) << error;
     ASSERT_EQ(restored, 11);
     EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.view().key(8, 0)[0], 97.0f);
     owner.releaseSlot(1);
-    ASSERT_TRUE(owner.admitSlot(1, 5, "", "", parent, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 5, "", parent, restored, error)) << error;
     ASSERT_EQ(restored, 11);
     parent_hit();
     owner.releaseSlot(1);
@@ -657,7 +657,7 @@ struct HybridSlotFixture
 {
     static constexpr int kSeats = 2;
     static constexpr int kVocab = 4;
-    SlotFixture fx{kSeats};
+    SlotFixture fx;
     HybridKVCacheConfig config;
     std::shared_ptr<PhysicalMemoryAuthority> live, host;
     std::unique_ptr<CPUServingRecurrentStateBank> bank;
@@ -675,7 +675,7 @@ struct HybridSlotFixture
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
     }
 
-    explicit HybridSlotFixture(std::size_t images)
+    explicit HybridSlotFixture(std::size_t images, bool disk = true) : fx(kSeats, disk)
     {
         config.layer_types = {"gdn", "full_attention", "gdn"};
         config.gdn_conv_kernel_size = 4;
@@ -741,7 +741,7 @@ struct HybridSlotFixture
     bool admit(int slot, std::uint64_t id, const std::vector<int32_t> &prompt)
     {
         seen = {};
-        return owner->admitSlot(slot, id, "", "", prompt, restored, error, &seen);
+        return owner->admitSlot(slot, id, "", prompt, restored, error, &seen);
     }
     /** @brief Finish the prompt in session-sized steps. @return The step widths. */
     std::vector<int> prefill(int slot, const std::vector<int32_t> &prompt, int tag, int until = 0)
@@ -777,6 +777,9 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
 {
     HybridSlotFixture h(6);
     auto &owner = *h.owner;
+    const auto ram = std::make_shared<PrefixCacheTierTelemetry>(1u << 20);
+    const auto disk = std::make_shared<PrefixCacheTierTelemetry>(1u << 20);
+    owner.flow().bindTelemetry(ram, disk);
     const auto *images = owner.flow().recurrent();
     const auto prompt = h.prompt(20, 20, 0);
     ASSERT_TRUE(h.admit(0, 1, prompt)) << h.error;
@@ -801,6 +804,12 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     const auto at16 = h.expected(16, 1), at20 = h.expected(20, 1);
     ASSERT_NE(at16, at20);
     EXPECT_EQ(images->available(), 4u);
+    // Three full or clipped pages of one 1x8 FP32 layer, one row, two images.
+    const std::size_t image_bytes = h.bank->seatFloats() * sizeof(float);
+    const std::size_t retained = 3 * 8 * 2 * 8 * sizeof(float) + h.kVocab * sizeof(float) + 2 * image_bytes;
+    EXPECT_EQ(ram->snapshot().used_bytes, retained);
+    EXPECT_EQ(ram->snapshot().entries, 1u);
+    EXPECT_EQ(disk->snapshot().used_bytes, 0u);
 
     const auto check = [&](const std::vector<int32_t> &request, int rows, const std::vector<std::byte> &state,
                            std::string_view tier) {
@@ -825,6 +834,14 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     ASSERT_EQ(quota.count(), 6u);
     EXPECT_EQ(quota.bytesAdmitted(), owner.flow().diskOwnedBytes());
     EXPECT_EQ(images->available(), images->capacity());
+    const auto bytes_of = [](const auto &tier, PrefixTierEvent event) {
+        return tier->snapshot().activity.bytes[static_cast<std::size_t>(event)]; };
+    owner.flow().publishOccupancy();
+    EXPECT_EQ(ram->snapshot().used_bytes, 0u);
+    EXPECT_EQ(bytes_of(ram, PrefixTierEvent::Demotion), retained);
+    EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Write), quota.bytesAdmitted());
+    EXPECT_EQ(disk->snapshot().used_bytes, quota.bytesAdmitted());
+    EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Read), 0u);
     const auto id = hashPrefixBytes(prompt.data(), prompt.size() * sizeof(int32_t));
     auto *record = owner.flow().mutableRecord(0, id);
     ASSERT_NE(record, nullptr);
@@ -845,6 +862,8 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     check(h.prompt(19, 30, 6), 16, at16, "disk");
     check(prompt, 20, at20, "disk");
     EXPECT_EQ(quota.count(), 6u) << "a hit only reads its durable copy";
+    EXPECT_GT(bytes_of(disk, PrefixTierEvent::Read), 0u);
+    EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Eviction), 0u);
 }
 
 /** @test Checkpoint images are optional cache content. Without a free one a
@@ -888,6 +907,32 @@ TEST(PooledServingSlotOwner, HybridImagePressureOnlyShortensReuse)
     owner.releaseSlot(0);
 }
 
+/** @test Without a disk tier, pressure drops prompt-end images before the page
+ * boundaries that a next turn needs. */
+TEST(PooledServingSlotOwner, HybridPressureKeepsTheBoundaryTheNextTurnNeeds)
+{
+    HybridSlotFixture h(3, /*disk=*/false);
+    auto &owner = *h.owner;
+    const auto first = h.prompt(20, 20, 0), second = h.prompt(0, 20, 8);
+    int tag = 0;
+    for (const auto &prompt : {first, second})
+    {
+        ASSERT_TRUE(h.admit(0, 10 + ++tag, prompt)) << h.error;
+        (void)h.prefill(0, prompt, tag);
+        ASSERT_TRUE(owner.demoteSlot(0, h.error)) << h.error;
+        ASSERT_TRUE(h.bank->resetSeat(0));
+    }
+    // The second prompt's end took the first prompt's end, not its boundary.
+    ASSERT_TRUE(h.admit(0, 21, first)) << h.error;
+    EXPECT_EQ(h.restored, 16);
+    EXPECT_EQ(h.stateBytes(0), h.expected(16, 1));
+    owner.releaseSlot(0);
+    ASSERT_TRUE(h.admit(0, 22, second)) << h.error;
+    EXPECT_EQ(h.restored, 20);
+    owner.releaseSlot(0);
+    EXPECT_EQ(owner.flow().recurrent()->available(), 0u);
+}
+
 /** @test Boundary policy: page-aligned tail, sparse frontiers, prompt end. */
 TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChunk)
 {
@@ -915,10 +960,10 @@ TEST(PooledServingSlotOwner, SingleSeatRetainsCompletedBranchAfterReplacingSourc
     const std::vector<int32_t> branch{1,2,3,10,11,12,13,14};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", seed, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", seed, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 8)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_TRUE(owner.admitSlot(0, 2, "", "", branch, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 2, "", branch, restored, error)) << error;
     ASSERT_EQ(restored, 3);
     auto &seat = *owner.bindingFor(0);
     ASSERT_TRUE(seat.prepare(5));
@@ -928,7 +973,7 @@ TEST(PooledServingSlotOwner, SingleSeatRetainsCompletedBranchAfterReplacingSourc
     ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &view) { return view.rows() == 8; }));
     seat.commit();
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_TRUE(owner.admitSlot(0, 3, "", "", branch, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 3, "", branch, restored, error)) << error;
     ASSERT_EQ(restored, 7);
     EXPECT_EQ(owner.bindingFor(0)->publication().snapshot.view().key(6, 0)[0], 42.0f);
     owner.releaseSlot(0);
@@ -960,7 +1005,7 @@ TEST(PooledServingSlotOwner, CascadeRelocationPreservesArchivingRecordCustody)
     int restored = -1;
     for (int i = 0; i < 10; ++i)
     {
-        ASSERT_TRUE(owner.admitSlot(0, 600 + i, "", "", prompts[static_cast<std::size_t>(i)],
+        ASSERT_TRUE(owner.admitSlot(0, 600 + i, "", prompts[static_cast<std::size_t>(i)],
             restored, error)) << error;
         ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
             std::array{publishArchive(*fx.instance, 8, i + 40)}, 0, 0));
@@ -1008,7 +1053,7 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
     const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 521, "", "", prompt_a, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 521, "", prompt_a, restored, error)) << error;
     auto *a = owner.bindingFor(0);
     ASSERT_TRUE(a->importPrefix(std::array{publishArchive(*fx.instance, 12, 21)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
@@ -1016,7 +1061,7 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
         << "headroom: no write at the first retirement";
     // An identical reuse while the backing is resident: RAM hit, no write.
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 522, "", "", prompt_a, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 522, "", prompt_a, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
@@ -1030,14 +1075,14 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     // PRESSURE: a NEW distinct prefix must retain a backing, but the cap is
     // one — the OLDEST backing is written to disk exactly once (eviction).
-    ASSERT_TRUE(owner.admitSlot(0, 523, "", "", prompt_b, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 523, "", prompt_b, restored, error)) << error;
     auto *b = owner.bindingFor(0);
     ASSERT_TRUE(b->importPrefix(std::array{publishArchive(*fx.instance, 12, 22)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     const auto after_pressure = fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_GT(after_pressure, 0u) << "the evicted backing must reach disk exactly once";
     // The evicted prefix is now a disk HIT (restored from extents, "disk").
-    ASSERT_TRUE(owner.admitSlot(1, 524, "", "", prompt_a, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 524, "", prompt_a, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "disk");
     EXPECT_EQ(restored, 11);
@@ -1100,21 +1145,21 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
     const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 531, "", "", prompt_a, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 531, "", prompt_a, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 31)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_ram_retains"), 1.0);
     // Resident reuse: RAM hit on another seat.
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 532, "", "", prompt_a, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 532, "", prompt_a, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
     EXPECT_EQ(restored, 11);
     owner.releaseSlot(1);
     // PRESSURE: B needs two frames and A's two frames fill the cap, so A's
     // idle backing is released (not written anywhere) and B is retained.
-    ASSERT_TRUE(owner.admitSlot(0, 533, "", "", prompt_b, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 533, "", prompt_b, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 32)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
@@ -1122,12 +1167,12 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
     EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_ram_evictions"), 0.0)
         << "disk-off pressure never writes a backing";
     // A was released: a fresh MISS (never a disk hit, never a zombie).
-    ASSERT_TRUE(owner.admitSlot(1, 534, "", "", prompt_a, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 534, "", prompt_a, restored, error, &seen)) << error;
     EXPECT_FALSE(seen.hit);
     EXPECT_EQ(restored, 0);
     owner.releaseSlot(1);
     // B is still resident: RAM hit.
-    ASSERT_TRUE(owner.admitSlot(1, 535, "", "", prompt_b, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 535, "", prompt_b, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
     owner.releaseSlot(1);
@@ -1147,7 +1192,7 @@ TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 541, "", "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 541, "", prompt, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 41)}, 0, 0));
     EXPECT_FALSE(owner.demoteSlot(0, error));
@@ -1157,7 +1202,7 @@ TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
     owner.releaseSlot(0);
     EXPECT_EQ(owner.bindingFor(0), nullptr);
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 542, "", "", prompt, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 542, "", prompt, restored, error, &seen)) << error;
     EXPECT_FALSE(seen.hit);
     EXPECT_EQ(restored, 0);
 }
@@ -1185,7 +1230,7 @@ void expectIdlePrefixesYieldToARunningStep(bool disk)
     // Seat 1 is a running request; reclaim must never touch it.
     std::vector<int32_t> running(12);
     for (int i = 0; i < 12; ++i) running[i] = 5000 + i;
-    ASSERT_TRUE(owner.admitSlot(1, 7000, "", "", running, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 7000, "", running, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 70)}, 0, 0));
     // Each retired prompt keeps its whole blocks as idle retained backing:
@@ -1200,7 +1245,7 @@ void expectIdlePrefixesYieldToARunningStep(bool disk)
         std::vector<int32_t> prompt(static_cast<std::size_t>(rows));
         for (int i = 0; i < rows; ++i) prompt[i] = 1000 * (retained + 1) + i;
         prompts.push_back(prompt);
-        ASSERT_TRUE(owner.admitSlot(0, 8000 + retained, "24h", "", prompt, restored, error)) << error;
+        ASSERT_TRUE(owner.admitSlot(0, 8000 + retained, "24h", prompt, restored, error)) << error;
         ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
             std::array{publishArchive(*fx.instance, rows, 80 + retained)}, 0, 0));
         ASSERT_TRUE(owner.demoteSlot(0, error)) << error << " at prefix " << retained
@@ -1216,7 +1261,7 @@ void expectIdlePrefixesYieldToARunningStep(bool disk)
     // A new 16-row prefill needs two fresh frames the pool does not have.
     std::vector<int32_t> fresh(16);
     for (int i = 0; i < 16; ++i) fresh[i] = 90000 + i;
-    ASSERT_TRUE(owner.admitSlot(0, 9000, "", "", fresh, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 9000, "", fresh, restored, error)) << error;
     auto *seat = owner.bindingFor(0);
     ASSERT_EQ(seat->freshFramesFor(16), 2u);
     EXPECT_FALSE(seat->prepare(16)) << "without reclaim the step meets pressure";
@@ -1248,7 +1293,7 @@ void expectIdlePrefixesYieldToARunningStep(bool disk)
     const auto &oldest = prompts.front();
     const auto &newest = prompts.back();
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(0, 9100, "", "", oldest, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 9100, "", oldest, restored, error, &seen)) << error;
     if (disk)
     {
         EXPECT_TRUE(seen.hit);
@@ -1257,7 +1302,7 @@ void expectIdlePrefixesYieldToARunningStep(bool disk)
     else
         EXPECT_FALSE(seen.hit);
     owner.releaseSlot(0);
-    ASSERT_TRUE(owner.admitSlot(0, 9101, "", "", newest, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 9101, "", newest, restored, error, &seen)) << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
     owner.releaseSlot(0);
@@ -1289,7 +1334,7 @@ TEST(PooledServingSlotOwner, ReclaimRefusesWhenOnlyRunningSeatsHoldFrames)
     int restored = -1;
     std::vector<int32_t> running(12);
     for (int i = 0; i < 12; ++i) running[i] = 6000 + i;
-    ASSERT_TRUE(owner.admitSlot(1, 7100, "", "", running, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 7100, "", running, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 71)}, 0, 0));
     // Outside commitments hold every remaining frame: nothing idle to give.
@@ -1306,7 +1351,7 @@ TEST(PooledServingSlotOwner, ReclaimRefusesWhenOnlyRunningSeatsHoldFrames)
     }
     std::vector<int32_t> fresh(16);
     for (int i = 0; i < 16; ++i) fresh[i] = 91000 + i;
-    ASSERT_TRUE(owner.admitSlot(0, 9200, "", "", fresh, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 9200, "", fresh, restored, error)) << error;
     EXPECT_FALSE(owner.reclaimForStep({0}, {std::vector<int>(16, 1)}, error));
     EXPECT_NE(error.find("out of frames"), std::string::npos) << error;
     EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_shortfalls"), 1.0);
@@ -1316,26 +1361,25 @@ TEST(PooledServingSlotOwner, ReclaimRefusesWhenOnlyRunningSeatsHoldFrames)
     owner.releaseSlot(1);
 }
 
-/** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is
- * a DIFFERENT namespace (no cross-key hit); the same key with a DIFFERENT
- * prompt is a different prefix (miss). */
-TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
+/** @test Identity is the token content alone: the same prompt is one prefix
+ * for every request, and a different prompt is a different one. */
+TEST(PooledServingSlotOwner, IdentityPolicyIsExactTokenContent)
 {
     SlotFixture fx(3);
     PooledServingSlotOwner owner(*fx.instance, /*slots=*/3, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 811, "24h", "tenant-a", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 811, "24h", prompt, restored, error)) << error;
     auto source = publishArchive(*fx.instance, 12);
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    // Same prompt, different key -> different namespace -> MISS.
-    ASSERT_TRUE(owner.admitSlot(1, 812, "24h", "tenant-b", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 0);
-    // Same key, different prompt -> different prefix -> MISS.
+    // The same prompt from any request is one prefix, up to the row to compute.
+    ASSERT_TRUE(owner.admitSlot(1, 812, "24h", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 7);
+    // A different prompt is a different prefix -> MISS.
     const std::vector<int32_t> other{2, 4, 6, 8, 10, 12, 14, 16};
-    ASSERT_TRUE(owner.admitSlot(2, 813, "24h", "tenant-a", other, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(2, 813, "24h", other, restored, error)) << error;
     EXPECT_EQ(restored, 0);
 }
 
@@ -1351,7 +1395,7 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 821, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 821, "24h", prompt, restored, error)) << error;
     auto source = publishArchive(*fx.instance, 8); // Exactly one full page.
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
@@ -1360,7 +1404,7 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
     // FOLLOW-UP: the same prefix on a fresh slot HITs from the backing.
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(1, 822, "24h", "k", prompt, restored, error, &seen))
+    ASSERT_TRUE(owner.admitSlot(1, 822, "24h", prompt, restored, error, &seen))
         << error;
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "ram");
@@ -1385,7 +1429,7 @@ TEST(PooledServingSlotOwner, LongestRetentionAdmitsWithoutServerCap)
     const std::vector<int32_t> prompt{1, 3, 5, 7};
     std::string error;
     int restored = -1;
-    EXPECT_TRUE(owner.admitSlot(0, 831, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_TRUE(owner.admitSlot(0, 831, "24h", prompt, restored, error)) << error;
     EXPECT_TRUE(owner.bindingFor(0) != nullptr);
     owner.releaseSlot(0);
 }
@@ -1440,7 +1484,7 @@ public:
         return true;
     }
     bool pooledConfigured() const override { return pooled_mode; }
-    bool pooledAdmit(int slot, std::uint64_t, std::string_view, std::string_view,
+    bool pooledAdmit(int slot, std::uint64_t, std::string_view,
                      const std::vector<int32_t> &, int &restored,
                      PooledServingObservation &observation) override
     {
@@ -1638,7 +1682,7 @@ TEST(PooledServingSlotOwner, PlanStepHoldsRowsToKeepACompletionOrder)
         ASSERT_EQ(owner.admissionVerdict(128, error), PooledAdmission::Admit) << error;
         PooledServingObservation observed;
         observed.lookup_enabled = true; // admission must reset the previous observation
-        ASSERT_TRUE(owner.admitSlot(slot, 70 + slot, "", "", prompt, restored, error, &observed)) << error;
+        ASSERT_TRUE(owner.admitSlot(slot, 70 + slot, "", prompt, restored, error, &observed)) << error;
         EXPECT_FALSE(observed.lookup_enabled);
         owner.setPeakRows(slot, 128);
     }
@@ -1692,7 +1736,7 @@ TEST(PooledServingSlotOwner, AdmissionVerdictRefusesNeverFitAndWaitsForRelease)
     ASSERT_TRUE(outside.has_value());
     std::vector<int32_t> prompt(16, 7);
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 90, "", "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 90, "", prompt, restored, error)) << error;
     owner.setPeakRows(0, 48);
     runPooledStep(*owner.bindingFor(0), 16);
     // Running: growth 4, release 2; free 8. A request needing 13 pages can
@@ -1751,7 +1795,7 @@ public:
         return true;
     }
     bool pooledConfigured() const override { return true; }
-    bool pooledAdmit(int slot, std::uint64_t id, std::string_view, std::string_view,
+    bool pooledAdmit(int slot, std::uint64_t id, std::string_view,
                      const std::vector<int32_t> &, int &restored,
                      PooledServingObservation &observation) override
     {
@@ -1883,10 +1927,10 @@ TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 301, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 301, "24h", prompt, restored, error)) << error;
     EXPECT_EQ(restored, 0);
     // Same prompt + key while slot 0 is LIVE (no store yet): refuse.
-    EXPECT_FALSE(owner.admitSlot(1, 302, "24h", "k", prompt, restored, error));
+    EXPECT_FALSE(owner.admitSlot(1, 302, "24h", prompt, restored, error));
     EXPECT_NE(error.find("in active use"), std::string::npos) << error;
     EXPECT_TRUE(owner.bindingFor(0) != nullptr); // The live request is intact.
     EXPECT_TRUE(owner.bindingFor(1) == nullptr);
@@ -1895,7 +1939,7 @@ TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
     owner.releaseSlot(0);
     restored = -1;
     error.clear();
-    ASSERT_TRUE(owner.admitSlot(1, 303, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 303, "24h", prompt, restored, error)) << error;
     EXPECT_EQ(restored, 0);
 }
 
@@ -1914,7 +1958,7 @@ TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
     {
         std::vector<int32_t> prompt(8);
         for (int j = 0; j < 8; ++j) prompt[j] = i * 8 + j + 1;
-        ASSERT_TRUE(owner.admitSlot(0, 500 + i, "", "", prompt, restored, error))
+        ASSERT_TRUE(owner.admitSlot(0, 500 + i, "", prompt, restored, error))
             << "distinct prompt " << i << " must admit past the metadata cap: " << error;
         ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 8, i + 10)}, 0, 0));
         ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
@@ -1973,21 +2017,21 @@ TEST(PooledServingSlotOwner, SingleTokenLivePromptSharesRecordButNotTerminalRow)
     std::string error;
     int restored = -1;
     const std::vector<int32_t> prompt{1};
-    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", prompt, restored, error)) << error;
     auto &first = *owner.bindingFor(0);
     ASSERT_TRUE(first.prepare(1));
     std::array<float, 8> kv{};
     first.writeLayer({0}, kv, kv);
     ASSERT_TRUE(first.consumeLayer({0}, [](const auto &view) { return view.rows() == 1; }));
     first.commit();
-    ASSERT_TRUE(owner.admitSlot(1, 2, "", "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 2, "", prompt, restored, error)) << error;
     EXPECT_EQ(restored, 0);
     EXPECT_EQ(owner.bindingFor(1)->position(), 0);
     owner.releaseSlot(1);
     EXPECT_EQ(owner.flow().count(), 1u);
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     PooledServingObservation obs;
-    ASSERT_TRUE(owner.admitSlot(1, 3, "", "", prompt, restored, error, &obs)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 3, "", prompt, restored, error, &obs)) << error;
     EXPECT_TRUE(obs.hit);
     EXPECT_EQ(obs.source_tier, "ram");
     EXPECT_EQ(restored, 0);
@@ -2003,7 +2047,7 @@ TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
     const std::vector<int32_t> prompt{37};
     int restored = -1;
     std::string error;
-    ASSERT_TRUE(owner.admitSlot(0, 61, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 61, "24h", prompt, restored, error)) << error;
     auto &original = *owner.bindingFor(0);
     ASSERT_TRUE(original.prepare(1));
     std::array<float, 8> source_kv{};
@@ -2015,7 +2059,7 @@ TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     ASSERT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     const std::vector<int32_t> other{38};
-    ASSERT_TRUE(owner.admitSlot(0, 607, "24h", "k", other, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 607, "24h", other, restored, error)) << error;
     auto &other_binding = *owner.bindingFor(0);
     ASSERT_TRUE(other_binding.prepare(1));
     other_binding.writeLayer({0}, source_kv, source_kv);
@@ -2033,7 +2077,7 @@ TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
     // counted as free for the one-token hit, which needs no bank at all.
     ASSERT_GE(occupied.size(), fx.instance->table().bankCount() - 1);
     PooledServingObservation seen;
-    ASSERT_TRUE(owner.admitSlot(0, 62, "24h", "k", prompt, restored, error, &seen)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 62, "24h", prompt, restored, error, &seen)) << error;
     ASSERT_NE(owner.bindingFor(0), nullptr);
     EXPECT_EQ(restored, 0);
     EXPECT_TRUE(seen.hit);
@@ -2076,7 +2120,7 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
     // (1) record A: miss, publish 12 rows through a slot binding, demote
     // tail-first (deficit 1 of 2 pages -> head 8 stored + tail 4 stored).
     {
-        auto rec = flow->admit(1, 100, "24h", "kA");
+        auto rec = flow->admit(1, 100, "24h");
         ASSERT_TRUE(rec.has_value());
         auto &binding = fx.instance->forwardSeat(0);
         binding.open(901);
@@ -2114,7 +2158,7 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
     // protected while live; overflow must never touch it; after idle it is
     // discarded exactly once and the new extent admits.
     {
-        auto recC = flow->admit(3, 300, "", ""); // absent -> Default class
+        auto recC = flow->admit(3, 300, ""); // absent -> Default class
         ASSERT_TRUE(recC.has_value());
         auto &bindingC = fx.instance->forwardSeat(2);
         bindingC.open(904);
@@ -2149,7 +2193,7 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     PooledKVPrefixFlow flow(*fx.instance, 8, 16, 42);
     auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
                            std::uint64_t request_id, int seed) {
-        auto rec = flow.admit(ns, prefix, "", "");
+        auto rec = flow.admit(ns, prefix, "");
         EXPECT_TRUE(rec.has_value());
         auto &binding = fx.instance->forwardSeat(0);
         binding.open(request_id);
@@ -2181,7 +2225,7 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     // the SAME prefix re-admits FRESH on the next request.
     EXPECT_TRUE(flow.record(1, 100) == nullptr)
         << "the discarded victim's record must be removed, not a zombie";
-    auto readmit = flow.admit(1, 100, "", "");
+    auto readmit = flow.admit(1, 100, "");
     ASSERT_TRUE(readmit.has_value())
         << "the victim prefix must re-admit fresh after the discard";
     EXPECT_EQ(flow.count(), 3u); // 200 (live), 300 + the re-admitted 100
@@ -2203,12 +2247,12 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 701, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 701, "", p1, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 8, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     // Pressure: p2's demotion evicts p1's backing to disk (one extent).
-    ASSERT_TRUE(owner.admitSlot(1, 702, "", "", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 702, "", p2, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
         std::array{publishArchive(*fx.instance, 8, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
@@ -2241,7 +2285,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
     owner.releaseSlot(0);
     restored = -1;
     error.clear();
-    EXPECT_FALSE(owner.admitSlot(0, 703, "", "", p1, restored, error));
+    EXPECT_FALSE(owner.admitSlot(0, 703, "", p1, restored, error));
     EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
     EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
     // Heal: remove the substituted directory (retry = ENOENT healing), then
@@ -2249,7 +2293,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
     ASSERT_TRUE(std::filesystem::remove_all(victim_path, ec) > 0);
     restored = -1;
     error.clear();
-    ASSERT_TRUE(owner.admitSlot(0, 704, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 704, "", p1, restored, error)) << error;
     // The healed record was content-less with owned pending quota: the retry
     // released it and the prefix re-admits FRESH (never a zombie).
     EXPECT_EQ(restored, 0);
@@ -2268,11 +2312,11 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 711, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 711, "", p1, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 8, 11)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_TRUE(owner.admitSlot(1, 712, "", "", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 712, "", p2, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
         std::array{publishArchive(*fx.instance, 8, 12)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
@@ -2301,7 +2345,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     // Still unhealed: REFUSE precisely (never remove, never serve).
     restored = -1;
     error.clear();
-    EXPECT_FALSE(owner.admitSlot(0, 713, "", "", p1, restored, error));
+    EXPECT_FALSE(owner.admitSlot(0, 713, "", p1, restored, error));
     EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
     EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_holding)
@@ -2310,7 +2354,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     ASSERT_TRUE(std::filesystem::remove_all(victim_path, ec) > 0);
     restored = -1;
     error.clear();
-    ASSERT_TRUE(owner.admitSlot(0, 714, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 714, "", p1, restored, error)) << error;
     EXPECT_EQ(restored, 0); // Content-less quarantine healed -> fresh miss.
     EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
     EXPECT_TRUE(owner.flow().record(0, pfx1)->pending_retire.empty());
@@ -2329,9 +2373,6 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
     const std::vector<int32_t> p3{3, 5, 7, 9, 11, 13, 15, 17};
-    const auto nsA = hashPrefixBytes("ka", 2);
-    const auto nsB = hashPrefixBytes("kb", 2);
-    const auto nsC = hashPrefixBytes("kc", 2);
     const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
     const auto pfx2 = hashPrefixBytes(p2.data(), p2.size() * sizeof(int32_t));
     const auto pfx3 = hashPrefixBytes(p3.data(), p3.size() * sizeof(int32_t));
@@ -2339,24 +2380,24 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     int restored = -1;
     // Two retired prefixes: the first backing stays RAM (cap 1 frame); the
     // second demotion exceeds the backing deficit, so p1 reaches disk once.
-    ASSERT_TRUE(owner.admitSlot(0, 941, "24h", "ka", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 941, "24h", p1, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_TRUE(owner.admitSlot(1, 942, "24h", "kb", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 942, "24h", p2, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 1u * 8192u);
     // Protect BOTH stored records (live): the third demotion has NO cascade
     // victim -> precise refusal, its record stays content-less.
-    ASSERT_TRUE(owner.flow().setLive(nsA, pfx1, true));
-    ASSERT_TRUE(owner.flow().setLive(nsB, pfx2, true));
+    ASSERT_TRUE(owner.flow().setLive(0, pfx1, true));
+    ASSERT_TRUE(owner.flow().setLive(0, pfx2, true));
     const auto count_before = owner.flow().count();
-    ASSERT_TRUE(owner.admitSlot(0, 943, "24h", "kc", p3, restored, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 943, "24h", p3, restored, error)) << error;
     EXPECT_EQ(owner.flow().count(), count_before + 1);
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 3)}, 0, 0));
     EXPECT_FALSE(owner.demoteSlot(0, error));
     EXPECT_NE(error.find("no disk fallback"), std::string::npos) << error;
-    const auto *contentless = owner.flow().record(nsC, pfx3);
+    const auto *contentless = owner.flow().record(0, pfx3);
     ASSERT_TRUE(contentless != nullptr);
     EXPECT_TRUE(contentless->head_extents.empty());
     EXPECT_EQ(contentless->stored_rows, 0);
@@ -2367,7 +2408,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     owner.releaseSlot(0);
     // RE-ADMISSION of the SAME prefix: the ONE-removal contract retires the
     // content-less record (flow slot AND owner entry) and re-admits FRESH.
-    ASSERT_TRUE(owner.admitSlot(0, 944, "24h", "kc", p3, restored, error))
+    ASSERT_TRUE(owner.admitSlot(0, 944, "24h", p3, restored, error))
         << "the same prefix must re-admit fresh after the content-less "
            "retirement: " << error;
     EXPECT_EQ(restored, 0);
@@ -2384,7 +2425,7 @@ TEST(PooledServingSlotOwner, CascadeWithOnlyLiveRecordsRefusesIntact)
     PooledKVPrefixFlow flow(*fx.instance, 8, 16, 42);
     auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
                            std::uint64_t request_id, int seed) {
-        auto rec = flow.admit(ns, prefix, "", "");
+        auto rec = flow.admit(ns, prefix, "");
         EXPECT_TRUE(rec.has_value());
         auto &binding = fx.instance->forwardSeat(0);
         binding.open(request_id);

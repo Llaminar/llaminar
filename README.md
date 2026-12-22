@@ -1439,7 +1439,8 @@ bounded host observations and never queries or synchronizes the GPU. The
 response lease stays charged until the HTTP writer finishes or disconnects,
 even if generation has already released its slot. Independent HTTP capacity
 keeps stats and discovery available while generations wait. On pooled CPU
-runners, `prompt_cache_key` selects the prefix namespace; enabled lookups
+runners, `prompt_cache_key` only labels a group of requests: identical prefixes
+are shared whatever their keys. Enabled lookups
 count both hits and misses. The per-request `usage.prompt_tokens_details.cached_tokens`
 and `prefix_cache.matched_tokens` count restored tokens, not allocated pages.
 
