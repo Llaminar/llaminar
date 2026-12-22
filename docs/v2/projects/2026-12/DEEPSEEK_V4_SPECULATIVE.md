@@ -21,7 +21,8 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: no GPU run since the changes described here | Implemented, not admitted: compiled, never run on a GPU |
 | One local CUDA tensor-parallel domain | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
-| ExpertOverlay with CPU experts (including 2 CUDA + 2 CPU) | Not implemented | Not implemented |
+| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
+| Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
 An embedded drafter is used automatically where its method is admitted. Elsewhere the target runs without it and
@@ -60,7 +61,20 @@ residual in the next layer's ingress, or in the head for the last layer. DSpark 
 
 `RankOrchestrator` runs all members at once, because their captured parents meet in those sums. It then compares
 tokens, counts and frontiers, and any difference is fatal. A speculative service keeps the exact Q8 arithmetic: the
-grouped BF16 prefill of two H100s writes index keys that the verifier cannot read.
+grouped BF16 prefill of two H100s writes index keys that the verifier cannot read. Its experts must stay in place
+(`--moe-residency-maintenance off`).
+
+**With CPU experts** the host has to arm the expert service before each target forward, so the request cannot run as one
+captured loop. Each member instead runs one transaction per device ticket:
+
+1. A captured proposal selects the width of the next target forward.
+2. The host reads that width and the request counters, checks them (`DeepSeekV4SpeculativeTicket.h`), arms the CPU
+   ranks and launches the retained forward of that width.
+3. The captured commit follows on the same stream. It accepts, publishes and already proposes the next transaction, so
+   there is one ticket per transaction and not one per token.
+
+The CPU ranks serve one row as ordinary decode and more rows as a grouped verifier. They own no drafter and no plan of
+it, only the widest row count (`RankExecutionPlan::speculative_target_rows`).
 
 ## Transaction
 
@@ -128,10 +142,21 @@ Published weights, greedy, 48 tokens after "Binary search on a sorted array work
 That is one easy prompt per model. It shows that the exported drafters work with their targets. It is no estimate of the
 usual acceptance rate, and it contains no rejection.
 
+`V2_Integration_DeepSeekV4RealDrafterCPU_NEXTN_Text` passed on the same V4-Flash weights: cold, fully cached and partly
+cached requests returned the tokens and prompt logits of the target-only run, and a seeded top-4 request repeated itself
+after a cache hit. Over its six requests of 24 tokens the target accepted 64 of 76 proposals and corrected 10
+transactions. The DSpark cases of that test have not finished yet.
+
 Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
 banks equal serial decode bit for bit at the same history, with accepted, partly accepted and corrected
 transactions; public generation equals ordinary decode; RAM and SSD prefixes restore to cold results; planning,
 admission and the prepared program charge and retire the drafter exactly. `V2_Integration_DeepSeekV4NextNReplay` and
 `V2_Integration_DeepSeekV4DSparkVerificationReplay` are in `ProductionTestPreflight`.
+
+The same public test runs on the GPU placements as `V2_Integration_CUDA_DeepSeekV4RealDrafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`.
+It fails until `ModelCapabilities.h` admits the placement. The mixed cases skip the prefix requests.
+
+Device-free, in `ProductionTestPreflight`: `V2_Integration_DeepSeekV4SpeculativeDomainReplay` (members run together and
+must agree) and `V2_Integration_DeepSeekV4SpeculativeTicketReplay` (every accepted and rejected ticket sequence).
 
 Open: speed against `--no-mtp`, the CPU cost table, every GPU placement.
