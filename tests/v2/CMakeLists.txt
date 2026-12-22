@@ -41160,6 +41160,21 @@ if(Python3_FOUND)
     if(TEST V2_Integration_DeepSeek4FrozenPanelReplay)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4FrozenPanelReplay)
     endif()
+    # Paired terminal intervals cancel asynchronous enqueue timestamps. A full
+    # prefix hit is insufficient to match observations from different tiers.
+    add_v2_test(V2_Unit_DeepSeek4TerminalPairContract
+        COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_terminal_pairs.py
+        LABELS "V2;Unit;DeviceFree;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15)
+    add_v2_test(V2_Integration_DeepSeek4TerminalPairContract
+        COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_terminal_pairs.py
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15)
+    if(TEST V2_Integration_DeepSeek4TerminalPairContract)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4TerminalPairContract)
+    endif()
     # DeepSeek-V4 layer-slice tool: the device-free test writes a small synthetic
     # split GGUF and proves a slice keeps tensors byte for byte, cuts block_count
     # and the per-layer arrays to N, drops split.* and rejects invalid plans.

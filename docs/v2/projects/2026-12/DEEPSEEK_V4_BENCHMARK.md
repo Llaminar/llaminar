@@ -29,9 +29,11 @@ keep them as diagnostic comparisons, not canonical timing or a baseline for clea
 
 - **Original acceptance.** TP2, 1,048,576 positions, no MTP, greedy, seed 42, two
   16,384-token chunks. The first 32K request has zero reused tokens, with cache
-  harvest charged. Use the [18-request protocol](DEEPSEEK_V4_DECODE.md#exclusive-release-timing)
-  for the ordinary 128-forward marginal slope after full restore and the independent
-  255-forward narrative. Compare the published arm A to candidate B in fresh services:
+  harvest charged. Keep the [18-request protocol](DEEPSEEK_V4_DECODE.md#exclusive-release-timing)
+  and 255-forward narrative. Also repeat request 12 immediately: the first full
+  hit can span tiers. Use the repeat and original request 15 as short endpoints
+  against original 13 and 17, all on the **same tier**, for two 128-forward slopes.
+  Compare published A to candidate B in fresh services:
   `ABBA`, `BAAB`, `ABBA` (six adjacent pairs). Require 90% of measured sustainable
   throughput separately in each phase, retaining the stricter burst comparison and
   checking TTFT for all three cold prompts. Keep the 1M capacity check.
@@ -85,7 +87,14 @@ correctness checks, not a clean benchmark, an all-format result or a mixed run.
 not completion on the GPU. An 8K run reported 1.32 million tokens/s, 15.62× the
 silicon bound, and charged outstanding work to decode. This invalidates both phase
 rates, not the verified IDs or grid counts. Do not infer completion from an API
-return on a cache hit either.
+return on a cache hit either. In six 1M-cache screens, request 12 reported
+`mixed` but 13, 15 and 17 all reported `ram` despite identical hit counts.
+
+[Score endpoints](../../../../scripts/ci/deepseek4_terminal_pairs.py) with
+`python3 scripts/ci/deepseek4_terminal_pairs.py SERVICE_DIR 0 1`. Save request,
+response and immediate `/stats` as `bodyN.json`, `resultN.json`, `statsN.json`
+(zero-based); `wallN.json` holds optional client `[start_ns,end_ns]`. Both orderings
+are valid. Keep cache hits out of prefill rates.
 
 Use the interval from prefill start through terminal decode completion (sum of
 both fields). Charge the entire one-ID interval to prefill, including selection
