@@ -223,9 +223,9 @@ namespace llaminar2
                         ? std::max(
                               1,
                               resolveMTPRetainedTargetQueryRows(mtp))
-                        : 1;
-                const int activation_max_mtp_draft_depth =
-                    resolveMTPRetainedDraftCapacity(mtp);
+                        : plan_.speculative_target_rows;
+                const int activation_max_mtp_draft_depth = retains_mtp_capacity
+                    ? resolveMTPRetainedDraftCapacity(mtp) : plan_.speculative_target_rows - 1;
                 const int activation_identity_rows = std::max(
                     activation_max_decode_rows,
                     std::max(
@@ -4284,9 +4284,9 @@ namespace llaminar2
                     ? std::max(
                           1,
                           resolveMTPRetainedTargetQueryRows(active_mtp))
-                    : 1;
-            const int max_mtp_draft_depth =
-                resolveMTPRetainedDraftCapacity(active_mtp);
+                    : plan_.speculative_target_rows;
+            const int max_mtp_draft_depth = retains_mtp_capacity
+                ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
             const int max_graph_rows = std::max(
                 plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
                 max_decode_rows);
@@ -4838,12 +4838,12 @@ namespace llaminar2
         const MTPRuntimeConfig &active_mtp = retainedMTPConfig();
         const bool retains_mtp_capacity =
             retainsMTPGraphCapacity(active_mtp);
-        const int max_mtp_draft_depth =
-            resolveMTPRetainedDraftCapacity(active_mtp);
+        const int max_mtp_draft_depth = retains_mtp_capacity
+            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
         const int max_decode_rows =
             retains_mtp_capacity
                 ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                : 1;
+                : plan_.speculative_target_rows;
         const int max_graph_rows = std::max(
             plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
             max_decode_rows);

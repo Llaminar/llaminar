@@ -133,6 +133,8 @@ struct ModelCapabilities
     ModelBackendSupport nextn{false, false, false};
     /** @brief Whether an admitted CUDA drafter may also run on one local dense tensor-parallel domain. */
     bool drafter_cuda_tensor_parallel = false;
+    /** @brief Whether that domain may also use CPU expert shards on the same host. */
+    bool drafter_cuda_cpu_experts = false;
     /** @brief Admission diagnostic for a drafter on a backend that does not admit its method. */
     std::string_view drafter_message{};
     /** @brief Continuation backends on which a vision projector (`--mmproj`) and image rows are supported. */

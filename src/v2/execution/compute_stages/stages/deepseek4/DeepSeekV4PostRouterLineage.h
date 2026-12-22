@@ -20,8 +20,12 @@ namespace llaminar2::deepseek4
         using Phase = MoEOverlayServicePhaseHint;
         using Mode = MoEIntermediateShardRowMode;
         if (rows <= 0 || shard.rows != rows || router.seq_len != rows || shard.phase != owner ||
-            router.force_decode_equivalent_verifier_prefill)
+            router.force_decode_equivalent_verifier_prefill != (owner == Phase::GroupedVerifier))
             return false;
+        // Verifier rows use decode arithmetic at every width, including one.
+        if (owner == Phase::GroupedVerifier)
+            return shard.row_mode == Mode::Grouped && !shard.live_rows &&
+                router.force_grouped_verifier_prefill_for_decode == (rows == 1);
         if (owner == Phase::Prefill)
             return shard.row_mode == Mode::Grouped &&
                 router.force_grouped_verifier_prefill_for_decode == (rows == 1);

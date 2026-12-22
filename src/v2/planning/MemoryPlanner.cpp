@@ -1390,7 +1390,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // Every member of the domain owns a complete drafter, so all of them must be priced together.
             const auto owners = std::count_if(device_configs.begin(), device_configs.end(),
                 [](const auto &other) { return static_cast<bool>(other.dspark_cuda); });
-            if (owners != cfg.dspark_cuda->members() || static_cast<std::size_t>(owners) != device_configs.size())
+            const auto continuations = std::count_if(device_configs.begin(), device_configs.end(),
+                [](const auto &other) { return other.execution_role == DeviceExecutionMemoryRole::ContinuationGraph; });
+            if (owners != cfg.dspark_cuda->members() || owners != continuations)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires exactly the owners of its original local domain");
             cfg.dspark_cuda->requireOriginal(profile, cfg);
         }

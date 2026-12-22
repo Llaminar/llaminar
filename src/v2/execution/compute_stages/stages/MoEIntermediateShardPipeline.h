@@ -407,5 +407,5 @@ namespace llaminar2
      * The shared sum stays explicit. The next ingress owns route weights and broadcast.
      */
     void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
-        const std::int32_t *counted_rows);
+        const DeviceRowRange &rows);
 }

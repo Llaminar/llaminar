@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4SpeculativeTicket.h"
 #include "DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "DeepSeekV4DSparkCPUProposalGraph.h"
 #include "execution/config/DecodeStepBudget.h"
@@ -17,6 +18,8 @@
 #include "kernels/common/SamplingMath.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
+#include <functional>
+#include <string>
 #include <array>
 #include <optional>
 #include <vector>
@@ -72,6 +75,35 @@ struct DSparkCUDAWindowResult
     bool paused, stopped, contextExhausted;
 };
 
+/**
+ * @brief Runner side of the target forwards.
+ * @details Tensor-parallel members must record their collectives together. A target with CPU experts also needs the
+ * host to arm the expert service before each forward, so the runner owns the retained executables of its widths.
+ */
+class ISpeculativeTargetHost
+{
+public:
+    virtual ~ISpeculativeTargetHost() = default;
+    /** @brief Meet all members of the domain at one native capture edge. @return False if a member is missing. */
+    [[nodiscard]] virtual bool rendezvous(const std::string &name, void *stream) = 0;
+    /**
+     * @brief Retain one serviced forward without launching it.
+     * @param width Rows of this forward, in ascending order from one.
+     * @param graph Forward graph; it outlives this host's executables.
+     * @param stream Generation stream that orders proposals, forwards and commits.
+     */
+    virtual void materialize(int width, ComputeGraph &graph, void *stream) = 0;
+    /**
+     * @brief Arm the CPU service, launch one forward and enqueue its commit.
+     * @param width Width selected by the accepted ticket.
+     * @param tickets Progress of the current window.
+     * @param commit Enqueues the commit on the generation stream, after the forward.
+     */
+    virtual void launch(int width, const SpeculativeTicketCursor &tickets, const std::function<bool(void *)> &commit) = 0;
+    /** @brief Retire the last forward of a window whose final ticket was accepted. */
+    virtual void finishWindow(const SpeculativeTicketCursor &tickets) = 0;
+};
+
 /** @brief All retained CUDA graph members and the one subordinate request controller. */
 class DeepSeekV4DSparkCUDAGeneration final
 {
@@ -114,8 +146,10 @@ public:
      * @param worker Original admitted CUDA worker owning the capture stream.
      * @param stream Exact non-null original capture stream, identical to build().
      * @param backend Original participant backend recording the greedy target suffix.
+     * @param host Runner side of the target forwards; required for a tensor-parallel member, null for a whole target.
      */
-    void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream, IBackend &backend);
+    void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream, IBackend &backend,
+        ISpeculativeTargetHost *host = nullptr);
     /**
      * @brief Admit one explicit native request law after retirement and before starting its output.
      * @param worker Original worker, used only when this law has no retained parent yet.
@@ -149,6 +183,10 @@ private:
         std::vector<std::unique_ptr<IGPUGraphCapture>> bodies;
         std::unique_ptr<IGPUGraphCapture> first; ///< First condition over the ordinary prefill logits.
         std::unique_ptr<IGPUGraphCapture> parent; ///< Imports the bodies, so it is destroyed before them.
+        /// Ticketed target only: the first proposal of a window, and per width the commit that also proposes the next
+        /// transaction. The bodies then hold the decision of each width.
+        std::unique_ptr<IGPUGraphCapture> propose;
+        std::vector<std::unique_ptr<IGPUGraphCapture>> commits;
     };
     /** @brief Request-owned sampler law and typed depth cap, not a second live response ledger. */
     struct Active
@@ -177,6 +215,10 @@ private:
     void publishFreshWindow(int budget, DSparkBudgetBoundary boundary);
     /** @brief Rearm a paused request from its authenticated terminal observation. */
     void publishResumedWindow(int budget, DSparkBudgetBoundary boundary);
+    /** @brief Run one window of a ticketed target: one device ticket and one serviced forward per transaction. */
+    void runTicketedWindow(int transactions, int committedRows);
+    /** @return The device words of the last proposal or commit. */
+    [[nodiscard]] SpeculativeTicket observeTicket();
     /** @brief Copy the terminal controller and the new response interval after the parent retires. */
     void observeTerminal(int first);
     /** @return Current observation as a publication view (host words only). */
@@ -192,6 +234,9 @@ private:
     std::shared_ptr<const DeepSeekV4VerifierWorkspace> verifier_;
     std::unique_ptr<DeepSeekV4Graph> verifierBuilder_; ///< Exact verifier sharing the original arena and weights.
     void *stream_ = nullptr;                           ///< Original stream bound by build().
+    bool ticketed_ = false;                            ///< The target forwards are cut by a CPU expert service.
+    ISpeculativeTargetHost *host_ = nullptr;           ///< Outlives the captured programs; null for a whole target.
+    void *ticketEvent_ = nullptr;                      ///< Marks the end of each ticket copy.
     ComputeGraph draft_, banks_, draftCommit_;
     ComputeGraph prefillContext_; ///< Workspace declaration of the ordinary prefill's counted context stage.
     std::vector<ComputeGraph> targets_;                ///< Indexed by exact width minus one.

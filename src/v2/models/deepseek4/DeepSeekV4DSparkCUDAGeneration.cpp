@@ -76,6 +76,7 @@ DeepSeekV4DSparkCUDAGeneration::~DeepSeekV4DSparkCUDAGeneration()
     // Parents import every child definition; retire them first.
     sampled_.reset();
     greedy_.reset();
+    if (ticketEvent_) backend_->destroyEvent(ticketEvent_, device_.ordinal);
 }
 
 void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
@@ -91,6 +92,10 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
     verifierBuilder_ = graph_.makeCUDAExactVerifier(arena_, verifier_);
     targets_ = verifierBuilder_->buildCUDAExactVerifierFamily(cache_, stream);
     require(targets_.size() == static_cast<std::size_t>(width_), "exact target family does not cover every retained width");
+    ticketed_ = requiresHeterogeneousTicketSegmentation(targets_.front().nativeCaptureEnvelope());
+    require(std::ranges::all_of(targets_, [&](const ComputeGraph &leaf) {
+        return requiresHeterogeneousTicketSegmentation(leaf.nativeCaptureEnvelope()) == ticketed_;
+    }), "exact target widths disagree about their CPU expert service");
     // Accepted pending banks and the accepted draft context publish before the frontier.
     banks_ = verifierBuilder_->buildCUDAAcceptedBankLeaf(cache_);
     auto commit = nextn ? NextNCUDAGraph::makeContextStage(sidecar_, *targetWeights_, arena_, width_, NextNCUDAGraph::Source::AcceptedVerifier)
@@ -119,12 +124,12 @@ void DeepSeekV4DSparkCUDAGeneration::appendWorkspaceParticipants(std::vector<Wor
 }
 
 void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDeviceContext &context,
-    IWorkerGPUContext &worker, void *stream, IBackend &backend)
+    IWorkerGPUContext &worker, void *stream, IBackend &backend, ISpeculativeTargetHost *host)
 {
 #ifndef HAVE_CUDA
     // The device-controlled members are CUDA kernels; a build without CUDA
     // has no such participant to admit, so reaching this is a planning defect.
-    (void)executor; (void)context; (void)worker; (void)stream; (void)backend;
+    (void)executor; (void)context; (void)worker; (void)stream; (void)backend; (void)host;
     throw std::logic_error("DeepSeek-V4 DSpark CUDA generation requires a CUDA-enabled build");
 #else
     require(stream_ && stream == stream_ && !greedy_ && children_.empty() && executor.arena() == &arena_ &&
@@ -188,7 +193,8 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
             static_cast<std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS)),
             static_cast<std::int32_t *>(root(B::MTP_VERIFIER_POSITION_IDS)), width_},
         .exactWidthPredicates = DSparkCUDAControlLayout::predicates(selector),
-        .activeStopCount = selector + DSparkCUDAControlLayout::kActiveStopCount};
+        .activeStopCount = selector + DSparkCUDAControlLayout::kActiveStopCount,
+        .requestComplete = ticketed_ ? control + kDeviceGenerationControlRequestComplete : nullptr};
 
     // Each member is a pristine child on the original stream; the parent imports its recorded graph.
     const auto retain = [&](std::unique_ptr<IGPUGraphCapture> native) -> const IGPUGraphCapture & {
@@ -220,11 +226,27 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     selectMember_ = &kernelMember("dspark width selector", [&] { runCUDADeepSeekV4DSparkSelectDepth(depth, stream); });
 
     // Exact forwards; each sampling law seals its own decision suffix onto them.
-    for (auto &leaf : targets_)
+    host_ = host;
+    require(!ticketed_ || host_, "a target with CPU experts requires its runner");
+    if (ticketed_)
     {
+        // The CPU service cuts each forward, so the runner retains it as a serviced parent instead of a loop child.
+        for (std::size_t i = 0; i < targets_.size(); ++i) host_->materialize(static_cast<int>(i) + 1, targets_[i], stream);
+        ticketEvent_ = backend.createEvent(device_.ordinal);
+        require(ticketEvent_ != nullptr, "could not create its ticket event");
+    }
+    else for (auto &leaf : targets_)
+    {
+        const auto rendezvous = [&](const char *edge) {
+            const auto name = "dspark_exact_target_w" + std::to_string(forwards_.size() + 1) + '_' + edge;
+            if (host_ && !host_->rendezvous(name, stream))
+                throw std::runtime_error("DeepSeek-V4 speculation lost its tensor-parallel capture rendezvous at " + name);
+        };
         auto native = worker.createGraphCapture(stream);
+        rendezvous("begin");
         if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), "dspark cuda exact target"))
             throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not capture an exact target leaf");
+        rendezvous("end");
         forwards_.push_back(std::move(native));
     }
 
@@ -269,15 +291,27 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
         .budgetBoundary = DSparkCUDAControlLayout::budgetBoundary(selectorDevice_),
         .activeStopCount = selectorDevice_ + DSparkCUDAControlLayout::kActiveStopCount, .publicationCounts = nullptr};
     const auto budget = static_cast<std::size_t>(std::min(1024, 32 + 8 * verifierBuilder_->config().n_layers));
-    program->bodies = recordDSparkCUDATargetFamily([&] { return worker.createGraphCapture(stream_); },
-        std::span<const std::unique_ptr<IGPUGraphCapture>>(forwards_), decision, budget,
-        [&](const DSparkCUDAGenerationDecisionArgs &bound) {
-            if (compact)
-                recordDSparkCUDAArenaCompactTargetDecision(*backend_, device_, arena_,
-                    {compact->topK, compact->topP, compact->temperature},
-                    {seedDevice_, layout.comparisons(selectorDevice_)}, bound, stream);
-            else recordDSparkCUDAArenaGreedyTargetDecision(*backend_, device_, arena_, bound, stream);
-        });
+    const auto decide = [&](const DSparkCUDAGenerationDecisionArgs &bound) {
+        if (compact)
+            recordDSparkCUDAArenaCompactTargetDecision(*backend_, device_, arena_,
+                {compact->topK, compact->topP, compact->temperature},
+                {seedDevice_, layout.comparisons(selectorDevice_)}, bound, stream);
+        else recordDSparkCUDAArenaGreedyTargetDecision(*backend_, device_, arena_, bound, stream);
+    };
+    if (ticketed_)
+        for (int width = 1; width <= width_; ++width)
+        {
+            auto bound = decision;
+            bound.width = width;
+            auto body = worker.createGraphCapture(stream_);
+            require(body && body->beginCapture(), "could not begin a target decision capture");
+            try { decide(bound); }
+            catch (...) { (void)body->endCapture(); throw; }
+            require(body->endCapture(), "could not seal a target decision capture");
+            program->bodies.push_back(std::move(body));
+        }
+    else program->bodies = recordDSparkCUDATargetFamily([&] { return worker.createGraphCapture(stream_); },
+        std::span<const std::unique_ptr<IGPUGraphCapture>>(forwards_), decision, budget, decide);
 
     // The first condition of a fresh request comes from the ordinary prefill's terminal
     // row. It is a separate executable: it runs once per request, before the parent.
@@ -313,6 +347,32 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
     if (!first->endCapture() || !recorded || !first->instantiate())
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not record its first condition");
     program->first = std::move(first);
+
+    if (ticketed_)
+    {
+        using Fragment = DeviceControlledLoopFragment;
+        const std::array proposal{Fragment{"dspark.gate_draft", gateMember_},
+            Fragment{"dspark.propose", draftMember_, DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero,
+                DSparkCUDAControlLayout::draftPredicate(selectorDevice_)},
+            Fragment{"dspark.select_width", selectMember_}};
+        const auto transaction = [&](std::span<const Fragment> steps) {
+            auto owner = worker.createGraphCapture(stream_);
+            if (!owner || !owner->supportsDeviceControlledTransaction() || !owner->buildDeviceControlledTransaction(steps) ||
+                !owner->instantiate())
+                throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not compose a ticketed transaction");
+            return owner;
+        };
+        program->propose = transaction(proposal);
+        for (const auto &body : program->bodies)
+        {
+            std::vector<Fragment> steps{{"dspark.target_decide", body.get()}, {"dspark.accepted_banks", banksMember_},
+                {"dspark.accepted_draft_context", commitMember_}, {"dspark.advance_frontier", advanceMember_},
+                {"dspark.publish_response", publishMember_}};
+            steps.insert(steps.end(), proposal.begin(), proposal.end());
+            program->commits.push_back(transaction(steps));
+        }
+        return program;
+    }
 
     // One device-controlled WHILE over the original controller row.
     std::vector<const IGPUGraphCapture *> targets;
@@ -423,6 +483,34 @@ void DeepSeekV4DSparkCUDAGeneration::publishResumedWindow(int budget, DSparkBudg
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not publish its window boundary");
 }
 
+SpeculativeTicket DeepSeekV4DSparkCUDAGeneration::observeTicket()
+{
+    // The fixed controller row and the selected width; the event ends this one small copy.
+    std::int32_t width = -1;
+    const int ordinal = device_.ordinal;
+    if (!backend_->deviceToHostOnStream(observed_.control.data(), controlDevice_, sizeof(observed_.control), ordinal, stream_) ||
+        !backend_->deviceToHostOnStream(&width, selectorDevice_ + DSparkCUDAControlLayout::kTargetInputRows, sizeof(width), ordinal, stream_) ||
+        !backend_->recordEvent(ticketEvent_, ordinal, stream_) || !backend_->waitForEvent(ticketEvent_, ordinal))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not observe its transaction ticket");
+    const auto &c = observed_.control;
+    return {.healthy = c[kDeviceGenerationControlOk] == 1, .complete = c[kDeviceGenerationControlRequestComplete] != 0,
+        .transactions = c[kDeviceGenerationControlTransactionCount],
+        .committedRows = c[kDeviceGenerationControlPublishedStateCommitCount], .width = width};
+}
+
+void DeepSeekV4DSparkCUDAGeneration::runTicketedWindow(int transactions, int committedRows)
+{
+    const auto &program = *active_->program;
+    SpeculativeTicketCursor tickets(width_, transactions, committedRows);
+    if (!program.propose->launchOnStream(stream_))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not launch its first proposal");
+    while (const int width = tickets.accept(observeTicket()))
+        host_->launch(width, tickets, [&](void *stream) {
+            return stream == stream_ && program.commits.at(static_cast<std::size_t>(width) - 1)->launchOnStream(stream);
+        });
+    host_->finishWindow(tickets);
+}
+
 void DeepSeekV4DSparkCUDAGeneration::observeTerminal(int first)
 {
     // The only host boundary: the fixed controller row and anchor, then the new response interval.
@@ -463,8 +551,10 @@ DSparkCUDAWindowResult DeepSeekV4DSparkCUDAGeneration::decode(DeviceGraphExecuto
     if (starting) publishFreshWindow(budget.tokens(), boundary);
     else publishResumedWindow(budget.tokens(), boundary);
     active_->started = true;
-    // One launch; the device controller iterates until pause or terminal.
-    if (!active_->program->parent->launch()) throw std::runtime_error("DeepSeek-V4 DSpark CUDA generation parent launch failed");
+    if (ticketed_)
+        runTicketedWindow(before[kDeviceGenerationControlTransactionCount], before[kDeviceGenerationControlPublishedStateCommitCount]);
+    // Otherwise one launch; the device controller iterates until pause or terminal.
+    else if (!active_->program->parent->launch()) throw std::runtime_error("DeepSeek-V4 DSpark CUDA generation parent launch failed");
     observeTerminal(first);
     const auto delta = [&](int index) { return c[index] - before[index]; };
     // The device cache owns the frontier; its committed rows are the controller's state count.

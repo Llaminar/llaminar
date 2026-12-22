@@ -2361,6 +2361,11 @@ namespace llaminar2
         void requireDSparkRequestSampling(const SamplingParams &sampling) const;
         /** @return Whether the admitted paired program still borrows this request's policy. */
         bool hasAdmittedDSparkCPURequest() const noexcept;
+        /**
+         * @brief Run one speculative publication window of the admitted request.
+         * @param result Receives the new tokens and completion, or an error that ends the request.
+         */
+        void decodeSpeculativeWindow(GenerationResult &result);
         bool mpi_coordinated_mode_{false};
         /**
          * @brief Sole authority for the coordinated command protocol.

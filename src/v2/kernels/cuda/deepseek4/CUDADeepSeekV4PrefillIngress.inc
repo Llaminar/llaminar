@@ -230,8 +230,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             (a.headDim <= kMaxHeadDim || (!a.rope.ropeDim && a.quant == ActivationQuant::None));
     };
     if (!device.is_cuda() || !rows || (draftMixer && extent.count) ||
-        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || (inv.priorFFN &&
-            (draftMixer || inv.priorFFN->routed || inv.priorFFN->cohort.present())))) ||
+        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || (inv.priorFFN && draftMixer))) ||
         (inv.priorTape && (inv.bf16Trunk || !inv.priorFFN)) ||
         extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||

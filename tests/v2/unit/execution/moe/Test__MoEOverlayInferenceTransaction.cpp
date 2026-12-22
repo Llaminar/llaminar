@@ -3949,6 +3949,65 @@ namespace llaminar2::test
         EXPECT_TRUE(owner.beginCommand(command(10, 1, 50)));
     }
 
+    /**
+     * @brief A speculative window may start, continue and end with any retained width.
+     * @details One row is an ordinary decode for the CPU followers and more rows are a grouped verifier. Drafting is
+     * local to the GPUs, so no draft graph is ever published.
+     */
+    TEST(Test__MoEOverlayInferenceTransaction, HostedWindowAcceptsEveryWidthFromItsFirstSequence)
+    {
+        using Transition = MoEOverlayInferenceTransactionCoordinator::HostedGraphSequenceTransition;
+        using Role = MoEOverlayInferenceGraphRole;
+        const auto transition = [](int width) {
+            return width == 1 ? Transition::ordinaryDecode() : Transition::speculativeMTP(width - 1, true); };
+        const auto make = [](std::shared_ptr<RecordingPublisher> publisher) {
+            return std::make_shared<MoEOverlayInferenceTransactionCoordinator>(
+                MoEOverlayInferenceTransactionCoordinator::Config{
+                    .publishers = {std::move(publisher)}, .graph_plan = coordinatorGraphPlan(2),
+                    .continuation_participant_count = 2, .ticket_authority_participant_index = 0,
+                    .participant_completion_boundaries = {MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                        MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous},
+                    .max_transactions_per_command = 16, .max_mtp_draft_depth = 3});
+        };
+        for (const std::vector<int> widths : {std::vector{1, 4, 1, 2}, {3, 1}, {1}, {4, 4, 4}})
+        {
+            auto publisher = std::make_shared<RecordingPublisher>(1);
+            auto coordinator = make(publisher);
+            ASSERT_TRUE(coordinator->beginCommand(command()));
+            std::uint64_t rows = 0;
+            for (std::size_t i = 0; i < widths.size(); ++i)
+            {
+                const int width = widths[i];
+                for (int member = 0; member < 2; ++member)
+                    ASSERT_TRUE(i == 0 ? coordinator->beginHostedWindowGraphSequence(transition(width))
+                                       : coordinator->advanceHostedGraphSequence(i, transition(width), rows));
+                const MoEOverlayInferenceExecutionDescriptor graph{
+                    .graph_role = width == 1 ? Role::MainDecode : Role::MTPGroupedVerifier, .placement_epoch = 41,
+                    .request_count = 1, .logical_rows_per_request = width, .physical_rows_per_request = width,
+                    .draft_depth = width == 1 ? -1 : width - 1};
+                auto first = coordinator->beginParticipantGraph(graph, 0);
+                auto second = coordinator->beginParticipantGraph(graph, 1);
+                ASSERT_TRUE(first.ok) << first.error;
+                ASSERT_TRUE(second.ok) << second.error;
+                ASSERT_TRUE(coordinator->armParticipantGraph(first));
+                ASSERT_TRUE(coordinator->finishParticipantGraph(first, true));
+                ASSERT_TRUE(coordinator->finishParticipantGraph(second, true));
+                rows += static_cast<std::uint64_t>(width);
+            }
+            for (int member = 0; member < 2; ++member)
+                ASSERT_TRUE(coordinator->advanceHostedGraphSequence(widths.size(), Transition::terminal(), rows));
+            EXPECT_EQ(publisher->publishCount(), widths.size());
+        }
+        // Members that select different first widths, and a window without a forward, are fatal.
+        auto diverged = make(std::make_shared<RecordingPublisher>(1));
+        ASSERT_TRUE(diverged->beginCommand(command()));
+        ASSERT_TRUE(diverged->beginHostedWindowGraphSequence(transition(1)));
+        EXPECT_FALSE(diverged->beginHostedWindowGraphSequence(transition(2)));
+        auto empty = make(std::make_shared<RecordingPublisher>(1));
+        ASSERT_TRUE(empty->beginCommand(command()));
+        EXPECT_FALSE(empty->beginHostedWindowGraphSequence(Transition::terminal()));
+    }
+
     /** @brief Native admission zero opens exactly one real sparse sequence without fake progress. */
     TEST(Test__MoEOverlayInferenceTransaction, HostedContinuationAdmissionStartsOnceWithoutPredecessorRetirement)
     {

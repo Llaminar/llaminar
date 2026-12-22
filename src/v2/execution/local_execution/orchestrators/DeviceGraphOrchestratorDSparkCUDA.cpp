@@ -29,7 +29,7 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     const auto *frozen = cold && cold->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
     const auto &pma = physical_memory_authority_;
     if (!cold || dspark_cuda_program_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
-        !mpi_ctx_ || mpi_ctx_->world_size() != 1 || !state_.isInitialized() || state_.batch_size != 1 ||
+        !mpi_ctx_ || (mpi_ctx_->world_size() != 1 && cold->members() == 1) || !state_.isInitialized() || state_.batch_size != 1 ||
         !state_.device_id.is_gpu() || cold->participant() != PhysicalMemoryAllocatorIdentity{pma->worldRank(), state_.device_id} ||
         state_.max_seq_len != cold->contextLimit() ||
         state_.activation_seq_len < cold->verifierWorkspace().geometry().maxRows ||
@@ -109,7 +109,8 @@ void DeviceGraphOrchestrator::captureDSparkCUDAProgram()
     auto *backend = getBackendFor(state_.device_id);
     auto *context = getDeviceContext(state_.device_id);
     if (!backend || !context) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no owning backend or context");
-    dspark_cuda_program_->prepare(executor_, *context, *worker, worker->defaultStream(), *backend);
+    if (dspark_cuda_cold_->members() > 1) dspark_cuda_target_host_ = makeDSparkCUDATargetHost();
+    dspark_cuda_program_->prepare(executor_, *context, *worker, worker->defaultStream(), *backend, dspark_cuda_target_host_.get());
 }
 
 bool DeviceGraphOrchestrator::hasPreparedDSparkCUDAProgram() const noexcept
@@ -163,6 +164,8 @@ void DeviceGraphOrchestrator::resetDSparkCUDARequest() noexcept
 void DeviceGraphOrchestrator::retireDSparkCUDAProgram() noexcept
 {
     if (!dspark_cuda_cold_) return;
+    // The retained executables of the target widths borrow the program's graphs.
+    dspark_cuda_target_host_.reset();
     dspark_cuda_program_.reset();
     if (auto *graph = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get())) graph->retireCPUPairedPrefill();
 }

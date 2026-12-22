@@ -219,6 +219,8 @@ struct DSparkCUDAVerificationDepthArgs
     DSparkTargetInputRows input;   ///< Transient target operands, prepared on the same controller edge.
     std::uint32_t *exactWidthPredicates; ///< One native predicate per admitted child, indexed by width minus one.
     const std::int32_t *activeStopCount = nullptr; ///< Original admitted request cursor, bounded by stopCount.
+    /// Bound only when a commit also proposes the next transaction: a completed window then selects no draft and width 0.
+    const std::int32_t *requestComplete = nullptr;
 };
 
 /**

@@ -179,6 +179,28 @@ TEST(DeepSeekV4TopologyAdmission, MappedShardServiceRetainsBothOriginalDomains)
             EXPECT_FALSE(planPrefillChunkSchedule(policy).ok);
         }
     }
+    // Speculation names this shape only when each CPU shard has its own rank.
+    using Shape = deepseek4::SpeculativePlacement;
+    const auto shape = [](const MoERoutedExpertPlacementPlan &candidate, int worldSize) {
+        OrchestrationConfig config;
+        config.moe_routed_expert_plan = std::make_shared<MoERoutedExpertPlacementPlan>(candidate);
+        return deepseek4::speculativePlacement(config, worldSize);
+    };
+    EXPECT_EQ(shape(plan, 2), Shape::CUDATensorParallelWithCPUExperts);
+    EXPECT_EQ(shape(plan, 1), Shape::Unsupported);
+    EXPECT_EQ(shape(plan, 3), Shape::Unsupported);
+    EXPECT_EQ(shape(denseDeepSeekPlacement(2), 1), Shape::LocalCUDATensorParallel);
+    EXPECT_EQ(shape(denseDeepSeekPlacement(2), 2), Shape::Unsupported);
+    for (int fault = 0; fault < 4; ++fault)
+    {
+        auto wrong = plan;
+        auto &cpu = wrong.domains.front();
+        if (fault == 0) cpu.participants.pop_back();
+        if (fault == 1) cpu.participants.back() = GlobalDeviceAddress::cuda(1);
+        if (fault == 2) cpu.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        if (fault == 3) wrong.continuation_domain = cpu.name;
+        EXPECT_EQ(shape(wrong, 2), Shape::Unsupported) << fault;
+    }
     const auto ordinary = deepseek4::OrdinaryResidentRequest::from(1, MTPRuntimeConfig{});
     ASSERT_TRUE(ordinary);
     for (int rank : {3, 4})
@@ -383,6 +405,20 @@ TEST(DeepSeekV4TopologyAdmission, MappedPostRouterRequiresOriginalPhaseAndRowMod
     EXPECT_FALSE(matchesMappedPostRouter(Phase::Decode, 1, shard, router));
     shard.phase = Phase::GroupedVerifier;
     EXPECT_FALSE(matchesMappedPostRouter(Phase::GroupedVerifier, 1, shard, router));
+    // Speculative target rows are grouped and use decode arithmetic at every width, one included.
+    router.force_decode_equivalent_verifier_prefill = true;
+    for (const int width : {1, 2, 8})
+    {
+        router.seq_len = shard.rows = width;
+        router.force_grouped_verifier_prefill_for_decode = width == 1;
+        EXPECT_TRUE(matchesMappedPostRouter(Phase::GroupedVerifier, width, shard, router));
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, width, shard, router));
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Decode, width, shard, router));
+        router.force_grouped_verifier_prefill_for_decode = width != 1;
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::GroupedVerifier, width, shard, router));
+    }
+    router.force_decode_equivalent_verifier_prefill = false;
+    router.seq_len = shard.rows = 1;
     shard.phase = Phase::Prefill;
     router.force_grouped_verifier_prefill_for_decode = true;
     shard.rows = 2;

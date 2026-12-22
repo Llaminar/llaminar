@@ -1997,6 +1997,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkTargetHost.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp

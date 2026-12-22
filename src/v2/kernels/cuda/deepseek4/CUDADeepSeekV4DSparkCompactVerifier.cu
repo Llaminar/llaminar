@@ -222,6 +222,11 @@ __device__ DSparkVerificationDepthInput originalDepthInput(const DSparkCUDAVerif
 /** @brief Bound control work only: skip the entire fixed block if no proposal can ever be consumed. */
 __global__ void gateDraftBlock(DSparkCUDAVerificationDepthArgs a, std::uint32_t *predicate)
 {
+    if (a.requestComplete && *a.requestComplete)
+    {
+        *predicate = 0u;
+        return;
+    }
     const auto live = originalDepthInput(a, *a.frontier, *a.anchor);
     const int possible = dsparkComparisonCapacity(live);
     if (possible < 0) __trap();
@@ -231,6 +236,12 @@ __global__ void gateDraftBlock(DSparkCUDAVerificationDepthArgs a, std::uint32_t 
 /** @brief Bound control work only: read the real proposal confidence and select one exact target leaf. */
 __global__ void selectTargetDepth(DSparkCUDAVerificationDepthArgs a)
 {
+    if (a.requestComplete && *a.requestComplete)
+    {
+        for (int child = 0; child < a.input.capacityRows; ++child) a.exactWidthPredicates[child] = 0u;
+        *a.targetInputRows = 0;
+        return;
+    }
     const int frontier = *a.frontier, anchor = *a.anchor;
     const auto selection = chooseDSparkVerificationDepth(a.mode, originalDepthInput(a, frontier, anchor), a.confidence, a.price);
     if (!publishDSparkTargetInputRows(selection, frontier, anchor, a.contextLimit, a.vocab, a.input)) __trap();

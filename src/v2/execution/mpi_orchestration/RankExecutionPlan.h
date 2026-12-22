@@ -301,6 +301,9 @@ namespace llaminar2
         RuntimeConfig runtime;
         /** Resolved DeepSeek-V4 speculation (method, source, widths), never projected as Qwen-style recurrent MTP. */
         std::shared_ptr<const deepseek4::SpeculativePlan> speculation;
+        /** Widest speculative target forward that this rank's experts serve, anchor included; 1 without speculation.
+         * An expert-only rank serves the rows but owns no drafter, so its @ref speculation stays empty. */
+        int speculative_target_rows = 1;
 
         // =====================================================================
         // Primary device for this rank

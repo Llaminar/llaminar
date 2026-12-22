@@ -22,6 +22,7 @@
  * complete directory, compare authored and automatic TP and preserve the
  * independently admitted singleton and expert-only alternatives.
  */
+#include "planning/SpeculativePlacement.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/TPPPValidator.h"

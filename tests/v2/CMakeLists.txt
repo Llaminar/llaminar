@@ -11254,6 +11254,15 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerif
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
     V2_Integration_DeepSeekV4VerifierBankStageContract)
 
+add_executable(v2_test_deepseek4_speculative_ticket
+    unit/models/deepseek4/Test__DeepSeekV4SpeculativeTicket.cpp)
+target_link_libraries(v2_test_deepseek4_speculative_ticket PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4SpeculativeTicketReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_ticket>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MTP;ExpertOverlay;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeTicketReplay)
+
 add_executable(v2_test_deepseek4_speculative_domain
     unit/models/deepseek4/Test__DeepSeekV4SpeculativeDomain.cpp)
 target_include_directories(v2_test_deepseek4_speculative_domain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -11441,6 +11450,36 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                 MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 7200)
         endif()
     endforeach()
+    # The same public checks on GPUs. A placement that ModelCapabilities.h does not admit yet fails here, by design.
+    if(HAVE_CUDA)
+        foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
+            string(REPLACE "_" ";" _case ${case})
+            list(GET _case 0 _method)
+            list(GET _case 1 _phase)
+            if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY)
+                foreach(topology IN ITEMS cuda cuda_tp2 cuda_tp2_cpu2)
+                    set(_ranks 1)
+                    set(_mpi NO_MPI)
+                    set(_gpus cuda_gpu_0)
+                    set(_cards 1)
+                    if(NOT topology STREQUAL cuda)
+                        list(APPEND _gpus cuda_gpu_1)
+                        set(_cards 2)
+                    endif()
+                    if(topology STREQUAL cuda_tp2_cpu2)
+                        set(_ranks 2)
+                        set(_mpi "")
+                    endif()
+                    add_v2_test(V2_Integration_CUDA_DeepSeekV4RealDrafter_${topology}_${case}
+                        COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
+                            --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
+                        LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
+                        ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                        MPI_PROCS ${_ranks} ${_mpi} NO_MODELS CUDA_DEVICES ${_cards} RESOURCE_LOCK ${_gpus} TIMEOUT 7200)
+                endforeach()
+            endif()
+        endforeach()
+    endif()
 endif()
 
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")

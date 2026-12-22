@@ -1,6 +1,9 @@
 /**
  * @file Test__DeepSeekV4RealDrafterCPU.cpp
- * @brief Real-checkpoint public CPU speculation: embedded discovery, request and prefix parity.
+ * @brief Real-checkpoint public speculation: embedded discovery, request and prefix parity.
+ *
+ * LLAMINAR_DSV4_SPECULATION_TOPOLOGY selects the placement (default `cpu`), so every
+ * placement passes the same checks against its own target-only run.
  *
  * One directory describes one method (`real-sources.json`): the packed target,
  * its expected drafter method, a prompt and, for Vision, a projector and two images.
@@ -28,6 +31,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 
@@ -37,6 +41,40 @@ namespace
 {
 constexpr int kOutputs = 24, kBlock = 64;
 using Prompt = multimodal::ExpandedPrompt;
+
+/** @brief One public placement of target and drafter. */
+struct Topology
+{
+    std::string name;
+    std::vector<std::string> args;
+    int ranks = 1;
+    bool gpu = false, prefixes = true;
+};
+
+/** @return The placement under test. @throws std::invalid_argument For an unknown name. */
+Topology selectedTopology()
+{
+    const char *value = std::getenv("LLAMINAR_DSV4_SPECULATION_TOPOLOGY");
+    const std::string name = value && *value ? value : "cpu";
+    if (name == "cpu") return {name, {"--mpi-procs", "1", "--device", "cpu:0"}};
+    if (name == "cuda") return {.name = name, .args = {"--mpi-procs", "1", "--device", "cuda:0"}, .gpu = true};
+    const std::string gpus = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded";
+    const std::vector<std::string> dense{"--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32"};
+    Topology out{.name = name, .gpu = true};
+    if (name == "cuda_tp2") out.args = {"--mpi-procs", "1", "--expert-tier", gpus};
+    else if (name == "cuda_tp2_cpu2")
+    {
+        // Prefix reuse is not a qualified option of this placement, with or without a drafter.
+        out.args = {"--mpi-procs", "2", "--expert-tier", gpus + ";max-experts-per-layer=192", "--expert-tier",
+            "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded",
+            "--moe-routed-expert-residency", "rebalanced"};
+        out.ranks = 2;
+        out.prefixes = false;
+    }
+    else throw std::invalid_argument("Unknown LLAMINAR_DSV4_SPECULATION_TOPOLOGY " + name);
+    out.args.insert(out.args.end(), dense.begin(), dense.end());
+    return out;
+}
 
 /** @brief Keep the cold/warm control evidence independent of the paired implementation. */
 struct Observation
@@ -75,8 +113,9 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
 }
 
 /** @brief Run both original loaders with matched independently observed request phases. */
-void verifyPublicCPUPrefix(bool vision)
+void verifyPublicSpeculation(bool vision)
 {
+    const auto topology = selectedTopology();
     const char *path = std::getenv("LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY");
     ASSERT_TRUE(path && *path);
     const std::filesystem::path dir(path);
@@ -84,7 +123,6 @@ void verifyPublicCPUPrefix(bool vision)
     ASSERT_TRUE(source);
     const auto inputs = nlohmann::json::parse(source);
     ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.real_drafter.v1");
-    ASSERT_EQ(inputs.at("topology"), "cpu:0");
     const auto target = inputs.at("target").get<std::string>();
     const auto method = inputs.at("method").get<std::string>();
     ASSERT_TRUE(method == "dspark" || method == "nextn");
@@ -96,10 +134,13 @@ void verifyPublicCPUPrefix(bool vision)
     ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("dspark"));
     const auto configFor = [&](bool active) {
         std::vector<std::string> args{"dsv4-real-drafter-cpu", "-m", target,
-            "--mpi-procs", "1", "--context-length", std::to_string(context), "--device", "cpu:0",
-            "--moe-residency-maintenance", "off", "--top-k", "4", "--prefix-cache-storage", "ram",
-            "--prefix-cache-ram-budget-mb", "128", "--prefix-cache-block-size", std::to_string(kBlock),
-            "--prefix-cache-terminal-state", "always", "--prefix-cache-moe-policy", "placement-fingerprint"};
+            "--context-length", std::to_string(context), "--moe-residency-maintenance", "off", "--top-k", "4"};
+        args.insert(args.end(), topology.args.begin(), topology.args.end());
+        if (topology.prefixes)
+            args.insert(args.end(), {"--prefix-cache-storage", "ram", "--prefix-cache-ram-budget-mb", "128",
+                "--prefix-cache-block-size", std::to_string(kBlock), "--prefix-cache-terminal-state", "always",
+                "--prefix-cache-moe-policy", "placement-fingerprint"});
+        else args.push_back("--no-prefix-cache");
         if (vision) args.insert(args.end(), {"--mmproj", mmproj});
         if (!active) args.push_back("--no-mtp");
         std::vector<char *> argv;
@@ -140,12 +181,28 @@ void verifyPublicCPUPrefix(bool vision)
             throw std::invalid_argument("Real prompt does not leave an exact admitted suffix and response horizon");
         return {{request.tokens.begin(), request.tokens.begin() + prefix}, std::move(rows)};
     };
+    // Rank 0 issues every request; another rank only serves experts until the root retires it.
+    const auto serve = [&](bool active, const std::function<void(OrchestrationRunner &)> &requests) {
+        OrchestrationRunner runner(configFor(active), createExecutionPlanBuilder());
+        ASSERT_TRUE(runner.initialize()) << runner.lastError();
+        if (topology.ranks > 1) runner.setMPICoordinatedMode(true);
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        if (rank != runner.coordinatedRootRank())
+        {
+            EXPECT_FALSE(runner.executionPlan().speculation) << "an expert-only rank owns no drafter";
+            EXPECT_EQ(runner.executionPlan().speculative_target_rows > 1, active);
+            runner.runMPIWorkerLoop();
+            return;
+        }
+        if (topology.gpu) ASSERT_TRUE(runner.prepareForInference()) << runner.lastError();
+        requests(runner);
+        if (topology.ranks > 1) runner.shutdownMPIWorkers();
+    };
     const SamplingParams greedy{.temperature = 0.f, .seed = 42};
     Observation coldControl, prefixControl, partialControl;
     std::vector<std::int32_t> promptIds, prefixIds;
-    {
-        OrchestrationRunner ordinary(configFor(false), createExecutionPlanBuilder());
-        ASSERT_TRUE(ordinary.initialize()) << ordinary.lastError();
+    serve(false, [&](OrchestrationRunner &ordinary) {
         ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
         const auto encoder = encoderFor(ordinary);
@@ -154,19 +211,20 @@ void verifyPublicCPUPrefix(bool vision)
         promptIds = longer.tokens;
         prefixIds = prefix.tokens;
         coldControl = observe(ordinary, longer, greedy);
+        ASSERT_EQ(coldControl.tokens.size(), kOutputs);
+        if (!topology.prefixes) return;
         ASSERT_EQ(coldControl.prefix.matched_tokens, 0);
         ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
         prefixControl = observe(ordinary, prefix, greedy);
         partialControl = observe(ordinary, longer, greedy);
         ASSERT_EQ(partialControl.prefix.matched_tokens, prefixIds.size());
         ASSERT_TRUE(partialControl.prefix.partial_hit && !partialControl.prefix.terminal_logits_restored);
-        ASSERT_EQ(coldControl.tokens.size(), kOutputs);
         ASSERT_EQ(prefixControl.tokens.size(), kOutputs);
         ASSERT_EQ(partialControl.tokens.size(), kOutputs);
-    }
+    });
+    if (::testing::Test::HasFailure()) return;
 
-    OrchestrationRunner paired(configFor(true), createExecutionPlanBuilder());
-    ASSERT_TRUE(paired.initialize()) << paired.lastError();
+    serve(true, [&](OrchestrationRunner &paired) {
     const auto &speculation = paired.executionPlan().speculation;
     ASSERT_TRUE(speculation) << "the embedded drafter must be found and enabled without an option";
     EXPECT_EQ(drafterMethodName(speculation->method()), method);
@@ -182,6 +240,22 @@ void verifyPublicCPUPrefix(bool vision)
     EXPECT_EQ(cold.prefix.matched_tokens, 0);
     EXPECT_EQ(cold.logits, coldControl.logits);
     EXPECT_EQ(cold.tokens, coldControl.tokens);
+    EXPECT_GT(cold.mtp.draft_steps, 0);
+    const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
+    if (!topology.prefixes)
+    {
+        const auto again = observe(paired, longer, greedy);
+        EXPECT_EQ(again.tokens, cold.tokens);
+        EXPECT_EQ(again.logits, cold.logits);
+        const auto sampled = observe(paired, longer, compact), replayed = observe(paired, longer, compact);
+        EXPECT_EQ(replayed.tokens, sampled.tokens);
+        EXPECT_EQ(replayed.mtp.accepted_tokens, sampled.mtp.accepted_tokens);
+        std::cout << "RealDrafterPublic " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"vision", vision},
+            {"prompt_tokens", promptIds.size()}, {"cold_logits", cold.logits}, {"cold_response", cold.tokens},
+            {"greedy_attempts", cold.mtp.draft_steps}, {"greedy_accepts", cold.mtp.accepted_tokens},
+            {"attempts", replayed.mtp.draft_steps}, {"accepts", replayed.mtp.accepted_tokens}}.dump() << '\n';
+        return;
+    }
     ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
     const auto seed = observe(paired, prefix, greedy);
     EXPECT_EQ(seed.tokens, prefixControl.tokens);
@@ -208,7 +282,6 @@ void verifyPublicCPUPrefix(bool vision)
 
     // This is a cache replay of the same sampled law, not an ordinary-sampler
     // seed comparison or the independent stochastic arithmetic oracle.
-    const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
     ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
     const auto compactCold = observe(paired, prefix, compact);
     const auto compactWarm = observe(paired, prefix, compact);
@@ -219,20 +292,21 @@ void verifyPublicCPUPrefix(bool vision)
     EXPECT_EQ(compactWarm.mtp.draft_steps, compactCold.mtp.draft_steps);
     EXPECT_EQ(compactWarm.mtp.accepted_tokens, compactCold.mtp.accepted_tokens);
     EXPECT_TRUE(compactWarm.mtp.enabled && compactWarm.mtp.stochastic_verify);
-    std::cout << "RealDrafterCPUPublic " << nlohmann::json{{"method", method}, {"vision", vision}, {"context", context},
+    std::cout << "RealDrafterPublic " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"vision", vision}, {"context", context},
         {"prefix", frontier}, {"prompt_tokens", promptIds.size()}, {"cold_logits", cold.logits},
         {"partial_logits", partial.logits}, {"cold_response", cold.tokens}, {"partial_response", partial.tokens},
         {"greedy_attempts", cold.mtp.draft_steps}, {"greedy_accepts", cold.mtp.accepted_tokens},
         {"compact_response", compactWarm.tokens}, {"attempts", compactWarm.mtp.draft_steps},
         {"accepts", compactWarm.mtp.accepted_tokens}}.dump() << '\n';
+    });
 }
 } // namespace
 
 TEST(DeepSeekV4RealDrafterCPUText, SpeculationMatchesTargetOnlyColdAndRestored)
-{ verifyPublicCPUPrefix(false); }
+{ verifyPublicSpeculation(false); }
 
 TEST(DeepSeekV4RealDrafterCPUVision, SpeculationMatchesTargetOnlyColdAndRestored)
-{ verifyPublicCPUPrefix(true); }
+{ verifyPublicSpeculation(true); }
 } // namespace llaminar2::test
 
 /** @brief Keep both original native model lifetimes within the canonical test process owner. */

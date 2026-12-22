@@ -330,7 +330,7 @@ namespace
             const GraphNodeRef &prior, const GraphNodeRef &mappedCombine,
             std::optional<DSparkPrefillHCTapeBinding> tape = {}) const
         {
-            require(!(verifier() && mappedCombine) && !program_ && !workspace_ && !decl_.priorFFN,
+            require(!program_ && !workspace_ && !decl_.priorFFN,
                 "DeepSeek-V4 may only attach preceding FFN during cold construction");
             auto decl = decl_;
             decl.priorFFN = PriorFFN::bind(graph, device(), extent(), prior, mappedCombine);

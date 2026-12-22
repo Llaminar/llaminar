@@ -3147,7 +3147,8 @@ namespace llaminar2
             const auto &loader = model_ctx->concreteLoader();
             // One whole continuation, or one equal member of a local tensor-parallel domain.
             const bool sharded = paired->members() > 1;
-            if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
+            // Other ranks may only serve experts of a tensor-parallel target.
+            if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || (mpi_ctx->world_size() != 1 && !sharded) ||
                 config.batch_size != 1 || config.pp_stage_config || static_cast<bool>(config.tp_ctx) != sharded ||
                 (sharded && (!config.tp_ctx->isLocal() || config.tp_ctx->degree() != paired->members())) ||
                 static_cast<bool>(config.moe_routed_expert_plan) != sharded || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||

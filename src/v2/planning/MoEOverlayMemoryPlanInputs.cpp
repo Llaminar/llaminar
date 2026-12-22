@@ -535,10 +535,10 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         throw std::invalid_argument("ExpertOverlay device capacity policy differs from its retained routed graph interval");
 
     const int decode_rows = retainsMTPGraphCapacity(mtp)
-        ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : 1;
+        ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : plan.speculative_target_rows;
     if (family.max_decode_rows != decode_rows ||
         family.max_request_count != plan.runtime.batch_size ||
-        family.max_mtp_draft_depth != resolveMTPRetainedDraftCapacity(mtp))
+        family.max_mtp_draft_depth != (retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1))
         throw std::invalid_argument("ExpertOverlay memory graph family differs from retained MTP/request capacity");
     if (request.prefill.bucket_rows.empty())
         throw std::invalid_argument("ExpertOverlay memory inputs require an explicit prefill graph bucket inventory");

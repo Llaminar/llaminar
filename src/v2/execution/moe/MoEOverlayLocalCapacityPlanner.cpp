@@ -1311,7 +1311,7 @@ namespace llaminar2
             if (rank_plan.speculation)
             {
                 const auto owner = [](const DevicePlanConfig &cfg) {
-                    return cfg.routed_projection_workspace == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+                    return cfg.device.is_cuda() && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph;
                 };
                 const auto members = std::count_if(configs.begin(), configs.end(), owner);
                 if (!input.declare_speculation || members != static_cast<std::ptrdiff_t>(rank_plan.local_tp_devices.size()))

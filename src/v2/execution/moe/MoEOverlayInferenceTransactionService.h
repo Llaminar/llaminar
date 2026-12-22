@@ -1022,6 +1022,16 @@ namespace llaminar2
         bool beginHostedContinuationGraphSequence(HostedGraphSequenceTransition transition,
             std::string *error = nullptr);
 
+        /**
+         * @brief Open the first graph sequence of a host-scheduled window whose width the device just selected.
+         * @param transition Ordinary decode for one row, or a speculative depth. Never terminal.
+         * @param error Receives a lifecycle error or a disagreement between symmetric participants.
+         * @return True once per command, or again for a participant with the same transition.
+         * @details Unlike @ref beginHostedContinuationGraphSequence, a window may start with a single target row.
+         */
+        bool beginHostedWindowGraphSequence(HostedGraphSequenceTransition transition,
+            std::string *error = nullptr);
+
         bool advanceHostedGraphSequence(
             std::uint64_t transaction_id,
             HostedGraphSequenceTransition transition,

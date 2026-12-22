@@ -409,7 +409,7 @@ namespace
         ResidentExpertPrefillWorkspace prepareResidentVerifier(DeviceWorkspaceManager &workspace, void *stream) override
         {
             if (params.phase != MoEOverlayServicePhaseHint::GroupedVerifier || params.live_rows ||
-                params.row_mode != MoEIntermediateShardRowMode::Grouped || local_result == LocalResult::RouteSlots)
+                params.row_mode != MoEIntermediateShardRowMode::Grouped)
                 throw std::invalid_argument("DeepSeek-V4 resident verifier requires a fixed-width CUDA F-shard source");
             return bindResident(workspace, stream);
         }
@@ -3703,7 +3703,7 @@ enum class ReturnRegion { DeviceTimeline, TicketCohort };
 
 bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     ComputeGraph &graph, const std::string &layer_prefix, ReturnRegion region = ReturnRegion::DeviceTimeline,
-    const std::int32_t *counted_rows = nullptr)
+    const DeviceRowRange &cohort_rows = DeviceRowRange::fullyActive(1))
 {
     const bool cohort = region == ReturnRegion::TicketCohort;
     auto reject = [&](const char *reason) -> bool {
@@ -3999,7 +3999,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     {
         // The paired rooted publication, not this transport, owns the factors
         // and the logical dense edge. Only the original slot bank is writable.
-        if (!counted_rows && rr.seq_len != 1) return reject("missing_cohort_count");
+        // Without a device count every captured row is live: one decode row, or one fixed verifier width.
+        if (cohort_rows.physicalRows() != rr.seq_len) return reject("cohort_row_extent_mismatch");
         route_params.output = nullptr;
         route_params.runtime_route_weights = {};
         route_params.routing_weights = nullptr;
@@ -4024,7 +4025,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         .row_capacity = rr.seq_len,
         .top_k = rr.top_k,
         .d_model = rr.d_model,
-        .live_rows = cohort ? counted_rows : live_rows,
+        .live_rows = cohort ? cohort_rows.countOwner() : live_rows,
         .slot_publication = cohort,
         .return_lanes = std::move(absorbed_return),
         .route_reduce = std::move(route_params),
@@ -4407,12 +4408,12 @@ bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::strin
 }
 
 void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
-    const std::int32_t *counted_rows)
+    const DeviceRowRange &rows)
 {
 #ifdef HAVE_CUDA
-    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort, counted_rows);
+    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort, rows);
 #else
-    (void)graph; (void)layer_prefix; (void)counted_rows;
+    (void)graph; (void)layer_prefix; (void)rows;
     throw std::logic_error("CUDA ticket cohort return requires the CUDA backend");
 #endif
 }

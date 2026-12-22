@@ -641,7 +641,7 @@ namespace
                 "DeepSeek-V4 hosted post lost the original HC/router tensor and live-row lineage");
             const bool groupedVerifier = verifier() && e.rows > 1;
             if (mapped_)
-                requirePost(shard_ && !verifier() && matchesMappedPostRouter(
+                requirePost(shard_ && matchesMappedPostRouter(
                     prefill() ? MoEOverlayServicePhaseHint::Prefill : MoEOverlayServicePhaseHint::Decode,
                     e.rows, shard_->declaration(), router_),
                     "DeepSeek-V4 mapped post requires the original phase, row mode and grouped router publication");
@@ -677,7 +677,7 @@ namespace
                 const bool originalRows = prefill()
                     ? p.phase == MoEOverlayServicePhaseHint::Prefill && p.live_rows &&
                         p.live_rows->captureIdentity() == prefill()->rows.captureIdentity()
-                    : verifier() ? p.phase == MoEOverlayServicePhaseHint::GroupedVerifier && !p.live_rows && !mapped_
+                    : verifier() ? p.phase == MoEOverlayServicePhaseHint::GroupedVerifier && !p.live_rows
                     : p.phase == MoEOverlayServicePhaseHint::Decode && !p.live_rows && e.rows == 1;
                 requirePost(originalRows && !hosted_ &&
                     p.hidden.tensor == router_.input && p.routing_indices.tensor == router_.output_indices &&
@@ -1613,7 +1613,7 @@ void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int w
 {
     requirePost(device.is_cuda() && width > 0, "DeepSeek-V4 verifier FFN needs exact positive local CUDA rows");
     const auto cut = originalPostAttentionCut(graph, device, frontiers, true);
-    requirePost(!cut.service && !cut.dispatch && !cut.acquire && !cut.fold && !cut.mappedReduction &&
+    requirePost(!cut.service && !cut.dispatch && !cut.acquire && !cut.fold &&
         static_cast<bool>(cut.shard) == (cut.sum && cut.ffnSum) && !(cut.shard && tape),
         "DeepSeek-V4 verifier FFN needs one local expert owner, or an F shard between its two original sums");
     auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::move(tape));

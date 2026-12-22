@@ -120,6 +120,7 @@ namespace llaminar2
         enum class DSparkCPUForcedOutput;
         class DeepSeekV4DSparkCUDAColdRequirements;
         class DeepSeekV4DSparkCUDAGeneration;
+        class ISpeculativeTargetHost;
         struct DSparkCUDAGenerationRequest;
         struct DSparkCUDAWindowResult;
     }
@@ -9831,6 +9832,10 @@ namespace llaminar2
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        class DSparkCUDATargetHost;
+        std::shared_ptr<deepseek4::ISpeculativeTargetHost> dspark_cuda_target_host_; ///< Tensor-parallel member only; retires before the program.
+        /** @return Host that records, arms and launches the target forwards of this tensor-parallel member. */
+        [[nodiscard]] std::shared_ptr<deepseek4::ISpeculativeTargetHost> makeDSparkCUDATargetHost();
         /** @brief Reset only paired request data on the original controller timeline. */
         void resetDSparkCUDARequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */

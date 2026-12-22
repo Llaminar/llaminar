@@ -206,8 +206,12 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
             const GraphComposer composer(graph);
             if (core_.config().deepseek_v4_verifier)
             {
+                if (it == layer_frontiers_.end())
+                    throw std::invalid_argument("DeepSeek-V4 verifier head lost its original dense TP layer");
+                const auto &fold = it->second.combine_node;
                 deepseek4::lowerTerminalHeadIngress(graph, device, DeviceRowRange::fullyActive(input.seq_len),
-                    composer.ref(upstream), {}, composer.ref(kDeepSeekV4HeadNorm), layerTape(last_layer));
+                    composer.ref(upstream), fold.empty() ? GraphNodeRef{} : composer.ref(fold),
+                    composer.ref(kDeepSeekV4HeadNorm), layerTape(last_layer));
                 return head;
             }
             const auto stageRows = core_.modelExtensionRows(input.seq_len, device);
@@ -1725,14 +1729,25 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         if (hasDenseAttentionTP())
         {
             const auto &recorded = layer_frontiers_.at(layer.layer);
+            const auto &plan = core_.config().moe.routed_expert_plan;
+            const bool mapped = plan && deepseek4::MappedShardDomain::bind(*plan).has_value();
             // The complete trunk of a sharded layer exists only after its FFN sum.
             // The next ingress, or the head, folds it and observes it for DSpark.
             if (layer.layer > 0)
                 deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
-                    composer.ref(recorded.q_norm_rope_node), {}, layerTape(layer.layer - 1));
-            deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
-                {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
-                 .projectionSum = composer.ref(recorded.projection_sum_node), .ffnSum = composer.ref(recorded.ffn_sum_node)}, {});
+                    composer.ref(recorded.q_norm_rope_node),
+                    mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{},
+                    layerTape(layer.layer - 1));
+            deepseek4::PostAttentionFrontier frontiers{
+                .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
+                .projectionSum = composer.ref(recorded.projection_sum_node), .ffnSum = composer.ref(recorded.ffn_sum_node)};
+            if (mapped)
+                frontiers.mapped = deepseek4::PostAttentionFrontier::Mapped{
+                    composer.ref(recorded.local_fragments_node), composer.ref(recorded.shared_partial_node),
+                    composer.ref(recorded.ordered_return_node), composer.ref(recorded.combine_node)};
+            deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len, frontiers, {});
+            if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+                lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, DeviceRowRange::fullyActive(input.seq_len));
             return;
         }
         deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
@@ -1849,7 +1864,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         // Validate and contract the original raw fragment producer first. The
         // authority alone imports mapped returns; peers retain their publication.
         if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
-            lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, prefill ? prefill->rows.countOwner() : nullptr);
+            lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, prefill ? prefill->rows : DeviceRowRange::fullyActive(1));
         else if (mapped && prefill)
         {
             auto *publisher = dynamic_cast<MoECanonicalRouteReduceStage *>(

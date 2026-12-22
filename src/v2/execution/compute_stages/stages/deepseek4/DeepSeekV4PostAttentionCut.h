@@ -138,8 +138,6 @@ namespace llaminar2::deepseek4
         OriginalPostAttentionCut out;
         out.terminal = frontiers.ffnWrite;
         out.ffnWrite = ffn;
-        if (verifier && frontiers.mapped)
-            throw std::invalid_argument("DeepSeek-V4 verifier FFN has no mapped CPU cohort");
         if (verifier && !frontiers.ffnSum)
         {
             composer.requireMember(frontiers.projection, "DeepSeek-V4 verifier output");

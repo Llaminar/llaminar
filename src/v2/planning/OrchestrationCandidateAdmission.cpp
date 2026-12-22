@@ -338,11 +338,13 @@ namespace llaminar2
             throw std::logic_error("Automatic GPU overlay admission requires production captured generation");
         const auto &runtime = ranks.front().runtime;
         const auto &mtp = runtime.mtp;
-        const int decode_rows = retainsMTPGraphCapacity(mtp) ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : 1;
+        const int decode_rows = retainsMTPGraphCapacity(mtp) ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp))
+            : ranks.front().speculative_target_rows;
         const auto family = resolveMoEOverlayInferenceGraphFamilyIdentity(loader, loader.architecture(), loader.blockCount(),
             retainsMTPGraphCapacity(mtp) ? MoEOverlayMTPGraphFamilyPolicy::RetainModelSidecars : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
             1, std::max(decode_rows, std::max(1, runtime.moe_routed_prefill.overlay_segment_rows)),
-            decode_rows, std::max(1, runtime.batch_size), resolveMTPRetainedDraftCapacity(mtp));
+            decode_rows, std::max(1, runtime.batch_size),
+            retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1);
         const auto &manifest = preparation->manifest(0,family.routedLayerCapacity(),family.routedLayerCapacity());
         const auto capacity_policy = resolveMoEOverlayCapacityAdmissionPolicy(
             overlay_plan, config, inventory.world_size, family.routedLayerCapacity(), profile.expert_count);

@@ -13,6 +13,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/ResolvedRankOrchestration.h"
+#include "planning/SpeculativePlacement.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/TensorParallelSourceDeclaration.h"
@@ -504,31 +505,6 @@ namespace llaminar2
              pair->origin == DrafterOrigin::External);
     }
 
-    /** @brief The two continuation shapes that a speculative transaction can own. */
-    enum class SpeculativePlacement { Unsupported, WholeDevice, LocalCUDATensorParallel };
-
-    /** @return The authored continuation shape, before the topology compiler binds it. */
-    static SpeculativePlacement speculativePlacement(const OrchestrationConfig &config, int worldSize)
-    {
-        if (worldSize != 1 || config.cpu_global_tp_all_local || !config.device_map.empty() || config.cpu_layers != 0 ||
-            config.pp_degree != 1 || config.tp_global_degree != 1)
-            return SpeculativePlacement::Unsupported;
-        if (const auto &plan = config.moe_routed_expert_plan)
-        {
-            // One domain owns the dense layers and every expert, on CUDA devices of this rank.
-            if (plan->domains.size() != 1 || plan->routed_tiers.size() != 1) return SpeculativePlacement::Unsupported;
-            const auto &domain = plan->domains.front();
-            const bool local = domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&
-                plan->continuation_domain == domain.name && plan->routed_tiers.front().domain == domain.name &&
-                std::ranges::all_of(domain.participants, [](const auto &device) { return device.device_type == DeviceType::CUDA; });
-            return local ? SpeculativePlacement::LocalCUDATensorParallel : SpeculativePlacement::Unsupported;
-        }
-        if (!config.device_for_this_rank || config.usesNamedDomains() || config.tp_degree != 1 || config.tp_local_degree != 1 ||
-            !config.tp_devices.empty())
-            return SpeculativePlacement::Unsupported;
-        return SpeculativePlacement::WholeDevice;
-    }
-
     // The reasons are the same for a required and an automatic request; only
     // their effect differs.
     std::optional<std::string> ResolvedRankOrchestration::speculationUnsupported(
@@ -539,14 +515,18 @@ namespace llaminar2
         const auto capabilities = modelCapabilitiesOf(model.memoryProfile().architecture);
         if (config.planning_mode == OrchestrationPlanningMode::Automatic)
             return "its placement is not resolved yet";
-        const auto placement = speculativePlacement(config, worldSize);
-        const bool sharded = placement == SpeculativePlacement::LocalCUDATensorParallel;
-        if (placement == SpeculativePlacement::Unsupported || (sharded && !capabilities.drafter_cuda_tensor_parallel))
+        const auto placement = deepseek4::speculativePlacement(config, worldSize);
+        const bool mixed = placement == deepseek4::SpeculativePlacement::CUDATensorParallelWithCPUExperts;
+        const bool sharded = mixed || placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel;
+        if (placement == deepseek4::SpeculativePlacement::Unsupported || (sharded && !capabilities.drafter_cuda_tensor_parallel) ||
+            (mixed && !capabilities.drafter_cuda_cpu_experts))
             return "it requires one explicit device or CPU NUMA node without TP, PP or ExpertOverlay";
         const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
+        if (sharded && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+            return "its experts must stay in place; add --moe-residency-maintenance off";
         if (config.prefix_cache.enabled && config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered)
             return "its prefix cache requires RAM or tiered storage";
@@ -877,6 +857,9 @@ namespace llaminar2
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
+        if (speculation) rank_plan.speculative_target_rows = speculation->comparisons() + 1;
+        // An expert-only rank follows the target's rows; the drafter belongs to the continuation.
+        if (speculation && overlay_execution && !overlay_execution->ownsContinuationGraph()) speculation.reset();
         if (speculation)
         {
             const bool sharded = rank_plan.usesLocalTP();
