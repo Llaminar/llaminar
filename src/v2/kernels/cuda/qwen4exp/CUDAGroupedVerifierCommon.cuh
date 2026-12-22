@@ -2609,7 +2609,9 @@ namespace llaminar2::cuda::grouped_verifier
         unsigned col,
         int32_t (&w_words)[8],
         DecodedVerifierBlockScale &out_scale,
-        const uint32_t *__restrict__ smem_iq2_lut = nullptr)
+        const uint32_t *__restrict__ smem_iq2_lut = nullptr,
+        std::size_t *cached_sb_idx = nullptr,
+        uint32_t *cached_sb_raw = nullptr)
     {
         using namespace ::llaminar2::cuda_native_quantised;
         using Traits = CodebookTraits<CodebookId>;
@@ -2836,8 +2838,36 @@ namespace llaminar2::cuda::grouped_verifier
                 qh_out = static_cast<uint16_t>(payload[4]) | (static_cast<uint16_t>(payload[5]) << 8u);
         }
         const auto meta_planes = ::llaminar2::native_quantised_scale::metadataPlanes(w);
-        const auto meta = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
-            meta_planes, ::llaminar2::native_quantised_scale::blockMajorAddress(meta_planes, static_cast<int>(blk), static_cast<int>(col), w.n));
+        const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(
+            meta_planes, static_cast<int>(blk), static_cast<int>(col), w.n);
+        ::llaminar2::native_quantised_superblock::StagedBlockMetadata meta{};
+        if constexpr (::llaminar2::native_quantised_superblock::isSuperblockCoded(CodebookId) &&
+                      (CodebookId == 5u || CodebookId == 7u || CodebookId == 8u ||
+                       CodebookId == 11u || CodebookId == 12u || CodebookId == 24u))
+        {
+            if (cached_sb_idx != nullptr && cached_sb_raw != nullptr && meta_planes.coded())
+            {
+                namespace sb = ::llaminar2::native_quantised_superblock;
+                const uint32_t code = sb::loadCode<CodebookId>(
+                    meta_planes.primary, addr.linear, meta_planes.code_bit_shift);
+                if (addr.superblock != *cached_sb_idx)
+                {
+                    *cached_sb_idx = addr.superblock;
+                    *cached_sb_raw = sb::loadSuperblock<CodebookId>(meta_planes.secondary, addr.superblock);
+                }
+                meta = sb::decodeSuperblockMetadata<CodebookId>(code, *cached_sb_raw);
+            }
+            else
+            {
+                meta = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta_planes, addr);
+            }
+        }
+        else
+        {
+            (void)cached_sb_idx;
+            (void)cached_sb_raw;
+            meta = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta_planes, addr);
+        }
         sc = meta.primary; sec = meta.secondary; emin = meta.emin;
         out_scale = decodeBlockScaleOnce<CodebookId>(sc, sec, emin, qh_out);
     }

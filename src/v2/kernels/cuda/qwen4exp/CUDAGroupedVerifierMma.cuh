@@ -423,8 +423,9 @@ namespace llaminar2::cuda::grouped_verifier
             {
                 const uint32_t idx = ((pkt.indices[g >> 2] >> (8 * (g & 3))) & 0xffu) |
                                      (((pkt.high_indices >> g) & 1u) << 8);
+                const uint32_t gval = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(d_iq3s_grid + idx);
                 w_words[g] = static_cast<int32_t>(
-                    verifier_iq3_apply_signs(__ldg(d_iq3s_grid + idx), (pkt.signs >> (4 * g)) & 0xfu));
+                    verifier_iq3_apply_signs(gval, (pkt.signs >> (4 * g)) & 0xfu));
             }
         }
         else if constexpr (CodebookId == 12)

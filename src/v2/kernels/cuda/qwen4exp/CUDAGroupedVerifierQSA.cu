@@ -498,6 +498,7 @@ namespace
             float up_r[4][kMaxM1RankBlocks][8];
             float logit[4][8];
             float mixed32[32];
+            unsigned done;
         } hc;
         struct
         {
@@ -564,6 +565,18 @@ namespace
         auto *down_r_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[4]);
         auto *down_r_scales = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
         auto *down_partials = reinterpret_cast<float *>(sb + inv.scratch_off[8]);
+        const std::size_t qsa_part_cap = (inv.scratch_bytes > inv.scratch_off[8])
+            ? ((inv.scratch_bytes - inv.scratch_off[8]) / sizeof(float))
+            : 0u;
+        const std::size_t up_done_off =
+            static_cast<std::size_t>(inv.hc_down.k_partitions) * static_cast<std::size_t>(inv.low_rank);
+        const bool fuse_up_q8 = (up_done_off + blocks_h <= qsa_part_cap) && ((H & 31u) == 0u);
+        if (bid == 0u && fuse_up_q8)
+        {
+            auto *up_done = reinterpret_cast<std::uint32_t *>(down_partials + up_done_off);
+            for (unsigned i = tid; i < blocks_h; i += kThreads)
+                up_done[i] = 0u;
+        }
 
         // Phase 0: Pre-append replay & row_params_out[0] for QSA layers (0 extra barriers!).
         if (bid == 0u && tid == 0u && (inv.replay_out != nullptr || inv.row_params_out != nullptr))
@@ -1060,6 +1073,26 @@ namespace
                         inv.mixed_out[gc] = mixed * 0.25f;
                     }
                 }
+                if (fuse_up_q8)
+                {
+                    __syncthreads();
+                    const unsigned blk32 = tile >> 2;
+                    if (tid == 0u)
+                    {
+                        auto *up_done = reinterpret_cast<std::uint32_t *>(down_partials + up_done_off);
+                        std::uint32_t prev = 0u;
+                        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                     : "=r"(prev) : "l"(up_done + blk32) : "memory");
+                        sh.hc.done = prev + 1u;
+                    }
+                    __syncthreads();
+                    if (sh.hc.done == 4u && warp == 0u)
+                    {
+                        const float v = __ldcg(inv.mixed_out + ((blk32 << 5) | lane));
+                        original_single_q8::publish(
+                            v, true, norm_codes + (blk32 << 5), norm_scales + blk32, nullptr, lane);
+                    }
+                }
                 if (tile + gdim < ch_tiles)
                     __syncthreads();
             }
@@ -1091,33 +1124,38 @@ namespace
             const float *mixed = inv.mixed_out;
             if (use_smem_qkv)
             {
-                const unsigned q_ctas = (blocks_h + 7u) >> 3;
-                if (bid < q_ctas)
+                if (!fuse_up_q8)
                 {
-                    for (unsigned b = bid * 8u + warp; b < blocks_h; b += gdim * 8u)
+                    const unsigned q_ctas = (blocks_h + 7u) >> 3;
+                    if (bid < q_ctas)
                     {
-                        const float v = mixed[(b << 5) | lane];
-                        original_single_q8::publish(v, true, norm_codes + (b << 5), norm_scales + b, nullptr, lane);
+                        for (unsigned b = bid * 8u + warp; b < blocks_h; b += gdim * 8u)
+                        {
+                            const float v = mixed[(b << 5) | lane];
+                            original_single_q8::publish(v, true, norm_codes + (b << 5), norm_scales + b, nullptr, lane);
+                        }
                     }
+                    else if (gdim > q_ctas)
+                    {
+                        constexpr std::size_t kQkvPayBytes = (QkvCb == 19u) ? 32u : 24u;
+                        const std::size_t wq_bytes = static_cast<std::size_t>(blocks_h) * wq_n * kQkvPayBytes;
+                        const std::size_t cap_lines = min(wq_bytes, std::size_t{4u << 20}) >> 7;
+                        const std::size_t cl = static_cast<std::size_t>(bid - q_ctas) * kThreads + tid;
+                        if (cl < cap_lines)
+                            prefetchGlobalL2(inv.wq.weights.payload + (cl << 7));
+                    }
+                    grid.sync();
                 }
-                else if (gdim > q_ctas)
-                {
-                    constexpr std::size_t kQkvPayBytes = (QkvCb == 19u) ? 32u : 24u;
-                    const std::size_t wq_bytes = static_cast<std::size_t>(blocks_h) * wq_n * kQkvPayBytes;
-                    const std::size_t cap_lines = min(wq_bytes, std::size_t{4u << 20}) >> 7;
-                    const std::size_t cl = static_cast<std::size_t>(bid - q_ctas) * kThreads + tid;
-                    if (cl < cap_lines)
-                        prefetchGlobalL2(inv.wq.weights.payload + (cl << 7));
-                }
-                grid.sync();
 
                 const unsigned wq_bps = static_cast<unsigned>(inv.wq.blocks_per_partition);
                 const unsigned wk_bps = static_cast<unsigned>(inv.wk.blocks_per_partition);
                 const unsigned wv_bps = static_cast<unsigned>(inv.wv.blocks_per_partition);
                 const unsigned wq_sub16 = wq_n >> 4;
-                const unsigned wk_sub8 = wk_n >> 3;
-                const unsigned wv_sub8 = wv_n >> 3;
-                const unsigned tot_qkv = wq_sub16 + wk_sub8 + wv_sub8;
+                const bool use_kv16 = (((wk_n | wv_n) & 15u) == 0u) &&
+                    ((wq_sub16 + (wk_n >> 3) + (wv_n >> 3)) > gdim);
+                const unsigned wk_sub = use_kv16 ? (wk_n >> 4) : (wk_n >> 3);
+                const unsigned wv_sub = use_kv16 ? (wv_n >> 4) : (wv_n >> 3);
+                const unsigned tot_qkv = wq_sub16 + wk_sub + wv_sub;
 
 #pragma unroll 1
                 for (unsigned tile = bid; tile < tot_qkv; tile += gdim)
@@ -1184,61 +1222,117 @@ namespace
                     }
                     else
                     {
-                        const bool is_k = (tile < wq_sub16 + wk_sub8);
-                        const unsigned sub = is_k ? (tile - wq_sub16) : (tile - wq_sub16 - wk_sub8);
-                        const unsigned col_base = sub << 3;
+                        const bool is_k = (tile < wq_sub16 + wk_sub);
+                        const unsigned sub = is_k ? (tile - wq_sub16) : (tile - wq_sub16 - wk_sub);
+                        const unsigned col_base = sub << (use_kv16 ? 4u : 3u);
                         const unsigned kb = is_k ? wk_kb : wv_kb;
                         const unsigned bps = is_k ? wk_bps : wv_bps;
                         const auto &w_mat = is_k ? inv.wk.weights : inv.wv.weights;
-                        if constexpr (QkvCb == 19u)
+                        if (use_kv16)
                         {
-                            const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
-                            const unsigned col_in_sub = lane >> 2;
-                            const unsigned q_part = lane & 3u;
-#pragma unroll 1
-                            for (unsigned p = warp; p < kb; p += 8u)
+                            if constexpr (QkvCb == 19u)
                             {
-                                const unsigned b0 = p * bps;
-                                const unsigned b1 = min(blocks_h, b0 + bps);
-                                const float sum = accQ8SubTile8CsSmem(
-                                    w_mat, w_sc, norm_codes, norm_scales, col_base, b0, b1, lane);
-                                if (q_part == 0u)
-                                    sh.part8[p][col_in_sub] = sum;
+                                const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
+                                const unsigned col_in_sub = lane >> 1;
+                                const unsigned q_part = lane & 1u;
+#pragma unroll 1
+                                for (unsigned p = warp; p < kb; p += 8u)
+                                {
+                                    const unsigned b0 = p * bps;
+                                    const unsigned b1 = min(blocks_h, b0 + bps);
+                                    const float sum = accQ8SubTile16CsL1(
+                                        w_mat, w_sc, norm_codes, norm_scales, col_base, b0, b1, lane);
+                                    if (q_part == 0u)
+                                        sh.part16[p][col_in_sub] = sum;
+                                }
+                            }
+                            else
+                            {
+                                const unsigned hw = tid >> 4;
+                                const unsigned col_in_sub = tid & 15u;
+#pragma unroll 1
+                                for (unsigned p = hw; p < kb; p += 16u)
+                                {
+                                    const unsigned b0 = p * bps;
+                                    const unsigned b1 = min(blocks_h, b0 + bps);
+                                    sh.part16[p][col_in_sub] = accQ6KColCsL1(
+                                        w_mat, norm_codes, norm_scales, col_base + col_in_sub, b0, b1);
+                                }
+                            }
+                            __syncthreads();
+                            if (tid < 16u)
+                            {
+                                float tot = 0.0f;
+                                unsigned p = 0u;
+#pragma unroll 1
+                                for (; p + 3u < kb; p += 4u)
+                                {
+                                    const float v0 = sh.part16[p + 0u][tid];
+                                    const float v1 = sh.part16[p + 1u][tid];
+                                    const float v2 = sh.part16[p + 2u][tid];
+                                    const float v3 = sh.part16[p + 3u][tid];
+                                    tot = __fadd_rn(tot, v0);
+                                    tot = __fadd_rn(tot, v1);
+                                    tot = __fadd_rn(tot, v2);
+                                    tot = __fadd_rn(tot, v3);
+                                }
+                                for (; p < kb; ++p)
+                                    tot = __fadd_rn(tot, sh.part16[p][tid]);
+                                (is_k ? inv.wk.output : inv.wv.output)[col_base + tid] = tot;
                             }
                         }
                         else
                         {
-                            const unsigned sg = tid >> 3;
-                            const unsigned col_in_sub = tid & 7u;
-#pragma unroll 1
-                            for (unsigned p = sg; p < kb; p += 32u)
+                            if constexpr (QkvCb == 19u)
                             {
-                                const unsigned b0 = p * bps;
-                                const unsigned b1 = min(blocks_h, b0 + bps);
-                                sh.part8[p][col_in_sub] = accQ6KColCsL1(
-                                    w_mat, norm_codes, norm_scales, col_base + col_in_sub, b0, b1);
-                            }
-                        }
-                        __syncthreads();
-                        if (tid < 8u)
-                        {
-                            float tot = 0.0f;
-                            unsigned p = 0u;
+                                const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
+                                const unsigned col_in_sub = lane >> 2;
+                                const unsigned q_part = lane & 3u;
 #pragma unroll 1
-                            for (; p + 3u < kb; p += 4u)
-                            {
-                                const float v0 = sh.part8[p + 0u][tid];
-                                const float v1 = sh.part8[p + 1u][tid];
-                                const float v2 = sh.part8[p + 2u][tid];
-                                const float v3 = sh.part8[p + 3u][tid];
-                                tot = __fadd_rn(tot, v0);
-                                tot = __fadd_rn(tot, v1);
-                                tot = __fadd_rn(tot, v2);
-                                tot = __fadd_rn(tot, v3);
+                                for (unsigned p = warp; p < kb; p += 8u)
+                                {
+                                    const unsigned b0 = p * bps;
+                                    const unsigned b1 = min(blocks_h, b0 + bps);
+                                    const float sum = accQ8SubTile8CsSmem(
+                                        w_mat, w_sc, norm_codes, norm_scales, col_base, b0, b1, lane);
+                                    if (q_part == 0u)
+                                        sh.part8[p][col_in_sub] = sum;
+                                }
                             }
-                            for (; p < kb; ++p)
-                                tot = __fadd_rn(tot, sh.part8[p][tid]);
-                            (is_k ? inv.wk.output : inv.wv.output)[col_base + tid] = tot;
+                            else
+                            {
+                                const unsigned sg = tid >> 3;
+                                const unsigned col_in_sub = tid & 7u;
+#pragma unroll 1
+                                for (unsigned p = sg; p < kb; p += 32u)
+                                {
+                                    const unsigned b0 = p * bps;
+                                    const unsigned b1 = min(blocks_h, b0 + bps);
+                                    sh.part8[p][col_in_sub] = accQ6KColCsL1(
+                                        w_mat, norm_codes, norm_scales, col_base + col_in_sub, b0, b1);
+                                }
+                            }
+                            __syncthreads();
+                            if (tid < 8u)
+                            {
+                                float tot = 0.0f;
+                                unsigned p = 0u;
+#pragma unroll 1
+                                for (; p + 3u < kb; p += 4u)
+                                {
+                                    const float v0 = sh.part8[p + 0u][tid];
+                                    const float v1 = sh.part8[p + 1u][tid];
+                                    const float v2 = sh.part8[p + 2u][tid];
+                                    const float v3 = sh.part8[p + 3u][tid];
+                                    tot = __fadd_rn(tot, v0);
+                                    tot = __fadd_rn(tot, v1);
+                                    tot = __fadd_rn(tot, v2);
+                                    tot = __fadd_rn(tot, v3);
+                                }
+                                for (; p < kb; ++p)
+                                    tot = __fadd_rn(tot, sh.part8[p][tid]);
+                                (is_k ? inv.wk.output : inv.wv.output)[col_base + tid] = tot;
+                            }
                         }
                     }
                     if (tile + gdim < tot_qkv)
@@ -1249,27 +1343,27 @@ namespace
             {
             if (flat_qkv)
             {
-                // Phase 4a: Quantize mixed_out ONCE across ceil(blocks_h/8) CTAs (10 CTAs for H=2560!)
-                // into dead norm_codes/norm_scales (2,880 B << 100 KB L1), eliminating 3.2 MB redundant
-                // L2->SMEM quantization; idle CTAs warm the first ~4 MiB of wq payload into 6 MiB L2!
-                const unsigned q_ctas = (blocks_h + 7u) >> 3;
-                if (bid < q_ctas)
+                if (!fuse_up_q8)
                 {
-                    for (unsigned b = bid * 8u + warp; b < blocks_h; b += gdim * 8u)
+                    const unsigned q_ctas = (blocks_h + 7u) >> 3;
+                    if (bid < q_ctas)
                     {
-                        const float v = mixed[(b << 5) | lane];
-                        original_single_q8::publish(v, true, norm_codes + (b << 5), norm_scales + b, nullptr, lane);
+                        for (unsigned b = bid * 8u + warp; b < blocks_h; b += gdim * 8u)
+                        {
+                            const float v = mixed[(b << 5) | lane];
+                            original_single_q8::publish(v, true, norm_codes + (b << 5), norm_scales + b, nullptr, lane);
+                        }
                     }
+                    else if (gdim > q_ctas)
+                    {
+                        const std::size_t wq_bytes = static_cast<std::size_t>(blocks_h) * wq_n * 32u;
+                        const std::size_t cap_lines = min(wq_bytes, std::size_t{4u << 20}) >> 7;
+                        const std::size_t cl = static_cast<std::size_t>(bid - q_ctas) * kThreads + tid;
+                        if (cl < cap_lines)
+                            prefetchGlobalL2(inv.wq.weights.payload + (cl << 7));
+                    }
+                    grid.sync();
                 }
-                else if (gdim > q_ctas)
-                {
-                    const std::size_t wq_bytes = static_cast<std::size_t>(blocks_h) * wq_n * 32u;
-                    const std::size_t cap_lines = min(wq_bytes, std::size_t{4u << 20}) >> 7;
-                    const std::size_t cl = static_cast<std::size_t>(bid - q_ctas) * kThreads + tid;
-                    if (cl < cap_lines)
-                        prefetchGlobalL2(inv.wq.weights.payload + (cl << 7));
-                }
-                grid.sync();
 
                 const unsigned wq_bps = static_cast<unsigned>(inv.wq.blocks_per_partition);
                 const unsigned wk_bps = static_cast<unsigned>(inv.wk.blocks_per_partition);

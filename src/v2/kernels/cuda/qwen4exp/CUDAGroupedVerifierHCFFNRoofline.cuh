@@ -554,6 +554,40 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     }
                                 }
                             }
+                            else if constexpr (CB == 11u && PrimaryOnly)
+                            {
+                                if (valid_col)
+                                {
+                                    std::size_t elem = static_cast<std::size_t>(b0) * n + col;
+#pragma unroll 1
+                                    for (unsigned b = b0; b < b1; ++b)
+                                    {
+                                        const uint8_t *pp = w_cur.payload + elem * 13u;
+                                        const uint32_t hi8 = __ldg(pp + 8);
+                                        int32_t ww[8];
+#pragma unroll
+                                        for (int g = 0; g < 8; ++g)
+                                        {
+                                            const uint32_t idx = static_cast<uint32_t>(__ldg(pp + g)) | (((hi8 >> g) & 1u) << 8);
+                                            const uint32_t sb = __ldg(pp + 9 + (g >> 1));
+                                            const uint32_t gval = smem_iq3_lut ? smem_iq3_lut[idx] : __ldg(d_iq3s_grid + idx);
+                                            ww[g] = static_cast<int32_t>(iq3ApplySigns(gval, (g & 1) ? (sb >> 4) : (sb & 0xfu)));
+                                        }
+                                        const uint32_t code = ::llaminar2::native_quantised_superblock::loadCode<11>(
+                                            mp_cur.primary, elem, mp_cur.code_bit_shift);
+                                        const std::size_t sb_i = static_cast<std::size_t>((b + mp_cur.superblock_phase) >> 3) * n + col;
+                                        if (sb_i != sb_idx)
+                                        {
+                                            sb_idx = sb_i;
+                                            sb_raw = ::llaminar2::native_quantised_superblock::loadSuperblock<11>(mp_cur.secondary, sb_i);
+                                        }
+                                        const auto meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<11>(code, sb_raw);
+                                        const auto ws = grouped_verifier::decodeBlockScaleOnce<11>(meta.primary, meta.secondary, 0u, 0u);
+                                        accum_all_rows(ww, b, ws);
+                                        elem += n;
+                                    }
+                                }
+                            }
                             else if constexpr (CB == 19u && PrimaryOnly)
                             {
                                 // 1-block-ahead pipelined Q8_0 (32 B/col = 2 x uint4, verified 0B spills!)
@@ -717,7 +751,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             grouped_verifier::VerifierProjectShared *sh_ptr)
         {
             static_assert(CB == 0u || CB == 4u || CB == 5u || CB == 6u ||
-                          CB == 7u || CB == 8u || CB == 19u || CB == 26u);
+                          CB == 7u || CB == 8u || CB == 11u || CB == 19u || CB == 24u || CB == 26u);
             using namespace ::llaminar2::cuda_native_quantised;
             using namespace ::llaminar2::native_quantised_scale;
             using Traits = CodebookTraits<CB>;
@@ -779,7 +813,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
             // bps == 1 needs ONLY 4 accumulator regs (no part[4]!), so keep acc[4] in registers on all
             // hot production codebooks and use SMEM acc only for r_cnt>1 on Q6_K/IQ4_NL/Q5_0 (0B spills!).
-            constexpr bool kRegAccum = (CB == 26u || CB == 19u || CB == 7u || CB == 0u || CB == 5u);
+            constexpr bool kRegAccum = (CB == 26u || CB == 19u || CB == 7u || CB == 0u);
             const unsigned tid = readTidFresh();
             const unsigned warp = tid >> 5;
             const unsigned lane = tid & 31u;
@@ -1033,14 +1067,41 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     for (unsigned b = 0u; b < blocks; ++b)
                     {
                         const std::size_t elem = static_cast<std::size_t>(b) * n + col;
+                        grouped_verifier::DecodedVerifierBlockScale ws{};
+                        if (half == 0u && valid_col)
+                        {
+                            const auto mp_loc = metadataPlanes(w);
+                            const auto addr = blockMajorAddress(mp_loc, b, col, n);
+                            const auto meta = grouped_verifier::loadVerifierBlockMetadataCached<CB, kForm>(
+                                mp_loc, addr, 0u, cached_sb_idx, cached_sb_raw);
+                            ws = grouped_verifier::decodeBlockScaleOnce<CB>(
+                                meta.primary, meta.secondary, meta.emin, uint16_t{0});
+                        }
+
                         uint32_t l0 = 0u, h0 = 0u, l1 = 0u, h1 = 0u;
-                        if constexpr (CB == 4u)
+                        if constexpr (CB == 4u || CB == 24u)
                         {
                             const uint2 w_cur = valid_col
                                 ? grouped_verifier::ldGlobalCsU2(reinterpret_cast<const uint2 *>(w.payload + elem * 16u) + half)
                                 : make_uint2(0u, 0u);
-                            nibble_lut_decode_word<4>(w_cur.x, l0, h0);
-                            nibble_lut_decode_word<4>(w_cur.y, l1, h1);
+                            nibble_lut_decode_word<CB>(w_cur.x, l0, h0);
+                            nibble_lut_decode_word<CB>(w_cur.y, l1, h1);
+                        }
+                        else if constexpr (CB == 11u)
+                        {
+                            if (valid_col)
+                            {
+                                const uint8_t *pp = w.payload + elem * 13u;
+                                const uint32_t hi8 = __ldg(pp + 8);
+                                const unsigned g_lo = half * 2u;
+                                const uint32_t s_lo = __ldg(pp + 9 + half);
+                                l0 = iq3ApplySigns(__ldg(d_iq3s_grid + (static_cast<uint32_t>(__ldg(pp + g_lo)) | (((hi8 >> g_lo) & 1u) << 8))), s_lo & 0xfu);
+                                l1 = iq3ApplySigns(__ldg(d_iq3s_grid + (static_cast<uint32_t>(__ldg(pp + g_lo + 1u)) | (((hi8 >> (g_lo + 1u)) & 1u) << 8))), (s_lo >> 4) & 0xfu);
+                                const uint32_t s_hi = __ldg(pp + 11 + half);
+                                const unsigned g_hi = 4u + g_lo;
+                                h0 = iq3ApplySigns(__ldg(d_iq3s_grid + (static_cast<uint32_t>(__ldg(pp + g_hi)) | (((hi8 >> g_hi) & 1u) << 8))), s_hi & 0xfu);
+                                h1 = iq3ApplySigns(__ldg(d_iq3s_grid + (static_cast<uint32_t>(__ldg(pp + g_hi + 1u)) | (((hi8 >> (g_hi + 1u)) & 1u) << 8))), (s_hi >> 4) & 0xfu);
+                            }
                         }
                         else if constexpr (CB == 5u)
                         {
@@ -1083,17 +1144,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             h0 = q6k_decode_4_signed((ql.x >> 4) & 0x0F0F0F0Fu, (qh.y >> sh0) & 0xFFu);
                             l1 = q6k_decode_4_signed(ql.y & 0x0F0F0F0Fu, (qh.x >> (sh0 + 8u)) & 0xFFu);
                             h1 = q6k_decode_4_signed((ql.y >> 4) & 0x0F0F0F0Fu, (qh.y >> (sh0 + 8u)) & 0xFFu);
-                        }
-
-                        grouped_verifier::DecodedVerifierBlockScale ws{};
-                        if (half == 0u && valid_col)
-                        {
-                            const auto mp_loc = metadataPlanes(w);
-                            const auto addr = blockMajorAddress(mp_loc, b, col, n);
-                            const auto meta = grouped_verifier::loadVerifierBlockMetadataCached<CB, kForm>(
-                                mp_loc, addr, 0u, cached_sb_idx, cached_sb_raw);
-                            ws = grouped_verifier::decodeBlockScaleOnce<CB>(
-                                meta.primary, meta.secondary, meta.emin, uint16_t{0});
                         }
 
 #pragma unroll
@@ -1179,7 +1229,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             grouped_verifier::VerifierProjectShared *sh_ptr)
         {
             static_assert(CB == 0u || CB == 4u || CB == 5u || CB == 6u || CB == 7u ||
-                          CB == 8u || CB == 12u || CB == 19u || CB == 24u);
+                          CB == 8u || CB == 11u || CB == 12u || CB == 19u || CB == 24u);
             using namespace ::llaminar2::cuda_native_quantised;
             using namespace ::llaminar2::native_quantised_scale;
             using Traits = CodebookTraits<CB>;

@@ -1652,29 +1652,49 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // the resident-input definition, not the source executable.
                 arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
             }
+            CapturedGraphExecutableInventory exec_inventory{
+                .model_graph_identity_count = executable_count,
+                .model_graph_topology_variant_count = 1u,
+                .auxiliary_executable_count =
+                    (cfg.captured_serving_graphs.ordinary_generation
+                        ? OrdinaryGenerationGraphPlan::additionalExecutableCount(
+                            cfg.device,
+                            cfg.captured_serving_graphs.mtp_graph_owners.retainsGraphCapacity(),
+                            generation_execution,
+                            cfg.captured_serving_graphs.generation_parent_role,
+                            cfg.captured_serving_graphs.sparse_query_program_count) +
+                            OrdinaryGenerationGraphPlan::pipelineForwardOnlyExecutableCount(
+                                cfg.captured_serving_graphs.sparse_query_program_count,
+                                cfg.pipeline_forward_only_graph_owner)
+                        : 0u) +
+                    graph_owners.generalAuxiliaryExecutableSlotCount(),
+                .bounded_helper_executable_count =
+                    graph_owners.boundedHelperExecutableSlotCount(),
+                .cuda_arrival_owners = std::move(arrival),
+            };
+            if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
+                profile.flash_next.has_value() && cfg.total_shards == 1)
+            {
+                // Single-GPU CUDA QFN executes all main forwards in persistent
+                // megakernels (capture-enforced as BoundedMegakernel by
+                // Qwen4ExpGraph) and 1L MTP sidecars as BoundedFlatHelper
+                // (capture-enforced by Qwen4ExpPredictorGraph).
+                const std::size_t micro_helper_slots = exec_inventory.bounded_helper_executable_count;
+                const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
+                if (exec_inventory.auxiliary_executable_count >= sidecar_slots)
+                {
+                    exec_inventory.auxiliary_executable_count -= sidecar_slots;
+                    exec_inventory.bounded_helper_executable_count += sidecar_slots;
+                }
+                exec_inventory.bounded_micro_helper_executable_count = micro_helper_slots;
+                exec_inventory.bounded_megakernel_executable_count =
+                    exec_inventory.model_graph_identity_count * exec_inventory.model_graph_topology_variant_count +
+                    exec_inventory.auxiliary_executable_count;
+            }
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
-                    CapturedGraphExecutableInventory{
-                        .model_graph_identity_count = executable_count,
-                        .model_graph_topology_variant_count = 1u,
-                        .auxiliary_executable_count =
-                            (cfg.captured_serving_graphs.ordinary_generation
-                                ? OrdinaryGenerationGraphPlan::additionalExecutableCount(
-                                    cfg.device,
-                                    cfg.captured_serving_graphs.mtp_graph_owners.retainsGraphCapacity(),
-                                    generation_execution,
-                                    cfg.captured_serving_graphs.generation_parent_role,
-                                    cfg.captured_serving_graphs.sparse_query_program_count) +
-                                    OrdinaryGenerationGraphPlan::pipelineForwardOnlyExecutableCount(
-                                        cfg.captured_serving_graphs.sparse_query_program_count,
-                                        cfg.pipeline_forward_only_graph_owner)
-                                : 0u) +
-                            graph_owners.generalAuxiliaryExecutableSlotCount(),
-                        .bounded_helper_executable_count =
-                            graph_owners.boundedHelperExecutableSlotCount(),
-                        .cuda_arrival_owners = std::move(arrival),
-                    });
+                    std::move(exec_inventory));
         }
 
         if (cfg.device.is_gpu())

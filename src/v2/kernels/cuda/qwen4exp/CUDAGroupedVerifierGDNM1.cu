@@ -270,7 +270,7 @@ namespace
     }
 
     /** @brief Exact 0-ULP single-thread Q8_0 (CB=19) column partition accumulator (zero warp shuffles, 1-blk prefetch). */
-    __device__ __forceinline__ float accQ8ColCsL1(
+    [[maybe_unused]] __device__ __forceinline__ float accQ8ColCsL1(
         const DeviceNativeQuantisedMatrixDesc &w,
         const uint16_t *__restrict__ w_scales,
         const std::int8_t *__restrict__ act_codes,
@@ -342,11 +342,11 @@ namespace
         const bool is_coded = mp.coded();
         std::size_t cached_sb_idx = ~std::size_t{0};
         uint32_t cached_sb_raw = 0u;
+        std::size_t elem = static_cast<std::size_t>(b_begin) * n + col;
         float sum = 0.0f;
 #pragma unroll 1
         for (unsigned b = b_begin; b < b_end; ++b)
         {
-            const std::size_t elem = static_cast<std::size_t>(b) * n + col;
             const uint32_t *p32 = reinterpret_cast<const uint32_t *>(w.payload + elem * 20u);
             const uint32_t r0 = ldCsU32(p32 + 0u);
             const uint32_t r1 = ldCsU32(p32 + 1u);
@@ -403,6 +403,7 @@ namespace
             c = device_native_quantised_contract::accumulate(
                 c, device_native_quantised_contract::singleScaleCorrection((s0 + s1) + (s2 + s3), wm, asc));
             sum = __fadd_rn(sum, c);
+            elem += n;
         }
         return sum;
     }
@@ -452,7 +453,8 @@ namespace
             alignas(16) float r_scales[kMaxM1RankBlocks];
             float up_p[4][kMaxM1RankBlocks][8];
             float up_r[4][kMaxM1RankBlocks][8];
-        } hc; // 3,280 B
+            unsigned done;
+        } hc; // 3,284 B
         struct
         {
             alignas(16) float s_stage[128][17]; // 8,704 B (8 or 16 v-cols/CTA transpose with +1 bank-conflict pad)
@@ -466,6 +468,7 @@ namespace
         struct
         {
             float warp_sums[8];
+            unsigned done;
         } gn;
     };
     static_assert(sizeof(GDNM1Shared) <= 12288u);
@@ -516,13 +519,22 @@ namespace
         //          || non-blocking L2 prefetch of hc_down + zero atomic completion counters
         // ---------------------------------------------------------------------
         const unsigned down_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+        const unsigned n_v_u_init = static_cast<unsigned>(inv.n_v_heads);
         const std::size_t flat_cap = (inv.scratch_bytes > inv.scratch_off[9])
             ? ((inv.scratch_bytes - inv.scratch_off[9]) / sizeof(float))
             : 0u;
         const std::size_t hd_done_off = static_cast<std::size_t>(down_kb) * r_dim;
         const bool has_hd_done_space = (hd_done_off + 16u <= flat_cap);
-        if (bid == 0u && tid < 16u && has_hd_done_space)
-            reinterpret_cast<std::uint32_t *>(flat_partials + hd_done_off)[tid] = 0u;
+        const bool fuse_up_q8 = (hd_done_off + 16u + blocks_h <= flat_cap) && ((H & 31u) == 0u);
+        const bool fuse_rec_gn = (hd_done_off + 16u + blocks_h + n_v_u_init <= flat_cap);
+        if (bid == 0u && has_hd_done_space)
+        {
+            const unsigned n_zero = fuse_rec_gn ? (16u + blocks_h + n_v_u_init)
+                                                : (fuse_up_q8 ? (16u + blocks_h) : 16u);
+            auto *done_base = reinterpret_cast<std::uint32_t *>(flat_partials + hd_done_off);
+            for (unsigned i = tid; i < n_zero; i += kThreads)
+                done_base[i] = 0u;
+        }
 
         if (bid < 4u)
         {
@@ -567,17 +579,6 @@ namespace
                 if (br + gdim < 4u)
                     __syncthreads();
             }
-        }
-        else if (gdim > 4u)
-        {
-            const std::size_t d_elems = static_cast<std::size_t>(inv.hc_down.weights.blocks_per_row) * r_dim;
-            const std::size_t p_lines = (d_elems * 32u) >> 7;
-            const std::size_t s_lines = (d_elems * 2u) >> 7;
-            const std::size_t cl = static_cast<std::size_t>(bid - 4u) * kThreads + tid;
-            if (cl < p_lines)
-                prefetchGlobalL2(inv.hc_down.weights.payload + (cl << 7));
-            else if (cl - p_lines < s_lines)
-                prefetchGlobalL2(static_cast<const unsigned char *>(inv.hc_down.weights.scales) + ((cl - p_lines) << 7));
         }
         grid.sync();
 
@@ -1049,6 +1050,26 @@ namespace
                         inv.mixed_out[gc] = mixed * 0.25f;
                     }
                 }
+                if (fuse_up_q8)
+                {
+                    __syncthreads();
+                    const unsigned blk32 = tile >> 2;
+                    if (tid == 0u)
+                    {
+                        auto *up_done = reinterpret_cast<std::uint32_t *>(flat_partials + hd_done_off + 16u);
+                        std::uint32_t prev = 0u;
+                        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                     : "=r"(prev) : "l"(up_done + blk32) : "memory");
+                        sh.hc.done = prev + 1u;
+                    }
+                    __syncthreads();
+                    if (sh.hc.done == 4u && warp == 0u)
+                    {
+                        const float v = __ldcg(inv.mixed_out + ((blk32 << 5) | lane));
+                        original_single_q8::publish(
+                            v, true, norm_codes + (blk32 << 5), norm_scales + blk32, nullptr, lane);
+                    }
+                }
                 if (tile + gdim < ch_tiles)
                     __syncthreads();
             }
@@ -1057,12 +1078,13 @@ namespace
 
         // ---------------------------------------------------------------------
         // Phase 4a: SingleQ8 of mixed_out into L1-hot norm_codes/norm_scales
-        //           || non-blocking L2 prefetch of w_qkv
+        //           (skipped completely when fused via 4-CTA atomic in Phase 3!)
         // ---------------------------------------------------------------------
         const unsigned qkv_n = static_cast<unsigned>(inv.qkv.weights.n);
         const unsigned z_n = static_cast<unsigned>(inv.z.weights.n);
         const unsigned qkv_kb = static_cast<unsigned>(inv.qkv.k_partitions);
         const unsigned z_kb = static_cast<unsigned>(inv.z.k_partitions);
+        if (!fuse_up_q8)
         {
             const unsigned q_ctas = (blocks_h + 7u) >> 3;
             if (bid < q_ctas)
@@ -1073,60 +1095,67 @@ namespace
                     original_single_q8::publish(v, true, norm_codes + (b << 5), norm_scales + b, nullptr, lane);
                 }
             }
-            else if (gdim > q_ctas)
-            {
-                constexpr std::size_t kQkvPayBytes = (QkvZCb == 19u) ? 32u : 20u;
-                const std::size_t qkv_bytes = static_cast<std::size_t>(blocks_h) * qkv_n * kQkvPayBytes;
-                const std::size_t cap_lines = min(qkv_bytes, std::size_t{4u << 20}) >> 7;
-                const std::size_t cl = static_cast<std::size_t>(bid - q_ctas) * kThreads + tid;
-                if (cl < cap_lines)
-                    prefetchGlobalL2(inv.qkv.weights.payload + (cl << 7));
-            }
+            grid.sync();
         }
-        grid.sync();
 
         // ---------------------------------------------------------------------
-        // Phase 4b+5 (FUSED): 16-col/CTA w_qkv + wave-exact 32-col/CTA w_z (when z_kb <= 40)
-        // with in-CTA SMEM ascending fold + inline 4-tap shortConv1d + SiLU + conv_state || alpha/beta
-        // (256+64 = 320 CTAs = exact 1.000 wave on 2xCUDA; 512+128 = 640 CTAs = exact 2.000 waves on 1xCUDA!)
+        // Phase 4b+5 (FUSED): Uniform 1-Wave 32-col (2x16-col 512B-coalesced) on 2xCUDA Q8_0
+        // (128 qkv + 64 z = 192 CTAs <= 320, ZERO Wave-2 tail & ZERO asymmetric straggler!)
+        // or 16-col w_qkv + w_z elsewhere, with in-CTA SMEM ascending fold + inline
+        // 4-tap shortConv1d + SiLU + conv_state || alpha/beta on free wave-tail CTAs.
         // ---------------------------------------------------------------------
         {
             const unsigned qkv_bps = static_cast<unsigned>(inv.qkv.blocks_per_partition);
             const unsigned z_bps = static_cast<unsigned>(inv.z.blocks_per_partition);
-            const unsigned qkv_sub16 = qkv_n >> 4;
-            const bool use_z32 = (z_n >= 32u) && ((z_n & 31u) == 0u) && (z_kb <= 40u);
-            const unsigned z_tiles = use_z32 ? (z_n >> 5) : (z_n >> 4);
-            const unsigned tot_tiles = qkv_sub16 + z_tiles;
+            const bool use_bal32 = ((qkv_n & 31u) == 0u) && ((z_n & 31u) == 0u) &&
+                (qkv_kb <= 40u) && (z_kb <= 40u) &&
+                (((qkv_n >> 4) + (z_n >> 4)) > gdim) &&
+                ((QkvZCb == 7u) || (((qkv_n >> 5) + (z_n >> 5)) <= gdim));
+            const unsigned qkv_tiles = use_bal32 ? (qkv_n >> 5) : (qkv_n >> 4);
+            const unsigned z_tiles = use_bal32 ? (z_n >> 5) : (z_n >> 4);
+            const unsigned tot_tiles = qkv_tiles + z_tiles;
             const bool has_bias = (inv.conv_bias != nullptr);
 
 #pragma unroll 1
             for (unsigned tile = bid; tile < tot_tiles; tile += gdim)
             {
-                const bool is_qkv = (tile < qkv_sub16);
-                if (!is_qkv && use_z32)
+                const bool is_qkv = (tile < qkv_tiles);
+                const unsigned kb = is_qkv ? qkv_kb : z_kb;
+                const unsigned bps = is_qkv ? qkv_bps : z_bps;
+                const auto &w_mat = is_qkv ? inv.qkv.weights : inv.z.weights;
+
+                if (use_bal32)
                 {
-                    const unsigned col_base = (tile - qkv_sub16) << 5;
+                    const unsigned col_base = (is_qkv ? tile : (tile - qkv_tiles)) << 5;
                     if constexpr (QkvZCb == 19u)
                     {
-                        const auto *w_sc = static_cast<const uint16_t *>(inv.z.weights.scales);
+                        const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
+                        const unsigned sub = warp >> 2;
+                        const unsigned w4 = warp & 3u;
+                        const unsigned col_in_sub = lane >> 1;
+                        const unsigned q_part = lane & 1u;
+                        const unsigned sub_col_base = col_base + (sub << 4);
 #pragma unroll 1
-                        for (unsigned p = warp; p < z_kb; p += 8u)
+                        for (unsigned p = w4; p < kb; p += 4u)
                         {
-                            const unsigned b0 = p * z_bps;
-                            const unsigned b1 = min(blocks_h, b0 + z_bps);
-                            sh.part32[p][lane] = accQ8ColCsL1(
-                                inv.z.weights, w_sc, norm_codes, norm_scales, col_base + lane, b0, b1);
+                            const unsigned b0 = p * bps;
+                            const unsigned b1 = min(blocks_h, b0 + bps);
+                            const float sum = accQ8SubTile16CsL1(
+                                w_mat, w_sc, norm_codes, norm_scales, sub_col_base, b0, b1, lane);
+                            if (q_part == 0u)
+                                sh.part32[p][(sub << 4) + col_in_sub] = sum;
                         }
                     }
                     else
                     {
+                        // Q5_K 32-col warp-coalesced (32 cols x 20B = 640B = 5 exact 128B cache lines!)
 #pragma unroll 1
-                        for (unsigned p = warp; p < z_kb; p += 8u)
+                        for (unsigned p = warp; p < kb; p += 8u)
                         {
-                            const unsigned b0 = p * z_bps;
-                            const unsigned b1 = min(blocks_h, b0 + z_bps);
+                            const unsigned b0 = p * bps;
+                            const unsigned b1 = min(blocks_h, b0 + bps);
                             sh.part32[p][lane] = accQ5KColCsL1(
-                                inv.z.weights, norm_codes, norm_scales, col_base + lane, b0, b1);
+                                w_mat, norm_codes, norm_scales, col_base + lane, b0, b1);
                         }
                     }
                     __syncthreads();
@@ -1135,7 +1164,7 @@ namespace
                         float x = 0.0f;
                         unsigned p = 0u;
 #pragma unroll 1
-                        for (; p + 3u < z_kb; p += 4u)
+                        for (; p + 3u < kb; p += 4u)
                         {
                             const float v0 = sh.part32[p + 0u][tid];
                             const float v1 = sh.part32[p + 1u][tid];
@@ -1146,93 +1175,111 @@ namespace
                             x = __fadd_rn(x, v2);
                             x = __fadd_rn(x, v3);
                         }
-                        for (; p < z_kb; ++p)
+                        for (; p < kb; ++p)
                             x = __fadd_rn(x, sh.part32[p][tid]);
-                        inv.z.output[col_base + tid] = x;
-                    }
-                    if (tile + gdim < tot_tiles)
-                        __syncthreads();
-                    continue;
-                }
 
-                const unsigned col_base = (is_qkv ? tile : (tile - qkv_sub16)) << 4;
-                const unsigned kb = is_qkv ? qkv_kb : z_kb;
-                const unsigned bps = is_qkv ? qkv_bps : z_bps;
-                const auto &w_mat = is_qkv ? inv.qkv.weights : inv.z.weights;
-
-                if constexpr (QkvZCb == 19u)
-                {
-                    const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
-                    const unsigned col_in_sub = lane >> 1;
-                    const unsigned q_part = lane & 1u;
-#pragma unroll 1
-                    for (unsigned p = warp; p < kb; p += 8u)
-                    {
-                        const unsigned b0 = p * bps;
-                        const unsigned b1 = min(blocks_h, b0 + bps);
-                        const float sum = accQ8SubTile16CsL1(
-                            w_mat, w_sc, norm_codes, norm_scales, col_base, b0, b1, lane);
-                        if (q_part == 0u)
-                            sh.part16[p][col_in_sub] = sum;
+                        const unsigned ch = col_base + tid;
+                        if (is_qkv)
+                        {
+                            inv.qkv.output[ch] = x;
+                            const float4 cwv = __ldg(reinterpret_cast<const float4 *>(
+                                inv.conv_weight + static_cast<std::size_t>(ch) * 4u));
+                            float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                            const float s0 = cs[0], s1 = cs[1], s2 = cs[2];
+                            float y = 0.0f;
+                            y += s0 * cwv.x;
+                            y += s1 * cwv.y;
+                            y += s2 * cwv.z;
+                            y += x  * cwv.w;
+                            if (has_bias)
+                                y += __ldg(inv.conv_bias + ch);
+                            inv.gdn_recurrence_in[ch] = y / (1.0f + expf(-y));
+                            cs[0] = s1;
+                            cs[1] = s2;
+                            cs[2] = x;
+                        }
+                        else
+                        {
+                            inv.z.output[ch] = x;
+                        }
                     }
                 }
                 else
                 {
-                    // Q5_K: 16 half-warps compute 16 K-partitions in parallel across 16 cols (100% active threads!).
-                    const unsigned hw = tid >> 4;
-                    const unsigned col_in_sub = tid & 15u;
+                    const unsigned col_base = (is_qkv ? tile : (tile - qkv_tiles)) << 4;
+                    if constexpr (QkvZCb == 19u)
+                    {
+                        const auto *w_sc = static_cast<const uint16_t *>(w_mat.scales);
+                        const unsigned col_in_sub = lane >> 1;
+                        const unsigned q_part = lane & 1u;
 #pragma unroll 1
-                    for (unsigned p = hw; p < kb; p += 16u)
-                    {
-                        const unsigned b0 = p * bps;
-                        const unsigned b1 = min(blocks_h, b0 + bps);
-                        sh.part16[p][col_in_sub] = accQ5KColCsL1(
-                            w_mat, norm_codes, norm_scales, col_base + col_in_sub, b0, b1);
-                    }
-                }
-                __syncthreads();
-                if (tid < 16u)
-                {
-                    float x = 0.0f;
-                    unsigned p = 0u;
-#pragma unroll 1
-                    for (; p + 3u < kb; p += 4u)
-                    {
-                        const float v0 = sh.part16[p + 0u][tid];
-                        const float v1 = sh.part16[p + 1u][tid];
-                        const float v2 = sh.part16[p + 2u][tid];
-                        const float v3 = sh.part16[p + 3u][tid];
-                        x = __fadd_rn(x, v0);
-                        x = __fadd_rn(x, v1);
-                        x = __fadd_rn(x, v2);
-                        x = __fadd_rn(x, v3);
-                    }
-                    for (; p < kb; ++p)
-                        x = __fadd_rn(x, sh.part16[p][tid]);
-
-                    const unsigned ch = col_base + tid;
-                    if (is_qkv)
-                    {
-                        inv.qkv.output[ch] = x;
-                        const float4 cwv = __ldg(reinterpret_cast<const float4 *>(
-                            inv.conv_weight + static_cast<std::size_t>(ch) * 4u));
-                        float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
-                        const float s0 = cs[0], s1 = cs[1], s2 = cs[2];
-                        float y = 0.0f;
-                        y += s0 * cwv.x;
-                        y += s1 * cwv.y;
-                        y += s2 * cwv.z;
-                        y += x  * cwv.w;
-                        if (has_bias)
-                            y += __ldg(inv.conv_bias + ch);
-                        inv.gdn_recurrence_in[ch] = y / (1.0f + expf(-y));
-                        cs[0] = s1;
-                        cs[1] = s2;
-                        cs[2] = x;
+                        for (unsigned p = warp; p < kb; p += 8u)
+                        {
+                            const unsigned b0 = p * bps;
+                            const unsigned b1 = min(blocks_h, b0 + bps);
+                            const float sum = accQ8SubTile16CsL1(
+                                w_mat, w_sc, norm_codes, norm_scales, col_base, b0, b1, lane);
+                            if (q_part == 0u)
+                                sh.part16[p][col_in_sub] = sum;
+                        }
                     }
                     else
                     {
-                        inv.z.output[ch] = x;
+                        const unsigned hw = tid >> 4;
+                        const unsigned col_in_sub = tid & 15u;
+#pragma unroll 1
+                        for (unsigned p = hw; p < kb; p += 16u)
+                        {
+                            const unsigned b0 = p * bps;
+                            const unsigned b1 = min(blocks_h, b0 + bps);
+                            sh.part16[p][col_in_sub] = accQ5KColCsL1(
+                                w_mat, norm_codes, norm_scales, col_base + col_in_sub, b0, b1);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid < 16u)
+                    {
+                        float x = 0.0f;
+                        unsigned p = 0u;
+#pragma unroll 1
+                        for (; p + 3u < kb; p += 4u)
+                        {
+                            const float v0 = sh.part16[p + 0u][tid];
+                            const float v1 = sh.part16[p + 1u][tid];
+                            const float v2 = sh.part16[p + 2u][tid];
+                            const float v3 = sh.part16[p + 3u][tid];
+                            x = __fadd_rn(x, v0);
+                            x = __fadd_rn(x, v1);
+                            x = __fadd_rn(x, v2);
+                            x = __fadd_rn(x, v3);
+                        }
+                        for (; p < kb; ++p)
+                            x = __fadd_rn(x, sh.part16[p][tid]);
+
+                        const unsigned ch = col_base + tid;
+                        if (is_qkv)
+                        {
+                            inv.qkv.output[ch] = x;
+                            const float4 cwv = __ldg(reinterpret_cast<const float4 *>(
+                                inv.conv_weight + static_cast<std::size_t>(ch) * 4u));
+                            float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
+                            const float s0 = cs[0], s1 = cs[1], s2 = cs[2];
+                            float y = 0.0f;
+                            y += s0 * cwv.x;
+                            y += s1 * cwv.y;
+                            y += s2 * cwv.z;
+                            y += x  * cwv.w;
+                            if (has_bias)
+                                y += __ldg(inv.conv_bias + ch);
+                            inv.gdn_recurrence_in[ch] = y / (1.0f + expf(-y));
+                            cs[0] = s1;
+                            cs[1] = s2;
+                            cs[2] = x;
+                        }
+                        else
+                        {
+                            inv.z.output[ch] = x;
+                        }
                     }
                 }
                 if (tile + gdim < tot_tiles)
@@ -1578,6 +1625,51 @@ namespace
                         reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(v_begin + v_s) * 128u + k4),
                         fv);
                 }
+                if (fuse_rec_gn)
+                {
+                    const unsigned ctas_per_head = use_v16 ? 8u : 16u;
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        auto *gn_done = reinterpret_cast<std::uint32_t *>(flat_partials + hd_done_off + 16u + blocks_h);
+                        std::uint32_t prev = 0u;
+                        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                     : "=r"(prev) : "l"(gn_done + h) : "memory");
+                        sh.gn.done = prev + 1u;
+                    }
+                    __syncthreads();
+                    float val = 0.0f;
+                    const bool is_gn_finisher = (sh.gn.done == ctas_per_head);
+                    if (is_gn_finisher && tid < 128u)
+                    {
+                        val = __ldcg(inv.attn_output + static_cast<std::size_t>(h) * 128u + tid);
+                        float sq = val * val;
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1)
+                            sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                        if (lane == 0u) sh.gn.warp_sums[warp] = sq;
+                    }
+                    __syncthreads();
+                    if (is_gn_finisher && tid < 128u)
+                    {
+                        const float tot = ((sh.gn.warp_sums[0u] + sh.gn.warp_sums[1u]) +
+                                           sh.gn.warp_sums[2u]) + sh.gn.warp_sums[3u];
+                        const float inv_rms = rsqrtf(tot / 128.0f + inv.ssm_norm_eps);
+                        const float g_eff = inv.ssm_norm_subtract_one
+                            ? (1.0f + __ldg(inv.ssm_norm_gamma + tid))
+                            : __ldg(inv.ssm_norm_gamma + tid);
+                        const float z = __ldg(inv.z.output + static_cast<std::size_t>(h) * 128u + tid);
+                        const float gate = (inv.ssm_norm_activation == GatedNormActivation::SiLU)
+                            ? (z / (1.0f + expf(-z)))
+                            : (inv.ssm_norm_activation == GatedNormActivation::Sigmoid
+                                   ? (1.0f / (1.0f + expf(-z))) : z);
+                        const float out_val = (val * inv_rms) * g_eff * gate;
+                        inv.attn_output[static_cast<std::size_t>(h) * 128u + tid] = out_val;
+                        const unsigned blk = static_cast<unsigned>(h) * 4u + warp;
+                        original_single_q8::publish(
+                            out_val, true, norm_codes + (blk << 5), norm_scales + blk, nullptr, lane);
+                    }
+                }
                 if (chunk + gdim < total_chunks)
                     __syncthreads();
             }
@@ -1586,10 +1678,11 @@ namespace
 
         // ---------------------------------------------------------------------
         // Phase 7a: 2-heads/CTA GatedRMSNorm + SingleQ8 into L1-hot norm_codes/norm_scales
-        //           || non-blocking L2 prefetch of ssm_out
+        //           (skipped completely when fused via head-atomic in Phase 6!)
         // ---------------------------------------------------------------------
         const unsigned n_v_u = static_cast<unsigned>(inv.n_v_heads);
         const unsigned blocks_z = z_n >> 5;
+        if (!fuse_rec_gn)
         {
             const unsigned gn_ctas = (n_v_u + 1u) >> 1;
             if (bid < gn_ctas)
@@ -1631,17 +1724,8 @@ namespace
                         out_val, true, norm_codes + (blk << 5), norm_scales + blk, nullptr, lane);
                 }
             }
-            else if (gdim > gn_ctas)
-            {
-                constexpr std::size_t kOutPayBytes = (OutCb == 19u) ? 32u : 20u;
-                const std::size_t out_bytes = static_cast<std::size_t>(blocks_z) * H * kOutPayBytes;
-                const std::size_t cap_lines = min(out_bytes, std::size_t{4u << 20}) >> 7;
-                const std::size_t cl = static_cast<std::size_t>(bid - gn_ctas) * kThreads + tid;
-                if (cl < cap_lines)
-                    prefetchGlobalL2(inv.ssm_out.weights.payload + (cl << 7));
-            }
+            grid.sync();
         }
-        grid.sync();
 
         // ---------------------------------------------------------------------
         // Phase 7b (FUSED): 8-col/CTA ssm_out with in-CTA SMEM ascending fold

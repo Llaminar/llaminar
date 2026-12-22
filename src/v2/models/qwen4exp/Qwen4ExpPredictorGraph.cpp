@@ -146,9 +146,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-        if (device.is_cuda() && config_.moe.routed_expert_plan &&
-            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
-             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan)))
+        if (device.is_cuda() &&
+            ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
+             (config_.moe.routed_expert_plan &&
+              (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+               hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan)))))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
         return graph;
@@ -474,10 +476,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-    if (device.is_cuda() && config_.moe.routed_expert_plan &&
-        (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
-         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) ||
-         lowered_mapped_ffn))
+    if (device.is_cuda() &&
+        ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
+         (config_.moe.routed_expert_plan &&
+          (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+           hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) ||
+           lowered_mapped_ffn))))
         graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
     return graph;
