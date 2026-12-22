@@ -304,6 +304,13 @@ namespace llaminar2::deepseek4::cuda::hc_row
                 }
                 image.partial[t] = sq; // the first tree's readers retired at the previous join
             }
+            // Issue the gains together behind the fold; loading each one after a possibly
+            // aliasing output store would serialize a memory round trip per column.
+            float gain[Residues][kHidden / kLogical];
+#pragma unroll
+            for (unsigned q = 0; q < Residues; ++q)
+#pragma unroll
+                for (unsigned j = 0; j < kHidden / kLogical; ++j) gain[q][j] = a.gain[local + Team * q + kLogical * j];
             join();
             if (local < 32u)
             {
@@ -319,7 +326,7 @@ namespace llaminar2::deepseek4::cuda::hc_row
                 for (unsigned j = 0; j < kHidden / kLogical; ++j)
                 {
                     const unsigned d = local + Team * q + kLogical * j;
-                    const float v = (y[q][j] * inv) * a.gain[d];
+                    const float v = (y[q][j] * inv) * gain[q][j];
                     if constexpr (StoreOutput) out[d] = v;
                     publish(r, d, v);
                     // The mix pass retired image.row two joins ago: it now carries the once-rounded output row.

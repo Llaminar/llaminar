@@ -88,7 +88,10 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
         upload(halfMatrix, half);
         upload(scale, std::vector<float>{0.25f, 0.50f, 0.375f});
         upload(base, randomVector(base.count, 934, 0.05f));
-        upload(gain, std::vector<float>(gain.count, 0.875f));
+        // Distinct gains across every lane's 256-column stride expose a gain applied to the wrong column.
+        std::vector<float> columnGain(gain.count);
+        for (std::size_t c = 0; c < columnGain.size(); ++c) columnGain[c] = 0.875f + float(c % 127u) / 2048.f;
+        upload(gain, columnGain);
         upload(queryGain, std::vector<float>(queryGain.count, 1.125f));
         upload(rawGain, std::vector<float>(rawGain.count, 0.93125f));
         const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);

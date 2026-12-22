@@ -89,31 +89,69 @@ namespace llaminar2::deepseek4::cuda::post_attention
     };
     static_assert(sizeof(BoundSlots) <= 32 * 3 * sizeof(void *) + 8);
 
-    // Called after the original plan join by all 32 lanes of warp zero.
-    // Every reader of ready/down follows the existing full CTA release in
-    // publishDecodeWave. No inactive descriptor is consulted.
-    __device__ __forceinline__ void bindRelay(const PackedDecodeExperts &a, BoundSlots &bound)
+    /** @brief Publish the placement address and the checked Down operands once per slot.
+     * The original plan join releases these cells to warp zero of every CTA.
+     * The routed Gate/Up join retires them before shared Down takes the output.
+     * Its FP32 base need not be pointer aligned; copy representations, not floats.
+     */
+    struct LocalRouteWave
     {
-        constexpr auto mx = kNativeQuantisedMXFP4Codebook;
-        const unsigned t = threadIdx.x;
-        bool used = false;
-        if (t < 6 && a.routes.topK == 6 && a.routed.intermediate == 1024 && a.width == 4096)
+        using Row = const DeviceMoEExpertDescriptorView *;
+        float *output;
+        static constexpr int lanes = 16;
+        static_assert(sizeof(Row) == 2 * sizeof(float) && sizeof(RelayDown) == 4 * sizeof(float));
+        static_assert(lanes * 2 + 6 * 4 <= 4096);
+
+        __device__ __forceinline__ void emit(const PackedDecodeExperts &a, int slot, Row row,
+                                             const DeviceNativeQuantisedMatrixDesc &d) const
         {
-            const auto &d = *bound.desc[t][2];
-            if (d.codebook_id == mx)
+            if (slot >= lanes) __trap();
+            __builtin_memcpy(output + 2 * slot, &row, sizeof(row));
+            if (a.routes.topK != 6 || a.routed.intermediate != 1024 || a.width != 4096) return;
+            RelayDown relay{};
+            if (d.codebook_id == kNativeQuantisedMXFP4Codebook)
             {
                 if (!native_quantised_desc_shape_ok_dynamic(d, 4096, 1024) ||
-                    (reinterpret_cast<std::uintptr_t>(d.payload) & 15u))
-                    __trap();
+                    (reinterpret_cast<std::uintptr_t>(d.payload) & 15u)) __trap();
                 const auto planes = native_quantised_scale::metadataPlanes(d);
                 if (planes.coded()) __trap();
-                bound.down[t] = {reinterpret_cast<const int4 *>(d.payload), planes.primary};
-                used = true;
+                relay = {reinterpret_cast<const int4 *>(d.payload), planes.primary};
+            }
+            __builtin_memcpy(output + 2 * lanes + 4 * slot, &relay, sizeof(relay));
+        }
+
+        /** @brief Consume only live slots. An all-MX panel uses the checked operands;
+         * any other codebook mix retains the complete per-slot arithmetic program. */
+        __device__ __forceinline__ void bind(const PackedDecodeExperts &a, BoundSlots &bound) const
+        {
+            const int t = threadIdx.x;
+            const bool live = t < a.routes.topK;
+            bool used = false;
+            if (live)
+            {
+                Row row;
+                __builtin_memcpy(&row, output + 2 * t, sizeof(row));
+                if (!row) __trap();
+                bound.desc[t][0] = &row->gate;
+                bound.desc[t][1] = &row->up;
+                bound.desc[t][2] = &row->down;
+                if (a.routes.topK == 6 && a.routed.intermediate == 1024 && a.width == 4096)
+                {
+                    RelayDown relay;
+                    __builtin_memcpy(&relay, output + 2 * lanes + 4 * t, sizeof(relay));
+                    bound.down[t] = relay;
+                    used = relay.payload != nullptr;
+                }
+            }
+            const auto mask = __ballot_sync(0xffffffffu, live);
+            const auto mx = __ballot_sync(0xffffffffu, used);
+            if (!t)
+            {
+                bound.mask = mask;
+                bound.ready = mx == 63u;
             }
         }
-        const unsigned live = __ballot_sync(0xffffffffu, used);
-        if (!t) bound.ready = live == 63u;
-    }
+    };
 
     // Four disjoint 16-byte transactions per K32 contribution pair: two
     // activation halves per packet. The original FP32 scales stay scalar.

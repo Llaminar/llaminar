@@ -21,6 +21,7 @@
 #include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
 
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+#include "kernels/cuda/moe/CUDAResidentDecodePlanBody.cuh"
 #include "CUDADeepSeekV4HopperDecodeExperts.cuh"
 #include "CUDADeepSeekV4HopperDecodeRouting.cuh"
 #endif
@@ -63,6 +64,7 @@ namespace
         pa::ScoredPostAttentionScratch<1024, 16, kThreads> routing;
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
         pa::decode256::Team team;
+        rank_experts::plan_body::DescriptorTile selected;
         shared_fp8::diagonal::Partials diagonal;
         pa::HopperDecodeScratch experts;
 #else
@@ -157,6 +159,7 @@ namespace
     /** @brief Produce the exact original dense M1 FFN mix and normalized HC row before routing. */
     __device__ __forceinline__ void publishDecodeFFNRead(const PackedDecodePostArguments &a,
                                                          PackedDecodePostScratch &scratch,
+                                                         rank_experts::plan_body::AcquiredBank &held,
                                                          cooperative_groups::grid_group grid)
     {
         if (a.mix.packed())
@@ -168,21 +171,23 @@ namespace
                                                         a.mixScales + k, lane);
             grid.sync();
         }
-        // The already published trunk is immutable through this wave. CTA 0
-        // computes the original RMS numerator while peers project the same
-        // trunk. Retain the exact 64 FP32 leaves across the grid join, not a
-        // rounded stream replica. Only the collapse depends on the mixer.
+        // The router CTA resolves the request's epoch while the independent
+        // RMS and projection owners read the trunk. Keep at least one mixer
+        // on every grid. Narrow grids share the acquisition CTA with RMS or mix.
         const bool four = a.read.hc == 4 && a.read.hidden == 4096 && !a.read.head;
         const unsigned scan = unsigned(four && gridDim.x > 1u);
+        const unsigned reader = unsigned(gridDim.x > 1u + scan);
+        if (!blockIdx.x && !threadIdx.x) held = rank_experts::plan_body::acquire(a.experts.routes);
         cuda_detail::RetainedTrunk row;
-        if (blockIdx.x < scan)
+        const unsigned first = reader + scan;
+        if (scan && blockIdx.x == reader)
             cuda_detail::scanFour(a.read, scratch.hc, row);
-        else
-            for (auto tile = blockIdx.x - scan; tile < a.mix.tiles; tile += gridDim.x - scan)
+        if (blockIdx.x >= first)
+            for (auto tile = blockIdx.x - first; tile < a.mix.tiles; tile += gridDim.x - first)
                 native_projection::publishDecodeTile<true>(a.mix, a.read.trunk, a.mixCodes, a.mixScales, tile,
                                                            scratch.mix);
-        grid.sync();
-        if (blockIdx.x == 0u)
+        grid.sync(); // Also publishes the checked bank to all eight router warps.
+        if (blockIdx.x == reader)
         {
             if (four)
             {
@@ -243,7 +248,14 @@ namespace
     /** @brief One participant-local compute owner; CPU progress never waits for this kernel's completion. */
     template<Program Output, bool Hosted, bool FloatingRoutes,
         pa::AttentionHCProducer Producer = pa::AttentionHCProducer::LocalProjection, bool Mapped = false>
-    __global__ __launch_bounds__(kThreads) void packedDecodePostAttentionKernel(
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+    // Keep the all-local route publisher and shared Gate/Up concurrent at
+    // two resident CTAs per SM even after inlining the placement checks.
+    __global__ __launch_bounds__(kThreads, 2)
+#else
+    __global__ __launch_bounds__(kThreads)
+#endif
+    void packedDecodePostAttentionKernel(
         const __grid_constant__ PackedDecodePostArguments a)
     {
         if constexpr (Producer == pa::AttentionHCProducer::Reduced) visitGrid<GridRegion::Post>(a.visit, 1);
@@ -256,17 +268,24 @@ namespace
             grid.sync();
         }
         else pa::publishResidentAttentionHC(a.output.hc, 1u, grid);
-        publishDecodeFFNRead(a, scratch, grid);
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
-        // Separate from the phase union: this binding survives scratch reuse
-        // from shared activation quantization through the last Down panel.
-        __shared__ pa::BoundSlots bound;
+        // The route join retires the epoch view before any CTA publishes
+        // selected bindings. Neither lifetime aliases the HC or router slab.
+        union RouteStorage
+        {
+            rank_experts::plan_body::AcquiredBank held;
+            pa::BoundSlots bound;
+        };
+        __shared__ RouteStorage routes;
+        publishDecodeFFNRead(a, scratch, routes.held, grid);
+        auto &bound = routes.bound;
         if (!a.sharedFloating.output) __trap();
         {
             const auto count = static_cast<unsigned>(a.routes.selection.experts);
             const bool four = a.read.hc == 4 && a.read.hidden == 4096 && !a.read.head;
             // Publish the paired scores, Q8 hidden and FP8 activation together.
             grid.sync();
+            const pa::LocalRouteWave selected{a.sharedFloating.output};
             const auto route = [&] {
                 const auto &r = a.routes;
                 if (count == 256u && r.selection.topK == 6 && !r.selection.hashTable)
@@ -287,25 +306,14 @@ namespace
                         });
                 }
                 __syncthreads();
-                rank_experts::publishResidentDecodeRoutePlan(a.experts.routes);
+                rank_experts::plan_body::publishWarps(a.experts.routes, routes.held, scratch.selected,
+                    [&](int slot, pa::LocalRouteWave::Row row, const auto &down) {
+                        selected.emit(a.experts, slot, row, down);
+                    });
                 __syncthreads();
             };
             const auto bind = [&] {
-                const auto &r = a.experts.routes;
-                const int t = threadIdx.x;
-                if (r.topK <= 0 || r.topK > 16) __trap();
-                if (t < 32)
-                {
-                    const unsigned mask = rank_experts::residentDecodeLocalSlots(r);
-                    if (!t) bound.mask = mask;
-                }
-                if (t < r.topK * 3)
-                {
-                    const auto projection = static_cast<rank_experts::ResidentDecodeProjection>(t % 3);
-                    bound.desc[t / 3][t % 3] = rank_experts::residentDecodeLocalProjection(r, t / 3, projection);
-                }
-                __syncwarp();
-                if (t < 32) pa::bindRelay(a.experts, bound);
+                if (threadIdx.x < 32) selected.bind(a.experts, bound);
             };
             const auto matrix = [&] { cuda_detail::finishFour(a.read); };
             const shared_fp8::DecodeWave wave{a.read.output,
@@ -325,6 +333,7 @@ namespace
             pa::publishHopperDecodeExperts(a.experts, a.terminal, scratch.experts, grid, bound, joined);
         }
 #else
+        publishDecodeFFNRead(a, scratch, grid);
         publishDecodeRoutes<Hosted>(a, scratch, grid);
         if constexpr (!Hosted && !Mapped && !FloatingRoutes)
         {

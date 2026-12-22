@@ -78,10 +78,14 @@ namespace llaminar2::deepseek4::cuda_detail
         }
         if (a.gain)
         {
+            // Load every gain before the first store: a possible output alias would
+            // otherwise serialize sixteen round trips while the grid waits.
+            float gain[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) gain[k] = a.gain[t + k * 256];
             const float inv = originalRMSInverse(reduce256(sq, scratch.sum), 4096, a.outputEps);
 #pragma unroll
-            for (int k = 0; k < 16; ++k)
-                a.output[t + k * 256] = y[k] * inv * a.gain[t + k * 256];
+            for (int k = 0; k < 16; ++k) a.output[t + k * 256] = y[k] * inv * gain[k];
         }
         else
         {

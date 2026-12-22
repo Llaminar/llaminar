@@ -36,7 +36,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
 
-    // Uniform positive hidden and unit gain saturate both shared operands at
+    // Uniform positive hidden and gains of at least one saturate both shared operands at
     // the clamp. Scale rows are separate from the interleaved Gate/Up bytes.
     constexpr auto paired = G::pairedGateUpPlane(), downPlane = G::weightPlane(width, f);
     DeviceBuffer<unsigned char> packed(G::packedTripletBytes());
@@ -70,7 +70,10 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     upload(mixer, std::vector<float>(mixer.count, 0.f));
     upload(mixScale, std::vector<float>(3, 1.f));
     upload(base, std::vector<float>(mix, 0.f));
-    upload(gain, std::vector<float>(width, 1.f));
+    // Distinct gains across every lane's 256-column stride expose a gain applied to the wrong column.
+    std::vector<float> columnGain(width);
+    for (unsigned c = 0; c < width; ++c) columnGain[c] = 1.f + float(c % 127u) / 2048.f;
+    upload(gain, columnGain);
     const HCWriteArgs attention{extent, hc, width, wo.data, post.data, comb.data, residual.data, trunk.data + 1};
     const HCReadArgs read{.extent = extent, .hc = hc, .hidden = width, .trunk = trunk.data + 1,
         .mixes = mixes.data, .scale = mixScale.data, .base = base.data, .gain = gain.data,
@@ -229,6 +232,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
             }
             ASSERT_EQ(download(owners), std::vector<int>(topK, 0));
             ASSERT_TRUE(std::all_of(x.begin(), x.end(), [](float v) { return v > 0.9f && v < 1.1f; }));
+            for (unsigned c = 0; c < width; ++c)
+                ASSERT_EQ(qat::bitsOf(x[c]), qat::bitsOf(x[0] * columnGain[c])) << c; // columnGain[0] is one
             upload(control, oracleIds);
             ASSERT_TRUE(cudaMoE_grouped_gate_up_native_quantised_decode_table_kpart(normalized.data,
                 gate.data, up.data, control.data, nullptr, nullptr, hiddenCodes.data, hiddenScales.data, true,

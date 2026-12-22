@@ -366,6 +366,17 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
     asm volatile("cp.async.wait_all;" ::: "memory");
     if constexpr(!Gate)
     {
+        // A lane owns two rows per group. Read each route weight once, before the first
+        // possibly aliasing store, instead of once per published column.
+        float rowWeight[RowGroups][2];
+#pragma unroll
+        for(int r=0;r<RowGroups;++r)
+#pragma unroll
+            for(int half=0;half<2;++half)
+            {
+                const int row=r*16+r0+8*half;
+                rowWeight[r][half]=a.weights && row<live ? a.weights[work.firstGroupedRow+row] : 1.0f;
+            }
 #pragma unroll
         for(int r=0;r<RowGroups;++r)
 #pragma unroll
@@ -378,7 +389,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                     {
                         const int group=work.firstGroupedRow+row;
                         auto value=registerTotals?accum[r][j][e]:totalWord(r,j,e);
-                        if(a.weights) value=__fmul_rn(a.weights[group],value);
+                        if(a.weights) value=__fmul_rn(rowWeight[r][e/2],value);
                         a.output[static_cast<std::size_t>(group)*n+n0+c]=value;
                     }
                 }

@@ -104,13 +104,15 @@ namespace llaminar2::deepseek4::cuda_detail
             hidden[k] = z;
             sq = fmaf(z, z, sq);
         }
+        // The output may alias the gain as far as the compiler knows. Loading each
+        // gain after the previous store costs sixteen dependent memory round trips
+        // while the whole grid waits. Issue them together, behind the RMS fold.
+        float gain[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) gain[k] = a.gain[t + k * 256];
         const float inv = originalRMSInverse(reduce256(sq, scratch.sum), 4096, a.outputEps);
 #pragma unroll
-        for (int k = 0; k < 16; ++k)
-        {
-            const int col = t + k * 256;
-            a.output[col] = hidden[k] * inv * a.gain[col];
-        }
+        for (int k = 0; k < 16; ++k) a.output[t + k * 256] = hidden[k] * inv * gain[k];
     }
 
 }

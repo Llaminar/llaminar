@@ -338,6 +338,17 @@ namespace
         asm volatile("cp.async.wait_all;" ::: "memory");
         if constexpr (!Gate)
         {
+            // A lane owns two rows per group. Read each route weight once, before the first
+            // possibly aliasing store, instead of once per published column.
+            float rowWeight[kRowGroups][2];
+#pragma unroll
+            for(int r=0;r<kRowGroups;++r)
+#pragma unroll
+                for(int half=0;half<2;++half)
+                {
+                    const int row=r*16+lane/4+8*half;
+                    rowWeight[r][half]=io.routeWeights && row<liveRows ? io.routeWeights[work.firstGroupedRow+row] : 1.0f;
+                }
 #pragma unroll
             for(int r=0;r<kRowGroups;++r)
 #pragma unroll
@@ -351,7 +362,7 @@ namespace
                         // The stock fold also adds every empty partition's +0.
                         for(int p=finishedParts;p<parts;++p) value=__fadd_rn(value,0.0f);
                         const int grouped=work.firstGroupedRow+row;
-                        if(io.routeWeights) value=__fmul_rn(io.routeWeights[grouped],value);
+                        if(io.routeWeights) value=__fmul_rn(rowWeight[r][e/2],value);
                         io.output[static_cast<std::size_t>(grouped)*n+n0+c]=value;
                     }
         }
