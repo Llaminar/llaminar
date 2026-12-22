@@ -121,9 +121,14 @@ namespace llaminar2
         if (slot >= owner.slots || !isGraphCaptureActive())
             throw std::invalid_argument("Planning clock marker requires an admitted slot inside active capture");
         auto *destination = static_cast<std::uint64_t *>(owner.device_buffer->mutableDeviceData()) + slot;
+        // Odd slots are window-stop markers (`2 * w + 1`) whose paired start slot
+        // (`2 * w`) has already completed on this exact same stream; even start
+        // slots pass nullptr so they never read stale ticks from prior replays.
+        const std::uint64_t *causal_predecessor = (slot & 1u) != 0u ? (destination - 1) : nullptr;
         bool recorded = false;
 #ifdef HAVE_CUDA
-        if (owner.device.is_cuda()) recorded = recordCUDAPlanningClock(destination, stream.get());
+        if (owner.device.is_cuda())
+            recorded = recordCUDAPlanningClock(destination, stream.get(), causal_predecessor);
 #endif
 #ifdef HAVE_ROCM
         if (owner.device.is_rocm()) recorded = recordROCmPlanningClock(destination, stream.get());
