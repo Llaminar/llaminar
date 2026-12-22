@@ -14,7 +14,7 @@
  *  - sparseAttention monolithic, selected/all compressed access and split
  *    decode vs the CPU bundle within the documented tolerance,
  *  - captured cooperative decode output with byte-exact guarded HC publication,
- *  - imageMerge and zeroBank,
+ *  - image-bank expansion and zeroBank,
  *  - QAT subnormals survive FTZ.
  * All GPU work runs on the caller's exact non-default HIP stream; the suite
  * executes on gfx906 hardware (wave64) while the same binary is compiled for
@@ -383,8 +383,11 @@ TEST_F(ROCmDeepSeekV4Kernels, CompressorPoolIsChunkingInvariantOnDevice)
             upload(dScore, score);
             upload(dApe, ape);
             upload(dGain, gain);
-            const auto run = [&](int chunk) {
+            const auto run = [&](int chunk, bool commit = false) {
                 upload(dPool, std::vector<std::uint8_t>(dPool.count, 0));
+                // The committed carry is compared below; never inherit it from an earlier run.
+                upload(dStateKV, std::vector<float>(dStateKV.count, 0.0f));
+                upload(dStateScore, std::vector<float>(dStateScore.count, 0.0f));
                 for (int start = 0; start < seq; start += chunk)
                 {
                     const int rows = std::min(chunk, seq - start);
@@ -392,9 +395,14 @@ TEST_F(ROCmDeepSeekV4Kernels, CompressorPoolIsChunkingInvariantOnDevice)
                     for (int r = 0; r < rows; ++r) pos[r] = start + r;
                     upload(dPos, pos);
                     const std::size_t at = static_cast<std::size_t>(start) * width;
-                    gpu_->compressorPool({{rows, nullptr}, g, dPos.data, dKV.data + at, dScore.data + at, dApe.data,
-                                          dStateKV.data, dStateScore.data, dGain.data, 1e-6f, rope, dPool.data},
-                                         stream_);
+                    const CompressorPoolArgs pool{{rows, nullptr}, g, dPos.data, dKV.data + at, dScore.data + at,
+                        dApe.data, dStateKV.data, dStateScore.data, dGain.data, 1e-6f, rope, dPool.data};
+                    if (commit)
+                    {
+                        gpu_->compressorCommitSingleRow(pool, dStateKV.data, dStateScore.data, stream_);
+                        continue;
+                    }
+                    gpu_->compressorPool(pool, stream_);
                     gpu_->compressorStore({{rows, nullptr}, g, dPos.data, dKV.data + at, dScore.data + at, dApe.data,
                                            dStateKV.data, dStateScore.data}, stream_);
                 }
@@ -402,6 +410,12 @@ TEST_F(ROCmDeepSeekV4Kernels, CompressorPoolIsChunkingInvariantOnDevice)
             };
             const auto whole = run(seq);
             for (int chunk : {1, 5, 7, 129}) EXPECT_EQ(run(chunk), whole) << "ratio " << ratio << " chunk " << chunk;
+            // Decode commits pool and carry in one launch; both must equal the separate prefill writers.
+            (void)run(1);
+            const auto carryKV = download(dStateKV), carryScore = download(dStateScore);
+            EXPECT_EQ(run(1, true), whole) << "ratio " << ratio << " single-row commit";
+            EXPECT_EQ(download(dStateKV), carryKV) << "ratio " << ratio;
+            EXPECT_EQ(download(dStateScore), carryScore) << "ratio " << ratio;
         }
 }
 
@@ -631,10 +645,10 @@ TEST_F(ROCmDeepSeekV4Kernels, SparseAttentionMonolithicAndChunkedReplay)
     }
 }
 
-/** @test Replay in-place image replacement; text and unmapped sentinel rows must keep their embeddings. */
-TEST_F(ROCmDeepSeekV4Kernels, ImageMergePreservesUnmappedRowsReplay)
+/** @test Replay expansion from the image bank; text and unmapped sentinel rows keep the vocabulary embedding. */
+TEST_F(ROCmDeepSeekV4Kernels, HCExpandReadsMappedImageRowsReplay)
 {
-    constexpr int rows = 5, width = 32, bankRows = 3, mapRows = 8;
+    constexpr int rows = 5, hc = 4, width = 32, bankRows = 3, mapRows = 8;
     constexpr ImageSentinelIds ids{100, 5};
     const std::vector<std::int32_t> tokens{100, 101, 102, 104, 105};
     const std::vector<std::int32_t> pos{2, 3, 4, 5, 6};
@@ -643,32 +657,36 @@ TEST_F(ROCmDeepSeekV4Kernels, ImageMergePreservesUnmappedRowsReplay)
     for (std::size_t i = 0; i < bank.size(); ++i) bank[i] = static_cast<float>(i + 1) / 16.0f;
 
     DeviceBuffer<std::int32_t> dTokens(rows), dPos(rows), dMap(mapRows);
-    DeviceBuffer<float> dBank(bank.size()), dOut(rows * width);
-    const ImageMergeArgs gpuArgs{{rows, nullptr}, width, bankRows, mapRows, ids, upload(dTokens, tokens),
-        upload(dPos, pos), upload(dBank, bank), upload(dMap, map), dOut.data};
+    DeviceBuffer<float> dBank(bank.size()), dIn(rows * width), dOut(rows * hc * width);
+    const HCExpandArgs gpuArgs{{rows, nullptr}, hc, width, dIn.data, dOut.data,
+        {bankRows, mapRows, ids, upload(dTokens, tokens), upload(dPos, pos), upload(dBank, bank), upload(dMap, map)}};
     HIP_OK(hipStreamSynchronize(stream_));
     CapturedGraph captured;
     HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
-    gpu_->imageMerge(gpuArgs, stream_);
+    gpu_->hcExpand(gpuArgs, stream_);
     HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
     HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
 
+    // Bank row + 1 per token row; 0 keeps the vocabulary embedding. Row 0 has
+    // no mapping and row 4 is text even though its position has a mapping.
+    constexpr int mapped[rows]{0, 1, 3, 2, 0};
     for (const float initial : {-7.0f, -11.0f})
     {
-        const std::vector<float> embeddings(rows * width, initial);
-        auto expected = embeddings;
-        // The trace names bank rows 0, 2, 1 in that order. Row 0 has no
-        // mapping; row 4 is text even though its position has a mapping.
-        std::copy_n(bank.begin(), width, expected.begin() + width);
-        std::copy_n(bank.begin() + 2 * width, width, expected.begin() + 2 * width);
-        std::copy_n(bank.begin() + width, width, expected.begin() + 3 * width);
-        auto cpuOut = embeddings;
-        cpu_->imageMerge({{rows, nullptr}, width, bankRows, mapRows, ids, tokens.data(), pos.data(), bank.data(),
-                          map.data(), cpuOut.data()}, nullptr);
+        std::vector<float> embeddings(rows * width);
+        for (std::size_t i = 0; i < embeddings.size(); ++i) embeddings[i] = initial - static_cast<float>(i);
+        std::vector<float> expected(rows * hc * width);
+        for (int r = 0; r < rows; ++r)
+            for (int j = 0; j < hc; ++j)
+                std::copy_n(mapped[r] ? &bank[(mapped[r] - 1) * width] : &embeddings[r * width], width,
+                            &expected[(r * hc + j) * width]);
+        std::vector<float> cpuOut(expected.size());
+        cpu_->hcExpand({{rows, nullptr}, hc, width, embeddings.data(), cpuOut.data(),
+                        {bankRows, mapRows, ids, tokens.data(), pos.data(), bank.data(), map.data()}}, nullptr);
         ASSERT_EQ(cpuOut, expected);
-        upload(dOut, embeddings);
+        upload(dIn, embeddings);
         HIP_OK(hipGraphLaunch(captured.exec, stream_));
         EXPECT_EQ(download(dOut), expected);
+        EXPECT_EQ(download(dIn), embeddings) << "expansion must not rewrite the vocabulary embedding";
     }
 }
 

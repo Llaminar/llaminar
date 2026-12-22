@@ -16,17 +16,20 @@
  *    explicit non-FTZ qat:: operations, so they keep IEEE subnormals and match
  *    the CPU bundle bit-for-bit despite the TU's fast-math policy.
  *  - indexer: bounded passes of scoreRows rows; each pass scores (row, block
- *    tile) into the admitted scratch with exact int8 tensor-core block dots
- *    (m16n8k32 IMMA on FP4-QAT integers, bit-identical to qat::indexerDot),
+ *    tile) into the admitted scratch with exact int8 block dots
+ *    (m16n8k32 tiles of FP4-QAT integers, bit-identical to qat::indexerDot),
  *    then runs a per-row 4-pass radix selection of the top-k float keys (ties
  *    by lower id) and an ordered emission split over contiguous per-thread id
  *    ranges.
  *  - sparseAttention: one CTA per (row, 16-head group); every key record is
  *    decoded once per CTA into exact BF16 and shared by the 16 heads through
- *    m16n8k16 BF16 tensor-core MMAs (queries and probabilities as exact
+ *    m16n8k16 BF16 tiles (queries and probabilities as exact
  *    three-term BF16 splits), with a per-tile online softmax.
- *  - The tensor-core paths use sm_80+ mma.sync PTX; a HIP translation unit
- *    needs MFMA equivalents (ROCm is unimplemented for DeepSeek-V4).
+ *  - HIP has no operation compatible with those CUDA fragments: mmaS8 gathers
+ *    packed words for exact signed dot4, mmaBF16 accumulates exact products in
+ *    ascending K order. Both keep the 32-lane fragment ownership.
+ *  - Index keys are MXFP4 only. The Hopper E4M3 keys and striped peer
+ *    shortlists are rejected before launch.
  *  - groupedProjection: tiles of 16 rows x 32 outputs; each warp keeps the
  *    single-row per-lane order for 4 outputs, so tiling never changes bits.
  */
@@ -274,15 +277,22 @@ __global__ __launch_bounds__(kThreads) void hcWriteKernel(HCWriteArgs a)
     publishHCColumn(a, r, d, a.block[index]);
 }
 
-/** @brief Expand each admitted live embedding column into exactly its HC copies. */
-template<bool Counted = false>
+/** @brief Publish the selected live embedding column into every HC copy, without an intermediate write. */
+template<bool Counted = false, bool WithImages = false>
 __global__ __launch_bounds__(kThreads) void hcExpandKernel(HCExpandArgs a)
 {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const std::size_t r = index / a.hidden;
     const int d = static_cast<int>(index % a.hidden);
     if (index >= hcLiveColumns<Counted>(a.extent, a.hidden)) return;
-    const float v = a.input[index];
+    const float *source = a.input + index;
+    if constexpr (WithImages)
+    {
+        const int mapped = a.image.sourceRow(static_cast<int>(r));
+        if (mapped < 0) invalidDeviceState();
+        if (mapped) source = a.image.bank + static_cast<std::size_t>(mapped - 1) * a.hidden + d;
+    }
+    const float v = *source;
     for (int j = 0; j < a.hc; ++j) a.output[(r * a.hc + j) * a.hidden + d] = v;
 }
 
@@ -603,6 +613,52 @@ __global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolA
     const int pos = start + r;
     if ((pos + 1) % a.geometry.ratio == 0)
         publishCompletedCompressorInterval(a, start, pos / a.geometry.ratio);
+}
+
+/** @brief Replace the one live carry slot after all completed-interval readers retire. */
+__device__ __forceinline__ void writeCompressorCurrentCarry(const CompressorPoolArgs &a,
+    float *stateKV, float *stateScore, int pos)
+{
+    const auto &g = a.geometry;
+    const int width = g.projectionWidth();
+    const auto slot = static_cast<std::size_t>(pos % g.stateRows()) * width;
+    const auto bias = static_cast<std::size_t>(pos % g.ratio) * width;
+    for (int c = threadIdx.x; c < width; c += kThreads)
+    {
+        stateKV[slot + c] = a.kv[c];
+        stateScore[slot + c] = a.score[c] + a.ape[bias + c];
+    }
+}
+
+/**
+ * @brief Commit the original M1 decode carry, including its compact pool entry only when due.
+ * @param a Original fixed one-row input and carried read roots.
+ * @param stateKV Writable alias of the original KV carry.
+ * @param stateScore Writable alias of the original score carry.
+ * @details A completed interval reads the entire old carry. The inter-phase
+ * barrier must precede every store, even though only one slot is overwritten.
+ * Prefill continues to join separate pool CTAs before replacing carried rows.
+ */
+__device__ __forceinline__ void commitCompressorSingleRow(const CompressorPoolArgs &a,
+    float *stateKV, float *stateScore, CompressorIntervalScratch &scratch)
+{
+    const auto &g = a.geometry;
+    const int pos = contiguousStart(a.positions, 0);
+    if (pos < 0 || pos / g.ratio >= g.poolRows) invalidDeviceState();
+    if (pos % g.ratio == g.ratio - 1)
+    {
+        publishCompletedCompressorInterval(a, pos, pos / g.ratio, scratch);
+        __syncthreads();
+    }
+    writeCompressorCurrentCarry(a, stateKV, stateScore, pos);
+}
+
+/** @brief Original standalone arithmetic oracle for the same fixed-row commit. */
+__global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(CompressorPoolArgs a,
+    float *stateKV, float *stateScore)
+{
+    __shared__ CompressorIntervalScratch scratch;
+    commitCompressorSingleRow(a, stateKV, stateScore, scratch);
 }
 
 
@@ -2087,21 +2143,6 @@ __global__ __launch_bounds__(kThreads) void routeKernel(SqrtSoftplusRouteArgs a)
     for (int i = 0; i < a.topK; ++i) w[i] = w[i] / sum * a.routeScale;
 }
 
-/** @brief One CTA per row: copy the bank row named by the position map over sentinel embeddings. */
-__global__ __launch_bounds__(kThreads) void imageMergeKernel(ImageMergeArgs a)
-{
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= liveRows(a.extent) || !a.imageIds.contains(a.tokens[r])) return;
-    const int pos = a.positions[r];
-    if (pos < 0 || pos >= a.mapRows) invalidDeviceState(); // admission keeps every prompt position inside the map
-    const int v = a.map[pos];
-    if (v <= 0) return;
-    if (v > a.bankRows) invalidDeviceState();
-    const float *src = a.bank + static_cast<std::size_t>(v - 1) * a.width;
-    float *dst = a.embedding + static_cast<std::size_t>(r) * a.width;
-    for (int c = threadIdx.x; c < a.width; c += kThreads) dst[c] = src[c];
-}
-
 /** @brief Grid-stride zero fill of 32-bit words. */
 __global__ __launch_bounds__(kThreads) void zeroWordsKernel(std::uint32_t *words, std::size_t count)
 {
@@ -2158,8 +2199,12 @@ public:
     }
     void hcExpand(const HCExpandArgs &a, void *stream) const override
     {
-        require(a.input && a.output && a.input != a.output, "hcExpand operands");
-        hcExpandKernel<false><<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
+        require(a.input && a.output && a.input != a.output && a.image.valid(), "hcExpand operands");
+        const auto blocks = grid(static_cast<std::size_t>(a.extent.rows) * a.hidden);
+        if (a.image.enabled())
+            hcExpandKernel<false, true><<<blocks, kThreads, 0, explicitStream(stream)>>>(a);
+        else
+            hcExpandKernel<false, false><<<blocks, kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("hcExpand");
     }
     void headNormRope(const HeadNormRopeArgs &a, void *stream) const override
@@ -2169,6 +2214,7 @@ public:
         require(a.data && (a.positions || a.rope.ropeDim == 0) && a.headDim >= a.rope.ropeDim && a.headDim > 0 &&
                     (a.headDim <= kMaxHeadDim || (a.rope.ropeDim == 0 && a.quant == ActivationQuant::None)),
                 "headNormRope operands");
+        require(a.quant != ActivationQuant::HadamardE4M3, "headNormRope E4M3 index queries belong to Hopper");
         require(a.quant == ActivationQuant::None ||
                     (a.quant == ActivationQuant::FP8NopeBF16Rope ? PackedKVEntryFormat{a.headDim, a.rope.ropeDim}.valid()
                                                                  : PackedIndexerKeyFormat{a.headDim}.valid()),
@@ -2190,11 +2236,29 @@ public:
         require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool &&
                     g.headDim <= kMaxHeadDim,
                 "compressorPool operands");
+        require(g.indexerStorage == IndexerStorage::MXFP4, "compressorPool E4M3 index keys belong to Hopper");
         require(g.stream == CompressedStream::Indexer ? PackedIndexerKeyFormat{g.headDim}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
                 "compressorPool record geometry is not representable");
         compressorPoolKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("compressorPool");
+    }
+    /** @copydoc IDeepSeekV4Kernels::compressorCommitSingleRow */
+    void compressorCommitSingleRow(const CompressorPoolArgs &a, float *stateKV, float *stateScore,
+        void *stream) const override
+    {
+        const auto &g = a.geometry;
+        require(a.extent.rows == 1 && !a.extent.liveRows && a.positions && a.kv && a.score && a.ape && a.gain &&
+                    a.pool && g.poolRows > 0 && stateKV && stateScore && stateKV == a.stateKV &&
+                    stateScore == a.stateScore && stateKV != stateScore && g.headDim > 0 &&
+                    g.headDim <= kMaxHeadDim && (g.ratio == 4 || g.ratio == 128),
+                "single-row compressor commit requires the original FP32 carry aliases and position");
+        require(g.indexerStorage == IndexerStorage::MXFP4, "single-row compressor E4M3 index keys belong to Hopper");
+        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
+                    : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
+                "single-row compressor commit geometry is not representable");
+        compressorCommitSingleRowKernel<<<1u, kThreads, 0, explicitStream(stream)>>>(a, stateKV, stateScore);
+        checkLaunch("compressorCommitSingleRow");
     }
     void rawStore(const RawStoreArgs &a, void *stream) const override
     {
@@ -2206,7 +2270,7 @@ public:
     void indexerTopK(const IndexerTopKArgs &a, void *stream) const override
     {
         require(a.positions && a.query && a.weights && a.pool && a.selected && a.scores && a.topK > 0 &&
-                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid(),
+                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid() && !a.format.fp8() && !a.stripeDegree,
                 "indexerTopK operands (GPU requires bounded score scratch)");
         // The int8 query, its bases and the static head-tile dots share the
         // default (non-opt-in) shared-memory budget.
@@ -2234,6 +2298,7 @@ public:
                 "sparseAttention operands");
         require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0), "compressed access requires a pool");
         require(a.heads > 0 && a.format.headDim % 2 == 0, "sparseAttention head geometry");
+        require(!a.stripeDegree && !a.rankMajor, "sparseAttention striped shortlists belong to Hopper");
         const std::size_t headGroups = static_cast<std::size_t>((a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile);
         if (a.keyChunks > 1)
         {
@@ -2269,13 +2334,6 @@ public:
         require(a.hashTable ? (a.tokens != nullptr) : (a.bias != nullptr), "route policy operands");
         routeKernel<<<grid(a.extent.rows, 1), 32, 0, explicitStream(stream)>>>(a);
         checkLaunch("route");
-    }
-    void imageMerge(const ImageMergeArgs &a, void *stream) const override
-    {
-        require(a.tokens && a.positions && a.bank && a.map && a.embedding && a.width > 0 && a.bankRows > 0 &&
-                    a.mapRows > 0, "imageMerge operands");
-        imageMergeKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
-        checkLaunch("imageMerge");
     }
     void zeroBank(void *destination, std::size_t bytes, void *stream) const override
     {

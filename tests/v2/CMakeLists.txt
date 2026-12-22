@@ -1712,7 +1712,7 @@ if(HAVE_ROCM)
     target_link_libraries(v2_test_deepseek4_rocm_kernels PRIVATE llaminar2_core GTest::gtest_main hip::host)
     add_v2_test(V2_Integration_ROCm_DeepSeekV4KernelCorpus
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
-            --gtest_filter=ROCmDeepSeekV4Kernels.*-ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay:ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic:ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay:ROCmDeepSeekV4Kernels.ImageMergePreservesUnmappedRowsReplay:ROCmDeepSeekV4Kernels.SparseAttentionMonolithicAndChunkedReplay:ROCmDeepSeekV4Kernels.QATPreservesSubnormalFP4Replay:ROCmDeepSeekV4Kernels.HyperConnectionArithmeticReplay
+            --gtest_filter=ROCmDeepSeekV4Kernels.*-ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay:ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic:ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay:ROCmDeepSeekV4Kernels.HCExpandReadsMappedImageRowsReplay:ROCmDeepSeekV4Kernels.SparseAttentionMonolithicAndChunkedReplay:ROCmDeepSeekV4Kernels.QATPreservesSubnormalFP4Replay:ROCmDeepSeekV4Kernels.HyperConnectionArithmeticReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1738,13 +1738,13 @@ if(HAVE_ROCM)
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4IndexerScoreReplay)
-    add_v2_test(V2_Integration_ROCm_DeepSeekV4ImageMergeReplay
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4ImageExpandReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
-            --gtest_filter=ROCmDeepSeekV4Kernels.ImageMergePreservesUnmappedRowsReplay
+            --gtest_filter=ROCmDeepSeekV4Kernels.HCExpandReadsMappedImageRowsReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;GraphCapture;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4ImageMergeReplay)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4ImageExpandReplay)
     add_v2_test(V2_Integration_ROCm_DeepSeekV4SparseAttentionReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
             --gtest_filter=ROCmDeepSeekV4Kernels.SparseAttentionMonolithicAndChunkedReplay
