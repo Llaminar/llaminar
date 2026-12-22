@@ -20,7 +20,10 @@ enum class DecodeStepBudgetBoundary : std::uint8_t { PublicationWindow, RequestH
 class DecodeStepBudget final
 {
 public:
-    /** @return An intermediate publication cap; a completed window keeps its admitted sequence. */
+    /**
+     * @return An intermediate publication cap; a completed window keeps its admitted sequence.
+     * A speculative window may publish fewer tokens, so that it never changes the shape of a transaction.
+     */
     [[nodiscard]] static DecodeStepBudget window(int tokens)
     {
         return DecodeStepBudget(tokens, DecodeStepBudgetBoundary::PublicationWindow);

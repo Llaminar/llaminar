@@ -253,9 +253,11 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     advanceMember_ = &kernelMember("dspark frontier", [&] { verifierBuilder_->enqueueCUDAAcceptedFrontier(cache_, stream); });
     const auto *receipt = static_cast<const DSparkGenerationDecision *>(root(B::DSPARK_VERIFY_DECISION_RECEIPT));
     const auto *targetTokens = static_cast<const std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS));
+    const auto *boundary = DSparkCUDAControlLayout::budgetBoundary(selectorDevice_);
+    const int outputs = width_;
     publishMember_ = &kernelMember("dspark response", [&] {
         runCUDADeepSeekV4DSparkFinalizeResponse(receipt, targetTokens, frontier,
-            {control, response, anchor, responseCapacity, vocab}, stream);
+            {control, response, anchor, responseCapacity, vocab, boundary, outputs}, stream);
         if (host_) runCUDADeepSeekV4DSparkStopOnAbort(host_->abortWord(), control + kDeviceGenerationControlOk, stream);
     });
 

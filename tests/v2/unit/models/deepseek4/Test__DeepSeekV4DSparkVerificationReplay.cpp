@@ -282,7 +282,7 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
     const auto full = Json::parse(dsv4::kDSparkVerificationReplay);
     const auto &tape = full.at("generation_decision");
     ASSERT_EQ(tape.at("schema"), "llaminar.deepseek4.dspark.generation_decision.v2");
-    int pausedBonuses = 0, pausedCorrections = 0;
+    int pausedBonuses = 0, pausedCorrections = 0, earlyPauses = 0;
     for (const auto &entry : tape.at("cases"))
     {
         SCOPED_TRACE(entry.at("name").get<std::string>());
@@ -339,6 +339,26 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
             DeepSeekV4DSparkResponseReplayLedger paused(t, t.remaining + t.carried + 2);
             ASSERT_TRUE(finalizeDSparkResponse(window, input.tokens, t.frontier + accepted, paused.view(t.vocab)));
             paused.check(t, wantWindow);
+            // A window that cannot hold another whole transaction pauses in the same state; a hard limit never does.
+            const int unspent = t.remaining - wantWindow.at("output").get<std::vector<std::int32_t>>().size();
+            const int fits = unspent + (window.next() == DSparkNextCondition::CarriedCorrection ? 1 : 0);
+            if (!window.paused() && window.next() != DSparkNextCondition::Terminal)
+                for (const auto boundary : {DSparkBudgetBoundary::PublicationWindow, DSparkBudgetBoundary::Terminal})
+                    for (const int outputs : {fits, fits + 1})
+                    {
+                        const bool ends = boundary == DSparkBudgetBoundary::PublicationWindow && outputs > fits;
+                        DeepSeekV4DSparkResponseReplayLedger early(t, t.remaining + t.carried + 2);
+                        auto view = early.view(t.vocab);
+                        view.boundary = &boundary;
+                        view.transactionOutputs = outputs;
+                        ASSERT_TRUE(finalizeDSparkResponse(window, input.tokens, t.frontier + accepted, view));
+                        EXPECT_EQ(early.response, paused.response);
+                        EXPECT_EQ(early.anchor, paused.anchor);
+                        EXPECT_EQ(early.control[sampling_math::kDeviceGenerationControlRequestComplete], ends);
+                        EXPECT_EQ(early.control[sampling_math::kDeviceGenerationControlRemainingTokenCount], ends ? 0 : unspent);
+                        EXPECT_EQ(resumeDSparkPublicationWindow(view, 1), ends);
+                        earlyPauses += ends;
+                    }
             auto original = paused;
             EXPECT_FALSE(resumeDSparkPublicationWindow(paused.view(t.vocab), 3));
             EXPECT_EQ(paused.control, original.control);
@@ -392,6 +412,7 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
     }
     EXPECT_GT(pausedBonuses, 0);
     EXPECT_GT(pausedCorrections, 0);
+    EXPECT_GT(earlyPauses, 0);
 }
 
 /** @test Independent survival/cost decisions, inclusive intervals, and budget tails. */

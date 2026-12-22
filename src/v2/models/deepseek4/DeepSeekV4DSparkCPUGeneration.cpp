@@ -232,6 +232,11 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
     };
     const auto originalWork = snapshot();
     int recorded = first;
+    const auto boundary = budget.boundary() == DecodeStepBudgetBoundary::PublicationWindow
+        ? DSparkBudgetBoundary::PublicationWindow : DSparkBudgetBoundary::Terminal;
+    auto publication = view_.response;
+    publication.boundary = &boundary;
+    publication.transactionOutputs = request.comparisons + 1;
     while (c[kDeviceGenerationControlOk] == 1 && c[kDeviceGenerationControlRequestComplete] == 0)
     {
         const int before = frontier, anchor = *view_.response.anchor;
@@ -239,8 +244,6 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         require(before >= 0 && before < contextLimit_ && anchor >= 0 && anchor < view_.response.vocab && (carried == 0 || carried == 1),
             "invalid original sequence frontier or condition");
         const auto visibility = carried ? DSparkAnchorVisibility::AlreadyEmitted : DSparkAnchorVisibility::PendingOutput;
-        const auto boundary = budget.boundary() == DecodeStepBudgetBoundary::PublicationWindow
-            ? DSparkBudgetBoundary::PublicationWindow : DSparkBudgetBoundary::Terminal;
         auto bounds = DSparkPublicationBounds{anchor, visibility, c[kDeviceGenerationControlRemainingTokenCount],
             contextLimit_ - before, view_.response.vocab, 0, request.stops.data(), static_cast<int>(request.stops.size()), boundary};
         if (dsparkIsStop(bounds, anchor)) { publishFreshStop(anchor); break; }
@@ -262,7 +265,7 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         view_.transaction.accepted = decision.prefix().targetRowsToCommit;
         state_.publish(executor, context);
         frontier = before + view_.transaction.accepted;
-        if (!finalizeDSparkResponse(decision, view_.targetInput.tokens, frontier, view_.response))
+        if (!finalizeDSparkResponse(decision, view_.targetInput.tokens, frontier, publication))
             throw std::runtime_error("DeepSeek-V4 DSpark CPU canonical response publication failed");
         const int emitted = c[kDeviceGenerationControlResponseTokenCount];
         request.sampler.recordOutputs({view_.response.response + recorded, static_cast<std::size_t>(emitted - recorded)});

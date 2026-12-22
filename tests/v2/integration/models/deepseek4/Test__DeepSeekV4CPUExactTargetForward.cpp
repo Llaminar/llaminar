@@ -792,6 +792,22 @@ void checkPublicCPUGeneration(const std::filesystem::path &path, DrafterMethod m
         if (pass == 0) compactTokens = result.tokens;
         else EXPECT_EQ(result.tokens, compactTokens);
     }
+    // The server streams in windows. They must not move a transaction, or a seeded answer would depend on streaming.
+    paired.clearCache();
+    paired.setStopTokens({});
+    paired.setSamplingParams(compact);
+    ASSERT_TRUE(paired.prefill(prompt)) << paired.lastError();
+    std::vector<std::int32_t> streamed;
+    while (streamed.size() < outputs)
+    {
+        paired.setDecodeStepBudget(DecodeStepBudget::capped(static_cast<int>(outputs - streamed.size()), 7));
+        const auto step = paired.decodeStep();
+        ASSERT_TRUE(step.success()) << step.error;
+        ASSERT_FALSE(step.tokens.empty());
+        ASSERT_LE(step.tokens.size(), 7u);
+        streamed.insert(streamed.end(), step.tokens.begin(), step.tokens.end());
+    }
+    EXPECT_EQ(streamed, compactTokens);
     paired.clearCache();
     const auto eos = (expected.front() + 1) % paired.vocabSize();
     paired.setStopTokens({eos});

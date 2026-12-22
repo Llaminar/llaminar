@@ -153,6 +153,11 @@ transactions; public generation equals ordinary decode; RAM and SSD prefixes res
 admission and the prepared program charge and retire the drafter exactly. `V2_Integration_DeepSeekV4NextNReplay` and
 `V2_Integration_DeepSeekV4DSparkVerificationReplay` are in `ProductionTestPreflight`.
 
+`V2_Integration_DeepSeekV4CPUSpeculation_*_PublicServer` compares complete and streamed HTTP answers with ordinary
+decoding: five output limits, a stop string, a seeded request and a request after a disconnect. The server streams in
+16-token windows. A window that cannot hold another whole transaction ends early, so that a seeded answer does not
+depend on streaming; only the request's own limit shortens a transaction.
+
 The same public test runs on the GPU placements as `V2_Integration_CUDA_DeepSeekV4RealDrafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`.
 It fails until `ModelCapabilities.h` admits the placement. The mixed cases skip the prefix requests.
 

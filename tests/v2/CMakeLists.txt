@@ -11299,6 +11299,13 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
             LABELS "V2;Integration;CPU;DeepSeekV4;MTP;PrefixCache;Lifecycle"
             ENVIRONMENT "${_drafter_env}"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 300)
+        # Complete and streamed HTTP answers against ordinary decoding.
+        add_v2_test(V2_Integration_DeepSeekV4CPUSpeculation_${method}_PublicServer
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py
+                $<TARGET_FILE:llaminar2> ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/packed-${method}/target.gguf
+            LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Streaming;Regression"
+            ENVIRONMENT "${_drafter_env}"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 900)
     endforeach()
 endif()
 
