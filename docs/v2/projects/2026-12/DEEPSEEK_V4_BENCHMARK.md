@@ -173,10 +173,10 @@ and communication. Terminal work and gaps between sweeps are excluded.
 | Wo-A through Wo-B and ring | 1.343 | 1.337 |
 | Between grids within the sweep | 0.734 | 0.769 |
 
-Selected rows do not sum to the total. Removing even the whole routed prefill
-span would save less than 494 ms over 32K on either card. The [measured
-roofline](DEEPSEEK_V4_ROOFLINE.md#the-same-resources-held-for-1530-s) requires
-improvements outside the experts as well. Trace digest `2a03878c38b343ea`.
+Rows are not additive. Eliminating routed prefill saves <494 ms over 32K,
+short of the [target](DEEPSEEK_V4_ROOFLINE.md#the-same-resources-held-for-1530-s).
+[Decode by layer family and CTA](DEEPSEEK_V4_ROUTE_WAVE.md) explains the
+routing bottleneck. Trace `2a03878c38b343ea`.
 
 ## Routed prefill rejection screens (Dec 21)
 
