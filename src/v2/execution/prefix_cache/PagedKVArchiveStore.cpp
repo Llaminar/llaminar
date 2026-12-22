@@ -272,14 +272,15 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     return publish(section, generation, namespace_id, part, refusal);
 }
 
-std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::putRecurrent(
+std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::putCheckpoint(
     const PagedKVSection &section, std::uint64_t generation,
     std::uint64_t namespace_id, std::string *refusal)
 {
-    if (section.header().kind != PagedKVSectionKind::RecurrentState ||
+    if ((section.header().kind != PagedKVSectionKind::RecurrentState &&
+         section.header().kind != PagedKVSectionKind::TerminalRow) ||
         section.body().size() != section.header().body_bytes)
     {
-        if (refusal) *refusal = "expected an intact recurrent layer section";
+        if (refusal) *refusal = "expected an intact checkpoint section";
         return std::nullopt;
     }
     return publish(section, generation, namespace_id, 0, refusal);

@@ -485,6 +485,78 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 }
 
+/** @test Compaction must preserve the terminal slab index; disk restores
+ * reject missing/duplicate rows before exposing even one KV frame. */
+TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCustody)
+{
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 2, 2, 4);
+    PhysicalMemoryPlanBuilder builder;
+    const auto cpu = DeviceId::cpu();
+    builder.add({.world_rank=0, .device=cpu, .total_bytes=4096, .admission_available_bytes=4096},
+        PhysicalMemoryOwner::PrefixHostTier, 4096);
+    owner.flow().bindTerminalRows(4, cpu, std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0));
+    std::string error;
+    int restored = -1;
+    const auto seed = [&](int token) {
+        ASSERT_TRUE(owner.admitSlot(0, token, "", "", std::vector<int32_t>(8, token),
+            restored, error)) << error;
+        ASSERT_EQ(restored, 0);
+        ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+            std::array{publishArchive(*fx.instance, 8, token)}, 0, 0));
+        const float logits[] = {static_cast<float>(token), -0.0f, 7.f, 5.f};
+        ASSERT_TRUE(owner.publishTerminal(0, logits));
+        EXPECT_FALSE(owner.publishTerminal(0, logits));
+        ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    };
+    const std::vector<int32_t> first(8, 1), second(8, 2);
+    const auto identity = [](const auto &tokens) {
+        return hashPrefixBytes(tokens.data(), tokens.size() * sizeof(int32_t));
+    };
+    seed(1);
+    seed(2);
+    ASSERT_TRUE(owner.flow().removeRecord(0, identity(first)));
+    seed(3); // Reuses only the vacated row.
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(0, 4, "", "", second, restored, error, &seen)) << error;
+    ASSERT_EQ(restored, 8);
+    ASSERT_EQ(seen.terminal_logits.size(), 4u);
+    EXPECT_EQ(seen.terminal_logits.front(), 2.f);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    const auto &quota = fx.instance->diskStore()->quota();
+    EXPECT_EQ(quota.bytesAdmitted(), 0u);
+    ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
+    ASSERT_EQ(quota.count(), 4u);
+    auto *rec = owner.flow().mutableRecord(0, identity(second));
+    ASSERT_NE(rec, nullptr);
+    ASSERT_EQ(rec->head_extents.size(), 2u);
+    const auto terminal = rec->head_extents.back();
+    ASSERT_EQ(terminal.kind, PagedKVSectionKind::TerminalRow);
+    EXPECT_EQ(terminal.bytes, pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + 4 * sizeof(float)));
+    const auto charge = quota.bytesAdmitted();
+    rec->head_extents.pop_back();
+    for (int copies : {0, 2})
+    {
+        rec->head_extents.resize(1 + copies, terminal);
+        ASSERT_FALSE(owner.admitSlot(0, 5, "", "", second, restored, error, &seen));
+        EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
+        EXPECT_EQ(owner.bindingFor(0), nullptr);
+        EXPECT_EQ(quota.bytesAdmitted(), charge);
+        EXPECT_FALSE(rec->terminal_ready);
+    }
+    rec->head_extents.resize(2);
+    ASSERT_TRUE(owner.admitSlot(0, 6, "", "", second, restored, error, &seen)) << error;
+    ASSERT_EQ(restored, 8);
+    EXPECT_EQ(seen.source_tier, "disk");
+    ASSERT_EQ(seen.terminal_logits.size(), 4u);
+    EXPECT_EQ(seen.terminal_logits.front(), 2.f);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
+    EXPECT_EQ(quota.bytesAdmitted(), charge);
+    EXPECT_EQ(quota.count(), 4u);
+}
+
 /** @test Effective RAM and disk use restart priority from the admitting
  * request, not from a count of intervening cache operations. After expiry
  * the same entry remains present until pressure chooses it. */
@@ -1083,6 +1155,7 @@ public:
     static constexpr int kVocab = 8;
     int pooled_admit_calls = 0;
     int pooled_demote_calls = 0;
+    std::string demotion_error;
     int ring_restore_calls = 0;
     bool pooled = true;
     bool pooled_mode = true; // configured pooled (mode); pooled=false rejects
@@ -1136,14 +1209,45 @@ public:
     bool pooledDemote(int) override
     {
         ++pooled_demote_calls;
-        return true;
+        return demotion_error.empty();
     }
-    std::string servingRowError() const override { return {}; }
+    std::string servingRowError() const override { return demotion_error; }
 
 private:
     std::vector<float> logits_;
 };
 } // namespace
+
+/** @test Invalid checkpoints fail closed, with the precise owner diagnostic. */
+TEST(PooledServingSlotOwner, MalformedRestoreAndInvalidRetirementSealTheSession)
+{
+    for (bool malformed_restore : {false, true})
+    {
+        PooledScriptedRows rows;
+        ServingSession session(rows, 64, PooledScriptedRows::kVocab);
+        std::string error;
+        ASSERT_TRUE(session.begin(1, 1, error));
+        ServingBatchRequest request;
+        request.id = 91;
+        request.prompt = {1, 2, 3, 4, 5};
+        request.max_new_tokens = 1;
+        request.sampling.seed = 1;
+        if (malformed_restore)
+            rows.full_hit_restored = 5; // No terminal logits.
+        else
+            rows.demotion_error = "pooled demotion has no valid prompt boundary (5 of 4 rows)";
+        ASSERT_NE(session.submit(request, error), ServingSubmissionOutcome::Refused);
+        const auto events = session.step();
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events.front().id, request.id);
+        EXPECT_EQ(events.front().finish, ServingFinishReason::Error);
+        EXPECT_NE(events.front().error.find(malformed_restore ? "terminal logits mismatch" : rows.demotion_error),
+                  std::string::npos);
+        EXPECT_EQ(rows.pooled_demote_calls, malformed_restore ? 0 : 1);
+        request.id++;
+        EXPECT_EQ(session.submit(request, error), ServingSubmissionOutcome::Refused);
+    }
+}
 
 /** @test §8.3 mixed-participant observations: one session step with a HIT
  * slot and a MISS slot — each terminal event carries ITS OWN pooled
@@ -1567,12 +1671,8 @@ TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
         << "evicted records retire their disk extents exactly";
 }
 
-/** @test R55 (architecture-review finding 3): a FULL prompt pooled hit can
- * make its first token — the session leaves the LAST prompt row outstanding
- * (one-row prefill at position P-1) so the first decision logits are real
- * model output: exactly ONE row forwarded, then a token decision follows.
- * A full hit is never a terminal-less stall (idle=false, runnable=true). */
-TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
+/** @test A pooled KV-only hit leaves the last row out of the binding. */
+TEST(PooledServingSlotOwner, PooledKVOnlyHitLeavesOneRowTerminalForward)
 {
     PooledScriptedRows rows;
     ServingSession session(rows, 64, PooledScriptedRows::kVocab);
@@ -1587,7 +1687,7 @@ TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
     request.sampling.seed = 1;
     request.prompt_cache_retention = "24h";
     request.prompt_cache_key = "k";
-    rows.full_hit_restored = static_cast<int>(request.prompt.size());
+    rows.full_hit_restored = static_cast<int>(request.prompt.size()) - 1;
     ASSERT_TRUE(session.submit(std::move(request), error) != ServingSubmissionOutcome::Refused);
     auto events = session.step();
     // ONE forward: exactly the last prompt row (position P-1, one token).

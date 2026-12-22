@@ -3132,9 +3132,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 participant.packed_cpu_serving_request = PackedCPUServingRequest{
                     limits, serving_geometry,
                     participant.mtp_enabled ? resolveMTPRetainedDraftCapacity(plan_.runtime.mtp) + 1 : 0};
-                // The ring prefix cache does not exist on this route: the pool is
-                // the prefix store, so the ring's separate tiers are not priced.
-                participant.prefix_cache.enabled = false;
+                // The planner prices the packed owner's checkpoint rows rather
+                // than a second ring tier. Keep the user's terminal-state policy.
+                participant.prefix_cache = prefix;
             }
             else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
             {

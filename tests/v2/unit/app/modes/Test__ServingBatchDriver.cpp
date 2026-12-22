@@ -174,13 +174,14 @@ namespace llaminar2::test
                     event.id = it->request.id;
                     event.prompt_tokens = static_cast<int>(it->request.prompt.size());
                     // Only this namespace and retention class have a warm prefix.
-                    if (it->request.prompt_cache_key == "warm" && it->request.prompt_cache_retention == "24h")
+                    if ((it->request.prompt_cache_key == "warm" || it->request.prompt_cache_key == "exact") &&
+                        it->request.prompt_cache_retention == "24h")
                     {
                         event.prefix_cache_enabled = true;
                         event.pooled_hit = true;
                         event.pooled_source_tier = "ram";
                         event.prefix_matched_blocks = 1;
-                        event.cached_prompt_tokens = 4;
+                        event.cached_prompt_tokens = it->request.prompt_cache_key == "exact" ? event.prompt_tokens : 4;
                     }
                     if (!it->forced.empty())
                     {
@@ -497,15 +498,21 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
         ASSERT_TRUE(lane->prefill(prompt(4)));
-        const auto first = bounded([&] { return lane->decodeStep(2); });
-        ASSERT_GE(first.tokens.size(), 1u);
-        EXPECT_GE(maintained.load(), first.tokens.size()) << "committed tokens reach maintenance from the driver";
+        // Dispatch precedes maintenance. Grant exactly one token, then
+        // fence the completed driver iteration before injecting failure.
+        // Otherwise a buffered second token can satisfy the next decode
+        // without ever running the failing maintenance call.
+        const auto first = bounded([&] { return lane->decodeStep(1); });
+        ASSERT_EQ(first.tokens.size(), 1u);
+        driver.call([](IOrchestrationRunner &) {});
+        EXPECT_EQ(maintained.load(), 1u);
         fail = true;
-        const auto failed = bounded([&] { return lane->decodeStep(2); });
+        const auto failed = bounded([&] { return lane->decodeStep(1); });
         for (int i = 0; i < 200 && !driver.closed(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         EXPECT_TRUE(driver.closed());
         EXPECT_NE(driver.failure().find("maintenance"), std::string::npos) << driver.failure();
+        EXPECT_EQ(maintained.load(), 2u);
         (void)failed;
     }
 
@@ -626,6 +633,7 @@ namespace llaminar2::test
         nlohmann::json body = {{"messages", {{{"role", "user"}, {"content", "hello"}}}},
                                {"max_tokens", 2}, {"prompt_cache_key", "warm"}, {"prompt_cache_retention", "24h"}};
         auto ordinary = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        body["prompt_cache_key"] = "exact";
         body["stream"] = true;
         body["stream_options"] = {{"include_usage", true}};
         auto stream = client.Post("/v1/chat/completions", body.dump(), "application/json");
@@ -637,12 +645,13 @@ namespace llaminar2::test
         ASSERT_EQ(ordinary->status, 200) << ordinary->body;
         ASSERT_EQ(stream->status, 200) << stream->body;
         EXPECT_EQ(nlohmann::json::parse(ordinary->body)["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
-        EXPECT_NE(stream->body.find(R"("cached_tokens":4)"), std::string::npos) << stream->body;
+        EXPECT_NE(stream->body.find(R"("cached_tokens":8)"), std::string::npos) << stream->body;
         EXPECT_NE(stream->body.find("data: [DONE]"), std::string::npos);
         const auto stats = handler.runtimeStats();
         EXPECT_EQ(stats["prefix_cache"]["lookups"], 2);
-        EXPECT_EQ(stats["prefix_cache"]["partial_hits"], 2);
-        EXPECT_EQ(stats["prefix_cache"]["matched_tokens"], 8);
+        EXPECT_EQ(stats["prefix_cache"]["partial_hits"], 1);
+        EXPECT_EQ(stats["prefix_cache"]["full_hits"], 1);
+        EXPECT_EQ(stats["prefix_cache"]["matched_tokens"], 12);
         EXPECT_EQ(leases.snapshot().responses, 0u);
         EXPECT_EQ(leases.snapshot().executing, 0u);
     }

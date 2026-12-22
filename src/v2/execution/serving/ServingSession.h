@@ -116,9 +116,10 @@ namespace llaminar2
             observation = PooledServingObservation{};
             return false;
         }
-        /** @brief POOLED request retirement (R52): demote the finished
-         * request's tail to the disk tier (flow.demoteTail) before the ring
-         * reset. Default no-op (no pooled flow configured). */
+        /** @brief Publish real prefill logits, never a sampled token or decode row. */
+        virtual bool publishPooledTerminal(int, std::span<const float>) { return true; }
+
+        /** @brief Retain the completed prompt before releasing a pooled seat. */
         virtual bool pooledDemote(int slot) { (void)slot; return true; }
 
         /**
@@ -229,6 +230,9 @@ namespace llaminar2
          * @param cached_tokens KV length advertised at restore.
          */
         virtual void restored(std::uint64_t id, int slot, int cached_tokens) {}
+
+        /** @brief Observe the restored first decision without fabricating a forward. */
+        virtual void restoredTerminal(int, std::span<const float>) {}
 
         /** @brief A shared forward returned these per-row logits (vocab floats each). */
         virtual void forwarded(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows,

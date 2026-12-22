@@ -688,7 +688,7 @@ namespace llaminar2
             }
         }
 
-        /** @brief Prefix reuse of this request (serving rows recompute >= 1 token). */
+        /** @brief Distinguish full terminal restores from KV-only partial hits. */
         RequestRuntimeSummary requestRuntimeSummary() const override
         {
             RequestRuntimeSummary summary;
@@ -700,8 +700,10 @@ namespace llaminar2
             prefix.requested_tokens = mailbox_->prompt_tokens;
             prefix.matched_tokens = mailbox_->cached_prompt_tokens;
             prefix.matched_blocks = mailbox_->prefix_matched_blocks;
-            prefix.partial_hit = mailbox_->pooled_hit ||
-                (mailbox_->cached_prompt_tokens > 0 && !mailbox_->pooled_hit);
+            prefix.hit = mailbox_->pooled_hit && mailbox_->prompt_tokens > 0 &&
+                mailbox_->cached_prompt_tokens == mailbox_->prompt_tokens;
+            prefix.terminal_logits_restored = prefix.hit;
+            prefix.partial_hit = !prefix.hit && (mailbox_->pooled_hit || mailbox_->cached_prompt_tokens > 0);
             prefix.storage_tier = mailbox_->pooled_hit
                 ? mailbox_->pooled_source_tier
                 : (mailbox_->cached_prompt_tokens > 0 ? "ram" : "none");

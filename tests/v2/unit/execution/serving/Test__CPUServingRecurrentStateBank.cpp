@@ -199,7 +199,7 @@ TEST(CPUServingRecurrentStateBank, PackedCheckpointRestoresWholeSeatOrNothing)
         ASSERT_EQ(packed.size(), 6u);
         for (const auto &section : packed)
         {
-            const auto key = store.putRecurrent(section, boundary.ancestry_id, UINT64_MAX);
+            const auto key = store.putCheckpoint(section, boundary.ancestry_id, UINT64_MAX);
             ASSERT_TRUE(key);
             keys.push_back(*key);
         }

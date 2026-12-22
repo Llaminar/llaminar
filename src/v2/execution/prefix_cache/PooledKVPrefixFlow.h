@@ -47,6 +47,10 @@ struct PooledPrefixRecord
     std::uint64_t namespace_id = 0;
     std::uint64_t prefix_id = 0;
     RetentionEntryKey owner_key;
+    /** @brief Stable row in the flow's PMA-owned slab. Record compaction
+     * moves this index, never a live vocabulary row. */
+    std::size_t terminal_index = 0;
+    bool terminal_ready = false;
     /** @brief Rows still resident in the RAM tier (the hybrid head). */
     int resident_head_rows = 0;
     /** @brief Total store-resident rows of the demoted prefix (head+tail
@@ -169,6 +173,14 @@ public:
     std::optional<PooledPrefixRecord> admit(std::uint64_t namespace_id,
         std::uint64_t prefix_id, std::string_view cache_retention,
         std::string_view cache_key, std::optional<std::uint64_t> start_seconds = std::nullopt);
+
+    /** @brief Materialize the immutable terminal row bank once before admission. */
+    void bindTerminalRows(int vocab, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
+    bool terminalEnabled() const noexcept { return vocab_ != 0; }
+    /** @brief Publish only the final prompt logits. Decode never writes this bank. */
+    bool publishTerminal(RetentionEntryKey key, std::span<const float> logits);
+    /** @brief Borrow until holder release. Empty for off/unpublished rows. */
+    std::span<const float> terminalRow(const PooledPrefixRecord &record) const;
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
@@ -357,6 +369,8 @@ private:
      * layer of the main role, in pool order. */
     std::uint64_t layer_map_identity_ = 0;
     const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
+    AlignedVector<float> terminal_rows_;
+    std::size_t vocab_ = 0;
     std::vector<PooledLiveStem> live_stems_;
     std::vector<PooledPrefixRecord> records_;
     std::size_t count_ = 0;

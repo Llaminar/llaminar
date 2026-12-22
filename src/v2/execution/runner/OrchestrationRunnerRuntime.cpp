@@ -2491,6 +2491,10 @@ namespace llaminar2
                 return pooled_->admitSlot(slot, request_id, retention, key,
                     prompt, restored_tokens, pooled_error_, &observation);
             }
+            bool publishPooledTerminal(int slot, std::span<const float> logits) override
+            {
+                return pooled_ && pooled_->publishTerminal(slot, logits);
+            }
             bool pooledDemote(int slot) override
             {
                 pooled_error_.clear();
@@ -2661,6 +2665,9 @@ namespace llaminar2
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled,
                 shifted.get());
+            const auto &prefix = plan_.runtime.prefix_cache;
+            if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
+                slots->flow().bindTerminalRows(vocabSize(), runner_->primaryDeviceId(), physical_memory_authority_);
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
                 error = runner_->servingRowError();

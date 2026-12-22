@@ -19,6 +19,7 @@
 #include "models/qwen/LayerGraphIdentity.h"
 #include <gtest/gtest.h>
 #include "planning/MemoryPlanner.h"
+#include "memory/CPUStorageRoot.h"
 #include "planning/PagedKVInstancePlan.h"
 #include "fixtures/backends/NativeOrderingEventGroupReplayAccess.h"
 #include "fixtures/backends/NativeContextPreparationReplayAccess.h"
@@ -584,6 +585,34 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         EXPECT_EQ(capped.packedCPUServingKV()->total_bytes, packed->total_bytes);
         EXPECT_EQ(capped.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
         EXPECT_EQ(capped.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+
+        // The authored limit covers both roots; increasing it by the exact
+        // terminal slab charge must preserve every useful attention frame.
+        auto with_rows = cfg;
+        with_rows.prefix_cache.enabled = true;
+        auto &limits = with_rows.packed_cpu_serving_request->tiers;
+        limits.pool_cap_exact = true;
+        const auto bytes = CPUStorageRoot<float>(static_cast<std::size_t>(seats) * profile.vocab_size,
+            PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes();
+        // The automatic plan already fills the machine. Compare equal
+        // KV budgets below that limit so there is real physical headroom.
+        constexpr std::size_t kv_budget = 256u << 20;
+        limits.pool_cap_bytes = kv_budget + bytes;
+        const auto on = MemoryPlanner::plan(profile, {with_rows});
+        ASSERT_TRUE(on.fits());
+        ASSERT_TRUE(on.packedCPUServingKV());
+        EXPECT_EQ(on.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), bytes);
+        EXPECT_LE(on.packedCPUServingKV()->total_bytes + bytes, limits.pool_cap_bytes);
+        limits.pool_cap_bytes = bytes;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {with_rows}), PhysicalMemoryCapacityExhausted);
+        with_rows.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+        limits.pool_cap_bytes = kv_budget;
+        const auto off = MemoryPlanner::plan(profile, {with_rows});
+        ASSERT_TRUE(off.fits());
+        EXPECT_EQ(off.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
+        ASSERT_TRUE(off.packedCPUServingKV());
+        EXPECT_EQ(on.packedCPUServingKV()->pool_geometry.frames, off.packedCPUServingKV()->pool_geometry.frames);
+        EXPECT_EQ(on.packedCPUServingKV()->total_bytes, off.packedCPUServingKV()->total_bytes);
 
         tiers.disk_cap_bytes = 1u << 20;
         tiers.disk_dir = "/unused-packed-q16-archive-route";

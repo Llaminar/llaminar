@@ -71,6 +71,7 @@
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
+#include "memory/CPUStorageRoot.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
@@ -2299,6 +2300,20 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     }
                 }
             }
+            else if (cfg.packed_cpu_serving_request)
+            {
+                // One immutable FP32 terminal row per admitted prefix record.
+                // The metadata capacity equals the seat count. The live decision
+                // buffers remain separate: a seat can retire before its prefix.
+                if (cfg.prefix_cache.enabled && cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On)
+                {
+                    if (cfg.batch_size <= 0 || profile.vocab_size <= 0 || cfg.mtp_enabled)
+                        throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats without MTP");
+                    prefix_cache_host_tier_bytes = CPUStorageRoot<float>(
+                        checkedMultiply(cfg.batch_size, profile.vocab_size, "pooled terminal logits"),
+                        PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes();
+                }
+            }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
                 has_prefix_main_state)
@@ -3096,7 +3111,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
         else
         {
-            auto packed = planPackedCPUServingKV(allocator->bom(), request.tiers, request.geometry,
+            auto limits = request.tiers;
+            const auto checkpoints = allocator->bom().bytes(PhysicalMemoryOwner::PrefixHostTier);
+            if (limits.pool_cap_bytes && checkpoints)
+            {
+                if (limits.pool_cap_exact && limits.pool_cap_bytes <= checkpoints)
+                    throw PhysicalMemoryCapacityExhausted("Packed terminal rows exhaust --prefix-cache-ram-budget-mb");
+                // The PMA already subtracts the rows from physical availability;
+                // the user limit independently covers both rows and KV pages.
+                limits.pool_cap_bytes = limits.pool_cap_bytes > checkpoints
+                    ? limits.pool_cap_bytes - checkpoints : 1;
+            }
+            auto packed = planPackedCPUServingKV(allocator->bom(), limits, request.geometry,
                 cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
                 parseKVStorageFormat(cfg.kv_precision));
             if (!packed)

@@ -4,6 +4,7 @@
  */
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
 #include "kernels/cpu/attention/PagedKVSection.h"
+#include "memory/CPUStorageRoot.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,7 +22,7 @@ namespace
 void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store);
 bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
     PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
-    std::uint64_t skip_ns, std::uint64_t skip_prefix);
+    std::uint64_t skip_ns, std::uint64_t skip_prefix, std::size_t needed_slots = 1);
 void rollbackPublishedExtents(PooledKVPrefixFlow &flow,
     PagedKVArchiveStore &store, std::uint64_t ns, std::uint64_t prefix,
     const std::vector<PagedKVArchiveExtentKey> &published);
@@ -76,6 +77,33 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     : PooledKVPrefixFlow(instance, metadata_capacity, retention_capacity,
           trust_domain, retention_capacity)
 {}
+
+void PooledKVPrefixFlow::bindTerminalRows(int vocab, DeviceId device,
+    std::shared_ptr<PhysicalMemoryAuthority> authority)
+{
+    if (count_ || vocab_ || vocab <= 0 || capacity() > SIZE_MAX / static_cast<std::size_t>(vocab))
+        throw std::invalid_argument("Pooled terminal rows require a fresh flow and positive bounded vocabulary");
+    terminal_rows_ = CPUStorageRoot<float>(capacity() * static_cast<std::size_t>(vocab),
+        PhysicalMemoryOwner::PrefixHostTier, device).allocate(std::move(authority));
+    vocab_ = static_cast<std::size_t>(vocab);
+    for (std::size_t i = 0; i < capacity(); ++i) records_[i].terminal_index = i;
+}
+
+bool PooledKVPrefixFlow::publishTerminal(RetentionEntryKey key, std::span<const float> logits)
+{
+    auto *rec = findRecord(key.namespace_id, key.entry_id);
+    if (!vocab_ || logits.size() != vocab_ || !rec || !rec->holders || rec->terminal_ready)
+        return false;
+    std::copy(logits.begin(), logits.end(), terminal_rows_.data() + rec->terminal_index * vocab_);
+    rec->terminal_ready = true;
+    return true;
+}
+
+std::span<const float> PooledKVPrefixFlow::terminalRow(const PooledPrefixRecord &record) const
+{
+    if (!record.terminal_ready || !vocab_) return {};
+    return {terminal_rows_.data() + record.terminal_index * vocab_, vocab_};
+}
 
 PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
     std::uint64_t prefix)
@@ -138,6 +166,7 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     rec.namespace_id = namespace_id;
     rec.prefix_id = prefix_id;
     rec.owner_key = owner_key;
+    rec.terminal_index = records_[count_].terminal_index;
     rec.layer_map_identity = layer_map_identity_;
     rec.live = true;
     records_[count_++] = rec;
@@ -324,6 +353,18 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         return true; // Nothing to write; custody already released.
     if (store == nullptr)
         return false; // Disk-off: pressure releases backing, never writes it.
+    if (vocab_ && !rec->terminal_ready) return false;
+    // A clean disk restore still owns its complete immutable backing.
+    // Dropping a reattached RAM copy must not write it a second time.
+    if (rec->stored_rows == rec->ram_rows && !rec->head_extents.empty() &&
+        rec->pending_retire.empty() && rec->tail_extents.empty())
+    {
+        rec->ram.reset();
+        rec->ram_rows = 0;
+        rec->ram_tokens.clear();
+        rec->terminal_ready = false;
+        return true;
+    }
     const auto layers = rec->ram->layerCount();
     std::vector<PagedKVArchive> sections;
     for (int layer = 0; layer < layers; ++layer)
@@ -336,30 +377,31 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     std::size_t total_needed = 0;
     for (const auto &section : sections)
         total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + section.serialize().size());
+    std::optional<PagedKVSection> terminal;
+    if (vocab_)
+    {
+        terminal = PagedKVSection::terminal(terminalRow(*rec), rec->ram_rows, trust_domain_, prefix);
+        total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + terminal->body().size());
+    }
+    // Prove the complete transaction before the first write. An extra
+    // terminal section needs its own journal slot as well as rounded bytes.
+    const auto slots = sections.size() + (terminal ? 1u : 0u);
+    const auto &quota = store->quota();
+    if ((total_needed > quota.byteCapacity() - quota.bytesAdmitted() ||
+         slots > quota.capacity() - quota.count()) &&
+        !discardLowestVictim(*this, owner_, *store, now(), total_needed, ns, prefix, slots))
+        return false;
     std::vector<PagedKVArchiveExtentKey> published;
-    auto putSection = [&](const PagedKVArchive &section, int layer)
-        -> std::optional<PagedKVArchiveExtentKey>
+    published.reserve(slots);
+    for (std::size_t i = 0; i < slots; ++i)
     {
-        std::string refusal;
-        auto key = store->put(section, prefix, ns, &refusal, layer, 0);
-        if (!key && refusal.find("quota") != std::string::npos)
-        {
-            if (discardLowestVictim(*this, owner_, *store, now(),
-                    total_needed, ns, prefix))
-            {
-                refusal.clear();
-                key = store->put(section, prefix, ns, &refusal, layer, 0);
-            }
-        }
-        return key;
-    };
-    for (std::size_t layer = 0; layer < sections.size(); ++layer)
-    {
-        auto key = putSection(sections[layer], static_cast<int>(layer));
+        auto key = i < sections.size()
+            ? store->put(sections[i], prefix, ns, nullptr, static_cast<int>(i), 0)
+            : store->putCheckpoint(*terminal, prefix, ns);
         if (!key)
         {
             rollbackPublishedExtents(*this, *store, ns, prefix, published);
-            return false; // Backing still owned; nothing changed on the record.
+            return false;
         }
         published.push_back(*key);
     }
@@ -376,6 +418,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
     rec->ram.reset();
+    rec->terminal_ready = false;
     rec->ram_rows = 0;
     rec->ram_tokens.clear();
     PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_evictions", 1.0,
@@ -555,9 +598,11 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
             // admission could otherwise persist through the owner channel
             // and keep the prefix permanently unservable).
             (void)owner_.remove(records_[i].owner_key);
+            const auto freed = records_[i].terminal_index;
             --count_;
             if (i != count_) records_[i] = std::move(records_[count_]);
-            records_[count_] = {}; // Release the last backing even without compaction.
+            records_[count_] = {}; // Never inherit readiness on reuse.
+            records_[count_].terminal_index = freed;
             return true;
         }
     }
@@ -637,27 +682,17 @@ bool PooledKVPrefixFlow::retryPendingRetires(std::uint64_t ns,
 namespace
 {
 /** @brief Non-mutating proof: after retiring @p victim_bytes across
- * @p victim_count extent records, the store admits @p needed bytes and one
- * more journal slot — exact arithmetic on the quota ledger (R53a: discard
+ * @p victim_count extent records, the store admits @p needed bytes and
+ * @p needed_slots journal entries — exact arithmetic on the quota ledger (R53a: discard
  * is never published without proof; a failed proof leaves every victim
  * intact). */
 bool wouldAdmitAfterRetire(const DiskExtentQuota &quota, std::size_t needed,
-    std::size_t victim_bytes, std::size_t victim_count)
+    std::size_t victim_bytes, std::size_t victim_count, std::size_t needed_slots)
 {
-    if (victim_count == 0)
+    if (!victim_count || victim_count > quota.count() || victim_bytes > quota.bytesAdmitted())
         return false;
-    if (victim_bytes < needed &&
-        quota.bytesAdmitted() > victim_bytes &&
-        quota.bytesAdmitted() - victim_bytes + needed > quota.byteCapacity())
-        return false;
-    if (quota.bytesAdmitted() <= victim_bytes)
-    {
-        // Everything admitted is the victim: the freed quota is the total.
-        if (needed > quota.byteCapacity())
-            return false;
-    }
-    const std::size_t remaining = quota.count() - victim_count;
-    return remaining + 1 <= quota.capacity();
+    return needed <= quota.byteCapacity() - (quota.bytesAdmitted() - victim_bytes) &&
+           needed_slots <= quota.capacity() - (quota.count() - victim_count);
 }
 
 /** @brief §8.4 cascade-down (proof-gated): on a REAL store overflow select
@@ -668,7 +703,7 @@ bool wouldAdmitAfterRetire(const DiskExtentQuota &quota, std::size_t needed,
  * was discarded (the store admission is then guaranteed). */
 bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
     PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
-    std::uint64_t skip_ns, std::uint64_t skip_prefix)
+    std::uint64_t skip_ns, std::uint64_t skip_prefix, std::size_t needed_slots)
 {
     const auto victims = owner.selectVictims(now, flow.count());
     for (const auto &key : victims)
@@ -688,7 +723,7 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         if (!needed_bytes && !victim_count)
             return flow.removeRecord(key.namespace_id, key.entry_id);
         if (needed_bytes && !wouldAdmitAfterRetire(store.quota(), needed_bytes,
-                victim_bytes, victim_count))
+                victim_bytes, victim_count, needed_slots))
             continue; // A small victim cannot free enough: next candidate.
         // R55 (finding 5): retire EVERY owned extent; a REAL retire failure
         // keeps the extent OWNED — the failed keys move into the record's
@@ -1095,13 +1130,26 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     const auto expected = binding.layerCount();
     std::vector<const PagedKVArchiveExtentKey *> head_by_layer(expected, nullptr);
     std::vector<const PagedKVArchiveExtentKey *> tail_by_layer(expected, nullptr);
+    const PagedKVArchiveExtentKey *terminal_key = nullptr;
     auto place = [&](const std::vector<PagedKVArchiveExtentKey> &extents,
         std::vector<const PagedKVArchiveExtentKey *> &slots, int part,
         std::string &why) {
         if (extents.empty()) return true;
         for (const auto &extent : extents)
         {
-            if (extent.layer < 0)
+            if (extent.kind == PagedKVSectionKind::TerminalRow)
+            {
+                if (!vocab_ || part || extent.part || terminal_key || extent.layer != 0 ||
+                    extent.role != PagedKVPageRole::Main || extent.namespace_id != ns ||
+                    extent.generation != prefix)
+                {
+                    why = "unexpected or duplicate terminal logits extent";
+                    return false;
+                }
+                terminal_key = &extent;
+                continue;
+            }
+            if (extent.kind != PagedKVSectionKind::AttentionPages || extent.layer < 0)
             {
                 why = "restore requires typed layer extents (legacy untyped section)";
                 return false;
@@ -1157,6 +1205,20 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     const bool skip_tail = !rec->tail_extents.empty() &&
         static_cast<std::size_t>(rec->resident_head_rows) >= needed;
     std::size_t bytes_read = 0;
+    std::optional<PagedKVSection> terminal;
+    if (vocab_ && needed == static_cast<std::size_t>(rec->stored_rows))
+    {
+        if (terminal_key) terminal = store->getSection(*terminal_key, refusal);
+        if (!terminal || terminal->header().boundary != needed ||
+            terminal->header().trust_domain != trust_domain_ ||
+            terminal->header().ancestry_id != prefix || terminal->body().size() != vocab_ * sizeof(float))
+        {
+            if (refusal && refusal->empty()) *refusal = "missing or incompatible pooled terminal logits";
+            return false;
+        }
+        bytes_read += terminal->body().size();
+        if (sections_read) ++(*sections_read);
+    }
     for (int layer_index = 0; layer_index < expected; ++layer_index)
     {
         const auto *head_key = head_by_layer[static_cast<std::size_t>(layer_index)];
@@ -1226,6 +1288,13 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         if (refusal)
             *refusal = "restored tail import refused (trust/ancestry or provenance gate)";
         return false;
+    }
+    // Publish only after every layer and the exact terminal row validated.
+    if (terminal)
+    {
+        std::memcpy(terminal_rows_.data() + rec->terminal_index * vocab_,
+                    terminal->body().data(), terminal->body().size());
+        rec->terminal_ready = true;
     }
     // §8.2/§8.4: the successful restore IS effective use — refresh the
     // lifetime receipt under the same ordered path (an expired entry gains

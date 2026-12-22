@@ -131,6 +131,23 @@ public:
         return PagedKVSection(header, std::move(body));
     }
 
+    /** @brief Native terminal FP32 vocabulary row, never sampler state.
+     * The final model layer is identified by its role, not an attention ordinal. */
+    static PagedKVSection terminal(std::span<const float> logits, std::uint64_t boundary,
+        std::uint64_t trust_domain, std::uint64_t ancestry)
+    {
+        const auto bytes = std::as_bytes(logits);
+        PagedKVSectionHeader header{
+            .kind = PagedKVSectionKind::TerminalRow,
+            .role = PagedKVPageRole::Main,
+            .layer = 0,
+            .encoding = static_cast<std::uint32_t>(KVStorageFormat::FP32),
+            .arithmetic_id = pagedKVArithmeticId("cpu-terminal-logits-fp32-v1"),
+            .boundary = boundary, .trust_domain = trust_domain, .ancestry_id = ancestry,
+            .body_bytes = bytes.size()};
+        return fromParts(header, {bytes.begin(), bytes.end()});
+    }
+
     /** @brief Build a section of any kind from its header and native body (sizes must agree). */
     static PagedKVSection fromParts(PagedKVSectionHeader header, std::vector<std::byte> body)
     {
@@ -265,9 +282,12 @@ private:
                 return;
             }
             case PagedKVSectionKind::TerminalRow:
-                // Terminal rows require their own codec and geometry.
-                throw std::invalid_argument("Prefix section kind is declared but not implemented: " +
-                    std::to_string(static_cast<unsigned>(header.kind)));
+                if (header.layer != 0 || header.role != PagedKVPageRole::Main ||
+                    !header.trust_domain || !header.boundary || body.size() % sizeof(float) ||
+                    header.encoding != static_cast<std::uint32_t>(KVStorageFormat::FP32) ||
+                    header.arithmetic_id != pagedKVArithmeticId("cpu-terminal-logits-fp32-v1"))
+                    throw std::invalid_argument("Incompatible CPU terminal logits section");
+                return;
         }
         throw std::invalid_argument("Prefix section has an unknown kind");
     }

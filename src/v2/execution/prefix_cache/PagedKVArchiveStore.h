@@ -100,8 +100,8 @@ public:
         std::uint64_t namespace_id, std::string *refusal = nullptr,
         int layer = -1, int part = 0);
 
-    /** @brief Publish a complete packed GDN layer, never a slice or raw rollback image. */
-    std::optional<PagedKVArchiveExtentKey> putRecurrent(const PagedKVSection &section,
+    /** @brief Publish an indivisible recurrent checkpoint or terminal row. */
+    std::optional<PagedKVArchiveExtentKey> putCheckpoint(const PagedKVSection &section,
         std::uint64_t generation, std::uint64_t namespace_id, std::string *refusal = nullptr);
 
     /** @brief Read a typed section with its identity, exact charge and digest validated. */

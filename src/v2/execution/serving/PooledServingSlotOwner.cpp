@@ -379,9 +379,18 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
 
     // Rank each source by its own matched, committed extent. A live seat
     // deep into decode can share fewer tokens than a shorter idle record.
-    const auto need = prompt.size() - 1; // Terminal row needs a forward.
+    // Only the exact prompt owns its first-decision logits. A longer
+    // matching entry supplies KV, never the shorter prompt's decision.
+    const bool exact = rec && flow_->terminalEnabled() &&
+        (rec->terminal_ready || (!rec->head_extents.empty() && rec->stored_rows == static_cast<int>(prompt.size())));
+    const auto need = exact ? prompt.size() : prompt.size() - 1;
     std::size_t stored_rows = 0;
     auto *stem = flow_->findSharedStem(ns, key, prompt, stored_rows);
+    if (exact)
+    {
+        stem = flow_->mutableRecord(ns, prefix);
+        stored_rows = stem->ram ? stem->ram_rows : stem->stored_rows;
+    }
     auto attach_rows = std::min(stored_rows, need);
     const PooledKVBlockForward *live = nullptr;
     RetentionEntryKey live_key{};
@@ -389,6 +398,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     {
         if (entry.namespace_id != ns || entry.cache_key != key || entry.slot == slot)
             continue;
+        if (exact && entry.prefix_id != prefix) continue;
         const auto *peer = bindingFor(entry.slot);
         if (!peer || peer->position() <= 0) continue;
         const auto limit = std::min({entry.tokens.size(), need,
@@ -403,6 +413,11 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         }
     }
 
+    if (exact && (attach_rows != need || !observation))
+    {
+        error = "pooled terminal checkpoint lacks a complete prompt or decision destination";
+        return false;
+    }
     bool hit = false;
     bool disk = false;
     if (attach_rows > 0 && (live || stem->ram))
@@ -457,6 +472,16 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         return false;
     }
 
+    if (exact)
+    {
+        const auto *attached = flow_->record(ns, prefix);
+        if (!attached || flow_->terminalRow(*attached).empty())
+        {
+            error = "pooled full hit has no published terminal logits";
+            return false;
+        }
+        observation->terminal_logits = flow_->terminalRow(*attached);
+    }
     // Attach first: the snapshot owns references to the shared frames.
     // Admission may now evict the idle source even at capacity one. Only
     // identical prompts share a record; each branch owns its own suffix.
@@ -490,6 +515,15 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         observation->source_tier = hit ? (disk ? "disk" : "ram") : "-";
     }
     return true;
+}
+
+bool PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> logits)
+{
+    if (!flow_->terminalEnabled()) return true;
+    const auto *seat = bindingFor(slot);
+    if (!seat || seat->position() != static_cast<int>(prompt_tokens_[slot].size())) return false;
+    const auto [ns, prefix] = identities_[slot];
+    return flow_->publishTerminal({ns, prefix}, logits);
 }
 
 bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)

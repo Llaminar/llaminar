@@ -407,6 +407,27 @@ TEST(PagedKVSection, UnspecifiedCheckpointEncodingsRefuse)
     EXPECT_THROW((void)PagedKVSection::fromParts(header, std::vector<std::byte>(4)), std::invalid_argument);
 }
 
+/** @test Preserve native FP32 bits and reject malformed terminal headers. */
+TEST(PagedKVSection, TerminalRowRequiresNativeMainVocabularyEncoding)
+{
+    const float logits[] = {1.25f, -0.0f, -2.0f};
+    const auto row = PagedKVSection::terminal(logits, 17, 81, 31);
+    const auto decoded = PagedKVSection::parse(row.serialize());
+    ASSERT_EQ(decoded.body().size(), sizeof(logits));
+    EXPECT_EQ(std::memcmp(decoded.body().data(), logits, sizeof(logits)), 0);
+    EXPECT_EQ(decoded.header().boundary, 17u);
+    EXPECT_EQ(decoded.header().trust_domain, 81u);
+    EXPECT_EQ(decoded.header().ancestry_id, 31u);
+    EXPECT_THROW(PagedKVSection::terminal(logits, 0, 81, 31), std::invalid_argument);
+    EXPECT_THROW(PagedKVSection::terminal(logits, 17, 0, 31), std::invalid_argument);
+    auto header = row.header();
+    header.arithmetic_id++;
+    EXPECT_THROW(PagedKVSection::fromParts(header, std::vector<std::byte>(sizeof(logits))), std::invalid_argument);
+    header = row.header();
+    header.body_bytes--;
+    EXPECT_THROW(PagedKVSection::fromParts(header, std::vector<std::byte>(header.body_bytes)), std::invalid_argument);
+}
+
 /** @test Identity hashes: the arithmetic identity covers the exact name bytes,
  * and the layer map identity depends on order and on which list a layer is
  * in. */

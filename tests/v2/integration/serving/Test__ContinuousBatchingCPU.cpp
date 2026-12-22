@@ -198,6 +198,7 @@ namespace llaminar2::test
         class PooledCPUBatching : public ContinuousBatchingCPU
         {
         protected:
+            void checkTerminalBoundary(bool terminal_enabled);
             // Prefix reuse on the pool follows --prefix-cache; the base then
             // installs a hermetic disk directory.
             bool prefixCache() const override { return true; }
@@ -237,12 +238,42 @@ namespace llaminar2::test
             ASSERT_EQ(a.finish, ServingFinishReason::Length);
             ASSERT_EQ(b.finish, a.finish);
             EXPECT_EQ(a.cached_prompt_tokens, 0);
-            EXPECT_EQ(b.cached_prompt_tokens, 142);
+            EXPECT_EQ(b.cached_prompt_tokens, 143);
             EXPECT_EQ(b.pooled_source_tier, "ram");
             EXPECT_LT(b.first_token_step, a.finished_at_step);
             ASSERT_EQ(a.logit_digests.size(), 8u);
             EXPECT_EQ(b.logit_digests, a.logit_digests);
             EXPECT_EQ(b.tokens, a.tokens);
+        }
+
+        /** @test A divergent question gets only its common KV, never the
+         * previous answer's terminal logits. An exact repeat with a new
+         * sampling seed uses the same logits but owns its decisions. */
+        TEST_F(PooledCPUBatching, ChangedQuestionAndReseededRepeatMatchIndependentColdDecisions)
+        {
+            auto original = makeRequest(1, 95, 3, 0.0f, 42);
+            auto changed = makeRequest(2, 89, 5, 0.8f, 125);
+            std::copy_n(original.prompt.begin(), 73, changed.prompt.begin());
+            ASSERT_NE(original.prompt[73], changed.prompt[73]);
+            changed.record_logit_digests = true;
+            auto repeat = changed;
+            repeat.id = 3;
+            repeat.sampling.seed = 488;
+            const auto cold_changed = solo(changed);
+            const auto cold_repeat = solo(repeat);
+            ASSERT_EQ(cold_changed.cached_prompt_tokens, 0);
+            ASSERT_EQ(cold_repeat.cached_prompt_tokens, 0);
+            const auto warm = run({{0, {original}}, {12, {changed}}, {24, {repeat}}}, {}, 1);
+            ASSERT_EQ(warm.at(2).cached_prompt_tokens, 73);
+            ASSERT_EQ(warm.at(3).cached_prompt_tokens, 89);
+            for (const auto &[id, cold] : std::map<std::uint64_t, Outcome>{{2, cold_changed}, {3, cold_repeat}})
+            {
+                ASSERT_EQ(cold.logit_digests.size(), 5u);
+                EXPECT_EQ(warm.at(id).pooled_source_tier, "ram");
+                EXPECT_EQ(warm.at(id).logit_digests, cold.logit_digests);
+                EXPECT_EQ(warm.at(id).tokens, cold.tokens);
+                EXPECT_EQ(warm.at(id).finish, cold.finish);
+            }
         }
 
         /** @test Cancelling the producer mid-chunk releases its incomplete
@@ -320,9 +351,8 @@ namespace llaminar2::test
             EXPECT_EQ(outcomes[1].cached_prompt_tokens, 0);
             EXPECT_EQ(outcomes[1].pooled_source_tier, "-") << "a miss names no source tier";
             EXPECT_TRUE(outcomes[2].pooled_hit);
-            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 63)
-                << "the full 64-row prompt hit restores 63 rows (the terminal "
-                   "prompt row is recomputed — never a duplicated token)";
+            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 64)
+                << "the exact hit restores both KV and the final prompt logits";
             // With RAM headroom the retired prefix stays as retained pool
             // backing; it reaches disk only under RAM pressure.
             EXPECT_EQ(outcomes[2].pooled_source_tier, "ram");
@@ -335,7 +365,7 @@ namespace llaminar2::test
         class PooledCPUBatchingTightPool : public PooledCPUBatching
         {
         protected:
-            void checkIdlePrefixReclaim();
+            void checkIdlePrefixReclaim(bool terminal_enabled);
 
             void adjust(OrchestrationConfig &config) const override
             {
@@ -412,7 +442,7 @@ namespace llaminar2::test
          * whose restore again needs frames that idle state gives back, and its
          * tokens equal the cold run.
          */
-        void PooledCPUBatchingTightPool::checkIdlePrefixReclaim()
+        void PooledCPUBatchingTightPool::checkIdlePrefixReclaim(bool terminal_enabled)
         {
             setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
             setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv", 1);
@@ -434,6 +464,8 @@ namespace llaminar2::test
                     {
                         if (event.id != request.id) continue;
                         outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                        outcome.logit_digests.insert(outcome.logit_digests.end(),
+                            event.logit_digests.begin(), event.logit_digests.end());
                         outcome.cached_prompt_tokens =
                             std::max(outcome.cached_prompt_tokens, event.cached_prompt_tokens);
                         outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
@@ -448,7 +480,8 @@ namespace llaminar2::test
                 EXPECT_TRUE(runner_->servingBatchIdle());
                 return outcome;
             };
-            const auto oldest = makeRequest(1, 480, 4, 0.0f, 42, 11);
+            auto oldest = makeRequest(1, 480, 4, 0.0f, 42, 11);
+            oldest.record_logit_digests = true;
             const auto cold = serve(oldest);
             ASSERT_EQ(cold.finish, ServingFinishReason::Length);
             EXPECT_EQ(prefixKVCounter("pooled_reclaim_records"), 0.0);
@@ -472,7 +505,9 @@ namespace llaminar2::test
             const auto warm = serve(again);
             EXPECT_TRUE(warm.pooled_hit);
             EXPECT_EQ(warm.pooled_source_tier, "disk") << "the oldest prefix was the reclaim victim";
-            EXPECT_EQ(warm.cached_prompt_tokens, 479);
+            EXPECT_EQ(warm.cached_prompt_tokens, terminal_enabled ? 480 : 479);
+            ASSERT_EQ(cold.logit_digests.size(), 4u);
+            EXPECT_EQ(warm.logit_digests, cold.logit_digests);
             EXPECT_EQ(warm.finish, cold.finish);
             EXPECT_EQ(warm.tokens, cold.tokens);
             EXPECT_GT(prefixKVCounter("pooled_reclaim_frames_demoted"), demoted_before_hit)
@@ -485,7 +520,7 @@ namespace llaminar2::test
 
         TEST_F(PooledCPUBatchingTightPool, IdlePrefixesYieldFramesToRunningRequests)
         {
-            checkIdlePrefixReclaim();
+            checkIdlePrefixReclaim(true);
         }
 
         /** @brief The default CPU codec uses about half the bytes per frame.
@@ -497,13 +532,30 @@ namespace llaminar2::test
             {
                 PooledCPUBatchingTightPool::adjust(config);
                 config.kv_cache_precision = "auto";
-                config.prefix_cache.ram_budget_bytes = 15ull * 1024ull * 1024ull;
+                // Preserve the 15 MiB native pool (149 frames) in both
+                // modes. Charge the exact four Qwen2.5 FP32 rows separately.
+                config.prefix_cache.ram_budget_bytes = (15ull << 20) + kCapacity * 151936u * sizeof(float);
             }
         };
 
         TEST_F(PooledCPUBatchingTightPoolQ16, IdlePrefixesYieldFramesToRunningRequests)
         {
-            checkIdlePrefixReclaim();
+            checkIdlePrefixReclaim(true);
+        }
+
+        class PooledCPUBatchingTightPoolQ16Off : public PooledCPUBatchingTightPoolQ16
+        {
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingTightPoolQ16::adjust(config);
+                config.prefix_cache.ram_budget_bytes = 15ull << 20;
+                config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+            }
+        };
+
+        TEST_F(PooledCPUBatchingTightPoolQ16Off, KVOnlyDiskHitRecomputesLastRow)
+        {
+            checkIdlePrefixReclaim(false);
         }
 
         /**
@@ -528,12 +580,20 @@ namespace llaminar2::test
             void admitted(const ServingBatchRequest &request, int slot, int restored) override
             {
                 ASSERT_GE(restored, 0);
-                ASSERT_LT(static_cast<std::size_t>(restored), request.prompt.size());
+                ASSERT_LE(static_cast<std::size_t>(restored), request.prompt.size());
                 slots_[slot] = request.id;
                 auto &data = requests[request.id];
                 data.prompt_tokens = request.prompt.size();
                 data.restored = static_cast<std::size_t>(restored);
                 data.consumed = data.restored;
+            }
+
+            void restoredTerminal(int slot, std::span<const float> logits) override
+            {
+                auto &data = requests.at(slots_.at(slot));
+                ASSERT_EQ(data.consumed, data.prompt_tokens);
+                ASSERT_TRUE(data.first_logits.empty());
+                data.first_logits.assign(logits.begin(), logits.end());
             }
 
             /** @copydoc IServingTraceRecorder::forwarded */
@@ -568,7 +628,7 @@ namespace llaminar2::test
         };
 
         /** @test S6 composed aligned, short and partial-block cold/warm terminal boundaries. */
-        TEST_F(PooledCPUBatching, PackedWarmBoundaryMatchesIndependentColdBytesAtOneAndThreeSeats)
+        void PooledCPUBatching::checkTerminalBoundary(bool terminal_enabled)
         {
             ASSERT_TRUE(runner_->config().prefill_max_bucket_size.has_value());
             const auto chunk = *runner_->config().prefill_max_bucket_size;
@@ -664,21 +724,48 @@ namespace llaminar2::test
                     // regressions and the per-request I/O counters.
                     EXPECT_EQ(result.pooled_source_tier, "ram");
                     const auto last = anchor.prompt.size() - 1;
-                    EXPECT_EQ(result.cached_prompt_tokens, static_cast<int>(last));
+                    EXPECT_EQ(result.cached_prompt_tokens, static_cast<int>(terminal_enabled ? last + 1 : last));
                     EXPECT_EQ(result.tokens, cold_results.at(anchor.id).tokens);
                     EXPECT_EQ(result.finish, cold_results.at(anchor.id).finish);
                     const auto &prior = serial_trace->requests.at(anchor.id);
                     const auto &hit = warm_trace->requests.at(repeat.id);
                     EXPECT_EQ(prior.restored, 0u);
                     EXPECT_EQ(prior.prompt_forwards.front().first, 0u);
-                    ASSERT_EQ(hit.prompt_forwards.size(), 1u);
-                    EXPECT_EQ(hit.prompt_forwards.front(), std::make_pair(last, std::size_t{1}));
+                    if (terminal_enabled)
+                    {
+                        EXPECT_TRUE(hit.prompt_forwards.empty());
+                        EXPECT_EQ(hit.restored, anchor.prompt.size());
+                    }
+                    else
+                    {
+                        ASSERT_EQ(hit.prompt_forwards.size(), 1u);
+                        EXPECT_EQ(hit.prompt_forwards.front(), std::make_pair(last, std::size_t{1}));
+                    }
                     ASSERT_EQ(hit.first_logits.size(), prior.first_logits.size());
                     EXPECT_EQ(std::memcmp(hit.first_logits.data(), prior.first_logits.data(),
                         hit.first_logits.size() * sizeof(float)), 0) << "first logits at prompt size " << anchor.prompt.size();
                 }
                 runner_->setServingTraceRecorder(nullptr);
             }
+        }
+
+        TEST_F(PooledCPUBatching, PackedWarmBoundaryMatchesIndependentColdBytesAtOneAndThreeSeats)
+        {
+            checkTerminalBoundary(true);
+        }
+
+        class PooledCPUBatchingTerminalOff : public PooledCPUBatching
+        {
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatching::adjust(config);
+                config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+            }
+        };
+
+        TEST_F(PooledCPUBatchingTerminalOff, KVOnlyHitForwardsExactlyOnePromptRow)
+        {
+            checkTerminalBoundary(false);
         }
 
         /** @test P4: production suspend/restore matches an uninterrupted control. */

@@ -489,8 +489,7 @@ namespace llaminar2
                 row.forced.assign(f->second.begin(), f->second.end());
                 pending_forced_.erase(f);
             }
-            // Reuse the longest cached prefix in this slot only; at least one
-            // prompt token is still computed by the row's own forward. In
+            // A KV-only hit leaves one prompt token to forward. In
             // POOLED serving the pooled flow owns the prefix: pooledAdmit
             // admits the retention record and, on a hit, restores the stored
             // prefix into the slot's pooled binding (the ring restore is not
@@ -541,15 +540,28 @@ namespace llaminar2
                 --slot; // the slot is still free for the next queued request
                 continue;
             }
-            // R55 (architecture-review finding 3): a FULL prompt hit restores
-            // P rows of KV, but the LAST prompt row was never forwarded — the
-            // next prefill runs EXACTLY one row (position P-1) so the first
-            // decision logits are real model output, never fabricated. A
-            // PARTIAL hit (restored < prompt) keeps the full remainder.
+            // A complete KV hit is usable without a forward only when this
+            // exact checkpoint supplied a full unsampled vocabulary row.
+            const auto prompt_size = static_cast<int>(row.request.prompt.size());
+            if (executor_.pooledConfigured() &&
+                (restored > prompt_size || (restored == prompt_size) != !pooled_obs.terminal_logits.empty() ||
+                 (!pooled_obs.terminal_logits.empty() &&
+                  (pooled_obs.terminal_logits.size() != static_cast<std::size_t>(vocab_) || !pooled_obs.hit))))
+            {
+                // Admission opened the seat but has not registered this row.
+                // Include it in the same failure/reset sweep as its peers.
+                rows_.push_back(std::move(row));
+                return sealAll("Pooled terminal logits mismatch at prompt admission", events);
+            }
+            if (!pooled_obs.terminal_logits.empty())
+            {
+                std::copy(pooled_obs.terminal_logits.begin(), pooled_obs.terminal_logits.end(), decisionLogits(slot));
+                row.has_logits = true;
+            }
             row.cached_tokens = restored;
             row.cached_prompt_tokens = restored;
             row.prompt_consumed = static_cast<std::size_t>(
-                restored > 0 && restored == static_cast<int>(row.request.prompt.size())
+                !row.has_logits && restored > 0 && restored == static_cast<int>(row.request.prompt.size())
                     ? restored - 1
                     : restored);
             // Physical block observations come from the owner of this
@@ -564,7 +576,10 @@ namespace llaminar2
             if (executor_.pooledConfigured())
                 executor_.pooledBindPeak(slot, head_peak);
             if (recorder_)
+            {
                 recorder_->admitted(row.request, slot, restored);
+                if (row.has_logits) recorder_->restoredTerminal(slot, pooled_obs.terminal_logits);
+            }
             PerfStatsCollector::addCounter("serving", "row_admissions", 1.0, "serving_rows", "cpu");
             slot_busy_[static_cast<std::size_t>(slot)] = true;
             rows_.push_back(std::move(row));
@@ -621,7 +636,9 @@ namespace llaminar2
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed),
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed + chunk))});
             }
-            else if (row.needs_feed && may_decide(row))
+            // A restored decision already consumed this step's grant. Do
+            // not feed its token again until the next scheduling boundary.
+            else if (row.needs_feed && may_decide(row) && !step_events.contains(row.request.id))
             {
                 if (const int depth = mtpRoundDepth(rows_[r]); depth > 0)
                 {
@@ -709,13 +726,15 @@ namespace llaminar2
                 const std::size_t r = work[e].r;
                 Row &row = rows_[r];
                 row.cached_tokens += static_cast<int>(rows[e].size());
-                if (row.prompt_consumed < row.request.prompt.size())
+                const bool prefilling = row.prompt_consumed < row.request.prompt.size();
+                if (prefilling)
                 {
                     row.prompt_consumed += rows[e].size();
                     if (row.prompt_consumed < row.request.prompt.size())
                         continue; // still streaming its prompt
                     // The whole prompt is in this slot's KV: archive it.
-                    if (!executor_.harvestServingRowPrefix(row.slot, row.prefix_admission, row.request.prompt))
+                    if (!executor_.pooledConfigured() &&
+                        !executor_.harvestServingRowPrefix(row.slot, row.prefix_admission, row.request.prompt))
                     {
                         finish[r] = ServingFinishReason::Error;
                         finish_error[r] = "Serving prefix harvest failed";
@@ -731,6 +750,13 @@ namespace llaminar2
                 {
                     finish[r] = ServingFinishReason::Error;
                     finish_error[r] = "Serving row produced no logits";
+                    continue;
+                }
+                if (prefilling && executor_.pooledConfigured() &&
+                    !executor_.publishPooledTerminal(row.slot, {logits, static_cast<std::size_t>(vocab_)}))
+                {
+                    finish[r] = ServingFinishReason::Error;
+                    finish_error[r] = "Pooled terminal publication refused at prompt boundary";
                     continue;
                 }
                 std::copy(logits, logits + vocab_, decisionLogits(row.slot));
@@ -772,9 +798,14 @@ namespace llaminar2
             // Trying to retain an incomplete prefill would seal unrelated rows.
             const bool completed = finish[r] == ServingFinishReason::Length ||
                                    finish[r] == ServingFinishReason::Stop;
-            if (completed && !executor_.pooledDemote(row.slot) && reset_failure.empty())
-                reset_failure = "Serving slot " + std::to_string(row.slot) +
-                                " pooled demotion refused";
+            if (completed && !executor_.pooledDemote(row.slot))
+            {
+                const auto detail = executor_.servingRowError();
+                event.finish = ServingFinishReason::Error;
+                event.error = "Serving slot " + std::to_string(row.slot) + " pooled demotion refused" +
+                    (detail.empty() ? std::string{} : ": " + detail);
+                if (reset_failure.empty()) reset_failure = event.error;
+            }
             if (!executor_.resetServingRow(row.slot) && reset_failure.empty())
                 reset_failure = "Serving slot " + std::to_string(row.slot) + " could not be reset";
             slot_busy_[static_cast<std::size_t>(row.slot)] = false;

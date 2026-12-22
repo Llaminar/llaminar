@@ -458,9 +458,10 @@ the topology and model alone. The prefix-cache flags size that pool:
 
 | Flag | Meaning |
 |---|---|
-| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike. On CPU this is the pool. Without the flag the pool starts at 4096 MB, grows to hold one full-context request, shrinks to what the machine admits, and startup reports the size it chose. A value you set is exact: one the machine cannot admit, or one too small for a full-context request, is refused. |
+| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike. On CPU this covers the pool and retained terminal rows. Without the flag the pool starts at 4096 MB, grows to hold one full-context request, shrinks to what the machine admits, and startup reports the size it chose. A value you set is exact: one the machine cannot admit, or one too small for a full-context request, is refused. |
 | `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
 | `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
+| `--prefix-cache-terminal-state on\|off` | On (default) retains one unsampled FP32 vocabulary row per pooled prefix record. An exact hit samples with the new request’s settings without running prefill. Off leaves the final prompt token to compute. |
 | `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
 
 | `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |

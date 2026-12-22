@@ -63,6 +63,7 @@ struct PooledServingObservation
     int matched_blocks = 0;
     std::string source_tier;
     bool lookup_enabled = false; ///< Includes misses, excludes --no-prefix-cache.
+    std::span<const float> terminal_logits; ///< Borrowed until the seat releases its exact record.
 };
 
 /** @brief Whether a queued request may enter the pool now. */
@@ -114,6 +115,9 @@ public:
         std::string_view retention, std::string_view key,
         const std::vector<int32_t> &prompt, int &restored_tokens,
         std::string &error, PooledServingObservation *observation = nullptr);
+
+    /** @brief Capture the prompt's unsampled output before decode can overwrite it. */
+    bool publishTerminal(int slot, std::span<const float> logits);
 
     /** @brief Retain the completed prompt and release the seat on success. */
     bool demoteSlot(int slot, std::string &error);
