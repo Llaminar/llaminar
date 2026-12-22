@@ -356,8 +356,10 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
     const auto &m = owner->manifest();
     const auto root = [&](B id, TensorType type, std::size_t bytes) {
         auto *t = dynamic_cast<TensorBase *>(arena.getTensor(id));
-        require(t && t->native_type() == type && t->transferStorageOwner() == t && !t->is_view() &&
-            t->current_device() == device && t->gpu_data_ptr() && t->size_bytes() >= bytes, "invalid original canonical arena role");
+        const char *problem = !t ? "is not registered" : t->native_type() != type ? "has another element type"
+            : t->transferStorageOwner() != t || t->is_view() ? "borrows its storage" : !t->gpu_data_ptr() ? "has no device storage"
+            : t->current_device() != device ? "is not current on this device" : t->size_bytes() < bytes ? "is too small" : nullptr;
+        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 CUDA committed context: ") + bufferIdName(id) + " " + problem);
         return t;
     };
     const auto ring = declareRing(m, device);

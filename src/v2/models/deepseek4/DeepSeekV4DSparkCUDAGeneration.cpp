@@ -25,6 +25,7 @@
 #include "kernels/common/SamplingMath.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "tensors/TensorClasses.h"
+#include "utils/Logger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -106,8 +107,10 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream, const std::function<voi
     draftCommit_.setTerminalNode(name);
     // The ordinary prefill appends the counted committed-context stage outside
     // workspace declaration; declare its widest (window-bounded) footprint here.
+    // A captured prefill is at most one activation chunk wide, which can be shorter than the request context.
+    const auto chunkRows = static_cast<int>(std::min<std::size_t>(contextLimit_, arena_.getCols(BufferId::PREFILL_CHUNK_POSITION_IDS)));
     auto counted = nextn ? NextNCUDAGraph::makeContextStage(sidecar_, *targetWeights_, arena_, 1, NextNCUDAGraph::Source::CountedPrefill)
-                         : DSparkCUDACommittedContext::makeStage(sidecar_, arena_, contextLimit_);
+                         : DSparkCUDACommittedContext::makeStage(sidecar_, arena_, chunkRows);
     const auto countedName = counted->name();
     prefillContext_.addNode(countedName, std::move(counted), device_);
     prefillContext_.setTerminalNode(countedName);
@@ -378,6 +381,11 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
     // One device-controlled WHILE over the original controller row.
     std::vector<const IGPUGraphCapture *> targets;
     for (const auto &body : program->bodies) targets.push_back(body.get());
+    std::string widths;
+    for (const auto &body : program->bodies) widths += (widths.empty() ? "" : "/") + std::to_string(body->computeNodeCount());
+    LOG_INFO("[DeepSeekV4Speculation] captured compute nodes on " << device_.to_string() << ": draft " << draftMember_->computeNodeCount()
+        << ", target widths " << widths << ", banks " << banksMember_->computeNodeCount() << ", drafter context "
+        << commitMember_->computeNodeCount());
     auto parent = worker.createGraphCapture(stream_);
     require(parent != nullptr, "original worker cannot create the generation parent");
     buildDSparkCUDAGenerationParent(*parent, {*gateMember_, *draftMember_, DSparkCUDAControlLayout::draftPredicate(selectorDevice_),

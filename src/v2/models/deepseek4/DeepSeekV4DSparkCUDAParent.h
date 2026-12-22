@@ -45,8 +45,9 @@ inline void buildDSparkCUDAGenerationParent(IGPUGraphCapture &parent, const DSpa
         {"dspark.gate_draft", &stages.gateDraft},
         {"dspark.propose", &stages.draft, Execution::IfDeviceWordNonZero, stages.draftPredicate},
         {"dspark.select_width", &stages.selectWidth}};
+    // The selector admits exactly one width, or none when the window ends.
     for (std::size_t i = 0; i < stages.targets.size(); ++i)
-        iteration.push_back({"dspark.exact_target", stages.targets[i], Execution::IfDeviceWordNonZero, stages.widthPredicates.data() + i});
+        iteration.push_back({"dspark.exact_target", stages.targets[i], Execution::ExclusiveDeviceWordBranch, stages.widthPredicates.data() + i});
     iteration.insert(iteration.end(), {{"dspark.accepted_banks", &stages.acceptedBanks},
         {"dspark.accepted_draft_context", &stages.acceptedDraftContext}, {"dspark.advance_frontier", &stages.advanceFrontier},
         {"dspark.publish_response", &stages.publishResponse}});

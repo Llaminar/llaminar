@@ -1751,6 +1751,21 @@ namespace llaminar2
     }
 
     /**
+     * @brief Select the only admitted branch of a native SWITCH from its device-owned one-hot words.
+     * @details No branch executes when every word is zero. Two admitted branches are a corrupt controller, and
+     * running either would commit state the other also claims.
+     */
+    __global__ void updateDeviceControlledExclusiveBranch(
+        cudaGraphConditionalHandle handle, const uint32_t *condition_words, unsigned branches)
+    {
+        unsigned selected = branches, admitted = 0;
+        for (unsigned branch = 0; branch < branches; ++branch)
+            if (condition_words[branch]) { selected = branch; ++admitted; }
+        if (admitted > 1) asm volatile("trap;");
+        cudaGraphSetConditional(handle, selected);
+    }
+
+    /**
      * @brief Publish whether a validated transaction selector reaches one threshold.
      *
      * The full definition follows the common fragment appender. Declaring the
@@ -2081,6 +2096,69 @@ namespace llaminar2
                     return result;
                 }
                 group_tail = child_node;
+            }
+            return result;
+        }
+
+        /**
+         * @brief Append mutually exclusive fragments as the branches of one native SWITCH.
+         * @param fragments Consecutive ExclusiveDeviceWordBranch fragments with consecutive condition words.
+         * @param captures Validated CUDA captures in the same order.
+         * @return Tail that later work waits for, whichever branch executed.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledExclusiveGroup(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            std::span<const DeviceControlledLoopFragment> fragments,
+            std::span<const CUDAGraphCapture *const> captures)
+        {
+            DeviceControlledFragmentAppendResult result{.error = cudaErrorInvalidValue,
+                .operation = "appendDeviceControlledExclusiveGroup(invalid branches)"};
+            if (fragments.empty() || fragments.size() != captures.size()) return result;
+            const auto *words = fragments.front().condition_word_device;
+            for (std::size_t i = 0; i < fragments.size(); ++i)
+                if (fragments[i].condition_word_device != words + i) return result;
+            const auto check = [&](cudaError_t error, const char *operation) {
+                result.error = error;
+                result.operation = error == cudaSuccess ? nullptr : operation;
+                return error == cudaSuccess;
+            };
+            cudaGraphConditionalHandle condition = 0;
+            auto branches = static_cast<unsigned>(fragments.size());
+            if (!check(cudaGraphConditionalHandleCreate(&condition, transaction_graph, branches, cudaGraphCondAssignDefault),
+                    "cudaGraphConditionalHandleCreate(SWITCH)"))
+                return result;
+            void *arguments[]{&condition, &words, &branches};
+            cudaKernelNodeParams selector{};
+            selector.func = reinterpret_cast<void *>(updateDeviceControlledExclusiveBranch);
+            selector.gridDim = selector.blockDim = dim3(1, 1, 1);
+            selector.kernelParams = arguments;
+            cudaGraphNode_t selection = nullptr;
+            if (!check(cudaGraphAddKernelNode(&selection, transaction_graph, dependency ? &dependency : nullptr,
+                    dependency ? 1 : 0, &selector), "cudaGraphAddKernelNode(SWITCH selector)"))
+                return result;
+            cudaGraphNodeParams params{};
+            params.type = cudaGraphNodeTypeConditional;
+            params.conditional.handle = condition;
+            params.conditional.type = cudaGraphCondTypeSwitch;
+            params.conditional.size = branches;
+            if (!check(cudaGraphAddNode(&result.tail, transaction_graph, &selection, nullptr, 1, &params), "cudaGraphAddNode(SWITCH)"))
+                return result;
+            if (!params.conditional.phGraph_out)
+            {
+                check(cudaErrorInvalidValue, "cudaGraphAddNode(SWITCH branches)");
+                return result;
+            }
+            CudaConditionalNodeRegistry::instance().registerNode(owner.graph(), result.tail,
+                detail::GPUGraphNodeCategory::ConditionalSwitch, params.conditional.phGraph_out, params.conditional.size);
+            for (std::size_t i = 0; i < captures.size(); ++i)
+            {
+                cudaGraphNode_t child = nullptr;
+                if (!check(params.conditional.phGraph_out[i]
+                        ? owner.importKernelLaunchTemplate(&child, params.conditional.phGraph_out[i], nullptr, 0, *captures[i])
+                        : cudaErrorInvalidValue, "cudaGraphAddChildGraphNode(SWITCH branch)"))
+                    return result;
             }
             return result;
         }
@@ -4239,6 +4317,23 @@ namespace llaminar2
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
+            if (fragment.execution == DeviceControlledLoopFragmentExecution::ExclusiveDeviceWordBranch)
+            {
+                size_t group_end = fragment_index;
+                while (group_end < ordered_body_fragments.size() &&
+                       ordered_body_fragments[group_end].execution == fragment.execution)
+                    ++group_end;
+                const auto count = group_end - fragment_index;
+                const auto appended = appendDeviceControlledExclusiveGroup(*this, loop_body, transaction_tail,
+                    ordered_body_fragments.subspan(fragment_index, count),
+                    std::span<const CUDAGraphCapture *const>(validated_fragments.data() + fragment_index, count));
+                if (!appended.succeeded())
+                    return fail(appended.operation, appended.error);
+                transaction_tail = appended.tail;
+                conditional_fragment_count += count;
+                fragment_index = group_end;
+                continue;
+            }
             if (isDeviceWordConditional(fragment.execution))
             {
                 const size_t group_begin = fragment_index;

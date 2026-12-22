@@ -40,7 +40,8 @@ DeepSeekV4VerifierBankStage::DeepSeekV4VerifierBankStage(DeviceId participant, c
     std::vector<TensorBase *> roots;
     roots.reserve(ports_.size() + weights_.size());
     for (const auto &p : ports_) roots.push_back(p.root);
-    for (const auto *w : weights_) roots.push_back(const_cast<TensorBase *>(w));
+    // A tensor-parallel weight is a slice whose device bytes belong to the tensor inside it.
+    for (const auto *w : weights_) roots.push_back(const_cast<TensorBase *>(w)->transferStorageOwner());
     storage_.emplace(participant, roots);
     if (device().is_cpu()) sealStorage();
 }

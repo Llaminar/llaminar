@@ -92,7 +92,9 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
     target.validateForGraph();
     const auto &source = m.global(G::TargetOutput).tensor;
     const auto *head = target.optionalLayerForDevice(-1, source.name, device);
-    verify(target.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights &&
+    // A tensor-parallel member lends its additional whole copy; the shape check below refuses a shard.
+    verify((target.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights ||
+            target.physicalMemoryOwner() == PhysicalMemoryOwner::AdditionalModelWeights) &&
         target.strategy().model_id == store.modelId() && head && head->tensor && head->tensor_owner &&
         head->tensor == head->tensor_owner.get() && head->immutable && head->identity.model_id == store.modelId() &&
         head->identity.role == WeightRole::LMHead && head->tensor->shape() == source.dimensions &&

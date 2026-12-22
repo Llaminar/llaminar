@@ -54,7 +54,8 @@ TargetEmbedding resolveEmbedding(const DeepSeekV4DrafterManifest &m, DeviceId de
     frozen.validateForGraph();
     const auto &source = m.global(DrafterGlobalWeight::TargetEmbedding).tensor;
     const auto *binding = frozen.optionalLayerForDevice(-1, source.name, device);
-    verify(store && frozen.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights &&
+    verify(store && (frozen.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights ||
+            frozen.physicalMemoryOwner() == PhysicalMemoryOwner::AdditionalModelWeights) &&
         frozen.strategy().model_id == store->modelId() && binding && binding->tensor && binding->tensor_owner &&
         binding->tensor_owner.get() == binding->tensor && binding->identity.model_id == store->modelId() && binding->immutable &&
         binding->identity.role == WeightRole::Embedding && binding->tensor->shape() == source.dimensions &&

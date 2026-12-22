@@ -83,6 +83,7 @@ struct Case
     DrafterMethod method;
     deepseek4::DSparkCUDALaw law = deepseek4::DSparkCUDAGreedyRequest{};
     deepseek4::DSparkVerificationDepthMode depth = deepseek4::DSparkVerificationDepthMode::Fixed;
+    int chunkRows = kContext; ///< Widest admitted prefill chunk.
 };
 
 /** @return File of one method's Q8_0 drafter. */
@@ -185,9 +186,12 @@ void generate(const std::filesystem::path &path, const Case *speculation, std::a
     input.dspark_cuda = cold;
     // The runner's resident-capacity admission selects the largest fitting retained bucket.
     const auto &exec = debugEnv().execution;
-    const auto resident = MemoryPlanner::planLargestFittingResidentGraphRows(meta.memoryProfile(), {input},
-        normalizePrefillGraphBuckets(exec.prefill_graph_bucket_sizes));
+    auto ladder = normalizePrefillGraphBuckets(exec.prefill_graph_bucket_sizes);
+    if (paired) std::erase_if(ladder, [&](int rows) { return rows > speculation->chunkRows; });
+    ASSERT_FALSE(ladder.empty());
+    const auto resident = MemoryPlanner::planLargestFittingResidentGraphRows(meta.memoryProfile(), {input}, ladder);
     ASSERT_TRUE(resident.fits());
+    ASSERT_TRUE(!paired || resident.resident_graph_rows <= speculation->chunkRows);
     config.activation_seq_len = resident.resident_graph_rows;
     source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(resident.memory_plan.admit()));
     retirement.admitted = true;
@@ -199,7 +203,7 @@ void generate(const std::filesystem::path &path, const Case *speculation, std::a
     auto *orchestrator = dynamic_cast<DeviceGraphOrchestrator *>(runner.get());
     ASSERT_TRUE(orchestrator);
     // Seal the native serving family exactly as the ordinary runner setup does.
-    const auto buckets = rawPrefillGraphBucketsForResidentCapacity(exec.prefill_graph_bucket_sizes,
+    const auto buckets = rawPrefillGraphBucketsForResidentCapacity(ladder,
         resident.resident_graph_rows, exec.prefill_graph_min_seq);
     ASSERT_FALSE(buckets.empty());
     ASSERT_EQ(runner->servingGraphPreparationKind(), ServingGraphPreparationKind::NativeDeviceExecutableFamily);
@@ -295,6 +299,13 @@ protected:
 
 /** @test Fixed-depth greedy windows equal serial decode across a reset. */
 TEST_P(CUDADeepSeekV4Speculation, GreedyFixedDepthMatchesSerial) { check({.method = GetParam()}, true); }
+
+/**
+ * @test A prefill chunk shorter than the request context admits and replays the same drafter.
+ * @details The published checkpoints prefill in chunks narrower than their context. The committed-context workspace was
+ * once declared for the whole context and rejected the chunk-wide position rows.
+ */
+TEST_P(CUDADeepSeekV4Speculation, ShortPrefillChunkMatchesSerial) { check({.method = GetParam(), .chunkRows = kContext / 4}, true); }
 
 /** @test The device's confidence-priced depth changes work, never greedy output. */
 TEST_P(CUDADeepSeekV4Speculation, GreedyAdaptiveDepthMatchesSerial)
