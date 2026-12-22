@@ -21,6 +21,10 @@ namespace llaminar2::deepseek4
 /** @brief Largest K any price table covers. */
 inline constexpr int kMaxPricedProposals = 15;
 
+/** @return Whether adaptive depth has a cost curve for @p method on @p backend. */
+[[nodiscard]] constexpr bool hasSpeculativeTransactionPrice(DrafterMethod, DeviceType backend) noexcept
+{ return backend == DeviceType::CPU; }
+
 /**
  * @brief Return the static cost curve of one method and backend.
  * @throws std::invalid_argument If no curve was measured for the combination.
@@ -35,7 +39,7 @@ inline constexpr int kMaxPricedProposals = 15;
         return cost;
     };
     static constexpr auto cpuBlock = curve(250, 700), cpuNextN = curve(0, 760);
-    if (backend != DeviceType::CPU)
+    if (!hasSpeculativeTransactionPrice(method, backend))
         throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this backend; use --mtp-depth-policy fixed");
     const auto &table = method == DrafterMethod::DSparkBlock ? cpuBlock : cpuNextN;
     return {table.data(), static_cast<int>(table.size())};

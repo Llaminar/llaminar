@@ -14,6 +14,7 @@
 #include "app/PromptImageEncoderFactory.h"
 #include "backends/BackendManager.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -143,6 +144,9 @@ void verifyPublicSpeculation(bool vision)
         else args.push_back("--no-prefix-cache");
         if (vision) args.insert(args.end(), {"--mmproj", mmproj});
         if (!active) args.push_back("--no-mtp");
+        else if (topology.gpu && !deepseek4::hasSpeculativeTransactionPrice(
+                     method == "dspark" ? DrafterMethod::DSparkBlock : DrafterMethod::LearnedNextN, DeviceType::CUDA))
+            args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"});
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(arg.data());
         auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());

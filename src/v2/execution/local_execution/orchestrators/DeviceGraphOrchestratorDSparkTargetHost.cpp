@@ -94,8 +94,7 @@ public:
         if (coordinator)
             check(tickets.windowTransactions() == 0
                     ? coordinator->beginHostedWindowGraphSequence(sequence(width), &error)
-                    : coordinator->advanceHostedGraphSequence(static_cast<std::uint64_t>(tickets.windowTransactions()),
-                          sequence(width), static_cast<std::uint64_t>(tickets.windowRows()), &error), error);
+                    : advance(*coordinator, tickets, sequence(width), &error), error);
         // One row is an ordinary decode for the CPU followers; its arithmetic is the same.
         MoEOverlayInferenceParticipantGraphScope scope(coordinator,
             {.graph_role = depth ? Role::MTPGroupedVerifier : Role::MainDecode, .logical_step_id = 0,
@@ -149,8 +148,7 @@ public:
         require(tickets.ended() && tickets.windowTransactions() > 0, "window has not ended");
         std::string error;
         if (coordinator)
-            check(coordinator->advanceHostedGraphSequence(static_cast<std::uint64_t>(tickets.windowTransactions()),
-                Sequence::terminal(), static_cast<std::uint64_t>(tickets.windowRows()), &error), error);
+            check(advance(*coordinator, tickets, Sequence::terminal(), &error), error);
     }
 
 private:
@@ -168,6 +166,14 @@ private:
 
     static Sequence sequence(int width)
     { return width == 1 ? Sequence::ordinaryDecode() : Sequence::speculativeMTP(width - 1, /*skip_neural_draft=*/true); }
+    /** @brief Retire the previous forward once every member finished it, then open the next sequence. */
+    static bool advance(MoEOverlayInferenceTransactionCoordinator &coordinator, const deepseek4::SpeculativeTicketCursor &tickets,
+        Sequence next, std::string *error)
+    {
+        const auto transaction = static_cast<std::uint64_t>(tickets.windowTransactions());
+        return coordinator.awaitHostedGraphCompletion(transaction, error) &&
+            coordinator.advanceHostedGraphSequence(transaction, next, static_cast<std::uint64_t>(tickets.windowRows()), error);
+    }
     static void require(bool valid, const char *why)
     {
         if (!valid) throw std::runtime_error(std::string("DeepSeek-V4 speculative target: ") + why);

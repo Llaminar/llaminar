@@ -1654,6 +1654,12 @@ namespace llaminar2
             // The CUDA pair shares the original serial family the same way.
             if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
                 throw std::logic_error("DSpark CUDA workspace must seal before the original serial continuation executes");
+            if (!dspark_cuda_program_->built())
+            {
+                auto *const worker = getWorkerGPUContext(state_.device_id);
+                if (!worker) throw std::logic_error("DSpark CUDA graphs require the original device worker");
+                dspark_cuda_program_->build(worker->defaultStream());
+            }
             hints.serial_family_max_compact_rows = dspark_cuda_program_->retainedRows();
             paired_participants = exact_serial_participants;
             dspark_cuda_program_->appendWorkspaceParticipants(paired_participants);

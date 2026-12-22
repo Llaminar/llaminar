@@ -2886,6 +2886,22 @@ namespace llaminar2
         return true;
     }
 
+    bool MoEOverlayInferenceTransactionCoordinator::awaitHostedGraphCompletion(
+        std::uint64_t transaction_id, std::string *error)
+    {
+        std::unique_lock lock(mutex_);
+        if (error) error->clear();
+        const bool retired = graph_group_completion_cv_.wait_for(lock,
+            std::chrono::milliseconds(collective_timeout_policy::kDefaultCollectiveTimeoutMs), [&] {
+                return state_ != MoEOverlayInferenceProtocolState::Active || !execution_sequence_.graphInFlight() ||
+                    last_hosted_sequence_transition_id_ >= transaction_id;
+            });
+        if (!retired) return failLocked("ExpertOverlay participant did not finish its graph before the collective timeout", error);
+        if (state_ == MoEOverlayInferenceProtocolState::Active) return true;
+        if (error) *error = failure_.empty() ? "ExpertOverlay command is no longer active" : failure_;
+        return false;
+    }
+
     bool MoEOverlayInferenceTransactionCoordinator::beginHostedWindowGraphSequence(
         HostedGraphSequenceTransition transition, std::string *error)
     {

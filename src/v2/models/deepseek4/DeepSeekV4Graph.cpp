@@ -626,7 +626,7 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
 }
 
 std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
-    BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const
+    BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending)
 {
     const auto device = core_.config().default_device;
     if (!device.is_cuda() || !core_.arena() || !core_.modelContext() || !core_.preparedWeightStore() ||
@@ -640,6 +640,12 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     auto builder = std::make_unique<DeepSeekV4Graph>(grouped, core_.mpiContext());
     builder->setModelContext(core_.modelContext());
     builder->setWeightBindings(core_.weightBindings());
+    if (hasDenseAttentionTP())
+    {
+        // Each member verifies with the whole head beside its shard, and reads the target's own expert placement.
+        builder->setDecodeReplicatedDenseWeightBindings(core_.decodeReplicatedDenseWeightBindings());
+        builder->moe_.borrowPlacementRuntime(moe_);
+    }
     builder->setPreparedWeightStore(core_.preparedWeightStore());
     builder->setArena(&arena);
     auto bindings = core_.buffers();

@@ -94,9 +94,7 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
             TransferEngine::publishDeviceWrite(bank, state_.device_id, stream);
         }
     }
-    // Members are declared now; the native serving-family materialization seals
-    // the one serial workspace including them, then captures the parent.
-    dspark_cuda_program_->build(stream);
+    // The member graphs are declared with the ordinary serving graphs, after every overlay service is installed.
 }
 
 void DeviceGraphOrchestrator::captureDSparkCUDAProgram()

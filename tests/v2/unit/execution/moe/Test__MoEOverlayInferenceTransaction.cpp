@@ -3998,6 +3998,36 @@ namespace llaminar2::test
                 ASSERT_TRUE(coordinator->advanceHostedGraphSequence(widths.size(), Transition::terminal(), rows));
             EXPECT_EQ(publisher->publishCount(), widths.size());
         }
+        // Each member schedules from its own worker, so one may read its next ticket while the other still finishes.
+        for (int replay = 0; replay < 50; ++replay)
+        {
+            auto coordinator = make(std::make_shared<RecordingPublisher>(1));
+            ASSERT_TRUE(coordinator->beginCommand(command()));
+            const auto member = [&](int index) {
+                constexpr int widths[]{4, 1, 3};
+                std::uint64_t rows = 0;
+                for (std::uint64_t i = 0; i < std::size(widths); ++i)
+                {
+                    const int width = widths[i];
+                    if (i == 0 ? !coordinator->beginHostedWindowGraphSequence(transition(width))
+                               : !coordinator->awaitHostedGraphCompletion(i) ||
+                                   !coordinator->advanceHostedGraphSequence(i, transition(width), rows)) return false;
+                    auto graph = coordinator->beginParticipantGraph({
+                        .graph_role = width == 1 ? Role::MainDecode : Role::MTPGroupedVerifier, .placement_epoch = 41,
+                        .request_count = 1, .logical_rows_per_request = width, .physical_rows_per_request = width,
+                        .draft_depth = width == 1 ? -1 : width - 1}, index);
+                    if (!graph.ok || (index == 0 && !coordinator->armParticipantGraph(graph))) return false;
+                    if (index == replay % 2) std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    if (!coordinator->finishParticipantGraph(graph, true)) return false;
+                    rows += static_cast<std::uint64_t>(width);
+                }
+                return coordinator->awaitHostedGraphCompletion(std::size(widths)) &&
+                    coordinator->advanceHostedGraphSequence(std::size(widths), Transition::terminal(), rows);
+            };
+            auto first = std::async(std::launch::async, member, 0), second = std::async(std::launch::async, member, 1);
+            ASSERT_TRUE(first.get()) << replay;
+            ASSERT_TRUE(second.get()) << replay;
+        }
         // Members that select different first widths, and a window without a forward, are fatal.
         auto diverged = make(std::make_shared<RecordingPublisher>(1));
         ASSERT_TRUE(diverged->beginCommand(command()));

@@ -2,6 +2,7 @@
  * @file Test__DeepSeekV4DrafterManifestContract.cpp
  * @brief Authenticate explicit DSpark directory pairing without payloads or devices.
  */
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DrafterManifest.h"
 #include "models/deepseek4/DeepSeekV4PreparedDrafter.h"
@@ -225,11 +226,13 @@ public:
     /**
      * @brief Pack one method's drafter inside the target, optionally damaged first.
      * @param edit Mutation of the packed directory before it is written.
+     * @param widths Target attention and expert widths; the drafter keeps its own.
      * @return Path of the packed target.
      */
-    std::string pack(DrafterMethod method, const std::function<void(GGUFModel &)> &edit = {}) const
+    std::string pack(DrafterMethod method, const std::function<void(GGUFModel &)> &edit = {},
+        DeepSeekV4FixtureAttentionWidths widths = {}) const
     {
-        auto main = deepSeekV4MetadataFixture();
+        auto main = deepSeekV4MetadataFixture(512, widths);
         const auto draft = method == DrafterMethod::DSparkBlock ? draftDirectory(main) : nextnDirectory(main);
         auto packed = packedDirectory(main, draft, method);
         if (edit) edit(packed);
@@ -760,9 +763,12 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
                 return ResolvedRankOrchestration::resolve(embeddedPlanningConfig(path, device, std::move(extra)), metadata, cluster, builder, 0);
             };
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
-            const bool admitted = backends.admits(device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA);
+            const auto backend = device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA;
+            const bool admitted = backends.admits(backend);
+            // The default depth is adaptive, and that needs a measured cost curve on the backend.
+            const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(method, backend);
             const auto automatic = resolve({}).rankPlan().speculation;
-            EXPECT_EQ(static_cast<bool>(automatic), admitted);
+            EXPECT_EQ(static_cast<bool>(automatic), adaptive);
             EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
             EXPECT_THROW((void)resolve({"--no-mtp", "--mtp-graph-capacity-draft-tokens", "2"}), std::invalid_argument);
             if (!admitted)
@@ -770,10 +776,14 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
                 EXPECT_THROW((void)resolve({"--mtp"}), std::invalid_argument);
                 continue;
             }
-            EXPECT_EQ(automatic->method(), method);
-            EXPECT_EQ(automatic->origin(), DrafterOrigin::Embedded);
-            EXPECT_EQ(automatic->depthPolicy(), SpeculativeDepthPolicy::ConfidenceCost);
-            EXPECT_EQ(automatic->contextLimit(), 256);
+            if (!adaptive) EXPECT_THROW((void)resolve({"--mtp"}), std::invalid_argument);
+            else
+            {
+                EXPECT_EQ(automatic->method(), method);
+                EXPECT_EQ(automatic->origin(), DrafterOrigin::Embedded);
+                EXPECT_EQ(automatic->depthPolicy(), SpeculativeDepthPolicy::ConfidenceCost);
+                EXPECT_EQ(automatic->contextLimit(), 256);
+            }
             const auto fixed = resolve({"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2",
                 "--mtp-graph-capacity-draft-tokens", "3"}).rankPlan().speculation;
             ASSERT_TRUE(fixed);
@@ -784,6 +794,91 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             EXPECT_THROW((void)resolve({"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "4"}), std::invalid_argument);
             EXPECT_THROW((void)resolve({"--mtp", "--batch-size", "2"}), std::invalid_argument);
         }
+}
+
+/**
+ * @test Tensor-parallel placements resolve one drafter plan for the GPU rank and only a row count for a CPU rank.
+ * Until ModelCapabilities.h admits them, the target runs without the drafter and a demand for it is an error.
+ */
+TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
+{
+    const PairFiles pair;
+    const auto capabilities = modelCapabilitiesOf(kDeepSeekV4Architecture);
+    ExecutionPlanBuilder builder;
+    // One NUMA node per rank; both cards belong to rank 0.
+    const auto cluster = [](int ranks) {
+        auto out = dsparkPlanningInventory(2);
+        for (int rank = 1; rank < ranks; ++rank)
+        {
+            auto peer = out.ranks.front();
+            peer.rank = peer.local_rank = rank;
+            peer.cpu.numa_node = rank;
+            peer.gpus.clear();
+            out.ranks.push_back(std::move(peer));
+        }
+        out.world_size = ranks;
+        for (auto &rank : out.ranks)
+        {
+            rank.numa_nodes = ranks;
+            rank.p2p_cuda_count = static_cast<int>(rank.gpus.size());
+            rank.p2p_cuda.assign(rank.gpus.size() * rank.gpus.size(), false);
+        }
+        out.buildNodeAggregations();
+        return out;
+    };
+    // Whole Q8_0 blocks on both sides of the expert cut, as the released checkpoint has.
+    const auto quantize = [](GGUFModel &packed) {
+        for (auto &tensor : packed.tensors)
+            if (tensor.name.starts_with("blk.") && tensor.name.ends_with("_exps.weight"))
+            {
+                const auto cells = std::accumulate(tensor.dimensions.begin(), tensor.dimensions.end(), uint64_t{1}, std::multiplies<>{});
+                tensor.type = GGUFTensorType::Q8_0;
+                tensor.size_bytes = cells / tensor.getBlockSize() * tensor.getTypeSize();
+            }
+    };
+    const std::string gpus = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded";
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    {
+        const auto path = pair.pack(method, quantize, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
+        const auto metadata = readPlanningModelMetadata(path, std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
+        ASSERT_TRUE(metadata.drafterPair());
+        for (const int ranks : {1, 2})
+        {
+            SCOPED_TRACE(std::string(drafterMethodName(method)) + " on " + std::to_string(ranks) + " ranks");
+            const auto resolve = [&](int rank, std::vector<std::string> extra) {
+                std::vector<std::string> arguments{"llaminar2", "--model", path, "--context-length", "256", "--no-prefix-cache",
+                    "--moe-continuation-dense-policy", "tensor-parallel", "--expert-tier",
+                    ranks == 1 ? gpus : gpus + ";max-experts-per-layer=2"};
+                if (ranks == 2)
+                    arguments.insert(arguments.end(), {"--expert-tier",
+                        "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded"});
+                arguments.insert(arguments.end(), extra.begin(), extra.end());
+                std::vector<char *> argv;
+                for (auto &argument : arguments) argv.push_back(argument.data());
+                return ResolvedRankOrchestration::resolve(
+                    OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data()), metadata, cluster(ranks), builder, rank);
+            };
+            const std::vector<std::string> fixed{"--moe-residency-maintenance", "off", "--mtp-depth-policy", "fixed",
+                "--mtp-draft-tokens", "3"};
+            auto demanded = fixed;
+            demanded.push_back("--mtp");
+            const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
+            const bool admitted = backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
+                (ranks == 1 || capabilities.drafter_cuda_cpu_experts);
+            for (int rank = 0; rank < ranks; ++rank)
+            {
+                const auto plan = resolve(rank, fixed);
+                EXPECT_EQ(static_cast<bool>(plan.rankPlan().speculation), admitted && rank == 0) << rank;
+                EXPECT_EQ(plan.rankPlan().speculative_target_rows, admitted ? 4 : 1) << rank;
+                if (rank == 0) EXPECT_TRUE(plan.rankPlan().usesLocalTP());
+                if (admitted) EXPECT_EQ(resolve(rank, demanded).rankPlan().speculative_target_rows, 4);
+                else EXPECT_THROW((void)resolve(rank, demanded), std::invalid_argument);
+            }
+            auto moving = demanded;
+            moving[1] = "dynamic";
+            EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+        }
+    }
 }
 
 /** @test An external drafter is always a requirement, and `--no-mtp` still wins over it. */

@@ -2011,6 +2011,9 @@ namespace llaminar2
         (void)bind_overlay_epoch;
         return nullptr;
 #else
+        if (placement_runtime_owner_)
+            return placement_runtime_owner_->moeRuntimeTableForDevice(device, identity, prefill_token_capacity,
+                num_layers_override, histogram_producer_role, bind_overlay_epoch);
         // Device-routed grouped MoE (decode + grouped prefill) is supported on any
         // GPU backend: MoERuntimeTable mirrors its placement banks through the
         // generic IBackend abstraction (see MoERuntimeTable.cpp mirrorBackend),
@@ -2312,6 +2315,14 @@ namespace llaminar2
         return moeOverlayEpochArenaConfig(device).memory_authority;
     }
 
+    void MoERoutedFFNService::borrowPlacementRuntime(MoERoutedFFNService &owner)
+    {
+        if (&owner == this || owner.placement_runtime_owner_ || placement_runtime_owner_ || !moe_runtime_tables_.empty() ||
+            !moe_overlay_epoch_arenas_.empty())
+            throw std::logic_error("A routed FFN service can borrow placement state only once and before it owns any");
+        placement_runtime_owner_ = &owner;
+    }
+
     DeviceMoEOverlayEpochExecutionBinding
     MoERoutedFFNService::deviceMoEOverlayEpochExecutionBinding(DeviceId device)
     {
@@ -2319,6 +2330,8 @@ namespace llaminar2
         (void)device;
         return {};
 #else
+        if (placement_runtime_owner_)
+            return placement_runtime_owner_->deviceMoEOverlayEpochExecutionBinding(device);
         const auto runtime_plan = routedForwardRecipe(core_.config().default_device).runtime;
         const auto &source_plan = runtime_plan
                                       ? runtime_plan->sourcePlanPtr()

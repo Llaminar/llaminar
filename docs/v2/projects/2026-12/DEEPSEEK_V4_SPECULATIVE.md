@@ -92,7 +92,7 @@ The adaptive depth (`--mtp-depth-policy dynamic`, the default) takes the K with 
 It stops at the first proposal that does not improve the ratio. A search over the whole block would let a proposal's
 value decide whether it is tested, which changes the sampled distribution. Costs are a fixed table in
 `DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. **The CPU
-table is provisional.**
+table is provisional.** CUDA has no table yet, so planning asks for `--mtp-depth-policy fixed` there.
 
 A streamed response is published in windows of 16 tokens, and the end of a window can shorten a transaction. With
 sampling and adaptive depth, the same seed can therefore give different text with and without `stream`. Both follow the

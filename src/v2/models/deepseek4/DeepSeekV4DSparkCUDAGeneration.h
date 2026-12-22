@@ -133,6 +133,8 @@ public:
      * so the original orchestrator can size the shared serial workspace from them.
      */
     void build(void *stream);
+    /** @return Whether build() has declared the member graphs. */
+    [[nodiscard]] bool built() const noexcept { return stream_ != nullptr; }
     /** @brief Declare actual existing graph consumers for the original serial workspace binding. */
     void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
     /** @return Whether prepare() captured and instantiated the generation parent. */

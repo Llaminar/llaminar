@@ -14,6 +14,7 @@
  */
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/SpeculativePlacement.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/TensorParallelSourceDeclaration.h"
@@ -536,6 +537,8 @@ namespace llaminar2
         if (!dsparkSidecarDenseReplicated(config.mtp.sidecar_dense_policy)) return "its drafter is not tensor parallel";
         if (config.mtp.depth_policy.mode != MTPDepthPolicyMode::Fixed && config.mtp.depth_policy.mode != MTPDepthPolicyMode::Dynamic)
             return "its depth policy is fixed or dynamic";
+        if (config.mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && !deepseek4::hasSpeculativeTransactionPrice(pair.method, backend))
+            return "adaptive depth has no measured cost on this backend; add --mtp-depth-policy fixed";
         return std::nullopt;
     }
 

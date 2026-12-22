@@ -1031,6 +1031,15 @@ namespace llaminar2
          */
         bool beginHostedWindowGraphSequence(HostedGraphSequenceTransition transition,
             std::string *error = nullptr);
+        /**
+         * @brief Wait until the graph of the previous transaction retired, before @ref advanceHostedGraphSequence.
+         * @param transaction_id Transaction that the caller is about to retire.
+         * @param error Receives the failure of the command or the timeout.
+         * @return True when no graph is in flight, or a sibling already advanced past @p transaction_id.
+         * @details Participants that schedule from their own workers read their tickets at different times. The first one
+         * must not retire a graph that a sibling has launched but not finished.
+         */
+        bool awaitHostedGraphCompletion(std::uint64_t transaction_id, std::string *error = nullptr);
 
         bool advanceHostedGraphSequence(
             std::uint64_t transaction_id,

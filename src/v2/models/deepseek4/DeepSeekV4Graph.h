@@ -62,7 +62,7 @@ public:
         const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads);
 
     [[nodiscard]] std::unique_ptr<DeepSeekV4Graph> makeCUDAExactVerifier(
-        BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const;
+        BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending);
 
     [[nodiscard]] std::vector<ComputeGraph> buildCUDAExactVerifierFamily(IKVCache &cache, void *stream);
     [[nodiscard]] ComputeGraph buildCUDAAcceptedBankLeaf(const IKVCache &cache) const;

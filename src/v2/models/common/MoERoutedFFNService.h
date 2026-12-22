@@ -296,6 +296,13 @@ namespace llaminar2
 
         ComputeGraph buildDeviceMoERebalanceMaintenanceGraph(DeviceId device);
         DeviceMoEOverlayEpochExecutionBinding deviceMoEOverlayEpochExecutionBinding(DeviceId device);
+        /**
+         * @brief Use another service's placement tables, route scratch and epoch ticket.
+         * @param owner Service of the serving target; it outlives this one.
+         * @details A second builder over the same experts must read the same placement, and its graphs run
+         * serially with the owner's. Call before this service builds any graph.
+         */
+        void borrowPlacementRuntime(MoERoutedFFNService &owner);
 
         void resetState(void *execution_stream = nullptr);
         void resetPrefixCacheRuntimeStateWithoutSnapshot(void *execution_stream = nullptr);
@@ -527,6 +534,7 @@ namespace llaminar2
         std::optional<MoEIntermediateShardArenaGeometry> intermediate_shard_arena_;
 
         std::shared_ptr<const MoEOverlayHostedDispatchArena> moe_hosted_dispatch_arena_;
+        MoERoutedFFNService *placement_runtime_owner_ = nullptr; ///< Set only by borrowPlacementRuntime().
         std::unordered_map<std::string, std::unique_ptr<MoERuntimeTable>> moe_runtime_tables_;
         std::unordered_map<std::string, std::shared_ptr<MappedHostTransferArena>> moe_mapped_ticket_arenas_;
         std::unordered_map<std::string, std::shared_ptr<DeviceMoEOverlayEpochArena>> moe_overlay_epoch_arenas_;
