@@ -35,6 +35,7 @@
 #include "planning/MemoryPlanner.h"
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/VisionTowerMemoryDemand.h"
 
 #include <cstddef>
 #include <optional>
@@ -144,6 +145,7 @@ namespace llaminar2
         /** Candidate graph rows; zero selects the configured maximum shape. */
         int resident_graph_rows = 0;
         /** Exact max rows embedded by every retained activation transaction. */
+        deepseek4::CountedRoutedArithmetic requested_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
         int activation_channel_row_capacity = 0;
         /** Main plus routed MTP graph families sharing each channel. */
         std::size_t activation_graph_family_count = 0;
@@ -186,6 +188,8 @@ namespace llaminar2
         std::span<const OriginalCPUPipelineProgram> original_cpu_pipeline_programs;
         /// Actual local stage's original program, absent for ordinary single-device/GPU stages.
         const OriginalCPUPipelineProgram* original_cpu_stage_program=nullptr;
+        /// Request vision tower (--mmproj) priced before expert capacity fills memory; absent without one.
+        std::optional<VisionTowerMemoryDemand> vision_tower;
 
     };
 

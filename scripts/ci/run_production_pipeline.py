@@ -51,6 +51,12 @@ from production_artifacts import digest, image_identity, model_identities, ratch
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIPPING_ISAS = ("AVX512", "AVX2")
+# The native ARM64 PR lane builds its images through the same gate on
+# ubuntu-24.04-arm: NEON with CUDA for GB10 (sm_121) and no ROCm. It is not a
+# shipping publication ISA, so SHIPPING_ISAS stays the x86 publication pair.
+ARM64_PR_ISA = "NEON"
+IMAGE_ISAS = (*SHIPPING_ISAS, ARM64_PR_ISA)
+ARM64_CUDA_ARCHS = "121"
 # A self-hosted ARC runner mounts this directory from the physical host.  It
 # is deliberately optional so normal developer builds continue to use the
 # host Docker daemon's local BuildKit cache without inventing a second cache
@@ -63,6 +69,7 @@ DOCKER_BUILD_CACHE_ROOT_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_ROOT"
 # they never pretend to own the ARC host's persistent directories.
 DOCKER_BUILD_CACHE_IMAGE_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_IMAGE"
 DOCKER_BUILD_CACHE_ACCESS_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"
+DOCKER_CCACHE_MAXSIZE_ENV = "LLAMINAR_DOCKER_CCACHE_MAXSIZE"
 # Docker build input must not include diagnostic parity CSVs.  Docker itself
 # already excludes this generated directory through .dockerignore; excluding it
 # during the preceding Git archive avoids materializing almost 0.9 GB per ISA
@@ -104,13 +111,14 @@ class TestRunnerInventory(str, Enum):
     """Explicit compiled-test inventories for otherwise identical test runners.
 
     The full production pipeline needs the typed matrix executables for
-    generation and HTTP E2E discovery. The develop image gate instead builds
+    generation and HTTP E2E discovery. The image gate instead builds
     and runs either device-free Unit tests or the complete model-free
     Unit/preflight contract without compiling diagnostic parity matrices.
     """
     FULL_MATRIX = "full-matrix"
     MODEL_FREE = "model-free"
     UNIT_ONLY = "unit-only"
+    ARM64_PR = "arm64-pr"
 
     @property
     def docker_matrix_argument(self) -> str:
@@ -253,6 +261,22 @@ def device_lease():
         yield
 
 
+def image_rocm(isa: str) -> str:
+    """The ROCm backend switch of one image ISA: every x86 image ships it; ARM64 has none."""
+    if isa not in IMAGE_ISAS:
+        raise ValueError(f"unknown image CPU ISA {isa!r}")
+    return "OFF" if isa == ARM64_PR_ISA else "ON"
+
+
+def image_platform_arguments(isa: str) -> list[str]:
+    """Buildx arguments that differ per ISA; x86 images keep the Dockerfile defaults."""
+    if isa == ARM64_PR_ISA:
+        return ["--platform", "linux/arm64",
+                "--build-arg", f"LLAMINAR_ENABLE_ROCM={image_rocm(isa)}",
+                "--build-arg", f"LLAMINAR_CUDA_ARCHS={ARM64_CUDA_ARCHS}"]
+    return []
+
+
 def require_image(image: dict, source: dict, isa: str, role: ImageRole, *,
                   test_inventory: TestRunnerInventory = TestRunnerInventory.FULL_MATRIX) -> None:
     """Authenticate either image against caller-owned source, ISA and role.
@@ -266,11 +290,11 @@ def require_image(image: dict, source: dict, isa: str, role: ImageRole, *,
         raise TypeError("image admission requires a typed role")
     if not isinstance(test_inventory, TestRunnerInventory):
         raise TypeError("test-runner image admission requires a TestRunnerInventory")
-    if isa not in SHIPPING_ISAS:
-        raise ValueError("image admission requires an explicit shipping CPU ISA")
+    if isa not in IMAGE_ISAS:
+        raise ValueError("image admission requires an explicit image CPU ISA")
     expected = {"org.opencontainers.image.revision": source["revision"],
                 "org.llaminar.source_tree": source["tree"], "org.llaminar.build_type": "Release",
-                "org.llaminar.cpu_isa": isa, "org.llaminar.cuda": "ON", "org.llaminar.rocm": "ON",
+                "org.llaminar.cpu_isa": isa, "org.llaminar.cuda": "ON", "org.llaminar.rocm": image_rocm(isa),
                 "org.llaminar.image_role": role.value}
     if role is ImageRole.TEST_RUNNER:
         expected["org.llaminar.integration_skipped"] = "0"
@@ -317,8 +341,8 @@ def persistent_build_cache_arguments(cpu_isa: str, role: ImageRole,
     lifecycle transitions. Cloud PRs select import-only registry access to
     reuse published SDK layers without credentials or cache mutation.
     """
-    if cpu_isa not in SHIPPING_ISAS:
-        raise ValueError("persistent Buildx cache requires an explicit shipping CPU ISA")
+    if cpu_isa not in IMAGE_ISAS:
+        raise ValueError("persistent Buildx cache requires an explicit image CPU ISA")
     if not isinstance(role, ImageRole) or not isinstance(external_cache_owner, ImageRole):
         raise TypeError("persistent Buildx cache requires typed image roles")
     raw_root = os.environ.get(DOCKER_BUILD_CACHE_ROOT_ENV)
@@ -384,11 +408,49 @@ def source_image_tag(source: dict, cpu_isa: str, role: ImageRole, *,
     Runtime image identity is independent of test inventory, while full-matrix
     and model-free test runners must never overwrite one another's local tag.
     """
-    if (cpu_isa not in SHIPPING_ISAS or not isinstance(role, ImageRole)
+    if (cpu_isa not in IMAGE_ISAS or not isinstance(role, ImageRole)
             or not isinstance(test_inventory, TestRunnerInventory)):
-        raise ValueError("local image tags require a shipping ISA, typed role and inventory")
+        raise ValueError("local image tags require an image ISA, typed role and inventory")
     suffix = (f"-{test_inventory.value}" if role is ImageRole.TEST_RUNNER else "")
     return f"llaminar-ci:{source['tree'][:16]}-{cpu_isa.lower()}{suffix}-{role.value}"
+
+
+OCI_LABELS_ENV = "LLAMINAR_OCI_LABELS"
+OCI_LABEL_PREFIX = "org.opencontainers.image."
+
+
+def oci_label_arguments(source: dict) -> list[str]:
+    """Translate docker/metadata-action OCI labels into buildx ``--label`` flags.
+
+    The workflow computes standard ``org.opencontainers.image.*`` labels from
+    git context with ``docker/metadata-action`` and exports its ``labels``
+    output (newline-separated ``key=value``) in ``LLAMINAR_OCI_LABELS``. Each
+    becomes a buildx ``--label`` overriding the Dockerfile's static value.
+
+    Only standard OCI keys are admitted: ``org.llaminar.*`` labels are image
+    admission evidence and stay owned by the Dockerfile build arguments. A
+    revision label must name the admitted source revision; this is checked
+    before any build starts, rather than after hours of compilation in
+    ``require_image``. Empty metadata values (for example a repository without
+    a description) are skipped so they never erase a Dockerfile default.
+    """
+    arguments: list[str] = []
+    for line in os.environ.get(OCI_LABELS_ENV, "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or not key.startswith(OCI_LABEL_PREFIX) \
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", key):
+            raise ValueError(f"{OCI_LABELS_ENV} admits only {OCI_LABEL_PREFIX}* key=value labels, "
+                             f"got {line!r}")
+        if not value:
+            continue
+        if key == OCI_LABEL_PREFIX + "revision" and value != source["revision"]:
+            raise ValueError(f"{OCI_LABELS_ENV} revision {value} is not the admitted source revision "
+                             f"{source['revision']}")
+        arguments.extend(["--label", f"{key}={value}"])
+    return arguments
 
 
 def build(args, source: dict, directory: Path, *,
@@ -411,6 +473,7 @@ def build(args, source: dict, directory: Path, *,
             or any(not isinstance(role, ImageRole) for role in roles)):
         raise ValueError("image build requires distinct typed image roles")
     toolchain_arguments = toolchain_cache.build_context_arguments(args.cpu_isa, source["tree"])
+    label_arguments = oci_label_arguments(source)
     context = directory / "source"
     if not context.exists():
         snapshot(source["tree"], context)
@@ -423,6 +486,12 @@ def build(args, source: dict, directory: Path, *,
         tag = source_image_tag(source, args.cpu_isa, role,
                                test_inventory=test_inventory)
         log = directory / f"build-{target}.log"
+        ccache_maxsize = os.environ.get(DOCKER_CCACHE_MAXSIZE_ENV, "").strip()
+        ccache_arguments = (
+            ["--build-arg", f"LLAMINAR_CCACHE_MAXSIZE={ccache_maxsize}"]
+            if ccache_maxsize
+            else []
+        )
         command = ["docker", "buildx", "build", "--load", "--network=host", "--progress=plain",
                    "--target", target, "-t", tag, "--build-arg", f"VCS_REF={source['revision']}",
                    "--build-arg", f"LLAMINAR_SOURCE_TREE={source['tree']}",
@@ -434,7 +503,10 @@ def build(args, source: dict, directory: Path, *,
                    "--build-arg", f"LLAMINAR_TEST_UID={os.getuid()}",
                    "--build-arg", f"LLAMINAR_TEST_GID={os.getgid()}",
                    "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
+                   *image_platform_arguments(args.cpu_isa),
+                   *ccache_arguments,
                    *toolchain_arguments,
+                   *label_arguments,
                    *persistent_build_cache_arguments(args.cpu_isa, role,
                                                      external_cache_owner), str(context)]
         started = time.monotonic()
@@ -958,7 +1030,7 @@ def publish(source: dict, directory: Path, finals: dict) -> None:
     branch = os.environ.get("GITHUB_REF", "")
     if (source["dirty"] or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
-            or branch not in ("refs/heads/develop", "refs/heads/master")
+            or branch != "refs/heads/master"
             or os.environ.get("GITHUB_SHA") != source["revision"]):
         raise ValueError("result commit/publication requires an official clean protected-branch CI run")
     remote_head = subprocess.check_output(["git", "ls-remote", "origin", branch], cwd=ROOT, text=True).split()[0]

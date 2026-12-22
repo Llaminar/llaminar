@@ -42,6 +42,7 @@
 #include "fort.hpp"
 
 #include "utils/TestTensorFactory.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::cpu::native_quantised;

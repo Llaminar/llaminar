@@ -19,15 +19,16 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "FP16Utils.h"
+#include <algorithm>
+#include <cmath>
+
 #ifdef __AVX512F__
 #include <immintrin.h>
 #endif
 
 #ifdef __AVX2__
 #include <immintrin.h>
-#include "FP16Utils.h"
-#include <algorithm>
-#include <cmath>
 #endif
 
 namespace llaminar2
@@ -517,7 +518,41 @@ namespace llaminar2
         const int nibble = static_cast<int>(aux32[1] >> 28);
 
         std::memcpy(vnniPayloadDst(ctx, linear), payload_buf, 8);
+        if (vnniCoded(ctx))
+        {
+            native_quantised_superblock::embedCodeInPayload<15>(vnniPayloadDst(ctx, linear),
+                                                                 static_cast<uint32_t>(nibble));
+            vnniStoreCoded(ctx, linear, destination_n, b, static_cast<uint32_t>(nibble), blk->d);
+            return;
+        }
         ctx.scales_array[linear] = fp32_to_fp16(d_val * (0.5f + static_cast<float>(nibble)) * 0.25f);
+    }
+
+
+    void IQ2_XXSTensor::unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const
+    {
+        const size_t super_blocks_per_row = (shape_[1] + IQ2_XXSBlock::BLOCK_SIZE - 1) / IQ2_XXSBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ2_XXSBlock *blocks = reinterpret_cast<const IQ2_XXSBlock *>(data_ptr);
+
+        const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
+        const size_t sub_block_idx = k_block_offset % 8;
+
+        simd::unpack_iq2_xxs_to_int8(blocks[super_block_idx], sub_block_idx, output);
+    }
+
+    float IQ2_XXSTensor::get_block_scale(size_t row_idx, size_t k_block_offset) const
+    {
+        const size_t super_blocks_per_row = (shape_[1] + IQ2_XXSBlock::BLOCK_SIZE - 1) / IQ2_XXSBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ2_XXSBlock *blocks = reinterpret_cast<const IQ2_XXSBlock *>(data_ptr);
+
+        const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
+        const size_t sub_block_idx = k_block_offset % 8;
+
+        return simd::get_iq2_xxs_scale(blocks[super_block_idx], sub_block_idx);
     }
 
 } // namespace llaminar2

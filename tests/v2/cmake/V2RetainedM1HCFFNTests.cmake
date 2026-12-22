@@ -45,6 +45,90 @@ if(TARGET v2_integration_rocm_routed_grid_layout)
     endif()
 endif()
 
+add_executable(v2_unit_rocm_fast_hcffn_codebook_dispatch
+    unit/moe/Test__ROCmFastHCFFNCodebookDispatch.cpp)
+if(TARGET v2_unit_rocm_fast_hcffn_codebook_dispatch)
+    target_link_libraries(v2_unit_rocm_fast_hcffn_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmFastHCFFNCodebookDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_fast_hcffn_codebook_dispatch>
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+endif()
+
+add_executable(v2_unit_rocm_grouped_verifier_codebook_dispatch
+    unit/moe/Test__ROCmGroupedVerifierCodebookDispatch.cpp)
+if(TARGET v2_unit_rocm_grouped_verifier_codebook_dispatch)
+    target_link_libraries(v2_unit_rocm_grouped_verifier_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmGroupedVerifierCodebookDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_grouped_verifier_codebook_dispatch>
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+endif()
+
+add_executable(v2_unit_rocm_retained_prefill_codebook_dispatch
+    unit/moe/Test__ROCmRetainedPrefillCodebookDispatch.cpp)
+if(TARGET v2_unit_rocm_retained_prefill_codebook_dispatch)
+    target_link_libraries(v2_unit_rocm_retained_prefill_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmRetainedPrefillCodebookDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_retained_prefill_codebook_dispatch>
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;Prefill;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+endif()
+
+add_executable(v2_integration_rocm_retained_prefill_codebook_replay
+    integration/kernels/rocm/Test__ROCmRetainedPrefillCodebookReplay.cpp)
+if(TARGET v2_integration_rocm_retained_prefill_codebook_replay)
+    target_link_libraries(v2_integration_rocm_retained_prefill_codebook_replay PRIVATE llaminar2_core GTest::gtest GTest::gtest_main hip::host)
+    v2_test_device_scope(v2_integration_rocm_retained_prefill_codebook_replay FullInventory)
+    add_v2_test(V2_Integration_ROCmRetainedPrefillCodebookReplay
+        COMMAND $<TARGET_FILE:v2_integration_rocm_retained_prefill_codebook_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;Prefill;Replay;Regression;Devices1"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
+    if(TEST V2_Integration_ROCmRetainedPrefillCodebookReplay)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmRetainedPrefillCodebookReplay)
+    endif()
+endif()
+
+add_executable(v2_unit_rocm_tiered_overlay_megakernel_dispatch
+    unit/moe/Test__ROCmTieredOverlayMegakernelDispatch.cpp)
+if(TARGET v2_unit_rocm_tiered_overlay_megakernel_dispatch)
+    target_link_libraries(v2_unit_rocm_tiered_overlay_megakernel_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmTieredOverlayMegakernelDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_tiered_overlay_megakernel_dispatch>
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Prefill;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+endif()
+
+add_executable(v2_integration_rocm_tiered_overlay_megakernel_replay
+    integration/kernels/rocm/Test__ROCmTieredOverlayMegakernelReplay.cpp)
+if(TARGET v2_integration_rocm_tiered_overlay_megakernel_replay)
+    target_link_libraries(v2_integration_rocm_tiered_overlay_megakernel_replay PRIVATE llaminar2_core GTest::gtest GTest::gtest_main hip::host)
+    v2_test_device_scope(v2_integration_rocm_tiered_overlay_megakernel_replay FullInventory)
+    add_v2_test(V2_Integration_ROCmTieredOverlayMegakernelReplay
+        COMMAND $<TARGET_FILE:v2_integration_rocm_tiered_overlay_megakernel_replay>
+            --gtest_filter=-*InSwitchP2PBroadcastAndReturnFoldAreBitExact
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;MTP;Prefill;Replay;Regression;Devices1"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
+    if(TEST V2_Integration_ROCmTieredOverlayMegakernelReplay)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmTieredOverlayMegakernelReplay)
+    endif()
+    add_v2_test(V2_Integration_ROCmTieredOverlayMegakernelP2PReplay
+        COMMAND $<TARGET_FILE:v2_integration_rocm_tiered_overlay_megakernel_replay>
+            --gtest_filter=*InSwitchP2PBroadcastAndReturnFoldAreBitExact
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;MTP;Prefill;Replay;Regression;HardwareOptional;Devices2;CompletePeerAccess"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
+    if(TEST V2_Integration_ROCmTieredOverlayMegakernelP2PReplay)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmTieredOverlayMegakernelP2PReplay)
+    endif()
+endif()
+
 set(LLAMINAR_QFN_RETAINED_TP_GGUF "" CACHE FILEPATH
     "Optional local first QFN GGUF split for the canonical real-source TP1/2/4/8 replay")
 if(NOT LLAMINAR_QFN_RETAINED_TP_GGUF STREQUAL "" AND NOT EXISTS "${LLAMINAR_QFN_RETAINED_TP_GGUF}")
@@ -96,6 +180,46 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
     if(TEST V2_Integration_FullNativeHCFFN_RetainedClosed_ROCm)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_RetainedClosed_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeIQReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeQReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmGroupedVerifierCompact8IQ3XXSReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmGroupedVerifierCompact8UDQuantSweepReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
     endif()
 
     add_v2_test(V2_Integration_FullNativeHCFFN_GroupedQ8DownReplay_ROCm
@@ -429,20 +553,6 @@ if(NOT LLAMINAR_QFN_RETAINED_TP_GGUF STREQUAL "")
         endif()
     endif()
     unset(_qfn_tp_runner)
-endif()
-
-add_executable(v2_integration_retained_m1_descriptor_demand_host_abi
-    integration/loaders/ROCmRetainedM1DescriptorDemandHostABI.cpp)
-if(TARGET v2_integration_retained_m1_descriptor_demand_host_abi)
-    target_link_libraries(v2_integration_retained_m1_descriptor_demand_host_abi PRIVATE llaminar2_core)
-    add_v2_test(V2_Integration_ROCmRetainedM1DescriptorDemandHostABI
-        COMMAND $<TARGET_FILE:v2_integration_retained_m1_descriptor_demand_host_abi>
-        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MoE;HostABI;Regression"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Integration_ROCmRetainedM1DescriptorDemandHostABI)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmRetainedM1DescriptorDemandHostABI)
-    endif()
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/V2CastagnaKernelABTests.cmake")

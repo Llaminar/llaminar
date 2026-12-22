@@ -88,6 +88,10 @@ class SuiteDriverBuildContextTests(unittest.TestCase):
                 self.assertEqual(references, [reference, reference])
                 self.assertEqual(checked, [(suite.ROOT / 'scripts/ci/install_opencode_client.py').resolve(),
                                            (suite.ROOT / 'scripts/ci/opencode-client').resolve()])
+                df_text = (suite.ROOT / 'scripts/ci/Dockerfile.published-suite-driver').read_text(encoding='utf-8')
+                builder_stage, final_stage = df_text.split('FROM ${RUNTIME_IMAGE}\n', 1)
+                self.assertIn('nodejs node-gyp', builder_stage)
+                self.assertNotIn('node-gyp', final_stage)
 
     def test_foreign_or_changed_from_reference_fails_before_certifying_tools(self):
         runtime = runtime_identity(local=True)
@@ -110,7 +114,7 @@ class SuiteDriverBuildContextTests(unittest.TestCase):
     def test_raw_ids_mutable_registry_refs_and_incomplete_runtime_fail_closed(self):
         runtime = runtime_identity(local=True)
         bad = [{**runtime, 'tag': runtime['id']},
-               {**runtime, 'registry_ref': 'ghcr.io/llaminar/llaminar:develop'},
+               {**runtime, 'registry_ref': 'ghcr.io/llaminar/llaminar:master'},
                {**runtime, 'labels': {}}, {**runtime, 'layers': []}]
         for value in bad:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary, \

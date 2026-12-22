@@ -1,40 +1,43 @@
 # @file ci.yml
-# @brief Publish the develop images and retain build evidence and failed job transcripts.
+# @brief Publish the master images on every push to master and retain build evidence and failed job transcripts.
 name: CI
 
-# Develop builds the Release runtimes in parallel on standard hosted Ubuntu VMs.
-# Unit and host-preflight tests belong to the separate PR gate. This push job
-# only builds and publishes; complete certification remains production work.
+# Every push to master builds the Release runtimes in parallel on standard hosted
+# Ubuntu VMs. Unit and host/hardware preflight tests belong to the separate PR gate.
+# This push job only builds and publishes master images; full release certification
+# runs on a chosen master commit before tagging a vetted release.
 on:
   push:
-    branches: [develop]
+    branches: [master]
+    paths-ignore:
+      - README.md
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
-# Only the newest develop head needs publication. Cancel superseded builds.
+# Only the newest master head needs publication. Cancel superseded builds.
 concurrency:
-  group: llaminar-develop-images
+  group: llaminar-master-images
   cancel-in-progress: true
 
 jobs:
-  develop-images:
-    # Manual dispatches from another branch must not mutate the develop tag.
-    if: github.ref == 'refs/heads/develop'
-    name: Develop images (${{ matrix.cpu_isa }})
+  master-images:
+    # Manual dispatches from another branch must not mutate the master tag.
+    if: github.ref == 'refs/heads/master'
+    name: Master images (${{ matrix.cpu_isa }})
     strategy:
       fail-fast: false
       matrix:
         cpu_isa: [AVX512, AVX2]
-    uses: ./.github/workflows/develop-image-isa.yml
+    uses: ./.github/workflows/master-image-isa.yml
     with:
       cpu-isa: ${{ matrix.cpu_isa }}
 
   publish:
-    name: Publish develop images
-    needs: develop-images
+    name: Publish master images
+    needs: master-images
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -50,86 +53,276 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: develop-stage-*
+          pattern: master-stage-*
           path: ${{ runner.temp }}/llaminar-staged-images
+      - name: Generate OCI tags from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
       - name: Verify and publish the matching Release pair
         shell: bash
+        env:
+          LLAMINAR_OCI_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          exec python3 scripts/ci/run_develop_image_gate.py \
+          exec python3 scripts/ci/run_image_gate.py \
             --publish-staged "$RUNNER_TEMP/llaminar-staged-images" \
-            --output parity-results/develop-image-gate \
-            --image "ghcr.io/${GITHUB_REPOSITORY,,}:develop"
-      - name: Retain paired develop publication evidence
+            --output parity-results/image-gate \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:master"
+      - name: Retain paired master publication evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: develop-image-gate-${{ github.run_id }}
+          name: master-image-gate-${{ github.run_id }}
           path: |
-            parity-results/develop-image-gate/develop-image-gate.json
-            parity-results/develop-image-gate/publish.log
+            parity-results/image-gate/image-gate.json
+            parity-results/image-gate/publish.log
           if-no-files-found: error
           overwrite: true
           retention-days: 30
 
-  develop-arm64:
-    if: github.ref == 'refs/heads/develop'
-    name: Build and publish develop ARM64 CUDA runtime
+  master-arm64-toolchain:
+    if: github.ref == 'refs/heads/master'
+    name: Prepare master ARM64 toolchain
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v6
+      - &arm64-checkout
+        uses: actions/checkout@v6
         with:
           submodules: false
           lfs: false
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - &arm64-prepare-vm
+        name: Prepare the disposable build VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
+      - &arm64-buildx
+        uses: docker/setup-buildx-action@v4
         with:
           version: v0.38.1
           driver: docker-container
           driver-opts: |
             image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
           cache-binary: false
-      - uses: docker/login-action@v4
+      - &arm64-registry-login
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/cache-develop-toolchain
+      - uses: ./.github/actions/cache-toolchain
         id: toolchain
         with:
           cpu-isa: NEON
+
+  master-arm64-shards:
+    if: github.ref == 'refs/heads/master'
+    name: Compile master ARM64 shard (${{ matrix.shard.id }})
+    needs: master-arm64-toolchain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 2 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 2 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 2 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 2 }
+    steps:
+      - *arm64-checkout
+      - *arm64-prepare-vm
+      - *arm64-buildx
+      - *arm64-registry-login
+      - uses: ./.github/actions/cache-toolchain
+        id: toolchain
+        with:
+          cpu-isa: NEON
+      - &arm64-ccache-key
+        name: Prepare ARM64 compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          : "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}"
+          toolchain_digest=${TOOLCHAIN_CONTEXT##*@sha256:}
+          [[ "$toolchain_digest" =~ ^[0-9a-f]{64}$ ]]
+          source_tree=$(git rev-parse HEAD^{tree})
+          {
+            echo "ccache-prefix=llaminar-ccache-v1-neon-$toolchain_digest-"
+            echo "source-tree=$source_tree"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore ARM64 compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh restore
+      - name: Compile ARM64 object shard and export ccache delta
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa NEON \
+            --platform linux/arm64 \
+            --cuda-archs 121 \
+            --enable-cuda ON \
+            --enable-rocm OFF \
+            --build-jobs 2 \
+            --toolchain-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled ARM64 shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-shard-NEON-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  master-arm64:
+    if: github.ref == 'refs/heads/master'
+    name: Build and publish master ARM64 CUDA runtime
+    needs: [master-arm64-toolchain, master-arm64-shards]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - *arm64-checkout
+      - *arm64-prepare-vm
+      - *arm64-buildx
+      - *arm64-registry-login
+      - uses: ./.github/actions/cache-toolchain
+        id: toolchain
+        with:
+          cpu-isa: NEON
+      - *arm64-ccache-key
+      - name: Restore ARM64 compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+      - name: Download compiled ARM64 shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: master-shard-NEON-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge ARM64 shard compiler objects and guard receipts
+        shell: bash
+        env:
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$RUNNER_TEMP/llaminar-neon-ccache" \
+            --cpu-isa NEON \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:2,cpp:2" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh restore
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar
+            org.opencontainers.image.description=Llaminar LLM inference runtime
+            org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and smoke-test the DGX Spark runtime image
+        id: build-arm64
         shell: bash
         env:
           TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
           REGISTRY_CACHE: ${{ steps.toolchain.outputs.neon-registry-cache }}
+          OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           test "$(uname -m)" = aarch64
+          labels=()
+          while IFS= read -r label; do
+            # Skip empty metadata values so they never erase a Dockerfile default.
+            if [[ "$label" == org.opencontainers.image.?*=?* ]]; then
+              labels+=(--label "$label")
+            fi
+          done <<< "$OCI_LABELS"
           exec bash scripts/docker/build-runtime-image.sh --variant cuda --cpu-isa NEON \
-            --load --verify --tag llaminar-arm64-runtime:develop \
+            "${labels[@]}" \
+            --load --verify --tag llaminar-arm64-runtime:master \
             --build-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
-            --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing develop NEON cache reference}" \
+            --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing master NEON cache reference}" \
             --cache-to "type=registry,ref=$REGISTRY_CACHE,mode=max,image-manifest=true,oci-mediatypes=true" \
-            --build-arg "LLAMINAR_SOURCE_TREE=$(git rev-parse HEAD^{tree})"
+            --build-arg "LLAMINAR_SOURCE_TREE=$(git rev-parse HEAD^{tree})" \
+            --build-arg "LLAMINAR_BUILD_JOBS=2"
       - name: Publish the tested ARM64 runtime
         shell: bash
         run: |
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
-          for tag in "sha-$GITHUB_SHA-arm64" develop-arm64; do
-            docker tag llaminar-arm64-runtime:develop "$repository:$tag"
+          for tag in "sha-$GITHUB_SHA-arm64" master-arm64; do
+            docker tag llaminar-arm64-runtime:master "$repository:$tag"
             docker push "$repository:$tag"
           done
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        if: ${{ !cancelled() && steps.build-arm64.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh save
+      - name: Save ARM64 compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
       - name: Retain ARM64 toolchain evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: develop-arm64-toolchain-${{ github.run_id }}-${{ github.run_attempt }}
+          name: master-arm64-toolchain-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/llaminar-toolchains/neon-toolchain.json
           retention-days: 30
 
   failed-job-logs:
-    needs: [develop-images, publish]
+    needs: [master-images, publish]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     permissions:
       actions: read

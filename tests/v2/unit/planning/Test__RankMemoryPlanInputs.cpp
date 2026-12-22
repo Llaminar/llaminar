@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <vector>
 #include <utility>
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 
@@ -475,6 +476,35 @@ TEST(RankMemoryPlanInputs, BackendAndDegreeSweepPreservesExactTPAndEveryOwner)
         }
 }
 
+/** @test The singleton native DeepSeek-V4 graph BOM never aliases a sharded or speculative owner. */
+TEST(RankMemoryPlanInputs, DeepSeekV4ResidentCUDARequiresCompleteOrdinarySingleton)
+{
+    const auto setModel = [](Fixture &f) {
+        f.model.architecture = "deepseek4";
+        f.model.deepseek_v4 = DeepSeekV4MemoryGeometry{.layers = 4, .csa_layers = 2};
+        f.plan.runtime.mtp.enabled = false;
+        f.plan.runtime.mtp.graph_capacity_draft_tokens = 0;
+    };
+    Fixture single(DeviceType::CUDA, 1);
+    setModel(single);
+    auto charge = buildRankMemoryPlanInputs(single.request());
+    ASSERT_EQ(charge.size(), 1u);
+    const auto &native = charge.front().captured_serving_graphs.resident_deepseek_cuda;
+    ASSERT_TRUE(native);
+    EXPECT_EQ(native->layers, 4u);
+    EXPECT_EQ(native->selected_layers, 2u);
+    single.plan.first_layer = 1;
+    EXPECT_FALSE(buildRankMemoryPlanInputs(single.request()).front().captured_serving_graphs.resident_deepseek_cuda);
+    single.plan.first_layer = 0;
+    single.plan.runtime.mtp.graph_capacity_draft_tokens = 2;
+    EXPECT_FALSE(buildRankMemoryPlanInputs(single.request()).front().captured_serving_graphs.resident_deepseek_cuda);
+    Fixture tp(DeviceType::CUDA, 2);
+    setModel(tp);
+    // A TP degree is not an admitted original source shard assignment. Fail
+    // before inventing a rank BOM or silently pricing it as a singleton.
+    EXPECT_THROW((void)buildRankMemoryPlanInputs(tp.request()), std::invalid_argument);
+}
+
 /** @test Disabled speculation still retains its declared per-request seed rows. */
 TEST(RankMemoryPlanInputs, SeedCapacityTracksRetainedRequestsAcrossBackendsAndTP)
 {
@@ -616,6 +646,29 @@ TEST(RankMemoryPlanInputs, ExplicitMemoryLimitsReachEveryCPUAndGPUOwner)
         EXPECT_EQ(fixture.inventory.cpu.free_memory_bytes, 96ull << 30);
         if (limit == 0)
             EXPECT_THROW((void)MemoryPlanner::plan(fixture.model, configs).admit(), PhysicalMemoryCapacityExhausted);
+    }
+}
+
+/**
+ * @test Only the rank's runtime admission prices GPU workspace with the exact
+ * kernel contract. A missing declaration fell back to the device-free legacy
+ * envelope and under-admitted large-K/N NativeQuantised split-K partials,
+ * failing the serial workspace family at load; candidate planning keeps the
+ * bound.
+ */
+TEST(RankMemoryPlanInputs, RuntimeAdmissionDeclaresExactLocalGPUWorkspacePolicy)
+{
+    for (const auto backend : {DeviceType::CPU, DeviceType::CUDA, DeviceType::ROCm})
+    for (const bool runtime : {false, true})
+    {
+        SCOPED_TRACE(::testing::Message() << static_cast<int>(backend) << ' ' << runtime);
+        Fixture fixture(backend, 2);
+        auto request = fixture.request();
+        request.local_runtime_device_policy = runtime;
+        const auto configs = buildRankMemoryPlanInputs(request);
+        ASSERT_FALSE(configs.empty());
+        for (const auto &cfg : configs)
+            EXPECT_EQ(cfg.runtime_device_policy_available, runtime && cfg.device.is_gpu());
     }
 }
 
@@ -980,10 +1033,12 @@ TEST(RankMemoryPlanInputs, CapturedPipelineChannelsFollowDomainsNotDeviceOrdinal
             const auto &cfg = configs[i];
             EXPECT_FALSE(cfg.local_pipeline_backend);
             if (!leader) EXPECT_TRUE(cfg.captured_pipeline_boundaries.empty());
-            else EXPECT_EQ(cfg.captured_pipeline_boundaries, std::vector{source
-                ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain});
+            else EXPECT_EQ(cfg.captured_pipeline_boundaries, (std::vector{CapturedPipelineBoundary{
+                source ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain,
+                source ? second : first}}));
             EXPECT_EQ(cfg.pipeline_native_activation_fanout, !source && width > 1);
-            EXPECT_EQ(cfg.associated_host_memory.has_value(), (source && leader) || (!source && width > 1));
+            const bool owns_channel_host = leader && cfg.device.is_cuda();
+            EXPECT_EQ(cfg.associated_host_memory.has_value(), owns_channel_host || (!source && width > 1));
         }
         // Remove only the new typed bank contribution to authenticate its exact
         // incremental physical quote. Channel/payload/graph geometry stays fixed.
@@ -1251,7 +1306,7 @@ TEST(RankMemoryPlanInputs, AdmittedAttentionDefaultsKeepMixedParticipantsAndCold
         EXPECT_EQ(copied.arithmetic, input.attention_arithmetic);
         EXPECT_EQ(copied.schedule, input.attention_phase_schedule);
         EXPECT_EQ(copied.arithmetic,
-                  input.device.is_rocm() ? A::TileFP16WithFP32Totals : A::FixedFP32);
+                  (input.device.is_rocm() || input.device.is_cuda()) ? A::TileFP16WithFP32Totals : A::FixedFP32);
     }
     auto duplicate = inputs;
     duplicate.push_back(inputs.back());

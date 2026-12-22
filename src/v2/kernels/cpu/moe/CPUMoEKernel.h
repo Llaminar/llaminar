@@ -43,6 +43,13 @@ namespace llaminar2
         CPUMoEKernel() = default;
         ~CPUMoEKernel() override = default;
 
+        /** @copydoc IMoEKernel::setRouterScoringPolicy */
+        void setRouterScoringPolicy(const MoERouterScoringPolicy &policy) override { router_scoring_ = policy; }
+        /** @copydoc IMoEKernel::setExpertSwiGLUActivationPolicy */
+        void setExpertSwiGLUActivationPolicy(ExpertSwiGLUActivationPolicy policy) override { swiglu_limit_ = policy.operandLimit(); }
+        /** @copydoc IMoEKernel::clampSwiGLUOperands */
+        bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit) override;
+
         // =================================================================
         // IMoEKernel interface
         // =================================================================
@@ -179,6 +186,11 @@ namespace llaminar2
             float *shared_output,
             int seq_len, int d_model) override;
 
+        void sharedExpertGateAddFromTensors(
+            ITensor *input, ITensor *gate_inp, ITensor *shared_output,
+            ITensor *routed_residual, ITensor *combined_output,
+            int seq_len, int d_model) override;
+
         void swiGLU(float *gate, const float *up, int count) override;
 
         /**
@@ -219,6 +231,19 @@ namespace llaminar2
          * @return true after publishing byte-identical canonical Q8_1 blocks.
          */
         bool publishTransportedRouterQ8Hidden(
+            const float *source,
+            int rows,
+            int d_model);
+
+        /**
+         * @brief Publish canonical Q8_1 rows unpacked from an ExactQ8 host-boundary wire row.
+         *
+         * Mirrors @ref publishTransportedRouterQ8Hidden for transported single-row packets
+         * whose hidden payload was quantized on the GPU into ExactQ8 wire layout
+         * (`[int8_t qs[d_model] | float scales[d_model/32]]`), ensuring single-row CPU
+         * prefill/MTP packets unpack the ExactQ8 bytes instead of re-quantizing them as FP32.
+         */
+        bool publishTransportedExactQ8RouterHidden(
             const float *source,
             int rows,
             int d_model);
@@ -320,6 +345,43 @@ namespace llaminar2
                 std::make_shared<AlignedVector<Q8_1Block>>(std::move(storage)));
         }
 
+        /**
+         * @brief Quantize contiguous or indexed rows into an exact Q8_1 target.
+         *
+         * @param source Contiguous FP32 source-row base.
+         * @param source_rows Number of addressable source rows.
+         * @param d_model Logical values per source row.
+         * @param source_row_indices Optional output-to-source row map; null is identity.
+         * @param output_rows Number of Q8_1 rows to write.
+         * @param destination Destination block base.
+         * @param destination_blocks Available destination block count.
+         * @return True when the complete validated publication was written.
+         */
+        bool quantizeRouterQ8Rows(
+            const float *source,
+            int source_rows,
+            int d_model,
+            const int *source_row_indices,
+            int output_rows,
+            Q8_1Block *destination,
+            size_t destination_blocks);
+
+        /**
+         * @brief Unpack pre-quantized ExactQ8 wire rows (`[int8_t qs[d_model] | float scales[d_model/32]]`
+         *        at row stride `d_model` floats) directly into exact `Q8_1Block` rows.
+         *
+         * Preserves 0-ULP placement invariance with GPU-quantized Q8_1 blocks while eliminating
+         * host FP32 quantization and cutting GPU-to-CPU PCIe dispatch traffic by 3.56x.
+         */
+        bool unpackExactQ8WireToQ81Rows(
+            const float *source,
+            int source_rows,
+            int d_model,
+            const int *source_row_indices,
+            int output_rows,
+            Q8_1Block *destination,
+            size_t destination_blocks);
+
 
         // =================================================================
         // ITensorKernel interface
@@ -336,6 +398,8 @@ namespace llaminar2
         }
 
     private:
+        MoERouterScoringPolicy router_scoring_; ///< Installed router scoring (Softmax by default).
+        float swiglu_limit_ = 0.0f; ///< SwiGLU clamp (0 = unclamped).
         /**
          * @brief Route prepared FP32, FP16 or BF16 gates without a weight cache.
          * @param hidden Original FP32 rows retained as the expert-Q8 publication source.
@@ -365,27 +429,6 @@ namespace llaminar2
             const float *source,
             int rows,
             int d_model);
-
-        /**
-         * @brief Quantize contiguous or indexed rows into an exact Q8_1 target.
-         *
-         * @param source Contiguous FP32 source-row base.
-         * @param source_rows Number of addressable source rows.
-         * @param d_model Logical values per source row.
-         * @param source_row_indices Optional output-to-source row map; null is identity.
-         * @param output_rows Number of Q8_1 rows to write.
-         * @param destination Destination block base.
-         * @param destination_blocks Available destination block count.
-         * @return True when the complete validated publication was written.
-         */
-        bool quantizeRouterQ8Rows(
-            const float *source,
-            int source_rows,
-            int d_model,
-            const int *source_row_indices,
-            int output_rows,
-            Q8_1Block *destination,
-            size_t destination_blocks);
 
         std::shared_ptr<AlignedVector<Q8_1Block>> router_q8_hidden_; ///< Actual declared backing; publication metadata remains graph-local.
         const float *router_q8_hidden_source_ = nullptr; ///< FP32 producer identity.

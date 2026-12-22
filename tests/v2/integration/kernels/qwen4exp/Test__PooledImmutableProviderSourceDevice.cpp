@@ -74,10 +74,10 @@ namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=n::p;
 #include "PooledImmutableProviderReplay.inc"
 /** @brief Actual native source-only/positive-owner successful cycle and request reset, serially on one explicit participant. */
-void providerReplay(DeviceId device){
+void providerReplay(DeviceId device, unsigned slots){
     if(!hasCPUBackend())initCPUBackend(-1);
     std::vector<ProviderReplaySpec> specs;
-    for(auto slots:{0u,4u})for(auto maximum:{32u,513u})specs.push_back({std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,maximum<=512?n::OriginalIdWidth::UInt32:n::OriginalIdWidth::UInt64});
+    for(auto maximum:{32u,513u})specs.push_back({std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,maximum<=512?n::OriginalIdWidth::UInt32:n::OriginalIdWidth::UInt64});
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){const auto maximum=replay.maximum;
         replay.admit(1);replay.replay(std::array<std::uint64_t,2>{101,102});replay.fullSourceCapacity();replay.replay(std::array<std::uint64_t,2>{101,102});
@@ -87,10 +87,10 @@ void providerReplay(DeviceId device){
     });programs.retire();
 }
 /** @brief Use the same original retained graph for real provider failure and GPU-owned exact I/O abort. */
-void providerFailureReplay(DeviceId device){
+void providerFailureReplay(DeviceId device, unsigned slots){
     if(!hasCPUBackend())initCPUBackend(-1);
     std::vector<ProviderReplaySpec> specs;std::vector<bool> aborts;
-    for(auto slots:{0u,4u})for(const bool abort:{false,true}){specs.push_back({std::make_shared<ProviderFile>(),513,slots,slots?2u:0u,n::OriginalIdWidth::UInt64});aborts.push_back(abort);}
+    for(const bool abort:{false,true}){specs.push_back({std::make_shared<ProviderFile>(),513,slots,slots?2u:0u,n::OriginalIdWidth::UInt64});aborts.push_back(abort);}
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){const bool abortBeforePublication=aborts[i];
         replay.admit(1);replay.replay(std::array<std::uint64_t,2>{101,102});replay.close();
@@ -101,6 +101,7 @@ void providerFailureReplay(DeviceId device){
 #include "PooledCrossVendorReadReplay.inc"
 #include "PooledExactIdentityBoundaryReplay.inc"
 #include "PooledCrossVendorMultiOwnerReplay.inc"
+#include <chrono>
 
 /** @brief Cross the canonical original-native inventory through the new actual pooled source consumer on one backend. */
 void providerAllFormatsReplay(DeviceId device, bool productionPLE, unsigned slots, PooledFormatReplayGroup group){
@@ -173,39 +174,55 @@ void productionPLELookupReplay(DeviceId device){
             PhysicalMemoryMaterializationKind::NewAllocation));
     });programs.retire();
 }
+/** @brief Disjoint ACK cancellation frontier cases so each process admits one spec (<= 4 GiB host graph budget). */
+enum class ProviderACKReadyCase : unsigned { C0Cancel = 0, PositiveCancel = 1, OriginalUncheckedControl = 2 };
 /** @brief Replay full/partial/empty and request reset through one actual ACK/fill/cancellation frontier twenty times. */
-void pooledACKReadyCancellation(DeviceId device){
-    if(!hasCPUBackend())initCPUBackend(-1);std::vector<ProviderReplaySpec> specs;
-    for(auto slots:{0u,2u})specs.push_back({std::make_shared<ProviderFile>(),64,slots,0,n::OriginalIdWidth::UInt64,false,OwnerAdmission::Original,ACKInterleaving::Cancel900BeforeReady});
-    specs.push_back({std::make_shared<ProviderFile>(),64,2,0,n::OriginalIdWidth::UInt64,false,OwnerAdmission::Original,ACKInterleaving::OriginalUnchecked900});
+void pooledACKReadyCancellation(DeviceId device, ProviderACKReadyCase mode){
+    if(!hasCPUBackend())initCPUBackend(-1);
+    const unsigned slots=(mode==ProviderACKReadyCase::C0Cancel)?0u:2u;
+    const auto interleaving=(mode==ProviderACKReadyCase::OriginalUncheckedControl)
+        ?ACKInterleaving::OriginalUnchecked900
+        :ACKInterleaving::Cancel900BeforeReady;
+    std::vector<ProviderReplaySpec> specs{
+        {std::make_shared<ProviderFile>(),64,slots,0,n::OriginalIdWidth::UInt64,false,OwnerAdmission::Original,interleaving}
+    };
     ProviderReplayPrograms programs(specs);programs.prepare(device);
-    for(std::size_t i=0;i<2;++i)programs.run(i,[&](ProviderReplay& replay){
-        auto* retained=replay.graph;const auto identity=replay.identity;std::uint64_t epoch=0;
-        for(unsigned iteration=0;iteration<20;++iteration){
-            const std::vector<std::uint64_t> warm(64,7);
-            replay.admit(++epoch);replay.replay(warm);replay.replay({});replay.close();
-            const auto count=iteration%3==0?64u:iteration%3==1?17u:1u;
-            std::vector<std::uint64_t> cancelled(count,7);cancelled.back()=900;
-            replay.admit(++epoch);replay.cancelledACK(cancelled);replay.close();
-            replay.admit(++epoch);replay.replay(warm);replay.replay({});replay.close();
-            EXPECT_EQ(replay.graph,retained);EXPECT_EQ(replay.boundary->captureIdentity(),identity);
-        }
-    });programs.run(2,[&](ProviderReplay& original){
-        const std::vector<std::uint64_t> warm(64,7);original.admit(1);original.replay(warm);original.close();
-        std::vector<std::uint64_t> cancelled(17,7);cancelled.back()=900;
-        original.admit(2);original.cancelledACK(cancelled);original.close();
-        std::cout<<"POOLED_ACK_ORIGINAL_UNCHECKED_CONTROL expected_ready900=1 expected_promotions=1 expected_consumed_witness=1\n";
-    });programs.retire();
+    if(mode==ProviderACKReadyCase::OriginalUncheckedControl){
+        programs.run(0,[&](ProviderReplay& original){
+            const std::vector<std::uint64_t> warm(64,7);original.admit(1);original.replay(warm);original.close();
+            std::vector<std::uint64_t> cancelled(17,7);cancelled.back()=900;
+            original.admit(2);original.cancelledACK(cancelled);original.close();
+            std::cout<<"POOLED_ACK_ORIGINAL_UNCHECKED_CONTROL expected_ready900=1 expected_promotions=1 expected_consumed_witness=1\n";
+        });
+    }else{
+        programs.run(0,[&](ProviderReplay& replay){
+            auto* retained=replay.graph;const auto identity=replay.identity;std::uint64_t epoch=0;
+            for(unsigned iteration=0;iteration<20;++iteration){
+                const std::vector<std::uint64_t> warm(64,7);
+                replay.admit(++epoch);replay.replay(warm);replay.replay({});replay.close();
+                const auto count=iteration%3==0?64u:iteration%3==1?17u:1u;
+                std::vector<std::uint64_t> cancelled(count,7);cancelled.back()=900;
+                replay.admit(++epoch);replay.cancelledACK(cancelled);replay.close();
+                replay.admit(++epoch);replay.replay(warm);replay.replay({});replay.close();
+                EXPECT_EQ(replay.graph,retained);EXPECT_EQ(replay.boundary->captureIdentity(),identity);
+            }
+        });
+    }
+    programs.retire();
 }
 /**
  * @brief Replay original cold declarations, exact arena materialization and strict post-capture root seals.
  * @param device Explicit CUDA or ROCm participant; no backend substitution is admitted.
+ * @param slots Admitted owner cache slot capacity (0 or 4).
+ * @param highEnvelope False runs {16, 64}; true runs {256, 1024}, bounding each process to <= 2 specs (<= 8 GiB).
  * @note C0 and positive cache ownership share the real RAM/SSD provider. Full,
  * partial, empty and repeated request resets reuse the same retained graph.
  */
-void productionColdArenaSealReplay(DeviceId device, unsigned slots){
+void productionColdArenaSealReplay(DeviceId device, unsigned slots, bool highEnvelope){
     if(!hasCPUBackend())initCPUBackend(-1);std::vector<ProviderReplaySpec> specs;
-    for(auto maximum:{16u,64u,256u,1024u})specs.push_back({std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::Original,ACKInterleaving::None,ActivationPreparation::ColdGraph});
+    const std::array<unsigned, 2> maxima = highEnvelope ? std::array<unsigned, 2>{256u, 1024u}
+                                                        : std::array<unsigned, 2>{16u, 64u};
+    for(auto maximum:maxima)specs.push_back({std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::Original,ACKInterleaving::None,ActivationPreparation::ColdGraph});
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){const auto maximum=replay.maximum;
         std::vector<std::uint64_t> large(maximum,ProviderFile::High),small(16,700);
@@ -259,24 +276,53 @@ INSTANTIATE_TEST_SUITE_P(CapacityAndFormats, ProviderFormatReplay,
         return std::string(slots == 0u ? "C0Group" : "PositiveGroup") + std::to_string(group);
     });
 
-/** @brief Cold arena sealing retains all row envelopes for one original cache capacity. */
-class ProviderColdArenaSeal : public ::testing::TestWithParam<unsigned> {};
-INSTANTIATE_TEST_SUITE_P(Capacity, ProviderColdArenaSeal, ::testing::Values(0u, 4u));
+/** @brief One original cache capacity (C0 or positive) per process (<= 2 specs, <= 6 GiB). */
+class ProviderCapacityReplay : public ::testing::TestWithParam<unsigned> {};
+INSTANTIATE_TEST_SUITE_P(Capacity, ProviderCapacityReplay, ::testing::Values(0u, 4u),
+    [](const ::testing::TestParamInfo<ProviderCapacityReplay::ParamType>& info) {
+        return info.param == 0u ? "C0" : "Positive";
+    });
+
+/** @brief Disjoint ACK cancellation frontier cases (1 spec, <= 4 GiB per process). */
+class ProviderACKReadyCancellation : public ::testing::TestWithParam<ProviderACKReadyCase> {};
+INSTANTIATE_TEST_SUITE_P(ACKCase, ProviderACKReadyCancellation,
+    ::testing::Values(ProviderACKReadyCase::C0Cancel,
+                      ProviderACKReadyCase::PositiveCancel,
+                      ProviderACKReadyCase::OriginalUncheckedControl),
+    [](const ::testing::TestParamInfo<ProviderACKReadyCancellation::ParamType>& info) {
+        switch (info.param) {
+            case ProviderACKReadyCase::C0Cancel: return std::string("C0Cancel");
+            case ProviderACKReadyCase::PositiveCancel: return std::string("PositiveCancel");
+            case ProviderACKReadyCase::OriginalUncheckedControl: return std::string("OriginalUncheckedControl");
+        }
+        return std::string("Unknown");
+    });
+
+/** @brief Cold arena sealing retains each row envelope pair (<= 2 specs, <= 8 GiB) for one cache capacity. */
+class ProviderColdArenaSeal : public ::testing::TestWithParam<std::tuple<unsigned, bool>> {};
+INSTANTIATE_TEST_SUITE_P(Capacity, ProviderColdArenaSeal,
+    ::testing::Combine(::testing::Values(0u, 4u), ::testing::Values(false, true)),
+    [](const ::testing::TestParamInfo<ProviderColdArenaSeal::ParamType>& info) {
+        const auto slots = std::get<0>(info.param);
+        const auto highEnvelope = std::get<1>(info.param);
+        return std::string(slots == 0u ? "C0" : "Positive") + (highEnvelope ? "High" : "Low");
+    });
 #ifdef HAVE_CUDA
 TEST_P(ProviderFormatReplay, CUDACapturedRealProviderAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::cuda(0), false, slots, PooledFormatReplayGroup(group));
 }
-TEST(PooledImmutableProviderSourceDevice,CUDACapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::cuda(0));}
-TEST(PooledImmutableProviderSourceDevice,CUDACapturedRealProviderResetReplay){providerReplay(DeviceId::cuda(0));}
+TEST_P(ProviderCapacityReplay, CUDACapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::cuda(0), GetParam());}
+TEST_P(ProviderCapacityReplay, CUDACapturedRealProviderResetReplay){providerReplay(DeviceId::cuda(0), GetParam());}
 TEST(PooledImmutableProviderSourceDevice,CUDAProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::cuda(0));}
 TEST_P(ProviderFormatReplay, CUDAProductionPLEAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::cuda(0), true, slots, PooledFormatReplayGroup(group));
 }
-TEST(PooledImmutableProviderSourceDevice,CUDAACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::cuda(0));}
+TEST_P(ProviderACKReadyCancellation, CUDAACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::cuda(0), GetParam());}
 TEST_P(ProviderColdArenaSeal, CUDAProductionColdArenaSealReplay) {
-    productionColdArenaSealReplay(DeviceId::cuda(0), GetParam());
+    const auto [slots, highEnvelope] = GetParam();
+    productionColdArenaSealReplay(DeviceId::cuda(0), slots, highEnvelope);
 }
 TEST(PooledImmutableProviderSourceDevice,CUDAProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::cuda(0));}
 #endif
@@ -285,16 +331,17 @@ TEST_P(ProviderFormatReplay, ROCmCapturedRealProviderAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::rocm(0), false, slots, PooledFormatReplayGroup(group));
 }
-TEST(PooledImmutableProviderSourceDevice,ROCmCapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::rocm(0));}
-TEST(PooledImmutableProviderSourceDevice,ROCmCapturedRealProviderResetReplay){providerReplay(DeviceId::rocm(0));}
+TEST_P(ProviderCapacityReplay, ROCmCapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::rocm(0), GetParam());}
+TEST_P(ProviderCapacityReplay, ROCmCapturedRealProviderResetReplay){providerReplay(DeviceId::rocm(0), GetParam());}
 TEST(PooledImmutableProviderSourceDevice,ROCmProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::rocm(0));}
 TEST_P(ProviderFormatReplay, ROCmProductionPLEAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::rocm(0), true, slots, PooledFormatReplayGroup(group));
 }
-TEST(PooledImmutableProviderSourceDevice,ROCmACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::rocm(0));}
+TEST_P(ProviderACKReadyCancellation, ROCmACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::rocm(0), GetParam());}
 TEST_P(ProviderColdArenaSeal, ROCmProductionColdArenaSealReplay) {
-    productionColdArenaSealReplay(DeviceId::rocm(0), GetParam());
+    const auto [slots, highEnvelope] = GetParam();
+    productionColdArenaSealReplay(DeviceId::rocm(0), slots, highEnvelope);
 }
 TEST(PooledImmutableProviderSourceDevice,ROCmProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::rocm(0));}
 #endif
@@ -309,10 +356,28 @@ TEST(PooledImmutableProviderSourceDevice,NoPeerCapturedROCmConsumerROCmStorageC0
 TEST(PooledImmutableProviderSourceDevice,NoPeerCapturedROCmConsumerROCmStoragePositiveReadAllFormats){crossVendorReadFormats(DeviceId::rocm(0),DeviceId::rocm(1),3);}
 #endif
 #if defined(HAVE_CUDA) && defined(HAVE_ROCM)
+/** @brief Each process admits one 4-slot cross-vendor cold-prefill lifecycle case. */
+class CrossVendorColdPrefillReplay : public ::testing::TestWithParam<CrossVendorColdPrefillCase> {};
 /** @test Actual cold reset words, response admission, repeated captured reset and sticky failure across opposite-vendor source owners. */
-TEST(PooledImmutableProviderSourceDevice,CrossVendorCUDAConsumerROCmStorageColdPrefillFirstError){crossVendorColdPrefillLifecycle(DeviceId::cuda(0),DeviceId::rocm(0));}
+TEST_P(CrossVendorColdPrefillReplay, CUDAConsumerROCmStorage) {
+    crossVendorColdPrefillLifecycle(DeviceId::cuda(0), DeviceId::rocm(0), GetParam());
+}
 /** @test Symmetric actual ROCm source/CUDA owner first-error lifecycle. */
-TEST(PooledImmutableProviderSourceDevice,CrossVendorROCmConsumerCUDAStorageColdPrefillFirstError){crossVendorColdPrefillLifecycle(DeviceId::rocm(0),DeviceId::cuda(0));}
+TEST_P(CrossVendorColdPrefillReplay, ROCmConsumerCUDAStorage) {
+    crossVendorColdPrefillLifecycle(DeviceId::rocm(0), DeviceId::cuda(0), GetParam());
+}
+INSTANTIATE_TEST_SUITE_P(ColdPrefillCase, CrossVendorColdPrefillReplay,
+    ::testing::Values(CrossVendorColdPrefillCase::C0Lifecycle,
+                      CrossVendorColdPrefillCase::PositiveLifecycle,
+                      CrossVendorColdPrefillCase::PreLookupException),
+    [](const ::testing::TestParamInfo<CrossVendorColdPrefillReplay::ParamType>& info) {
+        switch (info.param) {
+            case CrossVendorColdPrefillCase::C0Lifecycle: return std::string("C0");
+            case CrossVendorColdPrefillCase::PositiveLifecycle: return std::string("Positive");
+            case CrossVendorColdPrefillCase::PreLookupException: return std::string("PreLookupException");
+        }
+        return std::string("Unknown");
+    });
 /** @brief Each process admits and retires the original graph population for its format group. */
 class CrossVendorCapturedReadFormats : public ::testing::TestWithParam<unsigned> {};
 

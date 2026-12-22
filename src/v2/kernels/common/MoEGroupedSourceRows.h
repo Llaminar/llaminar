@@ -49,6 +49,13 @@ namespace llaminar2
             return bind(indices, rows, top_k);
         }
 
+        /** @brief Bind original shared rows directly, without a synthetic routing map. */
+        [[nodiscard]] static MoEGroupedSourceRows contiguous(int rows)
+        {
+            if (rows <= 0) throw std::invalid_argument("Shared experts require positive contiguous rows");
+            return MoEGroupedSourceRows(nullptr, rows, 1);
+        }
+
         /**
          * @brief Decode one published map entry without dereferencing its owner.
          * @return The source token or -1 for an invalid publication; never clamps.
@@ -59,6 +66,9 @@ namespace llaminar2
             const int row = index / divisor_;
             return row < rows_ ? row : -1;
         }
+
+        /** @return Whether rows resolve through a published grouping map (not contiguous). */
+        [[nodiscard]] LLAMINAR_MOE_SOURCE_HD constexpr bool mapped() const noexcept { return indices_ != nullptr; }
 
         /** @return Original token-row capacity retained in capture identity. */
         [[nodiscard]] LLAMINAR_MOE_SOURCE_HD constexpr int capacity() const noexcept { return rows_; }
@@ -74,6 +84,27 @@ namespace llaminar2
          * Inactive routes must exit at their existing count/membership predicate.
          */
         [[nodiscard]] __device__ __forceinline__ int sourceRow(int grouped_slot) const
+        {
+            const int row = decode(indices_ ? indices_[grouped_slot] : grouped_slot);
+            if (row < 0)
+            {
+#if defined(__CUDA_ARCH__)
+                __trap();
+#else
+                __builtin_trap();
+#endif
+            }
+            return row;
+        }
+
+        /**
+         * @brief Resolve a live grouped route of a launch whose host entry admitted mapped() rows only.
+         *
+         * Routed-only kernels use this form: it omits the contiguous-row select,
+         * which kernels at the 64-register bound (paired gate/up on SM120)
+         * cannot afford without spilling.
+         */
+        [[nodiscard]] __device__ __forceinline__ int mappedSourceRow(int grouped_slot) const
         {
             const int row = decode(indices_[grouped_slot]);
             if (row < 0)

@@ -14,6 +14,7 @@
 #include "backends/CPUExecutionGeometry.h"
 #include "execution/config/RuntimeConfig.h"
 #include "planning/ModelMemoryProfile.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "kernels/attention/AttentionExecutionPolicy.h"
 #include "kernels/common/QuantizedActivationOperandPrecision.h"
@@ -28,6 +29,7 @@ namespace llaminar2
 {
 class MoEExpertProjectionOwnership;
 class PlanningTensorIndex;
+namespace deepseek4 { class DSparkCPUWorkspacePlan; }
 /** @brief Every environment-selected arithmetic/attention input consumed by canonical workspace quoting. */
 struct WorkspacePlanningPolicy {
     GDNProjectionArithmetic gdn_projection_arithmetic;
@@ -87,6 +89,10 @@ struct WorkspaceMemoryGeometry
      */
     std::optional<gdn_live_state_workspace::Geometry> gdn_live_state_handoff;
     bool apportioned_routed_experts = false; ///< Experts are whole-owner slices, not TP slices.
+    /// Stationary TensorSharded CUDA QFN lowers every routed/GDN/QSA layer into persistent megakernels.
+    bool cuda_qfn_persistent_megakernels = false;
+    /// TensorSharded ROCm QFN lowers every routed/GDN/QSA layer into persistent megakernels.
+    bool rocm_qfn_persistent_megakernels = false;
     /**
      * @brief Whether backend dispatch may be queried on this local device.
      *
@@ -140,6 +146,11 @@ struct WorkspaceMemoryGeometry
      * ordinary graph geometry when no explicit compact capacity is supplied.
      */
     std::optional<int> compact_routed_expert_token_rows;
+    deepseek4::CountedRoutedArithmetic deepseek_v4_resolved_routed_prefill_arithmetic =
+        deepseek4::CountedRoutedArithmetic::ExactQ8;
+    int deepseek_v4_grouped_routed_intermediate = 0; ///< Admitted original local routed interval width, not shared F.
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
     TensorType attention_kv_format = TensorType::FP32; ///< Actual native attention operands.
     attention::AttentionVisibilityPolicy attention_visibility =
         attention::AttentionVisibilityPolicy::General; ///< Model schema's immutable visibility.
@@ -156,6 +167,8 @@ struct WorkspaceMemoryGeometry
      * Standalone callers retain the historical complete-model scope explicitly. */
     WeightComponentScope weight_components = WeightComponentScope::EmbeddingAndTerminal;
 
+    /** Original paired CPU declaration; absent for every ordinary or independently sharded family. */
+    std::shared_ptr<const deepseek4::DSparkCPUWorkspacePlan> dspark_cpu_workspace;
     WorkspacePlanningPolicy planning_policy = WorkspacePlanningPolicy::current();
     bool operator==(const WorkspaceMemoryGeometry &) const = default;
 };
@@ -172,6 +185,14 @@ public:
      * @throws std::invalid_argument For an invalid global component scope.
      */
     [[nodiscard]] static bool ownsProjectionSource(const TensorSizeInfo &tensor,
+        const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
+
+    /** @return Whether this admitted graph uses generic CUDA quantized projection scratch for this source. */
+    [[nodiscard]] static bool ownsGenericCUDAQuantizedProjectionSource(const TensorSizeInfo &tensor,
+        const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
+
+    /** @return The named generic CUDA quantized projection component, before other family owners. */
+    [[nodiscard]] static size_t genericCUDAQuantizedProjectionBytes(
         const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
 
     /**

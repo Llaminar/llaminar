@@ -10,6 +10,7 @@
 
 #pragma once
 #include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "loaders/SharedPredictorGGUFSource.h"
 #include <string>
 #include <vector>
@@ -110,6 +111,8 @@ namespace llaminar2
 
         /** Validated Flash Next metadata; absent for every other model family. */
         std::optional<Qwen4ExpMemoryGeometry> flash_next;
+        /** Validated DeepSeek-V4 metadata; absent for every other model family. */
+        std::optional<DeepSeekV4MemoryGeometry> deepseek_v4;
 
         /** @brief Number of routed experts addressable by each MoE router. */
         int expert_count = 0;
@@ -184,7 +187,8 @@ namespace llaminar2
          * @return Planning metadata with unchanged main count and typed predictor policy.
          */
         static ModelMemoryProfile fromGGUF(const GGUFModel &main, const GGUFModel &predictor,
-            SharedPredictorMaterialization materialization);
+            SharedPredictorMaterialization materialization,
+            bool predictor_repack_q4_0 = false);
 
         /**
          * @brief Project one sealed loader source set into graph-consumed native BOM inventory.

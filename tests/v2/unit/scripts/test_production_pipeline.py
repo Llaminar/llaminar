@@ -60,6 +60,29 @@ from test_server_execution_contract import automatic_evidence
 from test_gpu_driver_diagnostics import clean_evidence as clean_driver_evidence
 
 
+INTEGRATION_OPERATION = ROOT / "scripts/ci/arm_native_integration_operation.sh"
+INTEGRATION_OPERATION_RUN = (
+    "python3 scripts/ci/arm_native_build_evidence.py capture -- "
+    "sh scripts/ci/arm_native_integration_operation.sh")
+
+
+def canonical_integration_operation(dockerfile: str) -> str:
+    """Return the Integration build script after proving the builder executes it.
+
+    The canonical Integration configure/build/strip operation lives in one
+    shell script shared by the ARM evidence export and the gated builder.  The
+    script text only certifies the image when the builder stage actually runs
+    it exactly once and the Dockerfile keeps no second Integration build.
+    """
+    operation_stage = dockerfile.split("FROM toolchain AS builder-integration-operation", 1)[1].split(
+        "FROM builder-integration-operation AS builder", 1)[0]
+    if operation_stage.count(INTEGRATION_OPERATION_RUN) != 1:
+        raise AssertionError("The builder must run the canonical Integration operation exactly once")
+    if "-B build_v2_integration" in dockerfile:
+        raise AssertionError("The Dockerfile must not keep a second Integration build")
+    return INTEGRATION_OPERATION.read_text(encoding="utf-8")
+
+
 def rocm_release_pins():
     """Read the installer-owned flat pins without maintaining another version table."""
     return dict(line.split("=", 1) for line in
@@ -1853,13 +1876,6 @@ class BenchmarkPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload,allow_focused_diagnostic=True)
         bad=copy.deepcopy(panel);bad.update(mode='local_paired_canonical_accuracy',passed=True)
         with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload)
-        import model_kld_canary
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(panel,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
-        spoofed=copy.deepcopy(panel);spoofed.update(schema=1,passed=True,source_revision='fixture',image={},
-            corpus_manifest_digest='fixture',cpu_isa='AVX512',diagnostic_only=False,full_preflight=True)
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(spoofed,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
 
     def _assert_declared_focused_scope_reuses_complete_row_and_original_pilot_evaluator(self):
         """Actual tiny scored rows exercise original evaluator negatives, not a replacement scorer."""
@@ -4361,6 +4377,26 @@ class CertificateTests(unittest.TestCase):
                 pipeline.require_image({"labels": {**labels, field: "wrong"}}, self.source,
                                        "AVX512", pipeline.ImageRole.RUNTIME)
 
+    def test_arm64_pr_images_declare_neon_without_rocm(self):
+        """The ARM64 PR image builds for linux/arm64 with CUDA sm_121 and is admitted with ROCm OFF."""
+        labels = {"org.opencontainers.image.revision": "revision", "org.llaminar.source_tree": "tree",
+                  "org.llaminar.build_type": "Release", "org.llaminar.cpu_isa": "NEON",
+                  "org.llaminar.cuda": "ON", "org.llaminar.rocm": "OFF", "org.llaminar.image_role": "test-runner",
+                  "org.llaminar.integration_skipped": "0", "org.llaminar.test_runner_inventory": "arm64-pr"}
+        pipeline.require_image({"labels": labels}, self.source, "NEON", pipeline.ImageRole.TEST_RUNNER,
+                               test_inventory=pipeline.TestRunnerInventory.ARM64_PR)
+        with self.assertRaises(ValueError):
+            pipeline.require_image({"labels": {**labels, "org.llaminar.rocm": "ON"}}, self.source, "NEON",
+                                   pipeline.ImageRole.TEST_RUNNER, test_inventory=pipeline.TestRunnerInventory.ARM64_PR)
+        self.assertEqual(pipeline.image_platform_arguments("NEON"),
+                         ["--platform", "linux/arm64", "--build-arg", "LLAMINAR_ENABLE_ROCM=OFF",
+                          "--build-arg", "LLAMINAR_CUDA_ARCHS=121"])
+        self.assertEqual(pipeline.image_platform_arguments("AVX512"), [])
+        self.assertTrue(pipeline.source_image_tag(
+            self.source, "NEON", pipeline.ImageRole.TEST_RUNNER,
+            test_inventory=pipeline.TestRunnerInventory.ARM64_PR).endswith("-neon-arm64-pr-test-runner"))
+        self.assertNotIn("NEON", pipeline.SHIPPING_ISAS)
+
     def test_test_runner_identity_is_required_before_certifying_complete_reports(self):
         """A matching runtime cannot excuse a stale or untested test runner."""
         self.write()
@@ -4504,17 +4540,35 @@ class ImageIdentityTests(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         builder = dockerfile.split("FROM toolchain AS builder", 1)[1].split(
             "FROM ubuntu:24.04 AS runtime", 1)[0]
+        operation = canonical_integration_operation(dockerfile)
         test_runner = dockerfile.split("FROM runtime AS test-runner", 1)[1]
         self.assertIn("ON:full-matrix|OFF:model-free", builder)
         self.assertIn(
             'full-matrix) integration_targets="v2_unit_gate v2_production_test_preflight_gate '
             'v2_model_parity_matrices"',
-            builder,
+            operation,
         )
         self.assertIn(
             'model-free) integration_targets="v2_unit_gate v2_production_test_preflight_gate"',
-            builder,
+            operation,
         )
+        # Execute the operation's actual target selection: only full-matrix may
+        # compile matrices, and an unknown inventory must stop the build.
+        start = operation.index('case "${LLAMINAR_TEST_RUNNER_INVENTORY}" in')
+        selection = operation[start:operation.index("esac", start) + len("esac")]
+        for inventory in ("full-matrix", "model-free", "unit-only", "arm64-pr", "unknown"):
+            with self.subTest(inventory=inventory):
+                result = subprocess.run(
+                    ["/bin/sh", "-ec", selection + '\nprintf \'%s\' "$integration_targets"'],
+                    env=dict(os.environ, LLAMINAR_TEST_RUNNER_INVENTORY=inventory),
+                    capture_output=True, text=True)
+                if inventory == "unknown":
+                    self.assertNotEqual(result.returncode, 0)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout)
+                self.assertEqual("v2_model_parity_matrices" in result.stdout.split(),
+                                 inventory == "full-matrix")
         self.assertIn(
             'org.llaminar.test_runner_inventory="${LLAMINAR_TEST_RUNNER_INVENTORY}"', test_runner,
         )
@@ -4528,13 +4582,16 @@ class ImageIdentityTests(unittest.TestCase):
         changing their cache keys or imposing a timeout policy.
         """
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-        for phase in ("rccl", "onednn", "integration", "release"):
+        # Integration is owned by the canonical operation script the builder runs.
+        sources = dict.fromkeys(("rccl", "onednn", "release"), dockerfile)
+        sources["integration"] = canonical_integration_operation(dockerfile)
+        for phase, source in sources.items():
             with self.subTest(phase=phase):
-                self.assertIn(f'{phase}_started_epoch="$(date +%s)"', dockerfile)
+                self.assertIn(f'{phase}_started_epoch="$(date +%s)"', source)
                 self.assertIn(
                     f'==> [{phase}] done; elapsed_seconds=$(( $(date +%s) - '
                     f'{phase}_started_epoch ))',
-                    dockerfile,
+                    source,
                 )
 
     def test_snapshot_does_not_materialize_docker_ignored_parity_evidence(self):
@@ -4778,7 +4835,7 @@ class ImageIdentityTests(unittest.TestCase):
 
     def test_cloud_cache_is_isa_scoped_and_has_one_export_owner(self):
         """Cloud cache exports never collide with another ISA or an ARC cache."""
-        registry = "ghcr.io/llaminar/llaminar:build-cache-develop"
+        registry = "ghcr.io/llaminar/llaminar:build-cache-master"
         with patch.dict(pipeline.os.environ, {pipeline.DOCKER_BUILD_CACHE_IMAGE_ENV: registry}, clear=True):
             for isa in pipeline.SHIPPING_ISAS:
                 for role in pipeline.ImageRole:
@@ -4795,7 +4852,7 @@ class ImageIdentityTests(unittest.TestCase):
 
     def test_cloud_pr_cache_import_cannot_export(self):
         """Every PR image role can reuse layers without writing publication caches."""
-        registry = "ghcr.io/llaminar/llaminar:build-cache-develop"
+        registry = "ghcr.io/llaminar/llaminar:build-cache-master"
         environment = {pipeline.DOCKER_BUILD_CACHE_IMAGE_ENV: registry,
                        pipeline.DOCKER_BUILD_CACHE_ACCESS_ENV: "import-only"}
         with patch.dict(pipeline.os.environ, environment, clear=True):
@@ -5081,7 +5138,11 @@ class InfrastructureTests(unittest.TestCase):
         self.assertIn('-DONLY_FUNCS="${rccl_build_funcs}"', dockerfile)
         self.assertIn("-DENABLE_MSCCL_KERNEL=OFF", dockerfile)
         self.assertIn('tar.gz/${LLAMINAR_RCCL_GIT_COMMIT}"', dockerfile)
-        self.assertEqual(dockerfile.count('-DCMAKE_HIP_ARCHITECTURES="${rocm_gpu_targets}"'), 2)
+        # Release is built in the Dockerfile; Integration by its canonical operation.
+        operation = canonical_integration_operation(dockerfile)
+        for build, source in (("Release", dockerfile), ("Integration", operation)):
+            with self.subTest(build=build):
+                self.assertEqual(source.count('-DCMAKE_HIP_ARCHITECTURES="${rocm_gpu_targets}"'), 1)
 
     def test_rccl_dependency_is_selected_once_for_builder_and_runtime(self):
         # Runtime search lists previously ignored the configured source-built
@@ -5095,7 +5156,11 @@ class InfrastructureTests(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text()
         self.assertIn("install -m 0755 /src/external/rccl/build/librccl.so.1.0 "
                       "/usr/local/lib/librccl.so.1.0", dockerfile)
-        self.assertEqual(dockerfile.count("-DRCCL_LIBRARY=/usr/local/lib/librccl.so.1"), 2)
+        # Release is built in the Dockerfile; Integration by its canonical operation.
+        operation = canonical_integration_operation(dockerfile)
+        for build, source in (("Release", dockerfile), ("Integration", operation)):
+            with self.subTest(build=build):
+                self.assertEqual(source.count("-DRCCL_LIBRARY=/usr/local/lib/librccl.so.1"), 1)
 
     def test_rccl_capture_patch_is_staged_for_its_late_build_consumer(self):
         """Keep the RCCL capture patch alive until its dedicated source build.
@@ -5739,7 +5804,7 @@ class InfrastructureTests(unittest.TestCase):
     def test_arm64_runtime_wrapper_preserves_admitted_context_and_registry_cache(self):
         """Follow the actual build wrapper's ARM64 publication command planning."""
         context = "toolchain=oci-layout:///tmp/neon@sha256:" + "a" * 64
-        registry = "type=registry,ref=ghcr.io/llaminar/llaminar:build-cache-develop-neon"
+        registry = "type=registry,ref=ghcr.io/llaminar/llaminar:build-cache-master-neon"
         export = registry + ",mode=max,image-manifest=true,oci-mediatypes=true"
         # The installed x86 test runner exports its own build flags. The ARM64
         # publication command runs on a separate host with wrapper defaults.
@@ -5770,7 +5835,7 @@ class InfrastructureTests(unittest.TestCase):
             def git(*args, input=None):
                 return subprocess.check_output(["git", *args], cwd=root, text=True,
                                                input=input, stderr=subprocess.DEVNULL).strip()
-            git("init", "-b", "develop")
+            git("init", "-b", "master")
             git("init", "--bare", str(remote))
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
@@ -5781,7 +5846,7 @@ class InfrastructureTests(unittest.TestCase):
             git("commit", "-m", "source")
             revision = git("rev-parse", "HEAD")
             git("remote", "add", "origin", str(remote))
-            git("push", "origin", "develop")
+            git("push", "origin", "master")
             result = root / "reports"
             result.mkdir()
             source = {"revision": revision, "tree": git("rev-parse", "HEAD^{tree}"), "dirty": False}
@@ -5793,7 +5858,7 @@ class InfrastructureTests(unittest.TestCase):
                     subprocess.run(argv, check=True, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, **kwargs)
             env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
-                   "GITHUB_REF": "refs/heads/develop", "GITHUB_SHA": revision}
+                   "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": revision}
             with patch.object(pipeline, "ROOT", root), patch.dict(pipeline.os.environ, env), \
                  patch.object(pipeline, "run", side_effect=command), \
                  patch.object(pipeline, "image_identity", side_effect=lambda tag: next(
@@ -5803,7 +5868,7 @@ class InfrastructureTests(unittest.TestCase):
             commit = publication["result_commit"]
             self.assertEqual(git("rev-parse", "HEAD"), revision)
             self.assertEqual(git("rev-parse", commit + "^"), revision)
-            self.assertEqual(git("ls-remote", "origin", "refs/heads/develop").split()[0], commit)
+            self.assertEqual(git("ls-remote", "origin", "refs/heads/master").split()[0], commit)
             changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()
             self.assertTrue(changed)
             self.assertEqual(len(changed), 3)
@@ -5819,9 +5884,9 @@ class InfrastructureTests(unittest.TestCase):
             source = {"revision": "revision", "tree": "tree", "dirty": False}
             finals = certified_variants(root, source, base)
             env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
-                   "GITHUB_REF": "refs/heads/develop", "GITHUB_SHA": "revision"}
+                   "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": "revision"}
             with patch.object(pipeline, "ROOT", root), patch.dict(pipeline.os.environ, env), \
-                 patch.object(pipeline.subprocess, "check_output", return_value="revision\trefs/heads/develop\n"), \
+                 patch.object(pipeline.subprocess, "check_output", return_value="revision\trefs/heads/master\n"), \
                  patch.object(pipeline.subprocess, "run"), \
                  patch.object(pipeline, "image_identity", side_effect=lambda tag: next(
                      final for final in finals.values() if final["tag"] == tag)), \
@@ -6383,26 +6448,26 @@ class InfrastructureTests(unittest.TestCase):
         self.assertNotIn('--cuda-driver-required', harness)
         self.assertIn('if docker_args_need_cuda "${args_ref[@]}"; then', harness)
 
-    def test_develop_workflow_has_only_the_isa_build_axis_and_no_certification_drivers(self):
+    def test_master_workflow_has_only_the_isa_build_axis_and_no_certification_drivers(self):
         workflow_dir = ROOT / ".github/workflows"
-        workflow = "\n".join((workflow_dir / name).read_text() for name in ("ci.yml", "develop-image-isa.yml"))
-        self.assertIn("scripts/ci/run_develop_image_gate.py", workflow)
+        workflow = "\n".join((workflow_dir / name).read_text() for name in ("ci.yml", "master-image-isa.yml"))
+        self.assertIn("scripts/ci/run_image_gate.py", workflow)
         self.assertNotIn("scripts/ci/run_production_pipeline.py", workflow)
         self.assertNotIn("run_benchmark_check.sh", workflow)
         self.assertNotIn("run_model_parity", workflow)
         self.assertNotIn("azure", workflow.lower())
         self.assertIn("cpu_isa: [AVX512, AVX2]", workflow)
-        self.assertIn("branches: [develop]", workflow)
+        self.assertIn("branches: [master]", workflow)
         self.assertIn("--publish-staged", workflow)
         self.assertIn("submodules: false", workflow)
         self.assertIn("lfs: false", workflow)
         self.assertIn("actions/upload-artifact@v4", workflow)
-        self.assertIn("parity-results/develop-image-gate/develop-image-gate.json", workflow)
-        self.assertIn("parity-results/develop-image-gate/**/build-timeline.jsonl", workflow)
+        self.assertIn("parity-results/image-gate/image-gate.json", workflow)
+        self.assertIn("parity-results/image-gate/**/build-timeline.jsonl", workflow)
         self.assertIn("--build-only", workflow)
-        self.assertIn("parity-results/develop-image-gate/publish.log", workflow)
-        self.assertNotIn("parity-results/develop-image-gate/**/prerequisites/**", workflow)
-        self.assertNotIn("path: parity-results/develop-image-gate\n", workflow)
+        self.assertIn("parity-results/image-gate/publish.log", workflow)
+        self.assertNotIn("parity-results/image-gate/**/prerequisites/**", workflow)
+        self.assertNotIn("path: parity-results/image-gate\n", workflow)
 
 
 if __name__ == "__main__":

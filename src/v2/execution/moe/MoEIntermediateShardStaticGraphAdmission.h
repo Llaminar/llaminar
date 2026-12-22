@@ -10,6 +10,7 @@
 #pragma once
 #include "MoEExpertOwnerMap.h"
 #include "MoEExpertShardCohort.h"
+#include "RoutedProjectionWorkspaceOwnership.h"
 #include "collective/ILocalTPContext.h"
 #include "execution/config/RuntimeConfig.h"
 #include <algorithm>
@@ -50,6 +51,69 @@ inline bool hasMappedGPUCPUIntermediateShardTopology(const MoERoutedExpertPlacem
             return member.isGPU() && member.device_type == backend;
         }) &&
         std::all_of(cpu->participants.begin(), cpu->participants.end(), [](const auto &member) { return member.isCPU(); });
+}
+
+enum class GPUIntermediateShardGraphPath
+{
+    GenericEndpoint,
+    MappedEndpoint,
+    NativeShard,
+    NativeShardWithoutCompactEndpoint,
+};
+
+/** @return Generic projection ownership for the exact graph family, not the weight placement. */
+[[nodiscard]] constexpr RoutedProjectionWorkspaceOwnership routedProjectionWorkspaceOwnership(
+    GPUIntermediateShardGraphPath path)
+{
+    return path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint
+        ? RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard
+        : RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+}
+
+/** @brief Select the graph path and identify the original topology proven to own no compact endpoint. */
+[[nodiscard]] inline GPUIntermediateShardGraphPath selectGPUIntermediateShardGraphPath(
+    const MoERoutedExpertPlacementPlan *plan, DeviceId device, bool owns_native_shard,
+    bool deepseek_v4, bool retains_mtp)
+{
+    using Path = GPUIntermediateShardGraphPath;
+    if (!owns_native_shard) return Path::GenericEndpoint;
+    if (plan && hasMappedGPUCPUIntermediateShardTopology(*plan)) return Path::MappedEndpoint;
+    if (!plan || !deepseek_v4 || retains_mtp || !device.is_cuda() ||
+        plan->domains.size() != 1 || plan->routed_tiers.size() != 1)
+        return Path::NativeShard;
+    const auto &domain = plan->domains.front();
+    if (domain.name != plan->continuation_domain || plan->routed_tiers.front().domain != domain.name ||
+        plan->shared_expert_domain != domain.name || domain.scope != ExecutionDomainScope::RANK_LOCAL ||
+        domain.routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
+        domain.participants.size() < 2 || !std::all_of(domain.participants.begin(), domain.participants.end(),
+            [](const auto &member) { return member.device_type == DeviceType::CUDA; }))
+        return Path::NativeShard;
+    return Path::NativeShardWithoutCompactEndpoint;
+}
+
+/**
+ * @brief Recognize any CUDA TieredOverlay topology eligible for retained M1 HC/FFN.
+ *
+ * Covers both GPU+CPU TensorSharded overlays (e.g. 2xCUDA+2xCPU) and heterogeneous
+ * GPU+GPU Apportioned overlays with a CUDA continuation domain (e.g. 2xCUDA+4xROCm,
+ * 1xCUDA+N*ROCm) where Tier 0 publishes original route slots from its runtime table.
+ */
+inline bool hasCUDAMappedRetainedM1OverlayTopology(const MoERoutedExpertPlacementPlan &plan)
+{
+    if (hasMappedGPUCPUIntermediateShardTopology(plan))
+        return true;
+    if (!plan.usesExpertOverlayAuthority() || plan.routed_tiers.empty() ||
+        plan.shared_expert_domain != plan.continuation_domain ||
+        plan.routed_tiers.front().domain != plan.continuation_domain)
+        return false;
+    const auto gpu = std::find_if(plan.domains.begin(), plan.domains.end(),
+        [&](const auto &domain) { return domain.name == plan.continuation_domain; });
+    if (gpu == plan.domains.end() || gpu->participants.empty() ||
+        gpu->routed_compute_policy != RoutedExpertComputePolicy::Apportioned)
+        return false;
+    return std::all_of(gpu->participants.begin(), gpu->participants.end(), [](const auto &member) {
+        return member.isGPU() && member.device_type == DeviceType::CUDA;
+    });
 }
 
 /**

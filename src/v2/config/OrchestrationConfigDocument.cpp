@@ -63,6 +63,7 @@ namespace
     ENUM(RoutedExpertOwnerOrder, VALUE(Ordinal), VALUE(Random))
     ENUM(MoEHotExpertCacheConfig::Kind, VALUE(Percent), VALUE(Count), VALUE(Off))
     ENUM(MoERebalanceRuntimeMode, VALUE(Off), VALUE(Observe), VALUE(Dynamic))
+    ENUM(MoERoutedExpertStartupSeedingMode, VALUE(BalancedDomainUnion), VALUE(PooledWeightedMixture), VALUE(Disabled))
     ENUM(PrefixCacheStorageMode, VALUE(Device), VALUE(Ram), VALUE(Disk), VALUE(Tiered))
     ENUM(AdaptiveGPUCachePlacementMode, VALUE(ConsumerLocal), VALUE(DeclaredRankLocal))
     ENUM(ImmutableRowTableDistribution, VALUE(Replicated), VALUE(FixedHeadSharded))
@@ -72,12 +73,14 @@ namespace
     ENUM(PrefixCacheMoEPolicy, VALUE(Disabled), VALUE(PlacementFingerprint), VALUE(InvalidateOnRebalance))
     ENUM(MTPVerifyMode, VALUE(Greedy), VALUE(SpeculativeSampling))
     ENUM(MTPActivationPolicy, VALUE(Automatic), VALUE(Enabled), VALUE(Disabled))
+    ENUM(MTPDraftDietMode, VALUE(Full), VALUE(Auto), VALUE(Custom))
+    ENUM(MTPDraftHeadMode, VALUE(NativeFull), VALUE(UnrefinedQ4Shadow), VALUE(ShortlistQ4Shadow))
     ENUM(MTPDepthPolicyMode, VALUE(Fixed), VALUE(Observe), VALUE(Dynamic))
     ENUM(MTPDepthPolicyBackend, VALUE(Any), VALUE(CPU), VALUE(CUDA), VALUE(ROCm))
     ENUM(MTPDepthPolicyModelClass, VALUE(Any), VALUE(Dense), VALUE(MoE))
     ENUM(MTPVerifierPhysicalWidthPolicy, VALUE(BoundedLogicalBucket), VALUE(DynamicDeviceEnvelope), VALUE(ExactLogicalRows))
     ENUM(MTPDepthDefaultsProfile, VALUE(Portable), VALUE(CUDARTX3090), VALUE(ROCmMI50))
-    ENUM(MTPSidecarDensePolicy, VALUE(TensorParallel), VALUE(ReplicatedPerParticipant))
+    ENUM(MTPSidecarDensePolicy, VALUE(TensorParallel), VALUE(ReplicatedPerParticipant), VALUE(Automatic))
     ENUM(MTPTerminalHeadPolicy, VALUE(VocabularySharded), VALUE(MirroredFullVocabulary), VALUE(Automatic))
     ENUM(RoutedExpertPlacementTopology, VALUE(SingleDomain), VALUE(TieredOverlay))
     ENUM(RoutedExpertResidencyPolicy, VALUE(Disabled), VALUE(StaticById), VALUE(HistogramTieredCache), VALUE(ExplicitMasks), VALUE(RoutedTierRebalanced))
@@ -129,6 +132,9 @@ namespace
 #define MEMBERS(X) X(overlay_segment_rows) X(least_loaded_min_routed_rows) X(llep_alpha_numerator) \
     X(llep_alpha_denominator) X(llep_lambda_numerator) X(llep_lambda_denominator) X(llep_enable_balanced_skip)
     RECORD(RoutedExpertPrefillRuntimeConfig, assignment_window_tokens, MEMBERS)
+#undef MEMBERS
+#define MEMBERS(X) X(prior_path) X(export_prior_path) X(export_domain_name) X(export_domain_weight)
+    RECORD(MoERoutedExpertStartupSeedingConfig, mode, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(window_size) X(max_window_size) X(window_growth_factor) \
     X(migration_payoff_horizon_tokens) X(migration_transfer_slots) X(migration_execution_streams) \
@@ -183,6 +189,10 @@ namespace
     X(require_terminal_hidden_for_full_hit) X(depth_policy)
     RECORD(MTPRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
+#define MEMBERS(X) X(head_mode) X(repack_predictor_q4_0) X(predictor_top_k) \
+    X(shortlist_size) X(include_prompt_tokens)
+    RECORD(MTPDraftDietConfig, mode, MEMBERS)
+#undef MEMBERS
 #define MEMBERS(X) X(scope) X(backend) X(participants) X(world_ranks) X(owner_rank) \
     X(routed_compute_policy) X(routed_phase_policy) X(routed_decode_assignment_policy) \
     X(routed_prefill_assignment_policy) X(weights)
@@ -231,19 +241,18 @@ namespace
     X(cpu_global_tp_all_local) X(device_map) X(device_map_numa_explicit) X(domain_definitions) \
     X(pp_stage_definitions) X(tp_degree) X(tp_scope) X(tp_devices) X(tp_weights) X(tp_local_degree) \
     X(tp_global_degree) X(pp_degree) X(pp_split) X(cpu_layers) X(cpu_layers_first) X(default_backend) \
-    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) \
+    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) X(mmproj_path) \
     X(max_seq_len) X(prefill_max_bucket_size) X(use_mmap) X(prompt) X(prompt_was_explicitly_provided) X(n_predict) X(batch_size) \
-    X(n_threads) X(seed) X(parallel) \
-    X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
-    X(single_shot_chat) X(system_prompt) X(chat_template_override) X(benchmark_mode) \
+    X(n_threads) X(seed) X(parallel) X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
+    X(single_shot_chat) X(system_prompt) X(chat_template_override) X(image_paths) X(benchmark_mode) \
     X(benchmark_campaign_path) X(benchmark_campaign_was_provided) X(benchmark_json_output_path) X(benchmark_prompt_file_path) X(benchmark_prompt_file_was_provided) \
     X(serve_mode) X(serve_port) X(serve_host) X(use_fused_attention) X(fused_attention_backend) \
     X(mpi_procs) X(hostfile) X(mpi_dry_run) X(mpi_verbose) X(mpi_no_bootstrap) X(mpi_oversubscribe) \
     X(mpi_profile) X(verbose_level) X(list_devices) X(show_help) X(max_gpu_memory_mb) \
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
     X(routed_expert_owner_order) X(moe_hot_expert_cache) X(moe_routed_prefill) X(moe_rebalance) \
-    X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
-    X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
+    X(moe_startup_seeding) X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
+    X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
     X(cpu_compute_fraction) X(disable_gpu_tp) X(disable_cpu_tp) X(min_layers_per_domain)
     RECORD(OrchestrationConfig, planning_mode, MEMBERS)
 #undef MEMBERS
@@ -293,6 +302,17 @@ namespace
             if constexpr (std::same_as<T, std::optional<std::vector<int>>>)
                 if (path == "$.configuration.automatic_planning" && json.is_object() &&
                     !json.contains(name) && std::string_view(name) == "pipeline_stage_widths")
+                { value.reset(); return; }
+            // Older v13 documents have no authored startup-seeding override.
+            // Keep this additive optional field absent while rejecting other omissions.
+            if constexpr (std::same_as<T, std::optional<MoERoutedExpertStartupSeedingConfig>>)
+                if (path == "$.configuration" && json.is_object() &&
+                    !json.contains(name) && std::string_view(name) == "moe_startup_seeding")
+                { value.reset(); return; }
+            // Older v13 documents have no authored Track 77 draft-diet override.
+            if constexpr (std::same_as<T, std::optional<MTPDraftDietConfig>>)
+                if (path == "$.configuration" && json.is_object() &&
+                    !json.contains(name) && std::string_view(name) == "mtp_draft_diet")
                 { value.reset(); return; }
             if (!json.is_object() || !json.contains(name)) invalid(field_path, "missing field");
             value = decode<T>(json.at(name), field_path);

@@ -20,6 +20,7 @@
 #include "../../src/v2/models/qwen/Qwen2Schema.h"
 #include <memory>
 #include <filesystem>
+#include <iostream>
 
 namespace llaminar2::test
 {

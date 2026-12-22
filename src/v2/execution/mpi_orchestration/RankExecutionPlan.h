@@ -20,6 +20,7 @@
 
 #include "../../backends/GlobalDeviceAddress.h"
 #include "../../config/OrchestrationConfig.h"
+#include <memory>
 #include <optional>
 #include <vector>
 #include <string>
@@ -27,6 +28,7 @@
 
 namespace llaminar2
 {
+    namespace deepseek4 { class DSparkBlockPlan; }
 
     // =========================================================================
     // WeightShardInfo
@@ -297,6 +299,8 @@ namespace llaminar2
         /// downstream consumers (MDO::Config, InferenceRunnerConfig) never
         /// re-parse raw strings from OrchestrationConfig.
         RuntimeConfig runtime;
+        /** Fixed-block DSpark policy for this original rank, never projected as recurrent MTP. */
+        std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark_block;
 
         // =====================================================================
         // Primary device for this rank
@@ -576,6 +580,7 @@ namespace llaminar2
             ss << "    mtp.verify_mode: " << mtpVerifyModeToString(runtime.mtp.verify_mode) << "\n";
             ss << "    mtp.depth_policy: " << mtpDepthPolicyModeToString(runtime.mtp.depth_policy.mode) << "\n";
             ss << "    mtp.depth_defaults_profile: " << mtpDepthDefaultsProfileToString(runtime.mtp.depth_defaults_profile) << "\n";
+            ss << "    mtp.sidecar_dense_policy: " << mtpSidecarDensePolicyToString(runtime.mtp.sidecar_dense_policy) << "\n";
             ss << "    mtp.terminal_head_policy: " << mtpTerminalHeadPolicyToString(runtime.mtp.terminal_head_policy) << "\n";
             ss << "    mtp.depth_demote_zero_accept_effective: " << resolveMTPZeroAcceptDemotionRate(runtime.mtp) << "\n";
             ss << "}";

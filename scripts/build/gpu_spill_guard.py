@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -22,6 +23,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import uuid
+
+
+HIP_TEXT_AUDIT_OUT_ENV = "LLAMINAR_GPU_TEXT_GUARD_HIP_AUDIT_OUT"
+DISABLE_RECEIPT_CACHE_ENV = "LLAMINAR_DISABLE_GUARD_RECEIPT_CACHE"
+RECEIPT_SCHEMA = 1
 
 
 class SpillGuardError(RuntimeError):
@@ -121,20 +128,159 @@ def run_tool(command: list[str]) -> str:
     return result.stdout
 
 
-def audit_rocm_object(path: Path, llvm_bin: Path) -> list[KernelSpills]:
+def _file_sha256(path: Path) -> str:
+    """Hash one compiled object file strictly by its final on-disk bytes."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _receipt_cache_root(command: list[str]) -> Path | None:
+    """Return the content-addressed receipt directory inside CCACHE_DIR when active."""
+    if os.environ.get(DISABLE_RECEIPT_CACHE_ENV) == "1":
+        return None
+    if not any(Path(argument).name == "ccache" for argument in command):
+        return None
+    ccache_dir = os.environ.get("CCACHE_DIR", "").strip()
+    if not ccache_dir:
+        return None
+    base = Path(ccache_dir)
+    if not base.is_dir():
+        return None
+    return base / "llaminar-guard-receipts" / "v1"
+
+
+def _spill_receipt_key(config: str, policy_id: str, obj_sha256: str, stdout_sha256: str) -> str:
+    """Bind spill certification to exact object bytes, guard policy, and LLVM frame remarks."""
+    payload = f"hip-spill-v1\0{config}\0{policy_id}\0{obj_sha256}\0{stdout_sha256}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_spill_receipt(root: Path, key: str) -> list[str] | None:
+    """Return certified spill reports on exact receipt hit, else None (fail closed)."""
+    path = root / key[:2] / f"{key}.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("kind") != "hip-spill"
+        or data.get("key") != key
+    ):
+        return None
+    reports = data.get("reports")
+    if not isinstance(reports, list) or any(not isinstance(item, str) for item in reports):
+        return None
+    return reports
+
+
+def _store_spill_receipt(root: Path, key: str, reports: list[str]) -> None:
+    """Atomically persist one certified spill receipt without failing read-only caches."""
+    shard = root / key[:2]
+    target = shard / f"{key}.json"
+    tmp = shard / f".{key}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    payload = json.dumps(
+        {"schema": RECEIPT_SCHEMA, "kind": "hip-spill", "key": key, "reports": reports},
+        sort_keys=True,
+    ) + "\n"
+    try:
+        shard.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _extract_rocm_text_metrics(
+    arch: str,
+    notes_payload: list[object],
+    target_kernels: list[KernelSpills],
+) -> list[dict[str, object]] | None:
+    """Project symbol sizes + kernel private bytes from the same llvm-readobj JSON."""
+    func_sizes: dict[str, int] = {}
+    saw_symbols = False
+    for obj in notes_payload:
+        if not isinstance(obj, dict) or "Symbols" not in obj:
+            continue
+        saw_symbols = True
+        for entry in obj["Symbols"]:
+            symbol = entry["Symbol"]
+            if symbol["Type"]["Name"] != "Function":
+                continue
+            sym_name = symbol["Name"]["Name"]
+            sym_size = symbol["Size"]
+            if not isinstance(sym_name, str) or not isinstance(sym_size, int) or sym_size < 0:
+                return None
+            if sym_name in func_sizes and func_sizes[sym_name] != sym_size:
+                return None
+            func_sizes[sym_name] = sym_size
+    if not saw_symbols:
+        return None
+    metrics: list[dict[str, object]] = []
+    kernel_names: set[str] = set()
+    for kernel in target_kernels:
+        kernel_names.add(kernel.name)
+        if kernel.name not in func_sizes or func_sizes[kernel.name] <= 0:
+            return None
+        metrics.append({
+            "architecture": arch,
+            "name": kernel.name,
+            "text_bytes": func_sizes[kernel.name],
+            "private_bytes": kernel.private_bytes,
+            "is_kernel": True,
+        })
+    for func_name, func_size in sorted(func_sizes.items()):
+        if func_name not in kernel_names and func_size > 0:
+            metrics.append({
+                "architecture": arch,
+                "name": func_name,
+                "text_bytes": func_size,
+                "private_bytes": 0,
+                "is_kernel": False,
+            })
+    return metrics
+
+
+def audit_rocm_object(
+    path: Path,
+    llvm_bin: Path,
+    *,
+    text_audit_out: Path | None = None,
+    output_sha256: str | None = None,
+) -> list[KernelSpills]:
     """Check every HIP machine-code target; host-only HIP objects need no evidence.
 
     Inspect after ccache, not just compiler output: an old cached spilling object
     must fail exactly like a newly compiled one. Temporary extraction is private
     to this invocation, so unrestricted parallel builds share no mutable files.
+    When invoked under gpu_text_guard.py (via text_audit_out), collects function
+    symbol sizes from the same llvm-readobj pass so the outer text guard avoids
+    re-extracting and unbundling .hip_fatbin a second time.
     """
     sections = run_tool([str(llvm_bin / "llvm-readelf"), "-SW", str(path)])
     if not re.search(r"\]\s+\.hip_fatbin\s", sections):
         # Relocatable device IR is not a final register-allocation certificate.
         if re.search(r"__CLANG_OFFLOAD_BUNDLE__|\.llvm\.offloading", sections):
             raise SpillGuardError("HIP relocatable/LTO object requires a final device-link spill audit")
+        if text_audit_out is not None and output_sha256 is not None:
+            try:
+                text_audit_out.write_text(json.dumps({
+                    "schema": RECEIPT_SCHEMA,
+                    "output_sha256": output_sha256,
+                    "tool_bin": str(llvm_bin),
+                    "metrics": [],
+                }), encoding="utf-8")
+            except OSError:
+                pass
         return []
     kernels: list[KernelSpills] = []
+    text_metrics: list[dict[str, object]] | None = [] if text_audit_out is not None else None
     with tempfile.TemporaryDirectory(prefix="llaminar-gpu-spills-") as directory:
         root = Path(directory)
         bundle = root / "device.bundle"
@@ -149,8 +295,11 @@ def audit_rocm_object(path: Path, llvm_bin: Path) -> list[KernelSpills]:
             code = root / f"device-{index}.co"
             run_tool([bundler, "--unbundle", "--type=o", f"--targets={target}",
                       f"--input={bundle}", f"--output={code}"])
-            notes = json.loads(run_tool([str(llvm_bin / "llvm-readobj"), "--notes",
-                                        "--elf-output-style=JSON", str(code)]))
+            readobj_cmd = [str(llvm_bin / "llvm-readobj"), "--notes"]
+            if text_audit_out is not None:
+                readobj_cmd.append("--symbols")
+            readobj_cmd.extend(["--elf-output-style=JSON", str(code)])
+            notes = json.loads(run_tool(readobj_cmd))
             metadata = [note["AMDGPU Metadata"]
                         for obj in notes for section in obj.get("NoteSections", [])
                         for note in section["NoteSection"]["Notes"]
@@ -163,6 +312,7 @@ def audit_rocm_object(path: Path, llvm_bin: Path) -> list[KernelSpills]:
             # repeated records happen to agree. Distinct targets may legitimately
             # repeat a name and still require their own allocation observations.
             names: set[str] = set()
+            target_kernels: list[KernelSpills] = []
             for partition in metadata:
                 if not isinstance(partition, str):
                     raise SpillGuardError(f"{target}: malformed final AMDGPU metadata partition")
@@ -171,6 +321,24 @@ def audit_rocm_object(path: Path, llvm_bin: Path) -> list[KernelSpills]:
                         raise SpillGuardError(f"{target}: duplicate final kernel metadata: {kernel.name}")
                     names.add(kernel.name)
                     kernels.append(kernel)
+                    target_kernels.append(kernel)
+            if text_metrics is not None:
+                arch = target.rpartition("--")[2] or target
+                extracted = _extract_rocm_text_metrics(arch, notes, target_kernels)
+                if extracted is None:
+                    text_metrics = None
+                else:
+                    text_metrics.extend(extracted)
+    if text_audit_out is not None and text_metrics is not None and output_sha256 is not None:
+        try:
+            text_audit_out.write_text(json.dumps({
+                "schema": RECEIPT_SCHEMA,
+                "output_sha256": output_sha256,
+                "tool_bin": str(llvm_bin),
+                "metrics": text_metrics,
+            }), encoding="utf-8")
+        except OSError:
+            pass
     return kernels
 
 
@@ -385,8 +553,9 @@ def compile_hip(command: list[str], output: Path) -> subprocess.CompletedProcess
         raise SpillGuardError("HIP compilation needs one depfile and explicit unique device targets")
     with tempfile.TemporaryDirectory(prefix="llaminar-hip-inputs-") as directory:
         root = Path(directory)
-        identities, dependencies = [], []
-        for number, target in enumerate(targets):
+
+        def preprocess_target(item: tuple[int, str]) -> tuple[dict[str, str], str]:
+            number, target = item
             preprocessed, dependency = root / f"device-{number}.i", root / f"device-{number}.d"
             # The HIP driver ignores -MD/-MF in device-only -E mode. Forward
             # dependency ownership to its cc1 frontend explicitly instead.
@@ -402,9 +571,19 @@ def compile_hip(command: list[str], output: Path) -> subprocess.CompletedProcess
                 raise SpillGuardError(f"{target}: missing preprocessed device input or dependencies")
             with preprocessed.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            identities.append({"target": target, "preprocessed_sha256": digest,
-                               "diagnostic_sha256": hashlib.sha256(preprocess.stderr.encode()).hexdigest()})
-            dependencies.append(dependency.read_text())
+            return (
+                {"target": target, "preprocessed_sha256": digest,
+                 "diagnostic_sha256": hashlib.sha256(preprocess.stderr.encode()).hexdigest()},
+                dependency.read_text(),
+            )
+
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+                processed = list(executor.map(preprocess_target, enumerate(targets)))
+        else:
+            processed = [preprocess_target((0, targets[0]))]
+        identities = [item[0] for item in processed]
+        dependencies = [item[1] for item in processed]
         environment = dict(os.environ)
         if cached:
             identity = root / "device-input-identity.json"
@@ -448,16 +627,48 @@ def main(argv: list[str] | None = None) -> int:
             output.unlink(missing_ok=True)
             return result.returncode
         if args.config != "Debug":
-            functions, diagnostic = allocation_evidence(result.stdout or "")
+            raw_stdout = result.stdout or ""
+            functions, diagnostic = allocation_evidence(raw_stdout)
             sys.stdout.write(diagnostic)
             # The YAML above owns frame evidence. Suppress only its duplicate
-            # human-readable remark; unrelated compiler warnings remain visible.
-            sys.stderr.write(re.sub(
+            # human-readable remarks (both direct cc1 and Clang 24 device-LTO
+            # Function: layout headers); unrelated compiler warnings remain visible.
+            cleaned_stderr = re.sub(
                 r"[^\n]*: remark: \nFunction: .*?\[-Rpass-analysis=stack-frame-layout\]\n"
                 r"(?:[ \t]*(?:[0-9]+[ \t]+)?\|[^\n]*\n)*",
-                "", result.stderr or "", flags=re.S))
-            kernels = audit_rocm_object(output, args.llvm_bin)
-            for report in audit_device_allocations(functions, kernels):
+                "", result.stderr or "", flags=re.S)
+            cleaned_stderr = re.sub(
+                r"^[^\n]+:[0-9]+:[0-9]+:[ \t]*\nFunction: [^\n]+\n",
+                "", cleaned_stderr, flags=re.M)
+            sys.stderr.write(cleaned_stderr)
+            receipt_root = _receipt_cache_root(command)
+            text_audit_out_raw = os.environ.get(HIP_TEXT_AUDIT_OUT_ENV, "").strip()
+            text_audit_out = Path(text_audit_out_raw) if text_audit_out_raw else None
+            obj_sha256: str | None = None
+            receipt_key: str | None = None
+            cached_reports: list[str] | None = None
+            if receipt_root is not None or text_audit_out is not None:
+                obj_sha256 = _file_sha256(output)
+            if receipt_root is not None and obj_sha256 is not None:
+                stdout_sha256 = hashlib.sha256(raw_stdout.encode("utf-8")).hexdigest()
+                receipt_key = _spill_receipt_key(args.config, args.policy_id, obj_sha256, stdout_sha256)
+                cached_reports = _load_spill_receipt(receipt_root, receipt_key)
+            if cached_reports is not None:
+                reports = cached_reports
+            else:
+                if text_audit_out is not None:
+                    kernels = audit_rocm_object(
+                        output,
+                        args.llvm_bin,
+                        text_audit_out=text_audit_out,
+                        output_sha256=obj_sha256,
+                    )
+                else:
+                    kernels = audit_rocm_object(output, args.llvm_bin)
+                reports = audit_device_allocations(functions, kernels)
+                if receipt_root is not None and receipt_key is not None:
+                    _store_spill_receipt(receipt_root, receipt_key, reports)
+            for report in reports:
                 print(f"GPU spill guard: {report}", file=sys.stderr)
         else:
             sys.stdout.write(result.stdout or "")

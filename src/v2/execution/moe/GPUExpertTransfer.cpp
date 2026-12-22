@@ -74,6 +74,19 @@ namespace llaminar2
             return false;
         }
 
+        if (src.metadata_layout)
+        {
+#ifdef HAVE_CUDA
+            if (src_device.is_cuda() && dst_device.is_cuda() && stream)
+                return detail::transferCodedExpertCUDA(src, dst, src_device, dst_device, stream);
+#endif
+#ifdef HAVE_ROCM
+            if (src_device.is_rocm() && dst_device.is_rocm() && stream)
+                return detail::transferCodedExpertROCm(src, dst, src_device, dst_device, stream);
+#endif
+            LOG_ERROR("[GPUExpertTransfer] Direct coded expert copy requires matching GPU backends and an explicit destination stream; cross-backend edges use ExpertTierGpuBlobTransferLane");
+            return false;
+        }
         return transferExpert(src.ptrs, dst.ptrs, src_device, dst_device,
                               src.vnni_bytes, src.scales_bytes,
                               src.mins_bytes, src.emins_bytes, stream);
@@ -113,6 +126,29 @@ namespace llaminar2
             }
         }
         return true;
+    }
+
+    bool GPUExpertTransfer::prepareDirectPeerAccess(
+        const DeviceId &source,
+        const DeviceId &destination) noexcept
+    {
+        if (source.is_cuda() && destination.is_cuda())
+        {
+#ifdef HAVE_CUDA
+            return detail::prepareDirectPeerAccessCUDABackend(source, destination);
+#else
+            return false;
+#endif
+        }
+        if (source.is_rocm() && destination.is_rocm())
+        {
+#ifdef HAVE_ROCM
+            return detail::prepareDirectPeerAccessROCmBackend(source, destination);
+#else
+            return false;
+#endif
+        }
+        return false;
     }
 
 }

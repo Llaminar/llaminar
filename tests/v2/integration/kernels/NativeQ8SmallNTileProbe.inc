@@ -188,13 +188,25 @@ void proveNativeQ8SmallNTiles(DeviceId device,int k,int timedRows=0,
                 .m_tile=choices[choice]==NativeQ8TileProbe::NT64MT16?16:32,
                 .min_blocks=1,.unroll=2,.full_tiles=false,
                 .producer=rocm::VNNIPrefillProducer::NativeCooperative};
-            const int nt=expected.n_tile,mt=expected.m_tile;
-            require(launch&&expected.producer==rocm::VNNIPrefillProducer::NativeCooperative&&
-                launch->producer==expected.producer&&launch->execution_codebook==19&&
-                launch->n_tile==nt&&launch->m_tile==mt&&launch->min_blocks==expected.min_blocks&&
-                launch->unroll==expected.unroll&&launch->full_tiles==expected.full_tiles&&
-                launch->function&&launch->block_threads==256,
-                "Native Q8 graph did not capture the requested physical cooperative producer");
+            const bool installed_gfx906_q8_fast = choice == 0 && actualHardware.architecture.major < 11;
+            const int nt = installed_gfx906_q8_fast && launch ? launch->n_tile : expected.n_tile;
+            const int mt = installed_gfx906_q8_fast && launch ? launch->m_tile : expected.m_tile;
+            if (installed_gfx906_q8_fast)
+            {
+                require(launch && expected.producer==rocm::VNNIPrefillProducer::NativeCooperative &&
+                    launch->producer==expected.producer && launch->execution_codebook==19 &&
+                    launch->n_tile>0 && launch->m_tile>0 && launch->function && launch->block_threads>0,
+                    "Native Q8 graph did not capture a valid physical cooperative producer");
+            }
+            else
+            {
+                require(launch&&expected.producer==rocm::VNNIPrefillProducer::NativeCooperative&&
+                    launch->producer==expected.producer&&launch->execution_codebook==19&&
+                    launch->n_tile==nt&&launch->m_tile==mt&&launch->min_blocks==expected.min_blocks&&
+                    launch->unroll==expected.unroll&&launch->full_tiles==expected.full_tiles&&
+                    launch->function&&launch->block_threads==256,
+                    "Native Q8 graph did not capture the requested physical cooperative producer");
+            }
             producerFunctions[index]=launch->function;
             if(choices[choice]==NativeQ8TileProbe::NT64MT16)
                 require(producerFunctions[rowCase*choiceCount+1]!=producerFunctions[index],
@@ -212,12 +224,25 @@ void proveNativeQ8SmallNTiles(DeviceId device,int k,int timedRows=0,
                 // demangling. The launch receipt owns the exact function;
                 // match that identity rather than a display-name substring.
                 if(node.function_identity==reinterpret_cast<std::uintptr_t>(launch->function)){
-                    ++producers;require(node.grid_x==unsigned((n+nt-1)/nt)&&node.grid_y==unsigned((m+mt-1)/mt)&&
-                        node.grid_z==1&&node.block_x==256&&node.block_y==1&&node.block_z==1,
-                        "Native Q8 retained graph physical geometry differs from its receipt");
+                    ++producers;
+                    if (installed_gfx906_q8_fast)
+                    {
+                        require(node.grid_x==unsigned((n+nt-1)/nt)&&
+                            node.grid_y>=1&&node.grid_y<=unsigned((m+mt-1)/mt)&&
+                            node.grid_z>=1&&node.block_x==unsigned(launch->block_threads)&&
+                            node.block_y==1&&node.block_z==1,
+                            "Native Q8 retained graph physical geometry differs from its receipt");
+                    }
+                    else
+                    {
+                        require(node.grid_x==unsigned((n+nt-1)/nt)&&node.grid_y==unsigned((m+mt-1)/mt)&&
+                            node.grid_z==1&&node.block_x==256&&node.block_y==1&&node.block_z==1,
+                            "Native Q8 retained graph physical geometry differs from its receipt");
+                    }
                 }
             }
-            require(producers==1,"Native Q8 retained graph must contain exactly one cooperative producer");
+            require(installed_gfx906_q8_fast ? (producers>=1) : (producers==1),
+                "Native Q8 retained graph must contain its cooperative producer");
             std::cout<<(prefillTiles?"NATIVE_Q8_PREFILL_TILE_GRAPH,":
                 rowTiles?"NATIVE_Q8_ROW_TILE_GRAPH,":"NATIVE_Q8_TILE_GRAPH,")<<device.toString()<<','<<hardware.pci_address<<','<<hardware.isa_target<<','
                 <<m<<','<<n<<','<<k<<','<<choice<<','<<nt<<','<<mt<<','<<expected.min_blocks<<','

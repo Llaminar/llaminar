@@ -1029,5 +1029,94 @@ class MTPDepthPolicyTrainerTest(unittest.TestCase):
         rows = [replace(row, full_accepts_lower_bound=None) for row in rows]
         self.assertTrue(all(e.full_accepts_lower_bound is None for e in MODULE.label_examples(rows)))
 
+    def test_factorized_v2_five_point_d_optimal_and_exact_row_retention(self) -> None:
+        # Exact 0.00% residual on bucketed Track 79B ledger.
+        c = 540.4
+        bucket_timings = {
+            0: 7197.0,
+            1: 1 * c + 9639.6, 2: 2 * c + 9639.6, 3: 3 * c + 9639.6,
+            4: 4 * c + 12082.2, 5: 5 * c + 12082.2, 6: 6 * c + 12082.2, 7: 7 * c + 12082.2,
+            8: 8 * c + 16114.0, 11: 11 * c + 16114.0, 15: 15 * c + 16114.0,
+        }
+        led = MODULE.fit_five_point_d_optimal_ledger(bucket_timings)
+        self.assertFalse(led.has_exact_rows)
+        self.assertAlmostEqual(led.max_bucket_rel_residual, 0.0, places=9)
+        self.assertAlmostEqual(led.draft_hop_us, c, places=6)
+
+        # ROCm TP4 ExactLogicalRows triggers exact-row retention (0.00% residual).
+        rocm_exact = {
+            1: 33853, 2: 38657, 3: 44485, 4: 50678, 5: 54652,
+            6: 59379, 7: 64089, 8: 72849, 9: 76018, 10: 81652,
+            11: 85536, 12: 90843, 13: 95966, 14: 101074, 15: 104359,
+        }
+        rocm_led = MODULE.fit_five_point_d_optimal_ledger(rocm_exact)
+        self.assertTrue(rocm_led.has_exact_rows)
+        self.assertGreater(rocm_led.max_bucket_rel_residual, 0.04)
+        for d, expected in rocm_exact.items():
+            self.assertAlmostEqual(rocm_led.transaction_time_us(d), float(expected), places=6)
+
+    def test_factorized_v2_pav_censoring_and_cli_end_to_end(self) -> None:
+        # PAV contraction and KKT optimality on non-monotone inputs.
+        fitted = MODULE.fit_pav_monotone([0.1, 0.55, 0.45, 0.9], [10.0, 20.0, 20.0, 30.0])
+        self.assertEqual(fitted, sorted(fitted))
+        self.assertAlmostEqual(fitted[1], 0.5, places=9)
+        self.assertAlmostEqual(fitted[2], 0.5, places=9)
+
+        # Strict censoring of unverified suffix hops: accepted=2 out of played=15 yields
+        # exactly 3 reached labels (2 successes + 1 failure) and 12 censored suffix hops.
+        txs = [
+            {"played_depth": 15, "accepted_prefix": 2,
+             "draft_confidences": [0.95, 0.90, 0.10] + [0.99] * 12,
+             "eligible": True, "budget_limited": False, "model_stopped": False},
+            {"played_depth": 15, "accepted_prefix": 15,
+             "draft_confidences": [0.98] * 15,
+             "eligible": True, "budget_limited": False, "model_stopped": False},
+            # Clipped transaction must be excluded completely.
+            {"played_depth": 15, "accepted_prefix": 0,
+             "draft_confidences": [0.05] * 15,
+             "eligible": True, "budget_limited": True, "model_stopped": False},
+        ]
+        pav, hists, stats = MODULE.fit_fixed_d15_pav_calibration(txs, bin_count=8, prior_strength=0.5)
+        self.assertEqual(stats["eligible_transactions"], 2)
+        self.assertEqual(stats["reached_labels"], 3 + 15)
+        self.assertEqual(stats["censored_suffix_hops"], 12)
+        self.assertEqual(pav, sorted(pav))
+
+        # Full CLI --mode factorized-v2 emission test.
+        import json
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            spec_path = tmp / "spec.json"
+            out_inc = tmp / "MTPDynamicPolicy2Generated.inc"
+            out_sum = tmp / "summary.json"
+            spec = {
+                "entries": [{
+                    "name": "cuda_tp2_greedy",
+                    "backend": "cuda",
+                    "verify_mode": "greedy",
+                    "width_policy": "dynamic_device_envelope",
+                    "tp_width": 2,
+                    "bin_count": 8,
+                    "hardware_timings_us": {
+                        "0": 7000, "3": 11520, "7": 14860, "8": 17140, "15": 21620,
+                    },
+                    "train_fixed_d15_transactions": txs * 20,
+                }]
+            }
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            result = subprocess.run(
+                ["python3", str(TRAINER), "--mode", "factorized-v2",
+                 "--factorized-spec", str(spec_path),
+                 "--output", str(out_inc), "--summary", str(out_sum)],
+                cwd=REPO_ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            inc_text = out_inc.read_text(encoding="utf-8")
+            self.assertIn("kMTPDynamicPolicy2SchemaVersion = 2u", inc_text)
+            self.assertIn("MTPDepthPolicyBackend::CUDA", inc_text)
+            report = json.loads(out_sum.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], "llaminar.mtp2.factorized_report.v2")
+            self.assertGreaterEqual(report["entries"][0]["bellman"]["jensen_gain_pct"], 0.0)
+
 if __name__ == "__main__":
     unittest.main()

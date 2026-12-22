@@ -1250,6 +1250,72 @@ namespace llaminar2::test
         EXPECT_EQ(second_target->completeCount(), 1u);
     }
 
+    /** @test Local-only MTP draft sidecars skip remote follower tickets and reject stray MTPDraft entries. */
+    TEST(Test__MoEOverlayInferenceTransaction,
+         LocalOnlyMTPDraftSkipsRemoteFollowerTicketsAndRejectsStrayDraft)
+    {
+        auto target = std::make_shared<RecordingPublisher>(2);
+        auto coordinator =
+            std::make_shared<MoEOverlayInferenceTransactionCoordinator>(
+                MoEOverlayInferenceTransactionCoordinator::Config{
+                    .publishers = {target},
+                    .graph_plan = coordinatorGraphPlan(2, {2}),
+                    .continuation_participant_count = 2,
+                    .ticket_authority_participant_index = 0,
+                    .participant_completion_boundaries = {
+                        MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                        MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                    },
+                    .max_transactions_per_command = 4,
+                    .max_mtp_draft_depth = 3,
+                });
+        EXPECT_TRUE(coordinator->mtpDraftRequiresRemoteFollower());
+        std::string error;
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(false, &error)) << error;
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(false, &error)) << error;
+        EXPECT_FALSE(coordinator->mtpDraftRequiresRemoteFollower());
+        EXPECT_FALSE(coordinator->bindMTPDraftRemoteParticipation(true, &error));
+
+        ASSERT_TRUE(coordinator->beginRootCommand(0, command()));
+        EXPECT_FALSE(coordinator->bindMTPDraftRemoteParticipation(false, &error));
+        ASSERT_TRUE(coordinator->beginGraphSequence(3));
+
+        const MoEOverlayInferenceExecutionDescriptor verifier{
+            .graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier,
+            .placement_epoch = 41,
+            .request_count = 1,
+            .logical_rows_per_request = 4,
+            .physical_rows_per_request = 4,
+            .draft_depth = 3,
+        };
+        auto first = coordinator->beginParticipantGraph(verifier, 0);
+        auto second = coordinator->beginParticipantGraph(verifier, 1);
+        ASSERT_TRUE(first.ok) << first.error;
+        ASSERT_TRUE(second.ok) << second.error;
+        EXPECT_EQ(first.sequence_graph_ordinal, 0);
+        EXPECT_EQ(first.sequence_graph_count, 1);
+        EXPECT_TRUE(first.beginsSequence());
+        EXPECT_TRUE(first.endsSequence());
+        ASSERT_TRUE(coordinator->armParticipantGraph(first));
+        EXPECT_EQ(target->publishCount(), 1u)
+            << "Only the grouped verifier publishes a remote follower ticket when MTPDraft is 100% local";
+        ASSERT_TRUE(coordinator->finishParticipantGraph(first, true));
+        ASSERT_TRUE(coordinator->finishParticipantGraph(second, true));
+        ASSERT_TRUE(coordinator->retireCompletedGraphSequence(&error)) << error;
+
+        // A stray MTPDraft entry must be fatally rejected when local-only binding is active.
+        ASSERT_TRUE(coordinator->beginGraphSequence(3));
+        const MoEOverlayInferenceExecutionDescriptor stray_draft{
+            .graph_role = MoEOverlayInferenceGraphRole::MTPDraft,
+            .placement_epoch = 41,
+            .request_count = 1,
+            .logical_rows_per_request = 1,
+            .physical_rows_per_request = 1,
+        };
+        auto rejected = coordinator->beginParticipantGraph(stray_draft, 0);
+        EXPECT_FALSE(rejected.ok);
+    }
+
     TEST(Test__MoEOverlayInferenceTransaction,
          RankCoordinatorPublishesOnceAcrossSymmetricParticipantsAndTargets)
     {
@@ -3965,6 +4031,103 @@ namespace llaminar2::test
             EXPECT_FALSE(coordinator->beginHostedContinuationGraphSequence(transition, &error));
             EXPECT_FALSE(error.empty());
         }
+    }
+
+    /**
+     * @brief Prompt-suffix speculation (`skip_neural_draft=true`) opens a verifier-only
+     *        graph sequence even when remote MTPDraft participation is bound true, and
+     *        symmetric participants must agree on the skip flag.
+     */
+    TEST(Test__MoEOverlayInferenceTransaction, HostedSpeculativeSuffixSkipAdmitsVerifierOnlyEvenWithRemoteMTPDraft)
+    {
+        using Transition = MoEOverlayInferenceTransactionCoordinator::HostedGraphSequenceTransition;
+        auto publisher = std::make_shared<RecordingPublisher>(1);
+        std::uint64_t progress = 0;
+        auto coordinator = std::make_shared<MoEOverlayInferenceTransactionCoordinator>(
+            MoEOverlayInferenceTransactionCoordinator::Config{
+                .publishers = {publisher}, .graph_plan = coordinatorGraphPlan(2),
+                .continuation_participant_count = 2, .ticket_authority_participant_index = 0,
+                .participant_completion_boundaries = {MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                    MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous},
+                .max_transactions_per_command = 16, .max_mtp_draft_depth = 15,
+                .retired_decode_progress_sink = [&progress](std::uint64_t tokens, std::string *) {
+                    progress += tokens; return true;
+                }});
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(true));
+        ASSERT_TRUE(coordinator->beginCommand(command()));
+
+        // Transaction 0: suffix-active depth=7 skips all 7 neural MTPDraft graphs and runs only MTPGroupedVerifier.
+        ASSERT_TRUE(coordinator->beginHostedContinuationGraphSequence(
+            Transition::speculativeMTP(7, /*skip_neural_draft=*/true)));
+        ASSERT_TRUE(coordinator->beginHostedContinuationGraphSequence(
+            Transition::speculativeMTP(7, /*skip_neural_draft=*/true)));
+        std::string divergent_err;
+        EXPECT_FALSE(coordinator->beginHostedContinuationGraphSequence(
+            Transition::speculativeMTP(7, /*skip_neural_draft=*/false), &divergent_err));
+        EXPECT_FALSE(divergent_err.empty());
+
+        // Re-create clean coordinator after fail-closed divergence check to prove full alternating sequence.
+        publisher = std::make_shared<RecordingPublisher>(1);
+        progress = 0;
+        coordinator = std::make_shared<MoEOverlayInferenceTransactionCoordinator>(
+            MoEOverlayInferenceTransactionCoordinator::Config{
+                .publishers = {publisher}, .graph_plan = coordinatorGraphPlan(2),
+                .continuation_participant_count = 2, .ticket_authority_participant_index = 0,
+                .participant_completion_boundaries = {MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                    MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous},
+                .max_transactions_per_command = 16, .max_mtp_draft_depth = 15,
+                .retired_decode_progress_sink = [&progress](std::uint64_t tokens, std::string *) {
+                    progress += tokens; return true;
+                }});
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(true));
+        ASSERT_TRUE(coordinator->beginCommand(command()));
+
+        auto runGraph = [&](const MoEOverlayInferenceExecutionDescriptor &desc) {
+            auto a = coordinator->beginParticipantGraph(desc, 0);
+            auto b = coordinator->beginParticipantGraph(desc, 1);
+            ASSERT_TRUE(a.ok) << a.error;
+            ASSERT_TRUE(b.ok) << b.error;
+            ASSERT_TRUE(coordinator->armParticipantGraph(a));
+            ASSERT_TRUE(coordinator->finishParticipantGraph(a, true));
+            ASSERT_TRUE(coordinator->finishParticipantGraph(b, true));
+        };
+
+        // Tx 0: suffix-active depth=7 -> 0 MTPDraft + 1 MTPGroupedVerifier.
+        ASSERT_TRUE(coordinator->beginHostedContinuationGraphSequence(
+            Transition::speculativeMTP(7, /*skip_neural_draft=*/true)));
+        ASSERT_TRUE(coordinator->beginHostedContinuationGraphSequence(
+            Transition::speculativeMTP(7, /*skip_neural_draft=*/true)));
+        runGraph({.graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier, .placement_epoch = 41,
+                  .request_count = 1, .logical_rows_per_request = 8, .physical_rows_per_request = 8, .draft_depth = 7});
+
+        // Tx 1: neural depth=2 -> 2 MTPDraft + 1 MTPGroupedVerifier.
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(
+            1, Transition::speculativeMTP(2, /*skip_neural_draft=*/false), 5));
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(
+            1, Transition::speculativeMTP(2, /*skip_neural_draft=*/false), 5));
+        for (int d = 0; d < 2; ++d)
+        {
+            runGraph({.graph_role = MoEOverlayInferenceGraphRole::MTPDraft, .placement_epoch = 41,
+                      .request_count = 1, .logical_rows_per_request = 1, .physical_rows_per_request = 1});
+        }
+        runGraph({.graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier, .placement_epoch = 41,
+                  .request_count = 1, .logical_rows_per_request = 3, .physical_rows_per_request = 3, .draft_depth = 2});
+
+        // Tx 2: back to suffix-active depth=4 -> 0 MTPDraft + 1 MTPGroupedVerifier.
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(
+            2, Transition::speculativeMTP(4, /*skip_neural_draft=*/true), 8));
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(
+            2, Transition::speculativeMTP(4, /*skip_neural_draft=*/true), 8));
+        runGraph({.graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier, .placement_epoch = 41,
+                  .request_count = 1, .logical_rows_per_request = 5, .physical_rows_per_request = 5, .draft_depth = 4});
+
+        // Terminal retirement.
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(3, Transition::terminal(), 12));
+        ASSERT_TRUE(coordinator->advanceHostedGraphSequence(3, Transition::terminal(), 12));
+        EXPECT_EQ(progress, 12u);
+        EXPECT_EQ(publisher->publishCount(), 5u);
+        EXPECT_EQ(publisher->retireCount(), 5u);
+        ASSERT_TRUE(coordinator->completeCommand(41));
     }
 
     /** @test Failed terminal publication is fatal before a worker can return without native closure. */

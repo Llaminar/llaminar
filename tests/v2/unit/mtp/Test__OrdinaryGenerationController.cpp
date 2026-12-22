@@ -463,8 +463,8 @@ TEST(OrdinaryGenerationController, PolicyIsExplicitAndSharesTheResidentStorageAB
     static_assert(kDeviceGenerationControlFixedHeadCallsLow == 60);
     static_assert(kDeviceGenerationControlLearnedScopeWidthPolicy == 90);
     static_assert(kDeviceGenerationControlLearnedScopeComputeCapabilityMinor == 99);
-    static_assert(kDeviceGenerationControlCount == 108);
-    static_assert(sizeof(DeviceGenerationPolicy) == 25 * sizeof(int));
+    static_assert(kDeviceGenerationControlCount == 132);
+    static_assert(sizeof(DeviceGenerationPolicy) == 26 * sizeof(int));
     EXPECT_FALSE(DeviceGenerationPolicy::fixed(0).valid());
     EXPECT_TRUE(DeviceGenerationPolicy::ordinary().valid());
     EXPECT_TRUE(DeviceGenerationPolicy::ordinary().isOrdinary());

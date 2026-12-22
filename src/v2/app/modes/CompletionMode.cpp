@@ -45,7 +45,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             return 1;
         }
@@ -75,7 +75,7 @@ namespace llaminar2
                              << " entering MPI worker loop for completion inference");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             return 0;
         }
 
@@ -90,7 +90,7 @@ namespace llaminar2
             {
                 runner->shutdownMPIWorkers();
             }
-            runner->shutdown();
+            ctx.shutdownInference();
             return exit_code;
         };
 
@@ -168,10 +168,15 @@ namespace llaminar2
 
         console_output::printPromptAndResponseHeader(config.prompt);
 
-        // Generate tokens autoregressively. decodeStep() may return more than
-        // one token when MTP accepts a draft, so count output tokens rather
-        // than decode calls.
-        int max_tokens = (config.n_predict == -1) ? INT_MAX : config.n_predict;
+        // Generate tokens autoregressively bounded by remaining context capacity.
+        // decodeStep() may return more than one token when MTP accepts a draft,
+        // so count output tokens rather than decode calls.
+        const int prompt_tokens = static_cast<int>(tokens.size());
+        const int remaining_context =
+            config.max_seq_len > 0 ? std::max(0, config.max_seq_len - prompt_tokens) : INT_MAX;
+        int max_tokens = (config.n_predict == -1)
+                             ? remaining_context
+                             : std::min(config.n_predict, remaining_context);
         int generated_tokens = 0;
         bool stop_generation = false;
         while (generated_tokens < max_tokens && !stop_generation)
@@ -180,7 +185,8 @@ namespace llaminar2
 
             const int remaining_budget =
                 (max_tokens == INT_MAX) ? 0 : (max_tokens - generated_tokens);
-            runner->setDecodeStepTokenBudget(remaining_budget);
+            if (remaining_budget > 0) runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(remaining_budget));
+            else runner->setDecodeStepTokenBudget(0);
             GenerationResult result = runner->decodeStep();
             runner->setDecodeStepTokenBudget(0);
 
@@ -224,6 +230,10 @@ namespace llaminar2
                     stop_generation = true;
                     break;
                 }
+            }
+            if (result.reached_context_limit)
+            {
+                stop_generation = true;
             }
         }
 

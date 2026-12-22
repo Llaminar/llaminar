@@ -74,6 +74,8 @@ namespace llaminar2
         const GGUFModel *ggufPredictorDirectory() const noexcept override { return loader_.ggufPredictorDirectory(); }
         /** @brief Borrow the loader-owned immutable source manifest. */
         const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override { return loader_.predictorManifest(); }
+        /** @brief Borrow the loader-owned NemoChonk sidecar manifest. */
+        const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept override { return loader_.nemoChonkPredictorManifest(); }
 
         std::shared_ptr<TensorBase> loadTensor(
             const std::string &name,
@@ -1333,7 +1335,9 @@ namespace llaminar2
         try
         {
             ctx->loader_.loadModel(model_path);
-            if (config.shared_predictor) ctx->loader_.bindSharedPredictor(*config.shared_predictor, config.predictor_materialization);
+            if (config.shared_predictor)
+                ctx->loader_.bindSharedPredictor(
+                    *config.shared_predictor, config.predictor_materialization, config.predictor_repack_q4_0);
         }
         catch (const std::exception &e)
         {

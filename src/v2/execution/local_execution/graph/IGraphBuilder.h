@@ -25,10 +25,12 @@
 #include "models/qwen4exp/Qwen4ExpReplicatedPLEQuery.h"
 #include "../../../kernels/common/DeviceGenerationInitialization.h"
 #include "HostPipelineActivationRows.h"
+#include "../../PromptEmbeddingPeerPublication.h"
 #include "GraphSchema.h"
 #include "PreparedGraphTemplate.h"
 #include "GraphResolver.h"
 #include "../../../models/GraphTypes.h"
+#include "../../../models/CoreAttentionActivationLayout.h"
 #include "../../../backends/DeviceId.h"
 #include "../../../execution/moe/MoEOverlayDeviceControllerRuntimeBinding.h"
 #include "../../../execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
@@ -850,8 +852,54 @@ namespace llaminar2
         std::optional<MTPMainTerminalHiddenGraphBinding>
             mtp_main_terminal_hidden;
 
+        /**
+         * @brief Optional captured shard-local argmax binding for greedy penalty-free ordinary TP decode.
+         *
+         * Reduces each participant's local vocabulary shard to one 8-byte `(value, global_id)` pair
+         * before `lm_head_allgather`, replacing the full-vocabulary collective with a compact pair gather.
+         */
+        struct OrdinaryCompactShardArgmaxBinding
+        {
+            float *argmax_partial_values_device = nullptr;
+            int32_t *argmax_partial_indices_device = nullptr;
+            int argmax_partial_capacity = 0;
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return argmax_partial_values_device != nullptr &&
+                       argmax_partial_indices_device != nullptr &&
+                       argmax_partial_capacity >= 1;
+            }
+
+            [[nodiscard]] uint64_t captureIdentity() const noexcept
+            {
+                if (!valid())
+                    return 0;
+                uint64_t h = 0x9e3779b97f4a7c15ULL;
+                h ^= reinterpret_cast<uintptr_t>(argmax_partial_values_device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= reinterpret_cast<uintptr_t>(argmax_partial_indices_device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= static_cast<uint64_t>(argmax_partial_capacity) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h == 0 ? 1ULL : h;
+            }
+
+            bool operator==(const OrdinaryCompactShardArgmaxBinding &) const = default;
+        };
+
         /** Canonical raw logits publication, including shifted condition bridges. */
         std::optional<MTPMainTerminalLogitsGraphBinding> mtp_main_terminal_logits;
+
+        /** Optional shard-local argmax reduction for greedy penalty-free ordinary GPU TP decode. */
+        std::optional<OrdinaryCompactShardArgmaxBinding> ordinary_compact_shard_argmax;
+
+        /**
+         * @brief Omit the tail's forward-start Kind::NextToken send when its sampler publishes it early.
+         *
+         * Set only for ordinary output-generating decode on a heterogeneous pipeline tail whose
+         * prefill/decode sampler graphs conditionally publish the next token directly into the
+         * reverse CapturedTransferChannel upon `control[RequestComplete] == 0`. Forward-only
+         * conditions, MTP verifiers, and upstream consumers keep their forward-graph metadata node.
+         */
+        bool skip_pipeline_next_token_producer = false;
 
         /**
          * @brief Optional captured materialization of one admitted prefill chunk.
@@ -1118,6 +1166,26 @@ namespace llaminar2
          */
         virtual void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
         { (void)cache; (void)publicationStream; }
+
+        /** @brief Admitted arena roots that receive a request's prompt-embedding replacement rows. */
+        struct PromptEmbeddingBank
+        {
+            TensorBase *rows = nullptr;  ///< FP32 [capacity rows, width].
+            TensorBase *map = nullptr;   ///< INT32 [map capacity] row index + 1 per absolute position.
+            int width = 0;               ///< Row width (d_model).
+            /// Dense TP: sealed rooted publication route of this participant; empty for a singleton.
+            std::optional<PromptEmbeddingPeerRoute> peer;
+        };
+
+        /**
+         * @brief The model's prompt-embedding bank, when it accepts multimodal rows.
+         * @return Null for models without one; such a participant rejects every
+         *         non-empty request (no silent text-only fallback).
+         * @details Storage is allocated and the map zeroed by
+         * initializeCacheAuxiliaryState(); the participant writes it only at
+         * request admission, before any graph reads it.
+         */
+        virtual std::optional<PromptEmbeddingBank> promptEmbeddingBank() const { return std::nullopt; }
 
         // =====================================================================
         // Core Graph Building Methods
@@ -1705,6 +1773,101 @@ namespace llaminar2
         virtual void retireBorrowedExecutionStreams(DeviceId device)
         {
             (void)device;
+        }
+
+        // =====================================================================
+        // Typed Diagnostic & Activation-Root Contracts
+        // =====================================================================
+
+        /**
+         * @brief Describe a device-retained main-graph layer checkpoint.
+         *
+         * Populated only when opt-in mirrored-layer diagnostics are armed
+         * before graph construction. Replaces downcasts to concrete model
+         * graph classes in generic orchestrators.
+         */
+        struct MirroredLayerCheckpoint
+        {
+            std::string name;                   ///< Stable backend-neutral graph boundary name.
+            const TensorBase *tensor = nullptr; ///< One-row device checkpoint.
+        };
+
+        /**
+         * @brief Return all graph variants whose mirrored checkpoint tensors were built.
+         *
+         * Builders without mirrored-layer diagnostics return an empty vector.
+         */
+        virtual std::vector<MirroredLayerCheckpoint> mirroredLayerCheckpoints() const
+        {
+            return {};
+        }
+
+        /**
+         * @brief Validate that the admitted arena contains every core activation root required by this graph.
+         *
+         * Fragmented per-op graphs require the standard Q/K/V/attn_proj/gate/up/ffn_output
+         * core roots (respecting CoreAttentionActivationLayout). Persistent megakernel graphs
+         * (such as NemoChonk) override this to authenticate their own live megakernel roots
+         * without declaring dead 1x1 placeholder buffers.
+         */
+        virtual bool validateCoreActivationRoots(
+            const std::function<bool(BufferId)> &has_root) const
+        {
+            const auto &cfg = config();
+            const auto attention = coreAttentionActivationLayout(
+                cfg.attention_state_owner, cfg.default_device);
+            const bool valid_attention = hasExactCoreAttentionActivationRoots(attention, has_root);
+            return has_root(BufferId::HIDDEN_STATE) &&
+                   has_root(BufferId::LOGITS) &&
+                   has_root(BufferId::NORMALIZED) &&
+                   valid_attention &&
+                   has_root(BufferId::K_PROJ) &&
+                   has_root(BufferId::V_PROJ) &&
+                   has_root(BufferId::ATTN_PROJ) &&
+                   has_root(BufferId::GATE_PROJ) &&
+                   has_root(BufferId::UP_PROJ) &&
+                   has_root(BufferId::FFN_OUTPUT);
+        }
+
+        /**
+         * @brief Validate that the admitted arena contains every MTP sidecar buffer required by this graph.
+         *
+         * Persistent megakernel MTP sidecars override this to authenticate only the
+         * live MTP buffers they actually bind (e.g. embedding, projected, hidden, logits)
+         * without declaring dead 1-column fragmented intermediate slots.
+         */
+        virtual bool validateMTPSidecarBuffers(
+            bool kv_cache_only,
+            const std::function<bool(BufferId)> &has_root) const
+        {
+            const bool has_common =
+                has_root(BufferId::MTP_EMBEDDING) &&
+                has_root(BufferId::MTP_NORM_HIDDEN) &&
+                has_root(BufferId::MTP_NORM_EMBEDDING) &&
+                has_root(BufferId::MTP_CONCAT) &&
+                has_root(BufferId::MTP_PROJECTED) &&
+                has_root(BufferId::MTP_Q_PROJ) &&
+                has_root(BufferId::MTP_K_PROJ) &&
+                has_root(BufferId::MTP_V_PROJ) &&
+                has_root(BufferId::MTP_FA_Q_RAW) &&
+                has_root(BufferId::MTP_FA_GATE);
+            if (!has_common)
+                return false;
+            if (kv_cache_only)
+                return true;
+            return has_root(BufferId::MTP_LOGITS) &&
+                   has_root(BufferId::MTP_HIDDEN) &&
+                   has_root(BufferId::MTP_ATTN_OUTPUT) &&
+                   has_root(BufferId::MTP_ATTN_PROJ) &&
+                   has_root(BufferId::MTP_GATE_PROJ) &&
+                   has_root(BufferId::MTP_UP_PROJ) &&
+                   has_root(BufferId::MTP_FFN_OUTPUT);
+        }
+
+        /** @return True when fragmented per-op MTP intermediate buffers are bound in the arena. */
+        virtual bool usesFragmentedMTPSidecarDiagnosticBuffers() const noexcept
+        {
+            return true;
         }
 
         // =====================================================================

@@ -25,6 +25,17 @@ namespace llaminar2
      */
     void resolveMTPStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
     /**
+     * @brief Seal the TP collective precision a model's dense TP contract declares.
+     * @param config Startup configuration; `tp_allreduce_precision_override` is concrete on return.
+     * @param model Source-bound metadata naming the architecture.
+     * @throws std::invalid_argument when an explicit precision conflicts with the contract.
+     *
+     * A model whose capability record requires FP32 dense collectives
+     * (DeepSeek-V4) gets "fp32" when the precision is unset or a default alias;
+     * any other explicit precision is rejected. Other models are unchanged.
+     */
+    void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
+    /**
      * @brief Publish explicit prefill and deterministic startup settings once.
      * @param config Fully parsed configuration, before any model admission.
      * @throws std::invalid_argument for invalid explicit prefill capacity.

@@ -24,6 +24,7 @@
 
 #include "../../IMoEKernel.h"
 #include "../../../config/MoERouterArithmeticPolicy.h"
+#include "CUDAMoEBatchInvariantPolicy.h"
 #include "CUDARouterQ8Prefill.h"
 #include "../../common/DeviceResidentRouterGateCache.h"
 #include "../CUDAKernelBase.h"
@@ -35,12 +36,46 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace llaminar2
 {
     class PersistentWorkspaceSlotLease;
+    class DeviceMoERuntimeTable;
+    class WorkspaceBufferLease;
+
+    /** @brief Original packed descriptor and K32/IMMA scratch views. */
+    struct ResidentPackedPrefillProjection
+    {
+        std::span<DeviceNativeQuantisedMatrixDesc> gate, up, down;
+        std::span<std::uint32_t> directory; ///< Work directory allocation with separate live extent.
+        std::span<std::int8_t> hiddenCodes, swigluCodes;
+        std::span<float> hiddenScales, swigluScales;
+    };
+
+    /** @brief Original floating descriptor writes and retained grouped FP32 intermediate. */
+    struct ResidentFloatingPrefillProjection
+    {
+        std::span<DeviceMoEFloatingMatrixDesc> gate, up, down;
+        std::span<float> swiglu;
+        DeviceMoEWeightFormat format;
+    };
+
+    /** @brief Original runtime borrow and physical workspace retention for one resident expert phase. */
+    struct ResidentExpertPrefillWorkspace
+    {
+        DeviceMoELayerRuntime *runtime; ///< Device-owned pinned placement and reusable row plan.
+        std::span<int> counts, offsets, slots, inverse; ///< Original expert and route axes at admitted capacity.
+        std::span<float> weights, compactDown;
+        std::variant<ResidentPackedPrefillProjection, ResidentFloatingPrefillProjection> projection;
+        ExpertSwiGLUActivationPolicy activation; ///< Original configured clamp and activation ordering.
+        std::uint64_t generation; ///< Arena generation used for every address in this set.
+        std::vector<std::shared_ptr<const WorkspaceBufferLease>> physical; ///< Cold retained exact named PMA-backed views.
+    };
 
     /**
      * @brief CUDA backend for MoE router, grouping, gather/scatter, and elementwise glue.
@@ -52,6 +87,13 @@ namespace llaminar2
     class CUDAMoEKernel final : public IMoEKernel, public CUDAKernelBase
     {
     public:
+        /** @copydoc IMoEKernel::setRouterScoringPolicy */
+        void setRouterScoringPolicy(const MoERouterScoringPolicy &policy) override { router_scoring_ = policy; }
+        /** @copydoc IMoEKernel::setExpertSwiGLUActivationPolicy */
+        void setExpertSwiGLUActivationPolicy(ExpertSwiGLUActivationPolicy policy) override { swiglu_limit_ = policy.operandLimit(); }
+        /** @copydoc IMoEKernel::clampSwiGLUOperands */
+        bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit) override;
+
         /// @brief Construct a CUDA MoE kernel bound to one CUDA ordinal.
         explicit CUDAMoEKernel(int device_ordinal);
 
@@ -89,6 +131,10 @@ namespace llaminar2
         bool consumeMoEOverlayActivationReturn(
             const MoEKernelLaunchContext &launch,
             const MoEOverlayActivationReturnConsumeLaunch &packet) override;
+
+        /** @copydoc IMoEKernel::packMoEOverlayHostedDispatchTicket */
+        bool packMoEOverlayHostedDispatchTicket(const MoEKernelLaunchContext &launch,
+            const MoEOverlayHostedDispatchPackLaunch &ticket) override;
 
         /** @copydoc IMoEKernel::consumeMoEOverlayCanonicalRouteTicket */
         bool consumeMoEOverlayCanonicalRouteTicket(
@@ -146,6 +192,11 @@ namespace llaminar2
 
         /** @copydoc IMoEKernel::foldNodeLocalCanonicalRoutes */
         bool foldNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption) override;
+
+        /** @copydoc IMoEKernel::consumeSingleRowNodeLocalCanonicalRoutes */
+        bool consumeSingleRowNodeLocalCanonicalRoutes(
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption) override;
 
@@ -496,6 +547,19 @@ namespace llaminar2
             int num_experts,
             int top_k) override;
 
+        bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k) override;
+
         bool assignPrefillRoutesLeastLoadedResident(
             const MoEKernelLaunchContext &launch,
             DeviceMoELayerRuntime *runtime_layer,
@@ -805,7 +869,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr) override;
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection) override;
 
         bool reduceCanonicalRouteContributions(
             ITensor *canonical_route_contributions,
@@ -985,7 +1050,7 @@ namespace llaminar2
             uint32_t local_transfer_slot_count,
             const DeviceMoERebalanceConfig &config,
             DeviceMoERebalanceApplyStatus *status,
-            DeviceMoERebalanceGraphControllerState *controller_state = nullptr,
+            DeviceMoERebalanceArrivalScratch *arrival_scratch,
             uint32_t command_buffer_count = 1) override;
 
         bool initializeDeviceRebalanceGraphController(
@@ -1068,9 +1133,25 @@ namespace llaminar2
         /// @brief Bind graph-owned workspace scratch used by routing/grouped MoE kernels.
         void bindWorkspace(DeviceWorkspaceManager *workspace) override;
 
+        /**
+         * @brief Borrow pre-admitted grouped scratch using the original initialized runtime and retained descriptor leases.
+         * @param placement Original rank-local placement table, retained by the graph.
+         * @param layer Original represented model layer on this kernel's device.
+         * @param gateUpTable, downTable IDs returned by original descriptor preparation on this kernel.
+         * @param rows, topK Exact immutable phase capacity and original route axis, never live execution work.
+         * @param workspaceGeneration Original graph workspace ID, checked before any address is borrowed.
+         * @return Stable views and physical leases; no device allocation, upload or launch is performed.
+         * @throws std::runtime_error On unprepared, foreign or mismatched workspace/runtime ownership.
+         */
+        [[nodiscard]] ResidentExpertPrefillWorkspace bindResidentExpertPrefillWorkspace(
+            DeviceMoERuntimeTable &placement, int layer, int gateUpTable, int downTable,
+            int rows, int topK, std::uint64_t workspaceGeneration, DeviceMoEProjectionSet projections);
+
         void unbindWorkspace() override { bindWorkspace(nullptr); }
 
     private:
+        MoERouterScoringPolicy router_scoring_; ///< Installed router scoring (Softmax by default).
+        float swiglu_limit_ = 0.0f; ///< SwiGLU clamp (0 = unclamped).
         /**
          * @brief Shared fused decode implementation after route metadata is resolved.
          *
@@ -1093,7 +1174,8 @@ namespace llaminar2
             MoEDecodeDescriptorSource descriptor_source,
             bool allow_router_q8_reuse,
             const char *counter_source,
-            ITensor *canonical_route_contributions);
+            ITensor *canonical_route_contributions,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection);
 
         static constexpr std::size_t kRuntimePointerArrayMaxTopK = 16;
         static constexpr std::size_t kRuntimePointerArrayTableSlots = 1024;
@@ -1455,6 +1537,30 @@ namespace llaminar2
             }
         };
 
+        /** @brief Capture-time identity of a runtime producer that validates the Gate/Up planes. */
+        struct RuntimeGatePlanPublication
+        {
+            CUDAMoERuntimeGateContract contract;
+            const DeviceMoELayerRuntime *runtime;
+            const DeviceNativeQuantisedMatrixDesc *gate;
+            const DeviceNativeQuantisedMatrixDesc *up;
+            const int *original_to_grouped;
+            void *stream;
+            uint64_t generation;
+            int experts;
+        };
+
+        /**
+         * @brief Select the measured exact validation program for a complete runtime plan.
+         * @param table Original capture-owned prepared Gate/Up descriptor declaration.
+         * @param rows Token rows submitted to this producer.
+         * @param capacity Original row capacity of the submitted grouping.
+         * @param top_k Original selected route count per row.
+         * @return Contract forwarded to the device grouping publisher.
+         */
+        [[nodiscard]] CUDAMoERuntimeGateContract runtimeGateContract(
+            const GroupedGateUpDescriptorTable &table, int rows, int capacity, int top_k) const;
+
         /**
          * @brief Publish or adopt one exact down-descriptor table.
          *
@@ -1527,6 +1633,8 @@ namespace llaminar2
         int group_active_expert_slots_ = 0;
         MoEPrefillGroupingProvenance grouped_prefill_grouping_;
             ///< Instance-owned static producer origin; no host copy of live route counts.
+        std::optional<RuntimeGatePlanPublication> runtime_gate_plan_;
+            ///< Immutable submission bindings. Device publication owns all live descriptor bytes.
         int group_slots_cap_ = 0;
         int group_experts_cap_ = 0;
         bool group_buffers_workspace_bound_ = false;

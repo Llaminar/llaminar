@@ -1764,4 +1764,60 @@ TEST(Test__MoEExpertOverlayRuntimePlan, RestoredObservedRouteBindingAuthenticate
     const auto default_bound=bindMoEExpertOverlayPlanToClusterInventory(*authored,inventory);
     EXPECT_THROW((bindMoEExpertOverlayPlanToClusterInventory(*default_bound,inventory,MoEOverlayNodeLocalRouteTransport::MappedSparse)),std::invalid_argument);
 }
+
+/** @test Pure-GPU DeviceResident TieredOverlay binds compact MappedSparse for both prefill and decode. */
+TEST(Test__MoEExpertOverlayRuntimePlan, DeviceResidentTieredOverlayBindsMappedSparseForPrefillAndDecode)
+{
+    using Transport = MoEOverlayNodeLocalRouteTransport;
+    auto inventory = syntheticTwoSocketInventory(/*cuda_rank=*/0, /*rocm_rank=*/1);
+    inventory.ranks[0].gpus.push_back(syntheticGpu(DeviceType::CUDA, 1, inventory.ranks[0].cpu.numa_node));
+    inventory.ranks[0].p2p_cuda_count = 2;
+    inventory.ranks[0].p2p_cuda = {true, true, true, true};
+    inventory.buildNodeAggregations();
+
+    auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+    plan->enabled = true;
+    plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+    plan->residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+    plan->authority_execution = MoEOverlayAuthorityExecutionKind::Unresolved;
+
+    RoutedExpertDomain cuda_dom{};
+    cuda_dom.name = "domain_0";
+    cuda_dom.scope = ExecutionDomainScope::RANK_LOCAL;
+    cuda_dom.backend = CollectiveBackendType::NCCL;
+    cuda_dom.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+    cuda_dom.owner_rank = 0;
+    cuda_dom.world_ranks = {0, 0};
+    cuda_dom.participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)};
+
+    RoutedExpertDomain rocm_dom{};
+    rocm_dom.name = "domain_1";
+    rocm_dom.scope = ExecutionDomainScope::SINGLE;
+    rocm_dom.backend = CollectiveBackendType::RCCL;
+    rocm_dom.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+    rocm_dom.owner_rank = 1;
+    rocm_dom.world_ranks = {1};
+    rocm_dom.participants = {GlobalDeviceAddress::rocm(0)};
+
+    plan->domains = {cuda_dom, rocm_dom};
+    plan->continuation_domain = cuda_dom.name;
+    plan->shared_expert_domain = cuda_dom.name;
+    plan->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+    plan->routed_tiers = {
+        tier("tier_0", cuda_dom.name, 0, false),
+        tier("tier_1", rocm_dom.name, 1, true),
+    };
+
+    const auto bound_dev = bindMoEExpertOverlayPlanToClusterInventory(*plan, inventory);
+    ASSERT_TRUE(bound_dev->observed_route_transport);
+    EXPECT_EQ(bound_dev->observed_route_transport->ordinary_prefill, Transport::MappedSparse);
+    EXPECT_EQ(bound_dev->observed_route_transport->decode, Transport::MappedSparse);
+
+    plan->domains[1] = cpuSingleFallbackDomain("domain_1", /*owner_rank=*/1);
+    plan->domains[1].participants = {GlobalDeviceAddress::cpu(1)};
+    const auto bound_host = bindMoEExpertOverlayPlanToClusterInventory(*plan, inventory);
+    ASSERT_TRUE(bound_host->observed_route_transport);
+    EXPECT_EQ(bound_host->observed_route_transport->ordinary_prefill, Transport::MappedSparse);
+    EXPECT_EQ(bound_host->observed_route_transport->decode, Transport::NativeCollective);
+}
 }

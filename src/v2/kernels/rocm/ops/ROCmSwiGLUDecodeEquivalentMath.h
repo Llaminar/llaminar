@@ -49,6 +49,23 @@ __device__ __forceinline__ float swigluValue(float gate, float up)
 }
 
 /**
+ * @brief Clamped SwiGLU element for experts with a model operand limit.
+ *
+ * A separate overload, not a defaulted limit, so that unclamped callers keep
+ * the exact two-operand program above (register-capped gfx906 megakernels
+ * certify spill-free against it).
+ *
+ * @param gate One gate-projection value.
+ * @param up The corresponding up-projection value.
+ * @param limit Model operand clamp, or <= 0 for the unclamped value.
+ * @return `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
+ */
+__device__ __forceinline__ float swigluValue(float gate, float up, float limit)
+{
+    return llaminar2::device_swiglu_contract::swigluValue(gate, up, limit);
+}
+
+/**
  * @brief Derive the canonical symmetric Q8 scale for one 32-value block.
  *
  * @param maximum_absolute_value Maximum absolute FP32 value in the block.

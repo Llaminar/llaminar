@@ -1457,6 +1457,34 @@ class ProductionParityCampaignTest(unittest.TestCase):
         self.assertFalse(campaigns.preflight_hardware_qualification(
             (local_name, remote_name), requirements, observed)["selected"])
 
+    def test_optional_local_ordinal_zero_requires_exact_isa(self):
+        name = "V2_Integration_CUDA_DeepSeekV4GroupedHCMixerReplay"
+        labels = frozenset(("CUDA", "HardwareOptional", "Devices1", "LocalHostDevices",
+                            "LocalHostOrdinal0", "NativeISA-sm_90"))
+        def row(labels, ranks=None):
+            return campaigns.PreflightRegistration(name, labels, ranks,
+                campaigns.PreflightExecutionLane.EXCLUSIVE, 1)
+        requirements = campaigns.preflight_optional_hardware_requirements((row(labels),))
+        self.assertEqual(requirements[name], {"backend": "cuda", "degree": 1,
+            "locality": "local-host", "native_isa": "sm_90", "ordinal": 0})
+        for zero, selected in (("sm_90", [name]), ("sm_89", []), ("sm_90a", []), ("sm_100", []), (None, [])):
+            with self.subTest(zero=zero):
+                hardware = {"qfn_source_hardware_schema": 2, "scope": "local-host-all-ranks", "devices": [
+                    {"backend": "cuda", "ordinal": 1, "numa_node": 7, "uuid": "peer", "native_isa": "sm_90"}]}
+                if zero is not None:
+                    hardware["devices"].append({"backend": "cuda", "ordinal": 0,
+                        "numa_node": -1, "uuid": "zero", "native_isa": zero})
+                result = campaigns.preflight_hardware_qualification((name,), requirements, hardware)
+                self.assertEqual(result["selected"], selected)
+                if not selected:
+                    with self.assertRaises(ValueError):
+                        campaigns.validate_preflight_qualification([name], {**result, "selected": [name], "unqualified": {}})
+        for invalid in (row(labels - {"LocalHostDevices"}), row(labels - {"NativeISA-sm_90"}),
+                        row(labels, 1), row((labels - {"Devices1"}) | {"Devices2"}),
+                        row(labels | {"NUMALocalOrdinal0"})):
+            with self.assertRaises(RuntimeError):
+                campaigns.preflight_optional_hardware_requirements((invalid,))
+
     def test_original_gpu_bootstrap_address_and_independent_reporters(self):
         """A visible peer cannot supply ordinal zero's identity; independent reporters may share a NUMA node."""
         lane = campaigns.PreflightExecutionLane.EXCLUSIVE

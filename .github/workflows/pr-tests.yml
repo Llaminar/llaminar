@@ -1,0 +1,541 @@
+# @file pr-tests.yml
+# @brief Fan out PR Integration+Release compilation for AVX2 on cloud VMs, fan out AVX2
+#        Unit+host tests across cloud shards, and run parallel CUDA||ROCm -> exclusive GPU
+#        preflight on the AVX2 self-hosted runner using the pre-built staged test-runner image
+#        (zero local compile).
+name: Unit and host gate
+
+# Runner-group access is pinned to this workflow on master. The caller keeps
+# the pull_request event, so checkout still tests its proposed merge commit.
+#
+# Execution topology:
+#   1. Cloud toolchain restore (AVX2 on ubuntu-24.04)
+#   2. Cloud compile fan-out (15 shards for AVX2: cuda:4, rocm:3, cpp:8 on ubuntu-24.04)
+#      compiling both Integration (model-free) and Release (llaminar2) objects
+#   3. Cloud test-runner assembly & digest-pinned GHCR staging (AVX2 on ubuntu-24.04)
+#   4. Parallel test execution (zero compilation on any test runner!):
+#      - 4x ubuntu-24.04 runners: disjoint AVX2 Unit + host shards
+#      - llaminar-develop-avx2: AVX2 GPU hardware preflight (CUDA || ROCm in parallel -> exclusive)
+#   5. Cloud aggregator (ubuntu-24.04): proves exact disjoint completeness across the 4 AVX2
+#      host shards + GPU preflight and emits the required check "PR / Unit + hardware preflight (AVX2)".
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  toolchain:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Prepare PR toolchain (${{ matrix.cpu_isa }})
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu_isa: [AVX2]
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-toolchain-${{ matrix.cpu_isa }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - &prepare-vm
+        name: Prepare the disposable build VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
+      - &buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: v0.38.1
+          driver: docker-container
+          driver-opts: |
+            network=host
+            image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          cache-binary: false
+      - &registry-login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - &cache-identity
+        name: Resolve the exact toolchain cache entry
+        id: toolchain-cache
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+        run: |
+          set -euo pipefail
+          metadata=$(mktemp)
+          python3 scripts/ci/toolchain_cache.py prepare \
+            --root "$RUNNER_TEMP/toolchain-cache-identity" --cpu-isa "$CPU_ISA" \
+            --github-output "$metadata"
+          key=$(sed -n "s/^key_${CPU_ISA,,}=//p" "$metadata")
+          test -n "$key"
+          printf 'key=%s\npath=%s/llaminar-toolchains/%s\n' \
+            "$key" "$RUNNER_TEMP" "${CPU_ISA,,}" >> "$GITHUB_OUTPUT"
+      - name: Check for an exact handoff cache hit
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+      - uses: ./.github/actions/cache-toolchain
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          cpu-isa: ${{ matrix.cpu_isa }}
+      - name: Confirm the prepared toolchain is available for compile shards
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+  compile-shards:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Compile PR shard (${{ matrix.cpu_isa }} / ${{ matrix.shard.id }})
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu_isa: [AVX2]
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 4 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 4 }
+          - { id: cuda-2, kind: cuda, index: 2, count: 4 }
+          - { id: cuda-3, kind: cuda, index: 3, count: 4 }
+          - { id: rocm-0, kind: rocm, index: 0, count: 3 }
+          - { id: rocm-1, kind: rocm, index: 1, count: 3 }
+          - { id: rocm-2, kind: rocm, index: 2, count: 3 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-shard-${{ matrix.cpu_isa }}-${{ matrix.shard.id }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *buildx
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - name: Authenticate the restored OCI image before compiling
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - &ccache-identity
+        name: Prepare PR compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+          TOOLCHAIN_KEY: ${{ steps.toolchain-cache.outputs.key }}
+        run: |
+          set -euo pipefail
+          source_tree=$(git rev-parse HEAD^{tree})
+          test -n "$TOOLCHAIN_KEY"
+          test -n "$source_tree"
+          printf 'pr-prefix=llaminar-pr-ccache-v1-%s-\nmaster-prefix=llaminar-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
+            "$TOOLCHAIN_KEY" "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.pr-prefix }}
+            ${{ steps.ccache-key.outputs.master-prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Compile Integration+Release object shard and export ccache delta
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa "$CPU_ISA" \
+            --build-type Integration+Release \
+            --cmake-targets "v2_unit_gate v2_production_test_preflight_gate" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --network host \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled PR shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cpu_isa }}-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  build-test-runner:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Build and stage PR test-runner (${{ matrix.cpu_isa }})
+    needs: [toolchain, compile-shards]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu_isa: [AVX2]
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-stage-${{ matrix.cpu_isa }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *buildx
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - name: Authenticate the restored OCI image before assembling test-runner
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - *ccache-identity
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.pr-prefix }}
+            ${{ steps.ccache-key.outputs.master-prefix }}
+      - name: Download compiled PR shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cpu_isa }}-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge PR shard compiler objects and guard receipts
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$CCACHE_PATH" \
+            --cpu-isa "$CPU_ISA" \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:4,rocm:3,cpp:8" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar test runner
+            org.opencontainers.image.description=Sealed Unit and ProductionTestPreflight runner
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: Build and stage the sealed PR test-runner image
+        id: stage-test-runner
+        shell: bash
+        env:
+          CPU_ISA: ${{ matrix.cpu_isa }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          set -euo pipefail
+          export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
+          exec python3 scripts/ci/run_image_gate.py \
+            --stage-test-runner \
+            --cpu-isa "$CPU_ISA" \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}" \
+            --output "$RUNNER_TEMP/llaminar-pr-stage-$CPU_ISA"
+      - name: Diagnose runner disk before the BuildKit ccache export
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker system df
+          docker buildx du --verbose | tail -5 || true
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh save "$CCACHE_PATH"
+      - name: Save PR compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+      - name: Upload staged test-runner handoff receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cpu_isa }}
+          path: ${{ runner.temp }}/llaminar-pr-stage-${{ matrix.cpu_isa }}/image-gate.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - name: Retain test-runner build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ github.event.pull_request.number }}-build-${{ matrix.cpu_isa }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-toolchains/*-toolchain.json
+            ${{ runner.temp }}/llaminar-pr-stage-${{ matrix.cpu_isa }}/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-stage-${{ matrix.cpu_isa }}/*/build-*.log
+            ${{ runner.temp }}/llaminar-pr-stage-${{ matrix.cpu_isa }}/*/build-timeline.jsonl
+            ${{ runner.temp }}/llaminar-pr-stage-${{ matrix.cpu_isa }}/*/stage.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  avx2-host-shards:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Unit + host shard (${{ matrix.shard }}/4, AVX2)
+    needs: build-test-runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-avx2-host-${{ matrix.shard }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *registry-login
+      - name: Download staged AVX2 test-runner receipt
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-AVX2
+          path: ${{ runner.temp }}/pr-stage-AVX2
+      - name: Pull staged AVX2 image and run host shard ${{ matrix.shard }}/4
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          staged_ref=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["variants"]["AVX2"]["staged_ref"])' \
+            "$RUNNER_TEMP/pr-stage-AVX2/image-gate.json")
+          test -n "$staged_ref"
+          exec python3 scripts/ci/run_image_gate.py \
+            --cpu-isa AVX2 \
+            --test-staged-image "$staged_ref" \
+            --pr-scope host \
+            --pr-gpus none \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count 4 \
+            --output "$RUNNER_TEMP/llaminar-pr-avx2-shard-$SHARD_INDEX"
+      - name: Upload AVX2 host shard receipt and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-avx2-host-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-pr-avx2-shard-${{ matrix.shard }}/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-avx2-shard-${{ matrix.shard }}/*/pr-tests.log
+            ${{ runner.temp }}/llaminar-pr-avx2-shard-${{ matrix.shard }}/*/pr-tests.process.log
+            ${{ runner.temp }}/llaminar-pr-avx2-shard-${{ matrix.shard }}/*/pr-tests/**
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
+
+  avx2-gpu-preflight:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Hardware preflight (CUDA || ROCm, AVX2)
+    needs: build-test-runner
+    runs-on: llaminar-develop-avx2
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-gpu-AVX2
+      cancel-in-progress: true
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - name: Admit AVX2 on the develop GPU runner
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts/ci")
+          from run_image_gate import require_host_cpu_isa
+          require_host_cpu_isa("AVX2")
+          PY
+      - *registry-login
+      - name: Download staged AVX2 test-runner receipt
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-AVX2
+          path: ${{ runner.temp }}/pr-stage-AVX2
+      - name: Pull staged AVX2 image and run parallel CUDA || ROCm preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          staged_ref=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["variants"]["AVX2"]["staged_ref"])' \
+            "$RUNNER_TEMP/pr-stage-AVX2/image-gate.json")
+          test -n "$staged_ref"
+          exec python3 scripts/ci/run_image_gate.py \
+            --cpu-isa AVX2 \
+            --test-staged-image "$staged_ref" \
+            --pr-scope gpu \
+            --pr-gpus CUDA+ROCm \
+            --parallel-gpu-vendors \
+            --output "$RUNNER_TEMP/llaminar-pr-avx2-gpu"
+      - name: Upload AVX2 GPU preflight receipt and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-avx2-gpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-pr-avx2-gpu/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-avx2-gpu/*/pr-tests/gpu/**
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
+
+  unit-avx2:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Unit + hardware preflight (AVX2)
+    needs: [build-test-runner, avx2-host-shards, avx2-gpu-preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - name: Download AVX2 host shard 0 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-avx2-host-shard-0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-avx2-shards/host-shard-0
+      - name: Download AVX2 host shard 1 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-avx2-host-shard-1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-avx2-shards/host-shard-1
+      - name: Download AVX2 host shard 2 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-avx2-host-shard-2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-avx2-shards/host-shard-2
+      - name: Download AVX2 host shard 3 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-avx2-host-shard-3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-avx2-shards/host-shard-3
+      - name: Download AVX2 GPU preflight evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-avx2-gpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-avx2-shards/gpu
+      - name: Verify complete disjoint AVX2 Unit + host + GPU preflight receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_image_gate.py \
+            --cpu-isa AVX2 \
+            --pr-gpus CUDA+ROCm \
+            --aggregate-pr-shards "$RUNNER_TEMP/pr-avx2-shards" \
+            --expected-host-shards 4 \
+            --output "$RUNNER_TEMP/llaminar-pr-AVX2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Retain aggregated AVX2 PR evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ github.event.pull_request.number }}-AVX2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-pr-AVX2-${{ github.run_id }}-${{ github.run_attempt }}/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-AVX2-${{ github.run_id }}-${{ github.run_attempt }}/pr-validation.json
+          if-no-files-found: warn
+          retention-days: 30

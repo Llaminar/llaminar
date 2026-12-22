@@ -35,6 +35,9 @@
 #include <initializer_list>
 #include <string>
 #include <unistd.h>
+#include <iostream>
+#include <fstream>
+#include <iomanip>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity::qwen36;

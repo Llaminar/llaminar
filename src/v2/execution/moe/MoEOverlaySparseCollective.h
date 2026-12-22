@@ -37,8 +37,12 @@ namespace llaminar2
     class TensorBase;
     class MappedHostTransferRegion;
     class MappedHostTransferArena;
+    class MoEOverlayHostedDispatchArena;
+    struct MoEOverlayHostedDispatchPackLaunch;
+    struct MoEOverlayRoutePlacementDeviceBinding;
     struct MoEOverlayCanonicalRouteTicketControl;
     struct DeviceMoEOverlayEpochTicket;
+    struct RootedFloatRecordRange;
 
     /** @brief Sole owner of the placement epoch in a dispatch publication. */
     enum class MoEOverlayDispatchEpochAuthority : uint8_t
@@ -79,6 +83,8 @@ namespace llaminar2
         int32_t return_logical_row_count = 0;
         int32_t source_device_kind = -1;
         int32_t source_device_ordinal = -1;
+        /** Wire encoding of hidden_rows_fp32 (0 = canonical FP32, 1 = 0-ULP ExactQ8 [qs | scales]). */
+        uint32_t hidden_wire_encoding = 0u;
 
         /** @brief Validate ABI identity, fixed geometry, and live row counts. */
         bool isValid() const noexcept;
@@ -101,7 +107,9 @@ namespace llaminar2
         float *hidden_rows_fp32 = nullptr;
         float *return_rows_fp32 = nullptr;
 
+        /** @return Whether fixed storage and the released row/epoch metadata are valid, including an authenticated empty dispatch. */
         bool isValid() const noexcept;
+        /** @return Whether the positive dense return prefix is complete. Empty canonical work uses its sequenced receipt. */
         bool returnPayloadReady() const noexcept;
     };
 
@@ -136,6 +144,22 @@ namespace llaminar2
             const void *hidden_rows = nullptr;
             size_t hidden_bytes = 0u;
         };
+
+        /**
+         * @brief Bind original mapped addresses for a device-selected hosted dispatch.
+         * @param payload Fixed original router and activation source views.
+         * @param placement Exact request placement bank owner.
+         * @param arena Original device-owned rosters and admitted serial row scratch.
+         * @return Complete capture binding, retaining the same CPU publication protocol.
+         * @throws std::invalid_argument For foreign ownership, geometry or incomplete byte ranges.
+         */
+        [[nodiscard]] MoEOverlayHostedDispatchPackLaunch bindCapturedHostedDispatch(
+            const CapturedDevicePayload &payload,
+            const MoEOverlayRoutePlacementDeviceBinding &placement,
+            const MoEOverlayHostedDispatchArena &arena) const;
+
+        /** @brief Exact mapped payload size (not communication extent) for a positive bucket geometry. */
+        [[nodiscard]] static std::size_t mappedPayloadBytes(int bucket_rows, int top_k, int d_model);
 
         MoEOverlayDispatchTicketStorage() = default;
         ~MoEOverlayDispatchTicketStorage();
@@ -289,6 +313,19 @@ namespace llaminar2
             std::string *error = nullptr) noexcept;
 
         /**
+         * @brief Enqueue payload copies and system-release publication together.
+         *
+         * For decode-sized tickets (<= 64 KiB hidden, <= 4 KiB routes), fuses
+         * all header/route/hidden copies and the release signal into one
+         * single-block kernel node on CUDA and ROCm. Larger prefill payloads
+         * use the multi-block payload copy path followed by timeline release.
+         */
+        bool enqueueCapturedPayloadAndPublication(
+            const CapturedDevicePayload &payload,
+            void *stream,
+            std::string *error = nullptr) noexcept;
+
+        /**
          * @brief Acquire the exact captured payload publication on the host.
          *
          * This bounded wait observes only the isolated timeline word. It never
@@ -302,6 +339,28 @@ namespace llaminar2
 
         /** @return Whether this GPU ticket owns a complete mapped publication edge. */
         bool hasCapturedPublicationContract() const noexcept;
+
+        /** @brief Immutable device aliases for zero-node inline megakernel ticket publication. */
+        struct CapturedDeviceAliases
+        {
+            std::int32_t *logical_row_count = nullptr;
+            std::uint64_t *residency_epoch = nullptr;
+            const std::uint64_t *captured_request_epoch = nullptr;
+            float *routing_indices = nullptr;
+            float *routing_weights = nullptr;
+            float *hidden_rows = nullptr;
+            std::uint32_t *hidden_wire_encoding = nullptr;
+            std::uint64_t *publication_signal = nullptr;
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return routing_indices != nullptr && routing_weights != nullptr &&
+                       hidden_rows != nullptr && publication_signal != nullptr;
+            }
+        };
+
+        /** @return Immutable mapped device aliases for this ticket's source GPU (invalid if unbound). */
+        [[nodiscard]] CapturedDeviceAliases capturedDeviceAliases() const noexcept;
 
     private:
         /** Borrowed from the model-owned runtime table; it outlives every captured replay. */
@@ -387,6 +446,13 @@ namespace llaminar2
              * @return False for invalid ownership, capacity, or sequence state.
              */
             bool publish(size_t live_entry_count) noexcept;
+
+            /**
+             * @brief Release-publish MainPrefill per-token pre-folded fixed-point rows.
+             * @param live_entry_count Number of original route slots covered by the ticket.
+             * @return False for invalid ownership, metadata-only ticket, capacity, or sequence state.
+             */
+            bool publishFixedPointPrefill(size_t live_entry_count) noexcept;
 
             /**
              * @brief Authenticate this exact armed sequence and residency epoch before payload writes.
@@ -549,6 +615,15 @@ namespace llaminar2
         [[nodiscard]] int dModel() const noexcept { return d_model_; }
         /** @return Exact model layer represented by the ticket. */
         [[nodiscard]] int layerIndex() const noexcept { return layer_idx_; }
+        /**
+         * @brief Opt this MainPrefill ticket into per-token pre-folded FixedPoint32Adaptive16 wire format.
+         *
+         * Only MainPrefill buckets enable this mode during graph construction;
+         * decode and MTP verifier buckets retain exact FP32Canonical route transport.
+         */
+        void enablePrefillFixedPoint() noexcept { prefill_fixed_point_enabled_ = true; }
+        /** @return Whether MainPrefill fixed-point pre-folding is enabled on this ticket. */
+        [[nodiscard]] bool prefillFixedPointEnabled() const noexcept { return prefill_fixed_point_enabled_; }
 
         /** @return Host route-slot destination written by the CPU producer. */
         [[nodiscard]] int32_t *originalRouteSlotsHost() const noexcept;
@@ -579,10 +654,12 @@ namespace llaminar2
          * @brief Complete the exact lease and transfer payload ownership to GPU.
          * @param sequence Sequence authenticated by the unique producer lease.
          * @param live_entry_count Number of initialized compact route rows.
+         * @param fixed_point_prefill True to publish with SuccessFixedPoint32Adaptive16 status.
          * @return Whether the exact armed payload was release-published.
          */
         bool publishArmed(
-            uint64_t sequence, size_t live_entry_count) noexcept;
+            uint64_t sequence, size_t live_entry_count,
+            bool fixed_point_prefill = false) noexcept;
         /**
          * @brief Roll back one exact unpublished lease after CPU failure.
          * @param sequence Sequence authenticated by the expiring producer lease.
@@ -604,6 +681,7 @@ namespace llaminar2
         uint64_t workspace_generation_ = 0u;
         uint64_t armed_sequence_ = 0u;
         ProducerLifecycle producer_lifecycle_ = ProducerLifecycle::Unbound;
+        bool prefill_fixed_point_enabled_ = false;
         /** Original immutable setup purpose; never an executable capability. */
         std::optional<ForwardGraphSubmissionIntent> construction_intent_;
     };
@@ -698,6 +776,23 @@ namespace llaminar2
         const MoEOverlaySparseRows& original,
         const cpu::moe::CanonicalShardRouteRecordArgs& records) noexcept;
 
+    /**
+     * @brief Sum per-participant pre-weighted token rows in ascending participant order
+     *        and publish directly to a fixed-point prefill canonical return ticket.
+     *
+     * Each CPU socket pre-folds its local shard routes into one pre-weighted FP32 row per
+     * active token (`num_runs <= row_capacity`) before the cross-socket gather, shrinking
+     * inter-socket bandwidth and root combine traffic by `4x-8x` while quantizing once per
+     * token instead of once per route.
+     */
+    bool combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+        MoEOverlayCanonicalRouteReturnTicketStorage& ticket,
+        MoEOverlayCanonicalRouteReturnTicketStorage::Publication& publication,
+        const MoEOverlaySparseRows& original,
+        std::span<const float> gathered_records,
+        std::span<const RootedFloatRecordRange> source_ranges,
+        std::span<const size_t> run_starts) noexcept;
+
     enum class MoEOverlayCollectiveDirection : uint8_t
     {
         Dispatch = 0,
@@ -787,6 +882,8 @@ namespace llaminar2
         /** Immutable interpretation of @ref hidden_rows_fp32 for this view. */
         MoEOverlayActivationHiddenPayloadLayout hidden_payload_layout =
             MoEOverlayActivationHiddenPayloadLayout::CompactRows;
+        /** When true, each row in @ref hidden_rows_fp32 (at row stride @ref d_model floats) carries 0-ULP ExactQ8 wire (`[int8_t qs[d_model] | float scales[d_model/32]]`). */
+        bool hidden_rows_exact_q8 = false;
 
         int32_t *row_ids_host = nullptr;
         int32_t *entry_offsets_host = nullptr;

@@ -13,9 +13,11 @@
 #include <cstdio>
 #include <cstdint>
 
-#include "../../common/NativeEmbeddingDecode.h"
-#include "../../common/NativeEmbeddingLayout.h"
+#include "CUDADSparkDraftInput.h"
+
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 extern "C"
 {
@@ -214,25 +216,10 @@ __global__ void cuda_embedding_native_source_kernel(
             source + size_t(local) * row_bytes, column, tables);
 }
 
-/**
- * @brief Validate the complete source layout and submit its specialized lookup.
- * @tparam Format Original table format; never selected from an output dtype.
- * @param source Immutable prepared bytes.
- * @param ids Ordered device token source.
- * @param output Full-width FP32 output.
- * @param rows Live row count for this captured executable.
- * @param width Logical embedding width.
- * @param vocab Locally owned original source rows.
- * @param offset Global start of the local vocabulary shard.
- * @param layout Sole physical byte/stride authority from preparation.
- * @param tables Setup-bound codebook view.
- * @param stream Exact non-null launch stream.
- * @return Backend launch status; incompatible geometry is an error.
- */
+/** @brief Authenticate the admitted original source layout and its immutable IQ grids. */
 template<llaminar2::TensorType Format>
-cudaError_t launchNativeSource(const void *source, const int *ids, float *output,
-    int rows, int width, int vocab, int offset, llaminar2::NativeEmbeddingLayout layout,
-    llaminar2::NativeEmbeddingIQTables tables, cudaStream_t stream)
+bool validatesNativeSource(int width, int vocab, llaminar2::NativeEmbeddingLayout layout,
+    llaminar2::NativeEmbeddingIQTables tables)
 {
     using Block = typename llaminar2::native_embedding::SourceBlock<Format>::type;
     const size_t blocks = size_t(width) / Block::BLOCK_SIZE + (size_t(width) % Block::BLOCK_SIZE != 0);
@@ -240,19 +227,29 @@ cudaError_t launchNativeSource(const void *source, const int *ids, float *output
         layout.blocks_per_row != blocks || layout.row_stride_bytes != blocks * sizeof(Block) ||
         size_t(vocab) > std::numeric_limits<size_t>::max() / layout.row_stride_bytes ||
         layout.byte_size != size_t(vocab) * layout.row_stride_bytes)
-        return cudaErrorInvalidValue;
+        return false;
     if constexpr (Format == llaminar2::TensorType::IQ1_S || Format == llaminar2::TensorType::IQ1_M)
-        { if (!tables.iq1s) return cudaErrorInvalidValue; }
+        { if (!tables.iq1s) return false; }
     if constexpr (Format == llaminar2::TensorType::IQ2_XXS)
-        { if (!tables.iq2xxs) return cudaErrorInvalidValue; }
+        { if (!tables.iq2xxs) return false; }
     if constexpr (Format == llaminar2::TensorType::IQ2_XS)
-        { if (!tables.iq2xs) return cudaErrorInvalidValue; }
+        { if (!tables.iq2xs) return false; }
     if constexpr (Format == llaminar2::TensorType::IQ2_S)
-        { if (!tables.iq2s) return cudaErrorInvalidValue; }
+        { if (!tables.iq2s) return false; }
     if constexpr (Format == llaminar2::TensorType::IQ3_XXS)
-        { if (!tables.iq3xxs) return cudaErrorInvalidValue; }
+        { if (!tables.iq3xxs) return false; }
     if constexpr (Format == llaminar2::TensorType::IQ3_S)
-        { if (!tables.iq3s) return cudaErrorInvalidValue; }
+        { if (!tables.iq3s) return false; }
+    return true;
+}
+
+/** @brief Record the ordinary gather from the shared exact source-format admission. */
+template<llaminar2::TensorType Format>
+cudaError_t launchNativeSource(const void *source, const int *ids, float *output,
+    int rows, int width, int vocab, int offset, llaminar2::NativeEmbeddingLayout layout,
+    llaminar2::NativeEmbeddingIQTables tables, cudaStream_t stream)
+{
+    if (!validatesNativeSource<Format>(width, vocab, layout, tables)) return cudaErrorInvalidValue;
     const size_t total = size_t(rows) * size_t(width);
     constexpr unsigned threads = 256;
     const size_t blocks_in_grid = total / threads + (total % threads != 0);
@@ -261,6 +258,86 @@ cudaError_t launchNativeSource(const void *source, const int *ids, float *output
         static_cast<const unsigned char *>(source), ids, output, total, width, vocab, offset,
         layout.row_stride_bytes, tables);
     return cudaGetLastError();
+}
+
+/** @brief Dispatch the original quantized format inventory for either row-publication owner. */
+template<class Launch>
+cudaError_t dispatchNativeSource(llaminar2::TensorType type, const Launch &launch)
+{
+#define LLAMINAR_EMBED_SOURCE(TYPE) case llaminar2::TensorType::TYPE: return launch.template operator()<llaminar2::TensorType::TYPE>()
+    switch (type)
+    {
+        LLAMINAR_EMBED_SOURCE(Q4_0);
+        LLAMINAR_EMBED_SOURCE(Q4_1);
+        LLAMINAR_EMBED_SOURCE(Q5_0);
+        LLAMINAR_EMBED_SOURCE(Q5_1);
+        LLAMINAR_EMBED_SOURCE(Q8_0);
+        LLAMINAR_EMBED_SOURCE(Q8_1);
+        LLAMINAR_EMBED_SOURCE(Q2_0);
+        LLAMINAR_EMBED_SOURCE(Q2_K);
+        LLAMINAR_EMBED_SOURCE(Q3_K);
+        LLAMINAR_EMBED_SOURCE(Q4_K);
+        LLAMINAR_EMBED_SOURCE(Q5_K);
+        LLAMINAR_EMBED_SOURCE(Q6_K);
+        LLAMINAR_EMBED_SOURCE(Q8_K);
+        LLAMINAR_EMBED_SOURCE(IQ1_S);
+        LLAMINAR_EMBED_SOURCE(IQ1_M);
+        LLAMINAR_EMBED_SOURCE(IQ2_XXS);
+        LLAMINAR_EMBED_SOURCE(IQ2_XS);
+        LLAMINAR_EMBED_SOURCE(IQ2_S);
+        LLAMINAR_EMBED_SOURCE(IQ3_XXS);
+        LLAMINAR_EMBED_SOURCE(IQ3_S);
+        LLAMINAR_EMBED_SOURCE(IQ4_NL);
+        LLAMINAR_EMBED_SOURCE(IQ4_XS);
+        LLAMINAR_EMBED_SOURCE(MXFP4);
+    default: return cudaErrorInvalidValue;
+    }
+#undef LLAMINAR_EMBED_SOURCE
+}
+
+using llaminar2::TensorType;
+using llaminar2::deepseek4::CUDADSparkDraftInput;
+
+/** @brief Decode one original floating or packed input column, preserving its original FP32 rounding. */
+template<TensorType Source>
+__device__ __forceinline__ float draftEmbeddingColumn(const CUDADSparkDraftInput &a, int token, unsigned column)
+{
+    if constexpr (Source == TensorType::FP32)
+        return static_cast<const float *>(a.embeddingSource)[size_t(token) * a.hidden + column];
+    else if constexpr (Source == TensorType::FP16 || Source == TensorType::BF16)
+    {
+        const auto bits = static_cast<const std::uint16_t *>(a.embeddingSource)[size_t(token) * a.hidden + column];
+        if constexpr (Source == TensorType::FP16)
+            return __half2float(__ushort_as_half(bits));
+        else
+            return __uint_as_float(static_cast<unsigned>(bits) << 16);
+    }
+    else
+        return llaminar2::native_embedding::decode<Source>(
+            static_cast<const unsigned char *>(a.embeddingSource) + size_t(token) * a.packedLayout.row_stride_bytes,
+            column, a.tables);
+}
+
+/** @brief Every thread owns one live embedding column and its HC repeats; column zero also publishes the row IDs. */
+template<TensorType Source>
+__global__ void publishDraftInputKernel(const __grid_constant__ CUDADSparkDraftInput a, size_t values)
+{
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= values) return;
+    const auto row = index / static_cast<unsigned>(a.hidden);
+    const auto column = static_cast<unsigned>(index % static_cast<unsigned>(a.hidden));
+    const auto &b = a.inputs;
+    const int frontier = *b.committedFrontier, anchor = *b.anchor;
+    if (frontier <= 0 || frontier > b.contextLimit - b.blockRows || anchor < 0 || anchor >= b.vocab) __trap();
+    const int token = row == 0 ? anchor : b.noiseToken;
+    const auto value = draftEmbeddingColumn<Source>(a, token, column);
+    a.embedding[index] = value;
+    for (int j = 0; j < a.hc; ++j) a.trunk[(row * a.hc + j) * a.hidden + column] = value;
+    if (!column)
+    {
+        b.positions[row] = frontier + static_cast<int>(row);
+        b.tokens[row] = token;
+    }
 }
 } // namespace
 
@@ -285,34 +362,49 @@ extern "C" cudaError_t launch_embedding_lookup_native(
 {
     if (!stream || !source || !ids || !output || rows <= 0 || width <= 0 || vocab <= 0 || offset < 0)
         return cudaErrorInvalidValue;
-#define LLAMINAR_EMBED_SOURCE(TYPE) \
-    case llaminar2::TensorType::TYPE: return launchNativeSource<llaminar2::TensorType::TYPE>( \
-        source, ids, output, rows, width, vocab, offset, layout, tables, stream)
-    switch (layout.source_type)
+    return dispatchNativeSource(layout.source_type, [&]<llaminar2::TensorType Format>() {
+        return launchNativeSource<Format>(source, ids, output, rows, width, vocab, offset, layout, tables, stream);
+    });
+}
+
+/** @copydoc llaminar2::deepseek4::runCUDADSparkDraftInput */
+void llaminar2::deepseek4::runCUDADSparkDraftInput(const CUDADSparkDraftInput &a, void *exactStream)
+{
+    const auto stream = static_cast<cudaStream_t>(exactStream);
+    const auto &b = a.inputs;
+    if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
+        b.blockRows <= 0 || b.contextLimit < b.blockRows || b.vocab <= 0 || b.noiseToken < 0 || b.noiseToken >= b.vocab ||
+        !b.committedFrontier || !b.anchor || !b.positions || !b.tokens || b.positions == b.tokens ||
+        b.positions == b.committedFrontier || b.positions == b.anchor || b.tokens == b.committedFrontier || b.tokens == b.anchor ||
+        a.hidden <= 0 || a.hc <= 0 || !a.embeddingSource || !a.embedding || !a.trunk || a.embedding == a.trunk ||
+        a.embeddingSource == a.embedding || a.embeddingSource == a.trunk)
+        throw std::invalid_argument("DSpark draft input requires original source, exact stream and disjoint arena views");
+    const auto values = size_t(b.blockRows) * size_t(a.hidden);
+    constexpr unsigned threads = 256;
+    const auto blocks = values / threads + (values % threads != 0u);
+    if (values > std::numeric_limits<size_t>::max() / sizeof(float) / a.hc ||
+        blocks > std::numeric_limits<int>::max())
+        throw std::invalid_argument("DSpark draft input extent exceeds native indexing");
+    const auto submit = [&]<TensorType Format>() -> cudaError_t {
+        publishDraftInputKernel<Format><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(a, values);
+        return cudaGetLastError();
+    };
+    cudaError_t status;
+    switch (a.sourceType)
     {
-        LLAMINAR_EMBED_SOURCE(Q4_0);
-        LLAMINAR_EMBED_SOURCE(Q4_1);
-        LLAMINAR_EMBED_SOURCE(Q5_0);
-        LLAMINAR_EMBED_SOURCE(Q5_1);
-        LLAMINAR_EMBED_SOURCE(Q8_0);
-        LLAMINAR_EMBED_SOURCE(Q8_1);
-        LLAMINAR_EMBED_SOURCE(Q2_K);
-        LLAMINAR_EMBED_SOURCE(Q3_K);
-        LLAMINAR_EMBED_SOURCE(Q4_K);
-        LLAMINAR_EMBED_SOURCE(Q5_K);
-        LLAMINAR_EMBED_SOURCE(Q6_K);
-        LLAMINAR_EMBED_SOURCE(Q8_K);
-        LLAMINAR_EMBED_SOURCE(IQ1_S);
-        LLAMINAR_EMBED_SOURCE(IQ1_M);
-        LLAMINAR_EMBED_SOURCE(IQ2_XXS);
-        LLAMINAR_EMBED_SOURCE(IQ2_XS);
-        LLAMINAR_EMBED_SOURCE(IQ2_S);
-        LLAMINAR_EMBED_SOURCE(IQ3_XXS);
-        LLAMINAR_EMBED_SOURCE(IQ3_S);
-        LLAMINAR_EMBED_SOURCE(IQ4_NL);
-        LLAMINAR_EMBED_SOURCE(IQ4_XS);
-        LLAMINAR_EMBED_SOURCE(MXFP4);
-    default: return cudaErrorInvalidValue;
+    case TensorType::FP32: status = submit.template operator()<TensorType::FP32>(); break;
+    case TensorType::FP16: status = submit.template operator()<TensorType::FP16>(); break;
+    case TensorType::BF16: status = submit.template operator()<TensorType::BF16>(); break;
+    default:
+        if (a.packedLayout.source_type != a.sourceType)
+            throw std::invalid_argument("DSpark draft input lost the target's prepared source codebook");
+        status = dispatchNativeSource(a.sourceType, [&]<TensorType Format>() {
+            if (!validatesNativeSource<Format>(a.hidden, b.vocab, a.packedLayout, a.tables))
+                return cudaErrorInvalidValue;
+            return submit.template operator()<Format>();
+        });
+        break;
     }
-#undef LLAMINAR_EMBED_SOURCE
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("DSpark CUDA draft input: ") + cudaGetErrorString(status));
 }

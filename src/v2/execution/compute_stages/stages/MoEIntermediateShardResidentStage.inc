@@ -123,20 +123,18 @@ public:
         // tensors or a different output selection on the same prepared owner.
         auto descriptors=MoESelectedDescriptorDemand::ExternalTables;
 #ifdef HAVE_ROCM
-        if(implementation_==rocm::FullNativeHCFFNImplementation::RetainedGFX906M1) {
-            descriptors=MoESelectedDescriptorDemand::AcquiredBankOnly;
-            for(const auto& name:graph.getExecutionOrder()) {
-                const auto* node=graph.getNode(name);
-                const auto* consumer=dynamic_cast<const IMoESelectedDescriptorConsumer*>(node->stage.get());
-                if(!consumer)continue;
-                for(const auto& read:consumer->selectedDescriptorReads()) {
-                    if(read.producer!=name_)continue;
-                    if(read.runtime!=binding_->params.runtime||read.model_layer!=binding_->layer||
-                       node->stage->device()!=device()||
-                       std::find(node->dependencies.begin(),node->dependencies.end(),name_)==node->dependencies.end())
-                        throw std::invalid_argument("Selected MoE descriptor read lost its producer, participant, or layer binding");
-                    descriptors=MoESelectedDescriptorDemand::ExternalTables;
-                }
+        descriptors=MoESelectedDescriptorDemand::AcquiredBankOnly;
+        for(const auto& name:graph.getExecutionOrder()) {
+            const auto* node=graph.getNode(name);
+            const auto* consumer=dynamic_cast<const IMoESelectedDescriptorConsumer*>(node->stage.get());
+            if(!consumer)continue;
+            for(const auto& read:consumer->selectedDescriptorReads()) {
+                if(read.producer!=name_)continue;
+                if(read.runtime!=binding_->params.runtime||read.model_layer!=binding_->layer||
+                   node->stage->device()!=device()||
+                   std::find(node->dependencies.begin(),node->dependencies.end(),name_)==node->dependencies.end())
+                    throw std::invalid_argument("Selected MoE descriptor read lost its producer, participant, or layer binding");
+                descriptors=MoESelectedDescriptorDemand::ExternalTables;
             }
         }
 #endif
@@ -189,6 +187,8 @@ public:
         request.runtime=p.runtime->deviceLayerState(binding_->layer);
         request.hidden=dynamic_cast<TensorBase *>(p.hidden.tensor);
         request.rows=p.live_rows.value_or(DeviceRowRange::fullyActive(1));
+        request.routed_activation=p.swiglu_activation;
+        request.shared_activation=shared_.swiglu_activation;
         request.gate_up_table=binding_->prepared->gate;request.down_table=binding_->prepared->down;
         request.top_k=p.top_k;request.shared=descriptor_;request.shared_input_gate=input_gate_;
         request.route_contributions=p.route_partials.tensor;request.routed_output=p.output.tensor;
@@ -302,6 +302,7 @@ public:
         if(native_router_){mix(reinterpret_cast<std::uintptr_t>(native_router_->gate_weights));mix(native_router_->norm_topk_prob);}
         for(const auto &output:outputs()){mix(reinterpret_cast<std::uintptr_t>(output.tensor));mix(static_cast<unsigned>(output.id));}
         for(const auto *weight:{input_gate_,shared_.gate_w,shared_.up_w,shared_.down_w})mix(reinterpret_cast<std::uintptr_t>(weight));
+        mix(shared_.swiglu_activation.captureWord());
         mix(shared_.intermediate);mix(reinterpret_cast<std::uintptr_t>(shared_.prepared_store));
         // The declarative signature must not change merely because the arena
         // became physical. Native preparation separately seals its complete
@@ -372,12 +373,9 @@ public:
 #ifdef HAVE_ROCM
         if(native_router_)
         {
-            if(full_prefix_&&implementation_==rocm::FullNativeHCFFNImplementation::RetainedGFX906M1)
-                requirements.merge(rocm::retainedM1HCFFNWorkspace());
-            else
-                MoEWorkspaceBuffers::add(requirements,MoEWorkspaceBuffers::NATIVE_LAYOUT_BARRIER,
-                    (full_prefix_?rocm::fullNativeHCFFNSlotBytes(implementation_):NativeLayoutBarrierLayout::bytes)*
-                        MoEWorkspaceBuffers::kGroupedDescriptorTableSlots,WorkspaceContentLifetime::SerialGraphFamily);
+            MoEWorkspaceBuffers::add(requirements,MoEWorkspaceBuffers::NATIVE_LAYOUT_BARRIER,
+                (full_prefix_?rocm::fullNativeHCFFNSlotBytes(implementation_):NativeLayoutBarrierLayout::bytes)*
+                    MoEWorkspaceBuffers::kGroupedDescriptorTableSlots,WorkspaceContentLifetime::SerialGraphFamily);
         }
 #else
         if(native_router_)throw std::logic_error("Native-layout router FFN workspace requires ROCm");

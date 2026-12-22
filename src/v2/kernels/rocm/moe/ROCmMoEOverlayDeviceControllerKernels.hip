@@ -70,6 +70,53 @@ extern "C" bool hipMoEOverlayRunDeviceControllerAction(
     return llaminar2::dispatchMoEOverlayControllerAction(
         launch->action, [&]<llaminar2::MoEOverlayDeviceControllerAction Action>()
         {
+            if constexpr (Action ==
+                llaminar2::MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
+            {
+                hipLaunchKernelGGL(
+                    llaminar2::moe_overlay_controller_device::
+                        authorDynamicPolicyPrepareHeaderKernel,
+                    dim3(1u),
+                    dim3(llaminar2::moe_overlay_controller_device::
+                             kControllerThreads),
+                    0u,
+                    reinterpret_cast<hipStream_t>(stream),
+                    *launch);
+                if (hipGetLastError() != hipSuccess)
+                    return false;
+                const std::uint32_t layer_grid =
+                    launch->policy_workspace.shape.layers > 0u
+                        ? launch->policy_workspace.shape.layers
+                        : 1u;
+                if (launch->policy_workspace.shape.targets <=
+                    llaminar2::moe_overlay_controller_device::
+                        kDynamicAuthorMaxSmemMatrixTargets)
+                {
+                    hipLaunchKernelGGL(
+                        llaminar2::moe_overlay_controller_device::
+                            authorDynamicPolicyPrepareLayersKernel<true>,
+                        dim3(layer_grid),
+                        dim3(llaminar2::moe_overlay_controller_device::
+                                 kControllerThreads),
+                        0u,
+                        reinterpret_cast<hipStream_t>(stream),
+                        *launch);
+                }
+                else
+                {
+                    hipLaunchKernelGGL(
+                        llaminar2::moe_overlay_controller_device::
+                            authorDynamicPolicyPrepareLayersKernel<false>,
+                        dim3(layer_grid),
+                        dim3(llaminar2::moe_overlay_controller_device::
+                                 kControllerThreads),
+                        0u,
+                        reinterpret_cast<hipStream_t>(stream),
+                        *launch);
+                }
+                if (hipGetLastError() != hipSuccess)
+                    return false;
+            }
             hipLaunchKernelGGL(
                 llaminar2::moe_overlay_controller_device::controllerActionKernel<Action>,
                 dim3(1u),

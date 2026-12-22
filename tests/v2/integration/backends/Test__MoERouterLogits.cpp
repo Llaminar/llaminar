@@ -137,12 +137,16 @@ namespace llaminar2::test
             ASSERT_EQ(nodes.size(), 2u);
             const auto logits_node = std::find_if(nodes.begin(), nodes.end(), [](const auto &node)
             {
-                return node.name.find("gate_logits_q8_grouped_verifier_kernel") != std::string::npos;
+                return node.name.find("gate_logits_q8_grouped_verifier_kernel") != std::string::npos ||
+                    node.name.find("gate_logits_q8_btree_db_exact_kernel") != std::string::npos;
             });
             ASSERT_NE(logits_node, nodes.end());
-            EXPECT_EQ(logits_node->block_x, width <= 2048 ? 64u : 128u);
+            const bool btree_db =
+                logits_node->name.find("gate_logits_q8_btree_db_exact_kernel") != std::string::npos;
+            EXPECT_EQ(logits_node->block_x, btree_db ? 256u : (width <= 2048 ? 64u : 128u));
             EXPECT_EQ(logits_node->local_memory_bytes_per_thread, 0u);
-            EXPECT_EQ(logits_node->grid_x, static_cast<unsigned>(experts));
+            EXPECT_EQ(logits_node->grid_x, btree_db ? static_cast<unsigned>((experts + 31) / 32)
+                                                    : static_cast<unsigned>(experts));
             EXPECT_EQ(logits_node->grid_y, static_cast<unsigned>((rows + 15) / 16));
             requireRouterLogits(graph->instantiate(), "router logits instantiate");
 

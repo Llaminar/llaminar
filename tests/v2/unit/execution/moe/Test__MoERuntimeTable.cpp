@@ -24,6 +24,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2::test
 {

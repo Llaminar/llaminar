@@ -13,6 +13,7 @@
 #include "config/TensorParallelConfig.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "planning/ModelMemoryProfile.h"
 #include <cstddef>
 
@@ -50,6 +51,9 @@ struct ActivationGraphMemoryGeometry
     RoutedExpertComputePolicy routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
         ///< Frozen physical expert layout; determines which publication banks exist.
     GPUExpertIntermediateTiling gpu_expert_intermediate_tiling = GPUExpertIntermediateTiling::Coarse128;
+    /** Same certified native graph declaration as the fixed routed projection quote. */
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
     int mtp_target_query_rows = 2;  ///< Flattened maximum verifier-row capacity.
     int retained_mtp_candidate_rows = 0; ///< Explicit retained QSA target bank; zero when MTP capacity is absent.
     MTPTerminalLogitsLayout mtp_terminal_logits_layout =
@@ -82,6 +86,26 @@ public:
      * @return Resolved physical roots consumed by the same arena registration API.
      */
     static GraphArenaStorageLayout declareCPUStorage(const ModelMemoryProfile &profile,
+        const ActivationGraphMemoryGeometry &geometry, DeviceId device);
+
+    /**
+     * @brief Resolve the production schema's physical roots for any allocator.
+     * @details The one schema/formula projection behind declareCPUStorage()
+     * and device admission of schema-priced models (DeepSeek-V4).
+     */
+    static GraphArenaStorageLayout declareSchemaStorage(const ModelMemoryProfile &profile,
+        const ActivationGraphMemoryGeometry &geometry, DeviceId device);
+
+    /**
+     * @brief Exact GPU graph-arena bytes of a DeepSeek-V4 participant.
+     * @details Sums the same resolved roots the orchestrator registers,
+     * including every DeepSeek-V4 state bank (packed window ring, FP32
+     * compressor state, packed compressed/indexer pools, bounded indexer
+     * scratch), plus request seeds. Cross-checks the declared DeepSeek-V4
+     * roots against deepSeekV4ArenaExtensionBytes(); its canonical cache owns
+     * no KV payload, so these banks are charged exactly once.
+     */
+    static std::size_t deepSeekV4DeviceArenaBytes(const ModelMemoryProfile &profile,
         const ActivationGraphMemoryGeometry &geometry, DeviceId device);
 
     /**

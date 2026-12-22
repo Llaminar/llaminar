@@ -326,7 +326,7 @@ TEST(Test__NUMAAllocator, FirstTouchPlacementPreparesBeforeBorrowingAndRestoresE
     }
 }
 
-TEST(Test__NUMAAllocator, FirstTouchPlacementPolicyRejectionRestoresBothSettings)
+TEST(Test__NUMAAllocator, FirstTouchPlacementPolicyRejectionRestoresAffinityOnly)
 {
     // The probe observes the memory-policy protocol of a NUMA kernel.
     ScopedNonNUMAKernelEvidenceForTest numa_kernel(ScopedNonNUMAKernelEvidenceForTest::numaKernel());
@@ -338,12 +338,16 @@ TEST(Test__NUMAAllocator, FirstTouchPlacementPolicyRejectionRestoresBothSettings
         PlacementFaultScope scope(probe);
         EXPECT_EQ(allocator.allocateOnNode(4096, -1, 4096), nullptr);
         after = placementCallerMask();
-        EXPECT_EQ(probe.policy_writes, 2u);
+        // The rejected policy write was never published, so it is the only
+        // policy write and there is no policy restoration; the published CPU
+        // write is restored exactly.
+        EXPECT_EQ(probe.policy_writes, 1u);
         EXPECT_EQ(probe.affinity_writes, 2u);
-        EXPECT_TRUE(probe.policy_restored);
+        EXPECT_FALSE(probe.policy_restored);
         EXPECT_TRUE(probe.affinity_restored);
         EXPECT_FALSE(probe.borrowed);
         EXPECT_EQ(probe.mode, MPOL_PREFERRED);
+        // Rejection leaves the original preferred-node mask intact.
         EXPECT_EQ(probe.nodes[0], 1ul);
     }
     EXPECT_TRUE(CPU_EQUAL(&incoming, &after));
@@ -395,7 +399,7 @@ TEST(Test__NUMAAllocator, FirstTouchPlacementRestorationErrorsAndContradictionsA
             PlacementFaultScope scope(probe);
             void *memory = allocator.allocateOnNode(4096, -1, 4096);
             if (memory) allocator.free(memory, 4096);
-        }()), "cannot restore first-touch thread placement");
+        }()), "cannot restore exact first-touch caller placement");
     }
     // A rejected policy still requires verification of both original settings.
     // Failure to restore the already-published affinity write must be fatal.
@@ -404,7 +408,7 @@ TEST(Test__NUMAAllocator, FirstTouchPlacementRestorationErrorsAndContradictionsA
         PlacementProbe probe; probe.fault = PlacementFault::RejectPolicyAndRestoreAffinity;
         PlacementFaultScope scope(probe);
         (void)allocator.allocateOnNode(4096, -1, 4096);
-    }()), "cannot restore first-touch thread placement");
+    }()), "cannot restore exact first-touch caller placement");
 }
 
 
@@ -761,7 +765,7 @@ TEST(Test__NUMAAllocator, DedicatedMappingsSurviveAlternatingNodeChurn)
     }
 }
 
-TEST(Test__NUMAAllocator, HugePageAdvisedMappingsRetainExactFirstTouchNode)
+TEST(Test__NUMAAllocator, GuardedExactNodeRootsRetainFirstTouchNode)
 {
     NUMAAllocator &allocator = NUMAAllocator::instance();
     if (!allocator.isNUMAAvailable())
@@ -775,12 +779,12 @@ TEST(Test__NUMAAllocator, HugePageAdvisedMappingsRetainExactFirstTouchNode)
     constexpr int rounds = 16;
     for (int round = 0; round < rounds; ++round)
     {
-        const int target_node = cpu_nodes[round % cpu_nodes.size()];
-        auto storage =
-            AlignedVector<std::uint8_t>::pageMappedUninitialized(
-                mapping_bytes);
-        ASSERT_TRUE(allocator.prepareExternalReceiveRangeOnNode(
-            storage.data(), storage.size(), target_node));
+        const int target_node = round % allocator.numNUMANodes();
+        // Use the same typed exact-node path as production staging and slot
+        // roots. Ordinary page mappings may be THP-backed and are not an
+        // exact-placement allocator on fragmented kernels.
+        auto storage = CPUStoragePlacement::onNode(target_node)
+                           .allocateUnadmitted<std::uint8_t>(mapping_bytes);
 
         for (size_t offset = 0; offset < storage.allocationBytes();
              offset += page_size)
@@ -1181,5 +1185,53 @@ TEST(Test__NUMAAllocator, LargeAllocation)
     else
     {
         GTEST_SKIP() << "System doesn't have enough memory for 100MB allocation";
+    }
+}
+
+TEST(Test__NUMAAllocator, ParallelLargeExternalRangeCertifiesEveryPageOnTargetNode)
+{
+    auto &allocator = NUMAAllocator::instance();
+    if (!allocator.isNUMAAvailable())
+    {
+        GTEST_SKIP() << "NUMA not available";
+    }
+
+    constexpr size_t kSize = 48u * 1024u * 1024u; // >= 32 MiB parallel first-touch threshold
+    void *region = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(region, MAP_FAILED);
+    struct UnmapGuard
+    {
+        void *ptr;
+        size_t len;
+        ~UnmapGuard() { ::munmap(ptr, len); }
+    } guard{region, kSize};
+
+    const int nodes = allocator.numNUMANodes();
+    ASSERT_GE(nodes, 1);
+    const auto incoming_affinity = placementCallerMask();
+    for (int node = 0; node < std::min(nodes, 2); ++node)
+    {
+        SCOPED_TRACE(node);
+        // Probe single-page capability first so constrained containers skip cleanly.
+        void *probe = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(probe, MAP_FAILED);
+        const bool capable = allocator.prepareExternalReceiveRangeOnNode(probe, 4096, node);
+        ::munmap(probe, 4096);
+        if (!capable)
+            continue;
+
+        ASSERT_TRUE(allocator.prepareExternalReceiveRangeOnNode(region, kSize, node));
+        const auto after_affinity = placementCallerMask();
+        EXPECT_TRUE(CPU_EQUAL(&incoming_affinity, &after_affinity));
+        for (const size_t offset : {size_t{0}, size_t{4096}, size_t{16u * 1024u * 1024u},
+                                    size_t{24u * 1024u * 1024u + 4096},
+                                    size_t{32u * 1024u * 1024u}, kSize - 4096})
+        {
+            EXPECT_EQ(allocator.getNUMANodeForAddress(
+                          static_cast<uint8_t *>(region) + offset),
+                      node);
+        }
     }
 }

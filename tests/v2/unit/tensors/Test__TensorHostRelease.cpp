@@ -416,7 +416,7 @@ TEST(Test__TensorHostRelease, AllNativeRawViewsRetireIndependentlyAndFollowRoot)
     std::vector<TensorType> types{TensorType::FP32,TensorType::FP16,TensorType::BF16,TensorType::Q16_1};
     for(int id=0;id<=64;++id)
         if(NativeEmbeddingLayout::supports(static_cast<TensorType>(id)))types.push_back(static_cast<TensorType>(id));
-    ASSERT_EQ(types.size(),26u); // Includes MXFP4 (GGUF type 39).
+    ASSERT_EQ(types.size(),27u); // Includes MXFP4 (GGUF type 39) and Q2_0.
     for(const auto type:types)
     {
         SCOPED_TRACE(static_cast<int>(type));

@@ -212,7 +212,7 @@ std::vector<float> preparedRouteRows(const Engines& engines,int intermediate,
 /** @brief Exercise complete native sources without inventing CPU device ordinal1. */
 void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& create,
     const std::array<ExpertWeightFormat,3>& format,int hidden_columns=H,int intermediate=F,
-    size_t recordedFragmentBytes=0,bool packedCollectiveReplay=false) {
+    bool requireFileDensity=false,bool packedCollectiveReplay=false,size_t recordedFragmentBytes=0) {
     const int H=hidden_columns,F=intermediate;
     MoEOverlayLayerWeightManifest manifest{3,{{{ExpertTierWeightProjection::Gate,F,H,format[0]},
         {ExpertTierWeightProjection::Up,F,H,format[1]},{ExpertTierWeightProjection::Down,H,F,format[2]}}}};
@@ -275,6 +275,17 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
                 const auto expected=resolveExpertPreparedProjectionMemoryGeometry(rectangle.rows,rectangle.columns,format[projection]).cpu_bytes;
                 EXPECT_LE(actual,expected);
                 EXPECT_LT(expected-actual,hostPageBytes());
+                if (requireFileDensity)
+                {
+                    // The recording owns the original N/K cut, not a fixed
+                    // prepared allocation size. Price the actual GGUF rows
+                    // using the canonical local allocator and SIMD N padding.
+                    const auto paddedRows = (compact->rows() + 63u) / 64u * 64u;
+                    ASSERT_EQ(compact->size_bytes() % compact->rows(), 0u);
+                    const auto sourcePayloadBytes = paddedRows * (compact->size_bytes() / compact->rows());
+                    EXPECT_EQ(packed.preparedBytes(), sourcePayloadBytes);
+                    EXPECT_EQ(actual, CPUStoragePlacement::local().physicalBytes<uint8_t>(sourcePayloadBytes));
+                }
                 observedBytes[participant][expert]+=actual;
             }
             EXPECT_EQ(std::memcmp(source->raw_data(),original.data(),original.size()),0);
@@ -488,7 +499,7 @@ TEST(CPUExpertShardExecution, PreparedNativeSourceAllFormatsAndSerialRows) {
 
 namespace llaminar2::test {
 namespace {
-/** @brief Execute one observed original source class, keeping its own exact allocation expectation. */
+/** @brief Execute an observed QFN source class with density-exact native fragments. */
 void qfnOriginalClass(TensorType gateType,TensorType downType,size_t fragmentBytes,bool packed=false) {
     if(!hasCPUBackend())initCPUBackend(-1);
     TeamScope team(1);
@@ -501,7 +512,7 @@ void qfnOriginalClass(TensorType gateType,TensorType downType,size_t fragmentByt
     const auto& gate=find(gateType);const auto& down=find(downType);
     const auto gateFormat=ExpertWeightFormat::nativeQuantised({gate.source_codebook_id,gate.source_is_superblock,true});
     const auto downFormat=ExpertWeightFormat::nativeQuantised({down.source_codebook_id,down.source_is_superblock,true});
-    preparedNativeMatrix({gate.create,gate.create,down.create},{gateFormat,gateFormat,downFormat},2560,640,fragmentBytes,packed);
+    preparedNativeMatrix({gate.create,gate.create,down.create},{gateFormat,gateFormat,downFormat},2560,640,true,packed,fragmentBytes);
 }
 }
 /** @test The43-layer original Q4_K/Q5_1 class executes native320+320 fragments. */
@@ -512,7 +523,7 @@ TEST(CPUExpertShardExecution, QFNOriginalMixedFormatsAndNative320Cuts) {
 TEST(CPUExpertShardExecution, QFNOriginalQ4KQ8_0Native320Cuts) {
     recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,2052096);
 }
-/** @test The1-layer original Q5_K/Q8_0 class cannot borrow the common class byte quote. */
+/** @test The1-layer original Q5_K/Q8_0 class prices its own source cuts. */
 TEST(CPUExpertShardExecution, QFNOriginalQ5KQ8_0Native320Cuts) {
     recordReplayScope();qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2871296);
 }
@@ -527,7 +538,7 @@ TEST(CPUExpertShardExecution, PreparedPackedSourceRecordsAllFormatsAndPhases) {
     for(const auto& format:quantizedMoEVerifierFormats()) {
         SCOPED_TRACE(format.label);
         const auto identity=ExpertWeightFormat::nativeQuantised({format.source_codebook_id,format.source_is_superblock,true});
-        preparedNativeMatrix({format.create,format.create,format.create},{identity,identity,identity},H,F,0,true);
+        preparedNativeMatrix({format.create,format.create,format.create},{identity,identity,identity},H,F,false,true);
     }
     for(const auto type:{TensorType::FP32,TensorType::FP16,TensorType::BF16}) {
         const QuantizedVerifierWeightCreator create=[type](const auto& shape,uint32_t seed)->std::unique_ptr<TensorBase> {
@@ -536,7 +547,7 @@ TEST(CPUExpertShardExecution, PreparedPackedSourceRecordsAllFormatsAndPhases) {
             return TestTensorFactory::createBF16Random(shape,-0.02f,0.02f,seed);
         };
         const auto identity=ExpertWeightFormat::floating(type);
-        preparedNativeMatrix({create,create,create},{identity,identity,identity},H,F,0,true);
+        preparedNativeMatrix({create,create,create},{identity,identity,identity},H,F,false,true);
     }
 }
 TEST(CPUExpertShardExecution, PreparedPackedQFNMixedClasses) {

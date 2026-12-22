@@ -439,6 +439,17 @@ namespace llaminar2
          */
         bool isAllocated() const { return allocated_; }
 
+        /** @return Whether an instance-owned companion allocation uses this arena's exact PMA. */
+        /** @brief Require an original GPU activation root charged to this arena's authority. */
+        void requireAccountedGPUActivationRoot(BufferId id, DeviceId device) const;
+
+        /** @return The original authority, retained by cold bindings until storage sealing. */
+        [[nodiscard]] std::shared_ptr<const PhysicalMemoryAuthority> physicalMemoryAuthority() const noexcept
+        { return config_.physical_memory_authority; }
+
+        [[nodiscard]] bool usesPhysicalMemoryAuthority(const PhysicalMemoryAuthority &authority) const noexcept
+        { return config_.physical_memory_authority.get() == &authority; }
+
         /**
          * @brief Iterate over all registered BufferIds.
          *
@@ -475,6 +486,7 @@ namespace llaminar2
             size_t rows = 0;
             size_t cols = 0;
             const char *dtype = nullptr;
+            std::optional<TensorType> device_only_type; ///< Typed PMA-backed root, allocated at first device output.
             DeviceId home_device;
 
             // Coherence

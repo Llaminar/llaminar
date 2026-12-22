@@ -78,6 +78,9 @@
 
 #include "../../../utils/TestTensorFactory.h"
 #include "../../../utils/GraphArenaTestHarness.h"
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+#include "../../backends/CUDAMoEArrivalPoolProof.h"
+#endif
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -3019,6 +3022,47 @@ TEST_F(CachedGraphReplayExecutionTest, BoundedHelperRejectsOversizedNativeGraph)
             EXPECT_FALSE(segment.capture->hasExecutable());
 }
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+/** @test Final-owner CUDA arrival lowering fits the same opaque pool admission model. */
+TEST_F(CachedGraphReplayExecutionTest, CUDAMoEArrivalFinalOwnersFitNativePool)
+{
+    SKIP_IF_NO_GPU();
+    ASSERT_NE(gpu_ctx_, nullptr);
+    ASSERT_NE(device_ctx_, nullptr);
+    using Owner = CUDAMoEArrivalPoolOwner;
+    const auto device = device_ctx_->deviceId();
+    const auto scope = graphObservationScope(device);
+    for (const bool mixed_families : {false, true})
+    {
+        SCOPED_TRACE(mixed_families);
+        using Role = CUDAArrivalOwnerRole;
+        for (const auto [owner, role] : {
+                std::pair{Owner::StandaloneCopy, Role::MaintenanceCopy},
+                std::pair{Owner::StandaloneCadence, Role::StandaloneCadence},
+                std::pair{Owner::OrdinaryDecode, Role::GenerationParent},
+                std::pair{Owner::NativeMTPFixed, Role::GenerationParent},
+                std::pair{Owner::NativeMTPDynamic, Role::GenerationParent},
+                std::pair{Owner::OrdinaryFollower, Role::PipelineFollower},
+                std::pair{Owner::SpeculativeFollower, Role::PipelineFollower},
+                std::pair{Owner::ForwardTimeline, Role::PrefixDecode},
+                std::pair{Owner::ForwardTimeline, Role::RestoredPrefixBridge},
+                std::pair{Owner::ForwardTimeline, Role::PrefixRehydration}})
+        {
+            SCOPED_TRACE(static_cast<int>(owner));
+            SCOPED_TRACE(static_cast<int>(role));
+            ASSERT_NO_FATAL_FAILURE(proveCUDAMoEArrivalPool(*gpu_ctx_, device, scope, owner, role, mixed_families, 1u));
+        }
+        // Each arrival site records 2 compute nodes (producer + arrival); 512 sites = 1024 hard ceiling.
+        for (const std::size_t sites : {64u, 512u})
+        {
+            SCOPED_TRACE(sites);
+            ASSERT_NO_FATAL_FAILURE(proveCUDAMoEArrivalPool(*gpu_ctx_, device, scope,
+                Owner::ForwardTimeline, Role::Prefill, mixed_families, sites));
+        }
+    }
+}
+#endif
+
 /**
  * @test Production-scale checkpoint capture remains VRAM-local and publishes
  *       through one whole-arena D2H acquisition.
@@ -3038,7 +3082,8 @@ TEST_F(CachedGraphReplayExecutionTest,
     ASSERT_NE(gpu_ctx_, nullptr);
     ASSERT_NE(device_ctx_, nullptr);
 
-    constexpr size_t kCheckpointCount = 1525u;
+    // Match the Layer-1 1,024-compute-node graph ceiling (64 MiB device arena, 1 bulk D2H).
+    constexpr size_t kCheckpointCount = 1024u;
     constexpr size_t kElementsPerCheckpoint = 16u * 1024u;
     constexpr size_t kExpectedArenaBytes =
         kCheckpointCount * kElementsPerCheckpoint * sizeof(float);

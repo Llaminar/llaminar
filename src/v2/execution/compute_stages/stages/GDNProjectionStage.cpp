@@ -16,7 +16,12 @@
  */
 
 #include "GDNProjectionStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/common/VerifierGDNBundle.h"
+#include "kernels/common/Q8ResidualCorrection.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#endif
 #include "../ComputeStageUtils.h"
 #include "../../../loaders/PreparedWeightStore.h"
 #include "../../../tensors/Tensors.h"
@@ -296,7 +301,8 @@ namespace llaminar2
 
     uint64_t GDNProjectionStage::graphCaptureVariantSignature() const
     {
-        if (params_.qkv_operand_precision == QuantizedActivationOperandPrecision::SingleQ8)
+        if (params_.qkv_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
+            !params_.prefill_live_rows.has_value())
             return 0; // Preserve the existing default bundle recording contract.
         uint64_t signature = 0x47444e514b560001ULL;
         const auto mix = [&](uint64_t value)
@@ -327,8 +333,12 @@ namespace llaminar2
             mix(reinterpret_cast<std::uintptr_t>(tensor));
         const std::array refs{params_.prepared_ref_qkv, params_.prepared_ref_z,
                               params_.prepared_ref_a, params_.prepared_ref_b};
-        for (const auto &ref : refs)
+        const std::uint64_t store_epoch =
+            params_.prepared_store ? params_.prepared_store->mutationEpoch() : 0u;
+        const bool epoch_hit = (store_epoch != 0u && store_epoch == sig_cache_store_epoch_);
+        for (std::size_t idx = 0; idx < refs.size(); ++idx)
         {
+            const auto &ref = refs[idx];
             mix(ref.has_value());
             if (ref)
             {
@@ -340,13 +350,31 @@ namespace llaminar2
                 // Resolve through the immutable store, never the lazy stage
                 // cache: prepareGraphLaunch cannot change this identity merely
                 // by filling cached GEMM pointers or binding a stream.
-                auto *engine = params_.prepared_store
-                    ? params_.prepared_store->gemmKernel(*ref) : nullptr;
+                // Keying on mutationEpoch() preserves exact Rule-13 invalidation
+                // without per-token shared_mutex contention across GPU workers.
+                ITensorGemm *engine = nullptr;
+                std::uint64_t prec = 0u;
+                if (epoch_hit)
+                {
+                    engine = sig_cache_engines_[idx];
+                    prec = sig_cache_precisions_[idx];
+                }
+                else
+                {
+                    engine = params_.prepared_store
+                        ? params_.prepared_store->gemmKernel(*ref) : nullptr;
+                    if (engine)
+                        prec = static_cast<std::uint64_t>(engine->floatingActivationOperandPrecision());
+                    sig_cache_engines_[idx] = engine;
+                    sig_cache_precisions_[idx] = prec;
+                }
                 mix(reinterpret_cast<std::uintptr_t>(engine));
                 if (engine)
-                    mix(static_cast<uint64_t>(engine->floatingActivationOperandPrecision()));
+                    mix(prec);
             }
         }
+        if (!epoch_hit && store_epoch != 0u)
+            sig_cache_store_epoch_ = store_epoch;
         const auto mixRows = [&](const std::optional<DeviceRowRange> &rows)
         {
             mix(rows.has_value());
@@ -364,6 +392,7 @@ namespace llaminar2
         mix(params_.force_decode_equivalent_verifier_prefill);
         mixRows(params_.verifier_row_range);
         mixRows(params_.qkv_row_range);
+        mixRows(params_.prefill_live_rows);
         return signature ? signature : 1;
     }
 
@@ -764,6 +793,12 @@ namespace llaminar2
             return false;
         }
 
+        std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+        if (params_.prefill_live_rows.has_value() && M > 1 && params_.device_id.is_gpu())
+        {
+            prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
+        }
+
         const bool homogeneous_projection_kernels = !corrected_qkv &&
             fusedProjectionCompatible(gemm_qkv, gemm_z, native_codebooks[0], native_codebooks[1]) &&
             fusedProjectionCompatible(gemm_qkv, gemm_a, native_codebooks[0], native_codebooks[2]) &&
@@ -865,8 +900,29 @@ namespace llaminar2
                 return true;
             };
 
+#ifdef HAVE_ROCM
+            std::optional<rocm::ROCmPreQuantizedPrimaryQ8Scope> reuse_primary_q8_scope;
+            const bool qkv_quantized_all_sibling_rows =
+                !params_.qkv_row_range ||
+                params_.qkv_row_range->captureIdentity().count == nullptr ||
+                (params_.prefill_live_rows.has_value() &&
+                 params_.prefill_live_rows->captureIdentity() ==
+                     params_.qkv_row_range->captureIdentity());
+            if (corrected_qkv && qkv_quantized_all_sibling_rows &&
+                params_.device_id.is_rocm() && M > 1 && bound_workspace_)
+            {
+                reuse_primary_q8_scope.emplace(
+                    A_base->gpu_data_ptr(),
+                    bound_workspace_->getBuffer(kGPUProjectionPrimaryQ8),
+                    bound_workspace_->getBuffer(kGPUProjectionPrimaryQ8Scales),
+                    M, K, params_.device_id.ordinal, gpuStream());
+            }
+#endif
             if (!runFusedSubgroups(/*require_native_compatibility=*/true))
                 return false;
+#ifdef HAVE_ROCM
+            reuse_primary_q8_scope.reset();
+#endif
             if (!runFusedSubgroups(/*require_native_compatibility=*/false))
                 return false;
 
@@ -917,10 +973,16 @@ namespace llaminar2
     size_t GDNProjectionStage::estimatedMemoryBytes() const
     {
         const size_t M = static_cast<size_t>(params_.m);
+        const size_t K = static_cast<size_t>(params_.k);
         // Read input once, read 4 weight matrices, write 4 outputs
-        const size_t input_bytes = M * params_.k * sizeof(float);
+        const size_t input_bytes = M * K * sizeof(float);
         const size_t output_bytes = M * (params_.n_qkv + params_.n_z + params_.n_a + params_.n_b) * sizeof(float);
-        return input_bytes + output_bytes;
+        const size_t weight_bytes =
+            estimatedWeightMatrixBytes(params_.w_qkv, static_cast<size_t>(params_.n_qkv), K) +
+            estimatedWeightMatrixBytes(params_.w_z, static_cast<size_t>(params_.n_z), K) +
+            estimatedWeightMatrixBytes(params_.w_a, static_cast<size_t>(params_.n_a), K) +
+            estimatedWeightMatrixBytes(params_.w_b, static_cast<size_t>(params_.n_b), K);
+        return input_bytes + weight_bytes + output_bytes;
     }
 
     bool GDNProjectionStage::supportsBackend(ComputeBackendType backend) const

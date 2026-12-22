@@ -142,6 +142,11 @@ namespace llaminar2
             orch_runner_->setDecodeStepTokenBudget(max_tokens);
     }
 
+    void InferenceRunnerAdapter::setDecodeStepBudget(DecodeStepBudget budget)
+    {
+        if (orch_runner_) orch_runner_->setDecodeStepBudget(budget);
+    }
+
     DecodeStepOutput InferenceRunnerAdapter::decodeStepForBenchmark()
     {
         if (!orch_runner_)

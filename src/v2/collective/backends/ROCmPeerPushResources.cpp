@@ -67,7 +67,7 @@ namespace llaminar2
         owner->endpoint_ = {static_cast<float *>(owner->slab_), reinterpret_cast<std::uint64_t *>(
             static_cast<unsigned char *>(owner->slab_) + layout.inboxBytes())};
         owner->binding_.endpoints = owner->table_;
-        requireHIP(hipMemsetAsync(owner->endpoint_.flags, 0, layout.flagBytes(), static_cast<hipStream_t>(stream)), "initial flag publication");
+        requireHIP(hipMemsetAsync(owner->slab_, 0, owner->slab_lease_.bytes(), static_cast<hipStream_t>(stream)), "initial inbox and flag publication");
         owner->state_ = State::Unpublished;
         return owner;
     }

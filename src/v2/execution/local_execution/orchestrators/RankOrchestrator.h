@@ -80,6 +80,7 @@
 #include <type_traits>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -276,6 +277,9 @@ namespace llaminar2
             std::shared_ptr<const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>>
                 attention_participants;
 
+            /// Retained source-qualified dense assignment shared by BOM and prepared weight construction.
+            std::shared_ptr<const TensorParallelConfig> retained_local_tp_assignment;
+
             /// Maximum sequence length
             size_t max_seq_len = 4096;
 
@@ -295,6 +299,7 @@ namespace llaminar2
 
             /// Activation precision for intermediate buffers
             ActivationPrecision activation_precision = ActivationPrecision::FP32;
+            deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
             /// Preserve the selected attention implementation across TP composition.
             FusedAttentionBackend fused_attention_backend = FusedAttentionBackend::JIT;
@@ -315,9 +320,12 @@ namespace llaminar2
             ImmutableLookupSchedule ngram_lookup_schedule=ImmutableLookupSchedule::ConsumerScheduled; ///< Original planned phase policy.
             std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement; ///< Exact PMA-selected rank placement.
             std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services; ///< SAME pre-quota rank declaration retained by every TP/PP child.
+            LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass; ///< Track 70 PMA-admitted M=1 LMHead shadow screen policy.
 
             /// Multi-token prediction feature gates and verification mode.
             MTPRuntimeConfig mtp;
+            /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+            std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
             /// Routed MoE expert execution mode for standard Qwen3.5 MoE.
             RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
@@ -583,11 +591,14 @@ namespace llaminar2
          * @param model_ctx Model context with weights and metadata
          * @param config Multi-device configuration
          * @param tp_ctx Optional pre-constructed LOCAL TP context (ownership transferred)
+         * @param precreated_pp_stage_tp_contexts Optional stage-indexed pre-constructed
+         *        LOCAL TP contexts for multi-GPU LOCAL PP stages (ownership transferred per stage)
          */
         RankOrchestrator(
             std::shared_ptr<IModelContext> model_ctx,
             const Config &config,
-            std::unique_ptr<ILocalTPContext> tp_ctx = nullptr);
+            std::unique_ptr<ILocalTPContext> tp_ctx = nullptr,
+            std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts = nullptr);
 
         /** @brief Retire composed PP parents before their borrowed participant owners. */
         ~RankOrchestrator() override;
@@ -1057,6 +1068,9 @@ namespace llaminar2
          */
         bool initializePromptRepetitionHistory(
             std::span<const int32_t> unique_tokens, int request_index = 0) override;
+
+        /** @brief Stage prompt-embedding rows on every participant (each owns its bank). */
+        bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
 
         bool configureMTPRequestPenaltyPolicy(
             const MTPRequestPenaltyPolicy &policy) override;
@@ -1955,9 +1969,11 @@ namespace llaminar2
          * @brief Initialize device runners for PP mode
          *
          * Creates one DeviceGraphOrchestrator per PP stage (or one
-         * RankOrchestrator per stage for TP+PP mode).
+         * RankOrchestrator per stage for TP+PP mode), adopting any
+         * pre-constructed per-stage LOCAL TP context owned by the caller.
          */
-        void initializePPDeviceRunners();
+        void initializePPDeviceRunners(
+            std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts = nullptr);
 
         /**
          * @brief Freeze the participant-local graph order for LocalPP.
@@ -2306,6 +2322,8 @@ namespace llaminar2
         /** Per-participant authenticated tickets retained between observe/submit. */
         std::vector<sampling_math::DeviceGenerationDispatchTicket>
             rank_hosted_device_generation_tickets_;
+        /** Reusable worker-result scratch avoiding per-step heap allocs on hosted fan-outs. */
+        std::vector<TPWorkerPool::WorkerResult> hosted_worker_results_scratch_;
         /**
          * @brief Rank-owned admission state for the first hosted transaction.
          *

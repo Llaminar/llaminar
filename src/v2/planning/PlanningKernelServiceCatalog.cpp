@@ -789,7 +789,7 @@ namespace llaminar2
                                     // all recording ends before allocation/instantiate.
                                     const char *name=stage==ColdStage::Payload?"payload":stage==ColdStage::Storage?"storage":
                                         stage==ColdStage::Capture?"capture":"instantiate_warmup";
-                                    LOG_INFO("[PlanningProjectionCohort] discovery_rank=" << rank << " rows=" << (phase==0?1:std::holds_alternative<PlanningFP32ArithmeticPlan>(plan)?PlanningFP32ArithmeticPlan::kPrefillRows:std::get<PlanningProjectionServicePlan>(plan).prefillRows())
+                                    LOG_INFO("[PlanningProjectionCohort] discovery_rank=" << rank << " rows=" << (phase==0?(std::holds_alternative<PlanningFP32ArithmeticPlan>(plan)?PlanningFP32ArithmeticPlan::kPrefillRows:std::get<PlanningProjectionServicePlan>(plan).prefillRows()):1)
                                         << " stage=" << name << " completed_participants=" << slots.size() << " seconds="
                                         << std::chrono::duration<double>(std::chrono::steady_clock::now()-stage_begin).count());
                                 }

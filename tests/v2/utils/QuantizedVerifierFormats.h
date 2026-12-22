@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "CanonicalVerifierFormatLabels.h"
 #include "TestTensorFactory.h"
 
 #include "loaders/gpu_pipeline/RepackFormat.h"
@@ -125,7 +126,24 @@ namespace llaminar2::test
             {"MXFP4", TensorType::MXFP4, kNativeQuantisedMXFP4Codebook, false, kNativeQuantisedMXFP4Codebook,
              [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createMXFP4Random(shape, seed); }},
+            {"Q2_0", TensorType::Q2_0, kNativeQuantisedQ2_0Codebook, false, kNativeQuantisedQ2_0Codebook,
+             [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
+             { return TestTensorFactory::createQ2_0Random(shape, seed); }},
         };
+        static const bool validated = []()
+        {
+            if (formats.size() != kCanonicalQuantizedVerifierFormatLabels.size())
+                throw std::logic_error("quantizedVerifierFormats() count diverged from CanonicalVerifierFormatLabels.h");
+            for (size_t idx = 0; idx < formats.size(); ++idx)
+            {
+                if (std::string_view(formats[idx].label) != kCanonicalQuantizedVerifierFormatLabels[idx])
+                    throw std::logic_error(
+                        std::string("quantizedVerifierFormats() label diverged from CanonicalVerifierFormatLabels.h: ") +
+                        formats[idx].label + " != " + kCanonicalQuantizedVerifierFormatLabels[idx]);
+            }
+            return true;
+        }();
+        (void)validated;
         return formats;
     }
 

@@ -401,6 +401,12 @@ namespace llaminar2
         std::vector<MoEOverlayActivationLocalLaneBinding> local_lanes;
         /** Original source-prepared joint map; only cold source geometry selects return roles. */
         std::shared_ptr<const MoEExpertOwnerMap> original_cpu_joint_owners;
+        /** Enable ExactQ8 dispatch + FixedPoint32Adaptive16 pre-folded return on GPU-to-GPU MainPrefill (and 0-ULP ExactQ8 dispatch on Decode/Verifier). */
+        bool enable_gpu_prefill_fp16_wire = false;
+        /** Enable FixedPoint32Adaptive16 pre-folded return on GPU-to-GPU MappedSparse Decode/Verifier as well (when continuation fold uses FixedPoint32Adaptive16). */
+        bool enable_gpu_decode_fixed_point_return = false;
+        /** Enable 0-ULP ExactQ8 dispatch-only wire on GPU-to-CPU MainPrefill (M>1) when routed experts are NativeQuantised and d_model % 32 == 0. */
+        bool enable_cpu_prefill_exact_q8_wire = false;
     };
 
     /**

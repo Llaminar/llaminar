@@ -14,14 +14,17 @@
 #include "ImmutableRowTable.h"
 #include "memory/NUMAAllocator.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -381,6 +384,10 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (state.ram == MAP_FAILED)
         ioError("anonymous mmap", state.source.path);
+#ifdef MADV_HUGEPAGE
+    if (physical >= 4u * 1024u * 1024u)
+        (void)::madvise(state.ram, physical, MADV_HUGEPAGE);
+#endif
     // Exact-node locality uses the existing first-touch/certification authority
     // before any source read. Task policy deliberately leaves fresh pages
     // untouched: pread faults them under inherited Linux task/system policy.
@@ -389,21 +396,69 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
         !NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(state.ram, physical, *node))
         throw std::runtime_error("immutable row table RAM NUMA placement failed for node " +
                                  std::to_string(*node));
-    std::size_t done = 0;
-    while (done < state.counters.table_file_bytes)
+    const auto readSpan = [&](std::size_t begin, std::size_t end)
     {
-        // Large sequential reads are setup work, not captured execution.
-        const auto wanted = std::min<std::size_t>(state.counters.table_file_bytes - done,
-                                                16u * 1024u * 1024u);
-        const auto result = ::pread(state.fd, static_cast<std::byte *>(state.ram) + done,
-            wanted, static_cast<off_t>(state.source.file_offset + done));
-        if (result < 0 && errno == EINTR)
-            continue;
-        if (result < 0)
-            ioError("pread", state.source.path);
-        if (result == 0)
-            throw std::runtime_error("immutable row table truncated during RAM load");
-        done += static_cast<std::size_t>(result);
+        std::size_t done = begin;
+        while (done < end)
+        {
+            // Large sequential reads are setup work, not captured execution.
+            const auto wanted = std::min<std::size_t>(end - done, 16u * 1024u * 1024u);
+            const auto result = ::pread(state.fd, static_cast<std::byte *>(state.ram) + done,
+                wanted, static_cast<off_t>(state.source.file_offset + done));
+            if (result < 0 && errno == EINTR)
+                continue;
+            if (result < 0)
+                ioError("pread", state.source.path);
+            if (result == 0)
+                throw std::runtime_error("immutable row table truncated during RAM load");
+            done += static_cast<std::size_t>(result);
+        }
+    };
+    const std::size_t total_bytes = state.counters.table_file_bytes;
+    constexpr std::size_t kParallelReadThresholdBytes = 32u * 1024u * 1024u;
+    constexpr std::size_t kParallelReadChunkBytes = 16u * 1024u * 1024u;
+    if (total_bytes < kParallelReadThresholdBytes)
+    {
+        readSpan(0, total_bytes);
+    }
+    else
+    {
+        const std::size_t max_workers = std::min<std::size_t>(
+            16u, std::max<std::size_t>(1u, std::thread::hardware_concurrency()));
+        const std::size_t worker_count = std::min(
+            max_workers, std::max<std::size_t>(1u, total_bytes / kParallelReadChunkBytes));
+        const std::size_t chunks = (total_bytes + kParallelReadChunkBytes - 1u) / kParallelReadChunkBytes;
+        const std::size_t chunks_per_worker = (chunks + worker_count - 1u) / worker_count;
+        std::mutex err_mutex;
+        std::exception_ptr first_error;
+        std::atomic<bool> failed{false};
+        const auto runWorker = [&](std::size_t w)
+        {
+            const std::size_t begin = std::min(total_bytes, w * chunks_per_worker * kParallelReadChunkBytes);
+            const std::size_t end = std::min(total_bytes, (w + 1u) * chunks_per_worker * kParallelReadChunkBytes);
+            if (begin >= end || failed.load(std::memory_order_relaxed))
+                return;
+            try
+            {
+                readSpan(begin, end);
+            }
+            catch (...)
+            {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard lock(err_mutex);
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+        };
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count - 1u);
+        for (std::size_t w = 1u; w < worker_count; ++w)
+            workers.emplace_back(runWorker, w);
+        runWorker(0u);
+        for (auto &worker : workers)
+            worker.join();
+        if (first_error)
+            std::rethrow_exception(first_error);
     }
     state.requireUnchanged();
     if (::mprotect(state.ram, physical, PROT_READ) != 0)
@@ -446,6 +501,37 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
     for (const auto id : ids)
         if (id < 0 || static_cast<std::uint64_t>(id) >= state.source.rows)
             throw std::out_of_range("immutable row gather ID exceeds table rows");
+    if (state.policy.storage() == ImmutableRowStorage::RAM && state.ram != MAP_FAILED)
+    {
+        {
+            std::lock_guard lock(state.mutex);
+            state.requireUnchanged();
+        }
+        // Immutable RAM mapping has zero mutable window state; releasing state.mutex
+        // lets concurrent GPU lookup workers gather in parallel with software prefetch.
+        const auto *ram_base = static_cast<const std::byte *>(state.ram);
+        auto *out = destination.data();
+        const std::size_t n = ids.size();
+        constexpr std::size_t kPrefetchDist = 16;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (i + kPrefetchDist < n)
+            {
+                const auto pf_off = static_cast<std::uint64_t>(ids[i + kPrefetchDist]) * row_bytes;
+                __builtin_prefetch(ram_base + pf_off, 0, 0);
+                if (row_bytes > 64)
+                    __builtin_prefetch(ram_base + pf_off + 64, 0, 0);
+            }
+            const auto off = static_cast<std::uint64_t>(ids[i]) * row_bytes;
+            std::memcpy(out, ram_base + off, row_bytes);
+            out += row_bytes;
+        }
+        std::lock_guard lock(state.mutex);
+        ++state.counters.requests;
+        state.counters.rows += n;
+        state.counters.copied_bytes += destination.size();
+        return {0, 0, 0};
+    }
     std::lock_guard lock(state.mutex);
     state.requireUnchanged();
     // One mutex interval owns both snapshots and every resolver/copy between

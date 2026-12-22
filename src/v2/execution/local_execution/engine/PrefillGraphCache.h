@@ -17,6 +17,7 @@
 #include "../../../backends/DeviceId.h"
 #include "../graph/ComputeGraph.h"
 #include "../graph/GraphCaptureGuard.h"
+#include "../graph/StageTimeline.h"
 #include "../../compute_stages/IComputeStage.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 
@@ -138,6 +139,8 @@ namespace llaminar2
     {
         PrefillGraphCacheKey key;
         PrefillGraphPhase phase = PrefillGraphPhase::Cold;
+        /// Retained diagnostic per-stage timing events recorded into `capture` (declared first so `capture` retires first).
+        std::unique_ptr<StageTimeline> captured_stage_timeline;
         std::unique_ptr<IGPUGraphCapture> capture; ///< GPU graph object
         size_t node_count = 0;                     ///< Nodes in captured graph
         uint64_t capture_timestamp_ns = 0;         ///< When capture completed
@@ -237,6 +240,11 @@ namespace llaminar2
          * @param dependency_ledger Optional frozen arena dependency plan. The
          *        production prefill executor always supplies one; controller unit
          *        tests without tensors may omit it.
+         * @param expected_cuda_arrival_sites Original declared live-update sites; ordinary graphs declare zero.
+         * @param model_layer_count Optional distinct transformer/MTP layer count covered by the
+         *        captured graph (falls back to `key.layer_count` when zero).
+         * @param enforce_per_layer_compute_node_budget Enforce Layer-2 `min(1024, 32 + 8*L)`
+         *        per-layer budget in addition to the unconditional Layer-1 `<= 1024` ceiling.
          * @return true only when recording, capture closure, and graph
          *         instantiation all succeed. A false body result leaves the entry
          *         Cold and is never retried through eager execution.
@@ -246,7 +254,14 @@ namespace llaminar2
             IWorkerGPUContext *gpu_ctx,
             void *stream,
             const std::function<bool()> &record_graph_body,
-            GraphCaptureDependencyLedger *dependency_ledger = nullptr);
+            GraphCaptureDependencyLedger *dependency_ledger = nullptr,
+            std::unique_ptr<StageTimeline> captured_stage_timeline = nullptr,
+            std::size_t expected_cuda_arrival_sites = 0u,
+            std::size_t model_layer_count = 0u,
+            bool enforce_per_layer_compute_node_budget = true);
+
+        /// Return retained diagnostic captured-graph stage timeline for a ready entry, or nullptr.
+        StageTimeline *capturedStageTimeline(const PrefillGraphCacheKey &key);
 
         /// Launch (replay) the cached graph.
         /// Returns false if not Ready or launch fails.

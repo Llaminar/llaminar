@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <filesystem>
 
 namespace llaminar2
 {

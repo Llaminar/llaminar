@@ -20,6 +20,7 @@
  */
 
 #pragma once
+#include "../PromptEmbeddingRows.h"
 #include "snapshots/SnapshotInfo.h"
 #include "execution/serving/ServingWindowDecode.h"
 #include "execution/serving/ServingBatch.h"
@@ -28,6 +29,7 @@
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "../../backends/DeviceId.h"
 #include "../../config/OrchestrationConfig.h"
+#include "../config/DecodeStepBudget.h"
 #include "../prefix_cache/PrefixCacheStateProbe.h"
 #include "../InferenceReadiness.h"
 #include "../moe/MoEOptimizationStatus.h"
@@ -393,6 +395,7 @@ namespace llaminar2
         std::vector<int32_t> tokens; ///< Generated tokens
         std::vector<float> logprobs; ///< Log probabilities (optional)
         bool is_complete{false};     ///< Whether generation is complete (EOS reached)
+        bool reached_context_limit{false}; ///< Whether generation hit the admitted context/KV ceiling (finish_reason="length")
         std::string error;           ///< Error message if failed (empty on success)
         /** Typed state effect populated by forced-continuation operations. */
         ReturnedTokenCommitState returned_token_commit =
@@ -508,6 +511,18 @@ namespace llaminar2
          * @return true on success, false on failure (check lastError())
          */
         virtual bool prefill(const std::vector<int32_t> &tokens) = 0;
+
+        /**
+         * @brief Attach prompt-embedding replacement rows (multimodal input) to the next prefill().
+         * @param rows Immutable rows indexed by prompt position; consumed by exactly one prefill().
+         * @return False when this runner cannot apply multimodal rows at all.
+         * @details A runner that accepts the rows must apply them or fail that
+         * prefill; it may never silently run the prompt as text.
+         */
+        virtual bool setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
+        {
+            return !rows;
+        }
 
         /**
          * @brief Observe completion of the latest inference transaction for host timing.
@@ -903,6 +918,9 @@ namespace llaminar2
          */
         virtual void setDecodeStepTokenBudget(int max_tokens) { (void)max_tokens; }
 
+        /** @brief Set a public step's positive bound and explicit request-continuation policy. */
+        virtual void setDecodeStepBudget(DecodeStepBudget budget) { setDecodeStepTokenBudget(budget.tokens()); }
+
         /**
          * @brief Retire a completed decode transaction into maintenance policy.
          *
@@ -1134,6 +1152,8 @@ namespace llaminar2
          * runner's primary device.
          */
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
+
+
 
         // =====================================================================
         // Advanced

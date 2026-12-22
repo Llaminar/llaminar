@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {
@@ -156,8 +157,14 @@ namespace llaminar2
     } // namespace
 
     MoEOverlayMaintenanceBoundaryGate::MoEOverlayMaintenanceBoundaryGate(
-        std::uint64_t required_tokens)
-        : required_tokens_(required_tokens)
+        std::uint64_t required_tokens,
+        std::uint64_t prefill_required_tokens,
+        bool reset_cooldown_on_prefill_boundary)
+        : initial_required_tokens_(required_tokens),
+          prefill_required_tokens_(prefill_required_tokens),
+          reset_cooldown_on_prefill_boundary_(
+              reset_cooldown_on_prefill_boundary),
+          required_tokens_(required_tokens)
     {
         if (required_tokens_ == 0u)
         {
@@ -174,6 +181,13 @@ namespace llaminar2
         if (completed_tokens == 0u ||
             phase_index >= pending_tokens_.size())
             return;
+
+        if (phase == MoEOverlayInferencePhase::Prefill &&
+            reset_cooldown_on_prefill_boundary_)
+        {
+            required_tokens_.store(
+                initial_required_tokens_, std::memory_order_release);
+        }
 
         auto &pending = pending_tokens_[phase_index];
         std::uint64_t observed = pending.load(
@@ -200,16 +214,8 @@ namespace llaminar2
 
     bool MoEOverlayMaintenanceBoundaryGate::ready() const noexcept
     {
-        const std::uint64_t required_tokens =
-            required_tokens_.load(std::memory_order_acquire);
-        return std::any_of(
-            pending_tokens_.begin(),
-            pending_tokens_.end(),
-            [required_tokens](const auto &pending)
-            {
-                return pending.load(std::memory_order_acquire) >=
-                    required_tokens;
-            });
+        return readyForPhase(MoEOverlayInferencePhase::Prefill) ||
+               readyForPhase(MoEOverlayInferencePhase::Decode);
     }
 
     bool MoEOverlayMaintenanceBoundaryGate::readyForPhase(
@@ -220,13 +226,14 @@ namespace llaminar2
             return false;
         return pending_tokens_[phase_index].load(
                    std::memory_order_acquire) >=
-            required_tokens_.load(std::memory_order_acquire);
+            requiredTokensForPhase(phase);
     }
 
     MoEOverlayMaintenanceBoundaryGate::ReadyWindow
     MoEOverlayMaintenanceBoundaryGate::consumeReadyForPhase(
         MoEOverlayInferencePhase phase,
-        bool admission_open) noexcept
+        bool admission_open,
+        bool authority_follower) noexcept
     {
         const auto phase_index = static_cast<std::size_t>(phase);
         if (!admission_open || phase_index >= pending_tokens_.size())
@@ -235,27 +242,102 @@ namespace llaminar2
         // This mutex never participates in inference notification. It prevents
         // a diagnostic reader from pairing a reset counter with its old epoch.
         std::lock_guard lock(observation_mutex_);
-        const std::uint64_t required_tokens =
-            required_tokens_.load(std::memory_order_acquire);
+        const std::uint64_t required_tokens = requiredTokensForPhase(phase);
+        constexpr std::uint64_t kPrefillWaveStride =
+            moe_rebalance_policy::kDefaultPrefillPrimeMultiWaveStrideTokens;
+        constexpr std::uint32_t kMaxPrefillMultiWaves =
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxMultiWaves;
+        constexpr std::uint64_t kMaxRemainingPrefillTokens =
+            static_cast<std::uint64_t>(kMaxPrefillMultiWaves - 1u) *
+            kPrefillWaveStride;
         auto &pending = pending_tokens_[phase_index];
         std::uint64_t observed = pending.load(std::memory_order_acquire);
         while (observed >= required_tokens)
         {
+            /*
+             * Long-context prompts (20K/32K/64K+) retire enough tokens in one
+             * prefill boundary to prime all 48 routed layers across up to
+             * kDefaultPrefillPrimeMaxMultiWaves consecutive waves (6 waves x 8
+             * layers/wave = 48/48 layers within the zero-extra-VRAM 16-slot
+             * migration pool). Because every rank receives the identical
+             * retired_prefill_tokens sideband, deducting the exact same
+             * deterministic stride keeps leader and followers in lockstep with
+             * zero extra MPI traffic while leaving prompts below 2x stride
+             * (<= 19,999 tokens) on the exact single-wave path.
+             */
+            std::uint64_t remaining_after_wave = 0u;
+            if (phase == MoEOverlayInferencePhase::Prefill &&
+                prefill_required_tokens_ > 0u &&
+                kPrefillWaveStride > 0u &&
+                observed >= 2u * kPrefillWaveStride)
+            {
+                remaining_after_wave = std::min(
+                    observed - kPrefillWaveStride,
+                    kMaxRemainingPrefillTokens);
+            }
             if (pending.compare_exchange_weak(
                     observed,
-                    0u,
+                    remaining_after_wave,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire))
             {
                 if (consumed_windows_ == std::numeric_limits<std::uint64_t>::max())
                     LLAMINAR_UNREACHABLE(
                         "ExpertOverlay maintenance observation generation overflowed");
+                const std::uint64_t consumed = observed - remaining_after_wave;
+                if (phase == MoEOverlayInferencePhase::Prefill)
+                {
+                    const std::uint64_t room =
+                        std::numeric_limits<std::uint64_t>::max() -
+                        prefill_burst_consumed_tokens_;
+                    prefill_burst_consumed_tokens_ += std::min(consumed, room);
+                    if (prefill_burst_waves_ <
+                        std::numeric_limits<std::uint32_t>::max())
+                    {
+                        ++prefill_burst_waves_;
+                    }
+                }
+                else
+                {
+                    prefill_burst_consumed_tokens_ = 0u;
+                    prefill_burst_waves_ = 0u;
+                }
                 ++consumed_windows_;
                 return {
                     .phase = phase,
-                    .completed_tokens = observed,
+                    .completed_tokens = consumed,
                 };
             }
+        }
+        /*
+         * Adversarial chunk-coalescing guard for multi-rank followers:
+         * When the leader buffers >= k * stride prefill tokens (k in [2..kMaxPrefillMultiWaves])
+         * before emitting k waves, a follower that observed earlier chunks
+         * below 2 * stride may have drained its pending counter to 0 while
+         * still having observed the full cumulative prefill burst. Permit
+         * authenticated follow-on authority waves only when cumulative prefill
+         * tokens already witnessed by this follower prove the leader could
+         * have strided wave (prefill_burst_waves_ + 1) <= kMaxPrefillMultiWaves.
+         */
+        if (authority_follower &&
+            phase == MoEOverlayInferencePhase::Prefill &&
+            prefill_required_tokens_ > 0u &&
+            kPrefillWaveStride > 0u &&
+            prefill_burst_waves_ >= 1u &&
+            prefill_burst_waves_ < kMaxPrefillMultiWaves &&
+            prefill_burst_consumed_tokens_ >=
+                static_cast<std::uint64_t>(prefill_burst_waves_ + 1u) *
+                    kPrefillWaveStride)
+        {
+            if (consumed_windows_ == std::numeric_limits<std::uint64_t>::max())
+                LLAMINAR_UNREACHABLE(
+                    "ExpertOverlay maintenance observation generation overflowed");
+            ++prefill_burst_waves_;
+            ++consumed_windows_;
+            return {
+                .phase = phase,
+                .completed_tokens = 1u,
+            };
         }
         return {};
     }
@@ -280,6 +362,14 @@ namespace llaminar2
         return {};
     }
 
+    std::uint64_t MoEOverlayMaintenanceBoundaryGate::resetCooldown() noexcept
+    {
+        std::lock_guard lock(observation_mutex_);
+        required_tokens_.store(
+            initial_required_tokens_, std::memory_order_release);
+        return initial_required_tokens_;
+    }
+
     std::uint64_t MoEOverlayMaintenanceBoundaryGate::advanceAfterReceipt(
         std::uint64_t maximum_tokens,
         double growth_factor,
@@ -288,6 +378,18 @@ namespace llaminar2
         std::lock_guard lock(observation_mutex_);
         const std::uint64_t current =
             required_tokens_.load(std::memory_order_acquire);
+        // Active placement movement certifies that demand shifted or is still
+        // converging: immediately snap any grown cooldown back to the initial
+        // interactive window so shift bursts finish rapidly.
+        if (receipt.snapshotObservations() > 0u && !receipt.permitsCooldown())
+        {
+            if (current != initial_required_tokens_)
+            {
+                required_tokens_.store(
+                    initial_required_tokens_, std::memory_order_release);
+            }
+            return initial_required_tokens_;
+        }
         if (!receipt.permitsCooldown() || maximum_tokens == 0u ||
             maximum_tokens <= current ||
             !std::isfinite(growth_factor) || growth_factor <= 1.0)
@@ -460,9 +562,14 @@ namespace llaminar2
             MoEOverlayDeviceControllerGraphService *service,
             std::uint64_t maintenance_window_tokens,
             std::uint64_t maintenance_max_window_tokens,
-            double maintenance_window_growth_factor)
+            double maintenance_window_growth_factor,
+            std::uint64_t maintenance_prefill_prime_min_tokens,
+            bool maintenance_reset_cooldown_on_prefill)
             : owner(service),
-              boundary_gate(maintenance_window_tokens),
+              boundary_gate(
+                  maintenance_window_tokens,
+                  maintenance_prefill_prime_min_tokens,
+                  maintenance_reset_cooldown_on_prefill),
               maximum_window_tokens(maintenance_max_window_tokens),
               window_growth_factor(maintenance_window_growth_factor)
         {
@@ -950,7 +1057,9 @@ namespace llaminar2
                 this,
                 config_.maintenance_window_tokens,
                 config_.maintenance_max_window_tokens,
-                config_.maintenance_window_growth_factor);
+                config_.maintenance_window_growth_factor,
+                config_.maintenance_prefill_prime_min_tokens,
+                config_.maintenance_reset_cooldown_on_prefill);
             for (const auto &endpoint : endpoints_)
             {
                 if (!endpoint || !endpoint->binding.group_root)
@@ -1347,7 +1456,7 @@ namespace llaminar2
                         const auto &layout = config_.fabric->layout().header;
                         endpoint.policy_workspace = std::make_unique<MoEOverlayDynamicPolicyWorkspaceOwner>(
                             config_.physical_memory_authority, endpoint.binding.device,
-                            MoEOverlayDynamicPolicyShape{layout.participant_count, layout.logical_target_count, layout.tier_count, layout.num_experts},
+                            MoEOverlayDynamicPolicyShape{layout.participant_count, layout.logical_target_count, layout.tier_count, layout.num_experts, layout.num_layers},
                             endpoint.stream);
                     }
                     endpoint.histogram_baseline_words =
@@ -2362,16 +2471,35 @@ namespace llaminar2
                 .phase = "prepared_not_started",
             };
         }
+        /*
+         * Readiness must be strictly monotonic (Calibrating -> Ready, never
+         * Ready -> Calibrating -> Ready):
+         *  - When prepared-target service evidence is supplied (or no
+         *    certification owner is attached), startup completes calibration,
+         *    profile publication, and device histogram rebase autonomously
+         *    before inference begins, so readiness remains Calibrating until
+         *    demandHistogramsRebased() is durable on every rank.
+         *  - When live inference traffic accumulates service evidence,
+         *    readiness becomes Ready after movement calibration completes;
+         *    later background profile publication and device_histogram_rebase
+         *    must not retract readiness back to Calibrating (DynamicWorker
+         *    gates economy_ready on demandHistogramsRebased()).
+         */
+        const bool gate_readiness_on_device_profile_rebase =
+            !config_.economy_certification ||
+            config_.economy_certification->hasPreparedTargetService();
         if (config_.fabric && config_.fabric->economyProfilesPublished())
         {
+            const bool rebased = config_.fabric->demandHistogramsRebased();
+            const bool ready_now =
+                rebased || !gate_readiness_on_device_profile_rebase;
             InferenceMeasurementReadiness ready{
-                .state = config_.fabric->demandHistogramsRebased()
+                .state = ready_now
                              ? InferenceMeasurementReadinessState::Ready
                              : InferenceMeasurementReadinessState::Calibrating,
                 .owner = "expert_overlay_economy",
-                .phase = config_.fabric->demandHistogramsRebased()
-                             ? "device_profile_published"
-                             : "device_histogram_rebase",
+                .phase = rebased ? "device_profile_published"
+                                 : "device_histogram_rebase",
             };
             if (config_.economy_certification)
             {
@@ -2381,6 +2509,11 @@ namespace llaminar2
                     certification.completed_work_units;
                 ready.required_work_units =
                     certification.required_work_units;
+            }
+            else if (!ready_now)
+            {
+                ready.completed_work_units = 0u;
+                ready.required_work_units = 1u;
             }
             return ready;
         }
@@ -2396,15 +2529,14 @@ namespace llaminar2
 
         auto readiness =
             config_.economy_certification->measurementReadiness();
-        if (readiness.ready() &&
+        if (gate_readiness_on_device_profile_rebase &&
+            readiness.ready() &&
             config_.economy_certification->state() ==
                 MoEOverlayEconomyCertificationState::Complete)
         {
             /*
-             * A complete certificate must be published before device policy
-             * may run.  Awaiting ordinary service evidence is different:
-             * inference is already valid, and that traffic is what completes
-             * the certificate while the movement authority remains dormant.
+             * A startup-prepared certificate must be published and rebased
+             * before readiness transitions to Ready.
              */
             readiness.state =
                 InferenceMeasurementReadinessState::Calibrating;
@@ -2959,9 +3091,16 @@ namespace llaminar2
                 std::memory_order_release);
             {
                 std::unique_lock<std::mutex> lock(wake_mutex);
+                /* Poll at 100 us while startup movement calibration and
+                 * prepared-target economy certification are active (matching
+                 * host maintenance active-protocol polling) so certification
+                 * finishes without 2 ms inter-edge sleeps before first prefill. */
+                const auto wait_timeout = economy_ready
+                    ? std::chrono::microseconds(2000)
+                    : std::chrono::microseconds(100);
                 wake_cv.wait_for(
                     lock,
-                    std::chrono::milliseconds(2),
+                    wait_timeout,
                     [&]
                     {
                         return stop_token.stop_requested() ||
@@ -3181,7 +3320,8 @@ namespace llaminar2
                     {
                         window = boundary_gate.consumeReadyForPhase(
                             authority_phase,
-                            /*admission_open=*/true);
+                            /*admission_open=*/true,
+                            /*authority_follower=*/true);
                         if (!window)
                             pollPause();
                     }
@@ -4893,6 +5033,9 @@ namespace llaminar2
                     command.header.projected_inference_interference_ns,
                 .projected_net_benefit_ns =
                     command.header.projected_net_benefit_ns,
+                .async_wall_pricing =
+                    (command.header.economy_flags &
+                     moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u,
                 },
             };
             if (!completed_economy->valid())
@@ -4932,6 +5075,9 @@ namespace llaminar2
                     .projected_transfer_and_repack_ns = command.header.projected_transfer_and_repack_ns,
                     .projected_inference_interference_ns = command.header.projected_inference_interference_ns,
                     .projected_net_benefit_ns = command.header.projected_net_benefit_ns,
+                    .async_wall_pricing =
+                        (command.header.economy_flags &
+                         moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u,
                 },
                 .changed_layers = command.header.changed_layers,
                 .layer_scan_start = command.header.layer_scan_start,

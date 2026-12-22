@@ -262,11 +262,144 @@ namespace llaminar2::least_loaded_ep
         return critical_path_slots;
     }
 
+    /**
+     * @brief One shared PCIe/fabric bottleneck cut in a transfer domain (Track 99).
+     *
+     * Every transfer whose source is inside @ref participant_mask and destination
+     * is outside contributes one outbound crossing `O_b`; every transfer entering
+     * from outside contributes one inbound crossing `I_b`. The cut's capacity
+     * relative to one endpoint transfer slot is the exact rational rate
+     * `rate_numerator / rate_denominator` payloads per endpoint slot.
+     */
+    struct TransferFabricCut
+    {
+        uint64_t participant_mask = 0ULL;
+        uint32_t rate_numerator = 1u;
+        uint32_t rate_denominator = 1u;
+    };
+
+    /**
+     * @brief Shared-link and host-DDR staging capacity constraints for LLEP waves.
+     */
+    struct TransferFabricCutBudget
+    {
+        const TransferFabricCut *cuts = nullptr;
+        uint32_t cut_count = 0u;
+        /// Bitmask of participants whose transfers must relay through host RAM
+        /// (e.g., GPU/CPU hybrid or non-P2P cross-root transfers). Any transfer
+        /// with either endpoint in this mask adds 2 DDR crossings (write + read).
+        uint64_t host_staged_participant_mask = 0ULL;
+        /// Rational DDR throughput `ddr_rate_numerator / ddr_rate_denominator`
+        /// payloads per endpoint slot (`0` disables DDR cut accounting).
+        uint32_t ddr_rate_numerator = 0u;
+        uint32_t ddr_rate_denominator = 1u;
+    };
+
     LLAMINAR_LLEP_HD uint64_t ceilDiv(uint64_t numerator, uint64_t denominator) noexcept
     {
         if (denominator == 0ULL)
             return ~0ULL;
         return numerator / denominator + ((numerator % denominator) != 0ULL ? 1ULL : 0ULL);
+    }
+
+    /**
+     * @brief Compute the shared-cut + DDR-staged critical-path slot lower bound (Track 99).
+     *
+     * Tightens the endpoint-only bound `e = transferCriticalPathSlotCount(...)` to:
+     *   `c = max(e, max_b ceil(max(O_b, I_b) / r_b), ceil(2 * s / r_DDR))`
+     * where `O_b, I_b` are directed crossings of cut `b`, `r_b = num/den` is the
+     * cut rate in payloads per endpoint slot, and `s` is the count of host-staged
+     * transfers traversing shared DDR (write + read = `2 * s`).
+     *
+     * Guaranteed monotonic (`c >= e`), so every wave surviving the tightened gate
+     * also passes the endpoint-only gate while rejecting false-positive waves
+     * where independent endpoints saturate a shared PCIe uplink or DDR channel.
+     */
+    LLAMINAR_LLEP_HD uint32_t transferSharedCutCriticalPathSlotCount(
+        const LeastLoadedExpertWeightTransfer *transfers,
+        uint32_t transfer_count,
+        uint32_t participant_count,
+        const TransferFabricCutBudget *budget) noexcept
+    {
+        const uint32_t endpoint_slots = transferCriticalPathSlotCount(
+            transfers, transfer_count, participant_count);
+        if (endpoint_slots == 0u || budget == nullptr ||
+            transfers == nullptr || participant_count == 0u || participant_count > 64u)
+        {
+            return endpoint_slots;
+        }
+        // Validate manifest entries identically to transferCriticalPathSlotCount.
+        for (uint32_t i = 0u; i < transfer_count; ++i)
+        {
+            const auto &t = transfers[i];
+            if (t.source_participant >= participant_count ||
+                t.destination_participant >= participant_count ||
+                t.source_participant == t.destination_participant)
+            {
+                return transfer_count;
+            }
+        }
+
+        uint64_t best_slots = endpoint_slots;
+        if (budget->cuts != nullptr)
+        {
+            for (uint32_t ci = 0u; ci < budget->cut_count; ++ci)
+            {
+                const auto &cut = budget->cuts[ci];
+                if (cut.participant_mask == 0ULL || cut.rate_numerator == 0u || cut.rate_denominator == 0u)
+                    continue;
+                uint64_t outbound = 0ULL;
+                uint64_t inbound = 0ULL;
+                for (uint32_t i = 0u; i < transfer_count; ++i)
+                {
+                    const uint64_t src_bit = 1ULL << transfers[i].source_participant;
+                    const uint64_t dst_bit = 1ULL << transfers[i].destination_participant;
+                    const bool src_in = (cut.participant_mask & src_bit) != 0ULL;
+                    const bool dst_in = (cut.participant_mask & dst_bit) != 0ULL;
+                    if (src_in && !dst_in)
+                        ++outbound;
+                    else if (!src_in && dst_in)
+                        ++inbound;
+                }
+                const uint64_t peak_dir = outbound > inbound ? outbound : inbound;
+                if (peak_dir > 0ULL)
+                {
+                    const uint64_t cut_slots = ceilDiv(
+                        saturatedMul(peak_dir, static_cast<uint64_t>(cut.rate_denominator)),
+                        static_cast<uint64_t>(cut.rate_numerator));
+                    if (cut_slots > best_slots)
+                        best_slots = cut_slots;
+                }
+            }
+        }
+
+        if (budget->host_staged_participant_mask != 0ULL &&
+            budget->ddr_rate_numerator > 0u &&
+            budget->ddr_rate_denominator > 0u)
+        {
+            uint64_t staged = 0ULL;
+            for (uint32_t i = 0u; i < transfer_count; ++i)
+            {
+                const uint64_t src_bit = 1ULL << transfers[i].source_participant;
+                const uint64_t dst_bit = 1ULL << transfers[i].destination_participant;
+                if (((budget->host_staged_participant_mask & src_bit) != 0ULL) ||
+                    ((budget->host_staged_participant_mask & dst_bit) != 0ULL))
+                {
+                    ++staged;
+                }
+            }
+            if (staged > 0ULL)
+            {
+                const uint64_t ddr_crossings = saturatedMul(2ULL, staged);
+                const uint64_t ddr_slots = ceilDiv(
+                    saturatedMul(ddr_crossings, static_cast<uint64_t>(budget->ddr_rate_denominator)),
+                    static_cast<uint64_t>(budget->ddr_rate_numerator));
+                if (ddr_slots > best_slots)
+                    best_slots = ddr_slots;
+            }
+        }
+
+        return best_slots > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(best_slots);
     }
 
     /**

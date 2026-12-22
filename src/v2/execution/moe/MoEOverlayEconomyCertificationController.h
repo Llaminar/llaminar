@@ -149,6 +149,15 @@ namespace llaminar2
             const noexcept;
 
         /**
+         * @return True when startup prepared-target service evidence completes
+         *         certification autonomously without requiring live traffic.
+         */
+        [[nodiscard]] bool hasPreparedTargetService() const noexcept
+        {
+            return config_.prepared_target_service_plan != nullptr;
+        }
+
+        /**
          * @brief Snapshot whether the complete measured economy is installed.
          *
          * This accessor is passive and allocation-only diagnostic work.  It

@@ -344,15 +344,15 @@ RUN rm -rf /tmp/install-scripts
 # ---------------------------------------------------------------------------
 ARG LLAMINAR_CPU_ISA
 ARG ONEDNN_GIT_REF=v3.11.3
+COPY cmake/CPUInstructionSet.cmake cmake/OneDNNBuild.cmake /tmp/onednn-cmake/
+COPY scripts/docker/onednn-toolchain-seal/CMakeLists.txt /tmp/onednn-seal/CMakeLists.txt
 RUN set -e; \
-    # ARM64 builds oneDNN through its native CMake ISA/build receipt owner
-    # during application configuration.
-    if [ "${TARGETARCH}" = "arm64" ]; then exit 0; fi; \
     onednn_started_epoch="$(date +%s)"; \
     case "${LLAMINAR_CPU_ISA}" in \
-        AVX512) ONEDNN_ISA_SUFFIX=avx512; ONEDNN_CPU_FLAGS="-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni" ;; \
-        AVX2) ONEDNN_ISA_SUFFIX=avx2; ONEDNN_CPU_FLAGS="-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt" ;; \
-        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512 or AVX2." >&2; exit 1 ;; \
+        AVX512) ONEDNN_ISA_SUFFIX=avx512 ;; \
+        AVX2) ONEDNN_ISA_SUFFIX=avx2 ;; \
+        NEON) ONEDNN_ISA_SUFFIX=neon ;; \
+        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512, AVX2, or NEON." >&2; exit 1 ;; \
     esac; \
     ONEDNN_BUILD_DIR="/src/external/onednn/build-${ONEDNN_ISA_SUFFIX}"; \
     mkdir -p /src/external; \
@@ -375,21 +375,19 @@ RUN set -e; \
     done; \
     rm -f /tmp/onednn.tar.gz; \
     printf '%s\n' "${ONEDNN_GIT_REF}" > /src/external/onednn/.llaminar-onednn-source-ref; \
-    cmake -B "${ONEDNN_BUILD_DIR}" -S /src/external/onednn \
-        -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${ONEDNN_BUILD_DIR}" \
-        -DDNNL_CPU_RUNTIME=OMP \
-        -DDNNL_BUILD_TESTS=OFF \
-        -DDNNL_BUILD_EXAMPLES=OFF \
-        -DDNNL_EXPERIMENTAL_UKERNEL=ON \
-        -DCMAKE_CXX_FLAGS="${ONEDNN_CPU_FLAGS}" \
-        -DCMAKE_C_FLAGS="${ONEDNN_CPU_FLAGS}"; \
-    cmake --build "${ONEDNN_BUILD_DIR}" --parallel --target install; \
-    printf '%s\n' "${ONEDNN_GIT_REF};isa=${LLAMINAR_CPU_ISA}" \
-        > "${ONEDNN_BUILD_DIR}/.llaminar-onednn-commit"; \
-    # Drop OneDNN's intermediate .o / .d files but keep the installed lib +
-    # headers + source ref marker used by CMake cache validation.
+    # Build and seal oneDNN through the exact same OneDNNBuild.cmake + CPUInstructionSet.cmake
+    # authority that src/v2/CMakeLists.txt validates so builder reuses it in <1s instead of
+    # rebuilding oneDNN from scratch on every runtime build.
+    mkdir -p /tmp/onednn-ccache; \
+    CCACHE_DIR=/tmp/onednn-ccache cmake -S /tmp/onednn-seal -B /tmp/onednn-seal/build -G Ninja \
+        -DCMAKE_MAKE_PROGRAM:FILEPATH="$(command -v ninja)" \
+        -DLLAMINAR_CPU_ISA="${LLAMINAR_CPU_ISA}" \
+        -DLLAMINAR_ONEDNN_CMAKE_DIR=/tmp/onednn-cmake \
+        -DLLAMINAR_ONEDNN_SOURCE_DIR=/src/external/onednn \
+        -DONEDNN_GIT_REF="${ONEDNN_GIT_REF}"; \
+    rm -rf /tmp/onednn-seal /tmp/onednn-ccache /tmp/onednn-cmake; \
+    # Drop OneDNN's intermediate .o / .d files while preserving installed libs,
+    # headers, install_manifest.txt, and schema=3 authentication receipts.
     find "${ONEDNN_BUILD_DIR}" \
         \( -name '*.o' -o -name '*.d' -o -name CMakeFiles \) \
         -prune -exec rm -rf {} +; \
@@ -410,9 +408,20 @@ RUN --mount=type=cache,target=/root/.cache/pip \
             --resume-retries 3 --break-system-packages -r requirements.txt; \
     fi
 
-FROM toolchain AS builder
+FROM toolchain AS builder-integration-operation
 
 ARG TARGETARCH
+
+# ARM64: the NEON tile-register proof binds the exact compiler, assembler and
+# headers, and the separate test-runner re-checks them. Repack the toolchain's
+# installed compiler packages so the test-runner installs the same bytes
+# instead of whatever the archive serves later.
+RUN --mount=type=bind,source=scripts/docker/arm64-compiler-debs.sh,target=/tmp/arm64-compiler-debs.sh \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
+        sh /tmp/arm64-compiler-debs.sh save /src/arm64-compiler-debs; \
+    else \
+        mkdir -p /src/arm64-compiler-debs; \
+    fi
 
 # An admitted OCI toolchain is an external image, so build arguments must be
 # declared here rather than relying on inheritance from an in-file stage.
@@ -426,6 +435,8 @@ ARG LLAMINAR_ENABLE_ROCM
 # Runtime-only cloud builds omit Integration without invalidating the shared
 # compiler/SDK dependency layers. Test companions always compile Integration.
 ARG LLAMINAR_SKIP_INTEGRATION
+ARG LLAMINAR_CCACHE_MAXSIZE=""
+ARG LLAMINAR_BUILD_JOBS=""
 
 # The full production pipeline needs matrix executables for typed E2E discovery.
 # The develop image gate is intentionally model-free, so it selects the smaller
@@ -483,63 +494,17 @@ COPY benchmarks/production ./benchmarks/production
 # stack traces from gtest / gdb attach still resolve function names.
 # Removing .o / .d / .gch files is safe: ctest never re-invokes the
 # compiler at test time.
+ARG LLAMINAR_SOURCE_TREE
+ARG LLAMINAR_TOOLCHAIN_CONTEXT
 RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
-    if [ "${LLAMINAR_SKIP_INTEGRATION}" = "1" ]; then \
-        echo "==> [integration] skipped (LLAMINAR_SKIP_INTEGRATION=1)"; \
-    else \
-        integration_started_epoch="$(date +%s)"; \
-        arm64_cmake_args=""; \
-        if [ "${TARGETARCH}" = "arm64" ]; then \
-            export CCACHE_MAXSIZE=5G; \
-            arm64_cmake_args="-DUSE_ONNX_HEURISTIC=OFF"; \
-        fi; \
-        rocm_gpu_targets="$(bash scripts/docker/rocm-image-targets.sh "${ROCM_RUNTIME_GPU_TARGETS}")" || exit 1; \
-        RCCL_CMAKE_ARGS=""; \
-        if [ "${LLAMINAR_ENABLE_ROCM}" = "ON" ]; then \
-            RCCL_CMAKE_ARGS="${RCCL_CMAKE_ARGS} -DRCCL_PROTOCOL_BUILD_DIR=/src/external/rccl/build -DRCCL_INCLUDE_DIR=/src/external/rccl/build/include -DRCCL_LIBRARY=/usr/local/lib/librccl.so.1 -DRCCL_FINAL_ALLOCATION_REPORT=/src/rccl-allocation-evidence/final-allocation.json -DRCCL_FINAL_ALLOCATION_RECEIPT=/src/rccl-allocation-evidence/build.txt"; \
-        fi; \
-        echo "==> [integration] cmake configure" \
-     && cmake -B build_v2_integration -S src/v2 -G Ninja \
-            -DCMAKE_MAKE_PROGRAM:FILEPATH="$(command -v ninja)" \
-            -DCMAKE_BUILD_TYPE=Integration \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DHAVE_CUDA="${LLAMINAR_ENABLE_CUDA}" \
-            -DHAVE_ROCM="${LLAMINAR_ENABLE_ROCM}" \
-            -DLLAMINAR_CPU_ISA="${LLAMINAR_CPU_ISA}" \
-            -DLLAMINAR_SHARED_CORE=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="${LLAMINAR_CUDA_ARCHS}" \
-            -DCMAKE_HIP_ARCHITECTURES="${rocm_gpu_targets}" \
-            ${RCCL_CMAKE_ARGS} ${arm64_cmake_args} \
-     && case "${LLAMINAR_TEST_RUNNER_INVENTORY}" in \
-            full-matrix) integration_targets="v2_unit_gate v2_production_test_preflight_gate v2_model_parity_matrices" ;; \
-            model-free) integration_targets="v2_unit_gate v2_production_test_preflight_gate" ;; \
-            unit-only) integration_targets="v2_unit_gate" ;; \
-            arm64-pr) integration_targets="v2_arm64_pr_gate" ;; \
-            *) echo "Unsupported test-runner inventory: ${LLAMINAR_TEST_RUNNER_INVENTORY}" >&2; exit 1 ;; \
-        esac \
-     && echo "==> [integration] cmake build (parallel; matrices=${LLAMINAR_BUILD_MODEL_PARITY_MATRICES})" \
-     && cmake --build build_v2_integration --parallel \
-            --target ${integration_targets} \
-     && echo "==> [integration] strip --strip-debug on executables/.a/.so (parallel, $(nproc) jobs)" \
-     && { find build_v2_integration \
-              \( -type f -executable -o -name '*.a' -o -name '*.so' -o -name '*.so.*' \) \
-              -not -path '*/CMakeFiles/*' \
-              -print0 \
-          | xargs -0 -r -P "$(nproc)" -n 32 strip --strip-debug 2>/dev/null || true; } \
-     && echo "==> [integration] removing intermediates (.o/.d/.gch/CMakeFiles)" \
-     && mv build_v2_integration/CMakeFiles/rules.ninja build_v2_integration/installed-rules.ninja \
-     # The NEON preflight re-disassembles the register-allocation witness.
-     && find build_v2_integration \
-            ! -path '*/cpu_native_tile_registers/proof.o' \
-            \( -name '*.o' -o -name '*.d' -o -name '*.gch' -o -name '*.cmake_pch.hxx' \) \
-            -delete \
-     && find build_v2_integration -depth -type d -name CMakeFiles -exec rm -rf {} + \
-     # Retain the compiler-launcher rules used by the build-contract Unit test.
-     && mkdir build_v2_integration/CMakeFiles \
-     && mv build_v2_integration/installed-rules.ninja build_v2_integration/CMakeFiles/rules.ninja \
-     && rm -rf build_v2_integration/Testing build_v2_integration/_deps/*-build/CMakeFiles \
-     && echo "==> [integration] done; elapsed_seconds=$(( $(date +%s) - integration_started_epoch )); final size: $(du -sh build_v2_integration | cut -f1)"; \
-    fi
+    python3 scripts/ci/arm_native_build_evidence.py capture -- sh scripts/ci/arm_native_integration_operation.sh
+
+FROM scratch AS arm64-build-evidence
+COPY --from=builder-integration-operation /src/native-build-evidence/ /
+
+FROM builder-integration-operation AS builder
+ARG LLAMINAR_EXPECTED_BUILD_NONCE
+RUN python3 scripts/ci/arm_native_build_evidence.py assert
 
 # This receipt permits the campaign driver to use installed binaries without
 # reconstructing stripped objects. Its scope cannot substitute for broader gates.
@@ -562,6 +527,13 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
         export CCACHE_MAXSIZE=5G; \
         arm64_cmake_args="-DUSE_ONNX_HEURISTIC=OFF"; \
     fi; \
+    if [ -n "${LLAMINAR_CCACHE_MAXSIZE}" ]; then \
+        export CCACHE_MAXSIZE="${LLAMINAR_CCACHE_MAXSIZE}"; \
+    fi; \
+    release_build_jobs=""; \
+    if [ -n "${LLAMINAR_BUILD_JOBS}" ]; then \
+        release_build_jobs="${LLAMINAR_BUILD_JOBS}"; \
+    fi; \
     rocm_gpu_targets="$(bash scripts/docker/rocm-image-targets.sh "${ROCM_RUNTIME_GPU_TARGETS}")" || exit 1; \
     RCCL_CMAKE_ARGS=""; \
     if [ "${LLAMINAR_ENABLE_ROCM}" = "ON" ]; then \
@@ -579,8 +551,10 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
         -DCMAKE_CUDA_ARCHITECTURES="${LLAMINAR_CUDA_ARCHS}" \
         -DCMAKE_HIP_ARCHITECTURES="${rocm_gpu_targets}" \
         ${RCCL_CMAKE_ARGS} ${arm64_cmake_args} \
- && echo "==> [release] cmake build --target llaminar2 (parallel)" \
- && cmake --build build_v2_release --parallel --target llaminar2 \
+ && echo "==> [release] cmake build --target llaminar2 (parallel${release_build_jobs:+: ${release_build_jobs} jobs})" \
+ && cmake --build build_v2_release --parallel ${release_build_jobs} --target llaminar2 \
+ && echo "==> [release] ccache stats" \
+ && ccache -s \
  && echo "==> [release] strip --strip-debug on executables/.a/.so (parallel, $(nproc) jobs)" \
  && { find build_v2_release \
           \( -type f -executable -o -name '*.a' -o -name '*.so' -o -name '*.so.*' \) \
@@ -670,6 +644,7 @@ RUN set -e; \
         cp /src/external/rccl/build/.llaminar-rccl-commit "${rccl_receipt}"; \
     fi; \
     rm -rf /src/build_v2_release \
+           /src/arm64-compiler-debs \
            /src/runtime-bin \
            /src/runtime-libs \
            /src/runtime-licenses \
@@ -836,17 +811,18 @@ ARG LLAMINAR_SOURCE_TREE
 # production toolchain, SDK headers, or build objects. The runtime already
 # provides Python and OpenMPI; these are the only host tools absent from its
 # production closure.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      build-essential \
-      git \
-      jq \
- # The NEON register proof authenticates the GCC driver, compiler, assembler \
- # and system headers before re-disassembling the retained witness. \
+#
+# On ARM64 the NEON register proof authenticates the GCC driver, compiler,
+# assembler and system headers, so the compilers are the exact .debs the
+# builder compiled with (arm64-compiler-debs.sh), not a later archive state.
+RUN --mount=type=bind,from=builder,source=/src/arm64-compiler-debs,target=/tmp/arm64-compiler-debs \
+    --mount=type=bind,source=scripts/docker/arm64-compiler-debs.sh,target=/tmp/arm64-compiler-debs.sh \
+    apt-get update \
+ && apt-get install -y --no-install-recommends git jq \
  && if [ "${TARGETARCH}" = "arm64" ]; then \
-        apt-get install -y --no-install-recommends g++-14 \
-        && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100 \
-              --slave /usr/bin/g++ g++ /usr/bin/g++-14; \
+        sh /tmp/arm64-compiler-debs.sh install /tmp/arm64-compiler-debs; \
+    else \
+        apt-get install -y --no-install-recommends build-essential; \
     fi \
  && rm -rf /var/lib/apt/lists/*
 

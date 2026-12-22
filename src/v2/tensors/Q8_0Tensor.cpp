@@ -7,6 +7,7 @@
  */
 
 #include "TensorClasses.h"
+#include "SIMDHelpers.h"
 #include "../utils/OpenMPUtils.h"
 #include "../kernels/KernelFactory.h"
 #include "TensorClasses.h"
@@ -22,14 +23,15 @@
 #include "NEONInt8BlockRequantize.h"
 #endif
 
+#include "SIMDHelpers.h"
+#include "FP16Utils.h"
+
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
-#include "SIMDHelpers.h"
-#include "FP16Utils.h"
 #endif
 
 namespace llaminar2

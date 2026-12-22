@@ -24,7 +24,10 @@
 
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEGraphOwnerProjection.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -135,6 +138,7 @@ namespace llaminar2
 
         const bool cpu_expert_family = graph_config.default_device.is_cpu() &&
             (architecture == "qwen35moe" || architecture == "qwen4exp") && graph_config.moe.num_experts > 0;
+        if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest())
             return true;
 
@@ -1438,7 +1442,8 @@ namespace llaminar2
                 "without its ExpertOverlayRCU residency authority");
         }
         if (rebalance_config.mode == MoERebalanceRuntimeMode::Off ||
-            !graph_config.moe.enabled())
+            !graph_config.moe.enabled() ||
+            graph_config.nemochonk != nullptr)
         {
             return;
         }
@@ -1519,8 +1524,14 @@ namespace llaminar2
 
         if (plan->placements.empty())
         {
+            MoERoutedExpertPlacementPlan planning_input = *plan;
+            (void)applyMoERoutedExpertStartupSeeding(
+                planning_input,
+                metadata,
+                model_ctx.path(),
+                config.moe_startup_seeding);
             auto planner_result = MoERoutedExpertPlacementPlanner::plan(
-                *plan,
+                planning_input,
                 metadata);
             auto resolved = std::make_shared<MoERoutedExpertPlacementPlan>(
                 std::move(planner_result.planned_plan));
@@ -1740,7 +1751,7 @@ namespace llaminar2
         }
         WeightManagerConfig wm_config;
         wm_config.sharding = SchemaFactoryRegistry::getWeightShardingConfig(architecture);
-        if (architecture == "qwen35moe" || architecture == "qwen4exp")
+        if (architecture == "qwen35moe" || architecture == "qwen4exp" || architecture == "nemochonk")
         {
             for (auto &pattern : wm_config.sharding.patterns)
             {
@@ -2758,6 +2769,23 @@ namespace llaminar2
         };
         auto tp_config = [&]
         {
+            if (graph_config.deepseek_v4)
+            {
+                // The prepared store already owns the source-coordinate windows.
+                // Do not infer the graph's query or shared-expert intervals from
+                // local device weights (generic GQA splitting can cut a group).
+                if (!retained_assignment || !retained_assignment->validate() ||
+                    declared_placement != TensorParallelMainPlacement::FullMainRankLocal ||
+                    local_tp_ctx->backend() != CollectiveBackendType::NCCL ||
+                    retained_assignment->worldSize() != tp_degree ||
+                    retained_assignment->totalHeads() != graph_config.n_heads || retained_assignment->totalKVHeads() != 1 ||
+                    !std::equal(local_tp_ctx->devices().begin(), local_tp_ctx->devices().end(),
+                        retained_assignment->assignments().begin(), [](const auto &device, const auto &member) {
+                            return device.toLocalDeviceId() == member.device;
+                        }))
+                    throw std::invalid_argument("DeepSeek-V4 graph requires its prepared continuation TP assignment");
+                return *retained_assignment;
+            }
             if(!graph_config.flash_next)
                 return bindShared(TensorParallelConfig::fromLocalTPContext(
                     *local_tp_ctx, graph_config.n_heads, graph_config.n_kv_heads, graph_config.d_ff, graph_config.vocab_size));
@@ -3087,6 +3115,26 @@ namespace llaminar2
         }
         LOG_DEBUG("[InferenceRunner] Using device " << device);
 
+        if (const auto &paired = config.dspark_cpu)
+        {
+            const auto &loader = model_ctx->concreteLoader();
+            if (!device.is_cpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
+                config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
+                config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
+                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original single continuation and active pair");
+        }
+        if (const auto &paired = config.dspark_cuda)
+        {
+            const auto &loader = model_ctx->concreteLoader();
+            if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
+                config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
+                config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
+                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");
+        }
         if (config.pp_stage_config)
             config.pp_stage_config->requireValidForModel(*model_ctx);
 
@@ -3271,6 +3319,7 @@ namespace llaminar2
         // Propagate activation precision from runtime config
         // This determines buffer types (FP32/Q8_1) and kernel selection
         graph_config.activation_precision = config.activation_precision;
+        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
         LOG_DEBUG("[InferenceRunner] Activation precision: " << activationPrecisionToString(config.activation_precision));
 
         // Propagate fused attention backend selection
@@ -3292,7 +3341,9 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         LOG_DEBUG("[InferenceRunner] KV cache scale: K=" << graph_config.kv_cache_scale_k
@@ -3527,6 +3578,8 @@ namespace llaminar2
                 physicalMemoryAuthorityForModel(model_ctx);
             deps.weight_manager = weight_mgr;
             deps.packed_cpu_serving_kv = config.packed_cpu_serving_kv;
+            deps.dspark_cpu = config.dspark_cpu;
+            deps.dspark_cuda = config.dspark_cuda;
             orchestrator = std::make_unique<DeviceGraphOrchestrator>(
                 std::move(deps));
         }
@@ -3801,6 +3854,8 @@ namespace llaminar2
 
         prepareParticipantImmutableRowTable(model_ctx, graph_config);
 
+        if (config.dspark_cpu) orchestrator->prepareDSparkCPUProgram();
+        if (config.dspark_cuda) orchestrator->prepareDSparkCUDAProgram();
         if (!materializeIndependentFactoryGraphFamily(
                 *orchestrator, config, graph_config, architecture))
             return nullptr;
@@ -3994,14 +4049,6 @@ namespace llaminar2
         LOG_DEBUG("[InferenceRunner] SingleDevice WeightPlan built with "
                   << weight_plan.size() << " requirements");
 
-        // =====================================================================
-        // Weight rotation (activation_rotation) is intentionally NOT registered
-        // as a weight preprocessor. GEMM invariance (R(X) @ R(W)^T = X @ W^T)
-        // means weight rotation produces identical outputs in exact arithmetic,
-        // but the extra quantization step (Q4_0 → FP32 → rotate → INT8) adds
-        // noise that compounds with Q16_1 KV cache quantization, degrading
-        // parity. KV rotation operates independently on K/V/Q activations.
-        // =====================================================================
         const auto &env = debugEnv();
 
         FrozenModelWeightSet frozen_weights = [&]()
@@ -4191,6 +4238,8 @@ namespace llaminar2
         const TestableInferenceRunnerOverrides &test_overrides)
     {
         LOG_DEBUG("[InferenceRunner] createTestableInferenceRunner called");
+        if (config.dspark_cpu)
+            throw std::invalid_argument("DSpark CPU can only bind its original concrete continuation factory");
 
         if (!model_ctx)
         {
@@ -4307,6 +4356,7 @@ namespace llaminar2
             config.batch_size, *graph_row_capacity);
         graph_config.max_request_count = std::max(1, config.batch_size);
         graph_config.activation_precision = config.activation_precision;
+        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
         graph_config.fused_attention_backend = config.fused_attention_backend;
         // kv_cache_scale_k/v set by config builder — don't overwrite
         graph_config.kv_cache_precision = config.kv_cache_precision;
@@ -4318,7 +4368,9 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         // TurboQuant context for TQ4/TQ KV cache

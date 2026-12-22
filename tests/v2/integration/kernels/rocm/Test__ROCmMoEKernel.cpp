@@ -34,6 +34,7 @@
 #include "transfer/TransferEngine.h"
 
 #include "tensors/Tensors.h"
+#include "tensors/NativeQuantisedSuperblockMetadata.h"
 #include "kernels/common/DeviceHalfMetadataContract.h"
 #include <bit>
 #include "utils/Assertions.h"
@@ -113,6 +114,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 #ifdef HAVE_ROCM
 extern "C" bool hipMoE_group_tokens_small_float(
@@ -317,7 +319,8 @@ namespace
         int d_model = 2048,
         int intermediate = 512,
         int num_experts = 256,
-        int top_k = 16)
+        int top_k = 16,
+        DeviceId device = DeviceId::rocm(0))
     {
         auto reqs = MoEWorkspaceBuffers::rocmMoE(
             max_seq_len,
@@ -326,7 +329,7 @@ namespace
             num_experts,
             top_k);
         auto workspace = std::make_unique<DeviceWorkspaceManager>(
-            DeviceId::rocm(0),
+            device,
             reqs.total_bytes_with_alignment() + 4 * 1024 * 1024);
         EXPECT_TRUE(workspace->allocate(reqs));
 
@@ -4434,6 +4437,307 @@ TEST(Test__ROCmMoEKernel,
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess);
 }
 
+/**
+ * @brief Replay batched multi-layer verifier histogram commit against single-layer oracle on ROCm.
+ *
+ * Proves that commitGroupedVerifierHistogramsBatch launches a single 2D-grid kernel
+ * node across all contiguous layers and produces byte-identical DeviceMoELayerRuntime
+ * histograms across full, partial, zero-accepted, gated-off, and repeated replays.
+ */
+TEST(Test__ROCmMoEKernel, BatchedVerifierHistogramCommitReplay)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support not compiled";
+#else
+    SKIP_IF_NO_ROCM();
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+
+    constexpr int num_layers = 4;
+    constexpr int max_m = 8;
+    constexpr int num_experts = 64;
+    constexpr int top_k = 4;
+    constexpr int max_slots = max_m * top_k;
+    const DeviceId device = DeviceId::rocm(0);
+
+    ScopedHipDeviceStream stream_owner(/*device_ordinal=*/0);
+    ASSERT_EQ(stream_owner.status(), hipSuccess);
+    hipStream_t stream = stream_owner.get();
+    ROCmMoEKernel kernel(0);
+    static_cast<IMoEKernel &>(kernel).setGPUStream(stream);
+
+    DeviceMoERuntimeTable::Config cfg;
+    cfg.device_id = device;
+    cfg.num_layers = num_layers;
+    cfg.num_experts = num_experts;
+    cfg.top_k = top_k;
+    cfg.mirror_to_device = true;
+    cfg.prefill_token_capacity = max_m;
+    cfg.deferred_verifier_token_capacity = max_m;
+    MoERuntimeTable batch_table(cfg);
+    MoERuntimeTable oracle_table(cfg);
+
+    HipAllocation accepted_dev(sizeof(int32_t));
+    HipAllocation pub_ok_dev(sizeof(int32_t));
+
+    ScopedHipTestGraph batch_graph(0, stream, "batched verifier histogram commit");
+    ASSERT_TRUE(kernel.commitGroupedVerifierHistogramsBatch(
+        moeLaunchContext(stream),
+        batch_table.deviceLayerState(0),
+        num_layers,
+        sizeof(DeviceMoELayerRuntime),
+        static_cast<const int32_t *>(accepted_dev.get()),
+        static_cast<const int32_t *>(pub_ok_dev.get()),
+        /*request_count=*/1,
+        /*rows_per_request=*/max_m,
+        /*total_rows=*/max_m,
+        num_experts,
+        top_k));
+    ASSERT_TRUE(batch_graph.finishAndInstantiate());
+
+    ScopedHipTestGraph oracle_graph(0, stream, "single-layer verifier histogram oracle");
+    for (int layer = 0; layer < num_layers; ++layer)
+    {
+        ASSERT_TRUE(kernel.commitGroupedVerifierHistograms(
+            moeLaunchContext(stream),
+            oracle_table.deviceLayerState(layer),
+            static_cast<const int32_t *>(accepted_dev.get()),
+            static_cast<const int32_t *>(pub_ok_dev.get()),
+            /*request_count=*/1,
+            /*rows_per_request=*/max_m,
+            /*total_rows=*/max_m,
+            num_experts,
+            top_k));
+    }
+    ASSERT_TRUE(oracle_graph.finishAndInstantiate());
+
+    size_t batch_nodes = 0, oracle_nodes = 0;
+    ASSERT_EQ(hipGraphGetNodes(batch_graph.nativeGraphForInspection(), nullptr, &batch_nodes), hipSuccess);
+    ASSERT_EQ(hipGraphGetNodes(oracle_graph.nativeGraphForInspection(), nullptr, &oracle_nodes), hipSuccess);
+    EXPECT_EQ(batch_nodes, 1u);
+    EXPECT_EQ(oracle_nodes, static_cast<size_t>(num_layers));
+
+    const std::array<std::pair<int32_t, int32_t>, 6> cases{{
+        {8, 1}, {3, 1}, {1, 1}, {0, 1}, {8, 0}, {8, 1},
+    }};
+    for (size_t step = 0; step < cases.size(); ++step)
+    {
+        SCOPED_TRACE("step=" + std::to_string(step));
+        const int32_t accepted_rows = cases[step].first;
+        const int32_t pub_ok = cases[step].second;
+        for (int layer = 0; layer < num_layers; ++layer)
+        {
+            DeviceMoELayerRuntime base_b{}, base_o{};
+            std::memcpy(&base_b, &batch_table.hostLayerState(layer), sizeof(base_b));
+            std::memcpy(&base_o, &oracle_table.hostLayerState(layer), sizeof(base_o));
+            base_b.participant_id = base_o.participant_id = static_cast<uint32_t>(layer % 3);
+            base_b.participant_count = base_o.participant_count = 3u;
+            std::array<int32_t, max_slots> experts{}, pids{};
+            for (int s = 0; s < max_slots; ++s)
+            {
+                experts[static_cast<size_t>(s)] =
+                    (layer * 13 + s * 5 + static_cast<int>(step) * 3) % num_experts;
+                pids[static_cast<size_t>(s)] = (layer + s) % 3;
+            }
+            for (int e = 0; e < num_experts; ++e)
+            {
+                base_b.decode_histogram[e] = base_o.decode_histogram[e] =
+                    static_cast<uint64_t>(100 + layer * 10 + e);
+                base_b.grouped_verifier_histogram[e] =
+                    base_o.grouped_verifier_histogram[e] =
+                        static_cast<uint64_t>(50 + layer + e + step);
+                base_b.grouped_verifier_local_histogram[e] =
+                    base_o.grouped_verifier_local_histogram[e] =
+                        static_cast<uint64_t>(20 + layer + e);
+            }
+            ASSERT_EQ(hipMemcpyAsync(batch_table.deviceLayerState(layer), &base_b, sizeof(base_b), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(oracle_table.deviceLayerState(layer), &base_o, sizeof(base_o), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(base_b.deferred_verifier_route_expert_ids, experts.data(), sizeof(experts), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(base_b.deferred_verifier_route_participant_ids, pids.data(), sizeof(pids), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(base_o.deferred_verifier_route_expert_ids, experts.data(), sizeof(experts), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(base_o.deferred_verifier_route_participant_ids, pids.data(), sizeof(pids), hipMemcpyHostToDevice, stream), hipSuccess);
+        }
+        ASSERT_EQ(hipMemcpyAsync(accepted_dev.get(), &accepted_rows, sizeof(accepted_rows), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(pub_ok_dev.get(), &pub_ok, sizeof(pub_ok), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_TRUE(batch_graph.launch());
+        ASSERT_TRUE(oracle_graph.launch());
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+
+        for (int layer = 0; layer < num_layers; ++layer)
+        {
+            DeviceMoELayerRuntime actual{}, expected{};
+            ASSERT_EQ(hipMemcpy(&actual, batch_table.deviceLayerState(layer), sizeof(actual), hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(&expected, oracle_table.deviceLayerState(layer), sizeof(expected), hipMemcpyDeviceToHost), hipSuccess);
+            for (int e = 0; e < num_experts; ++e)
+            {
+                EXPECT_EQ(actual.decode_histogram[e], expected.decode_histogram[e]);
+                EXPECT_EQ(actual.grouped_verifier_histogram[e], expected.grouped_verifier_histogram[e])
+                    << "layer=" << layer << " expert=" << e;
+                EXPECT_EQ(actual.grouped_verifier_local_histogram[e], expected.grouped_verifier_local_histogram[e])
+                    << "layer=" << layer << " expert=" << e;
+            }
+        }
+    }
+#endif
+}
+
+/**
+ * @brief Replay ROCm LDS prefill histogram aggregation across skewed, full-512,
+ *        partial/empty, and repeated generations inside a captured HIP graph.
+ */
+TEST(Test__ROCmMoEKernel, PrefillHistogramLDSExactReplay)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support not compiled";
+#else
+    SKIP_IF_NO_ROCM();
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+
+    constexpr int num_experts = 512;
+    constexpr int top_k = 10;
+    constexpr int max_m = 64;
+    constexpr int max_slots = max_m * top_k;
+    constexpr int d_model = 128;
+    constexpr int intermediate = 128;
+    const DeviceId device = DeviceId::rocm(0);
+
+    ScopedHipDeviceStream stream_owner(/*device_ordinal=*/0);
+    ASSERT_EQ(stream_owner.status(), hipSuccess);
+    hipStream_t stream = stream_owner.get();
+
+    ROCmMoEKernel kernel(0);
+    static_cast<IMoEKernel &>(kernel).setGPUStream(stream);
+    const auto req = MoEWorkspaceBuffers::rocmMoE(max_m, d_model, intermediate, num_experts, top_k);
+    DeviceWorkspaceManager workspace(device, req.total_bytes_with_alignment() + 4u * 1024u * 1024u);
+    ASSERT_TRUE(workspace.allocate(req));
+    kernel.bindWorkspace(&workspace);
+
+    std::vector<DeviceNativeQuantisedMatrixDesc> gates(num_experts), ups(num_experts), downs(num_experts);
+    for (int e = 0; e < num_experts; ++e)
+    {
+        const auto base = static_cast<std::uintptr_t>(0x200000 + e * 0x1000);
+        auto fill = [&](DeviceNativeQuantisedMatrixDesc &d, int n, int k, std::uintptr_t addr) {
+            d.payload = reinterpret_cast<const uint8_t *>(addr);
+            d.scales = reinterpret_cast<const void *>(addr + 0x200);
+            d.mins = reinterpret_cast<const void *>(addr + 0x400);
+            d.n = n; d.k = k; d.blocks_per_row = static_cast<uint32_t>(k / 32);
+            d.codebook_id = 5;
+            d.source_codebook_id = 5;
+            d.source_identity_present = 1;
+        };
+        fill(gates[static_cast<size_t>(e)], intermediate, d_model, base);
+        fill(ups[static_cast<size_t>(e)], intermediate, d_model, base + 0x600);
+        fill(downs[static_cast<size_t>(e)], d_model, intermediate, base + 0xC00);
+    }
+    const int gate_table = kernel.uploadGroupedExpertGateUpDescriptorTables(
+        gates.data(), ups.data(), num_experts, d_model, intermediate,
+        MoEDecodeDescriptorSource::RuntimePlacementTable);
+    const int down_table = kernel.uploadGroupedExpertDownDescriptorTable(
+        downs.data(), num_experts, d_model, intermediate,
+        MoEDecodeDescriptorSource::RuntimePlacementTable);
+    ASSERT_GE(gate_table, 0);
+    ASSERT_GE(down_table, 0);
+
+    DeviceMoERuntimeTable::Config cfg;
+    cfg.device_id = device;
+    cfg.num_layers = 1;
+    cfg.num_experts = num_experts;
+    cfg.top_k = top_k;
+    cfg.mirror_to_device = true;
+    cfg.prefill_token_capacity = max_m;
+    MoERuntimeTable table(cfg);
+
+    ScopedHipTestGraph graph(0, stream, "rocm lds prefill histogram replay");
+    ASSERT_TRUE(kernel.publishCompleteGroupedPrefillPlanFromRuntimeAssignments(
+        table.deviceLayerState(0),
+        max_m,
+        max_m,
+        num_experts,
+        top_k,
+        gate_table,
+        down_table,
+        MoEGroupedPlanDemand::OrdinaryPrefill));
+    ASSERT_TRUE(graph.finishAndInstantiate());
+
+    DeviceMoELayerRuntime base{};
+    std::memcpy(&base, &table.hostLayerState(0), sizeof(base));
+    base.active_epoch = 1u;
+    base.participant_id = 2;
+    base.participant_count = 4;
+    auto &bank = base.banks[base.active_bank];
+    bank.epoch = 1u;
+    bank.expert_count = num_experts;
+    for (int e = 0; e < num_experts; ++e)
+    {
+        bank.local_compute_mask[e] = 1u;
+        bank.replica_role[e] = static_cast<uint8_t>(DeviceMoEReplicaRole::Primary);
+        bank.resident_participant_mask[e] =
+            (1u << base.participant_id) | (1u << static_cast<uint32_t>(e % 4));
+        auto &ex = bank.experts[e];
+        ex.logical_expert_id = e;
+        ex.owner_participant = base.participant_id;
+        ex.local_slot = e;
+        ex.flags = toMoEExpertFlags(DeviceMoEExpertFlags::Valid | DeviceMoEExpertFlags::Resident |
+                                    DeviceMoEExpertFlags::LocalCompute);
+        ex.gate = gates[static_cast<size_t>(e)];
+        ex.up = ups[static_cast<size_t>(e)];
+        ex.down = downs[static_cast<size_t>(e)];
+    }
+
+    // Mode 0: heavy single-expert collision (all 640 slots -> expert 7).
+    // Mode 1: full 512-expert spread with mixed local/remote ownership.
+    // Mode 2: all-inactive (-1) sentinel rows (0 live slots).
+    // Mode 3: repeat Mode 1 to prove reset/replay equivalence.
+    for (const int mode : {0, 1, 2, 3})
+    {
+        SCOPED_TRACE("mode=" + std::to_string(mode));
+        std::array<int32_t, max_slots> r_experts{}, r_pids{};
+        std::array<uint64_t, num_experts> exp_sel{}, exp_loc{};
+        for (int e = 0; e < num_experts; ++e)
+        {
+            base.prefill_histogram[e] = static_cast<uint64_t>(10 + e);
+            base.prefill_local_histogram[e] = static_cast<uint64_t>(3 + (e % 7));
+            exp_sel[static_cast<size_t>(e)] = base.prefill_histogram[e];
+            exp_loc[static_cast<size_t>(e)] = base.prefill_local_histogram[e];
+        }
+        for (int s = 0; s < max_slots; ++s)
+        {
+            int expert = -1;
+            int pid = -1;
+            if (mode == 0)
+            {
+                expert = 7;
+                pid = (s % 3 == 0) ? 2 : 1;
+            }
+            else if (mode == 1 || mode == 3)
+            {
+                expert = (s * 17 + 5) % num_experts;
+                pid = (s + expert) % 4;
+            }
+            r_experts[static_cast<size_t>(s)] = expert;
+            r_pids[static_cast<size_t>(s)] = pid;
+            if (expert >= 0 && expert < num_experts)
+            {
+                ++exp_sel[static_cast<size_t>(expert)];
+                if (pid == static_cast<int>(base.participant_id))
+                    ++exp_loc[static_cast<size_t>(expert)];
+            }
+        }
+        ASSERT_EQ(hipMemcpyAsync(table.deviceLayerState(0), &base, sizeof(base), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(base.route_expert_ids, r_experts.data(), sizeof(r_experts), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(base.route_participant_ids, r_pids.data(), sizeof(r_pids), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_TRUE(graph.launch());
+        DeviceMoELayerRuntime actual{};
+        ASSERT_EQ(hipMemcpyAsync(&actual, table.deviceLayerState(0), sizeof(actual), hipMemcpyDeviceToHost, stream), hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        for (int e = 0; e < num_experts; ++e)
+        {
+            EXPECT_EQ(actual.prefill_histogram[e], exp_sel[static_cast<size_t>(e)]) << "expert=" << e;
+            EXPECT_EQ(actual.prefill_local_histogram[e], exp_loc[static_cast<size_t>(e)]) << "expert=" << e;
+        }
+    }
+#endif
+}
+
 TEST(Test__ROCmMoEKernel, RuntimePrefillLeastLoadedCurrentBatchPlannerMaterializesSpans)
 {
     SKIP_IF_NO_ROCM();
@@ -7544,7 +7848,7 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceControllerPlansMissingReplicaArrivals)
 }
 
 TEST(Test__ROCmMoEKernel,
-     DeviceRebalanceDeferredPlannerUsesScratchAndPlansCapacityReleasingOwnershipTransfers)
+     DeviceRebalanceDeferredPlannerHonorsOddFamilyStrideAndSaturation)
 {
     SKIP_IF_NO_ROCM();
 
@@ -7555,7 +7859,7 @@ TEST(Test__ROCmMoEKernel,
 
     DeviceMoERuntimeTable::Config table_config;
     table_config.device_id = device;
-    table_config.num_layers = 1;
+    table_config.num_layers = 2;
     table_config.num_experts = 4;
     table_config.top_k = 2;
     table_config.mirror_to_device = true;
@@ -7566,7 +7870,8 @@ TEST(Test__ROCmMoEKernel,
     ASSERT_TRUE(runtime_table.flipActiveBank(0, update.epoch, stream));
 
     DeviceMoERebalanceConfig config;
-    config.num_layers = 1;
+    config.num_layers = 2;
+    config.layer_wave_count = 1;
     config.num_experts = 4;
     config.top_k = 2;
     config.participant_id = 0;
@@ -7577,29 +7882,40 @@ TEST(Test__ROCmMoEKernel,
     config.dynamic_max_plan_entries_per_wave = 2;
     config.min_wave_spread_improvement_per_payload_slot = 30;
     config.active_transfer_slot_capacity = 1;
-    config.transfer_slot_directory_capacity = 1;
+    config.transfer_slot_directory_capacity = 2;
     config.flags = 0;
     config.flags |= static_cast<uint32_t>(DeviceMoERebalanceFlags::HotReplicaCache);
     config.flags |= static_cast<uint32_t>(DeviceMoERebalanceFlags::PlanMissingArrivals);
     config.flags |= static_cast<uint32_t>(DeviceMoERebalanceFlags::CollectLoadStats);
     config.flags |= static_cast<uint32_t>(DeviceMoERebalanceFlags::DeferRuntimeApply);
 
-    std::vector<uint64_t> gathered(static_cast<size_t>(config.participant_count) *
-                                       config.num_layers * config.num_experts,
-                                   0);
-    gathered[0] = moe_rebalance_policy::packCollectedState(
-        70, 1, /*physically_resident=*/true, /*transfer_backed=*/false);
-    gathered[1] = moe_rebalance_policy::packCollectedState(
-        30, 0, /*physically_resident=*/true, /*transfer_backed=*/true);
-    gathered[config.num_experts] =
-        moe_rebalance_policy::packCollectedState(
-            0, 1, /*physically_resident=*/false, /*transfer_backed=*/false);
-    gathered[config.num_experts + 2] =
-        moe_rebalance_policy::packCollectedState(
-            1, 0, /*physically_resident=*/true, /*transfer_backed=*/false);
-    gathered[config.num_experts + 3] =
-        moe_rebalance_policy::packCollectedState(
-            9, 0, /*physically_resident=*/true, /*transfer_backed=*/true);
+    using moe_rebalance_abi::HistogramLayout;
+    config.histogram_layout = HistogramLayout::TransferFamilyOccupancy;
+    constexpr std::array ranges{DeviceMoETransferSlotRange{0u, 2u, 1u},
+                                DeviceMoETransferSlotRange{0u, 2u, 1u}};
+    DeviceMoETransferSlotRange *d_ranges = nullptr;
+    ASSERT_EQ(hipMalloc(reinterpret_cast<void **>(&d_ranges), sizeof(ranges)), hipSuccess);
+    ASSERT_EQ(hipMemcpyAsync(d_ranges, ranges.data(), sizeof(ranges), hipMemcpyHostToDevice, stream), hipSuccess);
+    config.transfer_slot_layer_ranges = d_ranges;
+
+    // Two participants, one live layer: participant 1 begins at an odd word.
+    // The second layer shares the same family but is outside this replay wave.
+    constexpr std::size_t words_per_participant = 9;
+    std::array<uint32_t, 2 * words_per_participant> gathered{};
+    const auto setEvidence = [&](std::size_t participant, std::size_t expert,
+                                 uint32_t count, bool resident, bool transfer_backed) {
+        const uint64_t evidence = moe_rebalance_policy::packCollectedState(
+            count, /*active_transfer_slots=*/0, resident, transfer_backed);
+        const auto first = participant * words_per_participant + 2u * expert;
+        gathered[first] = static_cast<uint32_t>(evidence);
+        gathered[first + 1u] = static_cast<uint32_t>(evidence >> 32u);
+    };
+    setEvidence(0, 0, 70, true, false);
+    setEvidence(0, 1, 30, true, true);
+    setEvidence(1, 2, 1, true, false);
+    setEvidence(1, 3, 9, true, true);
+    gathered[words_per_participant - 1u] = 1u;
+    gathered.back() = 1u;
 
     uint64_t *d_gathered = nullptr;
     DeviceMoERebalanceStatus *d_status = nullptr;
@@ -7611,7 +7927,7 @@ TEST(Test__ROCmMoEKernel,
     DeviceMoEPlacementBank *d_placement_plan_scratch = nullptr;
     const auto controller_state = makeControllerDueOnNextBoundary(config);
     ASSERT_EQ(hipMalloc(reinterpret_cast<void **>(&d_gathered),
-                        gathered.size() * sizeof(uint64_t)),
+                        sizeof(gathered)),
               hipSuccess);
     ASSERT_EQ(hipMalloc(reinterpret_cast<void **>(&d_status),
                         sizeof(DeviceMoERebalanceStatus)),
@@ -7635,7 +7951,7 @@ TEST(Test__ROCmMoEKernel,
                         sizeof(DeviceMoEPlacementBank)),
               hipSuccess);
     ASSERT_EQ(hipMemcpyAsync(d_gathered, gathered.data(),
-                             gathered.size() * sizeof(uint64_t),
+                             sizeof(gathered),
                              hipMemcpyHostToDevice, stream),
               hipSuccess);
     ASSERT_EQ(hipMemcpyAsync(d_controller_state,
@@ -7654,24 +7970,30 @@ TEST(Test__ROCmMoEKernel,
                         hipMemcpyDeviceToHost),
               hipSuccess);
 
-    ASSERT_TRUE(gpu_kernel.runDeviceRebalanceController(
-        moeLaunchContext(stream),
-        runtime_table.deviceLayerState(0),
-        d_gathered,
-        d_status,
-        config,
-        d_plan,
-        d_plan_count,
-        2,
-        1,
-        d_command_header,
-        d_wave_state,
-        d_controller_state,
-        1u,
-        nullptr,
-        0u,
-        nullptr,
-        d_placement_plan_scratch));
+    const DeviceMoERebalanceWaveState initial_wave{.participant_count = 2u};
+    const auto runPlanner = [&] {
+        if (hipMemcpyAsync(d_wave_state, &initial_wave, sizeof(initial_wave), hipMemcpyHostToDevice, stream) != hipSuccess)
+            return false;
+        return gpu_kernel.runDeviceRebalanceController(
+            moeLaunchContext(stream),
+            runtime_table.deviceLayerState(0),
+            d_gathered,
+            d_status,
+            config,
+            d_plan,
+            d_plan_count,
+            2,
+            1,
+            d_command_header,
+            d_wave_state,
+            d_controller_state,
+            1u,
+            nullptr,
+            0u,
+            nullptr,
+            d_placement_plan_scratch);
+    };
+    ASSERT_TRUE(runPlanner());
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
     DeviceMoERebalanceStatus status;
@@ -7766,6 +8088,20 @@ TEST(Test__ROCmMoEKernel,
         0)
         << "deferred planning must never use either durable RCU bank as speculative scratch";
 
+    // Move participant 1's existing family claim to the other layer.
+    // Whole-family occupancy is still one; this layer no longer releases it.
+    setEvidence(1, 3, 9, true, false);
+    ASSERT_EQ(hipMemcpyAsync(d_gathered, gathered.data(), sizeof(gathered), hipMemcpyHostToDevice, stream), hipSuccess);
+    ASSERT_EQ(hipMemcpyAsync(d_controller_state, &controller_state, sizeof(controller_state), hipMemcpyHostToDevice, stream), hipSuccess);
+    ASSERT_TRUE(runPlanner());
+    ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    ASSERT_EQ(hipMemcpy(&status, d_status, sizeof(status), hipMemcpyDeviceToHost), hipSuccess);
+    ASSERT_EQ(hipMemcpy(&plan_count, d_plan_count, sizeof(plan_count), hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(status.pre_policy_load_total, 110u);
+    EXPECT_GT(status.dynamic_ownership_swap_rejections, 0u);
+    EXPECT_EQ(plan_count, 0u) << "A saturated family cannot accept a swap that does not free its existing claim";
+
+    hipFree(d_ranges);
     EXPECT_EQ(hipFree(d_gathered), hipSuccess);
     EXPECT_EQ(hipFree(d_status), hipSuccess);
     EXPECT_EQ(hipFree(d_plan), hipSuccess);
@@ -11091,6 +11427,9 @@ TEST(Test__ROCmMoEKernel,
                              hipMemcpyHostToDevice,
                              stream),
               hipSuccess);
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_0_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_0_storage, deviceMoETransferSlotClaimIndexBytes(1)), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_0(arrival_scratch_0_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         d_plan,
@@ -11104,7 +11443,7 @@ TEST(Test__ROCmMoEKernel,
         1,
         config,
         d_copy_status,
-        d_controller_state,
+        arrival_scratch_0.get(),
         command_buffer_count));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
@@ -11254,6 +11593,9 @@ TEST(Test__ROCmMoEKernel,
 
     ROCmMoEKernel gpu_kernel(0);
     static_cast<IMoEKernel &>(gpu_kernel).setGPUStream(stream);
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_1_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_1_storage, deviceMoETransferSlotClaimIndexBytes(local_transfer_slot_count)), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_1(arrival_scratch_1_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         d_plans,
@@ -11267,7 +11609,7 @@ TEST(Test__ROCmMoEKernel,
         local_transfer_slot_count,
         config,
         d_copy_status,
-        d_controller_state,
+        arrival_scratch_1.get(),
         command_buffer_count));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
@@ -12992,7 +13334,11 @@ TEST(Test__ROCmMoEKernel,
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess);
 }
 
-TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
+/**
+ * @brief Exercise the real collective pack/unpack and slot publication state machine.
+ * @param coded Use phased Q4_K planes with different source and destination bit offsets.
+ */
+static void proveDeviceRebalanceCopyAndApplyArrival(bool coded)
 {
     SKIP_IF_NO_ROCM();
 
@@ -13031,6 +13377,9 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
     constexpr size_t blocks = n * blocks_per_row;
     constexpr size_t payload_bytes = blocks * 16;
     constexpr size_t scales_bytes = blocks * sizeof(uint16_t);
+    constexpr size_t header_bytes = n * sizeof(uint32_t);
+    constexpr unsigned code_bits = 12, src_shift = 4, dst_shift = 0, phase = 3;
+    namespace sb = native_quantised_superblock;
 
     struct ProjectionBuffers
     {
@@ -13038,6 +13387,9 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         void *src_scales = nullptr;
         uint8_t *dst_payload = nullptr;
         void *dst_scales = nullptr;
+        void *src_headers = nullptr;
+        void *dst_headers = nullptr;
+        std::array<uint32_t, n> expected_headers{};
         std::vector<uint8_t> expected_payload;
         std::vector<uint16_t> expected_scales;
     };
@@ -13070,10 +13422,19 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
                                  stream),
                   hipSuccess);
         ASSERT_EQ(hipMemsetAsync(projection.dst_payload, 0, payload_bytes, stream), hipSuccess);
-        ASSERT_EQ(hipMemsetAsync(projection.dst_scales, 0, scales_bytes, stream), hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(projection.dst_scales, coded ? 0xa5 : 0, scales_bytes, stream), hipSuccess);
+        if (coded)
+        {
+            projection.expected_headers = {0x40003c00u + uint32_t(i), 0x44003800u + uint32_t(i)};
+            ASSERT_EQ(hipMalloc(&projection.src_headers, header_bytes), hipSuccess);
+            ASSERT_EQ(hipMalloc(&projection.dst_headers, header_bytes), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(projection.src_headers, projection.expected_headers.data(),
+                                     header_bytes, hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(projection.dst_headers, 0xa5, header_bytes, stream), hipSuccess);
+        }
     }
 
-    auto matrix_desc = [](const ProjectionBuffers &projection, bool destination)
+    auto matrix_desc = [=](const ProjectionBuffers &projection, bool destination)
     {
         DeviceNativeQuantisedMatrixDesc desc;
         desc.payload = destination ? projection.dst_payload : projection.src_payload;
@@ -13081,11 +13442,20 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         desc.n = n;
         desc.k = k;
         desc.blocks_per_row = blocks_per_row;
-        desc.codebook_id = 0;
+        desc.codebook_id = coded ? 5 : 0;
+        if (coded)
+        {
+            desc.mins = destination ? projection.dst_headers : projection.src_headers;
+            desc.source_codebook_id = 5;
+            desc.source_is_superblock = 1;
+            desc.source_identity_present = 1;
+            desc.metadata_layout = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded,
+                                                                 phase, destination ? dst_shift : src_shift);
+        }
         if (destination)
         {
             desc.allocation_payload_bytes_per_block = 16;
-            desc.allocation_has_mins = 0;
+            desc.allocation_has_mins = coded;
             desc.allocation_has_emins = 0;
         }
         return desc;
@@ -13276,6 +13646,9 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
                              hipMemcpyHostToDevice,
                              stream),
               hipSuccess);
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_2_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_2_storage, deviceMoETransferSlotClaimIndexBytes(static_cast<uint32_t>(transfer_slots.size()))), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_2(arrival_scratch_2_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         d_plan,
@@ -13288,7 +13661,8 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         d_transfer_slots,
         static_cast<uint32_t>(transfer_slots.size()),
         config,
-        d_copy_status));
+        d_copy_status,
+        arrival_scratch_2.get()));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
     DeviceMoERebalanceApplyStatus copy_status;
@@ -13306,6 +13680,18 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
     EXPECT_EQ(transfer_slots[0].epoch, 2u);
     EXPECT_EQ(transfer_slots[0].generation, 1u);
     EXPECT_EQ(transfer_slots[0].descriptor.logical_expert_id, 0);
+    if (coded)
+    {
+        EXPECT_EQ(transfer_slots[0].descriptor.gate.metadata_layout,
+                  nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, phase, dst_shift));
+        std::array<uint8_t, 3> wire_codes{};
+        ASSERT_EQ(hipMemcpy(wire_codes.data(), d_local_payload + sizeof(DeviceMoEExpertDirectoryEntry) + payload_bytes,
+                            wire_codes.size(), hipMemcpyDeviceToHost), hipSuccess);
+        const auto *original_codes = reinterpret_cast<const uint8_t *>(projections[0].expected_scales.data());
+        for (unsigned i = 0; i < n; ++i)
+            EXPECT_EQ(sb::loadPackedBits(wire_codes.data(), i * code_bits, code_bits),
+                      sb::loadPackedBits(original_codes, src_shift + i * code_bits, code_bits));
+    }
 
     DeviceMoELayerRuntime seeded_runtime{};
     ASSERT_EQ(hipMemcpy(&seeded_runtime,
@@ -13549,7 +13935,20 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
                             hipMemcpyDeviceToHost),
                   hipSuccess);
         EXPECT_EQ(actual_payload, projection.expected_payload);
-        EXPECT_EQ(actual_scales, projection.expected_scales);
+        if (coded)
+        {
+            const auto *actual = reinterpret_cast<const uint8_t *>(actual_scales.data());
+            const auto *original = reinterpret_cast<const uint8_t *>(projection.expected_scales.data());
+            for (unsigned i = 0; i < n; ++i)
+                EXPECT_EQ(sb::loadPackedBits(actual, dst_shift + i * code_bits, code_bits),
+                          sb::loadPackedBits(original, src_shift + i * code_bits, code_bits));
+            EXPECT_EQ(actual[3], 0xa5); // Neighbor bits in the same allocation word remain dirty.
+            std::array<uint32_t, n> headers{};
+            ASSERT_EQ(hipMemcpy(headers.data(), projection.dst_headers, header_bytes, hipMemcpyDeviceToHost), hipSuccess);
+            EXPECT_EQ(headers, projection.expected_headers);
+        }
+        else
+            EXPECT_EQ(actual_scales, projection.expected_scales);
     }
 
     ASSERT_EQ(hipMemsetAsync(d_gathered_payload,
@@ -13569,6 +13968,9 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
                              hipMemcpyHostToDevice,
                              stream),
               hipSuccess);
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_3_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_3_storage, deviceMoETransferSlotClaimIndexBytes(static_cast<uint32_t>(transfer_slots.size()))), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_3(arrival_scratch_3_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         d_plan,
@@ -13581,7 +13983,8 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         d_transfer_slots,
         static_cast<uint32_t>(transfer_slots.size()),
         config,
-        d_copy_status));
+        d_copy_status,
+        arrival_scratch_3.get()));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
     ASSERT_EQ(hipMemcpy(&copy_status, d_copy_status, sizeof(copy_status), hipMemcpyDeviceToHost), hipSuccess);
     ASSERT_EQ(hipMemcpy(transfer_slots.data(), d_transfer_slots,
@@ -13752,6 +14155,9 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
                              hipMemcpyHostToDevice,
                              stream),
               hipSuccess);
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_4_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_4_storage, deviceMoETransferSlotClaimIndexBytes(static_cast<uint32_t>(transfer_slots.size()))), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_4(arrival_scratch_4_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         d_plan,
@@ -13764,7 +14170,8 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         d_transfer_slots,
         static_cast<uint32_t>(transfer_slots.size()),
         config,
-        d_copy_status));
+        d_copy_status,
+        arrival_scratch_4.get()));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
     ASSERT_EQ(hipMemcpy(
                   &copy_status,
@@ -13827,8 +14234,25 @@ TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
         EXPECT_EQ(hipFree(projection.src_scales), hipSuccess);
         EXPECT_EQ(hipFree(projection.dst_payload), hipSuccess);
         EXPECT_EQ(hipFree(projection.dst_scales), hipSuccess);
+        if (coded)
+        {
+            EXPECT_EQ(hipFree(projection.src_headers), hipSuccess);
+            EXPECT_EQ(hipFree(projection.dst_headers), hipSuccess);
+        }
     }
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+/** @test Legacy per-block metadata still follows the same production arrival lifecycle. */
+TEST(Test__ROCmMoEKernel, DeviceRebalanceCopyAndApplyArrivalUsesTransferSlot)
+{
+    proveDeviceRebalanceCopyAndApplyArrival(false);
+}
+
+/** @test Real rebalance jobs normalize wire bits and preserve the destination's code offset. */
+TEST(Test__ROCmMoEKernel, DeviceRebalanceCodedArrivalPreservesSlotLayout)
+{
+    proveDeviceRebalanceCopyAndApplyArrival(true);
 }
 
 /**
@@ -15235,6 +15659,9 @@ TEST(Test__ROCmMoEKernel,
                   d_status.get(), &status, sizeof(status), hipMemcpyHostToDevice, stream),
               hipSuccess);
 
+    DeviceMoERebalanceArrivalScratch *arrival_scratch_5_storage = nullptr;
+    ASSERT_EQ(hipMalloc(&arrival_scratch_5_storage, deviceMoETransferSlotClaimIndexBytes(/*local_transfer_slot_count=*/1)), hipSuccess);
+    std::unique_ptr<DeviceMoERebalanceArrivalScratch, decltype(&hipFree)> arrival_scratch_5(arrival_scratch_5_storage, hipFree);
     ASSERT_TRUE(gpu_kernel.unpackDeviceRebalanceCollectivePayloads(
         moeLaunchContext(stream),
         static_cast<DeviceMoERebalancePlanEntry *>(d_plan.get()),
@@ -15247,7 +15674,8 @@ TEST(Test__ROCmMoEKernel,
         static_cast<DeviceMoEExpertDirectoryEntry *>(d_slot.get()),
         /*local_transfer_slot_count=*/1,
         config,
-        static_cast<DeviceMoERebalanceApplyStatus *>(d_status.get())));
+        static_cast<DeviceMoERebalanceApplyStatus *>(d_status.get()),
+        arrival_scratch_5.get()));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
     ASSERT_EQ(hipMemcpy(
                   &status, d_status.get(), sizeof(status), hipMemcpyDeviceToHost),
@@ -20874,6 +21302,7 @@ TEST(Test__ROCmMoEKernel, RuntimeGroupedDecodeFusedPathMatchesTwoStepAndCaptures
     DeviceMoEExpertDescriptor transfer_descriptor;
     ASSERT_TRUE(transfer_directory->descriptorForSlot(
         /*slot_index=*/0,
+        /*layer=*/0,
         /*logical_expert=*/0,
         transfer_descriptor));
     transfer_descriptor.owner_participant = 0;
@@ -21392,6 +21821,7 @@ TEST(Test__ROCmMoEKernel, TransferSlotDirectoriesArePhysicallyParticipantLocal)
             DeviceMoEExpertDescriptor descriptor;
             ASSERT_TRUE(directory.descriptorForSlot(
                 slot,
+                /*layer=*/0,
                 /*logical_expert=*/slot,
                 descriptor));
             for (const auto *projection :
@@ -26168,7 +26598,8 @@ void runRoutedOnlyGroupedPrefillQwen36ShapeRuntimeMMatchesRowByRowDecode(
         d_model,
         intermediate,
         num_experts,
-        top_k);
+        top_k,
+        device);
 
     std::vector<std::unique_ptr<TensorBase>> owned_weights;
     std::vector<llaminar2::test::GpuPreparedGemm> prepared_weights;
@@ -26887,7 +27318,8 @@ void runRoutedOnlyGroupedPrefillQwen36ShapeRuntimeMMatchesRowByRowDecode(
         d_model,
         intermediate,
         num_experts,
-        top_k);
+        top_k,
+        device);
     // Retain one active workspace authority for observation as well as launch.
     // The kernel was rebound above; assignment now retires the old allocation
     // without leaving the shared replay checker with a null/retired owner.
@@ -29548,8 +29980,85 @@ TEST(Test__ROCmMoEKernel, CapturedGateUpTransfersExcludeFixedDownStorage)
 #endif
 }
 
+/** @brief Force a retained HIP work node to stride over more arrivals than its native grid. */
+TEST(Test__ROCmMoEKernel, LiveArrivalGridStridesAndRetiresEmptyReplays)
+{
+    SKIP_IF_NO_ROCM();
+    using native_quantised_transfer_parity_detail::DeviceAllocation;
+    const auto device = DeviceId::rocm(0);
+    const auto stream = rocmMoETestStream();
+    auto *backend = getBackendFor(device);
+    ASSERT_NE(backend, nullptr);
+    auto &context = GPUDeviceContextPool::instance().getContext(device);
+    hipDeviceProp_t properties{};
+    ASSERT_EQ(hipGetDeviceProperties(&properties, device.ordinal), hipSuccess);
+    ASSERT_GT(properties.multiProcessorCount, 0);
+    ASSERT_GE(properties.maxThreadsPerMultiProcessor, 256);
+    const auto slots = static_cast<uint32_t>(properties.multiProcessorCount) *
+        static_cast<uint32_t>(properties.maxThreadsPerMultiProcessor / 256) + 7u;
+    constexpr uint64_t slot_bytes = sizeof(DeviceMoEExpertDirectoryEntry) + 32u;
+    DeviceAllocation plans(backend, device.ordinal, slots * sizeof(DeviceMoERebalancePlanEntry));
+    DeviceAllocation count(backend, device.ordinal, sizeof(uint32_t));
+    DeviceAllocation gathered(backend, device.ordinal, 2u * slot_bytes);
+    DeviceAllocation directory(backend, device.ordinal, slots * sizeof(DeviceMoEExpertDirectoryEntry));
+    DeviceAllocation status(backend, device.ordinal, sizeof(DeviceMoERebalanceApplyStatus));
+    DeviceAllocation scratch(backend, device.ordinal, deviceMoETransferSlotClaimIndexBytes(slots));
+    std::vector<DeviceMoERebalancePlanEntry> entries(slots);
+    for (uint32_t slot = 0; slot < slots; ++slot)
+    {
+        auto &entry = entries[slot];
+        entry.op = static_cast<uint32_t>(DeviceMoERebalancePlanOp::ExpertPayloadArrival);
+        entry.source_participant = 1u;
+        entry.destination_participant = 0u;
+        entry.source_resident_mask = 2u;
+        entry.destination_slot = slot;
+        entry.destination_generation = 1u; // Deliberately stale: count visits without modifying weights.
+        entry.payload_slot = 0u;
+    }
+    ASSERT_EQ(hipMemsetAsync(directory.get(), 0, directory.bytes(), stream), hipSuccess);
+    ASSERT_EQ(hipMemcpyAsync(plans.get(), entries.data(), plans.bytes(), hipMemcpyHostToDevice, stream), hipSuccess);
+    DeviceMoERebalanceConfig config;
+    config.num_layers = config.num_experts = config.top_k = config.window_size_tokens = 1u;
+    config.participant_count = 2u;
+    config.active_transfer_slot_capacity = config.transfer_slot_directory_capacity = slots;
+    ROCmMoEKernel kernel(device.ordinal);
+    auto graph = context.createGraphCapture(stream);
+    ASSERT_NE(graph, nullptr);
+    ScopedBackendGraphCapture recording(context, *graph, "HIP hardware-bounded unpack");
+    ASSERT_TRUE(recording.begin());
+    const bool recorded = kernel.unpackDeviceRebalanceCollectivePayloads(moeLaunchContext(stream),
+        plans.as<DeviceMoERebalancePlanEntry>(), count.as<uint32_t>(), slots, nullptr, gathered.as<uint8_t>(),
+        1u, slot_bytes, directory.as<DeviceMoEExpertDirectoryEntry>(), slots, config,
+        status.as<DeviceMoERebalanceApplyStatus>(), scratch.as<DeviceMoERebalanceArrivalScratch>());
+    recording.finish();
+    ASSERT_TRUE(recorded);
+    std::vector<GPUGraphKernelNodeInfo> nodes;
+    std::string error;
+    ASSERT_TRUE(graph->inspectKernelNodes(nodes, &error)) << error;
+    const auto work = std::find_if(nodes.begin(), nodes.end(), [](const auto &node) {
+        return node.name.find("unpack_rebalance_collective_payloads_kernel") != std::string::npos;
+    });
+    ASSERT_NE(work, nodes.end());
+    EXPECT_EQ(work->grid_x, work->max_active_blocks_per_sm * properties.multiProcessorCount);
+    ASSERT_LT(work->grid_x, slots);
+    ASSERT_TRUE(graph->instantiate());
+    for (const uint32_t live : {slots, 7u, 0u, 3u, slots, 0u})
+    {
+        DeviceMoERebalanceApplyStatus receipt;
+        receipt.transaction_wave_index = 0u;
+        ASSERT_EQ(hipMemcpyAsync(count.get(), &live, sizeof(live), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(status.get(), &receipt, sizeof(receipt), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_TRUE(graph->launch());
+        ASSERT_EQ(hipMemcpyAsync(&receipt, status.get(), sizeof(receipt), hipMemcpyDeviceToHost, stream), hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        EXPECT_EQ(receipt.plan_entries_seen, live);
+        EXPECT_EQ(receipt.descriptor_mismatches, live) << "Every live command must be visited exactly once";
+        EXPECT_EQ(receipt.copied_arrivals, 0u);
+    }
+}
+
 /** @brief Complete experts retain their existing all-format transfer contract. */
-TEST(Test__ROCmMoEKernel, CapturedMixedFormatTransfersRetainCapacityAndRejectStaleLeases)
+TEST(Test__ROCmMoEKernel, CapturedExactSlotFamiliesMoveMixedFormatsAndRejectStaleLeases)
 {
     int count = 0;
     ASSERT_EQ(hipGetDeviceCount(&count), hipSuccess);
@@ -29581,16 +30090,15 @@ TEST(
 }
 
 /**
- * @brief Prove CPU-cold asymmetric experts remain exact after ROCm promotion.
+ * @brief Prove CPU-cold Q5_K experts retain exact ROCm grouped output.
  *
- * The shared regression streams real CPU ExpandedInt8 gate, up, and down
- * projections through the production transfer lane. It then compares compact
- * codebook-7 execution with promoted codebook-23 execution through the actual
- * grouped sparse-MoE kernels at verifier and long-prefill row counts.
+ * The shared regression moves real coded Q5_K through the production transfer
+ * lane, then compares grouped execution with independent source-native weights
+ * at verifier and long-prefill row counts.
  */
 TEST(
     Test__ROCmMoEKernel,
-    CPUColdPromotedAsymmetricGroupedDecodeAndPrefillMatchCompactBytes)
+    CPUColdMigratedQ5KGroupedDecodeAndPrefillMatchOriginalBytes)
 {
     int device_count = 0;
     ASSERT_EQ(hipGetDeviceCount(&device_count), hipSuccess);
@@ -29598,7 +30106,7 @@ TEST(
         GTEST_SKIP() << "No ROCm device available";
     ASSERT_EQ(hipSetDevice(0), hipSuccess);
 
-    llaminar2::test::runExpandedAsymmetricGroupedMoEParity(
+    llaminar2::test::runMigratedQ5KGroupedMoEParity(
         "ROCm",
         llaminar2::DeviceId::rocm(0),
         rocmMoETestStream());
@@ -30338,9 +30846,11 @@ TEST(Test__ROCmMoEKernel, HalfRouterQ8DemandPublishesOriginalRowsAndPreservesNoD
                                    std::string::npos;
                         });
                     ASSERT_NE(producer, nodes.end());
-                    EXPECT_EQ(producer->grid_x, K / 32);
+                    const unsigned expected_threads = (M > 16 || (K / 32) >= 8) ? 256u : 32u;
+                    const unsigned expected_groups = expected_threads / 32u;
+                    EXPECT_EQ(producer->grid_x, unsigned((K / 32 + expected_groups - 1) / expected_groups));
                     EXPECT_EQ(producer->grid_y, unsigned(M));
-                    EXPECT_EQ(producer->block_x, 32u);
+                    EXPECT_EQ(producer->block_x, expected_threads);
                     EXPECT_EQ(producer->dynamic_shared_memory_bytes, 0u);
                     EXPECT_EQ(producer->local_memory_bytes_per_thread, 0u);
                     size_t native_count = 0;

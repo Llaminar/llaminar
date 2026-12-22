@@ -68,8 +68,15 @@ class GGUFTensorType(IntEnum):
     IQ3_S = 21
     IQ2_S = 22
     IQ4_XS = 23
+    I8 = 24
+    I16 = 25
+    I32 = 26
+    I64 = 27
+    F64 = 28
     IQ1_M = 29
     BF16 = 30
+    MXFP4 = 39
+    Q2_0 = 42
 
 
 class GGUFTensorInfo:
@@ -512,6 +519,13 @@ class GGUFParser:
             return n_elements * 4
         elif tensor_type in (GGUFTensorType.F16, GGUFTensorType.BF16):
             return n_elements * 2
+        elif tensor_type in (GGUFTensorType.I32,):
+            return n_elements * 4
+        elif tensor_type == GGUFTensorType.MXFP4:
+            # MXFP4: 32 elements per block, 17 bytes (1 E8M0 scale + 16 nibble bytes)
+            block_size = 32
+            n_blocks = (n_elements + block_size - 1) // block_size
+            return n_blocks * 17
         elif tensor_type in (GGUFTensorType.Q4_0, GGUFTensorType.IQ4_NL):
             # Both native formats store32 elements in18 bytes; arithmetic differs.
             block_size = 32
@@ -589,6 +603,34 @@ class GGUFParser:
             rows = n_elements // cols if cols else 0
             n_blocks = rows * ((cols + block_size - 1) // block_size)
             return n_blocks * 136
+        elif tensor_type == GGUFTensorType.IQ2_XXS:
+            # IQ2_XXS: 256 elements per row super-block, 66 bytes per block.
+            block_size = 256
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 66
+        elif tensor_type == GGUFTensorType.IQ2_XS:
+            # IQ2_XS: 256 elements per row super-block, 74 bytes per block.
+            block_size = 256
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 74
+        elif tensor_type == GGUFTensorType.Q2_0:
+            # Q2_0: 64 elements per row block, 18 bytes per block (2B FP16 scale + 16B 2-bit codes).
+            block_size = 64
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 18
+        elif tensor_type == GGUFTensorType.MXFP4:
+            # MXFP4: 32 elements per row block, 17 bytes per block (1B E8M0 exponent + 16B E2M1 codes).
+            block_size = 32
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 17
         else:
             raise ValueError(f"Unsupported exact GGUF tensor payload extent: {tensor_type!r}")
     

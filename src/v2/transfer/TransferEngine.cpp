@@ -53,12 +53,34 @@
 #include "utils/PerfStatsCollector.h"
 #include "utils/StackTrace.h"
 
+#include "TransferEnginePrefixArchiveCUDA.h"
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
 #endif
 
 namespace llaminar2
 {
+    bool TransferEngine::supportsPrefixArchiveCopyBatch(DeviceId device) noexcept
+    {
+        return detail::prefixArchiveCopyBatchCUDACompiled() && device.is_cuda();
+    }
+
+    void TransferEngine::submitPrefixArchiveCopyBatch(DeviceId device, std::span<void *const> destinations,
+        std::span<const void *const> sources, std::span<const size_t> bytes, void *stream)
+    {
+        if (!detail::prefixArchiveCopyBatchCUDACompiled())
+            throw std::logic_error("CUDA prefix archive copy batching is not compiled");
+        if (!supportsPrefixArchiveCopyBatch(device) || isGraphCaptureActive() ||
+            reinterpret_cast<std::uintptr_t>(stream) <= 2 || destinations.size() != bytes.size() ||
+            sources.size() != bytes.size())
+            throw std::invalid_argument("Prefix archive copy batch requires an explicit CUDA observation stream");
+        if (bytes.empty()) return;
+        auto *backend = getBackendFor(device);
+        if (!backend || !backend->setDevice(device.gpu_ordinal()))
+            throw std::runtime_error("Prefix archive copy batch device selection failed");
+        detail::submitPrefixArchiveCopyBatchCUDA(destinations, sources, bytes, stream);
+    }
+
     void TransferEngine::initializeWorkspaceMetadata(const WorkspaceBufferLease &destination,
         std::span<const std::byte> source, void *stream) const
     {
@@ -1058,7 +1080,7 @@ namespace llaminar2
         }
     }
 
-    void DeviceTransferBuffer::bind(IBackend *backend)
+    void DeviceTransferBuffer::bind(IBackend *backend, bool peer_coherent)
     {
         if (!backend)
         {
@@ -1072,8 +1094,11 @@ namespace llaminar2
             throw std::logic_error(
                 "DeviceTransferBuffer cannot change backend after binding");
         }
-        void *const allocation = backend->allocate(
-            bytes_, device_.gpu_ordinal());
+        void *const allocation = peer_coherent
+                                     ? backend->allocatePeerCoherent(
+                                           bytes_, device_.gpu_ordinal())
+                                     : backend->allocate(
+                                           bytes_, device_.gpu_ordinal());
         if (!allocation)
         {
             throw std::runtime_error(
@@ -1654,7 +1679,8 @@ namespace llaminar2
     std::shared_ptr<DeviceTransferBuffer>
     TransferEngine::allocateDeviceTransferBuffer(
         size_t bytes,
-        DeviceId device) const
+        DeviceId device,
+        bool peer_coherent) const
     {
         if (bytes == 0u || !device.is_gpu())
         {
@@ -1670,7 +1696,7 @@ namespace llaminar2
         }
         auto buffer = std::shared_ptr<DeviceTransferBuffer>(
             new DeviceTransferBuffer(bytes, device));
-        buffer->bind(backend);
+        buffer->bind(backend, peer_coherent);
         return buffer;
     }
 
@@ -2874,6 +2900,37 @@ namespace llaminar2
         return recordDeviceInputFork(DeviceTransferForkSources::single(*source), device, producer_stream, event);
     }
 
+    /** @copydoc TransferEngine::prepareDeviceToMappedHostCopy */
+    DeviceToMappedHostCopy TransferEngine::prepareDeviceToMappedHostCopy(
+        ITensor& source, const MappedHostTransferRegion& region,
+        std::size_t destination_offset, std::size_t bytes, DeviceId device) const
+    {
+        auto* owner = requireTransferStorageOwner(&source, "TransferEngine::prepareDeviceToMappedHostCopy");
+        std::lock_guard lock(owner->coherence_mutex_);
+        const auto* backend = resolveBackend(device);
+        if (!device.is_gpu() || !owner->gpu_data_ptr_ || owner->gpu_device_ != device ||
+            !region.isBound() || !backend || backend != region.backendFor(device))
+            throw std::invalid_argument("Captured mapped copy requires storage on the exact registered GPU");
+        if (bytes == 0 || bytes > source.size_bytes() || !region.contains(destination_offset, bytes))
+            throw std::out_of_range("Captured mapped copy exceeds the original source or destination storage");
+        return {device, owner->gpu_data_ptr_, region.mutableHostData(destination_offset),
+            region.deviceAlias(device, destination_offset), bytes};
+    }
+
+    /** @copydoc TransferEngine::prepareDeviceToMappedHostCopy */
+    DeviceToMappedHostCopy TransferEngine::prepareDeviceToMappedHostCopy(
+        const DeviceTransferBuffer& source, const MappedHostTransferRegion& region,
+        std::size_t destination_offset, std::size_t bytes) const
+    {
+        const auto device = source.device();
+        if (!source.isBound() || !region.isBound() || source.backend_ != region.backendFor(device))
+            throw std::invalid_argument("Captured mapped copy requires storage on the exact registered GPU");
+        if (bytes == 0 || !source.contains(0, bytes) || !region.contains(destination_offset, bytes))
+            throw std::out_of_range("Captured mapped copy exceeds the original source or destination storage");
+        return {device, source.deviceData(), region.mutableHostData(destination_offset),
+            region.deviceAlias(device, destination_offset), bytes};
+    }
+
     DeviceTransferInputFork TransferEngine::recordDeviceInputFork(
         const DeviceTransferForkSources &sources, DeviceId device, void *producer_stream, void *event) const
     {
@@ -3086,6 +3143,67 @@ namespace llaminar2
         {
             throw std::runtime_error(
                 "TransferEngine persistent H2D DMA enqueue failed");
+        }
+    }
+
+    void TransferEngine::enqueuePersistentDeviceRegionsToMappedHostAndPublishByKernel(
+        const MappedHostCopyBatchItem *items,
+        size_t item_count,
+        const MappedHostTransferRegion &destination,
+        const MappedHostTransferRegion &publication_region,
+        size_t publication_offset,
+        uint64_t publication_value,
+        DeviceId device,
+        void *stream) const
+    {
+        if (!items || item_count == 0u || item_count > 6u ||
+            !destination.isBound() || !publication_region.isBound() ||
+            !device.is_gpu() || !stream)
+        {
+            throw std::invalid_argument(
+                "TransferEngine fused mapped-host batch publish requires 1..6 bounded items, bound regions, GPU, and exact stream");
+        }
+        if (!publication_region.contains(publication_offset, sizeof(uint64_t)) ||
+            (publication_offset % alignof(uint64_t)) != 0u)
+        {
+            throw std::out_of_range(
+                "TransferEngine fused mapped-host batch publish signal exceeds or misaligns publication region");
+        }
+        IBackend *const backend = resolveBackend(device);
+        if (!backend || backend != destination.backendFor(device) ||
+            backend != publication_region.backendFor(device))
+        {
+            throw std::runtime_error(
+                "TransferEngine fused mapped-host batch publish backend identity mismatch");
+        }
+        IBackend::MappedHostCopySegment segments[6]{};
+        for (size_t i = 0u; i < item_count; ++i)
+        {
+            const auto &item = items[i];
+            if (!item.source || item.source_capacity == 0u || item.bytes == 0u)
+                throw std::invalid_argument("TransferEngine fused mapped-host batch item is empty");
+            if (item.source_offset > item.source_capacity ||
+                item.bytes > item.source_capacity - item.source_offset ||
+                !destination.contains(item.destination_offset, item.bytes))
+                throw std::out_of_range("TransferEngine fused mapped-host batch item exceeds region bounds");
+            segments[i] = IBackend::MappedHostCopySegment{
+                .dst = destination.deviceAlias(device, item.destination_offset),
+                .src = static_cast<const std::uint8_t *>(item.source) + item.source_offset,
+                .bytes = item.bytes,
+            };
+        }
+        auto *const signal = static_cast<uint64_t *>(
+            publication_region.deviceAlias(device, publication_offset));
+        if (!backend->copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+                segments,
+                item_count,
+                signal,
+                publication_value,
+                device.gpu_ordinal(),
+                stream))
+        {
+            throw std::runtime_error(
+                "TransferEngine fused mapped-host batch publish launch was rejected");
         }
     }
 
@@ -3805,6 +3923,13 @@ namespace llaminar2
             !base->completionEventProtectsDeviceValue_())
             return;
 
+        if (base->last_joined_completion_event_ ==
+                base->device_completion_event_ &&
+            base->last_joined_consumer_stream_ == consumer_stream)
+        {
+            return;
+        }
+
         /*
          * A capture body may consume only dependencies established before
          * beginCapture(). Importing an event recorded by uncaptured work here is
@@ -3814,13 +3939,6 @@ namespace llaminar2
          */
         if (isGraphCaptureActive())
         {
-            if (base->last_joined_completion_event_ ==
-                    base->device_completion_event_ &&
-                base->last_joined_consumer_stream_ == consumer_stream)
-            {
-                return;
-            }
-
             throw std::runtime_error(
                 "TransferEngine::requireDeviceInput found an external producer "
                 "event that was not joined to the exact consumer stream before "
@@ -3956,6 +4074,7 @@ namespace llaminar2
             tensor,
             "TransferEngine::requireDeviceOutput");
         std::lock_guard<std::mutex> lock(base->coherence_mutex_);
+        base->requireMutableRawStorage_();
         if (!base->gpu_data_ptr_ ||
             !base->gpu_device_.has_value() ||
             *base->gpu_device_ != target_device)
@@ -4279,6 +4398,140 @@ namespace llaminar2
         return uploadFull(tensor, target_device, nullptr);
     }
 
+    /** @brief Match one tensor's non-migrating native storage to its exact original PMA claim. */
+    struct TensorBase::AccountedRawGPUWeight
+    {
+        DeviceId device;
+        std::shared_ptr<PhysicalMemoryAuthority> memory;
+        PhysicalMemoryAllocationLease lease;
+    };
+
+    void TransferEngine::admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
+        PhysicalMemoryOwner owner, void *exactStream)
+    {
+        const auto device = original.device();
+        const auto &memory = original.memory();
+        const auto &worker = original.worker();
+        original.requireWorker(worker);
+        if (!device.is_gpu() || !memory || !exactStream || isGraphCaptureActive() ||
+            !worker->ownsCurrentThread() || worker->defaultStream() != exactStream ||
+            (owner != PhysicalMemoryOwner::AdditionalModelWeights && owner != PhysicalMemoryOwner::PrimaryModelWeights))
+            throw std::invalid_argument("Raw GPU weight preparation requires the original admitted worker on its exact setup stream");
+        std::lock_guard<std::mutex> lock(tensor.coherence_mutex_);
+        if (const auto &prior = tensor.accounted_raw_gpu_weight_)
+        {
+            if (prior->device != device || prior->memory != memory || prior->lease.owner() != owner ||
+                !tensor.gpu_data_ptr_ || !::llaminar2::isDeviceValid(tensor.coherence_state_) ||
+                !tensor.completionEventProtectsDeviceValue_())
+                throw std::invalid_argument("Raw GPU weight preparation changed the original owner or reused failed storage");
+            return;
+        }
+        if (tensor.transferStorageOwner() != &tensor || tensor.is_mapped_ || tensor.gpu_data_ptr_ ||
+            !tensor.secondary_device_buffers_.empty() || !tensor.home_device().is_valid() ||
+            (tensor.home_device().is_gpu() && tensor.home_device() != device) ||
+            tensor.memoryResidency() == MemoryResidency::HOST_RESIDENT || !tensor.byte_size() ||
+            !::llaminar2::isHostValid(tensor.coherence_state_) || !tensor.raw_host_data_ptr())
+            throw std::invalid_argument("Raw GPU weight requires the original host-backed tensor and no existing GPU allocation" +
+                tensorTransferState(tensor));
+        tensor.accounted_raw_gpu_weight_ = std::make_shared<const TensorBase::AccountedRawGPUWeight>(
+            TensorBase::AccountedRawGPUWeight{device, memory, memory->claimNewAllocation(device, owner, tensor.byte_size())});
+        try
+        {
+            const auto uploaded = uploadFull(&tensor, device, exactStream);
+            if (!uploaded.success || !tensor.gpu_data_ptr_ || tensor.gpu_device_ != device ||
+                !::llaminar2::isDeviceValid(tensor.coherence_state_) || !tensor.completionEventProtectsDeviceValue_())
+                throw std::runtime_error("Accounted raw GPU weight upload failed: " + uploaded.error);
+        }
+        catch (...)
+        {
+            // Enqueue failure can leave real backing to retire. Never create
+            // a window in which that allocation has lost its matching lease.
+            if (!tensor.gpu_data_ptr_) tensor.accounted_raw_gpu_weight_.reset();
+            throw;
+        }
+    }
+
+    /** @brief The allocation claim stays on the tensor until native free, not in an arena shadow ledger. */
+    struct TensorBase::AccountedGPUActivation
+    {
+        DeviceId device;
+        std::shared_ptr<PhysicalMemoryAuthority> memory;
+        std::optional<PhysicalMemoryAllocationLease> lease;
+    };
+
+    void *TensorBase::allocateAccountedGPUActivation(IBackend &backend, DeviceId device, std::size_t bytes)
+    {
+        auto &owner = *accounted_gpu_activation_;
+        if (owner.device != device || owner.lease || isGraphCaptureActive())
+            throw std::logic_error("GPU activation must allocate once on its declared device outside capture");
+        auto lease = owner.memory->claimNewAllocation(device, PhysicalMemoryOwner::ActivationArena, bytes);
+        void *storage = backend.allocate(bytes, device.gpu_ordinal());
+        if (storage)
+            owner.lease.emplace(std::move(lease));
+        return storage;
+    }
+
+    std::shared_ptr<TensorBase> TransferEngine::admitGPUActivationRoot(const std::vector<std::size_t> &shape,
+        TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream)
+    {
+        const auto device = original.device();
+        const auto &memory = original.memory();
+        const auto &worker = original.worker();
+        original.requireWorker(worker);
+        if (!device.is_gpu() || !memory || reinterpret_cast<std::uintptr_t>(exactStream) <= 2u || isGraphCaptureActive() ||
+            !worker->ownsCurrentThread() || worker->defaultStream() != exactStream || shape.empty() ||
+            (type != TensorType::FP32 && type != TensorType::INT32))
+            throw std::invalid_argument("GPU activation admission requires a supported root and the original worker/setup stream");
+        auto root = declareGPUActivationRoot(shape, type, device, memory);
+        prepareDeviceOutput(root.get(), device, exactStream);
+        const auto bytes = root->byte_size();
+        auto *const backend = root->resolveBackend(device);
+        if (!backend || !backend->memset(root->gpu_data_ptr(), 0, bytes, device.ordinal, exactStream))
+            throw std::runtime_error("Failed to initialize the admitted GPU activation root on its original setup stream");
+        publishDeviceWrite(root.get(), device, exactStream);
+        return root;
+    }
+
+    std::shared_ptr<TensorBase> TransferEngine::declareGPUActivationRoot(const std::vector<std::size_t> &shape,
+        TensorType type, DeviceId device, const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+        if (!device.is_gpu() || !memory || isGraphCaptureActive() || shape.empty() ||
+            (type != TensorType::FP32 && type != TensorType::INT32))
+            throw std::invalid_argument("GPU activation declaration requires an admitted device and supported root geometry");
+        // Both admitted scalar types are physical four-byte values. Compute the
+        // checked extent before either the PMA claim or the native allocation.
+        static_assert(sizeof(float) == sizeof(std::int32_t));
+        std::size_t bytes = sizeof(float);
+        for (const auto dimension : shape)
+        {
+            if (!dimension || dimension > std::numeric_limits<std::size_t>::max() / bytes)
+                throw std::invalid_argument("GPU activation admission has an empty or overflowing extent");
+            bytes *= dimension;
+        }
+        auto root = type == TensorType::FP32
+            ? std::shared_ptr<TensorBase>(new FP32Tensor(shape, device, FP32Tensor::MappedStorageConstructionTag{}))
+            : std::shared_ptr<TensorBase>(new INT32Tensor(shape, device, INT32Tensor::DeviceOnlyStorageTag{}));
+        if (root->byte_size() != bytes || root->raw_host_data_ptr() != nullptr)
+            throw std::logic_error("GPU activation shape constructed a different extent or a host shadow");
+        root->setGpuOnly();
+        root->accounted_gpu_activation_ = std::make_shared<TensorBase::AccountedGPUActivation>(
+            TensorBase::AccountedGPUActivation{device, memory, std::nullopt});
+        return root;
+    }
+
+    void TransferEngine::requireGPUActivationRoot(const TensorBase &tensor, const PhysicalMemoryAuthority &memory,
+        DeviceId device) const
+    {
+        std::lock_guard lock(tensor.coherence_mutex_);
+        const auto &owner = tensor.accounted_gpu_activation_;
+        if (!owner || owner->device != device || owner->memory.get() != &memory ||
+            !owner->lease || owner->lease->owner() != PhysicalMemoryOwner::ActivationArena ||
+            owner->lease->bytes() != tensor.byte_size() ||
+            tensor.transferStorageOwner() != &tensor || tensor.home_device() != device || tensor.gpu_device_ != device ||
+            !tensor.gpu_data_ptr_ || tensor.raw_host_data_ptr() != nullptr)
+            throw std::invalid_argument("GPU activation storage is not the original physical root and allocation claim");
+    }
+
     TransferResult TransferEngine::download(TensorBase *tensor)
     {
         if (!tensor)
@@ -4314,6 +4567,9 @@ namespace llaminar2
                 TransferMethod::NOOP,
                 "tensor has no canonical transfer-storage owner");
         }
+
+        if (tensor->accounted_gpu_activation_ && target_device != tensor->home_device())
+            return TransferResult::fail(TransferMethod::NOOP, "An accounted device activation cannot migrate its physical ownership");
 
         /*
          * Select the actual authoritative source. The authoritative copy may
@@ -4559,6 +4815,7 @@ namespace llaminar2
     {
         if (!src || !dst)
             return TransferResult::fail(TransferMethod::NOOP, "null tensor in copyActivation");
+        const auto srcBytes = src->size_bytes(), dstBytes = dst->size_bytes();
         src = src->transferStorageOwner();
         dst = dst->transferStorageOwner();
         if (!src || !dst ||
@@ -4571,7 +4828,13 @@ namespace llaminar2
         }
         if (bytes == 0)
             return TransferResult::ok(TransferMethod::NOOP);
-        if (bytes > src->size_bytes() || bytes > dst->size_bytes())
+        // This API copies an original root prefix. Resolving a matrix view
+        // for coherence must not silently erase the view's copy offset.
+        if (src->size_bytes() != srcBytes || dst->size_bytes() != dstBytes)
+            return TransferResult::fail(TransferMethod::NOOP, "activation copy requires original whole-root operands");
+        if (dst->accounted_raw_gpu_weight_)
+            return TransferResult::fail(TransferMethod::NOOP, "Cannot copy activations into an immutable raw GPU weight");
+        if (bytes > srcBytes || bytes > dstBytes)
             return TransferResult::fail(TransferMethod::NOOP,
                                         "activation copy exceeds tensor storage");
 
@@ -5070,6 +5333,11 @@ namespace llaminar2
                 "tensor has no canonical transfer-storage owner");
         }
 
+        if (tensor->accounted_raw_gpu_weight_ &&
+            (tensor->accounted_raw_gpu_weight_->device != target_device ||
+             (tensor->gpu_data_ptr_ && !::llaminar2::isDeviceValid(tensor->coherence_state_))))
+            return TransferResult::fail(TransferMethod::NOOP, "Cannot migrate or rewrite an immutable raw GPU weight");
+
         // ===== HOST-RESIDENT FAST PATH =====
         // Tensors marked HOST_RESIDENT are consumed on host only (e.g., embedding
         // tables that get repacked into a device workspace by the kernel).
@@ -5448,6 +5716,8 @@ namespace llaminar2
                 TransferMethod::NOOP,
                 "tensor has no canonical transfer-storage owner");
         }
+        if (tensor->accounted_gpu_activation_)
+            return TransferResult::fail(TransferMethod::NOOP, "An accounted device activation cannot materialize host storage");
 
         // ===== ZERO-COPY MAPPED MEMORY PATH =====
         if (tensor->is_mapped_)

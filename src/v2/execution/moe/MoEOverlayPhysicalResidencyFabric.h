@@ -51,6 +51,10 @@ namespace llaminar2
         int N = 0; ///< Logical output columns.
         int K = 0; ///< Logical reduction dimension, divisible by 32.
         ExpertWeightFormat format; ///< Exact quantized or floating provenance.
+        int first_column = 0; ///< Original K coordinate of this local root, never a compacted-view offset.
+
+        /** @return Original eight-block phase for coded GPU roots; zero for per-block storage. */
+        [[nodiscard]] std::uint8_t gpuSuperblockPhase() const noexcept;
 
         /** @return Whether role, geometry, and provenance are catalogued. */
         [[nodiscard]] bool valid() const noexcept;
@@ -65,6 +69,14 @@ namespace llaminar2
     {
         int layer_idx = -1;
         std::array<MoEOverlayProjectionWeightManifest, 3> projections;
+        /**
+         * Relative per-transaction execution frequency weight used strictly for
+         * setup-time tier capacity priority (default 1 for ordinary main-graph
+         * layers; > 1 for higher-frequency layers such as learned speculative
+         * predictor layers executed multiple times per transaction). Does not
+         * alter physical weight layout or source-contract equality.
+         */
+        int execution_frequency_weight = 1;
 
         /** @return Whether every role appears exactly once with valid metadata. */
         [[nodiscard]] bool valid() const noexcept;
@@ -88,8 +100,12 @@ namespace llaminar2
             return *result;
         }
 
-        /** @brief Compare layer identity and all three projection contracts. */
-        bool operator==(const MoEOverlayLayerWeightManifest &) const = default;
+        /** @brief Compare layer identity and all three physical projection contracts. */
+        bool operator==(const MoEOverlayLayerWeightManifest &other) const noexcept
+        {
+            return layer_idx == other.layer_idx &&
+                   projections == other.projections;
+        }
     };
 
     /**
@@ -135,6 +151,13 @@ namespace llaminar2
     buildMoEOverlayLayerWeightManifestFromLoader(
         const ModelLoader &loader, int num_layers, int num_experts,
         int first_model_layer = 0);
+
+    /**
+     * @brief Return whether every routed expert projection in the layer interval uses NativeQuantised weights.
+     */
+    [[nodiscard]] bool allRoutedExpertsNativeQuantisedFromLoader(
+        const ModelLoader &loader, int num_layers, int num_experts,
+        int first_model_layer = 0) noexcept;
 
     /** @brief Process-local evidence for the materialized residency fabric. */
     struct MoEOverlayPhysicalResidencyFabricStats
@@ -343,6 +366,14 @@ namespace llaminar2
              * static residency leaves timing events unmaterialized.
              */
             bool collect_economy_measurements = false;
+            /**
+             * Control which wave purposes record device timing events when
+             * `collect_economy_measurements` is true. Production sets this to
+             * `EconomyCalibrationOnly` so placement waves avoid ROCm timing-event
+             * synchronization stalls while retaining exact calibration timing.
+             */
+            MoEOverlayMigrationMeasurementScope economy_measurement_scope =
+                MoEOverlayMigrationMeasurementScope::AllWaves;
             /** Stable topology label attached to PerfStats evidence. */
             std::string perf_device;
         };

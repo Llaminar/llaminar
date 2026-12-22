@@ -21,6 +21,7 @@
 #include "execution/global_pp/GlobalPPTopology.h"
 #include "execution/global_pp/GlobalPPRankPlan.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
+#include <iostream>
 
 using namespace llaminar2;
 

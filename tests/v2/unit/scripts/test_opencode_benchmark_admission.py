@@ -40,7 +40,7 @@ class OpenCodeBenchmarkAdmissionTests(unittest.TestCase):
         self.reports = {isa: benchmark_report(self.pair, self.manifest, self.e2e[isa], isa)
                         for isa in suite.ISAS}
         self.result = {'source': self.pair['source'], 'images': self.pair['images'],
-                       'repository': self.pair['repository'], 'branch': 'develop',
+                       'repository': self.pair['repository'], 'branch': 'master',
                        'scope': 'full-http-e2e-and-benchmarks', 'passed': True,
                        'full_image_certification': False,
                        'regression_threshold_pct': baseline['regression_threshold_pct'],

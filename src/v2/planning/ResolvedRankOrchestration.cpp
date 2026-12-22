@@ -15,6 +15,10 @@
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/TensorParallelSourceDeclaration.h"
+#include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/ModelCapabilities.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
@@ -22,9 +26,13 @@
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
+#include "loaders/WeightIdentity.h"
+#include "tensors/BlockStructures.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "utils/DebugEnv.h"
 #include <algorithm>
 #include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 
@@ -35,28 +43,11 @@ namespace llaminar2
         bool whole_model, RoutedExpertComputePolicy requested_compute)
     {
         using Policy = LocalGPUExpertKernelPolicy;
-        // With a single complete tensor-sharded tier, every logical expert spans
-        // this same cohort. Enabling the movement controller cannot change its
-        // ownership. A second tier must qualify its own kernels and bank lifetime.
-        if (!whole_model ||
-            !model.flash_next || model.d_model != 2560 || model.expert_count != 512 ||
-            model.expert_used_count != 10 || model.expert_feed_forward_length != 640 ||
-            model.expert_shared_feed_forward_length != 640 ||
-            plan.domains.size() != 1 || plan.routed_tiers.size() != 1 || plan.shared_expert_domain != plan.continuation_domain ||
-            plan.effectiveBaseModelDomain() != plan.continuation_domain ||
-            plan.routed_tiers.front().domain != plan.continuation_domain)
-            return Policy::Generic;
-
         const auto domain = std::find_if(plan.domains.begin(), plan.domains.end(),
             [&](const auto &entry) { return entry.name == plan.continuation_domain; });
-        const bool maySelectTensorSharded = requested_compute == RoutedExpertComputePolicy::TensorSharded ||
-            requested_compute == RoutedExpertComputePolicy::Automatic;
-        if (!maySelectTensorSharded || domain == plan.domains.end() || domain->scope != ExecutionDomainScope::RANK_LOCAL ||
-            (domain->routed_compute_policy != RoutedExpertComputePolicy::TensorSharded &&
-             (requested_compute != RoutedExpertComputePolicy::Automatic ||
-              domain->routed_compute_policy != RoutedExpertComputePolicy::GateUpOwnedDownColumns)) ||
+        if (domain == plan.domains.end() || domain->scope != ExecutionDomainScope::RANK_LOCAL ||
             domain->owner_rank < 0 || static_cast<size_t>(domain->owner_rank) >= inventory.ranks.size() ||
-            domain->participants.size() != 4 || !domain->world_ranks.empty())
+            domain->participants.empty() || !domain->world_ranks.empty())
             return Policy::Generic;
 
         // Binding authenticates the devices of a rank-local domain against
@@ -72,8 +63,93 @@ namespace llaminar2
             const std::string_view target(gpu->native_isa);
             return target.substr(0, target.find(':')) == "gfx906";
         };
-        return std::all_of(domain->participants.begin(), domain->participants.end(), isMeasuredMI50)
-            ? Policy::QFNMI50TP4 : Policy::Generic;
+        if (!std::all_of(domain->participants.begin(), domain->participants.end(), isMeasuredMI50))
+            return Policy::Generic;
+
+        // With a single complete tensor-sharded tier of four MI50s, preserve
+        // the exact TP4 policy for TP4-width-specialized verifier/HC programs.
+        // All other qualified gfx906 MI50 cohorts (e.g. 2xMI50+2xCPU, 1/2/3/8xMI50)
+        // receive the topology-independent GFX906MI50 fast-kernel policy.
+        const bool maySelectTensorSharded = requested_compute == RoutedExpertComputePolicy::TensorSharded ||
+            requested_compute == RoutedExpertComputePolicy::Automatic;
+        const bool isQFNMI50TP4 = whole_model &&
+            model.flash_next && model.d_model == 2560 && model.expert_count == 512 &&
+            model.expert_used_count == 10 && model.expert_feed_forward_length == 640 &&
+            model.expert_shared_feed_forward_length == 640 &&
+            plan.domains.size() == 1 && plan.routed_tiers.size() == 1 &&
+            plan.shared_expert_domain == plan.continuation_domain &&
+            plan.effectiveBaseModelDomain() == plan.continuation_domain &&
+            plan.routed_tiers.front().domain == plan.continuation_domain &&
+            maySelectTensorSharded &&
+            (domain->routed_compute_policy == RoutedExpertComputePolicy::TensorSharded ||
+             (requested_compute == RoutedExpertComputePolicy::Automatic &&
+              domain->routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)) &&
+            domain->participants.size() == 4;
+        return isQFNMI50TP4 ? Policy::QFNMI50TP4 : Policy::GFX906MI50;
+    }
+
+    namespace
+    {
+        /**
+         * @brief Prove both tiers can use identical ordered Down partitions.
+         * @param plan Original mapped expert topology.
+         * @param model Original source information, including learned predictor tensors.
+         * @return True if each source Down splits evenly into the same complete
+         *         source and activation blocks on both cohorts.
+         */
+        bool hasIdenticalNativeMixedTierCuts(
+            const MoERoutedExpertPlacementPlan& plan, const ModelMemoryProfile& model)
+        {
+            if (!hasMappedGPUCPUIntermediateShardTopology(plan))
+                return false;
+            const auto findDomain = [&](const std::string& name) {
+                return std::find_if(plan.domains.begin(), plan.domains.end(),
+                    [&](const auto& domain) { return domain.name == name; });
+            };
+            const auto gpu = findDomain(plan.continuation_domain);
+            const auto cpu = findDomain(plan.routed_tiers.back().domain);
+            const auto degree = gpu->participants.size();
+            if (degree != cpu->participants.size())
+                return false;
+
+            bool foundDown = false;
+            for (const auto& tensor : model.tensors)
+            {
+                if (inferWeightRole(tensor.name) != WeightRole::MoEExpertDown)
+                    continue;
+                foundDown = true;
+                const auto* format = native_quantised_formats::forQuantType(tensor.quant_type);
+                if (!format)
+                    return false;
+                const auto sourceBlock = nativeQuantisedSourceBlockElements(*format);
+                const auto cutBlock = nativeQuantisedPreparedCutElements(*format);
+                const auto grain = static_cast<std::size_t>(std::lcm(cutBlock, 32));
+                if (tensor.K == 0 || tensor.K % sourceBlock != 0 ||
+                    tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
+                    return false;
+            }
+            return foundDown;
+        }
+    }
+
+    GPUExpertIntermediateTiling selectGPUExpertIntermediateTiling(
+        const MoERoutedExpertPlacementPlan& plan, const ModelMemoryProfile& model)
+    {
+        // Equal source-aligned cuts preserve the original partial-sum tree when
+        // an expert moves between CPU and GPU. Coarse tiles would change that tree.
+        if (hasIdenticalNativeMixedTierCuts(plan, model))
+            return GPUExpertIntermediateTiling::BalancedNativeK32;
+        const bool stationary_cuda_qfn =
+            model.flash_next.has_value() &&
+            hasStationaryTensorShardTopology(plan) &&
+            std::all_of(plan.domains.begin(), plan.domains.end(), [](const auto& domain) {
+                return !domain.participants.empty() &&
+                    std::all_of(domain.participants.begin(), domain.participants.end(),
+                        [](const auto& member) { return member.toLocalDeviceId().is_cuda(); });
+            });
+        return qfnGPUExpertPreferredIntermediateGrain(
+            (plan.usesGFX906MI50Kernels() || stationary_cuda_qfn) ? 32 : 128) == 32
+            ? GPUExpertIntermediateTiling::BalancedNativeK32 : GPUExpertIntermediateTiling::Coarse128;
     }
 
     namespace
@@ -125,7 +201,18 @@ namespace llaminar2
                     whole_model && config.pp_degree == 1 && config.cpu_layers == 0 &&
                     supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false),
                 compute);
-            if (bound->usesQFNMI50TP4() && compute == Compute::Automatic)
+            const auto bound_continuation = std::find_if(bound->domains.begin(), bound->domains.end(),
+                [&](const auto &domain) { return domain.name == bound->continuation_domain; });
+            // Only single-tier homogeneous MI50 cohorts under TensorSharded-compatible maintenance
+            // may promote Automatic -> TensorSharded; multi-tier TieredOverlay continuations
+            // already froze observed_route_transport = MappedSparse for Apportioned ownership.
+            const bool allow_mi50_tensor_sharded =
+                bound->usesGFX906MI50Kernels() && compute == Compute::Automatic &&
+                bound->domains.size() == 1 && bound->routed_tiers.size() == 1 &&
+                bound_continuation != bound->domains.end() &&
+                bound_continuation->supportsRoutedExpertTensorSharding() &&
+                supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false);
+            if (allow_mi50_tensor_sharded)
             {
                 for (auto &domain : bound->domains)
                     if (domain.name == bound->continuation_domain)
@@ -134,9 +221,7 @@ namespace llaminar2
                     if (domain.name == bound->continuation_domain)
                         domain.routed_compute_policy = Compute::TensorSharded;
             }
-            const int preferred = qfnGPUExpertPreferredIntermediateGrain(bound->usesQFNMI50TP4() ? 32 : 128);
-            bound->gpu_expert_intermediate_tiling = preferred == 32 ? GPUExpertIntermediateTiling::BalancedNativeK32
-                                                                   : GPUExpertIntermediateTiling::Coarse128;
+            bound->gpu_expert_intermediate_tiling = selectGPUExpertIntermediateTiling(*bound, model);
             requireValid(installResolvedMoEExpertOverlayPlan(config, std::move(bound), origin),
                          "Cannot install hardware-resolved ExpertOverlay topology");
         }
@@ -356,6 +441,98 @@ namespace llaminar2
         : config_(std::move(config)), rank_plan_(std::move(rank_plan)),
           overlay_execution_(std::move(overlay_execution)), overlay_origin_(origin) {}
 
+    /**
+     * @return Whether the authored sidecar placement is the replicated one DSpark runs.
+     * @details `auto` is the CLI default and resolves to replicated-per-participant
+     * for every non-QFN domain (ExecutionPlanBuilder), so it is accepted here;
+     * only an explicit tensor-parallel request is rejected. The resolvers clear
+     * `config.mtp` afterwards, so the value never reaches the plan builder.
+     */
+    static bool dsparkSidecarDenseReplicated(MTPSidecarDensePolicy policy) noexcept
+    {
+        return policy == MTPSidecarDensePolicy::Automatic || policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
+    }
+
+    /** @brief Compile fixed DSpark only on its original explicitly placed CPU target; leave NextN to its own resolver. */
+    static std::shared_ptr<const deepseek4::DSparkBlockPlan> resolveCPUDSparkBlock(
+        OrchestrationConfig &config, const DSparkPlanningPair &pair, int worldSize)
+    {
+        if (!config.shared_predictor)
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires the original explicit --mtp-model pair");
+        const auto authored = config.mtp;
+        if (config.mtp_activation_policy == MTPActivationPolicy::Disabled)
+        {
+            if (authored.graph_capacity_draft_tokens != 0)
+                throw std::invalid_argument("DeepSeek-V4 --no-mtp cannot retain a DSpark execution graph");
+            config.mtp = {};
+            return nullptr;
+        }
+        if (worldSize != 1 || !config.device_for_this_rank || !config.device_for_this_rank->isCPU() ||
+            config.cpu_global_tp_all_local || config.planning_mode == OrchestrationPlanningMode::Automatic ||
+            !config.device_map.empty() || config.usesNamedDomains() || config.tp_degree != 1 ||
+            config.tp_local_degree != 1 || config.tp_global_degree != 1 || config.pp_degree != 1 ||
+            !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan ||
+            config.batch_size != 1 || authored.max_request_batch != 1)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one explicit CPU NUMA continuation without TP, PP or ExpertOverlay");
+        if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires --moe-residency-maintenance off");
+        if (config.prefix_cache.enabled &&
+            (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
+             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered))
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU prefix cache requires RAM or a tiered RAM/SSD archive");
+        if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
+            (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
+             authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||
+            !dsparkSidecarDenseReplicated(authored.sidecar_dense_policy))
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires fixed depth and the original whole-vocabulary predictor pair");
+        const auto retained = authored.graph_capacity_draft_tokens != 0 ? authored.graph_capacity_draft_tokens : authored.draft_tokens;
+        auto block = deepseek4::DSparkBlockPlan::fixed(config.max_seq_len, static_cast<int>(pair.contextLimit),
+            static_cast<int>(pair.blockRows), static_cast<int>(pair.window), authored.draft_tokens, retained, authored.verify_mode);
+        // Clear only the learned-layer capacity projection. The distinct block
+        // remains active in the rank and all weights/cache/factory quotes use it.
+        config.mtp = {};
+        return std::make_shared<const deepseek4::DSparkBlockPlan>(std::move(block));
+    }
+
+    /** @brief Compile fixed DSpark only on its original explicitly placed CUDA target; leave NextN to its own resolver. */
+    static std::shared_ptr<const deepseek4::DSparkBlockPlan> resolveCUDADSparkBlock(
+        OrchestrationConfig &config, const DSparkPlanningPair &pair, int worldSize)
+    {
+        if (!config.shared_predictor)
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires the original explicit --mtp-model pair");
+        const auto authored = config.mtp;
+        if (config.mtp_activation_policy == MTPActivationPolicy::Disabled)
+        {
+            if (authored.graph_capacity_draft_tokens != 0)
+                throw std::invalid_argument("DeepSeek-V4 --no-mtp cannot retain a DSpark execution graph");
+            config.mtp = {};
+            return nullptr;
+        }
+        if (worldSize != 1 || !config.device_for_this_rank || !config.device_for_this_rank->isGPU() ||
+            config.planning_mode == OrchestrationPlanningMode::Automatic ||
+            !config.device_map.empty() || config.usesNamedDomains() || config.tp_degree != 1 ||
+            config.tp_local_degree != 1 || config.tp_global_degree != 1 || config.pp_degree != 1 ||
+            !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan ||
+            config.batch_size != 1 || authored.max_request_batch != 1)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires one explicit CUDA continuation without TP, PP or ExpertOverlay");
+        if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires --moe-residency-maintenance off");
+        if (config.prefix_cache.enabled &&
+            (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
+             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered))
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA prefix cache requires RAM or a tiered RAM/SSD archive");
+        if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
+            (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
+             authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||
+            !dsparkSidecarDenseReplicated(authored.sidecar_dense_policy))
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires fixed depth and the original whole-vocabulary predictor pair");
+        const auto retained = authored.graph_capacity_draft_tokens != 0 ? authored.graph_capacity_draft_tokens : authored.draft_tokens;
+        auto block = deepseek4::DSparkBlockPlan::fixed(config.max_seq_len, static_cast<int>(pair.contextLimit),
+            static_cast<int>(pair.blockRows), static_cast<int>(pair.window), authored.draft_tokens, retained, authored.verify_mode);
+        config.mtp = {};
+        return std::make_shared<const deepseek4::DSparkBlockPlan>(std::move(block));
+    }
+
     ResolvedRankOrchestration ResolvedRankOrchestration::resolve(
         const OrchestrationConfig &requested, const PlanningModelMetadata &model,
         const ClusterInventory &inventory, IExecutionPlanBuilder &builder, int rank,
@@ -371,7 +548,30 @@ namespace llaminar2
                 throw std::invalid_argument("Rank orchestration requires exact inventory membership");
 
         auto config = requested;
-        resolveMTPStartupPolicy(config, model.memoryProfile());
+        std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark;
+        // Backend whose resolver compiled `dspark`; the sealed rank plan must
+        // keep exactly that one continuation (CPU or CUDA), never a peer.
+        DeviceType dspark_backend = DeviceType::CPU;
+        if (const auto &pair = model.dsparkPair())
+        {
+            // The capability record is the sole DSpark backend authority; the
+            // continuation's backend selects which admitted resolver compiles it.
+            const auto support = modelCapabilitiesOf(model.memoryProfile().architecture).dspark;
+            const auto backend = config.device_for_this_rank ? config.device_for_this_rank->device_type : DeviceType::CPU;
+            const bool admitted = backend == DeviceType::CUDA ? support.cuda
+                : backend == DeviceType::ROCm                 ? support.rocm
+                : backend == DeviceType::CPU                  ? support.cpu
+                                                              : false;
+            if (!admitted)
+                throw std::invalid_argument(std::string(
+                    modelCapabilitiesOf(model.memoryProfile().architecture).dspark_message));
+            dspark_backend = backend;
+            dspark = backend == DeviceType::CUDA ? resolveCUDADSparkBlock(config, *pair, inventory.world_size)
+                                                 : resolveCPUDSparkBlock(config, *pair, inventory.world_size);
+        }
+        else
+            resolveMTPStartupPolicy(config, model.memoryProfile());
+        resolveModelCollectiveStartupPolicy(config, model.memoryProfile());
         const auto geometry = model.executionModelConfig();
         bindOverlay(config, inventory, MoEExpertOverlayPlanInstallOrigin::UserDeclaredDomains,
             model.memoryProfile(), true);
@@ -379,7 +579,10 @@ namespace llaminar2
         auto rank_plan = builder.buildPlanForRank(config, geometry, inventory, rank);
         // Install authored output demand before immutable child rank projections.
         rank_plan.runtime.ordinary_terminal_projection = terminal_projection;
-        if (model.memoryProfile().expert_count > 0 && requiresNamedDomainGlobalGraph(config))
+        const bool overlay_routed_model =
+            model.memoryProfile().expert_count > 0 &&
+            model.memoryProfile().architecture != "nemochonk";
+        if (overlay_routed_model && requiresNamedDomainGlobalGraph(config))
         {
             if (config.moe_routed_expert_plan)
                 throw std::invalid_argument("MoE pipeline stages cannot inherit a model-wide expert authority");
@@ -396,6 +599,7 @@ namespace llaminar2
                 }))
                 throw std::invalid_argument("MoE prepared global stages require original rank-local devices or a real cross-rank CPU domain");
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             if (rank_plan.runtime.routed_expert_compute_policy == RoutedExpertComputePolicy::Automatic)
                 rank_plan.runtime.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
@@ -486,13 +690,14 @@ namespace llaminar2
                 throw std::invalid_argument("MoE global pipeline rank owns no declared executable stage");
             return result;
         }
-        if (model.memoryProfile().expert_count > 0 && rank_plan.usesLocalPP())
+        if (overlay_routed_model && rank_plan.usesLocalPP())
         {
             if (rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || config.moe_routed_expert_plan)
                 throw std::invalid_argument("Local MoE pipeline stages cannot inherit a cross-rank or model-wide expert authority");
             requireValid(rank_plan.validate(), "Pipeline plan validation failed");
             requirePipelineGeometry(rank_plan, model);
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             // The parent only coordinates stages. Retain Automatic as authored
             // configuration intent so resolving the result again derives the
@@ -541,7 +746,7 @@ namespace llaminar2
         }
         const auto authority = normalizeMoEExpertOverlayAuthorityPlan({
             .requested_plan = config.moe_routed_expert_plan,
-            .model_has_routed_experts = model.memoryProfile().expert_count > 0,
+            .model_has_routed_experts = overlay_routed_model,
             .world_rank = rank,
             .local_tp_participants = rank_plan.local_tp_devices,
             .local_tp_weights = rank_plan.local_tp_weights,
@@ -572,6 +777,7 @@ namespace llaminar2
             rank_plan.runtime.routed_expert_compute_policy = config.routed_expert_compute_policy;
         }
         config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+        config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
         config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
         std::optional<MoEExpertOverlayExecutionPlan> overlay_execution;
         if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->usesExpertOverlayAuthority())
@@ -580,6 +786,49 @@ namespace llaminar2
                 MoEExpertOverlayExecutionPlanResolverOptions{.current_world_rank = rank, .world_size = inventory.world_size}));
             applyOverlayRole(rank_plan, *config.moe_routed_expert_plan, *overlay_execution);
         }
+        // Only the final compiled continuation roster may own these intervals.
+        // Both candidate PMA quotes and runtime source preparation borrow this
+        // same immutable value, after simple MoE TP has normalized to overlay.
+        const auto &profile = model.memoryProfile();
+        const auto *overlay = config.moe_routed_expert_plan.get();
+        if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
+        {
+            // Other declared expert policies do not acquire a dense assignment;
+            // topology admission rejects them instead of reinterpreting them.
+            const auto bound = deepseek4::DenseCUDADomain::bind(*overlay, *profile.deepseek_v4);
+            if (rank_plan.runtime.batch_size != 1 ||
+                retainsMTPGraphCapacity(rank_plan.runtime.mtp) || config.tp_allreduce_precision_override != "fp32")
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
+            const bool images = !config.mmproj_path.empty();
+            if (images && profile.deepseek_v4->image_bank_rows == 0)
+                throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
+            if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
+            if (!supportsOriginalRoutedIntermediateShardDegree(model, static_cast<int>(bound.domain().participants.size()), true))
+                throw std::invalid_argument("DeepSeek-V4 dense TP expert partition cuts original routed Down source blocks");
+            if (rank_plan.local_tp_backend != CollectiveBackendType::NCCL || rank_plan.usesGlobalTP() ||
+                rank_plan.usesLocalPP() || rank_plan.usesPipelineParallel() || rank_plan.first_layer != 0 ||
+                (rank_plan.last_layer >= 0 && rank_plan.last_layer != profile.mainLayerCount() - 1) ||
+                bound.domain().owner_rank != rank || bound.domain().participants != rank_plan.local_tp_devices)
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires the complete original CUDA continuation roster");
+            std::vector<DeviceId> devices;
+            for (const auto &member : rank_plan.local_tp_devices) devices.push_back(member.toLocalDeviceId());
+            const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, static_cast<int>(devices.size()));
+            auto assignment = geometry.bindParticipants(devices, profile.d_ff, profile.vocab_size);
+            // `--mmproj` seals rooted image publication on every member. The
+            // single tower is charged on, and loaded by, the effective primary
+            // device, which must be the first original member (the root).
+            if (images && rank_plan.primary_device != rank_plan.local_tp_devices.front())
+                throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
+            rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(
+                bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment).withPromptEmbeddingPublication(
+                    images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None));
+        }
+        if (dspark && (rank_plan.primary_device.device_type != dspark_backend || rank_plan.usesLocalTP() ||
+            rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution ||
+            !rank_plan.has_embedding || !rank_plan.has_lm_head))
+            throw std::logic_error("DeepSeek-V4 DSpark cold quote lost its original single continuation");
+        rank_plan.dspark_block = std::move(dspark);
         requireValid(rank_plan.validate(), "Plan validation failed");
         return ResolvedRankOrchestration(std::move(config), std::move(rank_plan),
                                          std::move(overlay_execution), authority.disposition);

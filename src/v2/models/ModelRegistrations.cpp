@@ -11,25 +11,54 @@
  */
 
 #include "ModelRegistrations.h"
+#include "GraphConfigBuilderRegistry.h"
 #include "qwen/QwenStandardGraph.h"
+#include "qwen/QwenStandardGraphConfigBuilder.h"
 #include "qwen/Qwen2Schema.h"
 #include "qwen3/Qwen3Schema.h"
 #include "qwen35/Qwen35Graph.h"
+#include "qwen35/Qwen35GraphConfigBuilder.h"
 #include "qwen35/Qwen35Schema.h"
 #include "qwen35moe/Qwen35MoEGraph.h"
+#include "qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "qwen35moe/Qwen35MoESchema.h"
 #include "qwen4exp/Qwen4ExpGraph.h"
+#include "qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "qwen4exp/Qwen4ExpSchema.h"
+#include "deepseek4/DeepSeekV4Graph.h"
+#include "deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "deepseek4/DeepSeekV4Schema.h"
+#include "nemochonk/NemoChonkGraph.h"
+#include "nemochonk/NemoChonkGraphConfigBuilder.h"
+#include "nemochonk/NemoChonkSchema.h"
 #include "../execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "../execution/local_execution/graph/SchemaFactoryRegistry.h"
 
 #include <mutex>
+#include "ModelCapabilities.h"
 
 namespace llaminar2
 {
 
     static void doRegisterBuiltinModels()
     {
+        // =================================================================
+        // DeepSeek-V4 (Sinkhorn hyper-connections + compressed sparse MQA + sqrt-softplus MoE)
+        // =================================================================
+        // Routed MoE layers lower through the inherited Qwen35MoEGraph FFN
+        // builder, so CUDA admission prices the same arrival declaration.
+        GraphBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
+                                              [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
+                                              {
+                                                  return std::make_shared<DeepSeekV4Graph>(cfg, std::move(mpi));
+                                              }, &DeviceMoEArrivalForwardDeclaration::declare);
+        SchemaFactoryRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
+                                               []()
+                                               { return std::make_unique<DeepSeekV4SchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
+                                                    []()
+                                                    { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
+
         // =================================================================
         // Qwen2 (also serves Qwen3 which reuses QwenStandardGraph)
         // =================================================================
@@ -53,6 +82,13 @@ namespace llaminar2
                                                []()
                                                { return std::make_unique<Qwen3SchemaFactory>(); });
 
+        GraphConfigBuilderRegistry::registerFactory("qwen2",
+                                                    []()
+                                                    { return std::make_unique<QwenStandardGraphConfigBuilder>(); });
+        GraphConfigBuilderRegistry::registerFactory("qwen3",
+                                                    []()
+                                                    { return std::make_unique<QwenStandardGraphConfigBuilder>(); });
+
         // =================================================================
         // Qwen3.5 Dense (hybrid GDN + Full Attention)
         // =================================================================
@@ -65,6 +101,9 @@ namespace llaminar2
         SchemaFactoryRegistry::registerFactory("qwen35",
                                                []()
                                                { return std::make_unique<Qwen35SchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory("qwen35",
+                                                    []()
+                                                    { return std::make_unique<Qwen35GraphConfigBuilder>(); });
 
         // =================================================================
         // Qwen3.5 MoE (hybrid GDN + Full Attention + Mixture of Experts)
@@ -73,17 +112,32 @@ namespace llaminar2
                                               [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
                                               {
                                                   return std::make_shared<Qwen35MoEGraph>(cfg, std::move(mpi));
-                                              });
+                                              }, &DeviceMoEArrivalForwardDeclaration::declare);
 
         SchemaFactoryRegistry::registerFactory("qwen35moe",
                                                []()
                                                { return std::make_unique<Qwen35MoESchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory("qwen35moe",
+                                                    []()
+                                                    { return std::make_unique<Qwen35MoEGraphConfigBuilder>(); });
 
         GraphBuilderRegistry::registerFactory("qwen4exp",
             [](const GraphConfig &config,std::shared_ptr<IMPIContext> mpi)
-            { return std::make_shared<Qwen4ExpGraph>(config,std::move(mpi)); });
+            { return std::make_shared<Qwen4ExpGraph>(config,std::move(mpi)); },
+            &DeviceMoEArrivalForwardDeclaration::declare);
         SchemaFactoryRegistry::registerFactory("qwen4exp",
             [](){return std::make_unique<Qwen4ExpSchemaFactory>();});
+        GraphConfigBuilderRegistry::registerFactory("qwen4exp",
+            [](){return std::make_unique<Qwen4ExpGraphConfigBuilder>();});
+
+        // NemoChonk (Mistral 5 Nano/Flash: GDP + NoPE Sparse MQA+DSA + Wide-Res + Latent Shortcut MoE)
+        GraphBuilderRegistry::registerFactory("nemochonk",
+            [](const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
+            { return std::make_shared<NemoChonkGraph>(config, std::move(mpi)); });
+        SchemaFactoryRegistry::registerFactory("nemochonk",
+            []() { return std::make_unique<NemoChonkSchemaFactory>(); });
+        GraphConfigBuilderRegistry::registerFactory("nemochonk",
+            []() { return std::make_unique<NemoChonkGraphConfigBuilder>(); });
 
         // =================================================================
         // Future models: add registration calls here

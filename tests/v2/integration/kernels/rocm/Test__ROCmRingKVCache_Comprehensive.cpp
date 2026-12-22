@@ -29,10 +29,12 @@
 #include <hip/hip_runtime.h>
 #include "kernels/rocm/kvcache/ROCmRingKVCache.h"
 #include "kernels/rocm/kvcache/ROCmRingKVCacheFactory.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionKernelT.h"
 #include "kernels/IKVCache.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
+#include "transfer/TransferEngine.h"
 #include "tensors/Tensors.h"
 #include "backends/DeviceId.h"
 #include "utils/Logger.h"
@@ -835,6 +837,205 @@ TEST(Test__ROCmRingKVCache_Comprehensive, FP16_BasicAppendRetrieve)
 
     (void)hipFree(d_K);
     (void)hipFree(d_V);
+}
+
+// =============================================================================
+// 14. Track 6 K4b Replay: Cursor-Bounded Dirty-Backing Poison + Wrap + Truncate + Attention
+// =============================================================================
+
+TEST(Test__ROCmRingKVCache_Comprehensive, DirtyBackingPoisonedRingMatchesZeroInitAcrossWrapTruncateAndAttention)
+{
+    if (!hasROCm())
+        GTEST_SKIP() << "ROCm not available";
+
+    const DeviceId device = DeviceId::rocm(0);
+    constexpr int n_layers = 1;
+    constexpr int batch_size = 1;
+    constexpr int max_seq = 32;
+    constexpr int n_heads = 4;
+    constexpr int n_kv_heads = 2;
+    constexpr int head_dim = 64;
+    constexpr int kv_dim = n_kv_heads * head_dim; // 128
+
+    auto floatToFp16 = [](const std::vector<float> &src) {
+        std::vector<uint16_t> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i)
+        {
+            const _Float16 h = static_cast<_Float16>(src[i]);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &h, sizeof(bits));
+            out[i] = bits;
+        }
+        return out;
+    };
+
+    // Test both 0xa5 byte-poison AND FP16 quiet-NaN 0x7e00 poison (any stray read immediately triggers NaN!).
+    for (const uint16_t poison_word : {static_cast<uint16_t>(0xa5a5u), static_cast<uint16_t>(0x7e00u)})
+    {
+        auto clean_cache = std::make_unique<ROCmRingKVCache<ActivationPrecision::FP16>>(
+            n_layers, batch_size, max_seq, n_kv_heads, head_dim, 0);
+        auto poison_cache = std::make_unique<ROCmRingKVCache<ActivationPrecision::FP16>>(
+            n_layers, batch_size, max_seq, n_kv_heads, head_dim, 0);
+
+        ScopedROCmWorkspaceBinding clean_ws(*clean_cache, max_seq, batch_size, kv_dim);
+        ScopedROCmWorkspaceBinding poison_ws(*poison_cache, max_seq, batch_size, kv_dim);
+        ScopedHipStream stream;
+
+        // Explicitly zero clean_cache's physical ring and poison poison_cache's ENTIRE physical ring
+        // while cached_tokens == 0, simulating dirty backing memory without zero-init.
+        auto fillPhysicalRing = [&](ROCmRingKVCache<ActivationPrecision::FP16> &cache, uint16_t word) {
+            ITensor *rk = nullptr;
+            ITensor *rv = nullptr;
+            const int *d_head = nullptr;
+            const int *d_count = nullptr;
+            int phys_cap = 0;
+            ASSERT_TRUE(cache.get_kv_device_ring_view(0, 0, &rk, &rv, &d_head, &d_count, &phys_cap, stream.opaque()));
+            ASSERT_EQ(phys_cap, max_seq);
+            ASSERT_NE(rk, nullptr);
+            ASSERT_NE(rv, nullptr);
+            const size_t total_elems = static_cast<size_t>(max_seq) * kv_dim;
+            std::vector<uint16_t> pattern(total_elems, word);
+            ASSERT_EQ(hipMemcpyAsync(rk->gpu_data_ptr(), pattern.data(), total_elems * sizeof(uint16_t),
+                                     hipMemcpyHostToDevice, stream.stream),
+                      hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(rv->gpu_data_ptr(), pattern.data(), total_elems * sizeof(uint16_t),
+                                     hipMemcpyHostToDevice, stream.stream),
+                      hipSuccess);
+            stream.synchronize();
+        };
+
+        fillPhysicalRing(*clean_cache, 0x0000u);
+        fillPhysicalRing(*poison_cache, poison_word);
+        EXPECT_EQ(clean_cache->get_cached_tokens(0, 0), 0);
+        EXPECT_EQ(poison_cache->get_cached_tokens(0, 0), 0);
+
+        // Set up live ROCm FlashAttention kernel to verify direct-ring attention over poisoned backing!
+        llaminar2::rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> attn_kernel(0);
+        attn_kernel.setGPUStream(stream.stream);
+        auto attn_reqs = attn_kernel.getWorkspaceRequirements(/*m=*/1, n_heads, head_dim);
+        DeviceWorkspaceManager attn_ws(device, std::max(attn_reqs.total_bytes_with_alignment() + 65536, size_t(4u << 20)));
+        ASSERT_TRUE(attn_ws.allocate(attn_reqs));
+        attn_kernel.bindWorkspace(&attn_ws);
+
+        FP32Tensor q_tensor({1, n_heads, head_dim});
+        const auto h_q = generateRandomFP32(static_cast<size_t>(n_heads) * head_dim, 777u ^ poison_word);
+        std::memcpy(q_tensor.mutable_data(), h_q.data(), h_q.size() * sizeof(float));
+        FP32Tensor out_clean({1, n_heads, head_dim});
+        FP32Tensor out_poison({1, n_heads, head_dim});
+        auto &transfer = TransferEngine::instance();
+        ASSERT_TRUE(transfer.uploadFull(&q_tensor, device, stream.stream).success);
+        ASSERT_TRUE(transfer.uploadFull(&out_clean, device, stream.stream).success);
+        ASSERT_TRUE(transfer.uploadFull(&out_poison, device, stream.stream).success);
+        stream.synchronize();
+
+        auto verifyExactParity = [&](const char *phase_label, int expected_tokens) {
+            EXPECT_EQ(clean_cache->get_cached_tokens(0, 0), expected_tokens) << phase_label;
+            EXPECT_EQ(poison_cache->get_cached_tokens(0, 0), expected_tokens) << phase_label;
+
+            // 1. Direct get_kv_for_attention / linearize_to bit-exact parity over [0, expected_tokens)
+            const void *ck = nullptr, *cv = nullptr, *pk = nullptr, *pv = nullptr;
+            int clen = -1, plen = -1;
+            ASSERT_TRUE(clean_cache->get_kv_for_attention(0, 0, &ck, &cv, &clen, stream.stream)) << phase_label;
+            ASSERT_TRUE(poison_cache->get_kv_for_attention(0, 0, &pk, &pv, &plen, stream.stream)) << phase_label;
+            stream.synchronize();
+            ASSERT_EQ(clen, expected_tokens) << phase_label;
+            ASSERT_EQ(plen, expected_tokens) << phase_label;
+
+            const size_t valid_bytes = static_cast<size_t>(expected_tokens) * kv_dim * sizeof(uint16_t);
+            std::vector<uint16_t> h_ck(expected_tokens * kv_dim), h_cv(expected_tokens * kv_dim);
+            std::vector<uint16_t> h_pk(expected_tokens * kv_dim), h_pv(expected_tokens * kv_dim);
+            ASSERT_EQ(hipMemcpy(h_ck.data(), ck, valid_bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(h_cv.data(), cv, valid_bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(h_pk.data(), pk, valid_bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(h_pv.data(), pv, valid_bytes, hipMemcpyDeviceToHost), hipSuccess);
+            EXPECT_EQ(std::memcmp(h_ck.data(), h_pk.data(), valid_bytes), 0)
+                << phase_label << " poison=0x" << std::hex << poison_word << " valid ring K differed";
+            EXPECT_EQ(std::memcmp(h_cv.data(), h_pv.data(), valid_bytes), 0)
+                << phase_label << " poison=0x" << std::hex << poison_word << " valid ring V differed";
+
+            // 2. Prefix-cache exportLogicalBlock bit-exact parity over [0, expected_tokens)
+            std::vector<uint16_t> exp_ck(expected_tokens * kv_dim, 0u), exp_cv(expected_tokens * kv_dim, 0u);
+            std::vector<uint16_t> exp_pk(expected_tokens * kv_dim, 0u), exp_pv(expected_tokens * kv_dim, 0u);
+            IKVCache::KVCacheLogicalBlockDescriptor desc{0, 0, 0, expected_tokens, stream.opaque()};
+            ASSERT_TRUE(clean_cache->exportLogicalBlock(desc, exp_ck.data(), exp_cv.data())) << phase_label;
+            ASSERT_TRUE(poison_cache->exportLogicalBlock(desc, exp_pk.data(), exp_pv.data())) << phase_label;
+            EXPECT_EQ(std::memcmp(exp_ck.data(), exp_pk.data(), valid_bytes), 0) << phase_label << " export K differed";
+            EXPECT_EQ(std::memcmp(exp_cv.data(), exp_pv.data(), valid_bytes), 0) << phase_label << " export V differed";
+
+            // 3. Real GPU direct-ring FlashAttention output bit-exact parity (0 differing output bits, all finite!)
+            auto runDirectRingAttn = [&](ROCmRingKVCache<ActivationPrecision::FP16> &cache, FP32Tensor &out_t) {
+                ITensor *rk = nullptr, *rv = nullptr;
+                const int *d_head = nullptr, *d_count = nullptr;
+                int phys_cap = 0;
+                ASSERT_TRUE(cache.get_kv_device_ring_view(0, 0, &rk, &rv, &d_head, &d_count, &phys_cap, stream.opaque()));
+                ASSERT_TRUE(attn_kernel.prepareDynamicAttnParamsFromDeviceSequenceState(
+                    d_count, /*seq_len=*/1, /*query_rows=*/1, stream.opaque(),
+                    /*kv_stride=*/phys_cap, /*active_query_rows_device=*/nullptr,
+                    /*prefill_capture=*/{}, /*device_ring_head=*/d_head, /*ring_capacity=*/phys_cap));
+                ASSERT_TRUE(attn_kernel.compute_tensor(
+                    &q_tensor, rk, rv, &out_t,
+                    /*batch_size=*/1, /*seq_len=*/1, /*kv_len=*/max_seq,
+                    n_heads, n_kv_heads, head_dim,
+                    /*causal=*/true, /*window_size=*/-1,
+                    nullptr, nullptr, nullptr, /*device_idx=*/0));
+                stream.synchronize();
+            };
+            runDirectRingAttn(*clean_cache, out_clean);
+            runDirectRingAttn(*poison_cache, out_poison);
+
+            std::vector<float> h_oc(static_cast<size_t>(n_heads) * head_dim);
+            std::vector<float> h_op(static_cast<size_t>(n_heads) * head_dim);
+            ASSERT_EQ(hipMemcpy(h_oc.data(), out_clean.gpu_data_ptr(), h_oc.size() * sizeof(float), hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(h_op.data(), out_poison.gpu_data_ptr(), h_op.size() * sizeof(float), hipMemcpyDeviceToHost), hipSuccess);
+            for (float v : h_op)
+                ASSERT_TRUE(std::isfinite(v)) << phase_label << " poison=0x" << std::hex << poison_word << " leaked NaN/Inf into attention!";
+            EXPECT_EQ(std::memcmp(h_oc.data(), h_op.data(), h_oc.size() * sizeof(float)), 0)
+                << phase_label << " poison=0x" << std::hex << poison_word << " GPU attention output differed";
+        };
+
+        auto appendBatch = [&](int count, unsigned seed) {
+            const auto hk = floatToFp16(generateRandomFP32(static_cast<size_t>(count) * kv_dim, seed));
+            const auto hv = floatToFp16(generateRandomFP32(static_cast<size_t>(count) * kv_dim, seed + 1));
+            uint16_t *dk = nullptr, *dv = nullptr;
+            ASSERT_EQ(hipMalloc(&dk, hk.size() * sizeof(uint16_t)), hipSuccess);
+            ASSERT_EQ(hipMalloc(&dv, hv.size() * sizeof(uint16_t)), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(dk, hk.data(), hk.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(dv, hv.data(), hv.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            ASSERT_TRUE(clean_cache->append(0, 0, dk, dv, count, stream.stream));
+            ASSERT_TRUE(poison_cache->append(0, 0, dk, dv, count, stream.stream));
+            stream.synchronize();
+            (void)hipFree(dk);
+            (void)hipFree(dv);
+        };
+
+        // Phase A: Partial non-wrap (17 of 32 slots written; 15 tail slots remain poisoned!)
+        appendBatch(17, 1001);
+        verifyExactParity("PhaseA_NonWrap_17", 17);
+
+        // Phase B: Wraparound (+25 tokens -> 42 total written into 32-slot ring; head wraps 31 -> 0 -> 10)
+        appendBatch(25, 2001);
+        EXPECT_TRUE(poison_cache->is_wrapped(0, 0));
+        verifyExactParity("PhaseB_Wraparound_32", 32);
+
+        // Phase C: Speculative truncation (rewind logical cursor 32 -> 19, leaving stale/dirty slots beyond cursor!)
+        ASSERT_TRUE(clean_cache->truncateSequence(0, 19, stream.opaque()));
+        ASSERT_TRUE(poison_cache->truncateSequence(0, 19, stream.opaque()));
+        stream.synchronize();
+        verifyExactParity("PhaseC_SpeculativeTruncate_19", 19);
+
+        // Phase D: Continuation append after truncation crossing wrap boundary again (+20 -> wraps to 32)
+        appendBatch(20, 3001);
+        verifyExactParity("PhaseD_PostTruncateWrap_32", 32);
+
+        // Phase E: Request reset + fresh re-append from unzeroed post-reset backing
+        ASSERT_TRUE(clean_cache->resetRequestState(IKVCache::StateResetContext::testReinitialization(stream.opaque())));
+        ASSERT_TRUE(poison_cache->resetRequestState(IKVCache::StateResetContext::testReinitialization(stream.opaque())));
+        stream.synchronize();
+        fillPhysicalRing(*clean_cache, 0x0000u);
+        fillPhysicalRing(*poison_cache, poison_word);
+        appendBatch(11, 4001);
+        verifyExactParity("PhaseE_PostReset_11", 11);
+    }
 }
 
 #endif // HAVE_ROCM

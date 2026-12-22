@@ -22,6 +22,8 @@
  */
 
 #pragma once
+
+#include "kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include "../../../loaders/ExpertGemmRegistry.h"
 
 #include "../IComputeStage.h"
@@ -605,6 +607,8 @@ namespace llaminar2
             int top_k = 0;
             int d_model = 0;
             int expert_intermediate = 0;
+            /// DeepSeek-V4 routed SwiGLU operand clamp forwarded to the compute stage; 0 = none.
+            ExpertSwiGLUActivationPolicy swiglu_activation;
             int layer_idx = -1;
             std::vector<bool> expert_mask;
 
@@ -642,7 +646,7 @@ namespace llaminar2
             /**
              * Source declaration required when a registry-only CPU endpoint can
              * start without engines. Resident engines additionally contribute
-             * their actual prepared requirements, including rotated encodings.
+             * their actual prepared requirements.
              */
             std::optional<CPUExpertWorkspaceSource> cpu_workspace_source;
             /// Retains extracted per-expert views used by non-store engines.

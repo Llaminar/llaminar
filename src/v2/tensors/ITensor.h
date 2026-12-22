@@ -71,6 +71,7 @@ namespace llaminar2
     class Q5_1Tensor;
     class Q6_KTensor;
     class IQ4_NLTensor;
+    class Q2_0Tensor;
 
     /**
      * @brief Runtime tensor interface for polymorphic tensor access
@@ -495,6 +496,7 @@ namespace llaminar2
         constexpr int TQ8 = 28;
         constexpr int AQ8 = 29;
         constexpr int MXFP4 = 30;
+        constexpr int Q2_0 = 31;
     }
 
 } // namespace llaminar2

@@ -57,7 +57,7 @@ TEST(NativeSourceAssemblyContract, AllNativeFormatsPreserveIndependentOriginalRo
     ScopedOMPThreadCount threads(2);
     for(const auto& entry:native_quantised_formats::kAllSourceFormats) {
         SCOPED_TRACE(std::string(entry.quant_type));const auto* format=native_quantised_formats::forQuantType(entry.quant_type);
-        const size_t group=format->is_superblock?256:32;
+        const size_t group=nativeQuantisedSourceBlockElements(*format);
         const size_t bytes=native_block_bytes_for_format(format->codebook_id,format->is_superblock);
         for(const auto axis:{NativeWeightSourceAssembly::Axis::Rows,NativeWeightSourceAssembly::Axis::Columns}) {
             const size_t source_rows=axis==NativeWeightSourceAssembly::Axis::Rows?6:4;

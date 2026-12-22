@@ -40,7 +40,7 @@ class FullEpochNumericalPair final {
  std::vector<DeviceMoEExpertDescriptor> acquired_;
  std::array<std::vector<DeviceNativeQuantisedMatrixDesc>,3> published_;
  const void* full_function_=nullptr;
- rocm::ResidentMoEFFNExecutionMasks retained_execution_{}; ///< Kernel identity from the original GPU-only format envelope.
+ const void* compact_function_=nullptr;
  std::array<std::size_t,Planes> widths_;
  DeviceMoEOverlayEpochStatus status_{};int32_t observed_count_=-1;std::array<uint32_t,2> acquired_header_{};
  unsigned member_=0;
@@ -206,7 +206,7 @@ public:
   */
  FullEpochNumericalPair(DeviceId device,std::shared_ptr<ILocalTPContext> tp,std::shared_ptr<PublishedFFNEpoch> source,
   const FrozenModelWeightSet& shared,const TensorParallelConfig& partition,PreparedWeightStore& store,
-  OriginalFFNFixtureGeometry shape,EpochNumericalBody body=EpochNumericalBody::OriginalNative):device_(device),worker_(GPUDeviceContextPool::instance().getContext(device)),
+  OriginalFFNFixtureGeometry shape,EpochNumericalBody body):device_(device),worker_(GPUDeviceContextPool::instance().getContext(device)),
   tp_(std::move(tp)),initial_(std::move(source)),shape_(shape),body_(body),widths_{4u*shape.hidden,4u*shape.hidden,R,R,4u*shape.hidden,
    std::size_t(shape.hidden),std::size_t(shape.experts),std::size_t(shape.hidden),std::size_t(shape.top_k)*shape.hidden,
    std::size_t(shape.hidden),std::size_t(shape.hidden),0,0} {
@@ -251,12 +251,8 @@ public:
    terminal_event_=getBackendFor(device_)->createEvent(device_.ordinal);require(terminal_event_,"epoch inference boundary event owner");
    context_=IDeviceContext::create(device_,1);
    const auto& bank=initial_->bank->layerForModelLayer(0);
-   full_function_=fullProductionHCFunction(bank,shared,store,device_);
-   if(retained()) {
-    const auto declaration=MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(bank.fragment_family);
-    retained_execution_.routed_gate=declaration.nativeGateUpEnvelope().execution_codebook_mask;
-    retained_execution_.routed_down=declaration.nativeDownEnvelope().execution_codebook_mask;
-   }
+   compact_function_=nullptr;
+   full_function_=fullProductionHCFunction(bank,shared,store,device_,0,retained()&&!hasDescriptorReader(),nullptr,&compact_function_);
    for(unsigned side=0;side<2;++side) {
     auto& p=prefix_[side];const unsigned H=shape.hidden,K=4*H;
     p.residual=fullProductionHCFloat(K,device_,stream_);p.previous=fullProductionHCFloat(H,device_,stream_);
@@ -351,26 +347,21 @@ private:
     auto& l=*lane_[side];auto& p=prefix_[side];
     require(capture_[side]->instantiate(),"instantiate original retained epoch graph");++captures_built_;
     if(side) {
-#if defined(LLAMINAR_CASTAGNA_FAST_EPOCH)
+     const void* active_function=full_function_;
      if(retained()) {
       std::vector<GPUGraphKernelNodeInfo> nodes;std::string error;
       require(capture_[side]->inspectKernelNodes(nodes,&error),"inspect retained fast source epoch graph: "+error);
-      const auto fast_count=std::count_if(nodes.begin(),nodes.end(),[&](const auto& node){
-       return node.function_identity==reinterpret_cast<std::uintptr_t>(rocm::retainedM1HCFFNKernelFunction(FullNativeHCFFNOutputDemand::none(),descriptorDemand(),retained_execution_));});
-      if(fast_count!=1||nodes.size()<3) {
-       std::osyncstream out(std::cerr);
-       out<<"RETAINED_DESCRIPTOR_GRAPH_IDENTITY,reader="<<hasDescriptorReader()<<",matched="<<fast_count<<",actual=";
-       for(const auto& node:nodes)out<<std::hex<<node.function_identity<<'/';
-       for(const auto role:{MoESelectedDescriptorDemand::ExternalTables,MoESelectedDescriptorDemand::AcquiredBankOnly})
-        for(const auto demand:{FullNativeHCFFNOutputDemand::none(),FullNativeHCFFNOutputDemand::all()})
-         out<<",role="<<static_cast<unsigned>(role)<<",observed="<<static_cast<unsigned>(demand.bits())<<",owner="<<std::hex
-            <<reinterpret_cast<std::uintptr_t>(rocm::retainedM1HCFFNKernelFunction(demand,role,retained_execution_));
-       out<<'\n';
-      }
-      require(fast_count==1&&nodes.size()>=3,"actual retained fast kernel and original native epoch boundaries");
-     } else
-#endif
-     requireFullProductionHCBinding(*capture_[side],full_function_,p,l);
+      const auto is_canonical_fast=[&](const auto& node){
+       return node.function_identity==reinterpret_cast<std::uintptr_t>(full_function_) ||
+              (compact_function_ && node.function_identity==reinterpret_cast<std::uintptr_t>(compact_function_));};
+      const auto fast_count=std::count_if(nodes.begin(),nodes.end(),is_canonical_fast);
+      require(fast_count==1&&nodes.size()>=3,"actual canonical fast full HC/FFN kernel and original native epoch boundaries");
+      const auto matched=std::find_if(nodes.begin(),nodes.end(),is_canonical_fast);
+      if(matched!=nodes.end() && compact_function_ &&
+         matched->function_identity==reinterpret_cast<std::uintptr_t>(compact_function_))
+       active_function=compact_function_;
+     }
+     requireFullProductionHCBinding(*capture_[side],active_function,p,l);
     }
  }
  /** @brief Retire partial construction and normal state through the same original worker authority. */
@@ -451,17 +442,14 @@ public:
     for(unsigned slot=0;slot<unsigned(shape_.top_k);++slot)if(std::find(current.promoted_experts.begin(),
        current.promoted_experts.end(),int(ids_[1][slot]))!=current.promoted_experts.end()) {
      const auto& row=acquired_[slot];
-     if(retained()) {
-      const auto declaration=MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(
-       current.bank->layerForModelLayer(0).fragment_family);
-      require(declaration.matchesNativeGateUp(row.gate,row.up)&&declaration.matchesNativeDown(row.down),
-       "genuine GPU arrival executes actual same-source prepared descriptors");
-      std::osyncstream(std::cout)<<"QFN_RETAINED_ACQUIRED_ARRIVAL,epoch="<<epoch<<",member="<<member_
-       <<",expert="<<int(ids_[1][slot])<<",gate="<<unsigned(row.gate.codebook_id)
-       <<",up="<<unsigned(row.up.codebook_id)<<",down="<<unsigned(row.down.codebook_id)
-       <<",F="<<row.gate.n<<",down_N="<<row.down.n<<",down_K="<<row.down.k<<'\n';
-     } else require(row.down.codebook_id==kNativeQuantisedExpandedInt8MinCodebook&&row.down.payload&&row.down.scales,
-      "genuine CPU arrival executes its actual prepared physical23 descriptor");
+     const auto declaration=MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(
+      current.bank->layerForModelLayer(0).fragment_family);
+     require(declaration.matchesNativeGateUp(row.gate,row.up)&&declaration.matchesNativeDown(row.down),
+      "genuine GPU arrival executes actual same-source prepared descriptors");
+     std::osyncstream(std::cout)<<"QFN_RETAINED_ACQUIRED_ARRIVAL,epoch="<<epoch<<",member="<<member_
+      <<",expert="<<int(ids_[1][slot])<<",gate="<<unsigned(row.gate.codebook_id)
+      <<",up="<<unsigned(row.up.codebook_id)<<",down="<<unsigned(row.down.codebook_id)
+      <<",F="<<row.gate.n<<",down_N="<<row.down.n<<",down_K="<<row.down.k<<'\n';
      witnessed=true;
     }
     require(witnessed,"actual full selected packet includes genuine promoted expert");

@@ -142,4 +142,32 @@ TEST(TPWorkerPoolCollectionLifecycle, SnapshotFailureAndConcurrentObserverRetire
     ASSERT_NO_THROW(pool.dispatch([](std::size_t) { return true; }));
     expectSuccess(pool.collectAll(), 3);
 }
+
+/** @brief Pre-sized collectAllInto performs zero heap allocations across rapid spin and post-idle wakeups. */
+TEST(TPWorkerPoolCollectionLifecycle, CollectAllIntoReusesCallerBufferWithoutExtraAllocations) {
+    for (const std::size_t participants : {std::size_t{2}, std::size_t{4}}) {
+        TPWorkerPool pool(participants);
+        std::vector<TPWorkerPool::WorkerResult> scratch;
+        scratch.reserve(participants);
+        // Rapid back-to-back generations exercise the bounded worker/collector hot-spin path.
+        for (int generation = 0; generation < 100; ++generation) {
+            pool.dispatch([](std::size_t) { return true; });
+            {
+                // Any heap allocation inside collectAllInto would throw std::bad_alloc.
+                const collection_fault::SnapshotAllocation forbid_alloc;
+                ASSERT_NO_THROW(pool.collectAllInto(scratch, 2000));
+            }
+            expectSuccess(scratch, participants);
+        }
+        // Sleep past the worker hot-spin window so workers fall back to dispatch_cv_.wait(),
+        // then confirm a subsequent dispatch wakes them cleanly with zero allocations.
+        std::this_thread::sleep_for(5ms);
+        pool.dispatch([](std::size_t) { return true; });
+        {
+            const collection_fault::SnapshotAllocation forbid_alloc;
+            ASSERT_NO_THROW(pool.collectAllInto(scratch, 2000));
+        }
+        expectSuccess(scratch, participants);
+    }
+}
 }

@@ -21,6 +21,7 @@
 #include "utils/MPIContext.h"
 #include "utils/MPITags.h"
 #include "utils/Logger.h"
+#include <chrono>
 
 using namespace llaminar2;
 

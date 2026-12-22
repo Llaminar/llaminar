@@ -43,6 +43,15 @@ endif()
 # The build type flags are picked up by the compiler setup during project()
 project(llaminar2 LANGUAGES C CXX)
 
+# Always export the complete compilation database so build-contract and SDK-binding
+# tests audit every C/CXX/CUDA/HIP and secondary-envelope command reliably.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Repository checkout root: the single authority for repository-relative paths
+# (external/ dependencies and test sources) in this directory and tests/v2, in
+# every backend configuration.
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+
 # Compile the same small semantic source identity into capture and offline replay.
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MTPDepthReplayIdentity.cmake")
 
@@ -388,6 +397,8 @@ if(HAVE_CUDA)
         # Eight independent objects expose real Ninja parallelism; the dispatch
         # TU preserves the single public ABI and contains no device templates.
         kernels/cuda/gemm/CUDANativeQuantisedGemvDispatch.cu
+        kernels/cuda/gemm/CUDALMHeadShadowScreen.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvDispatchHeuristic.cpp
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard1.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard2.cu
@@ -396,11 +407,24 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard5.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard6.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard7.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard8.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard9.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard10.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard11.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard12.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard13.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard14.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard15.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard16.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard17.cu
         kernels/cuda/gemm/CUDATinyFP32ProjectionKernels.cu  # deterministic tiny FP32 M<=4 verifier projections
+        kernels/cuda/gemm/CUDAFixedKHalfProjection.cu  # fixed-K chunk-invariant half-RNE prefill projections
+        kernels/cuda/gemm/CUDAFixedKScalarProjection.cu  # fixed-K chunk-invariant strict-FP32 prefill projections
         # NativeQuantised prefill is physically sharded by codebook pair, like
         # decode: eight complete, deterministic modules behind one host-only
         # dispatcher that owns the public ABI and the launch-policy state.
         kernels/cuda/gemm/CUDANativeQuantisedPrefillDispatch.cu
+        kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard1.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard2.cu
@@ -410,6 +434,7 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard6.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard7.cu
         kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.cu   # device-planned byte-exact grouped MoE IMMA prefill
+        kernels/cuda/gemm/CUDAResidentRoutedImma.cu         # live wide routed experts inside cooperative post
         kernels/cuda/moe/CUDAMoEGroupedIntermediateExchange.cu # lossless SwiGLU/scales exchange boundary
         # Ops kernels (split from monolithic CUDAOpsKernels.cu)
         kernels/cuda/ops/CUDARMSNormKernels.cu        # RMSNorm kernels (FP32, BF16, FP16)
@@ -421,17 +446,36 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDARowSelectKernels.cu      # Graph-capturable one-row hidden-state selection
         kernels/cuda/ops/CUDAVectorAddKernels.cu      # Vector add kernels (for collective reductions)
         kernels/cuda/ops/CUDATPRankOrderedReductionKernels.cu # Batch-invariant rank-ordered TP sums
-        kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K kernels for GPU-side sampling
+        kernels/cuda/ops/CUDAPeerPushReductionKernels.cu # Register-resident CUDA direct P2P reductions & streaming broadcasts
+        kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/cuda/ops/CUDAVocabDirectAllGatherKernels.cu # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/cuda/ops/CUDADistributedStochasticSamplerKernels.cu # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
+        kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
+        kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
+        kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
+        kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard0_HighPVW.cu
         kernels/cuda/attention/CUDAFlashAttentionShard1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard1_HighPVW.cu
         kernels/cuda/attention/CUDAFlashAttentionShard2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard2_HighPVW.cu
         kernels/cuda/attention/CUDAFlashAttentionShard3.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW4.cu
         kernels/cuda/attention/CUDAFlashAttentionShard4.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW4.cu
         kernels/cuda/attention/CUDAFlashAttentionShard5.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW4.cu
         kernels/cuda/attention/CUDAFlashAttentionShard6.cu
         kernels/cuda/attention/CUDAQwenSparseAttention.cu # Flash Next selected-index attention
         kernels/cuda/kvcache/CUDARingKVCache.cu       # Ring buffer KV cache with O(1) eviction
@@ -442,6 +486,56 @@ if(HAVE_CUDA)
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
+        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
+        kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
+        kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
+        kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
+        # NemoChonk (Mistral 5 Nano/Flash) persistent cooperative megakernels
+        kernels/cuda/nemochonk/CUDANemoChonkGDP.cu
+        kernels/cuda/nemochonk/CUDANemoChonkMQADSA.cu
+        kernels/cuda/nemochonk/CUDANemoChonkFFNMoE.cu
+        kernels/cuda/nemochonk/CUDANemoChonkHeadMTP.cu
+        kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
         kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
@@ -450,7 +544,18 @@ if(HAVE_CUDA)
         kernels/cuda/attention/CUDAQwen4ExpPLERetained.cu
         kernels/cuda/attention/CUDAQwen4ExpBranchConcat.cu
         # MoE (Mixture of Experts) kernels
-        kernels/cuda/moe/CUDAMoEKernels.cu            # MoE routing, gather, scatter, gate, swiglu
+        kernels/cuda/moe/CUDAMoEKernels.cu            # MoE grouped decode, floating MoE, rank bank, retained HC/FFN
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard0.cu      # Resident CUDA mapped follower megakernel (K-quants/legacy/Q8_0/bridge)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard1.cu      # Resident CUDA mapped follower megakernel (IQ1/IQ2/IQ3/IQ4/mixed)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShardCompat.cu # Resident CUDA mapped follower megakernel (19-codebook compat)
+        kernels/cuda/moe/CUDARetainedHCFFNSuffixShard0.cu # Sharded CUDA retained FFN suffix (K/legacy/ExpandedInt8Min)
+        kernels/cuda/moe/CUDARetainedHCFFNSuffixShard1.cu # Sharded CUDA retained FFN suffix (IQ codebooks)
+        kernels/cuda/moe/CUDAMoEGroupedPrefillLaunchKernels.cu # MoE grouped prefill launch kernels
+        kernels/cuda/moe/CUDAMoERouterAndGatherKernels.cu # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
+        kernels/cuda/moe/CUDAMoEGroupingKernels.cu    # MoE token grouping, compaction, prefill LLEP assignment
+        kernels/cuda/moe/CUDAMoERebalancePlannerKernels.cu # MoE overlay rebalance planner & dynamic ownership controller
+        kernels/cuda/moe/CUDAMoERebalanceProjectionKernels.cu # MoE overlay rebalance command projection & LLEP materialization
+        kernels/cuda/moe/CUDAMoERebalanceApplyKernels.cu # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/cuda/moe/CUDARouterQ8Prefill.cu       # Exact block32 INT8 tensor-core router prefill
         kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.cu # Device-owned node-local sparse activation packets
         kernels/cuda/moe/CUDAMoEOverlayDeviceControllerKernels.cu # Node-local sole-controller lifecycle
@@ -486,6 +591,7 @@ if(HAVE_CUDA)
         backends/cuda/CUDADriverApi.cpp
         backends/cuda/CUDADiscoveryAdmission.cpp
         backends/cuda/CUDABackend.cu
+        backends/cuda/CUDABackendSampling.cu
         backends/cuda/CUDAHardwareMetadata.cu
         backends/cuda/CUDATensorValidation.cu
         backends/cuda/NvidiaDeviceContext.cu
@@ -541,11 +647,13 @@ if(HAVE_CUDA)
     target_sources(cuda_backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLBackend.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLDynamicLoader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/CUDAPeerPushResources.cpp
     )
     # Set NCCLBackend source files to be compiled with C++ compiler, not nvcc
     set_source_files_properties(
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLBackend.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLDynamicLoader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/CUDAPeerPushResources.cpp
         PROPERTIES LANGUAGE CXX
     )
     
@@ -694,8 +802,21 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmQuantisedGemmKernel.hip           # Common INT8 GEMM utilities (quantization, scaling, memory)
         kernels/rocm/gemm/ROCmQuantisedGemmKernel_INT8_VNNI.hip # INT8 VNNI wide-tile V3+V7 kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel.hip               # GEMV kernel suite documentation index (split into files below)
-        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI GEMV/GEMM kernels for decode + prefill (gfx906)
-        kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip  # NativeQuantised 4-bit (Q4_0/IQ4_NL) GEMV kernels (gfx906)
+        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI direct/blockwise/LDS/prefill GEMV/GEMM kernels (gfx906)
+        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI_fused.hip # INT8 VNNI fused/scatter/self-reduce/batched GEMV kernels (gfx906)
+        kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip         # NativeQuantised M=1 GEMV + policy/IQ fanout
+        kernels/rocm/gemm/ROCmLMHeadShadowScreen.hip                  # Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen (0-ULP)
+        kernels/rocm/gemm/ROCmGemvKernel_native_quantised_small_m.hip # NativeQuantised small-M & batched verifier GEMV
+        kernels/rocm/gemm/ROCmMoEGroupedDecodeKernels.hip             # NativeQuantised grouped MoE decode kernels
+        kernels/rocm/gemm/ROCmResidentMoEFFNShard0.hip                # Resident MoE FFN shard 0 (groups 1..8)
+        kernels/rocm/gemm/ROCmResidentMoEFFNShard1.hip                # Resident MoE FFN shard 1 (groups 9..15)
+        kernels/rocm/gemm/ROCmPersistentHCRead.hip                    # PersistentHCRead & CTA-owned HC read
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard0.hip         # Native-layout router FFN shard 0 (groups 1..5)
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard1.hip         # Native-layout router FFN shard 1 (groups 6..10)
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard2.hip         # Native-layout router FFN shard 2 (groups 11..15)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard0.hip               # Full native HC/FFN shard 0 (groups 1..5)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard1.hip               # Full native HC/FFN shard 1 (groups 6..10)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard2.hip               # Full native HC/FFN shard 2 (groups 11..15)
         # NativeQuantised prefill is physically sharded by codebook pair so LLVM can
         # optimize all format families concurrently instead of serializing one
         # multi-minute translation unit.
@@ -712,7 +833,14 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmNativeQuantisedVerifierWmma.hip # Native grouped verifier
         kernels/rocm/gemm/ROCmNativeQuantisedWmma.hip # Independent native gfx1100 WMMA compilation
         kernels/rocm/gemm/ROCmSmallNFP32ProjectionKernels.hip # Graph-capturable FP32 small-output projection kernels
-        kernels/rocm/gemm/ROCmMoEGroupedPrefillKernels.hip    # Grouped MoE prefill pipeline (graph-capturable, all experts single launch)
+        kernels/rocm/gemm/ROCmFixedKProjection.hip # fixed-K chunk-invariant explicit-operand prefill (gfx1100 WMMA, scalar FMA)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillKernels.hip    # Grouped MoE prefill pipeline coordinator
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard0.hip     # Grouped MoE prefill shard 0 (Q4_0, IQ4_NL, IQ4_XS)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard1.hip     # Grouped MoE prefill shard 1 (Q4_1, Q5_0, Q5_1)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard2.hip     # Grouped MoE prefill shard 2 (Q6_K, Q3_K, Q2_K)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard3.hip     # Grouped MoE prefill shard 3 (IQ3_S, IQ3_XXS, IQ2_S)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard4.hip     # Grouped MoE prefill shard 4 (IQ2_XS, IQ2_XXS, IQ1_S)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard5.hip     # Grouped MoE prefill shard 5 (IQ1_M, Q8_0, MXFP4, Q2_0)
         kernels/rocm/moe/ROCmMoEGroupedIntermediateExchange.hip # lossless SwiGLU/scales exchange boundary
         kernels/rocm/attention/ROCmFlashAttentionKernels.hip  # Flash Attention 2 + Flash Decoding for MI50
         kernels/rocm/attention/ROCmQwenSparseAttention.hip # Flash Next selected-index attention
@@ -727,7 +855,10 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmRowSelectKernels.hip            # Graph-capturable one-row hidden-state selection
         kernels/rocm/ops/ROCmResidualAddKernels.hip          # Residual Add kernels (FP32, BF16, FP16)
         kernels/rocm/ops/ROCmArgmaxKernels.hip               # Argmax kernel for GPU-side greedy sampling
-        kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K kernel for GPU-side top-k/top-p sampling
+        kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K + Logit penalty kernels for GPU-side sampling
+        kernels/rocm/ops/ROCmSamplingSpeculativeKernels.hip   # Speculative verify + processed-logit sampling kernels
+        kernels/rocm/ops/ROCmSamplingGenerationControlKernels.hip # Device generation control, commit boundary, rebalance tickets
+        kernels/rocm/ops/ROCmPromptSuffixKernels.hip          # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/rocm/ops/ROCmFusedOpsKernels.hip              # Fused Residual+RMSNorm, Fused SwiGLU+Quant kernels
         kernels/rocm/ops/ROCmCastKernels.hip                  # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/rocm/ops/ROCmTPKVStateKernels.hip             # TP-local K/V state deinterleave for phase-split decode caches
@@ -743,12 +874,94 @@ if(HAVE_ROCM)
         kernels/rocm/attention/ROCmQwen4ExpPLERetained.hip
         kernels/rocm/attention/ROCmQwen4ExpBranchConcat.hip
         kernels/rocm/ops/ROCmPeerPushReductionKernels.hip # Lossless small-payload direct peer reduction
+        kernels/rocm/ops/ROCmPeerPushRowShardedKernels.hip # Row-sharded ROCm PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/rocm/ops/ROCmVocabDirectAllGatherKernels.hip # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/rocm/ops/ROCmDistributedStochasticSamplerKernels.hip # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/rocm/ops/ROCmTPRankOrderedReductionKernels.hip # Batch-invariant rank-ordered TP sums
         # MoE (Mixture of Experts) kernels
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
-        kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE routing, gather, scatter, gate, swiglu
-        kernels/rocm/gemm/retained_hc_ffn/ROCmRetainedM1HCFFNDevice.hip
+        kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE token grouping, prefill LLEP, floating MoE, pointer staging
+        kernels/rocm/moe/ROCmMoERouterAndGatherKernels.hip   # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
+        kernels/rocm/moe/ROCmMoERebalancePlannerKernels.hip  # MoE overlay rebalance planner & dynamic ownership controller
+        kernels/rocm/moe/ROCmMoERebalanceProjectionKernels.hip # MoE overlay rebalance command projection & LLEP materialization
+        kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        # NemoChonk (Mistral 5 Nano/Flash) persistent cooperative megakernels
+        kernels/rocm/nemochonk/ROCmNemoChonkGDP.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkMQADSA.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkFFNMoE.hip
+        kernels/rocm/nemochonk/ROCmNemoChonkHeadMTP.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6Out.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQd.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1b.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQa.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQb.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQc.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard2.hip
+        kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard1.hip
+        kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.hip
         kernels/rocm/moe/ROCmMoEOverlayActivationPacketKernels.hip # Device-owned node-local sparse activation packets
         kernels/rocm/moe/ROCmMoEOverlayDeviceControllerKernels.hip # Node-local sole-controller lifecycle
         backends/rocm/PlanningGPUClockMarker.hip # Bounded startup fixed-clock timing
@@ -776,6 +989,7 @@ if(HAVE_ROCM)
         backends/rocm/ROCmRuntimeStartup.cpp
         backends/rocm/ROCmHardwareMetadata.cpp
         backends/rocm/ROCmBackend.cpp
+        backends/rocm/ROCmBackendSampling.cpp
         backends/rocm/ROCmTensorValidation.cpp
         backends/rocm/AMDDeviceContext.cpp
         backends/rocm/AMDContextFactory.cpp
@@ -850,6 +1064,7 @@ if(HAVE_ROCM)
     #   is compiled with HIP to access hip/hip_runtime.h
     set_source_files_properties(
         backends/rocm/ROCmBackend.cpp
+        backends/rocm/ROCmBackendSampling.cpp
         backends/rocm/ROCmTensorValidation.cpp
         backends/ROCmEnumeration.cpp
         collective/backends/HostBackendROCm.cpp
@@ -915,7 +1130,6 @@ if(HAVE_ROCM)
     # Discovery must know the local dependency location even when it is
     # already built and nested dependency compilation is disabled. Runtime
     # loading now honors this CMake selection exactly.
-    get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(RCCL_EXTERNAL_DIR "${REPO_ROOT}/external/rccl")
     set(RCCL_BUILD_DIR "${RCCL_EXTERNAL_DIR}/build")
 
@@ -1253,8 +1467,6 @@ if(USE_ONEDNN)
     find_package(Git REQUIRED)
 
     # First, ensure OneDNN exists in external/ and is on the expected revision
-    # Note: Repository root is two levels up from src/v2
-    get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(ONEDNN_EXTERNAL_DIR "${REPO_ROOT}/external/onednn")
     set(ONEDNN_SOURCE_REF_FILE "${ONEDNN_EXTERNAL_DIR}/.llaminar-onednn-source-ref")
     set(ONEDNN_GIT_URL "https://github.com/uxlfoundation/oneDNN.git")
@@ -1390,6 +1602,13 @@ function(llaminar_configure_pre_tokenizer)
     set(PCRE2_SUPPORT_JIT OFF)
     set(PCRE2_BUILD_PCRE2GREP OFF)
     set(PCRE2_BUILD_TESTS OFF)
+    # pcre2 10.49 probes the compiler's __CET__ default (INTEL_CET_ENABLED) and
+    # then appends -mshstk to its C flags. -mshstk only enables shadow-stack
+    # intrinsics, which only its sljit JIT uses, and the JIT is disabled above.
+    # Pre-answering the probe keeps pcre2 inside the canonical CPU envelope
+    # (V2_Integration_CPUHostCompileContract). The compiler's own CET
+    # instrumentation (-fcf-protection, __CET__) is unchanged.
+    set(INTEL_CET_ENABLED OFF)
     FetchContent_MakeAvailable(pcre2)
     set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "Disable utf8proc upstream test downloads" FORCE)
     set(UTF8PROC_INSTALL OFF CACHE BOOL "Keep utf8proc private to the tokenizer" FORCE)
@@ -1458,6 +1677,24 @@ set(LLAMINAR2_CORE_LIBRARY_TYPE STATIC)
 if(LLAMINAR_SHARED_CORE)
     set(LLAMINAR2_CORE_LIBRARY_TYPE SHARED)
 endif()
+# The ordered-partition plan reporters are one object shared by the core and
+# every core-free consumer of their header. Created here, beside the core, it
+# inherits the core's complete compile flags; the core links it below.
+set(LLAMINAR_NATIVE_PARTITION_PLAN_FLAGS_TARGET llaminar2_core)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NativePartitionPlan.cmake")
+# Base utilities (Logger + DebugEnv) compiled once and shared across core,
+# GPU backends, and standalone core-free unit tests so headers do not drag
+# heavy stdlib or env-parsing implementations into every translation unit.
+add_library(llaminar2_base_utils STATIC
+    execution/config/RuntimeConfig.cpp
+    tensors/CoherenceAuditLog.cpp
+    utils/DebugEnv.cpp
+    utils/Logger.cpp
+)
+set_target_properties(llaminar2_base_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(llaminar2_base_utils PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(llaminar2_base_utils PUBLIC cxx_std_20)
+
 add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Interfaces
     interfaces/IMPIContext.cpp
@@ -1468,6 +1705,12 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     backends/CPUExecutionGeometry.cpp
     backends/NativeGraphDependencyReduction.cpp
     kernels/cpu/gemm/CPUProjectionWorkspaceContract.cpp
+    kernels/cpu/gemm/CPUNativeX86PackedPrefill.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedDecodePolicyLookup.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedVerifierPolicyLookup.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
     backends/InventoryPrinter.cpp
     backends/PCIeEnumeration.cpp
     backends/BackendManager.cpp
@@ -1504,6 +1747,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/SendActivationsStage.cpp
     execution/compute_stages/stages/ReceiveActivationsStage.cpp
     execution/compute_stages/stages/MoEExpertComputeStage.cpp
+    execution/compute_stages/stages/MoEExpertComputeStagePrefill.cpp
+    execution/compute_stages/stages/MoEExpertComputeStageOverlay.cpp
     execution/compute_stages/stages/MoEIntermediateShardPipeline.cpp
     execution/compute_stages/stages/MoECPUExpertShardRouteStage.cpp
     execution/compute_stages/stages/MoEOverlayPinnedRouteEvidenceViews.cpp
@@ -1524,12 +1769,34 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/GatedRMSNormStage.cpp
     execution/compute_stages/stages/GDNProjectionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCROCmBridge.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCCUDABridge.cpp
+    execution/compute_stages/stages/qwen4exp/TPSequenceParallelHCCollectiveStages.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp
     execution/compute_stages/stages/GDNLiveStateAllGatherStage.cpp
     execution/compute_stages/stages/TPKVCacheStateAllGatherStage.cpp
     execution/compute_stages/stages/NativeAllGatherStage.cpp
     execution/compute_stages/stages/NativeVocabularyAllGatherStage.cpp
+    execution/compute_stages/stages/ShardLocalArgmaxStage.cpp
     execution/compute_stages/stages/TPColumnReduceScatterStage.cpp
     execution/compute_stages/stages/MoEProjectionPipeline.cpp
     execution/compute_stages/stages/MoERoutingPipeline.cpp
@@ -1562,6 +1829,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/DecodeExpertHistogram.cpp
     execution/moe/NativeMoEMovementArchive.cpp
     execution/moe/MoERoutedExpertPlacementPlanner.cpp
+    execution/moe/MoERoutedExpertStartupSeeding.cpp
     execution/moe/MoEOverlayEconomyProfileComposer.cpp
     execution/moe/MoEOverlayEconomyCalibrationPlanner.cpp
     execution/moe/MoEOverlayCPUServiceMeasurement.cpp
@@ -1597,6 +1865,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayHostAuthorityDeviceBankPublisher.cpp
     execution/moe/MoEOverlayDeviceControllerGraphService.cpp
     execution/moe/MoEOverlayResidencyAuthority.cpp
+    execution/moe/MoEOverlayResidencyAuthorityPlanning.cpp
     execution/moe/MoEOverlayCPUHostMaintenance.cpp
     execution/moe/MoEOverlayResidencySetup.cpp
     execution/moe/MoEPipelinePreparedPlan.cpp
@@ -1615,6 +1884,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayTierMigrationTransport.cpp
     execution/moe/MoEOverlayParticipantMigration.cpp
     execution/moe/MoEOverlayPhysicalResidencyFabric.cpp
+    execution/moe/MoEOverlayPhysicalResidencyFabricOperations.cpp
     execution/moe/CpuExpertSlotPool.cpp
     execution/moe/MoEOverlayPreparedWeightSource.cpp
     execution/moe/ExpertTierWeightStream.cpp
@@ -1626,6 +1896,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEExpertOverlayExecutionPlan.cpp
     execution/moe/MoEGraphRoleRunner.cpp
     execution/moe/MoEOverlayParticipantGraphRunner.cpp
+    execution/moe/MoEOverlayParticipantGraphRunnerExecution.cpp
     execution/moe/MoEExpertOverlayPreparationPlan.cpp
     execution/moe/ExpertShardSourceSelection.cpp
     execution/moe/MoEOverlayNoPeerResidency.cpp
@@ -1642,6 +1913,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayNodeLocalRankBatchTransport.cpp
     execution/moe/MoEOverlayNodeLocalRouteExchange.cpp
     execution/moe/MoEOverlaySparseCollective.cpp
+    execution/moe/MoEOverlayHostedDispatchArena.cpp
     execution/moe/MoEOverlayParticipantResidency.cpp
     execution/moe/SocketAwareRebalancer.cpp
     execution/moe/MoERebalanceController.cpp
@@ -1670,6 +1942,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/PrefixArchivePersistence.cpp
     execution/prefix_cache/RetentionIntentResolver.cpp
     execution/prefix_cache/RetentionOwner.cpp
+    execution/PromptEmbeddingAdmission.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
     execution/prefix_cache/PrefixRestoreMetadata.cpp
     execution/prefix_cache/PrefixCacheFingerprint.cpp
@@ -1693,6 +1966,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/mtp/MTPSpecStatePublisher.cpp
     execution/mtp/MTPSpecTransactionDriver.cpp
     execution/mtp/MTPSpecDecodeTransaction.cpp
+    execution/mtp/MTPPromptSuffixAutomaton.cpp
     execution/mtp/MTPRejectionSampler.cpp
     execution/mtp/MTPWeightManifest.cpp
     execution/runner/MTPVerifierForwardExecutor.cpp
@@ -1707,7 +1981,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/HiddenStateRowsSelectStage.cpp
     execution/compute_stages/stages/LMHeadStage.cpp
     execution/local_execution/graph/DeviceGraphCaptureController.cpp
+    execution/local_execution/graph/DeviceGraphCaptureControllerPhases.cpp
     execution/local_execution/graph/ComputeGraph.cpp
+    execution/local_execution/graph/GraphComposer.cpp
+    execution/local_execution/graph/HeterogeneousOverlaySection.cpp
+    execution/local_execution/graph/LocalMegakernelLowering.cpp
     execution/local_execution/graph/DeviceExecutionTimeline.cpp
     execution/local_execution/graph/StageVerifier.cpp
     execution/local_execution/graph/DeviceGraphExecutor.cpp
@@ -1724,6 +2002,21 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/model/LayerExecutor.cpp
     execution/local_execution/model/ModelExecutor.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPCommit.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorLiveState.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixRestore.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorRuntime.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPLE.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMovement.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp
@@ -1742,7 +2035,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/MultiDomainOrchestrator.cpp
     execution/local_execution/orchestrators/LogitsGatherer.cpp
     execution/local_execution/orchestrators/DeviceSampler.cpp
+    execution/sampling/DistributedStochasticSampler.cpp
     execution/local_execution/orchestrators/RankOrchestrator.cpp
+    execution/local_execution/orchestrators/RankOrchestratorForward.cpp
+    execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
+    execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
     execution/local_execution/model/HeterogeneousLayerExecutor.cpp
@@ -1753,9 +2050,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/config/ServingPoolMemoryDemand.cpp
     execution/local_execution/device/DeviceWorkspaceManager.cpp
     execution/local_execution/device/WorkspaceDescriptor.cpp
+    kernels/common/Q8ResidualCorrectionWorkspace.cpp
     execution/local_execution/device/WorkspaceAllocator.cpp
     # Unified transfer engine (explicit coherence state machine + centralized data movement)
     transfer/TransferEngine.cpp
+    transfer/TransferEnginePrefixArchiveCUDA.cpp
     transfer/PreparedDevicePeerCopy.cpp
     transfer/ImmutableNativeDeviceStorage.cpp
     transfer/CapturedTransferChannel.cpp
@@ -1848,6 +2147,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningAdmissionPreparation.cpp
     planning/PlanningMemoryQuoteReuse.cpp
     planning/PlanningPublication.cpp
+    collective/backends/CollectiveProviderPreload.cpp
     planning/PlanningHostServiceEvidence.cpp
     planning/PlanningNativeContextEvidence.cpp
     planning/ResolvedRankOrchestration.cpp
@@ -1900,6 +2200,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     collective/NativeCPUCollectiveProgram.cpp
     app/MPIProcessSession.cpp
     app/RuntimeInitPhase.cpp
+    app/PromptImageEncoderFactory.cpp
     # Subcommands
     app/commands/CommandMPI.cpp
     app/commands/BenchmarkCommand.cpp
@@ -1931,6 +2232,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/ModelGenerationPolicy.cpp
     loaders/ModelContextConfig.cpp
     loaders/WeightManager.cpp
+    loaders/WeightManagerPreloadAndShard.cpp
     loaders/PreparedOverlaySourceRetirement.cpp
     loaders/WeightSlicer.cpp
     loaders/WeightPlacementMap.cpp
@@ -1954,7 +2256,16 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     loaders/gpu_pipeline/DeviceLoadPipeline.cpp
     # Layer device placement (Phase 2 - multi-device graph building)
     execution/local_execution/device/LayerDevicePlacement.cpp
-    # Qwen2 model and graph configuration
+    # Model registrations and neutral graph/config services
+    models/GraphTypes.cpp
+    models/GraphConfigBuilderRegistry.cpp
+    models/common/MoERoutedFFNService.cpp
+    models/common/MoERoutedFFNServiceFFN.cpp
+    models/common/MoERoutedFFNServiceOverlay.cpp
+    models/common/ParticipantGraphCore.cpp
+    models/common/ParticipantGraphCoreCollectives.cpp
+    models/common/ParticipantGraphCoreForward.cpp
+    models/common/RankPlanGraphConfigProjector.cpp
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
     models/qwen/QwenGraphBaseResidual.cpp
@@ -1969,6 +2280,14 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
     # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
     models/qwen4exp/Qwen4ExpConfig.cpp
+    # NemoChonk (Mistral 5 Nano/Flash) architecture metadata, sidecar manifest, graph, stages, and CPU megakernels.
+    models/nemochonk/NemoChonkConfig.cpp
+    models/nemochonk/NemoChonkSidecarManifest.cpp
+    models/nemochonk/NemoChonkBufferLayout.cpp
+    models/nemochonk/NemoChonkGraphConfigBuilder.cpp
+    models/nemochonk/NemoChonkGraph.cpp
+    execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.cpp
+    kernels/cpu/nemochonk/CPUNemoChonkMegakernels.cpp
     models/qwen4exp/Qwen4ExpSidecarManifest.cpp
     models/qwen4exp/Qwen4ExpGraph.cpp
     models/qwen4exp/Qwen4ExpFixedHeadShards.cpp
@@ -2004,6 +2323,52 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/qwen4exp/Qwen4ExpKernels.cpp
     kernels/common/DiagnosticSnapshotCopy.cpp
     kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
+    kernels/deepseek4/DeepSeekV4Kernels.cpp
+    kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
+    models/deepseek4/DeepSeekV4Config.cpp
+    models/deepseek4/DeepSeekV4DSparkManifest.cpp
+    models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
+    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
+    models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftPost.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAMarkovStage.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUExactTarget.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
+    models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
+    models/deepseek4/DeepSeekV4ImagePreprocess.cpp
+    models/deepseek4/DeepSeekV4VisionEncoder.cpp
+    models/deepseek4/DeepSeekV4DeviceVisionTower.cpp
+    models/deepseek4/DeepSeekV4PromptImages.cpp
+    models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
+    models/deepseek4/DeepSeekV4BufferLayout.cpp
+    models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
+    models/deepseek4/DeepSeekV4Hyperconnection.cpp
+    models/deepseek4/DeepSeekV4Graph.cpp
+    models/deepseek4/DeepSeekV4AuxiliaryState.cpp
+    models/nemochonk/NemoChonkAuxiliaryState.cpp
+    models/nemochonk/NemoChonkStageResidency.cpp
     kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp
@@ -2025,6 +2390,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     tensors/Q8_1Tensor.cpp
     tensors/Q16_1Tensor.cpp
     tensors/Q4_0Tensor.cpp
+    tensors/Q2_0Tensor.cpp
     tensors/Q4_1Tensor.cpp
     tensors/Q5_0Tensor.cpp
     tensors/Q5_1Tensor.cpp
@@ -2052,6 +2418,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/CPURingKVCache.cpp
     # Vectorized primitives (ported from V1)
     kernels/cpu/primitives/RoPEPrimitives.cpp
+    kernels/cpu/primitives/RoPEPrimitivesQ16.cpp
     kernels/cpu/primitives/RMSNormPrimitives.cpp
     kernels/cpu/primitives/SwiGLUPrimitives.cpp
     kernels/cpu/primitives/VectorPrimitives.cpp
@@ -2095,6 +2462,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/Sampler.cpp
     utils/Sha256.cpp
     utils/ChatTemplate.cpp
+    multimodal/ImageIO.cpp
+    utils/DeepSeekV4ChatEncoding.cpp
+    utils/PythonJson.cpp
     utils/ChatUI.cpp
     utils/ToolCallParser.cpp
     utils/PerfStatsCollector.cpp
@@ -2166,6 +2536,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/PooledServingSlotOwner.cpp
     execution/serving/ServingContinuationManifest.cpp
     execution/serving/AdmissionPressureGate.cpp
+    execution/runner/OrchestrationRunnerPrefillAndBatch.cpp
+    execution/runner/OrchestrationRunnerMTP.cpp
+    execution/runner/OrchestrationRunnerMTPHelpers.cpp
+    execution/runner/OrchestrationRunnerOverlay.cpp
+    execution/runner/OrchestrationRunnerRuntime.cpp
     execution/runner/MTPStochasticVerificationOwner.cpp
     execution/runner/OrchestrationRunnerFactory.cpp
     execution/global/NamedDomainGraphBuilder.cpp
@@ -2173,6 +2548,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     snapshots/SnapshotCapture.cpp
     # Forward execution engine (Phase 3: extracted from DeviceGraphOrchestrator)
     execution/local_execution/engine/ForwardExecutionEngine.cpp
+    execution/local_execution/engine/ForwardExecutionEngineDecodeCache.cpp
     execution/local_execution/engine/PrefillBucketUtils.cpp
     # Prefill graph cache (Phase 4: persistent prefill graph capture/replay)
     execution/local_execution/engine/PrefillGraphCache.cpp
@@ -2238,7 +2614,12 @@ llaminar2_embed_jinja_template(
     SOURCE_URL  "https://huggingface.co/froggeric/Qwen3.5-35B-A3B-Uncensored-FernflowerAI-MLX-8bit/resolve/main/chat_template.jinja"
     LICENSE     "MIT"
 )
-target_sources(llaminar2_core PRIVATE "${QWEN35_JINJA_HDR}")
+# Keep template header generation in an independent zero-dependency custom target
+# so CMake's Ninja generator does not attach llaminar2_core's link dependencies
+# (libcuda_backend.a, librocm_backend.a) as order-only prerequisites of the header
+# and serialize all C++ object compilation behind GPU backend builds.
+add_custom_target(llaminar2_jinja_templates DEPENDS "${QWEN35_JINJA_HDR}")
+add_dependencies(llaminar2_core llaminar2_jinja_templates)
 target_include_directories(llaminar2_core PRIVATE "${LLAMINAR2_JINJA_GEN_DIR}")
 
 target_include_directories(llaminar2_core PUBLIC 
@@ -2311,9 +2692,11 @@ endif()
 
 # Required dependencies
 target_include_directories(llaminar2_core PUBLIC ${NUMA_INCLUDE_DIR})
-target_link_libraries(llaminar2_core PRIVATE llaminar2_text_pre_tokenizer PkgConfig::LLAMINAR_CPU_PLACEMENT_HWLOC)
+target_link_libraries(llaminar2_core PRIVATE llaminar2_text_pre_tokenizer PkgConfig::LLAMINAR_CPU_PLACEMENT_HWLOC
+    llaminar2_native_partition_plan)
 
 target_link_libraries(llaminar2_core PUBLIC
+    llaminar2_base_utils
     MPI::MPI_CXX
     OpenMP::OpenMP_CXX
     OpenSSL::Crypto
@@ -2336,7 +2719,156 @@ endif()
 # =============================================================================
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
+if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
+    set(LLAMINAR_FATBIN_LAYOUT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/llaminar-fatbin-layout.lds")
+    target_link_options(llaminar2_core PRIVATE "LINKER:-T,${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    set_property(TARGET llaminar2_core APPEND PROPERTY LINK_DEPENDS "${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    message(STATUS "V2: Placing CUDA/ROCm fatbin sections after .bss via ${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+endif()
+
 if(HAVE_CUDA)
+    # CUTLASS 3.6 first provides CuTe's SM90::GMMA layouts and MMA types.
+    # This requirement is specific to the split objects, not generic CUTLASS GEMM.
+    set(_dsv4_cutlass_minimum "3.6.0")
+    set(_dsv4_cutlass_version "unknown")
+    if(LLAMINAR_HAVE_CUTLASS)
+        set(_cutlass_version_header "${CUTLASS_DIR}/include/cutlass/version.h")
+        if(EXISTS "${_cutlass_version_header}")
+            file(STRINGS "${_cutlass_version_header}" _cutlass_version_lines
+                REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_(MAJOR|MINOR|PATCH)[ \t]+[0-9]+")
+            set(_cutlass_version_parts "")
+            foreach(_part IN ITEMS MAJOR MINOR PATCH)
+                if("${_cutlass_version_lines}" MATCHES "CUTLASS_${_part}[ \t]+([0-9]+)([ \t;]|$)")
+                    list(APPEND _cutlass_version_parts "${CMAKE_MATCH_1}")
+                endif()
+            endforeach()
+            list(LENGTH _cutlass_version_parts _cutlass_version_part_count)
+            if(_cutlass_version_part_count EQUAL 3)
+                list(JOIN _cutlass_version_parts "." _dsv4_cutlass_version)
+            endif()
+        endif()
+    endif()
+    set(_dsv4_hopper_toolchain OFF)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+       NOT _dsv4_cutlass_version STREQUAL "unknown" AND
+       _dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
+        set(_dsv4_hopper_toolchain ON)
+    endif()
+    # The published DeepSeek-V4 Hopper policy includes the sm_90a members. A
+    # build that targets sm_90 must contain them; omitting them would ship a
+    # binary that cannot serve DeepSeek-V4 on H100. Builds without an sm_90
+    # target still configure, and DeepSeek-V4 admission rejects capability
+    # 9.0 devices (also reached through PTX JIT) when the members are absent.
+    # scripts/docker/install-cutlass.sh installs the pinned CUTLASS (>= 3.6).
+    set(_dsv4_targets_hopper OFF)
+    if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90a?(-real|-virtual)?(;|$)" OR
+       CMAKE_CUDA_ARCHITECTURES MATCHES "^all(-major)?$")
+        set(_dsv4_targets_hopper ON)
+    endif()
+    if(NOT _dsv4_hopper_toolchain)
+        if(NOT LLAMINAR_HAVE_CUTLASS)
+            set(_dsv4_cutlass_found "no CUTLASS headers at CUTLASS_DIR=${CUTLASS_DIR}")
+        else()
+            set(_dsv4_cutlass_found "CUTLASS ${_dsv4_cutlass_version} at CUTLASS_DIR=${CUTLASS_DIR}")
+        endif()
+        if(_dsv4_targets_hopper)
+            message(FATAL_ERROR
+                "V2: CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} targets sm_90, which requires "
+                "CUDA >= 13.0 and CUTLASS >= ${_dsv4_cutlass_minimum} for the DeepSeek-V4 sm_90a members; "
+                "found CUDA ${CUDAToolkit_VERSION} and ${_dsv4_cutlass_found}. Point the CUTLASS_DIR environment "
+                "variable at CUTLASS >= ${_dsv4_cutlass_minimum} (scripts/docker/install-cutlass.sh) and "
+                "use CUDA 13, or remove 90 from the architecture list.")
+        endif()
+        message(STATUS "V2: DeepSeek-V4 sm_90a members not built (no sm_90 target; CUDA ${CUDAToolkit_VERSION}, "
+            "${_dsv4_cutlass_found}); DeepSeek-V4 admission rejects capability 9.0 devices")
+    elseif(NOT _dsv4_targets_hopper)
+        message(STATUS "V2: DeepSeek-V4 sm_90a members not built (CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} "
+            "does not target sm_90); DeepSeek-V4 admission rejects capability 9.0 devices")
+    endif()
+
+    # Only the owning TU needs this compile-time capability. Host lowering and
+    # admission query that object; no CLI knob or non-Hopper JIT substitutes it.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+        CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90(-real)?(;|$)")
+        set(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED ON)
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE=1)
+    endif()
+
+    # The object set is the authority for the build's arithmetic family. Export
+    # the same fact to host admission and public fingerprint/test consumers.
+    if(_dsv4_hopper_toolchain AND _dsv4_targets_hopper)
+        add_library(cuda_deepseek4_hopper_output OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu)
+        set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_output PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_output PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
+        target_compile_definitions(cuda_deepseek4_hopper_output PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+
+        # Close only the cold ingress member at 90a. Mixing these device
+        # relocations into the fleet link would either omit the 90a body or
+        # change the ordinary shard images. Host admission imports one handle.
+        add_library(cuda_deepseek4_hopper_ingress_general STATIC
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
+
+        add_library(cuda_deepseek4_hopper_shared_fp8 OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedFP8Hopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4DecodeSharedFP8Hopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_shared_fp8 PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_shared_fp8>)
+        set(_dsv4_link "${REPO_ROOT}/cmake/LinkHopperFP8.py")
+        set_property(TARGET cuda_backend PROPERTY RULE_LAUNCH_LINK "\"${Python3_EXECUTABLE}\" \"${_dsv4_link}\"")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dsv4_link}")
+        foreach(shard RANGE 0 7)
+            target_sources(cuda_deepseek4_hopper_ingress_general PRIVATE
+                kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
+        endforeach()
+        set_target_properties(cuda_deepseek4_hopper_ingress_general PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_ingress_general PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_ingress_general PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_link_libraries(cuda_deepseek4_hopper_ingress_general PRIVATE CUDA::cudart)
+        target_link_libraries(cuda_backend PRIVATE cuda_deepseek4_hopper_ingress_general)
+
+        target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_compile_definitions(llaminar2_core PUBLIC LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+            # The decoded member replaces its three-term Q/P policy; there is
+            # no runtime knob. The same build fact is visible to prefix lookup.
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
+            set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
+        endif()
+    endif()
     if(LLAMINAR_SHARED_CORE)
         target_link_libraries(llaminar2_core PRIVATE
             -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive
@@ -2355,7 +2887,9 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
-        kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (routing, gather, scatter, gate, swiglu)
+        kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (lifecycle, IQ tables, router gate cache)
+        kernels/cuda/moe/CUDAMoEKernelRouting.cpp     # MoE kernel adapter (routing, rebalance, grouping, descriptors)
+        kernels/cuda/moe/CUDAMoEKernelExecution.cpp   # MoE kernel adapter (grouped decode/prefill, floating, retained HC/FFN)
     )
     
     message(STATUS "V2: Linked CUDA backend library")
@@ -2375,7 +2909,8 @@ if(HAVE_ROCM)
     target_sources(llaminar2_core PRIVATE
         kernels/rocm/gemm/ROCmWeightPacker.cpp               # Weight packing utilities (native-quantised + INT8 conversion)
         kernels/rocm/gemm/ROCmFloatingPointGemmKernel.cpp
-        kernels/rocm/gemm/ROCmQuantisedGemmKernel.cpp  # INT8 GEMM adapter (uses CK via extern "C")
+        kernels/rocm/gemm/ROCmQuantisedGemmKernel.cpp  # INT8/NativeQuantised GEMM lifecycle, conversion, verifier dispatch
+        kernels/rocm/gemm/ROCmQuantisedGemmKernelDispatch.cpp # INT8/NativeQuantised GEMM single & fused-tensor dispatch
         kernels/rocm/gemm/HipBLASGemmKernel.cpp        # hipBLAS GEMM for FP32/FP16 (compiled with g++, linked with hipBLAS)
         kernels/rocm/attention/ROCmFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
         kernels/rocm/kvcache/ROCmRingKVCache.cpp              # Ring buffer KV cache implementation
@@ -2386,7 +2921,9 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmRoPEKernelT.cpp                  # RoPE ITensor implementation
         kernels/rocm/ops/ROCmRMSNormKernelT.cpp               # RMSNorm ITensor implementation
         kernels/rocm/ops/ROCmEmbeddingKernelT.cpp             # Embedding ITensor implementation
-        kernels/rocm/moe/ROCmMoEKernel.cpp                    # MoE kernel (routing, gather, scatter, gate, swiglu)
+        kernels/rocm/moe/ROCmMoEKernel.cpp                    # MoE kernel (core, policy, dispatch)
+        kernels/rocm/moe/ROCmMoEKernelRouting.cpp             # MoE kernel (routing, topk, grouping, rebalance)
+        kernels/rocm/moe/ROCmMoEKernelExecution.cpp           # MoE kernel (prefill/decode execution & overlay)
     )
     # Only this bridge consumes the compiled choice. Other stages call its
     # immutable function; flipping modes must not rebuild unrelated core TUs.
@@ -2452,6 +2989,22 @@ if(HAVE_ROCM)
         target_include_directories(llaminar2_core PUBLIC ${RCCL_INCLUDE_DIR})
         # DO NOT link RCCL library here - it comes via rocm_backend to prevent symbol conflicts
         message(STATUS "V2: RCCL headers available (library linked via rocm_backend)")
+    endif()
+endif()
+
+# The combined CUDA+HIP device images are referenced only through absolute
+# 64-bit pointers (fatbin registration control structs), never through
+# PC32-relative relocations, so the host linker may hoist them outside the
+# host code<->data window. See cmake/CoreDeviceImageSections.ld; the
+# post-link verifier prints the measured layout, the image segment flags
+# and the host span, and fails on an executable image segment or a
+# 1.9 GiB host span (cmake/CoreLinkLayout.py).
+if(LLAMINAR_SHARED_CORE AND (HAVE_CUDA OR HAVE_ROCM))
+    target_link_options(llaminar2_core PRIVATE
+        "LINKER:-T,${REPO_ROOT}/cmake/CoreDeviceImageSections.ld")
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET llaminar2_core PROPERTY RULE_LAUNCH_LINK
+            "\"${Python3_EXECUTABLE}\" \"${REPO_ROOT}/cmake/CoreLinkLayout.py\"")
     endif()
 endif()
 

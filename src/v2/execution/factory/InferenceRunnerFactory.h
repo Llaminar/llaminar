@@ -66,6 +66,7 @@
 #include "../../interfaces/IModelContext.h"
 #include "../config/RuntimeConfig.h"
 #include "../moe/MoEOverlayCpuPreparationGate.h"
+#include "../moe/MoERoutedExpertStartupSeedingConfig.h"
 #include "../local_execution/orchestrators/RankOrchestrator.h"
 #include "../../backends/DeviceId.h"
 #include "../../utils/MPIContext.h"
@@ -81,6 +82,7 @@
 namespace llaminar2
 {
     class IGlobalTPContext;
+    namespace deepseek4 { class DSparkCPUColdExecutionRequirements; }
 
     class RetainedHostServiceDeclarations;
 
@@ -117,6 +119,10 @@ namespace llaminar2
         int activation_seq_len = 0;
         /** Serving-only CPU state, replacing rather than duplicating the ring cache. */
         std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv;
+        /** Original admitted paired CPU plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+        /** Original admitted paired CUDA plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
         /// Exact frozen CPU endpoint/worker root declarations retained with admission.
         std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         /// Immutable admitted participant programs, copied into both factory paths.
@@ -131,6 +137,7 @@ namespace llaminar2
 
         // Activation precision
         ActivationPrecision activation_precision = ActivationPrecision::FP32;
+        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         // Fused attention backend selection
         // - JIT: AVX-512 VNNI optimized (default)
@@ -159,9 +166,12 @@ namespace llaminar2
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Borrowed actual Rank source/cohort declaration. ///< Exact PMA-selected rank placement.
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         /// Routed MoE expert execution mode for standard Qwen3.5 MoE.
         RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
@@ -178,6 +188,9 @@ namespace llaminar2
 
         /// Durable expert-residency observation and maintenance settings.
         MoERebalanceRuntimeConfig moe_rebalance;
+
+        /// Optional Track 72B multi-domain startup seeding policy.
+        std::optional<MoERoutedExpertStartupSeedingConfig> moe_startup_seeding;
 
         // Orchestration: computed PlacementPlan for layer device assignment
         // When set, the inference runner will use this plan to determine which
@@ -348,6 +361,7 @@ namespace llaminar2
             config.ordinary_terminal_projection = runtime.ordinary_terminal_projection;
             config.batch_size = runtime.batch_size;
             config.activation_precision = runtime.activation_precision;
+            config.deepseek_v4_routed_prefill_arithmetic = runtime.deepseek_v4_routed_prefill_arithmetic;
             config.kv_cache_precision = runtime.kv_cache_precision;
             config.tp_allreduce_precision_override =
                 runtime.tp_allreduce_precision_override;
@@ -365,6 +379,7 @@ namespace llaminar2
             config.ngram_lookup_schedule = runtime.ngram_lookup_schedule;
             config.ngram_table_placement = runtime.ngram_table_placement;
             config.retained_host_services = runtime.retained_host_services;
+            config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
             config.mtp = runtime.mtp;
             return config;
         }

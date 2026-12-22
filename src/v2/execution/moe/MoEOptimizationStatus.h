@@ -184,6 +184,8 @@ namespace llaminar2
         std::uint64_t projected_transfer_and_repack_ns = 0u;
         std::uint64_t projected_inference_interference_ns = 0u;
         std::uint64_t projected_net_benefit_ns = 0u;
+        /** True when Track 100 lag-adjusted async pricing governed net benefit. */
+        bool async_wall_pricing = false;
 
         /** @brief Compare the complete authoritative economy identity. */
         bool operator==(const MoEOptimizationTimeEconomy &) const = default;
@@ -192,8 +194,17 @@ namespace llaminar2
         [[nodiscard]] bool valid() const noexcept
         {
             if (projected_service_gain_ns == 0u ||
-                projected_net_benefit_ns == 0u ||
-                projected_transfer_and_repack_ns >
+                projected_net_benefit_ns == 0u)
+            {
+                return false;
+            }
+            if (async_wall_pricing)
+            {
+                return projected_service_gain_ns > projected_inference_interference_ns &&
+                       projected_net_benefit_ns ==
+                           projected_service_gain_ns - projected_inference_interference_ns;
+            }
+            if (projected_transfer_and_repack_ns >
                     std::numeric_limits<std::uint64_t>::max() -
                         projected_inference_interference_ns)
             {

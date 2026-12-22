@@ -9,6 +9,9 @@
  */
 
 #include "execution/moe/MoEOverlaySparseCollective.h"
+#include "execution/moe/CanonicalMoERouteRecord.h"
+#include "execution/moe/MoEOverlayHostRowWork.h"
+#include "../../utils/CPUFeatures.h"
 #include "../../utils/OpenMPUtils.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
@@ -20,12 +23,14 @@
 #include "collective/CollectiveTimeoutPolicy.h"
 #include "interfaces/IMPIContext.h"
 #include "transfer/TransferEngine.h"
+#include "MoEOverlayHostedDispatchArena.h"
 #include "tensors/Tensors.h"
 #include "utils/DebugEnv.h"
 
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <omp.h>
@@ -37,6 +42,9 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2
 {
@@ -45,8 +53,11 @@ namespace llaminar2
         if (magic != kMagic || abi_version != kABIVersion ||
             workspace_generation == 0 || layer_idx < 0 ||
             bucket_row_capacity <= 0 || top_k <= 0 || d_model <= 0 ||
-            logical_row_count <= 0 ||
+            logical_row_count < 0 ||
             logical_row_count > bucket_row_capacity ||
+            // A released empty dispatch is an epoch-bound metadata-only
+            // transaction. It is not the producer's negative-row failure.
+            (logical_row_count == 0 && residency_epoch == 0u) ||
             return_logical_row_count < 0 ||
             return_logical_row_count > bucket_row_capacity)
         {
@@ -63,7 +74,8 @@ namespace llaminar2
                    static_cast<int32_t>(DeviceType::CPU) &&
                source_device_kind <=
                    static_cast<int32_t>(DeviceType::ROCm) &&
-               source_device_ordinal >= 0;
+               source_device_ordinal >= 0 &&
+               hidden_wire_encoding <= 1u;
     }
 
     bool MoEOverlayDispatchTicket::isValid() const noexcept
@@ -74,7 +86,10 @@ namespace llaminar2
 
     bool MoEOverlayDispatchTicket::returnPayloadReady() const noexcept
     {
-        return isValid() &&
+        // Zero cannot prove dense payload completion: the CPU resets this
+        // word to zero before it begins. Empty hosted transactions retire
+        // through their sequenced canonical metadata receipt instead.
+        return isValid() && header->logical_row_count > 0 &&
                header->return_logical_row_count ==
                    header->logical_row_count;
     }
@@ -120,7 +135,35 @@ namespace llaminar2
                              alignment - remainder,
                              "alignment");
         }
+        /** @brief Capacity accounting for the original mapped ticket ABI, never a transfer extent. */
+        struct OriginalDispatchTicketLayout
+        {
+            size_t routes, indices, weights, hidden, returned, bytes;
+        };
+
+        /** @brief Prove every mapped ticket plane and derive its stable aligned address. */
+        OriginalDispatchTicketLayout originalDispatchTicketLayout(int rows, int top_k, int width)
+        {
+            if (rows <= 0 || top_k <= 0 || width <= 0)
+                throw std::invalid_argument("MoE overlay ticket requires positive row/slot/column capacity");
+            const auto routes = checkedTicketProduct(rows, top_k, "route capacity");
+            if (routes > static_cast<size_t>(std::numeric_limits<std::int32_t>::max()))
+                throw std::invalid_argument("MoE overlay dispatch ticket route capacity exceeds INT32 ABI");
+            const auto row_bytes = checkedTicketProduct(checkedTicketProduct(rows, width, "hidden capacity"),
+                sizeof(float), "hidden rows");
+            const auto route_bytes = checkedTicketProduct(routes, sizeof(float), "route ids/weights");
+            const auto ids = alignTicketOffset(sizeof(MoEOverlayDispatchTicketHeader), alignof(float));
+            const auto weights = checkedTicketAdd(ids, route_bytes, "route ids");
+            const auto hidden = checkedTicketAdd(weights, route_bytes, "route weights");
+            const auto returned = checkedTicketAdd(hidden, row_bytes, "hidden rows");
+            return {routes, ids, weights, hidden, returned, checkedTicketAdd(returned, row_bytes, "return rows")};
+        }
     } // namespace
+
+    std::size_t MoEOverlayDispatchTicketStorage::mappedPayloadBytes(int bucket_rows, int top_k, int d_model)
+    {
+        return originalDispatchTicketLayout(bucket_rows, top_k, d_model).bytes;
+    }
 
     MoEOverlayDispatchTicketStorage::~MoEOverlayDispatchTicketStorage()
     {
@@ -192,44 +235,8 @@ namespace llaminar2
         if (captured_request_epoch && !source_device.is_gpu())
             throw std::invalid_argument("Captured dispatch epoch requires a GPU source");
 
-        const size_t row_count = static_cast<size_t>(bucket_rows);
-        const size_t route_count = checkedTicketProduct(
-            row_count, static_cast<size_t>(top_k), "route capacity");
-        if (route_count >
-            static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-        {
-            throw std::invalid_argument(
-                "MoE overlay dispatch ticket route capacity exceeds INT32 ABI");
-        }
-        const size_t hidden_count = checkedTicketProduct(
-            row_count, static_cast<size_t>(d_model), "hidden capacity");
-
-        size_t offset = sizeof(MoEOverlayDispatchTicketHeader);
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t routing_indices_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(route_count, sizeof(float), "route ids"),
-            "route ids");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t routing_weights_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(route_count, sizeof(float), "route weights"),
-            "route weights");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t hidden_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(hidden_count, sizeof(float), "hidden rows"),
-            "hidden rows");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t return_rows_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(hidden_count, sizeof(float), "return rows"),
-            "return rows");
-        allocation_bytes_ = offset;
+        const auto layout = originalDispatchTicketLayout(bucket_rows, top_k, d_model);
+        allocation_bytes_ = layout.bytes;
         construction_intent_ = intent;
         source_device_ = source_device;
         layer_idx_ = layer_idx;
@@ -293,14 +300,10 @@ namespace llaminar2
         auto *const base = static_cast<std::byte *>(allocation_);
         ticket_.header =
             reinterpret_cast<MoEOverlayDispatchTicketHeader *>(base);
-        ticket_.routing_indices_fp32 = reinterpret_cast<float *>(
-            base + routing_indices_offset);
-        ticket_.routing_weights_fp32 = reinterpret_cast<float *>(
-            base + routing_weights_offset);
-        ticket_.hidden_rows_fp32 = reinterpret_cast<float *>(
-            base + hidden_offset);
-        ticket_.return_rows_fp32 = reinterpret_cast<float *>(
-            base + return_rows_offset);
+        ticket_.routing_indices_fp32 = reinterpret_cast<float *>(base + layout.indices);
+        ticket_.routing_weights_fp32 = reinterpret_cast<float *>(base + layout.weights);
+        ticket_.hidden_rows_fp32 = reinterpret_cast<float *>(base + layout.hidden);
+        ticket_.return_rows_fp32 = reinterpret_cast<float *>(base + layout.returned);
 
         *ticket_.header = MoEOverlayDispatchTicketHeader{
             .magic = MoEOverlayDispatchTicketHeader::kMagic,
@@ -309,7 +312,7 @@ namespace llaminar2
             .residency_epoch = 0,
             .layer_idx = layer_idx,
             .bucket_row_capacity = bucket_rows,
-            .route_capacity = static_cast<int32_t>(route_count),
+            .route_capacity = static_cast<int32_t>(layout.routes),
             .top_k = top_k,
             .d_model = d_model,
             .logical_row_count = bucket_rows,
@@ -385,6 +388,95 @@ namespace llaminar2
                    0u, sizeof(std::uint64_t)) &&
                (reinterpret_cast<std::uintptr_t>(publication_timeline_) &
                 (alignof(std::uint64_t) - 1u)) == 0u;
+    }
+
+    MoEOverlayHostedDispatchPackLaunch MoEOverlayDispatchTicketStorage::bindCapturedHostedDispatch(
+        const CapturedDevicePayload &payload, const MoEOverlayRoutePlacementDeviceBinding &placement,
+        const MoEOverlayHostedDispatchArena &arena) const
+    {
+        const auto &geometry = arena.geometry();
+        const auto &operands = arena.operands();
+        if (!source_device_.is_cuda() || isWorkspaceDeclaration() || !hasValidBoundIdentity() ||
+            !placement.valid() || placement.ticket != captured_request_epoch_ || !geometry.members ||
+            !operands.isBound() || operands.device() != source_device_ || bucket_rows_ > geometry.row_capacity)
+            throw std::invalid_argument("Hosted dispatch requires its original CUDA ticket, exact epoch and admitted device operands");
+        const auto routes = static_cast<std::size_t>(bucket_rows_) * top_k_ * sizeof(float);
+        const auto hidden = static_cast<std::size_t>(bucket_rows_) * d_model_ * sizeof(float);
+        const auto directory_bytes = MoEOverlayHostedDispatchStorageLayout::forGeometry(0u, bucket_rows_).directory_bytes;
+        const auto roster_offset = geometry.rosterOffset(layer_idx_);
+        const auto directory_offset = geometry.directoryOffset();
+        if (payload.route_bytes != routes || payload.hidden_bytes != hidden ||
+            !operands.contains(roster_offset, geometry.rosterStride()) ||
+            !operands.contains(directory_offset, directory_bytes))
+            throw std::invalid_argument("Hosted dispatch transfer or scratch capacity does not match the admitted ticket geometry");
+        const auto alias = [&](const void *offset_from, std::size_t bytes)
+        {
+            const auto base = reinterpret_cast<std::uintptr_t>(allocation_);
+            const auto address = reinterpret_cast<std::uintptr_t>(offset_from);
+            if (address < base || !payload_region_->contains(address - base, bytes))
+                throw std::out_of_range("Hosted dispatch field exceeds the original mapped ticket");
+            return payload_region_->deviceAlias(source_device_, address - base);
+        };
+        const auto release = TransferEngine::instance().bindMappedTimelineKernelPublish64(
+            *publication_region_, 0u, 1u, source_device_);
+        MoEOverlayHostedDispatchPackLaunch launch{
+            .routes = {static_cast<const float *>(payload.routing_indices),
+                       static_cast<const float *>(payload.routing_weights), payload.logical_row_count,
+                       bucket_rows_, top_k_, placement.expert_count, layer_idx_},
+            .placement = placement,
+            .consumers = static_cast<const MoEOverlaySharedDispatchTarget *>(operands.deviceData(roster_offset)),
+            .consumer_count = geometry.members,
+            .hidden = {static_cast<const float *>(payload.hidden_rows),
+                       static_cast<float *>(alias(ticket_.hidden_rows_fp32, hidden)),
+                       directory_bytes ? static_cast<std::int32_t *>(operands.mutableDeviceData(directory_offset)) : nullptr,
+                       bucket_rows_, d_model_},
+            .published_experts = static_cast<float *>(alias(ticket_.routing_indices_fp32, routes)),
+            .published_weights = static_cast<float *>(alias(ticket_.routing_weights_fp32, routes)),
+            .published_live_rows = static_cast<std::int32_t *>(alias(&ticket_.header->logical_row_count, sizeof(std::int32_t))),
+            .published_epoch = static_cast<std::uint64_t *>(alias(&ticket_.header->residency_epoch, sizeof(std::uint64_t))),
+            .publication = {release.deviceSignal(), release.value()},
+        };
+        if (!launch.valid()) throw std::invalid_argument("Hosted dispatch lacks immutable source or publication operands");
+        return launch;
+    }
+
+    MoEOverlayDispatchTicketStorage::CapturedDeviceAliases
+    MoEOverlayDispatchTicketStorage::capturedDeviceAliases() const noexcept
+    {
+        CapturedDeviceAliases out{};
+        if (!hasCapturedPublicationContract() || !allocation_ || !ticket_.header ||
+            !ticket_.routing_indices_fp32 || !ticket_.routing_weights_fp32 || !ticket_.hidden_rows_fp32)
+        {
+            return out;
+        }
+        auto *const payload_dev = static_cast<std::uint8_t *>(payload_region_->deviceAlias(source_device_));
+        auto *const pub_dev = static_cast<std::uint64_t *>(publication_region_->deviceAlias(source_device_));
+        if (!payload_dev || !pub_dev)
+            return out;
+        const auto base = reinterpret_cast<std::uintptr_t>(allocation_);
+        const auto aliasAt = [&](const void *host_ptr, size_t bytes) -> std::uint8_t * {
+            const auto target = reinterpret_cast<std::uintptr_t>(host_ptr);
+            if (target < base || target - base > allocation_bytes_ ||
+                bytes > allocation_bytes_ - static_cast<size_t>(target - base))
+                return nullptr;
+            return payload_dev + static_cast<size_t>(target - base);
+        };
+        const size_t route_bytes =
+            static_cast<size_t>(bucket_rows_) * static_cast<size_t>(top_k_) * sizeof(float);
+        const size_t hidden_bytes =
+            static_cast<size_t>(bucket_rows_) * static_cast<size_t>(d_model_) * sizeof(float);
+        out.logical_row_count = reinterpret_cast<std::int32_t *>(
+            aliasAt(&ticket_.header->logical_row_count, sizeof(ticket_.header->logical_row_count)));
+        out.residency_epoch = reinterpret_cast<std::uint64_t *>(
+            aliasAt(&ticket_.header->residency_epoch, sizeof(ticket_.header->residency_epoch)));
+        out.captured_request_epoch = captured_request_epoch_ ? &captured_request_epoch_->epoch : nullptr;
+        out.routing_indices = reinterpret_cast<float *>(aliasAt(ticket_.routing_indices_fp32, route_bytes));
+        out.routing_weights = reinterpret_cast<float *>(aliasAt(ticket_.routing_weights_fp32, route_bytes));
+        out.hidden_rows = reinterpret_cast<float *>(aliasAt(ticket_.hidden_rows_fp32, hidden_bytes));
+        out.hidden_wire_encoding = reinterpret_cast<std::uint32_t *>(
+            aliasAt(&ticket_.header->hidden_wire_encoding, sizeof(ticket_.header->hidden_wire_encoding)));
+        out.publication_signal = pub_dev;
+        return out;
     }
 
     bool MoEOverlayDispatchTicketStorage::enqueueCapturedPayload(
@@ -529,6 +621,96 @@ namespace llaminar2
         return true;
     }
 
+    bool MoEOverlayDispatchTicketStorage::enqueueCapturedPayloadAndPublication(
+        const CapturedDevicePayload &payload,
+        void *stream,
+        std::string *error) noexcept
+    {
+        if (error)
+            error->clear();
+        if (isWorkspaceDeclaration())
+        {
+            if (error) *error = "Workspace declaration cannot publish a dispatch payload";
+            return false;
+        }
+        if (!source_device_.is_gpu())
+            return true;
+        if (!stream || !hasCapturedPublicationContract() ||
+            !payload.routing_indices || !payload.routing_weights ||
+            !payload.hidden_rows || payload.route_bytes == 0u ||
+            payload.hidden_bytes == 0u)
+        {
+            if (error)
+                *error = "captured ticket payload requires mapped storage, exact stream, and complete positive device geometry";
+            return false;
+        }
+        // Multi-block copy saturates PCIe for large prefill payloads; decode
+        // tickets fit in one fused 512-thread block with release publication.
+        constexpr size_t kFusedHiddenBytesLimit = 65536u;
+        constexpr size_t kFusedRouteBytesLimit = 4096u;
+        if (payload.hidden_bytes > kFusedHiddenBytesLimit ||
+            payload.route_bytes > kFusedRouteBytesLimit)
+        {
+            return enqueueCapturedPayload(payload, stream, error) &&
+                   enqueueCapturedPublication(stream, error);
+        }
+
+        const auto destination_offset = [&](const void *destination, size_t bytes) -> size_t
+        {
+            const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(allocation_);
+            const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(destination);
+            if (target < base || target - base > allocation_bytes_ ||
+                bytes > allocation_bytes_ - static_cast<size_t>(target - base))
+                throw std::out_of_range("captured ticket payload destination exceeds its immutable mapped region");
+            return static_cast<size_t>(target - base);
+        };
+
+        try
+        {
+            TransferEngine::MappedHostCopyBatchItem items[6]{};
+            size_t count = 0u;
+            const auto add = [&](const void *src, const void *dst, size_t bytes)
+            {
+                items[count++] = TransferEngine::MappedHostCopyBatchItem{
+                    .source = src,
+                    .source_capacity = bytes,
+                    .source_offset = 0u,
+                    .destination_offset = destination_offset(dst, bytes),
+                    .bytes = bytes,
+                };
+            };
+            if (payload.logical_row_count)
+                add(payload.logical_row_count, &ticket_.header->logical_row_count, sizeof(ticket_.header->logical_row_count));
+            if (captured_request_epoch_)
+                add(&captured_request_epoch_->epoch, &ticket_.header->residency_epoch, sizeof(ticket_.header->residency_epoch));
+            add(payload.routing_indices, ticket_.routing_indices_fp32, payload.route_bytes);
+            add(payload.routing_weights, ticket_.routing_weights_fp32, payload.route_bytes);
+            add(payload.hidden_rows, ticket_.hidden_rows_fp32, payload.hidden_bytes);
+
+            constexpr std::uint64_t kPublished = 1u;
+            TransferEngine::instance().enqueuePersistentDeviceRegionsToMappedHostAndPublishByKernel(
+                items,
+                count,
+                *payload_region_,
+                *publication_region_,
+                /*publication_offset=*/0u,
+                kPublished,
+                source_device_,
+                stream);
+            return true;
+        }
+        catch (const std::exception &exception)
+        {
+            if (error) *error = exception.what();
+            return false;
+        }
+        catch (...)
+        {
+            if (error) *error = "captured ticket fused publication threw a non-standard exception";
+            return false;
+        }
+    }
+
     bool MoEOverlayDispatchTicketStorage::enqueueCapturedPublication(
         void *stream,
         std::string *error) noexcept
@@ -624,7 +806,8 @@ namespace llaminar2
                 }
                 return false;
             }
-            if (std::chrono::steady_clock::now() >= deadline)
+            if ((polls & 4095u) == 4095u &&
+                std::chrono::steady_clock::now() >= deadline)
             {
                 if (error)
                 {
@@ -640,10 +823,18 @@ namespace llaminar2
             }
             ++polls;
 
-            /* Keep sub-millisecond handoff latency without monopolizing the
-             * controller core if a peer or device stalls pathologically. */
-            if ((polls & 1023u) == 0u)
+            /* Spin with PAUSE across ordinary sub-millisecond inter-layer gaps
+             * to avoid sched_yield preemption jitter; yield only on long stalls. */
+            if (polls < 262144u)
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+            else if ((polls & 1023u) == 0u)
+            {
                 std::this_thread::yield();
+            }
         }
     }
 
@@ -831,7 +1022,20 @@ namespace llaminar2
         size_t live_entry_count) noexcept
     {
         if (!owner_ || sequence_ == 0u ||
-            !owner_->publishArmed(sequence_, live_entry_count))
+            !owner_->publishArmed(sequence_, live_entry_count, /*fixed_point_prefill=*/false))
+        {
+            return false;
+        }
+        owner_ = nullptr;
+        sequence_ = 0u;
+        return true;
+    }
+
+    bool MoEOverlayCanonicalRouteReturnTicketStorage::Publication::publishFixedPointPrefill(
+        size_t live_entry_count) noexcept
+    {
+        if (!owner_ || sequence_ == 0u ||
+            !owner_->publishArmed(sequence_, live_entry_count, /*fixed_point_prefill=*/true))
         {
             return false;
         }
@@ -882,10 +1086,12 @@ namespace llaminar2
     }
 
     bool MoEOverlayCanonicalRouteReturnTicketStorage::publishArmed(
-        uint64_t sequence, size_t live_entry_count) noexcept
+        uint64_t sequence, size_t live_entry_count,
+        bool fixed_point_prefill) noexcept
     {
         if (!hasValidBoundIdentity() ||
             producer_lifecycle_ != ProducerLifecycle::Armed ||
+            (fixed_point_prefill && metadataOnly()) ||
             (metadataOnly() ? live_entry_count != 0u : live_entry_count > route_capacity_) ||
             control_host_->residency_epoch == 0u || armed_sequence_ == 0u ||
             sequence != armed_sequence_)
@@ -903,7 +1109,9 @@ namespace llaminar2
 
         control_host_->live_entry_count = live_entry_count;
         control_host_->publication_status = static_cast<std::int32_t>(
-            MoEOverlayCanonicalRouteTicketStatus::Success);
+            fixed_point_prefill
+                ? MoEOverlayCanonicalRouteTicketStatus::SuccessFixedPoint32Adaptive16
+                : MoEOverlayCanonicalRouteTicketStatus::Success);
         std::atomic_ref<std::uint64_t>(control_host_->published_sequence)
             .store(armed_sequence_, std::memory_order_release);
         armed_sequence_ = 0u;
@@ -980,9 +1188,9 @@ namespace llaminar2
             std::atomic_ref<std::uint64_t>(control_host_->consumed_sequence)
                 .load(std::memory_order_acquire);
         return published > consumed && published - consumed == 1u &&
-               control_host_->publication_status ==
-                   static_cast<std::int32_t>(
-                       MoEOverlayCanonicalRouteTicketStatus::Success) &&
+               moeOverlayCanonicalRouteTicketStatusSucceeded(
+                   static_cast<MoEOverlayCanonicalRouteTicketStatus>(
+                       control_host_->publication_status)) &&
                control_host_->residency_epoch != 0u &&
                (metadataOnly() ? control_host_->live_entry_count == 0u :
                    control_host_->live_entry_count <= route_capacity_);
@@ -1131,17 +1339,332 @@ namespace llaminar2
         // Validation precedes all stores. Copy raw FP32 bytes without weighting
         // or reduction, so the original continuation's ordered FMA remains the
         // sole top-k arithmetic authority. Inactive packet tails are untouched.
-        for(size_t entry=0;entry<count;++entry) {
+        forEachMoEOverlayHostRow(count, width * sizeof(float), [&](size_t entry) {
             const auto slot=input.original_route_slots_host[entry];
             output.row_ids_host[entry]=slot;
             std::copy_n(source.data()+static_cast<size_t>(slot)*width,width,output.output_rows_fp32+entry*width);
-        }
+        });
         output.key=input.key;
         output.residency_epoch=input.residency_epoch;
         output.source_participant=input.target_participant;output.target_participant=input.source_participant;
         output.live_row_count=count;
         return true;
     }
+
+    namespace
+    {
+        constexpr float kCPUPrefillFixedPointScale = 4096.0f;
+        constexpr float kCPUPrefillFixedPointClamp = 16000.0f;
+        constexpr size_t kCPUPrefillFixedStackWidthMax = 8192u;
+        constexpr size_t kCPUPrefillFixedStripeTokens = 4096u;
+
+        /**
+         * @brief Quantize one FP32 weighted route value to exact IEEE round-to-nearest-even
+         *        int32 fixed-point (`scale = 2^12`, clamped to `[-16000, 16000]`),
+         *        matching GPU `quantizePrefillFixed32` bit-for-bit.
+         */
+        inline int32_t quantizePrefillFixed32Scalar(float v) noexcept
+        {
+            const float clamped =
+                std::max(-kCPUPrefillFixedPointClamp, std::min(kCPUPrefillFixedPointClamp, v));
+            return static_cast<int32_t>(std::nearbyintf(clamped * kCPUPrefillFixedPointScale));
+        }
+
+        /**
+         * @brief Accumulate `quantize(src[c] * weight)` into `acc[c]` using runtime ISA dispatch
+         *        (`AVX-512` / `AVX2` / `Scalar`).
+         */
+        inline void accumulateWeightedFixed32Row(
+            int32_t *__restrict__ acc,
+            const float *__restrict__ src,
+            float weight,
+            size_t width,
+            bool first_route,
+            ISALevel isa,
+            bool check_finite,
+            bool &nonfinite_out) noexcept
+        {
+            size_t c = 0u;
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512 && !check_finite)
+            {
+                const __m512 v_w = _mm512_set1_ps(weight);
+                const __m512 v_scale = _mm512_set1_ps(kCPUPrefillFixedPointScale);
+                const __m512 v_pos = _mm512_set1_ps(kCPUPrefillFixedPointClamp);
+                const __m512 v_neg = _mm512_set1_ps(-kCPUPrefillFixedPointClamp);
+                for (; c + 16u <= width; c += 16u)
+                {
+                    const __m512 x = _mm512_mul_ps(_mm512_loadu_ps(src + c), v_w);
+                    const __m512 cl = _mm512_max_ps(v_neg, _mm512_min_ps(v_pos, x));
+                    const __m512i q = _mm512_cvt_roundps_epi32(
+                        _mm512_mul_ps(cl, v_scale),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    if (first_route)
+                    {
+                        _mm512_storeu_si512(reinterpret_cast<__m512i *>(acc + c), q);
+                    }
+                    else
+                    {
+                        const __m512i prev =
+                            _mm512_loadu_si512(reinterpret_cast<const __m512i *>(acc + c));
+                        _mm512_storeu_si512(
+                            reinterpret_cast<__m512i *>(acc + c), _mm512_add_epi32(prev, q));
+                    }
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if ((isa == ISALevel::AVX2 || isa == ISALevel::AVX512) && !check_finite)
+            {
+                const __m256 v_w = _mm256_set1_ps(weight);
+                const __m256 v_scale = _mm256_set1_ps(kCPUPrefillFixedPointScale);
+                const __m256 v_pos = _mm256_set1_ps(kCPUPrefillFixedPointClamp);
+                const __m256 v_neg = _mm256_set1_ps(-kCPUPrefillFixedPointClamp);
+                for (; c + 8u <= width; c += 8u)
+                {
+                    const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(src + c), v_w);
+                    const __m256 cl = _mm256_max_ps(v_neg, _mm256_min_ps(v_pos, x));
+                    const __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(cl, v_scale));
+                    if (first_route)
+                    {
+                        _mm256_storeu_si256(reinterpret_cast<__m256i *>(acc + c), q);
+                    }
+                    else
+                    {
+                        const __m256i prev =
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + c));
+                        _mm256_storeu_si256(
+                            reinterpret_cast<__m256i *>(acc + c), _mm256_add_epi32(prev, q));
+                    }
+                }
+            }
+#endif
+            (void)isa;
+            for (; c < width; ++c)
+            {
+                const float weighted = src[c] * weight;
+                if (check_finite && !std::isfinite(weighted))
+                    nonfinite_out = true;
+                const int32_t q = quantizePrefillFixed32Scalar(weighted);
+                acc[c] = first_route ? q : (acc[c] + q);
+            }
+        }
+
+        /**
+         * @brief Sum participant partials in exact ascending participant order, multiply
+         *        by router weight, quantize to exact fixed-point int32, and accumulate into `acc`.
+         */
+        inline void accumulateShardCombinedFixed32Row(
+            int32_t *__restrict__ acc,
+            const float *const *__restrict__ participant_rows,
+            size_t population,
+            float weight,
+            size_t width,
+            bool first_route,
+            ISALevel isa,
+            bool check_finite,
+            bool &nonfinite_out) noexcept
+        {
+            size_t c = 0u;
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512 && !check_finite)
+            {
+                const __m512 v_w = _mm512_set1_ps(weight);
+                const __m512 v_scale = _mm512_set1_ps(kCPUPrefillFixedPointScale);
+                const __m512 v_pos = _mm512_set1_ps(kCPUPrefillFixedPointClamp);
+                const __m512 v_neg = _mm512_set1_ps(-kCPUPrefillFixedPointClamp);
+                if (population == 2u)
+                {
+                    const float *__restrict__ r0 = participant_rows[0];
+                    const float *__restrict__ r1 = participant_rows[1];
+                    if (first_route)
+                    {
+                        for (; c + 16u <= width; c += 16u)
+                        {
+                            const __m512 sum = _mm512_add_ps(_mm512_loadu_ps(r0 + c), _mm512_loadu_ps(r1 + c));
+                            const __m512 cl = _mm512_max_ps(v_neg, _mm512_min_ps(v_pos, _mm512_mul_ps(sum, v_w)));
+                            const __m512i q = _mm512_cvt_roundps_epi32(
+                                _mm512_mul_ps(cl, v_scale),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                            _mm512_storeu_si512(reinterpret_cast<__m512i *>(acc + c), q);
+                        }
+                    }
+                    else
+                    {
+                        for (; c + 16u <= width; c += 16u)
+                        {
+                            const __m512 sum = _mm512_add_ps(_mm512_loadu_ps(r0 + c), _mm512_loadu_ps(r1 + c));
+                            const __m512 cl = _mm512_max_ps(v_neg, _mm512_min_ps(v_pos, _mm512_mul_ps(sum, v_w)));
+                            const __m512i q = _mm512_cvt_roundps_epi32(
+                                _mm512_mul_ps(cl, v_scale),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                            const __m512i prev = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(acc + c));
+                            _mm512_storeu_si512(reinterpret_cast<__m512i *>(acc + c), _mm512_add_epi32(prev, q));
+                        }
+                    }
+                }
+                else
+                {
+                    for (; c + 16u <= width; c += 16u)
+                    {
+                        __m512 sum = _mm512_loadu_ps(participant_rows[0] + c);
+                        for (size_t p = 1u; p < population; ++p)
+                            sum = _mm512_add_ps(sum, _mm512_loadu_ps(participant_rows[p] + c));
+                        const __m512 x = _mm512_mul_ps(sum, v_w);
+                        const __m512 cl = _mm512_max_ps(v_neg, _mm512_min_ps(v_pos, x));
+                        const __m512i q = _mm512_cvt_roundps_epi32(
+                            _mm512_mul_ps(cl, v_scale),
+                            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                        if (first_route)
+                        {
+                            _mm512_storeu_si512(reinterpret_cast<__m512i *>(acc + c), q);
+                        }
+                        else
+                        {
+                            const __m512i prev =
+                                _mm512_loadu_si512(reinterpret_cast<const __m512i *>(acc + c));
+                            _mm512_storeu_si512(
+                                reinterpret_cast<__m512i *>(acc + c), _mm512_add_epi32(prev, q));
+                        }
+                    }
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if ((isa == ISALevel::AVX2 || isa == ISALevel::AVX512) && !check_finite)
+            {
+                const __m256 v_w = _mm256_set1_ps(weight);
+                const __m256 v_scale = _mm256_set1_ps(kCPUPrefillFixedPointScale);
+                const __m256 v_pos = _mm256_set1_ps(kCPUPrefillFixedPointClamp);
+                const __m256 v_neg = _mm256_set1_ps(-kCPUPrefillFixedPointClamp);
+                for (; c + 8u <= width; c += 8u)
+                {
+                    __m256 sum = _mm256_loadu_ps(participant_rows[0] + c);
+                    for (size_t p = 1u; p < population; ++p)
+                        sum = _mm256_add_ps(sum, _mm256_loadu_ps(participant_rows[p] + c));
+                    const __m256 x = _mm256_mul_ps(sum, v_w);
+                    const __m256 cl = _mm256_max_ps(v_neg, _mm256_min_ps(v_pos, x));
+                    const __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(cl, v_scale));
+                    if (first_route)
+                    {
+                        _mm256_storeu_si256(reinterpret_cast<__m256i *>(acc + c), q);
+                    }
+                    else
+                    {
+                        const __m256i prev =
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + c));
+                        _mm256_storeu_si256(
+                            reinterpret_cast<__m256i *>(acc + c), _mm256_add_epi32(prev, q));
+                    }
+                }
+            }
+#endif
+            (void)isa;
+            for (; c < width; ++c)
+            {
+                float sum = participant_rows[0][c];
+                for (size_t p = 1u; p < population; ++p)
+                    sum += participant_rows[p][c];
+                const float weighted = sum * weight;
+                if (check_finite && !std::isfinite(weighted))
+                    nonfinite_out = true;
+                const int32_t q = quantizePrefillFixed32Scalar(weighted);
+                acc[c] = first_route ? q : (acc[c] + q);
+            }
+        }
+
+        /**
+         * @brief Adaptively pack one accumulated int32 row into mapped ticket storage as
+         *        either signed int16 (when all elements fit in `[-32768, 32767]`) or lossless
+         *        int32. Supports both out-of-place (`acc != dst_slot`) and in-place compaction.
+         * @return True if stored as 32-bit int32 (wide), false if stored as 16-bit int16.
+         */
+        inline bool packFixed32RowAdaptive(
+            const int32_t *acc,
+            float *dst_slot,
+            size_t width,
+            ISALevel isa) noexcept
+        {
+            bool is_wide = false;
+            size_t c = 0u;
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512)
+            {
+                const __m512i v_lo = _mm512_set1_epi32(-32768);
+                const __m512i v_hi = _mm512_set1_epi32(32767);
+                __mmask16 wide_mask = 0;
+                for (; c + 16u <= width; c += 16u)
+                {
+                    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(acc + c));
+                    wide_mask |= _mm512_cmplt_epi32_mask(v, v_lo) | _mm512_cmpgt_epi32_mask(v, v_hi);
+                }
+                if (wide_mask != 0)
+                    is_wide = true;
+            }
+#endif
+#if defined(__AVX2__)
+            if (!is_wide && (isa == ISALevel::AVX2 || isa == ISALevel::AVX512))
+            {
+                const __m256i v_lo = _mm256_set1_epi32(-32768);
+                const __m256i v_hi = _mm256_set1_epi32(32767);
+                __m256i any_out = _mm256_setzero_si256();
+                for (; c + 8u <= width; c += 8u)
+                {
+                    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + c));
+                    const __m256i lt = _mm256_cmpgt_epi32(v_lo, v);
+                    const __m256i gt = _mm256_cmpgt_epi32(v, v_hi);
+                    any_out = _mm256_or_si256(any_out, _mm256_or_si256(lt, gt));
+                }
+                if (!_mm256_testz_si256(any_out, any_out))
+                    is_wide = true;
+            }
+#endif
+            for (; !is_wide && c < width; ++c)
+            {
+                if (acc[c] < -32768 || acc[c] > 32767)
+                    is_wide = true;
+            }
+
+            if (is_wide)
+            {
+                auto *dst_i32 = reinterpret_cast<int32_t *>(dst_slot);
+                if (dst_i32 != acc)
+                    std::memcpy(dst_i32, acc, width * sizeof(int32_t));
+                return true;
+            }
+
+            auto *dst_i16 = reinterpret_cast<int16_t *>(dst_slot);
+            c = 0u;
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512)
+            {
+                for (; c + 16u <= width; c += 16u)
+                {
+                    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(acc + c));
+                    const __m256i p = _mm512_cvtepi32_epi16(v);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_i16 + c), p);
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa == ISALevel::AVX2 || isa == ISALevel::AVX512)
+            {
+                for (; c + 16u <= width; c += 16u)
+                {
+                    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + c));
+                    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + c + 8u));
+                    const __m256i packed = _mm256_packs_epi32(lo, hi);
+                    const __m256i ordered = _mm256_permute4x64_epi64(packed, 0xD8);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_i16 + c), ordered);
+                }
+            }
+#endif
+            (void)isa;
+            for (; c < width; ++c)
+                dst_i16[c] = static_cast<int16_t>(acc[c]);
+            return false;
+        }
+    } // namespace
 
     bool publishMoEOverlayCanonicalRouteRows(MoEOverlayCanonicalRouteReturnTicketStorage& ticket,
         MoEOverlayCanonicalRouteReturnTicketStorage::Publication& publication,
@@ -1159,6 +1682,141 @@ namespace llaminar2
         for(size_t entry=0;entry<input.live_entry_count;++entry)
             if(!input.original_route_slots_host || input.original_route_slots_host[entry]<0 ||
                static_cast<size_t>(input.original_route_slots_host[entry])>=ticket.routeCapacity())return false;
+        if(ticket.prefillFixedPointEnabled() &&
+           input.key.histogram_source == ExpertHistogramSource::PrefillChunk)
+        {
+            if(!source_layout.compatibleWith(input.top_k) || input.d_model<=0 ||
+               input.top_k<=0 || input.live_row_count>input.row_capacity ||
+               input.live_entry_count>input.entry_capacity || (input.live_entry_count && !input.live_row_count))
+                return false;
+            const size_t count = input.live_entry_count;
+            if(count == 0u)
+                return publication.publishFixedPointPrefill(0u);
+            const auto maximum = std::numeric_limits<size_t>::max();
+            if(source.size()%width || source.size()>maximum/sizeof(float) ||
+               count>maximum/sizeof(int32_t) || !source.data() ||
+               !input.original_route_slots_host || !input.compact_route_slots_host || !input.route_weights_host)
+                return false;
+            const size_t ticket_payload_bytes = ticket.routeCapacity() * width * sizeof(float);
+            const auto overlaps = [](const void* a, size_t an, const void* b, size_t bn) {
+                if(!an || !bn) return false;
+                const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+                if(!a || !b || an > std::numeric_limits<uintptr_t>::max() - x ||
+                   bn > std::numeric_limits<uintptr_t>::max() - y) return true;
+                return x < y + bn && y < x + an;
+            };
+            if(overlaps(source.data(), source.size_bytes(), ticket.contributionRowsHost(), ticket_payload_bytes) ||
+               overlaps(input.original_route_slots_host, count*sizeof(int32_t), ticket.contributionRowsHost(), ticket_payload_bytes) ||
+               overlaps(input.compact_route_slots_host, count*sizeof(int32_t), ticket.contributionRowsHost(), ticket_payload_bytes) ||
+               overlaps(input.route_weights_host, count*sizeof(float), ticket.contributionRowsHost(), ticket_payload_bytes))
+                return false;
+            const size_t source_capacity = source.size() / width;
+            int32_t previous_original = -1, previous_compact = -1;
+            for(size_t entry = 0u; entry < count; ++entry)
+            {
+                const auto original_slot = input.original_route_slots_host[entry];
+                const auto compact_slot = input.compact_route_slots_host[entry];
+                if(original_slot <= previous_original || compact_slot <= previous_compact ||
+                   !std::isfinite(input.route_weights_host[entry]))
+                    return false;
+                const auto source_slot = source_layout.rowIndex(original_slot, compact_slot, input.top_k);
+                if(!source_slot || *source_slot >= source_capacity)
+                    return false;
+                previous_original = original_slot;
+                previous_compact = compact_slot;
+            }
+
+            const ISALevel isa = activeISALevel();
+            const bool check_finite = debugEnv().validation.fail_on_nan;
+            std::atomic<bool> any_nonfinite{false};
+            size_t next_entry = 0u;
+            size_t dest_row_base = 0u;
+            while(next_entry < count)
+            {
+                std::array<size_t, kCPUPrefillFixedStripeTokens + 1u> run_starts{};
+                size_t num_runs = 0u;
+                while(next_entry < count && num_runs < kCPUPrefillFixedStripeTokens)
+                {
+                    run_starts[num_runs++] = next_entry;
+                    const int32_t tok = input.original_route_slots_host[next_entry] / input.top_k;
+                    ++next_entry;
+                    while(next_entry < count &&
+                          input.original_route_slots_host[next_entry] / input.top_k == tok)
+                    {
+                        ++next_entry;
+                    }
+                }
+                run_starts[num_runs] = next_entry;
+
+                const auto process_run = [&](size_t r) {
+                    const size_t begin = run_starts[r];
+                    const size_t end = run_starts[r + 1u];
+                    const size_t dest_row = dest_row_base + r;
+                    float *const dst_slot = ticket.contributionRowsHost() + dest_row * width;
+                    bool local_nonfinite = false;
+                    bool is_wide = false;
+                    if(width <= kCPUPrefillFixedStackWidthMax)
+                    {
+                        alignas(64) std::array<int32_t, kCPUPrefillFixedStackWidthMax> acc_buf;
+                        for(size_t e = begin; e < end; ++e)
+                        {
+                            const size_t src_slot = *source_layout.rowIndex(
+                                input.original_route_slots_host[e],
+                                input.compact_route_slots_host[e], input.top_k);
+                            accumulateWeightedFixed32Row(
+                                acc_buf.data(), source.data() + src_slot * width,
+                                input.route_weights_host[e], width, e == begin,
+                                isa, check_finite, local_nonfinite);
+                        }
+                        is_wide = packFixed32RowAdaptive(acc_buf.data(), dst_slot, width, isa);
+                    }
+                    else
+                    {
+                        auto *const acc_in_place = reinterpret_cast<int32_t *>(dst_slot);
+                        for(size_t e = begin; e < end; ++e)
+                        {
+                            const size_t src_slot = *source_layout.rowIndex(
+                                input.original_route_slots_host[e],
+                                input.compact_route_slots_host[e], input.top_k);
+                            accumulateWeightedFixed32Row(
+                                acc_in_place, source.data() + src_slot * width,
+                                input.route_weights_host[e], width, e == begin,
+                                isa, check_finite, local_nonfinite);
+                        }
+                        is_wide = packFixed32RowAdaptive(acc_in_place, dst_slot, width, isa);
+                    }
+                    if(local_nonfinite)
+                        any_nonfinite.store(true, std::memory_order_relaxed);
+                    ticket.originalRouteSlotsHost()[begin] = input.original_route_slots_host[begin];
+                    ticket.compactRouteSlotsHost()[begin] =
+                        static_cast<int32_t>(dest_row) |
+                        (is_wide ? kMoEOverlayCanonicalTicketCompactWideFlag : 0);
+                    for(size_t e = begin + 1u; e < end; ++e)
+                    {
+                        ticket.originalRouteSlotsHost()[e] = input.original_route_slots_host[e];
+                        ticket.compactRouteSlotsHost()[e] = kMoEOverlayCanonicalTicketZeroSlot;
+                    }
+                };
+
+                constexpr size_t kParallelRuns = 8u;
+                if(!omp_in_parallel() && num_runs >= kParallelRuns)
+                {
+                    ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                    for(int64_t r = 0; r < static_cast<int64_t>(num_runs); ++r)
+                        process_run(static_cast<size_t>(r));
+                }
+                else
+                {
+                    for(size_t r = 0u; r < num_runs; ++r)
+                        process_run(r);
+                }
+                dest_row_base += num_runs;
+            }
+            if(any_nonfinite.load(std::memory_order_relaxed))
+                return false;
+            return publication.publishFixedPointPrefill(count);
+        }
         if(!preweightMoEOverlayCanonicalRouteRows(input,source,source_layout,
             {ticket.contributionRowsHost(),ticket.routeCapacity()*width},
             MoEOverlayCanonicalRouteSourceIndex::CompactRouteSlot))return false;
@@ -1235,10 +1893,250 @@ namespace llaminar2
             for(const auto &in:inputs)if(overlaps(outputs[i].first,outputs[i].second,in.first,in.second))return false;
             for(size_t j=0;j<i;++j)if(overlaps(outputs[i].first,outputs[i].second,outputs[j].first,outputs[j].second))return false;
         }
+        if(ticket.prefillFixedPointEnabled() &&
+           input.key.histogram_source == ExpertHistogramSource::PrefillChunk)
+        {
+            if(original.rows < 0 || original.original_expert_count <= 0 ||
+               original.source_ranges.size() < 2u ||
+               original.source_ranges.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+                return false;
+            const size_t rows = static_cast<size_t>(original.rows);
+            const size_t top_k = static_cast<size_t>(original.top_k);
+            if(rows > maximum / top_k || rows * top_k > maximum / width ||
+               rows * top_k * width > maximum / sizeof(float))
+                return false;
+            const size_t slots = rows * top_k;
+            const size_t rec_width = width + 1u;
+            const size_t population = original.source_ranges.size();
+            if(original.records.size() % rec_width != 0u ||
+               !validRootedFloatRecordRanges(original.source_ranges, original.records.size() / rec_width) ||
+               !original.route_indices.empty() || !original.route_weights.empty() ||
+               count > slots || slots > maximum / population ||
+               original.participant_route_maps.size() < slots * population ||
+               original.required_route_weights.size() < slots ||
+               original.combined_route_rows.size() < slots * width ||
+               original.selected_expert_ids.empty())
+                return false;
+            int last_expert = -1;
+            for(const int expert : original.selected_expert_ids)
+            {
+                if(expert <= last_expert || expert >= original.original_expert_count)
+                    return false;
+                last_expert = expert;
+            }
+            // Validate scratch/input aliasing before writing participant_route_maps.
+            const std::array<std::pair<const void*, size_t>, 6> shard_inputs{{
+                {original.records.data(), original.records.size_bytes()},
+                {original.source_ranges.data(), original.source_ranges.size_bytes()},
+                {original.selected_expert_ids.data(), original.selected_expert_ids.size_bytes()},
+                {sparse.original_slots.data(), sparse.original_slots.size_bytes()},
+                {sparse.expert_ids.data(), sparse.expert_ids.size_bytes()},
+                {sparse.weights.data(), sparse.weights.size_bytes()}}};
+            const std::array<std::pair<const void*, size_t>, 2> shard_scratch{{
+                {original.participant_route_maps.data(), slots * population * sizeof(int32_t)},
+                {original.required_route_weights.data(), slots * sizeof(float)}}};
+            for(size_t i = 0u; i < shard_scratch.size(); ++i)
+            {
+                if(shard_scratch[i].second && !shard_scratch[i].first)
+                    return false;
+                for(const auto &in : shard_inputs)
+                    if(overlaps(shard_scratch[i].first, shard_scratch[i].second, in.first, in.second))
+                        return false;
+                for(size_t j = 0u; j < i; ++j)
+                    if(overlaps(shard_scratch[i].first, shard_scratch[i].second,
+                                shard_scratch[j].first, shard_scratch[j].second))
+                        return false;
+            }
+            constexpr int kFastExpertMaskCap = 1024;
+            std::array<uint8_t, kFastExpertMaskCap> selected_mask{};
+            const bool use_fast_mask = (original.original_expert_count <= kFastExpertMaskCap);
+            if(use_fast_mask)
+            {
+                for(const int expert : original.selected_expert_ids)
+                    selected_mask[static_cast<size_t>(expert)] = 1u;
+            }
+            for(size_t entry = 0u; entry < count; ++entry)
+            {
+                const auto slot = sparse.original_slots[entry];
+                const auto expert = sparse.expert_ids[entry];
+                const bool in_selected = use_fast_mask
+                    ? (expert >= 0 && expert < original.original_expert_count &&
+                       selected_mask[static_cast<size_t>(expert)] != 0u)
+                    : std::binary_search(original.selected_expert_ids.begin(),
+                                         original.selected_expert_ids.end(), expert);
+                if(static_cast<size_t>(slot) >= slots || expert < 0 ||
+                   expert >= original.original_expert_count ||
+                   !std::isfinite(sparse.weights[entry]) || sparse.weights[entry] == 0.0f ||
+                   !in_selected)
+                    return false;
+            }
+            std::fill_n(original.participant_route_maps.data(), slots * population, int32_t{-1});
+            std::fill_n(original.required_route_weights.data(), slots, 0.0f);
+            for(const auto slot : sparse.original_slots)
+                original.required_route_weights[static_cast<size_t>(slot)] = 1.0f;
+            for(size_t p = 0u; p < population; ++p)
+            {
+                const auto range = original.source_ranges[p];
+                if(range.record_count > slots ||
+                   range.record_count > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+                    return false;
+                auto map = original.participant_route_maps.subspan(p * slots, slots);
+                const auto recs = original.records.subspan(
+                    range.first_record * rec_width, range.record_count * rec_width);
+                for(size_t rec = 0u; rec < range.record_count; ++rec)
+                {
+                    if(rec + 8u < range.record_count)
+                        __builtin_prefetch(recs.data() + (rec + 8u) * rec_width + original.columns, 0, 0);
+                    const auto slot = canonical_moe_route_record::readFlatRouteSlot(
+                        recs.data() + rec * rec_width, original.columns);
+                    if(slot >= slots || original.required_route_weights[slot] == 0.0f || map[slot] != -1)
+                        return false;
+                    map[slot] = static_cast<int32_t>(rec);
+                }
+                for(size_t slot = 0u; slot < slots; ++slot)
+                    if((map[slot] >= 0) != (original.required_route_weights[slot] != 0.0f))
+                        return false;
+            }
+            if(count == 0u)
+                return publication.publishFixedPointPrefill(0u);
+
+            const ISALevel isa = activeISALevel();
+            const bool check_finite = debugEnv().validation.fail_on_nan;
+            std::atomic<bool> any_nonfinite{false};
+            size_t next_entry = 0u;
+            size_t dest_row_base = 0u;
+            while(next_entry < count)
+            {
+                std::array<size_t, kCPUPrefillFixedStripeTokens + 1u> run_starts{};
+                size_t num_runs = 0u;
+                while(next_entry < count && num_runs < kCPUPrefillFixedStripeTokens)
+                {
+                    run_starts[num_runs++] = next_entry;
+                    const int32_t tok = input.original_route_slots_host[next_entry] / input.top_k;
+                    ++next_entry;
+                    while(next_entry < count &&
+                          input.original_route_slots_host[next_entry] / input.top_k == tok)
+                    {
+                        ++next_entry;
+                    }
+                }
+                run_starts[num_runs] = next_entry;
+
+                const auto process_run = [&](size_t r) {
+                    const size_t begin = run_starts[r];
+                    const size_t end = run_starts[r + 1u];
+                    const size_t dest_row = dest_row_base + r;
+                    float *const dst_slot = ticket.contributionRowsHost() + dest_row * width;
+                    bool local_nonfinite = false;
+                    bool is_wide = false;
+                    constexpr size_t kInlinePopulation = 32u;
+                    std::array<const float *, kInlinePopulation> inline_rows{};
+                    auto accumulate_entry = [&](int32_t *acc_ptr, size_t e, bool first_route) {
+                        const size_t slot = static_cast<size_t>(sparse.original_slots[e]);
+                        const float weight = sparse.weights[e];
+                        if(population <= kInlinePopulation)
+                        {
+                            for(size_t p = 0u; p < population; ++p)
+                            {
+                                const auto rec_idx = static_cast<size_t>(
+                                    original.participant_route_maps[p * slots + slot]);
+                                inline_rows[p] = original.records.data() +
+                                    (original.source_ranges[p].first_record + rec_idx) * rec_width;
+                            }
+                            if(e + 1u < end)
+                            {
+                                const size_t next_slot = static_cast<size_t>(sparse.original_slots[e + 1u]);
+                                for(size_t p = 0u; p < population; ++p)
+                                {
+                                    const auto nrec = static_cast<size_t>(
+                                        original.participant_route_maps[p * slots + next_slot]);
+                                    __builtin_prefetch(
+                                        original.records.data() +
+                                            (original.source_ranges[p].first_record + nrec) * rec_width,
+                                        0, 3);
+                                }
+                            }
+                            accumulateShardCombinedFixed32Row(
+                                acc_ptr, inline_rows.data(), population, weight, width,
+                                first_route, isa, check_finite, local_nonfinite);
+                        }
+                        else
+                        {
+                            // Arbitrary participant count beyond inline stack array: zero heap alloc.
+                            for(size_t col = 0u; col < width; ++col)
+                            {
+                                float sum = 0.0f;
+                                for(size_t p = 0u; p < population; ++p)
+                                {
+                                    const auto rec_idx = static_cast<size_t>(
+                                        original.participant_route_maps[p * slots + slot]);
+                                    const float *row_p = original.records.data() +
+                                        (original.source_ranges[p].first_record + rec_idx) * rec_width;
+                                    sum = (p == 0u) ? row_p[col] : (sum + row_p[col]);
+                                }
+                                const float weighted = sum * weight;
+                                if(check_finite && !std::isfinite(weighted))
+                                    local_nonfinite = true;
+                                const int32_t q = quantizePrefillFixed32Scalar(weighted);
+                                acc_ptr[col] = first_route ? q : (acc_ptr[col] + q);
+                            }
+                        }
+                    };
+                    if(width <= kCPUPrefillFixedStackWidthMax)
+                    {
+                        alignas(64) std::array<int32_t, kCPUPrefillFixedStackWidthMax> acc_buf;
+                        for(size_t e = begin; e < end; ++e)
+                            accumulate_entry(acc_buf.data(), e, e == begin);
+                        is_wide = packFixed32RowAdaptive(acc_buf.data(), dst_slot, width, isa);
+                    }
+                    else
+                    {
+                        auto *const acc_in_place = reinterpret_cast<int32_t *>(dst_slot);
+                        for(size_t e = begin; e < end; ++e)
+                            accumulate_entry(acc_in_place, e, e == begin);
+                        is_wide = packFixed32RowAdaptive(acc_in_place, dst_slot, width, isa);
+                    }
+                    if(local_nonfinite)
+                        any_nonfinite.store(true, std::memory_order_relaxed);
+                    ticket.originalRouteSlotsHost()[begin] = input.original_route_slots_host[begin];
+                    ticket.compactRouteSlotsHost()[begin] =
+                        static_cast<int32_t>(dest_row) |
+                        (is_wide ? kMoEOverlayCanonicalTicketCompactWideFlag : 0);
+                    for(size_t e = begin + 1u; e < end; ++e)
+                    {
+                        ticket.originalRouteSlotsHost()[e] = input.original_route_slots_host[e];
+                        ticket.compactRouteSlotsHost()[e] = kMoEOverlayCanonicalTicketZeroSlot;
+                    }
+                };
+
+                constexpr size_t kParallelRuns = 8u;
+                if(!omp_in_parallel() && num_runs >= kParallelRuns)
+                {
+                    ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                    for(int64_t r = 0; r < static_cast<int64_t>(num_runs); ++r)
+                        process_run(static_cast<size_t>(r));
+                }
+                else
+                {
+                    for(size_t r = 0u; r < num_runs; ++r)
+                        process_run(r);
+                }
+                dest_row_base += num_runs;
+            }
+            if(any_nonfinite.load(std::memory_order_relaxed))
+                return false;
+            return publication.publishFixedPointPrefill(count);
+        }
         auto args=original;
+        const size_t payload_bytes = count * width * sizeof(float);
         args.preweighted_output=cpu::moe::CanonicalRoutePreweightedOutput{
             {ticket.contributionRowsHost(),ticket.routeCapacity()*width},sparse.original_slots,
-            {input.compact_route_slots_host,count},sparse.weights};
+            {input.compact_route_slots_host,count},sparse.weights,
+            payload_bytes >= (2u * 1024u * 1024u)
+                ? cpu::moe::PreweightedStoreLocality::CrossSocketStreaming
+                : cpu::moe::PreweightedStoreLocality::SameSocketDDIO,
+            /*skip_combined_store=*/true};
         if(!cpu::moe::combineCanonicalShardRouteRecords(args))return false;
         // Retain the existing diagnostic: NaN validation is outside normal
         // serving and must still reject before releasing an invalid ticket.
@@ -1250,6 +2148,195 @@ namespace llaminar2
             ticket.compactRouteSlotsHost()[entry]=input.compact_route_slots_host[entry];
         }
         return publication.publish(count);
+    }
+
+    bool combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+        MoEOverlayCanonicalRouteReturnTicketStorage& ticket,
+        MoEOverlayCanonicalRouteReturnTicketStorage::Publication& publication,
+        const MoEOverlaySparseRows& input,
+        std::span<const float> gathered_records,
+        std::span<const RootedFloatRecordRange> source_ranges,
+        std::span<const size_t> run_starts) noexcept
+    {
+        if (!publication.authorizes(ticket, input.residency_epoch) ||
+            !ticket.prefillFixedPointEnabled() ||
+            input.key.histogram_source != ExpertHistogramSource::PrefillChunk ||
+            input.key.layer_idx != ticket.layerIndex() ||
+            input.d_model != ticket.dModel() ||
+            input.d_model <= 0 || input.top_k <= 0 ||
+            input.live_row_count > input.row_capacity ||
+            input.live_entry_count > input.entry_capacity ||
+            input.live_entry_count > ticket.routeCapacity() ||
+            !ticket.originalRouteSlotsHost() ||
+            !ticket.compactRouteSlotsHost() ||
+            !ticket.contributionRowsHost() ||
+            source_ranges.size() < 2u ||
+            run_starts.size() < 2u)
+        {
+            return false;
+        }
+        const size_t count = input.live_entry_count;
+        const size_t num_runs = run_starts.size() - 1u;
+        const size_t width = static_cast<size_t>(input.d_model);
+        const size_t rec_width = width + 1u;
+        const size_t population = source_ranges.size();
+        if (count == 0u || run_starts.front() != 0u || run_starts.back() != count ||
+            num_runs > ticket.routeCapacity() ||
+            !input.original_route_slots_host ||
+            gathered_records.size() % rec_width != 0u)
+        {
+            return false;
+        }
+        const size_t total_records = gathered_records.size() / rec_width;
+        if (!validRootedFloatRecordRanges(source_ranges, total_records))
+            return false;
+        for (size_t p = 0u; p < population; ++p)
+        {
+            if (source_ranges[p].record_count != num_runs)
+                return false;
+        }
+
+        const ISALevel isa = activeISALevel();
+        const bool check_finite = debugEnv().validation.fail_on_nan;
+        std::atomic<bool> any_error{false};
+
+        const auto process_run = [&](size_t r) {
+            const size_t begin = run_starts[r];
+            const size_t end = run_starts[r + 1u];
+            if (begin >= end || end > count)
+            {
+                any_error.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const int32_t expected_slot = input.original_route_slots_host[begin];
+            constexpr size_t kInlinePop = 32u;
+            std::array<const float *, kInlinePop> inline_rows{};
+            for (size_t p = 0u; p < population; ++p)
+            {
+                const float *rec = gathered_records.data() +
+                    (source_ranges[p].first_record + r) * rec_width;
+                const uint32_t got_slot = canonical_moe_route_record::readFlatRouteSlot(rec, input.d_model);
+                if (expected_slot < 0 || got_slot != static_cast<uint32_t>(expected_slot))
+                {
+                    any_error.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (p < kInlinePop)
+                    inline_rows[p] = rec;
+            }
+
+            float *const dst_slot = ticket.contributionRowsHost() + r * width;
+            bool local_nonfinite = false;
+            bool is_wide = false;
+
+            auto sum_and_quantize = [&](int32_t *acc_ptr) {
+                size_t c = 0u;
+                if (population <= kInlinePop)
+                {
+#if defined(__AVX512F__)
+                    if (isa == ISALevel::AVX512 && !check_finite)
+                    {
+                        const __m512 v_scale = _mm512_set1_ps(kCPUPrefillFixedPointScale);
+                        const __m512 v_pos = _mm512_set1_ps(kCPUPrefillFixedPointClamp);
+                        const __m512 v_neg = _mm512_set1_ps(-kCPUPrefillFixedPointClamp);
+                        for (; c + 16u <= width; c += 16u)
+                        {
+                            __m512 sum = _mm512_loadu_ps(inline_rows[0] + c);
+                            for (size_t p = 1u; p < population; ++p)
+                                sum = _mm512_add_ps(sum, _mm512_loadu_ps(inline_rows[p] + c));
+                            const __m512 cl = _mm512_max_ps(v_neg, _mm512_min_ps(v_pos, sum));
+                            const __m512i q = _mm512_cvtps_epi32(_mm512_mul_ps(cl, v_scale));
+                            _mm512_storeu_si512(reinterpret_cast<__m512i *>(acc_ptr + c), q);
+                        }
+                    }
+#endif
+#if defined(__AVX2__)
+                    if ((isa == ISALevel::AVX2 || isa == ISALevel::AVX512) && !check_finite)
+                    {
+                        const __m256 v_scale = _mm256_set1_ps(kCPUPrefillFixedPointScale);
+                        const __m256 v_pos = _mm256_set1_ps(kCPUPrefillFixedPointClamp);
+                        const __m256 v_neg = _mm256_set1_ps(-kCPUPrefillFixedPointClamp);
+                        for (; c + 8u <= width; c += 8u)
+                        {
+                            __m256 sum = _mm256_loadu_ps(inline_rows[0] + c);
+                            for (size_t p = 1u; p < population; ++p)
+                                sum = _mm256_add_ps(sum, _mm256_loadu_ps(inline_rows[p] + c));
+                            const __m256 cl = _mm256_max_ps(v_neg, _mm256_min_ps(v_pos, sum));
+                            const __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(cl, v_scale));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(acc_ptr + c), q);
+                        }
+                    }
+#endif
+                    for (; c < width; ++c)
+                    {
+                        float sum = inline_rows[0][c];
+                        for (size_t p = 1u; p < population; ++p)
+                            sum += inline_rows[p][c];
+                        if (check_finite && !std::isfinite(sum))
+                            local_nonfinite = true;
+                        acc_ptr[c] = quantizePrefillFixed32Scalar(sum);
+                    }
+                }
+                else
+                {
+                    for (; c < width; ++c)
+                    {
+                        float sum = 0.0f;
+                        for (size_t p = 0u; p < population; ++p)
+                        {
+                            const float *row_p = gathered_records.data() +
+                                (source_ranges[p].first_record + r) * rec_width;
+                            sum = (p == 0u) ? row_p[c] : (sum + row_p[c]);
+                        }
+                        if (check_finite && !std::isfinite(sum))
+                            local_nonfinite = true;
+                        acc_ptr[c] = quantizePrefillFixed32Scalar(sum);
+                    }
+                }
+            };
+
+            if (width <= kCPUPrefillFixedStackWidthMax)
+            {
+                alignas(64) std::array<int32_t, kCPUPrefillFixedStackWidthMax> acc_buf;
+                sum_and_quantize(acc_buf.data());
+                is_wide = packFixed32RowAdaptive(acc_buf.data(), dst_slot, width, isa);
+            }
+            else
+            {
+                auto *const acc_in_place = reinterpret_cast<int32_t *>(dst_slot);
+                sum_and_quantize(acc_in_place);
+                is_wide = packFixed32RowAdaptive(acc_in_place, dst_slot, width, isa);
+            }
+            if (local_nonfinite)
+                any_error.store(true, std::memory_order_relaxed);
+            ticket.originalRouteSlotsHost()[begin] = expected_slot;
+            ticket.compactRouteSlotsHost()[begin] =
+                static_cast<int32_t>(r) |
+                (is_wide ? kMoEOverlayCanonicalTicketCompactWideFlag : 0);
+            for (size_t e = begin + 1u; e < end; ++e)
+            {
+                ticket.originalRouteSlotsHost()[e] = input.original_route_slots_host[e];
+                ticket.compactRouteSlotsHost()[e] = kMoEOverlayCanonicalTicketZeroSlot;
+            }
+        };
+
+        constexpr size_t kParallelRuns = 8u;
+        if (!omp_in_parallel() && num_runs >= kParallelRuns)
+        {
+            ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+            for (int64_t r = 0; r < static_cast<int64_t>(num_runs); ++r)
+                process_run(static_cast<size_t>(r));
+        }
+        else
+        {
+            for (size_t r = 0u; r < num_runs; ++r)
+                process_run(r);
+        }
+
+        if (any_error.load(std::memory_order_relaxed))
+            return false;
+        return publication.publishFixedPointPrefill(count);
     }
 
     bool MoEOverlayCanonicalRouteReturnTicketStorage::payloadReadyFor(
@@ -1282,9 +2369,9 @@ namespace llaminar2
          */
         return published != 0u && published >= consumed &&
                published - consumed <= 1u &&
-               control_host_->publication_status ==
-                   static_cast<std::int32_t>(
-                       MoEOverlayCanonicalRouteTicketStatus::Success) &&
+               moeOverlayCanonicalRouteTicketStatusSucceeded(
+                   static_cast<MoEOverlayCanonicalRouteTicketStatus>(
+                       control_host_->publication_status)) &&
                control_host_->residency_epoch == residency_epoch &&
                (metadataOnly() ? control_host_->live_entry_count == 0u :
                     control_host_->live_entry_count <= route_capacity_);
@@ -2765,13 +3852,65 @@ namespace llaminar2
                 outbound.compact_route_slots_host,
                 outbound.live_entry_count * sizeof(std::int32_t));
         }
-        if (inbound->hidden_rows_fp32 != outbound.hidden_rows_fp32)
+        inbound->hidden_rows_exact_q8 = outbound.hidden_rows_exact_q8;
+        if (inbound->hidden_rows_fp32 != outbound.hidden_rows_fp32 &&
+            outbound.live_row_count > 0u)
         {
-            std::memmove(
-                inbound->hidden_rows_fp32,
-                outbound.hidden_rows_fp32,
-                outbound.live_row_count *
-                    static_cast<size_t>(outbound.d_model) * sizeof(float));
+            const bool exact_q8 =
+                outbound.hidden_rows_exact_q8 && (outbound.d_model % 32) == 0;
+            const size_t row_bytes = exact_q8
+                ? (static_cast<size_t>(outbound.d_model) +
+                   (static_cast<size_t>(outbound.d_model) >> 5u) * sizeof(float))
+                : static_cast<size_t>(outbound.d_model) * sizeof(float);
+            const size_t row_stride_bytes =
+                static_cast<size_t>(outbound.d_model) * sizeof(float);
+            const size_t total_span_bytes = outbound.live_row_count * row_stride_bytes;
+            const auto src_begin = reinterpret_cast<std::uintptr_t>(outbound.hidden_rows_fp32);
+            const auto dst_begin = reinterpret_cast<std::uintptr_t>(inbound->hidden_rows_fp32);
+            const bool disjoint =
+                (src_begin + total_span_bytes <= dst_begin) ||
+                (dst_begin + total_span_bytes <= src_begin);
+            if (disjoint && (exact_q8 || total_span_bytes >= 64u * 1024u))
+            {
+                forEachMoEOverlayHostRow(
+                    outbound.live_row_count, row_bytes, [&](size_t row) {
+                        std::memcpy(
+                            inbound->hidden_rows_fp32 + row * static_cast<size_t>(outbound.d_model),
+                            outbound.hidden_rows_fp32 + row * static_cast<size_t>(outbound.d_model),
+                            row_bytes);
+                    });
+            }
+            else if (exact_q8)
+            {
+                if (dst_begin < src_begin)
+                {
+                    for (size_t row = 0; row < outbound.live_row_count; ++row)
+                    {
+                        std::memmove(
+                            inbound->hidden_rows_fp32 + row * static_cast<size_t>(outbound.d_model),
+                            outbound.hidden_rows_fp32 + row * static_cast<size_t>(outbound.d_model),
+                            row_bytes);
+                    }
+                }
+                else
+                {
+                    for (size_t row = outbound.live_row_count; row > 0u; --row)
+                    {
+                        const size_t r = row - 1u;
+                        std::memmove(
+                            inbound->hidden_rows_fp32 + r * static_cast<size_t>(outbound.d_model),
+                            outbound.hidden_rows_fp32 + r * static_cast<size_t>(outbound.d_model),
+                            row_bytes);
+                    }
+                }
+            }
+            else
+            {
+                std::memmove(
+                    inbound->hidden_rows_fp32,
+                    outbound.hidden_rows_fp32,
+                    total_span_bytes);
+            }
         }
         if (!validateSparseRows(*inbound, &validation_error))
         {

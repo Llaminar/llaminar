@@ -380,8 +380,6 @@ namespace llaminar2
                        ? params_.seq_idx + row
                        : params_.request_kv_slots_host[static_cast<size_t>(row)];
         }
-        std::unique_ptr<FP16Tensor> fp16_k_scratch_;
-        std::unique_ptr<FP16Tensor> fp16_v_scratch_;
         std::unique_ptr<Q8_1Tensor> q8_k_scratch_;
         std::unique_ptr<Q8_1Tensor> q8_v_scratch_;
         std::shared_ptr<TQ4Tensor> tq4_k_scratch_;

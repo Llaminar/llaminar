@@ -46,7 +46,7 @@ struct Qwen4ExpBufferDimensions
 };
 
 /** @brief The graph placement that actually consumes a declaration. */
-enum class Qwen4ExpBufferPlacement { EveryParticipant, PLE, PLEHostStorage, PLEGPUHostStorage, PLEFixedHeadStorage, FixedHeadPipelineWire, Sparse, SparseGPU, SparseMTP, PLEMTP };
+enum class Qwen4ExpBufferPlacement { EveryParticipant, PLE, PLEHostStorage, PLEGPUHostStorage, PLEFixedHeadStorage, FixedHeadPipelineWire, Sparse, SparseGPU, SparseQ8, SparseMTP, PLEMTP };
 
 /** @brief One registered buffer and its immutable schema allocation contract. */
 struct Qwen4ExpBufferDeclaration

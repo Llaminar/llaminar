@@ -12,6 +12,10 @@
 #include "planning/ModelMemoryProfile.h"
 #include "kernels/common/SparseQueryExecutionProgram.h"
 #include "../models/qwen4exp/Qwen4ExpConfig.h"
+#include "../models/deepseek4/DeepSeekV4Config.h"
+#include "../models/ModelCapabilities.h"
+#include "../models/nemochonk/NemoChonkConfig.h"
+#include "../models/nemochonk/NemoChonkSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpPublishedGeometry.h"
 #include <array>
@@ -19,6 +23,8 @@
 
 #include "loaders/ModelLoader.h"
 #include "loaders/ModelContext.h"
+#include "loaders/PredictorQ4_0Repack.h"
+#include "loaders/PreparedWeightRepresentationContract.h"
 #include "execution/mtp/MTPLearnedBlockCount.h"
 #include <regex>
 #include <numeric>
@@ -41,11 +47,12 @@ namespace llaminar2
 
     int ModelMemoryProfile::mainLayerCount() const
     {
-        if (n_layers < 0 || mtp_layer_count < 0 || (!flash_next && mtp_layer_count > n_layers))
+        const bool separate_mtp_blocks = flash_next.has_value() || architecture == "nemochonk";
+        if (n_layers < 0 || mtp_layer_count < 0 || (!separate_mtp_blocks && mtp_layer_count > n_layers))
             throw std::invalid_argument("Model layer counts are inconsistent");
-        // Flash Next publishes main block_count separately from nextn; ordinary
-        // Qwen exports include trailing predictors in their block_count.
-        return flash_next ? n_layers : n_layers - mtp_layer_count;
+        // Flash Next and NemoChonk publish main block_count separately from nextn;
+        // ordinary Qwen exports include trailing predictors in their block_count.
+        return separate_mtp_blocks ? n_layers : n_layers - mtp_layer_count;
     }
 
     int ModelMemoryProfile::totalLayerCount() const
@@ -65,6 +72,16 @@ namespace llaminar2
         constexpr uint32_t kProfileWireVersion = 7U;
 
         /** Exact stable order of fixed-width Flash Next geometry scalars. */
+        /** @brief Wire order of the DeepSeek-V4 activation geometry. */
+        constexpr std::array<uint32_t DeepSeekV4MemoryGeometry::*, 18> kDeepSeekV4Fields{
+            &DeepSeekV4MemoryGeometry::layers, &DeepSeekV4MemoryGeometry::hidden, &DeepSeekV4MemoryGeometry::hc,
+            &DeepSeekV4MemoryGeometry::heads, &DeepSeekV4MemoryGeometry::head_dim, &DeepSeekV4MemoryGeometry::q_rank,
+            &DeepSeekV4MemoryGeometry::o_groups, &DeepSeekV4MemoryGeometry::o_rank, &DeepSeekV4MemoryGeometry::window,
+            &DeepSeekV4MemoryGeometry::index_heads, &DeepSeekV4MemoryGeometry::index_head_dim,
+            &DeepSeekV4MemoryGeometry::index_topk, &DeepSeekV4MemoryGeometry::experts,
+            &DeepSeekV4MemoryGeometry::experts_used, &DeepSeekV4MemoryGeometry::csa_layers,
+            &DeepSeekV4MemoryGeometry::hca_layers, &DeepSeekV4MemoryGeometry::rope_dim,
+            &DeepSeekV4MemoryGeometry::image_bank_rows};
         constexpr std::array<uint32_t Qwen4ExpMemoryGeometry::*, 18> kFlashNextFields{
             &Qwen4ExpMemoryGeometry::residual_width,
             &Qwen4ExpMemoryGeometry::terminal_head_width,
@@ -231,8 +248,12 @@ namespace llaminar2
                 return "IQ1_M";
             case GGUFTensorType::MXFP4:
                 return "MXFP4";
+            case GGUFTensorType::Q2_0:
+                return "Q2_0";
             case GGUFTensorType::BF16:
                 return "BF16";
+            case GGUFTensorType::I32:
+                return "I32";
             default:
                 return "UNKNOWN";
             }
@@ -449,8 +470,34 @@ namespace llaminar2
                     Qwen4ExpPredictorAttention::Sparse, Qwen4ExpPredictorHiddenNorm::PerBranch,
                     Qwen4ExpPredictorSource::Inline};
         }
+        else if (model.architecture == "nemochonk")
+        {
+            const NemoChonkConfig config(model);
+            profile.n_layers = static_cast<int>(config.mainLayers());
+            profile.d_model = static_cast<int>(config.activations().compute);
+            profile.d_ff = static_cast<int>(config.moe().dense_intermediate);
+            profile.n_heads = static_cast<int>(config.mqa().query_heads);
+            profile.n_kv_heads = static_cast<int>(config.mqa().kv_heads);
+            profile.head_dim = static_cast<int>(config.mqa().head_dim);
+            profile.rope_dimension_count = 0;
+            profile.vocab_size = static_cast<int>(config.vocabularySize());
+            profile.max_seq_len = static_cast<int>(config.contextLength());
+            profile.expert_count = static_cast<int>(config.moe().expert_count);
+            profile.expert_used_count = static_cast<int>(config.moe().top_k);
+            profile.expert_feed_forward_length = static_cast<int>(config.moe().expert_intermediate);
+            profile.expert_shared_feed_forward_length = static_cast<int>(config.moe().expert_intermediate);
+            profile.mtp_layer_count = static_cast<int>(config.predictorLayers());
+            profile.full_attention_interval = 5;
+            profile.gdn_conv_kernel_size = static_cast<int>(config.gdp().conv_kernel);
+            profile.gdn_state_size = static_cast<int>(config.gdp().key_head_dim);
+            profile.gdn_inner_size = static_cast<int>(config.gdp().inner_size);
+            profile.gdn_group_count = static_cast<int>(config.gdp().num_heads);
+            profile.gdn_time_step_rank = static_cast<int>(config.gdp().num_heads);
+        }
         else
         {
+            if (modelCapabilitiesOf(model.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV4)
+                profile.deepseek_v4 = DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(model));
             profile.n_layers = static_cast<int>(model.block_count);
             profile.d_model = static_cast<int>(model.embedding_length);
             profile.n_heads = static_cast<int>(model.head_count);
@@ -510,6 +557,14 @@ namespace llaminar2
             profile.d_ff = static_cast<int>(ggufFeedForwardLength(model));
             if (profile.d_ff == 0)
                 profile.d_ff = profile.d_model * 4;
+            if (profile.deepseek_v4)
+            {
+                // Every DeepSeek-V4 FFN is MoE: the routed/shared expert width is the
+                // only dense projection width (the router tensor is not an FFN shape).
+                const auto &ff = model.metadata.at("deepseek4.expert_feed_forward_length");
+                profile.d_ff = static_cast<int>(ff.asUInt64Checked());
+                profile.expert_shared_feed_forward_length = profile.d_ff;
+            }
 
         }
 
@@ -523,10 +578,25 @@ namespace llaminar2
     }
 
     ModelMemoryProfile ModelMemoryProfile::fromGGUF(const GGUFModel &main, const GGUFModel &predictor,
-        SharedPredictorMaterialization materialization)
+        SharedPredictorMaterialization materialization, bool predictor_repack_q4_0)
     {
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
+        if (main.architecture == "nemochonk")
+        {
+            const NemoChonkSidecarManifest manifest(main, predictor);
+            auto profile = fromGGUF(main);
+            profile.mtp_layer_count = 1;
+            if (materialization == SharedPredictorMaterialization::Active)
+            {
+                for (const auto &source : manifest.sources())
+                {
+                    if (source.source == NemoChonkTensorSource::Predictor)
+                        appendNativeTensor(profile, source.tensor);
+                }
+            }
+            return profile;
+        }
         const Qwen4ExpSidecarManifest manifest(main, predictor);
         auto profile = fromGGUF(main);
         profile.mtp_layer_count = 1;
@@ -536,7 +606,22 @@ namespace llaminar2
         if (materialization == SharedPredictorMaterialization::Active)
             for (const auto &source : manifest.sources())
                 if (source.source == Qwen4ExpTensorSource::Predictor && source.consumed)
-                    appendNativeTensor(profile, source.tensor);
+                {
+                    if (PreparedWeightRepresentationContract::isPredictorQ4_0RepackCandidate(
+                            source.tensor.name, ggufToTensorType(source.tensor.type), source.consumed, predictor_repack_q4_0))
+                    {
+                        GGUFTensorInfo repacked = source.tensor;
+                        uint64_t elements = 1;
+                        for (const auto dim : repacked.dimensions) elements *= dim;
+                        repacked.type = GGUFTensorType::Q4_0;
+                        repacked.size_bytes = predictorQ4_0ByteSize(static_cast<std::size_t>(elements));
+                        appendNativeTensor(profile, repacked);
+                    }
+                    else
+                    {
+                        appendNativeTensor(profile, source.tensor);
+                    }
+                }
         validateFlashNextGeometry(profile);
         return profile;
     }
@@ -552,13 +637,18 @@ namespace llaminar2
 
     ModelMemoryProfile ModelMemoryProfile::fromLoader(const ModelLoader &loader)
     {
+        // A dormant DSpark pair contributes no predictor bytes or execution
+        // geometry. Never price an active pair as ordinary target-only work.
+        if (loader.dsparkManifest() && loader.predictorMaterialization() == SharedPredictorMaterialization::Active)
+            throw std::invalid_argument("DeepSeek V4: active DSpark requires paired memory planning; speculative decoding is unimplemented");
         if (const auto *predictor = loader.ggufPredictorDirectory())
         {
-            if (!loader.predictorManifest())
+            if (!loader.predictorManifest() && !loader.nemoChonkPredictorManifest())
                 throw std::invalid_argument("External predictor requires its authenticated source manifest");
-            return fromGGUF(loader.getModel(), *predictor, loader.predictorMaterialization());
+            return fromGGUF(loader.getModel(), *predictor, loader.predictorMaterialization(),
+                            loader.predictorRepackQ4_0());
         }
-        if (loader.predictorManifest())
+        if (loader.predictorManifest() || loader.nemoChonkPredictorManifest())
             throw std::invalid_argument("Predictor manifest has no original directory");
         return fromGGUF(loader.getModel());
     }
@@ -749,6 +839,10 @@ namespace llaminar2
             for (const auto layer : g.sparse_decoder_layers) writeVal<uint32_t>(buf, layer);
         }
 
+        writeVal<uint8_t>(buf, deepseek_v4.has_value() ? 1u : 0u);
+        if (deepseek_v4)
+            for (const auto field : kDeepSeekV4Fields) writeVal<uint32_t>(buf, (*deepseek_v4).*field);
+
         writeVal<uint8_t>(buf, flash_next_predictor.has_value() ? 1u : 0u);
         if (flash_next_predictor)
         {
@@ -842,6 +936,14 @@ namespace llaminar2
             g.sparse_decoder_layers.reserve(layers);
             for (uint32_t i = 0; i < layers; ++i)
                 g.sparse_decoder_layers.push_back(readVal<uint32_t>(ptr, end));
+        }
+        const auto has_deepseek_v4 = readVal<uint8_t>(ptr, end);
+        if (has_deepseek_v4 > 1u)
+            throw std::runtime_error("ModelMemoryProfile deserialization: invalid deepseek4 presence tag");
+        if (has_deepseek_v4)
+        {
+            auto &g = p.deepseek_v4.emplace();
+            for (const auto field : kDeepSeekV4Fields) g.*field = readVal<uint32_t>(ptr, end);
         }
         const auto has_predictor = readVal<uint8_t>(ptr, end);
         if (has_predictor > 1) throw std::runtime_error("Invalid qwen4exp predictor presence tag");

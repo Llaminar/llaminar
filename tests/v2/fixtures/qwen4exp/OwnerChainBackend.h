@@ -81,6 +81,11 @@ public:
         captured_transfers_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    bool enqueueCapturedTransferChannelPacked(const CapturedTransferPackedMessage&,int,void* stream)override {
+        if (!isGraphCaptureActive() || !stream) return false;
+        captured_transfers_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     /** @brief Cold protocol geometry only; no kernel/vendor API is submitted. */
     bool prepareCapturedTransferChannelKernels(int,int timeout,uint64_t* ticks)override{if(timeout!=30000 || !ticks)return false;*ticks=42;return true;}
     /** @brief Materialize only the original cursor setup bytes using the explicit host API double. */

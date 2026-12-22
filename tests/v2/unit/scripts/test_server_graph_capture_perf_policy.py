@@ -1093,6 +1093,16 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                 device, tags | {"native_local_vocabulary": "unknown"}, 16) or "")
             self.assertIsNone(_terminal_vocabulary_family_error([], device,
                 {"terminal_head_policy": "mirrored-full-vocabulary", "native_local_vocabulary": "false"}, 16))
+            compact_and_distributed = [
+                counter("native_shard_argmax_allgather_graph_nodes", device=device,
+                    domain="collective", tags={"rows_capacity": "1", "live_rows": "fixed"}),
+                counter("distributed_stochastic_target_distribution_graph_nodes", device=device,
+                    domain="mtp", tags={"rows": "16", "top_k": "20", "local_vocab": "124160"}),
+            ]
+            self.assertIsNone(_terminal_vocabulary_family_error(
+                compact_and_distributed, device, tags | {"sampling_mode": "stochastic"}, 16))
+            self.assertIn("16-row capture", _terminal_vocabulary_family_error(
+                compact_and_distributed, device, tags | {"sampling_mode": "greedy"}, 16) or "")
 
     def test_cuda_dynamic_mtp_policy_accepts_exact_switch_terminal_ledger(
         self,
@@ -2150,13 +2160,13 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             self.assertIn(marker, harness)
 
         runner = (
-            REPO_ROOT / "src/v2/execution/runner/OrchestrationRunner.cpp"
+            REPO_ROOT / "src/v2/execution/runner/OrchestrationRunnerMTPHelpers.cpp"
         ).read_text(encoding="utf-8")
         terminal_ledger_start = runner.index(
             "GenerationResult OrchestrationRunner::completeDeviceResidentGeneration"
         )
         terminal_ledger_end = runner.index(
-            "GenerationResult OrchestrationRunner::decodeStepMTP",
+            "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay",
             terminal_ledger_start,
         )
         terminal_ledger = runner[terminal_ledger_start:terminal_ledger_end]

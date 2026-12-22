@@ -15,7 +15,12 @@
 
 namespace llaminar2::rocm {
 /** @brief Explicit complete-local native program selected by the original graph owner. */
-enum class FullNativeHCFFNImplementation : std::uint8_t { Canonical,RetainedGFX906M1 };
+enum class FullNativeHCFFNImplementation : std::uint8_t { Canonical };
+/** @return Exact barrier slot byte extent for the canonical full HC/FFN implementation. */
+inline constexpr std::size_t fullNativeHCFFNSlotBytes(FullNativeHCFFNImplementation) noexcept
+{
+    return FullNativeHCFFNBarrierLayout::bytes;
+}
 /**
  * @brief Original HC prefix and its distinct instance-owned barrier subregion.
  * @details The backend owner supplies barrier_state at cold preparation. The
@@ -52,7 +57,7 @@ struct FullNativeHCFFNArgs {
 };
 static_assert(std::is_trivially_copyable_v<FullNativeHCFFNPrefixArgs>);
 #if INTPTR_MAX == INT64_MAX
-static_assert(sizeof(FullNativeHCFFNArgs)==992 && offsetof(FullNativeHCFFNArgs,prefix)==528);
+static_assert(sizeof(FullNativeHCFFNArgs)==1000 && offsetof(FullNativeHCFFNArgs,prefix)==536);
 #endif
 static_assert(std::is_trivially_copyable_v<FullNativeHCFFNArgs>);
 

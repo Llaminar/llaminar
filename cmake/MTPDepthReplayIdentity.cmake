@@ -4,13 +4,13 @@
 include_guard(GLOBAL)
 get_filename_component(_mtp_replay_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(_mtp_replay_names
-    policy_table learned_interpreter host_controller_header host_controller
+    dynamic_policy_2 dynamic_policy_2_table host_controller_header host_controller
     resident_controller control_layout transaction_trace runtime_policy
     policy_types policy_scope depth_defaults verifier_width_policy initialization device_policy_projection
-    reversible_proposal_gate transaction_cost_profile publication_witness survival_score_interval survival_depth_selector)
+    publication_witness)
 set(_mtp_replay_paths
-    src/v2/execution/mtp/MTPDepthPolicyGenerated.inc
-    src/v2/execution/mtp/MTPDepthLearnedPolicy.h
+    src/v2/execution/mtp/MTPDynamicPolicy2.h
+    src/v2/execution/mtp/MTPDynamicPolicy2Generated.inc
     src/v2/execution/mtp/MTPDepthController.h
     src/v2/execution/mtp/MTPDepthController.cpp
     src/v2/kernels/common/SamplingMath.h
@@ -23,11 +23,7 @@ set(_mtp_replay_paths
     src/v2/execution/mtp/MTPVerifierPhysicalWidthPolicy.h
     src/v2/kernels/common/DeviceGenerationInitialization.h
     src/v2/execution/mtp/MTPDeviceGenerationPolicy.h
-    src/v2/execution/mtp/MTPReversibleProposalGate.h
-    src/v2/execution/mtp/MTPDepthCostProfile.h
-    src/v2/execution/mtp/MTPPublicationWitness.h
-    src/v2/execution/mtp/MTPSurvivalScoreInterval.h
-    src/v2/execution/mtp/MTPSurvivalDepthSelector.h)
+    src/v2/execution/mtp/MTPPublicationWitness.h)
 list(LENGTH _mtp_replay_names MTP_REPLAY_SOURCE_COUNT)
 set(MTP_REPLAY_SOURCE_ROWS "")
 math(EXPR _mtp_replay_last "${MTP_REPLAY_SOURCE_COUNT} - 1")

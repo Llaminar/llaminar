@@ -51,6 +51,8 @@ namespace llaminar2
         std::uint32_t payoff_rejected_cycles = 0u;
         /** Cycles rejected by committed-movement hysteresis. */
         std::uint32_t residency_rejected_cycles = 0u;
+        /** Authoritative economy mode bits (e.g. Track 100 asynchronous pricing). */
+        std::uint32_t economy_flags = 0u;
     };
 
     /**

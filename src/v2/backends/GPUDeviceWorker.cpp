@@ -12,6 +12,7 @@
  */
 
 #include "GPUDeviceWorker.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

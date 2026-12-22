@@ -18,6 +18,7 @@
 #include "NCCLBackend.h"
 #include "NCCLNetworkPolicy.h"
 #include "../coordinators/NCCLCoordinator.h"
+#include "collective/RankOrderedPeerPushOptIn.h"
 #include "../../utils/Logger.h"
 #include "../../utils/VramBillOfMaterials.h"
 
@@ -197,8 +198,8 @@ namespace llaminar2
     // Constructor / Destructor
     // =========================================================================
 
-    NCCLBackend::NCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx)
-        : mpi_ctx_(std::move(mpi_ctx))
+    NCCLBackend::NCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx, RankOrderedQuotePolicy peer_quote)
+        : mpi_ctx_(std::move(mpi_ctx)), peer_quote_(peer_quote)
     {
         LOG_DEBUG("NCCLBackend: Created" << (mpi_ctx_ ? " with MPI context (world_size=" + std::to_string(mpi_ctx_->world_size()) + ")" : " (single-process mode)"));
     }
@@ -411,7 +412,8 @@ namespace llaminar2
             }
 
             // Create and initialize the coordinator
-            coordinator_ = std::make_unique<NCCLCoordinator>();
+            const auto peer_request = cudaPeerPushRequest(peer_quote_);
+            coordinator_ = std::make_unique<NCCLCoordinator>(peer_request);
             if (!coordinator_->initialize(device_ordinals_))
             {
                 last_error_ = "NCCLCoordinator initialization failed: " + coordinator_->lastError();
@@ -450,6 +452,14 @@ namespace llaminar2
         {
             coordinator_->setComputeStreams(compute_streams);
         }
+    }
+
+    void NCCLBackend::retireRankOrderedAttachmentAfterGraphRelease() noexcept
+    {
+#ifdef HAVE_NCCL
+        if (coordinator_)
+            coordinator_->retireRankOrderedAttachmentAfterGraphRelease();
+#endif
     }
 
     void NCCLBackend::shutdown()
@@ -1524,6 +1534,78 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLBackend::supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::allreduceFP32ViaFP16MultiOnStreams(
+        const std::vector<void *> &buffers,
+        size_t count,
+        const std::vector<void *> &streams,
+        const std::vector<NativeCollectiveRows> &live_rows)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !is_multi_gpu_single_process_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not ready for fused FP32-via-FP16 allreduce";
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        if (buffers.size() != static_cast<size_t>(num_ranks_) ||
+            streams.size() != static_cast<size_t>(num_ranks_))
+        {
+            last_error_ = "Buffer/stream count does not match GPU count";
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        if (!coordinator_->allreduceFP32ViaFP16MultiOnStreams(buffers, count, streams, live_rows))
+        {
+            last_error_ = "NCCLCoordinator allreduceFP32ViaFP16MultiOnStreams failed: " + coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)buffers; (void)count; (void)streams; (void)live_rows;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::allreduceFP32ViaFP16SingleDeviceOnStream(
+        void *buffer,
+        size_t count,
+        const NativeCollectiveRows *live_rows,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !is_multi_gpu_single_process_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not ready for single-device fused FP32-via-FP16 allreduce";
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        if (!coordinator_->allreduceFP32ViaFP16SingleDeviceOnStream(buffer, count, live_rows, device_idx, stream))
+        {
+            last_error_ = "NCCLCoordinator allreduceFP32ViaFP16SingleDeviceOnStream failed: " + coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)buffer; (void)count; (void)live_rows; (void)device_idx; (void)stream;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
     bool NCCLBackend::allreduceWithSidebandsMultiOnStreams(
         const std::vector<void *> &buffers,
         size_t count,
@@ -1850,6 +1932,46 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLBackend::hasRankOrderedPeerPush() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return coordinator_ && coordinator_->hasRankOrderedPeerPush();
+#else
+        return false;
+#endif
+    }
+
+    std::vector<RankOrderedNativeResources> NCCLBackend::rankOrderedResources() const
+    {
+#ifdef HAVE_NCCL
+        return coordinator_ ? coordinator_->rankOrderedResources() : std::vector<RankOrderedNativeResources>{};
+#else
+        return {};
+#endif
+    }
+
+    bool NCCLBackend::prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ && coordinator_->prepareRankOrderedResources(memory);
+#else
+        (void)memory;
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+        const NativeCollectiveRows &rows, int participant, void *stream)
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+            coordinator_->rankOrderedFP32OnStream(send, banks, output, rows, participant, stream);
+#else
+        (void)send; (void)banks; (void)output; (void)rows; (void)participant; (void)stream;
+        return false;
+#endif
+    }
+
     bool NCCLBackend::nativeRowsOnStream(
         NativeRowCollective operation, const void *send, void *receive,
         const NativeCollectiveRows &rows, CollectiveDataType dtype,
@@ -2005,6 +2127,200 @@ namespace llaminar2
 #ifdef HAVE_NCCL
         return initialized_ && coordinator_ && is_multi_gpu_single_process_;
 #else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::broadcastFP32ViaFP16SingleDeviceOnStream(
+        const void *send_buf,
+        void *recv_buf,
+        size_t count,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for fused FP32-via-FP16 broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                send_buf, recv_buf, count, root, device_idx, stream))
+        {
+            last_error_ = "NCCLCoordinator broadcastFP32ViaFP16SingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf;
+        (void)recv_buf;
+        (void)count;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::supportsPackedBroadcastSingleDeviceOnStream() const
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPackedBroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPeerPushRowShardedSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream())
+            return false;
+        return coordinator_->exportPeerPushBinding(device_idx, out_binding);
+#else
+        (void)device_idx;
+        (void)out_binding;
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::peerPushReduceScatterRowsSingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for row-sharded PeerPush ReduceScatter";
+            return false;
+        }
+        if (!coordinator_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::peerPushAllGatherRowsFP32SingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for row-sharded PeerPush AllGather";
+            return false;
+        }
+        if (!coordinator_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for row-sharded PeerPush LastRow broadcast";
+            return false;
+        }
+        if (!coordinator_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_idx, stream, payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+        (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::broadcastPackedSingleDeviceOnStream(
+        const PeerPushPackedBroadcastPacket &packet,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for packed broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastPackedSingleDeviceOnStream(packet, root, device_idx, stream))
+        {
+            last_error_ = "NCCLCoordinator broadcastPackedSingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)packet;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "NCCL not available";
         return false;
 #endif
     }

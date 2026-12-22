@@ -17,6 +17,7 @@
 #include <cstring>
 #include <random>
 #include <cmath>
+#include <iostream>
 
 using namespace llaminar2;
 

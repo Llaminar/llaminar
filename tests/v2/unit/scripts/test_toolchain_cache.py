@@ -26,6 +26,31 @@ sys.path.insert(0, str(ROOT / "scripts/ci"))
 import toolchain_cache as cache
 
 
+def cache_to_types(run: str) -> list[str]:
+    """Return the ``type`` of every BuildKit ``--cache-to`` export in a shell step.
+
+    The run text is tokenised like the shell would (line continuations joined,
+    quotes removed), so quoted, unquoted and ``--cache-to=`` forms are all seen.
+    """
+    import shlex
+    tokens = shlex.split(run.replace("\\\n", " "), comments=False, posix=True)
+    values = []
+    for index, token in enumerate(tokens):
+        if token == "--cache-to":
+            if index + 1 == len(tokens):
+                raise AssertionError("--cache-to without a value")
+            values.append(tokens[index + 1])
+        elif token.startswith("--cache-to="):
+            values.append(token.split("=", 1)[1])
+    types = []
+    for value in values:
+        fields = dict(field.split("=", 1) for field in value.split(",") if "=" in field)
+        if "type" not in fields:
+            raise AssertionError("--cache-to without an explicit type: " + value)
+        types.append(fields["type"])
+    return types
+
+
 def oci(layout: Path, admitted: dict, *, architecture: str = "amd64") -> tuple[dict, Path]:
     """Write an actual descriptor graph with small, authenticated layer bytes."""
     (layout / "blobs/sha256").mkdir(parents=True)
@@ -57,9 +82,12 @@ class ToolchainCacheTests(unittest.TestCase):
         self.git("init", "-q")
         for name, data in {"Dockerfile": "FROM scratch AS toolchain\n", ".dockerignore": ".git\n",
                            "requirements.txt": "dependency==1\n", "scripts/docker/seed": "SDK1\n",
-                           "scripts/build/guard.py": "policy = 1\n", "src/source.cpp": "version1\n",
+                           "scripts/build/guard.py": "policy = 1\n",
+                           "cmake/CPUInstructionSet.cmake": "# isa\n",
+                           "cmake/OneDNNBuild.cmake": "# onednn\n",
+                           "src/source.cpp": "version1\n",
                            "scripts/ci/toolchain_cache.py": "schema = 1\n",
-                           ".github/actions/cache-develop-toolchain/action.yml": "name: policy\n"}.items():
+                           ".github/actions/cache-toolchain/action.yml": "name: policy\n"}.items():
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(data)
@@ -81,7 +109,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_split_jobs_resolve_the_existing_toolchain_cache_keys(self):
         """Run the workflow shell steps against a committed dependency fixture for both ISAs."""
-        workflow = ROOT / ".github/workflows/develop-image-isa.yml"
+        workflow = ROOT / ".github/workflows/master-image-isa.yml"
         jobs = yaml.safe_load(workflow.read_text())["jobs"]
         commands = [next(step["run"] for step in job["steps"] if step.get("id") == "toolchain-cache")
                     for job in jobs.values()]
@@ -108,7 +136,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_sdk_cache_upload_failure_is_independent_of_toolchain_build_status(self):
         """Only publishing intermediate layers can fail independently of the build."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         steps = action["runs"]["steps"]
         checkpoint = next(step for step in steps if step.get("with", {}).get("target") == "gpu-sdk")
         cache_export = dict(field.split("=", 1) for field in checkpoint["with"]["cache-to"].split(","))
@@ -119,7 +147,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_dedicated_avx512_cache_miss_uses_the_persistent_builder(self):
         """A warm AVX512 worker can produce a verified OCI image without a remote SDK round-trip."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         checkpoint, avx512, avx2 = [step for step in action["runs"]["steps"]
                                     if step.get("with", {}).get("target") in {"gpu-sdk", "toolchain"}
                                     and "NEON" not in step["if"]]
@@ -137,7 +165,8 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertEqual(cache.identity(tree, "AVX512"), before)
         self.assertNotEqual(cache.identity(tree, "AVX2")["fingerprint"], before["fingerprint"])
         for name in ("Dockerfile", ".dockerignore", "requirements.txt", "scripts/docker/seed", "scripts/build/guard.py",
-                     "scripts/ci/toolchain_cache.py", ".github/actions/cache-develop-toolchain/action.yml"):
+                     "cmake/CPUInstructionSet.cmake", "cmake/OneDNNBuild.cmake",
+                     "scripts/ci/toolchain_cache.py", ".github/actions/cache-toolchain/action.yml"):
             previous = cache.identity(tree, "AVX512")
             with (self.repo / name).open("a") as stream:
                 stream.write("changed\n")
@@ -179,8 +208,8 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertIn(f"build_context={context}", output.read_text().splitlines())
 
     def test_arm64_pr_and_publication_share_the_neon_cache_contract(self):
-        """Require authenticated inputs and keep registry writes on trusted develop jobs."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        """Require authenticated inputs and keep registry writes on trusted master jobs."""
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         neon_steps = [step for step in action["runs"]["steps"] if "NEON" in step.get("if", "")]
         restore, checkpoint, toolchain, verify, save = neon_steps
         self.assertEqual(restore["with"], save["with"])
@@ -189,25 +218,54 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertEqual(checkpoint["with"]["target"], "gpu-sdk")
         self.assertIn("scope=llaminar-gpu-sdk-neon", checkpoint["with"]["cache-to"])
         self.assertEqual(toolchain["with"]["target"], "toolchain")
+        # A cold toolchain must reuse the checkpointed SDK, not rebuild it.
+        self.assertIn("type=gha,scope=llaminar-gpu-sdk-neon,", toolchain["with"]["cache-from"])
         for step in (checkpoint, toolchain):
             self.assertEqual(step["with"]["platforms"], "linux/arm64")
             self.assertIn("LLAMINAR_CUDA_ARCHS=121", step["with"]["build-args"])
             self.assertIn("LLAMINAR_ENABLE_ROCM=OFF", step["with"]["build-args"])
         self.assertIn("--github-output", verify["run"])
         workflows = ROOT / ".github/workflows"
-        pr = yaml.load((workflows / "develop-pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
+        pr = yaml.load((workflows / "pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
         publication = yaml.load((workflows / "ci.yml").read_text(), Loader=yaml.BaseLoader)
-        pr_steps = pr["jobs"]["arm64"]["steps"]
-        publication_steps = publication["jobs"]["develop-arm64"]["steps"]
-        for steps in (pr_steps, publication_steps):
-            cache_step = next(step for step in steps if step.get("id") == "toolchain")
-            self.assertEqual(cache_step["uses"], "./.github/actions/cache-develop-toolchain")
-            self.assertEqual(cache_step["with"]["cpu-isa"], "NEON")
-        build = next(step["with"] for step in pr_steps if step.get("with", {}).get("target") == "test-runner")
-        self.assertEqual(build["build-contexts"], "${{ steps.toolchain.outputs.neon-context }}")
-        self.assertIn("type=registry,ref=${{ steps.toolchain.outputs.neon-registry-cache }}", build["cache-from"])
-        self.assertTrue(build["cache-to"].startswith("type=gha,scope=llaminar-build-neon-pr,"))
-        self.assertIn("scope=llaminar-build-neon-pr", build["cache-from"])
+        pr_steps = [step for job in pr["jobs"].values() for step in job["steps"]]
+        publication_steps = publication["jobs"]["master-arm64"]["steps"]
+        cache_step = next(step for step in publication_steps if step.get("id") == "toolchain")
+        self.assertEqual(cache_step["uses"], "./.github/actions/cache-toolchain")
+        self.assertEqual(cache_step["with"]["cpu-isa"], "NEON")
+        # The PR prepares NEON exactly as the x86 PR prepares AVX2/AVX512: the
+        # shared action on a cache miss, then an authenticated restore per job.
+        prepare = next(step for step in pr["jobs"]["toolchain"]["steps"]
+                       if step.get("uses") == "./.github/actions/cache-toolchain")
+        self.assertEqual(prepare["with"]["cpu-isa"], "NEON")
+        for job in ("compile-shards", "build-test-runner"):
+            with self.subTest(job=job):
+                verify = next(step for step in pr["jobs"][job]["steps"] if step.get("id") == "toolchain-verify")
+                self.assertIn("toolchain_cache.py verify", verify["run"])
+                self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
+        # The only PR shell build is the ARM register proof; it consumes the verified context.
+        pr_builds = [step for step in pr_steps if "docker buildx build" in step.get("run", "")]
+        self.assertEqual(len(pr_builds), 1)
+        self.assertEqual(pr_builds[0]["env"]["TOOLCHAIN_CONTEXT"],
+                         "${{ steps.toolchain-verify.outputs.build_context }}")
+        self.assertRegex(pr_builds[0]["run"], r'--build-context "\$TOOLCHAIN_CONTEXT"')
+        # No PR step, of any kind, may export to the trusted registry cache, in
+        # any spelling (quoted, unquoted or --cache-to=).
+        # Allowlist: the only cache a PR may export is the job-scoped gha cache.
+        # Action steps' `with: cache-to` values are checked as well as shell runs.
+        for step in pr_steps:
+            exports = cache_to_types(step.get("run", ""))
+            action_cache = step.get("with", {}).get("cache-to", "")
+            if action_cache:
+                exports += [line.split("type=", 1)[1].split(",", 1)[0]
+                            if "type=" in line else "<untyped>"
+                            for line in action_cache.splitlines() if line.strip()]
+            with self.subTest(step=step.get("name")):
+                self.assertTrue(all(kind == "gha" for kind in exports), exports)
+        # The test-runner imports the master registry cache read-only, as the x86 PR does.
+        stage = next(step for step in pr["jobs"]["build-test-runner"]["steps"]
+                     if "--stage-test-runner" in step.get("run", ""))
+        self.assertEqual(stage["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "import-only")
         publish_build = next(step for step in publication_steps if "--cache-to" in step.get("run", ""))
         login = next(step for step in publication_steps if step.get("uses") == "docker/login-action@v4")
         self.assertLess(publication_steps.index(login), publication_steps.index(publish_build))
@@ -216,6 +274,22 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertIn("--build-context", publish_build["run"])
         self.assertIn("--cache-from", publish_build["run"])
         self.assertIn('--cache-to "type=registry,ref=$REGISTRY_CACHE', publish_build["run"])
+
+    def test_cache_to_parser_sees_every_registry_export_spelling(self):
+        """The PR registry-write guard must not be bypassed by quoting or ``=``."""
+        for run in ('docker buildx build --cache-to type=registry,ref=x .',
+                    'docker buildx build --cache-to "type=registry,ref=$REGISTRY_CACHE,mode=max" .',
+                    "docker buildx build \\\n  --cache-to='type=registry,ref=x' .",
+                    'docker buildx build --cache-to=type=registry,ref=x .'):
+            with self.subTest(run=run):
+                self.assertIn("registry", cache_to_types(run))
+        self.assertEqual(cache_to_types(
+            'docker buildx build --cache-to type=gha,scope=s,mode=max .'), ["gha"])
+        self.assertEqual(cache_to_types("echo no cache export"), [])
+        # A parameterised type is not provably gha; the allowlist rejects it.
+        self.assertEqual(cache_to_types('docker buildx build --cache-to "type=${KIND},ref=x" .'), ["${KIND}"])
+        with self.assertRaises(AssertionError):
+            cache_to_types("docker buildx build --cache-to ref=x .")
 
     def test_artifact_survives_source_failure_and_binds_a_new_source_tree_by_digest(self):
         expected = cache.identity(self.tree, "AVX512")

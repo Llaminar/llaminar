@@ -1334,6 +1334,18 @@ namespace llaminar2
                 config.original_cpu_joint_owners.get(), target, family.model_layer_indices);
             nonce = fnv1a(nonce, &cohort_target, sizeof(cohort_target));
             if(return_role!=MoEOverlayActivationReturnRole::Ordinary)nonce=fnv1a(nonce,&return_role,sizeof(return_role));
+            const auto prefill_wire_policy =
+                (config.enable_gpu_prefill_fp16_wire &&
+                 return_role == MoEOverlayActivationReturnRole::Ordinary)
+                    ? (config.enable_gpu_decode_fixed_point_return
+                           ? MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles
+                           : MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)
+                    : ((config.enable_cpu_prefill_exact_q8_wire &&
+                        (config.d_model % 32) == 0)
+                           ? MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles
+                           : MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+            if (prefill_wire_policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical)
+                nonce = fnv1a(nonce, &prefill_wire_policy, sizeof(prefill_wire_policy));
             return {
                 .channel_nonce = nonce,
                 .topology_fingerprint_low = config.transaction_topology.topology_fingerprint_low,
@@ -1352,10 +1364,11 @@ namespace llaminar2
                 .model_layer_indices = family.model_layer_indices,
                 .return_role = return_role,
                 .cohort_target = cohort_target,
+                .prefill_wire_policy = prefill_wire_policy,
             };
         }
 
-        /** @brief Create/map and validate the exact POSIX shared-channel ABI. */
+        /** @brief Create/map and validate the exact sealed shared-channel ABI. */
         void mapOrCreate(const MoEOverlayRankBatchTransportConfig &config)
         {
             const bool creator=config.mpi_ctx->rank()==config.source_world_rank;
@@ -1364,7 +1377,7 @@ namespace llaminar2
             const std::array<int,2> participants{std::min(config.source_world_rank,config.target_world_rank),
                 std::max(config.source_world_rank,config.target_world_rank)};
             file_=establishMoEOverlaySharedBacking(*config.mpi_ctx,{
-                .kind=MoEOverlaySharedBackingKind::ActivationRows,
+                .kind=MoEOverlaySharedBackingKind::SealedActivationRows,
                 .node_namespace=config.mpi_ctx->topology()->node_shared_memory_namespace(),
                 .generation=config.transaction_topology.workspace_generation,
                 .fingerprint_low=config.transaction_topology.topology_fingerprint_low,
@@ -2090,6 +2103,12 @@ namespace llaminar2
                         return_route_activation_bytes)),
                 .route_slot_capacity = dispatch_rows.entry_capacity,
                 .d_model = return_rows.d_model,
+                .row_wide_flags =
+                    return_rows.row_ids_host && return_rows.row_capacity > 0u
+                        ? static_cast<std::int32_t *>(alias(
+                              return_rows.row_ids_host,
+                              return_rows.row_capacity * sizeof(std::int32_t)))
+                        : nullptr,
             },
             .dispatch_hidden_offset = mappedOffset(
                 dispatch_rows.hidden_rows_fp32, activation_bytes),

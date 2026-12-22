@@ -166,7 +166,7 @@ public:
     /** @brief Append the actual native hash and Publish before any model trunk root. */
     static std::unique_ptr<Qwen4ExpEarlyLookupFrame> publish(ComputeGraph&,const Qwen4ExpPLEContext&,
         Qwen4ExpIntInput,Qwen4ExpIntBinding,Qwen4ExpIntBinding,Qwen4ExpFloatBinding,
-        ImmutableLookupStage::GPUStorage);
+        ImmutableLookupStage::GPUStorage,const std::vector<std::string>& hashDependencies={});
     Qwen4ExpEarlyLookupFrame(const Qwen4ExpEarlyLookupFrame&)=delete;
     Qwen4ExpEarlyLookupFrame& operator=(const Qwen4ExpEarlyLookupFrame&)=delete;
     /** @return Original Publish producer to order every trunk root. */

@@ -50,6 +50,8 @@
 #include "ROCmFlashAttentionLaunchPolicy.h"
 #include "ROCmFlashAttentionQK.h"
 #include "ROCmVerifierAttentionWmma.h"
+#include "ROCmFlashAttentionPrefillTiled.cuh"
+#include "../../common/KVHadamardQ81Contract.h"
 #include "../../../tensors/BlockStructures.h"
 #include <cmath>
 #include <cfloat>
@@ -57,6 +59,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 #include "../../../backends/rocm/HipDeviceGuard.h"
 #include "../../../utils/DebugEnv.h"
@@ -523,8 +526,11 @@ namespace
     // Flash Decoding Configuration for MI50
     // =========================================================================
 
-    // Max splits supported by reduction kernel shared-memory staging
-    constexpr int FD_MAX_SPLITS_SUPPORTED = 32;
+    // Max splits supported by reduction kernel & Fused LBR shared-memory staging
+    constexpr int FD_LEGACY_MAX_SPLITS =
+        llaminar2::attention_workspace::kMaximumDecodeSplits;
+    constexpr int FD_MAX_SPLITS_SUPPORTED =
+        llaminar2::rocm::fa2_policy::kMaximumROCmGQADecodeSplits;
 
     constexpr int FD_TARGET_ELEMS_PER_SPLIT = 16384;
 
@@ -839,6 +845,15 @@ namespace
      * and rounding operations. The caller owns the producer/consumer barriers;
      * this helper neither synchronizes nor changes online-softmax arithmetic.
      */
+    template <KVTypeTag KV_TYPE>
+    __host__ __device__ constexpr int kv_type_tag_to_kind()
+    {
+        if constexpr (KV_TYPE == KVTypeTag::FP32) return 0;
+        else if constexpr (KV_TYPE == KVTypeTag::FP16) return 1;
+        else if constexpr (KV_TYPE == KVTypeTag::BF16) return 2;
+        else return 3;
+    }
+
     template <KVTypeTag KV_TYPE, int STATIC_HEAD_DIM>
     __device__ __forceinline__ void load_fa2_kv_tile(
         const void *K, const void *V, __half *K_dst, __half *V_dst,
@@ -848,30 +863,15 @@ namespace
     {
         constexpr int threads =
             llaminar2::rocm::fa2_policy::kROCmFA2ThreadsPerBlock;
-        if constexpr (KV_TYPE == KVTypeTag::FP16 && STATIC_HEAD_DIM == 256)
+        if constexpr (STATIC_HEAD_DIM == 64 || STATIC_HEAD_DIM == 128 || STATIC_HEAD_DIM == 256)
         {
-            using CopyPack = unsigned int
-                __attribute__((ext_vector_type(8), aligned(16)));
-            using LocalCopyPack = CopyPack __attribute__((address_space(3)));
-            constexpr int packs_per_row = 256 / 16;
-            for (int i = tid; i < live_rows * packs_per_row; i += threads)
-            {
-                const int row = i / packs_per_row;
-                const int dimension = (i % packs_per_row) * 16;
-                const unsigned physical_row = fa2_physical_kv_row(
-                    first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) *
-                        256 + dimension;
-                const CopyPack keys = *reinterpret_cast<const CopyPack *>(
-                    static_cast<const __half *>(K) + element);
-                const CopyPack values = *reinterpret_cast<const CopyPack *>(
-                    static_cast<const __half *>(V) + element);
-                // This explicit address-space cast names LDS rather than
-                // making generic flat stores rediscover the backing space.
-                *(LocalCopyPack *)(K_dst + row * lds_stride + dimension) = keys;
-                *(LocalCopyPack *)(V_dst + row * lds_stride + dimension) = values;
-            }
+            constexpr int kv_kind = kv_type_tag_to_kind<KV_TYPE>();
+            llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, STATIC_HEAD_DIM, false>(
+                K, K_dst, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+                lds_stride, ring_origin, ring_capacity, tid);
+            llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, STATIC_HEAD_DIM, false>(
+                V, V_dst, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+                lds_stride, ring_origin, ring_capacity, tid);
         }
         else if ((head_dim & 1) == 0)
         {
@@ -936,51 +936,10 @@ namespace
         int first_row, int live_rows, int n_kv_heads, int kv_head,
         int lds_stride, int ring_origin, int ring_capacity, int tid)
     {
-        constexpr int threads = llaminar2::rocm::fa2_policy::kROCmFA2ThreadsPerBlock;
-
-        if constexpr (SWIZZLE_KEYS)
-        {
-            static_assert(KV_TYPE == KVTypeTag::FP16);
-            using Pack=unsigned int __attribute__((ext_vector_type(4),aligned(16)));
-            using LocalPack=Pack __attribute__((address_space(3)));
-            for (int chunk=tid; chunk<live_rows*32; chunk+=threads)
-            {
-                const int row=chunk/32;
-                const int dimension=(chunk%32)*8;
-                const unsigned physical=fa2_physical_kv_row(first_row+row,ring_origin,ring_capacity);
-                const size_t element=request_offset+(static_cast<size_t>(physical)*n_kv_heads+kv_head)*256+dimension;
-                const Pack value=*reinterpret_cast<const Pack *>(static_cast<const __half *>(source)+element);
-                *(LocalPack *)(destination+row*256+(dimension^((row&7)<<3)))=value;
-            }
-        }
-        else if constexpr (KV_TYPE == KVTypeTag::FP16)
-        {
-            using Pack = unsigned int __attribute__((ext_vector_type(8), aligned(16)));
-            using LocalPack = Pack __attribute__((address_space(3)));
-            for (int i = tid; i < live_rows * 16; i += threads)
-            {
-                const int row = i / 16;
-                const int dimension = (i % 16) * 16;
-                const unsigned physical_row = fa2_physical_kv_row(first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) * 256 + dimension;
-                const Pack value = *reinterpret_cast<const Pack *>(static_cast<const __half *>(source) + element);
-                *(LocalPack *)(destination + row * lds_stride + dimension) = value;
-            }
-        }
-        else
-        {
-            for (int i = tid; i < live_rows * 128; i += threads)
-            {
-                const int row = i / 128;
-                const int dimension = (i % 128) * 2;
-                const unsigned physical_row = fa2_physical_kv_row(first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) * 256 + dimension;
-                reinterpret_cast<__half2 *>(destination + row * lds_stride + dimension)[0] =
-                    load_fa2_kv_pair_as_half2<KV_TYPE>(source, element);
-            }
-        }
+        constexpr int kv_kind = kv_type_tag_to_kind<KV_TYPE>();
+        llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, 256, SWIZZLE_KEYS>(
+            source, destination, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+            SWIZZLE_KEYS ? 256 : lds_stride, ring_origin, ring_capacity, tid);
     }
 
     /**
@@ -1118,7 +1077,17 @@ namespace
               llaminar2::rocm::FlashAttentionQKBranchPolicy QK_POLICY =
                   llaminar2::rocm::FlashAttentionQKBranchPolicy::Unconditional,
               bool WMMA_FOUR_PLANE = false>
-    __global__ __launch_bounds__(256, REGISTER_SCORE_TILE ? 4 : 2) void flash_attention_2_mi50_kernel(
+    __global__ __launch_bounds__(
+        256,
+        REGISTER_SCORE_TILE
+            ? 4
+            : (((STATIC_HEAD_DIM == 128 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 32) ||
+                (STATIC_HEAD_DIM == 64 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 64))
+                   ? 1
+                   : ((WRITE_CONTEXT_PARTIAL && KV_TYPE == KVTypeTag::Q8_1 && STATIC_HEAD_DIM == 256)
+                          ? 3
+                          : 2)))
+    void flash_attention_2_mi50_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K,
         const void *__restrict__ V,
@@ -1144,7 +1113,9 @@ namespace
         float *__restrict__ l_partial = nullptr,
         int max_context_partitions = 0,
         int context_partition_slots = 0,
-        int device_direct_partition_limit = 0)
+        int device_direct_partition_limit = 0,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         static_assert(QK_POLICY == llaminar2::rocm::FlashAttentionQKBranchPolicy::Unconditional ||
             (WMMA_FOUR_PLANE && REGISTER_SCORE_TILE && !WRITE_CONTEXT_PARTIAL && KV_TYPE == KVTypeTag::FP16),
@@ -1335,13 +1306,38 @@ namespace
             }
         }
 
+        // LDS allocation
+        extern __shared__ char smem[];
+
+        constexpr bool use_wave64_narrow =
+            ((STATIC_HEAD_DIM == 128 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 32) ||
+             (STATIC_HEAD_DIM == 64 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 64)) &&
+            !REGISTER_SCORE_TILE && !WMMA_FOUR_PLANE;
+
+        if constexpr (use_wave64_narrow)
+        {
+            llaminar2::rocm::fa2_prefill_detail::fa2Wave64NarrowHeadBody<
+                kv_type_tag_to_kind<KV_TYPE>(),
+                STATIC_HEAD_DIM,
+                STATIC_TILE_Q,
+                STATIC_TILE_KV,
+                WRITE_CONTEXT_PARTIAL>(
+                smem, Q, K, V, O,
+                batch_idx, seq_len, kv_len_runtime, kv_stride,
+                n_heads, n_kv_heads, kv_head_idx, head_idx,
+                q_block_start, q_tile_rows, softmax_scale,
+                causal, window_size, position_offset_runtime,
+                mask, mask_stride, ring_row_origin, ring_row_capacity,
+                O_partial, m_partial, l_partial, max_context_partitions,
+                first_context_partition, live_context_partitions,
+                context_partition_stride, tid, k_basis, rotary_dim);
+        }
+        else
+        {
         // Compute LDS layout
         FA2LDSLayout lds_layout;
         if constexpr (REGISTER_SCORE_TILE) lds_layout.computeRegisterScores();
         else lds_layout.compute(kernel_head_dim, kernel_tile_q, kernel_tile_kv, schedule);
-
-        // LDS allocation
-        extern __shared__ char smem[];
 
         __half *Q_tile = reinterpret_cast<__half *>(smem);
         __half *KV_buffers = Q_tile + kernel_tile_q * lds_layout.q_stride;
@@ -1406,6 +1402,35 @@ namespace
         // identity is unchanged and this constraint emits no GPU instruction.
         int query_copy_tid = tid;
         asm volatile("" : "+v"(query_copy_tid));
+        bool hadamard_q_loaded = false;
+        if constexpr (KV_TYPE == KVTypeTag::Q8_1)
+        {
+            if (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+            {
+                int htid = tid;
+                asm volatile("" : "+v"(htid));
+                float *q_f32_tmp = reinterpret_cast<float *>(get_K_tile(0));
+                for (int local_row = 0; local_row < q_tile_rows; ++local_row)
+                {
+                    const int global_row = q_block_start + local_row;
+                    const float *q_src = Q_batch +
+                        static_cast<size_t>(global_row) * n_heads * kernel_head_dim +
+                        static_cast<size_t>(head_idx) * kernel_head_dim;
+                    float qv = (htid < kernel_head_dim) ? q_src[htid] : 0.0f;
+                    qv = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                        qv, q_f32_tmp, htid, kernel_head_dim, k_basis, rotary_dim);
+                    if (htid < kernel_head_dim)
+                    {
+                        const int physical_column = REGISTER_SCORE_TILE ? htid ^ ((local_row & 7) << 3) : htid;
+                        Q_tile[local_row * lds_layout.q_stride + physical_column] = float_to_half(qv);
+                    }
+                }
+                __syncthreads();
+                hadamard_q_loaded = true;
+            }
+        }
+        if (!hadamard_q_loaded)
+        {
         if ((kernel_head_dim & 1) == 0)
         {
             const int head_dim_vec2 = kernel_head_dim / 2;
@@ -1438,6 +1463,7 @@ namespace
             }
         }
         __syncthreads();
+        }
 
         for (int context_partition = first_context_partition;
              context_partition < live_context_partitions;
@@ -1783,15 +1809,12 @@ namespace
                         O_acc[d_local] *= scale_old;
                     l_i *= scale_old;
                     float l_ij = 0.0f;
-                    if ((WRITE_CONTEXT_PARTIAL || REGISTER_SCORE_TILE) && valid == 0xffffU)
+                    if (valid == 0xffffU)
                     {
                         // A complete validity ballot proves all sixteen keys
-                        // contribute, including each lane of a partial query
-                        // tile that reaches this row-owned scope. Unrolling
-                        // four keys removes repeated mask/loop bookkeeping
-                        // while preserving ascending key and FP32 FMA order.
-                        // Larger unrolls increase instruction cost or lose the
-                        // register budget for three resident context groups.
+                        // contribute across all HD=256 schedules (direct,
+                        // context-parallel, and register-score) while preserving
+                        // ascending key and exact FP32 FMA order.
                         #pragma unroll 4
                         for (int j = 0; j < 16; ++j)
                         {
@@ -2151,6 +2174,7 @@ namespace
         }
         }
         }
+        }
     }
 
     // =========================================================================
@@ -2275,6 +2299,53 @@ namespace
          * M=1 calls across every boundary, so changing prefix size cannot
          * silently change grouped verifier arithmetic.
          */
+        if (max_launch_splits > FD_LEGACY_MAX_SPLITS)
+        {
+            const int capped_launch = deviceClampInt(
+                max_launch_splits, 1, FD_MAX_SPLITS_SUPPORTED);
+            int row_splits = capped_launch;
+            if (forced_splits_present)
+            {
+                row_splits = deviceClampInt(forced_splits, 1, capped_launch);
+            }
+            else if (kv_len >= 4096)
+            {
+                // Multi-subgroup geometries on 60-CU MI50 (e.g. blk.48 n_heads=24: 4 sub6 groups x 30
+                // splits = 120 CTAs = 1 full 2-WG/CU wave) avoid 2-wave 240-CTA L2 KV thrash and halve
+                // split-reduction work (-46.7 us/hop on FP16 64K), while narrower shards (n_heads <= 12)
+                // keep the full capped_launch to saturate all 120 resident slots.
+                const bool prefer_single_wave_half =
+                    (n_heads >= 24 && capped_launch >= 60 && (capped_launch % 30) == 0);
+                row_splits = prefer_single_wave_half
+                    ? deviceClampInt(capped_launch / 2, 1, capped_launch)
+                    : capped_launch;
+            }
+            else if (kv_len >= 1024)
+            {
+                row_splits = deviceClampInt(capped_launch / 2, 1, capped_launch);
+            }
+            else if (kv_len >= 256)
+            {
+                // Keep short-KV split counts divisible by MI50's 30-split half-CU wave
+                // boundary when capped_launch is a multiple of 30 (e.g. 60/120), avoiding
+                // a 2-split tail wave (32 vs 30 -> -21 us/hop on p595 -c65536!).
+                const int short_target =
+                    (capped_launch >= 60 && (capped_launch % 30) == 0) ? 30 : 32;
+                row_splits = deviceClampInt(short_target, 1, capped_launch);
+            }
+            else
+            {
+                const int short_splits = (kv_len + 15) / 16;
+                row_splits = deviceClampInt(
+                    short_splits, 1, deviceClampInt(16, 1, capped_launch));
+            }
+            row_splits = deviceClampInt(row_splits, 1, kv_len > 0 ? kv_len : 1);
+            int row_threads = 256;
+            if (forced_tpb_present)
+                row_threads = deviceClampInt(forced_tpb, 64, 256);
+            return FlashDecodeRowConfig{row_splits, row_threads};
+        }
+
         int requested_cap = 8;
         if (kv_len >= 8192)
             requested_cap = 32;
@@ -2291,7 +2362,7 @@ namespace
                 1,
                 kv_len > 0 ? kv_len : 1),
             1,
-            FD_MAX_SPLITS_SUPPORTED);
+            FD_LEGACY_MAX_SPLITS);
         const int safe_head_dim = head_dim > 0 ? head_dim : 1;
         const int64_t total_elements =
             static_cast<int64_t>(kv_len) * static_cast<int64_t>(safe_head_dim);
@@ -2374,7 +2445,11 @@ namespace
      * Both row modes select the same compiled specialization for a given width.
      */
     template <KVTypeTag KV_TYPE = KVTypeTag::FP32, int HEAD_DIM = 0>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(256, (KV_TYPE == KVTypeTag::Q8_1 && HEAD_DIM == 256) ? 4 : 7)
+#else
     __global__ __launch_bounds__(256, 4)
+#endif
     void flash_decoding_mi50_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K_cache,
@@ -2397,7 +2472,16 @@ namespace
         bool forced_tpb_present,
         int forced_tpb,
         int head_start = 0,
-        int gqa_n_rep = 0)
+        int gqa_n_rep = 0,
+        const int *__restrict__ direct_post_append_cached_tokens = nullptr,
+        const int *__restrict__ direct_ring_head = nullptr,
+        int direct_ring_capacity = 0,
+        int direct_kv_stride = 0,
+        float *__restrict__ fused_O_out = nullptr,
+        unsigned *__restrict__ fused_split_done_counters = nullptr,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         const int head_dim = HEAD_DIM > 0 ? HEAD_DIM : runtime_head_dim;
         /*
@@ -2422,6 +2506,30 @@ namespace
             kv_batch_stride = device_params[param_row].kv_stride;
             ring_row_origin = device_params[param_row].ring_row_origin;
             ring_row_capacity = device_params[param_row].ring_row_capacity;
+        }
+        else if (direct_post_append_cached_tokens && !row_local_params)
+        {
+            // Inline equivalent of `hip_derive_attention_params_from_cached_tokens_kernel`
+            // for ordinary M=1 decode/draft (eliminates a separate graph node!).
+            const int raw_kv_len = *direct_post_append_cached_tokens;
+            kv_len_runtime = raw_kv_len > 1 ? raw_kv_len : 1;
+            kv_batch_stride =
+                direct_kv_stride > kv_len_runtime ? direct_kv_stride : kv_len_runtime;
+            if (direct_ring_head && direct_ring_capacity > 0)
+            {
+                const int diff = *direct_ring_head - kv_len_runtime;
+                if ((direct_ring_capacity & (direct_ring_capacity - 1)) == 0)
+                {
+                    ring_row_origin = diff & (direct_ring_capacity - 1);
+                }
+                else
+                {
+                    ring_row_origin = diff % direct_ring_capacity;
+                    if (ring_row_origin < 0)
+                        ring_row_origin += direct_ring_capacity;
+                }
+                ring_row_capacity = direct_ring_capacity;
+            }
         }
 
         const int head_idx = blockIdx.x;
@@ -2477,7 +2585,9 @@ namespace
 
         const int partial_idx = (batch_idx * n_heads + head_idx) * num_splits + split_idx;
 
-        // Handle empty splits
+        // Handle empty splits (Split-Major coalesced O_partial layout: [partial_idx * head_dim + d]).
+        // Do NOT return early when fused last-block-reduce is active: every active split
+        // (`split_idx < row_num_splits`) must still arrive at the per-head completion counter.
         if (kv_start >= kv_len_runtime)
         {
             if (tid == 0)
@@ -2485,67 +2595,82 @@ namespace
                 m_partial[partial_idx] = -FLT_MAX;
                 l_partial[partial_idx] = 0.0f;
             }
+            float *O_split_out = O_partial + static_cast<size_t>(partial_idx) * head_dim;
             for (int d = tid * 2;
                  active_thread && d + 1 < head_dim;
                  d += logical_threads * 2)
             {
-                const int base = (batch_idx * n_heads + head_idx) * head_dim;
-                const int idx0 = (base + d + 0) * num_splits + split_idx;
-                const int idx1 = (base + d + 1) * num_splits + split_idx;
-                O_partial[idx0] = 0.0f;
-                O_partial[idx1] = 0.0f;
+                O_split_out[d + 0] = 0.0f;
+                O_split_out[d + 1] = 0.0f;
             }
             for (int d = (head_dim & ~1) + tid;
                  active_thread && d < head_dim;
                  d += logical_threads)
             {
-                const int base = (batch_idx * n_heads + head_idx) * head_dim;
-                const int idx = (base + d) * num_splits + split_idx;
-                O_partial[idx] = 0.0f;
+                O_split_out[d] = 0.0f;
             }
-            return;
         }
-
+        else
+        {
         // Load Q into LDS (all threads cooperate)
-        // FP16 KV path: store Q as half in LDS (convert once, use many times)
-        // FP32/BF16/Q8_1 paths store Q as float in LDS so BF16 and Q8_1
-        // dequantization retains the scalar FP32 decode arithmetic contract.
+        // FP16 + HEAD_DIM == 256 loads Q directly into lane registers (zero LDS, zero barrier!).
+        // Other FP16 shapes store Q as half in LDS; FP32/BF16/Q8_1 store Q as float in LDS.
         extern __shared__ char smem[];
         [[maybe_unused]] float *Q_shared = nullptr;
         [[maybe_unused]] __half *Q_shared_h = nullptr;
 
         const float *Q_ptr = Q + (batch_idx * n_heads + head_idx) * head_dim;
+        constexpr bool kDirectRegisterQueryFP16 =
+            (KV_TYPE == KVTypeTag::FP16 && HEAD_DIM == 256);
 
-        if constexpr (KV_TYPE == KVTypeTag::FP16)
+        if constexpr (!kDirectRegisterQueryFP16)
         {
-            // Store Q as FP16 in LDS — eliminates per-KV-position FP32→FP16 conversion
-            // Halves LDS bandwidth for Q reads (4B → 2B per element per lane)
-            Q_shared_h = reinterpret_cast<__half *>(smem);
-            for (int d = tid;
-                 active_thread && d < head_dim;
-                 d += logical_threads)
+            if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
-                Q_shared_h[d] = __float2half(Q_ptr[d]);
+                // Store Q as FP16 in LDS — eliminates per-KV-position FP32→FP16 conversion
+                // Halves LDS bandwidth for Q reads (4B → 2B per element per lane)
+                Q_shared_h = reinterpret_cast<__half *>(smem);
+                for (int d = tid;
+                     active_thread && d < head_dim;
+                     d += logical_threads)
+                {
+                    Q_shared_h[d] = __float2half(Q_ptr[d]);
+                }
+            }
+            else
+            {
+                Q_shared = reinterpret_cast<float *>(smem);
+                for (int d = tid * 2;
+                     active_thread && d + 1 < head_dim;
+                     d += logical_threads * 2)
+                {
+                    const float2 qv = reinterpret_cast<const float2 *>(Q_ptr + d)[0];
+                    reinterpret_cast<float2 *>(Q_shared + d)[0] = qv;
+                }
+                for (int d = (head_dim & ~1) + tid;
+                     active_thread && d < head_dim;
+                     d += logical_threads)
+                {
+                    Q_shared[d] = Q_ptr[d];
+                }
+            }
+            __syncthreads();
+            if constexpr (KV_TYPE == KVTypeTag::Q8_1)
+            {
+                if (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+                {
+                    float qv = (tid < head_dim) ? Q_shared[tid] : 0.0f;
+                    __syncthreads();
+                    qv = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                        qv, Q_shared, tid, head_dim, k_basis, rotary_dim);
+                    if (tid < head_dim)
+                    {
+                        Q_shared[tid] = qv;
+                    }
+                    __syncthreads();
+                }
             }
         }
-        else
-        {
-            Q_shared = reinterpret_cast<float *>(smem);
-            for (int d = tid * 2;
-                 active_thread && d + 1 < head_dim;
-                 d += logical_threads * 2)
-            {
-                const float2 qv = reinterpret_cast<const float2 *>(Q_ptr + d)[0];
-                reinterpret_cast<float2 *>(Q_shared + d)[0] = qv;
-            }
-            for (int d = (head_dim & ~1) + tid;
-                 active_thread && d < head_dim;
-                 d += logical_threads)
-            {
-                Q_shared[d] = Q_ptr[d];
-            }
-        }
-        __syncthreads();
 
         // =====================================================================
         // Thread-local O accumulators — only this lane's output dimensions
@@ -2605,12 +2730,20 @@ namespace
         const char *K_base = reinterpret_cast<const char*>(K_cache) + base_byte_off;
         const char *V_base = reinterpret_cast<const char*>(V_cache) + base_byte_off;
 
-        // LDS publication is complete. Hoist each lane's immutable FP16 query
-        // operands into registers so historical tokens incur no query LDS reads.
-        // The odd-width body retains its original ordered scalar arithmetic.
+        // Hoist each lane's immutable FP16 query operands into registers so
+        // historical tokens incur no query LDS reads. For FP16 HD256 we load
+        // directly from Q_ptr (zero LDS round-trip, bit-identical half2 conversion).
         __half2 query_pair[2]{};
         float query_odd[4]{};
-        if constexpr (KV_TYPE == KVTypeTag::FP16)
+        if constexpr (kDirectRegisterQueryFP16)
+        {
+            const float2 *Q_ptr2 = reinterpret_cast<const float2 *>(Q_ptr);
+            const float2 q0 = Q_ptr2[lane_id];
+            const float2 q1 = Q_ptr2[lane_id + WAVEFRONT_SIZE];
+            query_pair[0] = __halves2half2(__float2half(q0.x), __float2half(q0.y));
+            query_pair[1] = __halves2half2(__float2half(q1.x), __float2half(q1.y));
+        }
+        else if constexpr (KV_TYPE == KVTypeTag::FP16)
         {
             if ((head_dim & 1) == 0)
             {
@@ -2646,11 +2779,19 @@ namespace
         // even when a tiny ring is narrower than the logical wavefront count.
         // Unsigned addition admits the complete positive int-capacity range.
         const unsigned ring_capacity = static_cast<unsigned>(ring_row_capacity);
+        const bool ring_pow2 =
+            ring_row_capacity > 0 && ((ring_capacity & (ring_capacity - 1u)) == 0u);
         const unsigned physical_stride = ring_row_capacity > 0
-            ? static_cast<unsigned>(num_wavefronts) % ring_capacity
+            ? (ring_pow2
+                   ? (static_cast<unsigned>(num_wavefronts) & (ring_capacity - 1u))
+                   : (static_cast<unsigned>(num_wavefronts) % ring_capacity))
             : static_cast<unsigned>(num_wavefronts);
         unsigned physical_kv_pos = ring_row_capacity > 0
-            ? (static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) % ring_capacity
+            ? (ring_pow2
+                   ? ((static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) &
+                      (ring_capacity - 1u))
+                   : ((static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) %
+                      ring_capacity))
             : static_cast<unsigned>(kv_start + wavefront_id);
         for (int kv_pos = kv_start + wavefront_id;
              active_thread && kv_pos < kv_end;
@@ -2660,13 +2801,22 @@ namespace
                 physical_kv_pos -= ring_capacity;
             const char *K_pos =
                 K_base + physical_kv_pos * row_byte_stride;
+            const char *V_pos =
+                V_base + physical_kv_pos * row_byte_stride;
 
             // Type-dispatched K load + dot product
-            // FP16: half bandwidth, fdot2 for vectorized path (Q→FP16 on the fly)
+            // FP16: half bandwidth, fdot2 for vectorized path; on HD256 issue V loads
+            // immediately behind K so V RTT hides completely behind 6 shuffles + 2 exp2f!
             // Q8_1: inline dequant, ~3.5× BW savings
             // FP32: original vectorized path (float2)
             float partial_dot = 0.0f;
-            if constexpr (KV_TYPE == KVTypeTag::FP16)
+            if constexpr (kDirectRegisterQueryFP16)
+            {
+                const __half2 *K_ptr2 = reinterpret_cast<const __half2 *>(K_pos);
+                partial_dot = __builtin_amdgcn_fdot2(query_pair[0], K_ptr2[lane_id], partial_dot, false);
+                partial_dot = __builtin_amdgcn_fdot2(query_pair[1], K_ptr2[lane_id + WAVEFRONT_SIZE], partial_dot, false);
+            }
+            else if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
                 const __half *Kh = reinterpret_cast<const __half*>(K_pos);
                 if ((head_dim & 1) == 0)
@@ -2754,8 +2904,6 @@ namespace
             // Each lane owns at most four dimensions. Constant accumulator
             // indices avoid runtime register selection for every cached token;
             // all formats retain their original ordered arithmetic.
-            const char *V_pos =
-                V_base + physical_kv_pos * row_byte_stride;
             if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
                 const __half *Vh = reinterpret_cast<const __half*>(V_pos);
@@ -2765,7 +2913,8 @@ namespace
                     const int d = lane_id + o_idx * WAVEFRONT_SIZE;
                     if (d >= head_dim)
                         continue;
-                    O_lane[o_idx] = O_lane[o_idx] * scale_old + p * __half2float(Vh[d]);
+                    const float v_prod = p * __half2float(Vh[d]);
+                    O_lane[o_idx] = fmaf(scale_old, O_lane[o_idx], v_prod);
                 }
             }
             else if constexpr (KV_TYPE == KVTypeTag::Q8_1)
@@ -2833,7 +2982,15 @@ namespace
             block_m[wavefront_id] = m_local;
             block_l[wavefront_id] = l_local;
         }
-        if (active_thread && head_dim == 128)
+        if (active_thread && HEAD_DIM == 256)
+        {
+            const int base = wavefront_id * 256;
+            block_O[base + lane_id + 0 * WAVEFRONT_SIZE] = O_lane[0];
+            block_O[base + lane_id + 1 * WAVEFRONT_SIZE] = O_lane[1];
+            block_O[base + lane_id + 2 * WAVEFRONT_SIZE] = O_lane[2];
+            block_O[base + lane_id + 3 * WAVEFRONT_SIZE] = O_lane[3];
+        }
+        else if (active_thread && head_dim == 128)
         {
             const int base = wavefront_id * 128;
             block_O[base + lane_id] = O_lane[0];
@@ -2879,12 +3036,42 @@ namespace
         }
         __syncthreads(); // All threads hit this — wf_scales now visible
 
-        // Parallel output write — wavefront 0 lanes each handle their output dims
+        // Parallel coalesced output write — Split-Major [partial_idx * head_dim + d]
         if (active_thread && wavefront_id == 0)
         {
-            const int base = (batch_idx * n_heads + head_idx) * head_dim;
+            float *O_split_out = O_partial + static_cast<size_t>(partial_idx) * head_dim;
 
-            if (head_dim == 128)
+            if constexpr (HEAD_DIM == 256)
+            {
+                if (num_wavefronts == 4)
+                {
+                    const float ws0 = wf_scales[0], ws1 = wf_scales[1];
+                    const float ws2 = wf_scales[2], ws3 = wf_scales[3];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int d = lane_id + k * WAVEFRONT_SIZE;
+                        float sum = ws0 * block_O[0 * 256 + d];
+                        sum = fmaf(ws1, block_O[1 * 256 + d], sum);
+                        sum = fmaf(ws2, block_O[2 * 256 + d], sum);
+                        sum = fmaf(ws3, block_O[3 * 256 + d], sum);
+                        O_split_out[d] = sum;
+                    }
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int d = lane_id + k * WAVEFRONT_SIZE;
+                        float sum = 0.0f;
+                        for (int w = 0; w < num_wavefronts; w++)
+                            sum = fmaf(wf_scales[w], block_O[w * 256 + d], sum);
+                        O_split_out[d] = sum;
+                    }
+                }
+            }
+            else if (head_dim == 128)
             {
                 float sum0 = 0.0f;
                 float sum1 = 0.0f;
@@ -2912,10 +3099,8 @@ namespace
                     }
                 }
 
-                const int idx0 = (base + lane_id) * num_splits + split_idx;
-                const int idx1 = (base + lane_id + WAVEFRONT_SIZE) * num_splits + split_idx;
-                O_partial[idx0] = sum0;
-                O_partial[idx1] = sum1;
+                O_split_out[lane_id] = sum0;
+                O_split_out[lane_id + WAVEFRONT_SIZE] = sum1;
             }
             else
             {
@@ -2926,8 +3111,152 @@ namespace
                     {
                         sum += wf_scales[w] * block_O[w * head_dim + d];
                     }
-                    const int idx = (base + d) * num_splits + split_idx;
-                    O_partial[idx] = sum;
+                    O_split_out[d] = sum;
+                }
+            }
+        }
+        } // end else (kv_start < kv_len_runtime)
+
+        // =====================================================================
+        // Optional Single-Launch Fused Last-Block-Reduce (0-ULP bit-exact with
+        // `flash_decoding_reduce_mi50_kernel<true>`!).
+        // Every active split (`split_idx < row_num_splits`, including empty splits)
+        // publishes its partial writes via an agent-scope release atomic without
+        // flushing L1 on non-winning blocks. The last arriving split resets the
+        // counter to 0 for graph replay, issues a single agent-scope acquire fence
+        // (L1/GL0+GL1 invalidate only on the winning CTA), and runs the exact
+        // ascending merge.
+        // =====================================================================
+        if (fused_O_out && fused_split_done_counters)
+        {
+            const int lbr_num_splits =
+                row_num_splits <= FD_MAX_SPLITS_SUPPORTED
+                    ? row_num_splits
+                    : FD_MAX_SPLITS_SUPPORTED;
+            __shared__ int lbr_is_last;
+            __shared__ float lbr_global_l;
+            __shared__ float lbr_wf_max[4];
+            __shared__ float lbr_split_scales[FD_MAX_SPLITS_SUPPORTED];
+            __shared__ float lbr_split_l[FD_MAX_SPLITS_SUPPORTED];
+
+            __syncthreads();
+            if (tid == 0)
+            {
+                const int bh = batch_idx * n_heads + head_idx;
+                const unsigned prev = __hip_atomic_fetch_add(
+                    &fused_split_done_counters[bh],
+                    1u,
+                    __ATOMIC_RELEASE,
+                    __HIP_MEMORY_SCOPE_AGENT);
+                const bool last = (static_cast<int>(prev + 1u) == lbr_num_splits);
+                lbr_is_last = last ? 1 : 0;
+                if (last)
+                {
+                    __hip_atomic_store(
+                        &fused_split_done_counters[bh],
+                        0u,
+                        __ATOMIC_RELAXED,
+                        __HIP_MEMORY_SCOPE_AGENT);
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                }
+            }
+            __syncthreads();
+
+            if (lbr_is_last)
+            {
+                const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
+                float local_m = -FLT_MAX;
+                float local_l = 0.0f;
+                if (tid < lbr_num_splits)
+                {
+                    local_m = m_partial[base_idx + tid];
+                    local_l = l_partial[base_idx + tid];
+                }
+                const float wf_m = wavefrontReduceMax(local_m);
+                if (lane_id == 0)
+                    lbr_wf_max[wavefront_id] = wf_m;
+                __syncthreads();
+                const float m_max = fmaxf(
+                    fmaxf(lbr_wf_max[0], lbr_wf_max[1]),
+                    fmaxf(lbr_wf_max[2], lbr_wf_max[3]));
+                if (tid < lbr_num_splits)
+                {
+                    lbr_split_scales[tid] = expf(local_m - m_max);
+                    lbr_split_l[tid] = local_l;
+                }
+                __syncthreads();
+                if (tid == 0)
+                {
+                    float l_sum = 0.0f;
+                    for (int s = 0; s < lbr_num_splits; ++s)
+                    {
+                        l_sum += lbr_split_scales[s] * lbr_split_l[s];
+                    }
+                    lbr_global_l = l_sum;
+                }
+                __syncthreads();
+
+                const float inv_l = (lbr_global_l > 0.0f) ? (1.0f / lbr_global_l) : 0.0f;
+                float *O_out = fused_O_out +
+                    static_cast<size_t>(batch_idx * n_heads + head_idx) *
+                        static_cast<size_t>(head_dim);
+                bool hadamard_lbr_written = false;
+                if constexpr (KV_TYPE == KVTypeTag::Q8_1)
+                {
+                    if (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+                    {
+                        extern __shared__ char lbr_smem[];
+                        float *lbr_hadamard_head = reinterpret_cast<float *>(lbr_smem);
+                        const size_t hd_stride = static_cast<size_t>(head_dim);
+                        float ov = 0.0f;
+                        if (tid < head_dim)
+                        {
+                            const float *O_split =
+                                O_partial + static_cast<size_t>(base_idx) * hd_stride + tid;
+                            float O_sum = 0.0f;
+                            for (int s = 0; s < lbr_num_splits; ++s)
+                            {
+                                O_sum += lbr_split_scales[s] * O_split[static_cast<size_t>(s) * hd_stride];
+                            }
+                            ov = O_sum * inv_l;
+                        }
+                        ov = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                            ov, lbr_hadamard_head, tid, head_dim, v_basis, 0);
+                        if (tid < head_dim)
+                        {
+                            O_out[tid] = ov;
+                        }
+                        hadamard_lbr_written = true;
+                    }
+                }
+                if (!hadamard_lbr_written)
+                {
+                if constexpr (HEAD_DIM == 256)
+                {
+                    const float *O_split =
+                        O_partial + static_cast<size_t>(base_idx) * 256u + tid;
+                    float O_sum = 0.0f;
+                    for (int s = 0; s < lbr_num_splits; ++s)
+                    {
+                        O_sum += lbr_split_scales[s] * O_split[static_cast<size_t>(s) * 256u];
+                    }
+                    O_out[tid] = O_sum * inv_l;
+                }
+                else
+                {
+                    const size_t hd_stride = static_cast<size_t>(head_dim);
+                    for (int d = tid; d < head_dim; d += static_cast<int>(blockDim.x))
+                    {
+                        const float *O_split =
+                            O_partial + static_cast<size_t>(base_idx) * hd_stride + d;
+                        float O_sum = 0.0f;
+                        for (int s = 0; s < lbr_num_splits; ++s)
+                        {
+                            O_sum += lbr_split_scales[s] * O_split[static_cast<size_t>(s) * hd_stride];
+                        }
+                        O_out[d] = O_sum * inv_l;
+                    }
+                }
                 }
             }
         }
@@ -2939,7 +3268,10 @@ namespace
      * @brief Flash Decoding reduction kernel
      *
      * Combines partial outputs from all splits using stable softmax merge.
+     * @tparam SplitMajor True when O_partial uses coalesced [(batch*n_heads+head)*num_splits + split, d]
+     *         layout (flash_decoding_mi50_kernel); false for dimension-major WMMA verifier partials.
      */
+    template <bool SplitMajor = false>
     __global__ __launch_bounds__(256, 4)
     void flash_decoding_reduce_mi50_kernel(
         const float *__restrict__ O_partial,
@@ -2956,7 +3288,9 @@ namespace
         bool forced_splits_present,
         int forced_splits,
         bool forced_tpb_present,
-        int forced_tpb)
+        int forced_tpb,
+        const int *__restrict__ direct_post_append_cached_tokens = nullptr,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None)
     {
         const int head_idx = blockIdx.x;
         const int batch_idx = blockIdx.y;
@@ -2966,8 +3300,17 @@ namespace
         const int tid = threadIdx.x;
         const int param_row =
             row_mode != FlashDecodeRowMode::OrdinaryBatch ? batch_idx : 0;
-        const int row_kv_len =
-            device_params ? device_params[param_row].kv_len : kv_len;
+        int row_kv_len = kv_len;
+        if (device_params)
+        {
+            row_kv_len = device_params[param_row].kv_len;
+        }
+        else if (direct_post_append_cached_tokens &&
+                 row_mode == FlashDecodeRowMode::OrdinaryBatch)
+        {
+            const int raw_kv_len = *direct_post_append_cached_tokens;
+            row_kv_len = raw_kv_len > 1 ? raw_kv_len : 1;
+        }
         const int row_num_splits =
             selectDecodeRowConfig(
                 row_kv_len,
@@ -2982,23 +3325,44 @@ namespace
                 .splits;
         const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
 
-        // Find global max and compute scales
+        // Parallel multi-wave m_max + parallel expf across up to 128 splits, preserving exact ascending l_sum FMA order.
         __shared__ float global_l;
-        __shared__ float split_scales[32]; // Support up to 32 splits
+        __shared__ float wf_max[4];
+        __shared__ float split_scales[FD_MAX_SPLITS_SUPPORTED];
+        __shared__ float split_l[FD_MAX_SPLITS_SUPPORTED];
 
+        const int clamped_row_splits =
+            row_num_splits <= FD_MAX_SPLITS_SUPPORTED ? row_num_splits : FD_MAX_SPLITS_SUPPORTED;
+        float local_m = -FLT_MAX;
+        for (int s = tid; s < clamped_row_splits; s += static_cast<int>(blockDim.x))
+        {
+            local_m = fmaxf(local_m, m_partial[base_idx + s]);
+        }
+        const float wave_m = wavefrontReduceMax(local_m);
+        const int reduce_wf = tid / WAVEFRONT_SIZE;
+        const int reduce_lane = tid % WAVEFRONT_SIZE;
+        const int reduce_wfs =
+            static_cast<int>(blockDim.x) / WAVEFRONT_SIZE > 0
+                ? static_cast<int>(blockDim.x) / WAVEFRONT_SIZE
+                : 1;
+        if (reduce_lane == 0)
+            wf_max[reduce_wf] = wave_m;
+        __syncthreads();
+        float m_max = wf_max[0];
+        for (int w = 1; w < reduce_wfs; ++w)
+            m_max = fmaxf(m_max, wf_max[w]);
+        for (int s = tid; s < clamped_row_splits; s += static_cast<int>(blockDim.x))
+        {
+            split_scales[s] = expf(m_partial[base_idx + s] - m_max);
+            split_l[s] = l_partial[base_idx + s];
+        }
+        __syncthreads();
         if (tid == 0)
         {
-            float m_max = -FLT_MAX;
-            for (int s = 0; s < row_num_splits; s++)
-            {
-                m_max = fmaxf(m_max, m_partial[base_idx + s]);
-            }
             float l_sum = 0.0f;
-            for (int s = 0; s < row_num_splits; s++)
+            for (int s = 0; s < clamped_row_splits; s++)
             {
-                float scale = expf(m_partial[base_idx + s] - m_max);
-                split_scales[s] = scale;
-                l_sum += scale * l_partial[base_idx + s];
+                l_sum += split_scales[s] * split_l[s];
             }
             global_l = l_sum;
         }
@@ -3014,6 +3378,66 @@ namespace
         const int vectorized_elements =
             (output_end - output_begin) & ~1;
 
+        if (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+        {
+            extern __shared__ float hadamard_head[];
+            float ov = 0.0f;
+            if (tid < head_dim)
+            {
+                float O_sum = 0.0f;
+                if constexpr (SplitMajor)
+                {
+                    const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + tid;
+                    for (int s = 0; s < row_num_splits; ++s)
+                    {
+                        O_sum += split_scales[s] * O_split[static_cast<size_t>(s) * head_dim];
+                    }
+                }
+                else
+                {
+                    const int split_base = (head_base + tid) * num_splits;
+                    for (int s = 0; s < row_num_splits; ++s)
+                    {
+                        O_sum += split_scales[s] * O_partial[split_base + s];
+                    }
+                }
+                ov = O_sum * inv_l;
+            }
+            ov = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                ov, hadamard_head, tid, head_dim, v_basis, 0);
+            if (tid < head_dim)
+            {
+                O_out[tid] = ov;
+            }
+            return;
+        }
+
+        if constexpr (SplitMajor)
+        {
+            if (blockDim.x == 128 && (output_end - output_begin) == 128)
+            {
+                const int d = output_begin + tid;
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                float O_sum = 0.0f;
+                int s = 0;
+                for (; s + 3 < row_num_splits; s += 4)
+                {
+                    const float v0 = O_split[static_cast<size_t>(s + 0) * head_dim];
+                    const float v1 = O_split[static_cast<size_t>(s + 1) * head_dim];
+                    const float v2 = O_split[static_cast<size_t>(s + 2) * head_dim];
+                    const float v3 = O_split[static_cast<size_t>(s + 3) * head_dim];
+                    O_sum += split_scales[s + 0] * v0;
+                    O_sum += split_scales[s + 1] * v1;
+                    O_sum += split_scales[s + 2] * v2;
+                    O_sum += split_scales[s + 3] * v3;
+                }
+                for (; s < row_num_splits; ++s)
+                    O_sum += split_scales[s] * O_split[static_cast<size_t>(s) * head_dim];
+                O_out[d] = O_sum * inv_l;
+                return;
+            }
+        }
+
         /*
          * One wave owns each output tile. The scalar softmax merge is
          * intentionally repeated by each tile, while every output component
@@ -3026,13 +3450,41 @@ namespace
             const int d = output_begin + offset;
             float O_sum0 = 0.0f;
             float O_sum1 = 0.0f;
-            const int split_base0 = (head_base + d + 0) * num_splits;
-            const int split_base1 = (head_base + d + 1) * num_splits;
-            for (int s = 0; s < row_num_splits; s++)
+            if constexpr (SplitMajor)
             {
-                const float scale = split_scales[s];
-                O_sum0 += scale * O_partial[split_base0 + s];
-                O_sum1 += scale * O_partial[split_base1 + s];
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                const bool aligned2 = ((head_dim & 1) == 0) && ((d & 1) == 0);
+                if (aligned2)
+                {
+                    for (int s = 0; s < row_num_splits; s++)
+                    {
+                        const float scale = split_scales[s];
+                        const float2 ov = *reinterpret_cast<const float2 *>(O_split + static_cast<size_t>(s) * head_dim);
+                        O_sum0 += scale * ov.x;
+                        O_sum1 += scale * ov.y;
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < row_num_splits; s++)
+                    {
+                        const float scale = split_scales[s];
+                        const float *row_p = O_split + static_cast<size_t>(s) * head_dim;
+                        O_sum0 += scale * row_p[0];
+                        O_sum1 += scale * row_p[1];
+                    }
+                }
+            }
+            else
+            {
+                const int split_base0 = (head_base + d + 0) * num_splits;
+                const int split_base1 = (head_base + d + 1) * num_splits;
+                for (int s = 0; s < row_num_splits; s++)
+                {
+                    const float scale = split_scales[s];
+                    O_sum0 += scale * O_partial[split_base0 + s];
+                    O_sum1 += scale * O_partial[split_base1 + s];
+                }
             }
             reinterpret_cast<float2 *>(O_out + d)[0] = make_float2(O_sum0 * inv_l, O_sum1 * inv_l);
         }
@@ -3042,12 +3494,44 @@ namespace
              d += blockDim.x)
         {
             float O_sum = 0.0f;
-            const int split_base = (head_base + d) * num_splits;
-            for (int s = 0; s < row_num_splits; s++)
+            if constexpr (SplitMajor)
             {
-                O_sum += split_scales[s] * O_partial[split_base + s];
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                for (int s = 0; s < row_num_splits; s++)
+                    O_sum += split_scales[s] * O_split[static_cast<size_t>(s) * head_dim];
+            }
+            else
+            {
+                const int split_base = (head_base + d) * num_splits;
+                for (int s = 0; s < row_num_splits; s++)
+                    O_sum += split_scales[s] * O_partial[split_base + s];
             }
             O_out[d] = O_sum * inv_l;
+        }
+    }
+
+#include "ROCmFlashAttentionDecodeGQA.cuh"
+
+    __global__ __launch_bounds__(256, 4)
+    void rocm_fa_apply_hadamard_heads_fp32_kernel(
+        float *__restrict__ O,
+        int total_heads,
+        int head_dim,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis)
+    {
+        __shared__ float head_buf[256];
+        const int tid = static_cast<int>(threadIdx.x);
+        for (int h = static_cast<int>(blockIdx.x); h < total_heads; h += static_cast<int>(gridDim.x))
+        {
+            float *row = O + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+            float ov = (tid < head_dim) ? row[tid] : 0.0f;
+            ov = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                ov, head_buf, tid, head_dim, v_basis, 0);
+            if (tid < head_dim)
+            {
+                row[tid] = ov;
+            }
+            __syncthreads();
         }
     }
 
@@ -3104,7 +3588,10 @@ static int launch_device_resident_prefill(
     int context_phase_block_slots = 0,
     int device_direct_partition_limit = 0,
     int reducer_dimension_wavefronts = 0,
-    int reducer_block_slots = 0)
+    int reducer_block_slots = 0,
+    llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    int rotary_dim = 0)
 {
     if (!Q || !K || !V || !O || !hip_stream ||
         batch_size <= 0 || seq_len <= 0 ||
@@ -3289,7 +3776,10 @@ static int launch_device_resident_prefill(
                 0,
                 device_direct_partition_limit,
                 0,
-                0);
+                0,
+                k_basis,
+                llaminar2::kv_hadamard::KVHadamardBasis::None,
+                rotary_dim);
         if (direct_status != 0)
         {
             printf("[launch_device_resident_prefill] Guarded direct launch failed\n");
@@ -3375,7 +3865,8 @@ static int launch_device_resident_prefill(
             grid,block,lds_layout.total_size,hip_stream,
             Q,K,V,O,batch_size,seq_len,kv_len,n_heads,n_kv_heads,head_dim,softmax_scale,
             causal,window_size,position_offset,device_params,mask,tile_q,tile_kv,head_start,gqa_n_rep,
-            O_partial,m_partial,l_partial,max_context_partitions,context_partition_slots,device_direct_partition_limit);
+            O_partial,m_partial,l_partial,max_context_partitions,context_partition_slots,device_direct_partition_limit,
+            k_basis,rotary_dim);
 #endif
     }
     else if (head_dim == 64 && tile_q == 64 && tile_kv == 64)
@@ -3394,7 +3885,8 @@ static int launch_device_resident_prefill(
             O_partial, m_partial, l_partial,
             max_context_partitions,
             context_partition_slots,
-            device_direct_partition_limit);
+            device_direct_partition_limit,
+            k_basis, rotary_dim);
     }
     else if (head_dim == 128 && tile_q == 64 && tile_kv == 32)
     {
@@ -3412,7 +3904,8 @@ static int launch_device_resident_prefill(
             O_partial, m_partial, l_partial,
             max_context_partitions,
             context_partition_slots,
-            device_direct_partition_limit);
+            device_direct_partition_limit,
+            k_basis, rotary_dim);
     }
     else if (threads_per_row == 4)
     {
@@ -3430,7 +3923,8 @@ static int launch_device_resident_prefill(
             O_partial, m_partial, l_partial,
             max_context_partitions,
             context_partition_slots,
-            device_direct_partition_limit);
+            device_direct_partition_limit,
+            k_basis, rotary_dim);
     }
     else if (head_dim == 256 && tile_q == 16 && tile_kv == 16)
     {
@@ -3448,7 +3942,8 @@ static int launch_device_resident_prefill(
             O_partial, m_partial, l_partial,
             max_context_partitions,
             context_partition_slots,
-            device_direct_partition_limit);
+            device_direct_partition_limit,
+            k_basis, rotary_dim);
     }
     else
     {
@@ -3466,7 +3961,8 @@ static int launch_device_resident_prefill(
             O_partial, m_partial, l_partial,
             max_context_partitions,
             context_partition_slots,
-            device_direct_partition_limit);
+            device_direct_partition_limit,
+            k_basis, rotary_dim);
     }
 
     hipError_t error = hipGetLastError();
@@ -3524,6 +4020,33 @@ static int launch_device_resident_prefill(
             return -1;
         }
     }
+    if constexpr (KV_TYPE == KVTypeTag::Q8_1)
+    {
+        if (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+        {
+            const long long total_heads_ll =
+                static_cast<long long>(batch_size) * static_cast<long long>(seq_len) * static_cast<long long>(n_heads);
+            if (total_heads_ll <= 0 || total_heads_ll > std::numeric_limits<int>::max())
+            {
+                printf("[launch_device_resident_prefill] Invalid Hadamard output head count\n");
+                return -1;
+            }
+            const int total_heads = static_cast<int>(total_heads_ll);
+            const int grid_x = std::min(total_heads, 65535);
+            const int block_x = head_dim <= 64 ? 64 : (head_dim <= 128 ? 128 : 256);
+            hipLaunchKernelGGL(
+                rocm_fa_apply_hadamard_heads_fp32_kernel,
+                dim3(grid_x), dim3(block_x), 0, hip_stream,
+                O, total_heads, head_dim, v_basis);
+            error = hipGetLastError();
+            if (error != hipSuccess)
+            {
+                printf("[launch_device_resident_prefill] Hadamard output inverse launch failed: %s\n",
+                       hipGetErrorString(error));
+                return -1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -3543,7 +4066,15 @@ static int launch_decode(
     int num_splits,
     const llaminar2::attention::AttentionDeviceParams *device_params,
     hipStream_t hip_stream,
-    int head_start = 0, int gqa_n_rep = 0)
+    int head_start = 0, int gqa_n_rep = 0,
+    const int *direct_post_append_cached_tokens = nullptr,
+    const int *direct_ring_head = nullptr,
+    int direct_ring_capacity = 0,
+    int direct_kv_stride = 0,
+    unsigned *fused_split_done_counters = nullptr,
+    llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    int rotary_dim = 0)
 {
     if (!Q || !K_cache || !V_cache || !O || !O_partial || !m_partial ||
         !l_partial || !hip_stream || batch_size <= 0 || kv_len <= 0 ||
@@ -3589,52 +4120,113 @@ static int launch_decode(
         forced_tpb_present ? *rocm_env.fa_decode_tpb : 0;
 
     // Split-K kernel (type-dispatched via template)
-    // FP16 path stores Q as half in shared memory (halves LDS usage + bandwidth)
+    // FP16 + HD256 loads Q directly into lane registers (0 B dynamic LDS);
+    // other FP16 shapes store Q as half in LDS.
     size_t smem_size;
     if constexpr (KV_TYPE == KVTypeTag::FP16) {
-        smem_size = head_dim * sizeof(__half);
+        smem_size = (head_dim == 256) ? 0u : static_cast<size_t>(head_dim) * sizeof(__half);
     } else {
-        smem_size = head_dim * sizeof(float);
+        smem_size = static_cast<size_t>(head_dim) * sizeof(float);
     }
     const dim3 grid_split(n_heads, num_splits, batch_size);
     constexpr int physical_threads = 256;
-
-    hipLaunchKernelGGL(
-        (head_dim == 256
-             ? flash_decoding_mi50_kernel<KV_TYPE, 256>
-             : flash_decoding_mi50_kernel<KV_TYPE, 0>),
-        grid_split, dim3(physical_threads), smem_size, hip_stream,
+    const bool allow_gqa_decode =
+        llaminar2::rocm::recording_verifier_engine ==
+        llaminar2::rocm::VerifierAttentionEngine::Automatic;
+    const bool launched_gqa = allow_gqa_decode && rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
         Q, K_cache, V_cache,
         O_partial, m_partial, l_partial,
-        kv_len, n_heads, n_kv_heads, head_dim,
-        num_splits, softmax_scale, device_params,
+        batch_size, kv_len,
+        n_heads, n_kv_heads, head_dim, num_splits,
+        softmax_scale, device_params,
         FlashDecodeRowMode::OrdinaryBatch,
         /*query_rows_per_request=*/1,
         num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb,
-        head_start, gqa_n_rep);
+        forced_splits_present, forced_splits,
+        forced_tpb_present, forced_tpb,
+        head_start, gqa_n_rep,
+        direct_post_append_cached_tokens,
+        direct_ring_head,
+        direct_ring_capacity,
+        direct_kv_stride,
+        hip_stream,
+        k_basis,
+        rotary_dim);
 
-    // Reduction kernel (unchanged — operates on FP32 partials only)
-    const int output_tiles = head_dim >= 256 ? 2 : 1;
-    dim3 grid_reduce(n_heads, batch_size, output_tiles);
-    dim3 block_reduce(64);
+    // Parallel multi-CU reduction beats serial single-CU Fused LBR at >32 splits.
+    const bool use_fused_lbr =
+        (!launched_gqa && fused_split_done_counters != nullptr && num_splits <= FD_MAX_SPLITS_SUPPORTED);
 
-    hipLaunchKernelGGL(
-        flash_decoding_reduce_mi50_kernel,
-        grid_reduce, block_reduce, 0, hip_stream,
-        O_partial, m_partial, l_partial, O,
-        n_heads, head_dim, num_splits,
-        kv_len,
-        device_params,
-        FlashDecodeRowMode::OrdinaryBatch,
-        num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb);
+    if (!launched_gqa)
+    {
+        hipLaunchKernelGGL(
+            (head_dim == 256
+                 ? flash_decoding_mi50_kernel<KV_TYPE, 256>
+                 : flash_decoding_mi50_kernel<KV_TYPE, 0>),
+            grid_split, dim3(physical_threads), smem_size, hip_stream,
+            Q, K_cache, V_cache,
+            O_partial, m_partial, l_partial,
+            kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, softmax_scale, device_params,
+            FlashDecodeRowMode::OrdinaryBatch,
+            /*query_rows_per_request=*/1,
+            num_cus,
+            forced_splits_present,
+            forced_splits,
+            forced_tpb_present,
+            forced_tpb,
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens,
+            direct_ring_head,
+            direct_ring_capacity,
+            direct_kv_stride,
+            use_fused_lbr ? O : nullptr,
+            fused_split_done_counters,
+            k_basis, v_basis, rotary_dim);
+    }
+
+    if (!use_fused_lbr)
+    {
+        if (launched_gqa)
+        {
+            rocm_gqa_decode_detail::launchROCmGQADecodeReduce(
+                O_partial, m_partial, l_partial, O,
+                batch_size, n_heads, head_dim, num_splits, kv_len,
+                device_params, FlashDecodeRowMode::OrdinaryBatch, num_cus,
+                forced_splits_present, forced_splits,
+                forced_tpb_present, forced_tpb,
+                direct_post_append_cached_tokens,
+                hip_stream,
+                v_basis);
+        }
+        else
+        {
+            // Reduction kernel (coalesced Split-Major O_partial layout)
+            const bool need_hadamard_v = (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None);
+            const int output_tiles = need_hadamard_v ? 1 : (head_dim >= 256 ? 2 : 1);
+            dim3 grid_reduce(n_heads, batch_size, output_tiles);
+            dim3 block_reduce(need_hadamard_v
+                                  ? (head_dim <= 64 ? 64 : (head_dim <= 128 ? 128 : 256))
+                                  : (head_dim == 256 ? 128 : 64));
+            const size_t reduce_smem = need_hadamard_v ? static_cast<size_t>(head_dim) * sizeof(float) : 0u;
+
+            hipLaunchKernelGGL(
+                flash_decoding_reduce_mi50_kernel<true>,
+                grid_reduce, block_reduce, reduce_smem, hip_stream,
+                O_partial, m_partial, l_partial, O,
+                n_heads, head_dim, num_splits,
+                kv_len,
+                device_params,
+                FlashDecodeRowMode::OrdinaryBatch,
+                num_cus,
+                forced_splits_present,
+                forced_splits,
+                forced_tpb_present,
+                forced_tpb,
+                direct_post_append_cached_tokens,
+                v_basis);
+        }
+    }
 
     (void)hipGetLastError();  // Clear stale errors
     hipError_t err = hipGetLastError();
@@ -3681,7 +4273,10 @@ static int launch_grouped_decode(
     const llaminar2::attention::AttentionDeviceParams *device_params,
     hipStream_t hip_stream,
     int head_start,
-    int gqa_n_rep)
+    int gqa_n_rep,
+    llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+    int rotary_dim = 0)
 {
     static_assert(
         ROW_MODE != FlashDecodeRowMode::OrdinaryBatch,
@@ -3765,12 +4360,13 @@ static int launch_grouped_decode(
         1.0f / sqrtf(static_cast<float>(head_dim));
     const size_t smem_size =
         KV_TYPE == KVTypeTag::FP16
-            ? static_cast<size_t>(head_dim) * sizeof(__half)
+            ? ((head_dim == 256) ? 0u : static_cast<size_t>(head_dim) * sizeof(__half))
             : static_cast<size_t>(head_dim) * sizeof(float);
 
     /* Clear a pre-existing asynchronous launch error before attributing one. */
     (void)hipGetLastError();
 
+    bool launched_gqa = false;
     if (native_verifier)
     {
         const int native_ratio = gqa_n_rep > 0 ? gqa_n_rep : n_heads / n_kv_heads;
@@ -3785,38 +4381,67 @@ static int launch_grouped_decode(
     }
     else
     {
-        const dim3 split_grid(n_heads, max_num_splits, row_count);
-        constexpr int physical_threads = 256;
-        hipLaunchKernelGGL(
-            (head_dim == 256
-                 ? flash_decoding_mi50_kernel<KV_TYPE, 256>
-                 : flash_decoding_mi50_kernel<KV_TYPE, 0>),
-            split_grid,
-            dim3(physical_threads),
-            smem_size,
+        const bool allow_gqa_decode = (requested_engine == VerifierEngine::Automatic);
+        launched_gqa = allow_gqa_decode && rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
+            Q, K_cache, V_cache,
+            O_partial, m_partial, l_partial,
+            row_count, max_kv_len,
+            n_heads, n_kv_heads, head_dim, max_num_splits,
+            softmax_scale, device_params,
+            ROW_MODE, query_rows_per_request, num_cus,
+            forced_splits_present, forced_splits,
+            forced_tpb_present, forced_tpb,
+            head_start, gqa_n_rep,
+            static_cast<const int *>(nullptr),
+            static_cast<const int *>(nullptr),
+            0, 0,
             hip_stream,
-            Q,
-            K_cache,
-            V_cache,
-            O_partial,
-            m_partial,
-            l_partial,
-            max_kv_len,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_num_splits,
-            softmax_scale,
-            device_params,
-            ROW_MODE,
-            query_rows_per_request,
-            num_cus,
-            forced_splits_present,
-            forced_splits,
-            forced_tpb_present,
-            forced_tpb,
-            head_start,
-            gqa_n_rep);
+            k_basis,
+            rotary_dim);
+        if (!launched_gqa)
+        {
+            const dim3 split_grid(n_heads, max_num_splits, row_count);
+            constexpr int physical_threads = 256;
+            hipLaunchKernelGGL(
+                (head_dim == 256
+                     ? flash_decoding_mi50_kernel<KV_TYPE, 256>
+                     : flash_decoding_mi50_kernel<KV_TYPE, 0>),
+                split_grid,
+                dim3(physical_threads),
+                smem_size,
+                hip_stream,
+                Q,
+                K_cache,
+                V_cache,
+                O_partial,
+                m_partial,
+                l_partial,
+                max_kv_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                max_num_splits,
+                softmax_scale,
+                device_params,
+                ROW_MODE,
+                query_rows_per_request,
+                num_cus,
+                forced_splits_present,
+                forced_splits,
+                forced_tpb_present,
+                forced_tpb,
+                head_start,
+                gqa_n_rep,
+                static_cast<const int *>(nullptr),
+                static_cast<const int *>(nullptr),
+                0,
+                0,
+                static_cast<float *>(nullptr),
+                static_cast<unsigned *>(nullptr),
+                k_basis,
+                llaminar2::kv_hadamard::KVHadamardBasis::None,
+                rotary_dim);
+        }
     }
     hipError_t error = hipGetLastError();
     if (error != hipSuccess)
@@ -3826,29 +4451,53 @@ static int launch_grouped_decode(
         return -1;
     }
 
-    const int output_tiles = head_dim >= 256 ? 2 : 1;
-    const dim3 reduce_grid(n_heads, row_count, output_tiles);
-    hipLaunchKernelGGL(
-        flash_decoding_reduce_mi50_kernel,
-        reduce_grid,
-        dim3(64),
-        0,
-        hip_stream,
-        O_partial,
-        m_partial,
-        l_partial,
-        O,
-        n_heads,
-        head_dim,
-        max_num_splits,
-        max_kv_len,
-        device_params,
-        ROW_MODE,
-        num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb);
+    if (launched_gqa)
+    {
+        rocm_gqa_decode_detail::launchROCmGQADecodeReduce(
+            O_partial, m_partial, l_partial, O,
+            row_count, n_heads, head_dim, max_num_splits, max_kv_len,
+            device_params, ROW_MODE, num_cus,
+            forced_splits_present, forced_splits,
+            forced_tpb_present, forced_tpb,
+            static_cast<const int *>(nullptr),
+            hip_stream,
+            v_basis);
+    }
+    else
+    {
+        const bool need_hadamard_v = (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None);
+        const int output_tiles = need_hadamard_v ? 1 : (head_dim >= 256 ? 2 : 1);
+        const dim3 reduce_grid(n_heads, row_count, output_tiles);
+        const dim3 reduce_block(need_hadamard_v
+                                    ? (head_dim <= 64 ? 64 : (head_dim <= 128 ? 128 : 256))
+                                    : ((!native_verifier && head_dim == 256) ? 128 : 64));
+        const size_t reduce_smem = need_hadamard_v ? static_cast<size_t>(head_dim) * sizeof(float) : 0u;
+        hipLaunchKernelGGL(
+            (native_verifier
+                 ? flash_decoding_reduce_mi50_kernel<false>
+                 : flash_decoding_reduce_mi50_kernel<true>),
+            reduce_grid,
+            reduce_block,
+            reduce_smem,
+            hip_stream,
+            O_partial,
+            m_partial,
+            l_partial,
+            O,
+            n_heads,
+            head_dim,
+            max_num_splits,
+            max_kv_len,
+            device_params,
+            ROW_MODE,
+            num_cus,
+            forced_splits_present,
+            forced_splits,
+            forced_tpb_present,
+            forced_tpb,
+            static_cast<const int *>(nullptr),
+            v_basis);
+    }
     error = hipGetLastError();
     if (error != hipSuccess)
     {
@@ -3979,6 +4628,34 @@ extern "C"
             device_params, mask,
             static_cast<hipStream_t>(stream),
             head_start, gqa_n_rep);
+    }
+
+    int hipFlashAttn_prefill_fa2_q8_1_hadamard(
+        const float *Q, const void *K, const void *V, float *O,
+        int batch_size, int seq_len, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        bool causal, int window_size, int position_offset,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const float *mask,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        return launch_device_resident_prefill<KVTypeTag::Q8_1>(
+            Q, K, V, O,
+            batch_size, seq_len, kv_len,
+            n_heads, n_kv_heads, head_dim,
+            causal, window_size, position_offset,
+            device_params, mask,
+            static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            nullptr, nullptr, nullptr,
+            0, 0, 0, 0, 0, 0, 0,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
     }
 
     /**
@@ -4143,6 +4820,50 @@ extern "C"
             reducer_block_slots);
     }
 
+    int hipFlashAttn_prefill_fa2_q8_1_context_parallel_hadamard(
+        const float *Q, const void *K, const void *V, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int seq_len, int kv_capacity,
+        int n_heads, int n_kv_heads, int head_dim,
+        bool causal, int window_size, int position_offset,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const float *mask,
+        int context_partition_size,
+        int max_context_partitions,
+        int context_partition_slots,
+        int context_phase_block_slots,
+        int device_direct_partition_limit,
+        int reducer_dimension_wavefronts,
+        int reducer_block_slots,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        return launch_device_resident_prefill<
+            KVTypeTag::Q8_1,
+            true>(
+            Q, K, V, O,
+            batch_size, seq_len, kv_capacity,
+            n_heads, n_kv_heads, head_dim,
+            causal, window_size, position_offset,
+            device_params, mask,
+            static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            O_partial, m_partial, l_partial,
+            context_partition_size,
+            max_context_partitions,
+            context_partition_slots,
+            context_phase_block_slots,
+            device_direct_partition_limit,
+            reducer_dimension_wavefronts,
+            reducer_block_slots,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
+    }
+
     /**
      * @brief Launch Flash Decoding kernel for MI50 (FP32 KV cache)
      */
@@ -4236,6 +4957,185 @@ extern "C"
             batch_size, kv_len, n_heads, n_kv_heads, head_dim,
             num_splits, device_params, static_cast<hipStream_t>(stream),
             head_start, gqa_n_rep);
+    }
+
+    int hipFlashAttn_decode_q8_1_hadamard(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        if (head_dim % 32 != 0)
+        {
+            printf("[hipFlashAttn_decode_q8_1_hadamard] Error: head_dim must be multiple of 32 for Q8_1 (got %d)\n", head_dim);
+            return -1;
+        }
+        return launch_decode<KVTypeTag::Q8_1>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            nullptr, nullptr, 0, 0, nullptr,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
+    }
+
+    /**
+     * @brief Single-launch FlashDecode + inline device-count derivation + fused last-block-reduce.
+     */
+    int hipFlashAttn_decode_fp32_fused(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::FP32>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_fp16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::FP16>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_bf16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::BF16>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_q8_1_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        if (head_dim % 32 != 0)
+        {
+            printf("[hipFlashAttn_decode_q8_1_fused] Error: head_dim must be multiple of 32 for Q8_1 (got %d)\n", head_dim);
+            return -1;
+        }
+        return launch_decode<KVTypeTag::Q8_1>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_q8_1_fused_hadamard(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        if (head_dim % 32 != 0)
+        {
+            printf("[hipFlashAttn_decode_q8_1_fused_hadamard] Error: head_dim must be multiple of 32 for Q8_1 (got %d)\n", head_dim);
+            return -1;
+        }
+        return launch_decode<KVTypeTag::Q8_1>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
     }
 
     /**
@@ -4348,6 +5248,38 @@ extern "C"
             head_start, gqa_n_rep);
     }
 
+    int hipFlashAttn_decode_q8_1_grouped_verifier_rows_hadamard(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int verifier_rows, int max_kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        if (head_dim % 32 != 0)
+            return -1;
+        return launch_grouped_decode<
+            KVTypeTag::Q8_1,
+            FlashDecodeRowMode::SharedKVVerifier>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            verifier_rows,
+            /*query_rows_per_request=*/1,
+            max_kv_len,
+            n_heads, n_kv_heads, head_dim,
+            max_num_splits, device_params,
+            static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
+    }
+
     /**
      * @brief Launch independent FP32 request banks through one grouped decode.
      */
@@ -4456,6 +5388,38 @@ extern "C"
             max_num_splits, device_params,
             static_cast<hipStream_t>(stream),
             head_start, gqa_n_rep);
+    }
+
+    int hipFlashAttn_decode_q8_1_grouped_request_rows_hadamard(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int request_count, int query_rows, int max_kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream,
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        if (head_dim % 32 != 0)
+            return -1;
+        return launch_grouped_decode<
+            KVTypeTag::Q8_1,
+            FlashDecodeRowMode::IndependentRequest>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            request_count * query_rows,
+            query_rows,
+            max_kv_len,
+            n_heads, n_kv_heads, head_dim,
+            max_num_splits, device_params,
+            static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw),
+            static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw),
+            rotary_dim);
     }
 
     /**

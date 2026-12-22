@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {
@@ -1188,5 +1189,34 @@ namespace llaminar2
         ASSERT_TRUE(prefill);
         EXPECT_EQ(prefill.completed_tokens, 13u);
         EXPECT_FALSE(gate.ready());
+    }
+
+    TEST(MoEOverlayDeviceTransportProtocol,
+         Track100AsyncWallPricingFlagValidatesExposedCostCoherence)
+    {
+        Fixture fixture;
+        const std::uint64_t transaction = fixture.publishDynamic();
+        ASSERT_NE(transaction, 0u);
+        // Simulate Track 100 async wall-time pricing where background transfer
+        // exceeds projected gain, while exposed interference is strictly smaller
+        // and net == gain - interference.
+        fixture.command.economy_flags =
+            moe_rebalance_policy::kEconomyFlagAsyncWallPricing;
+        fixture.command.projected_service_gain_ns = 1'275u;
+        fixture.command.projected_transfer_and_repack_ns = 10'000u;
+        fixture.command.projected_inference_interference_ns = 100u;
+        fixture.command.projected_net_benefit_ns = 1'175u;
+
+        MoEOverlayDeviceTransportProtocol transport(fixture.binding);
+        const auto acquired = transport.tryAcquire(0u);
+        ASSERT_EQ(
+            acquired.status,
+            MoEOverlayDeviceTransportAcquireStatus::Ready)
+            << acquired.error;
+
+        // Corrupt net benefit under async pricing: validator must reject.
+        fixture.command.projected_net_benefit_ns = 1'174u;
+        const auto bad = transport.tryAcquire(0u);
+        EXPECT_EQ(bad.status, MoEOverlayDeviceTransportAcquireStatus::Failed);
     }
 } // namespace llaminar2

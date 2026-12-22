@@ -197,39 +197,52 @@ TEST_P(StreamingMTPDepth, CapturedShortWindowsRetainDeviceLearning)
             ASSERT_TRUE(backend->hostToDevice(inputs, input.data(), input.size() * sizeof(int), 0, stream));
             const std::vector<int> poison(windows * capacity, -777);
             ASSERT_TRUE(backend->hostToDevice(outputs, poison.data(), poison.size() * sizeof(int), 0, stream));
-            auto graph = context.createGraphCapture(stream);
-            ASSERT_TRUE(graph && graph->beginCapture());
-            for (int window = 0; window < windows; ++window) {
-                ASSERT_TRUE(backend->enqueueInitializeDeviceGeneration(1, capacity, policy,
-                    leading_rows[window], capacity, response, kDeviceGenerationControlCount, control, 0, stream,
-                    {.kind = window == 0 ? DeviceGenerationAdmissionKind::NewRequest
-                                         : DeviceGenerationAdmissionKind::ContinueResponse,
-                     .session_epoch = epoch, .workspace_generation = generation, .prior_tickets = ticket}));
-                ASSERT_TRUE(backend->enqueueInitializeDeviceGenerationDispatchTicket(epoch, generation,
-                    control, kDeviceGenerationControlCount, 1, ticket, 0, stream));
-                for (const int row_index : transaction_rows[window]) {
-                    ASSERT_TRUE(backend->enqueuePrepareDeviceGenerationTransactionBudget(control,
-                        kDeviceGenerationControlCount, 1, capacity, nullptr, nullptr, nullptr, 0, stream));
-                    auto *tokens = inputs + row_index * input_stride;
-                    ASSERT_TRUE(backend->enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
-                        tokens, capacity, tokens + capacity, kSpeculativeBatchMetaCount,
-                        tokens + input_stride - 1, 1, capacity, response, capacity, control,
-                        kDeviceGenerationControlCount, 0, stream, publication, publication + 1,
-                        publication + 2, publication + 3, publication + 4, nullptr, nullptr,
-                        nullptr, nullptr, publication + 5));
+            // Partition the 96 streaming windows across two consecutive retained
+            // native graphs (48 windows each, <= 1024 compute nodes per graph)
+            // launched back-to-back on the same stream with zero host sync.
+            constexpr int kGraphChunks = 2;
+            const int chunk_windows = (windows + kGraphChunks - 1) / kGraphChunks;
+            std::vector<std::unique_ptr<IGPUGraphCapture>> graphs;
+            graphs.reserve(kGraphChunks);
+            for (int chunk = 0; chunk < kGraphChunks; ++chunk) {
+                const int window_begin = chunk * chunk_windows;
+                const int window_end = std::min(windows, window_begin + chunk_windows);
+                auto graph = context.createGraphCapture(stream);
+                ASSERT_TRUE(graph && graph->beginCapture());
+                for (int window = window_begin; window < window_end; ++window) {
+                    ASSERT_TRUE(backend->enqueueInitializeDeviceGeneration(1, capacity, policy,
+                        leading_rows[window], capacity, response, kDeviceGenerationControlCount, control, 0, stream,
+                        {.kind = window == 0 ? DeviceGenerationAdmissionKind::NewRequest
+                                             : DeviceGenerationAdmissionKind::ContinueResponse,
+                         .session_epoch = epoch, .workspace_generation = generation, .prior_tickets = ticket}));
+                    ASSERT_TRUE(backend->enqueueInitializeDeviceGenerationDispatchTicket(epoch, generation,
+                        control, kDeviceGenerationControlCount, 1, ticket, 0, stream));
+                    for (const int row_index : transaction_rows[window]) {
+                        ASSERT_TRUE(backend->enqueuePrepareDeviceGenerationTransactionBudget(control,
+                            kDeviceGenerationControlCount, 1, capacity, nullptr, nullptr, nullptr, 0, stream));
+                        auto *tokens = inputs + row_index * input_stride;
+                        ASSERT_TRUE(backend->enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
+                            tokens, capacity, tokens + capacity, kSpeculativeBatchMetaCount,
+                            tokens + input_stride - 1, 1, capacity, response, capacity, control,
+                            kDeviceGenerationControlCount, 0, stream, publication, publication + 1,
+                            publication + 2, publication + 3, publication + 4, nullptr, nullptr,
+                            nullptr, nullptr, publication + 5));
+                    }
+                    // Test observations remain entirely device-local until the
+                    // complete captured request returns. The retained graphs own
+                    // completion; enqueue only and copy the exact live extent.
+                    ASSERT_TRUE(backend->deviceCopyAsync(snapshots + window * kDeviceGenerationControlCount,
+                        control, sizeof(Control), 0, stream));
+                    ASSERT_TRUE(backend->deviceCopyAsync(outputs + window * capacity, response,
+                        capacity * sizeof(int), 0, stream));
                 }
-                // Test observations remain entirely device-local until the
-                // complete captured request returns. The retained graph owns
-                // completion; enqueue only and copy the exact live extent.
-                ASSERT_TRUE(backend->deviceCopyAsync(snapshots + window * kDeviceGenerationControlCount,
-                    control, sizeof(Control), 0, stream));
-                ASSERT_TRUE(backend->deviceCopyAsync(outputs + window * capacity, response,
-                    capacity * sizeof(int), 0, stream));
+                ASSERT_TRUE(graph->endCapture() && graph->instantiate());
+                graphs.push_back(std::move(graph));
             }
-            ASSERT_TRUE(graph->endCapture() && graph->instantiate());
             for (int replay = 0; replay < 20; ++replay) {
                 SCOPED_TRACE(replay);
-                ASSERT_TRUE(graph->launch());
+                for (auto &graph : graphs)
+                    ASSERT_TRUE(graph->launch());
                 std::vector<Control> actual(windows);
                 std::vector<int> actual_outputs(windows * capacity);
                 ASSERT_TRUE(backend->deviceToHost(actual.data(), snapshots, windows * sizeof(Control), 0, stream));

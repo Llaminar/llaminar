@@ -850,6 +850,47 @@ namespace llaminar2
         return binding;
     }
 
+    CapturedTransferBinding TransferEngine::bindConditionalCapturedTransfer(
+        CapturedTransferBinding binding, std::shared_ptr<ITensor> skip_word_tensor,
+        size_t skip_word_offset) const
+    {
+        static_assert(CapturedTransferChannelDeviceBinding::kConditionalSingleBlockMaxBytes ==
+                      kCapturedTransferSingleBlockBytes);
+        auto *view = dynamic_cast<TensorBase *>(skip_word_tensor.get());
+        auto *owner = view ? view->transferStorageOwner() : nullptr;
+        if (isGraphCaptureActive() || !binding.channel_ || !binding.native_.valid() ||
+            binding.native_.role != CapturedTransferEndpoint::Producer ||
+            binding.native_.extent_source != CapturedTransferExtentSource::FixedMessage ||
+            binding.native_.source_slice || binding.native_.skip_if_device_word_nonzero ||
+            binding.native_.message.bytes > kCapturedTransferSingleBlockBytes ||
+            !owner || owner->transferStorageOwner() != owner || owner->native_type() != TensorType::INT32)
+            throw std::invalid_argument(
+                "Conditional captured transfer requires setup-time small fixed producer and canonical INT32 skip predicate");
+        binding.channel_->requireOriginalEndpoint(binding.native_.role);
+        const auto &endpoint = binding.channel_->endpoints_[endpointIndex(binding.native_.role)];
+        void *address = nullptr;
+        {
+            std::lock_guard lock(owner->coherence_mutex_);
+            if (!owner->gpu_data_ptr_ || !owner->gpu_device_ || *owner->gpu_device_ != binding.device_ ||
+                owner->resolveBackend(binding.device_) != endpoint.backend ||
+                resolveBackend(binding.device_) != endpoint.backend)
+                throw std::invalid_argument("Conditional captured transfer predicate has foreign endpoint/backend ownership");
+            if (skip_word_offset > owner->size_bytes() || sizeof(std::int32_t) > owner->size_bytes() - skip_word_offset)
+                throw std::out_of_range("Conditional captured transfer predicate exceeds its original physical owner");
+            address = static_cast<unsigned char *>(owner->gpu_data_ptr_) + skip_word_offset;
+            validateExtentAddress(address, binding.device_bytes_, binding.native_.message.bytes,
+                sizeof(std::int32_t), alignof(std::int32_t));
+        }
+        auto captured = retainCapturedDeviceStorage(*owner, binding.device_, owner->size_bytes());
+        if (static_cast<unsigned char *>(owner->gpu_data_ptr()) + skip_word_offset != address)
+            throw std::logic_error("Conditional captured transfer predicate changed during preparation");
+        binding.skip_word_storage_ = std::shared_ptr<TensorBase>(std::move(skip_word_tensor), owner);
+        binding.skip_word_capture_ = std::move(captured);
+        binding.skip_word_offset_ = skip_word_offset;
+        binding.native_.skip_if_device_word_nonzero = static_cast<const std::int32_t *>(address);
+        return binding;
+    }
+
     std::uint64_t CapturedTransferBinding::captureIdentity() const
     {
         if(!channel_)throw std::logic_error("Captured channel identity has no original owner");
@@ -878,7 +919,8 @@ namespace llaminar2
         mix(static_cast<std::uint64_t>(native_.extent_source)); mix(reinterpret_cast<std::uintptr_t>(native_.device_extent));
         mix(reinterpret_cast<std::uintptr_t>(native_.device_rows)); mix(native_.row_bytes);
         mix(reinterpret_cast<std::uintptr_t>(native_.source_slice)); mix(native_.source_span_bytes); mix(native_.source_offset_origin);
-        mix(reinterpret_cast<std::uintptr_t>(device_bytes_)); mix(offset_); mix(extent_offset_);
+        mix(reinterpret_cast<std::uintptr_t>(native_.skip_if_device_word_nonzero));
+        mix(reinterpret_cast<std::uintptr_t>(device_bytes_)); mix(offset_); mix(extent_offset_); mix(skip_word_offset_);
         mix(storage_.index()); std::visit([&](const auto &owner) { mix(reinterpret_cast<std::uintptr_t>(owner.get())); }, storage_);
         mix(extent_storage_.index()); std::visit([&](const auto &owner) {
             using Owner = std::decay_t<decltype(owner)>;
@@ -887,6 +929,7 @@ namespace llaminar2
         // Retained borrow objects bind original native allocation generations;
         // a reset/free cannot recycle those bytes while a captured borrower lives.
         mix(reinterpret_cast<std::uintptr_t>(extent_capture_.get())); mix(reinterpret_cast<std::uintptr_t>(source_capture_.get()));
+        mix(reinterpret_cast<std::uintptr_t>(skip_word_storage_.get())); mix(reinterpret_cast<std::uintptr_t>(skip_word_capture_.get()));
         return identity ? identity : 1;
     }
 
@@ -1038,6 +1081,21 @@ namespace llaminar2
             }, binding.extent_storage_);
             if (!retained) throw std::logic_error("Device-counted transfer lost its retained extent owner");
         }
+        if (binding.native_.skip_if_device_word_nonzero)
+        {
+            const auto &skip = binding.skip_word_storage_;
+            if (fork || !skip || !binding.skip_word_capture_ || skip->transferStorageOwner() != skip.get() ||
+                skip->resolveBackend(binding.device_) != backend ||
+                skip->size_bytes() != binding.skip_word_capture_->bytes_)
+                throw std::logic_error("Conditional captured transfer lost its retained predicate owner");
+            requireCapturedDeviceStorage(*binding.skip_word_capture_, *skip, binding.device_, skip->size_bytes());
+            if (binding.skip_word_offset_ > skip->size_bytes() ||
+                sizeof(std::int32_t) > skip->size_bytes() - binding.skip_word_offset_ ||
+                static_cast<unsigned char *>(skip->gpu_data_ptr()) + binding.skip_word_offset_ !=
+                    static_cast<const void *>(binding.native_.skip_if_device_word_nonzero))
+                throw std::logic_error("Conditional captured transfer predicate storage changed after binding");
+            requireDeviceInput(skip.get(), binding.device_, stream);
+        }
         const auto storage_bytes = binding.native_.source_slice
             ? binding.native_.source_span_bytes : binding.native_.message.bytes;
         TensorBase *tensor = nullptr;
@@ -1112,6 +1170,66 @@ namespace llaminar2
         enqueueCapturedTransferBatchImpl(bindings, stream, nullptr);
     }
 
+    void TransferEngine::enqueueCapturedTransferPacked(
+        std::span<const CapturedTransferBinding> bindings,
+        CapturedTransferMessage packed_message, void *stream) const
+    {
+        if (bindings.empty() || bindings.size() > CapturedTransferPackedMessage::kMaxFields || !stream)
+            throw std::invalid_argument("Captured packed transfer requires 1..8 bindings and an explicit stream");
+        const auto &first = bindings.front();
+        if (!first.channel_ || !packed_message.fits(first.channel_->capacityBytes()))
+            throw std::invalid_argument("Captured packed transfer exceeds channel capacity");
+        const auto device = first.device_;
+        const auto role = first.native_.role;
+        auto *const backend = resolveBackend(device);
+        if (!backend)
+            throw std::logic_error("Captured packed transfer lost its GPU backend authority");
+
+        CapturedTransferPackedMessage packet{};
+        packet.mapped_payload = first.channel_->mapped_->deviceAlias(device, CapturedTransferChannel::payload_offset);
+        std::uint64_t running_offset = 0;
+        for (size_t i = 0; i < bindings.size(); ++i)
+        {
+            const auto &b = bindings[i];
+            if (b.device_ != device || b.native_.role != role || b.channel_.get() != first.channel_.get() ||
+                b.native_.extent_source != CapturedTransferExtentSource::FixedMessage || b.native_.source_slice ||
+                b.native_.skip_if_device_word_nonzero)
+                throw std::invalid_argument("Captured packed transfer requires fixed same-channel bindings");
+            const auto resolved = resolveCapturedTransferEndpoint(b, stream, nullptr);
+            if (i == 0)
+            {
+                packet.binding = resolved.binding;
+                packet.binding.message = packed_message;
+            }
+            const auto field_bytes = resolved.binding.message.bytes;
+            if (field_bytes == 0 || (field_bytes % sizeof(std::uint32_t)) != 0 ||
+                field_bytes > std::numeric_limits<std::uint32_t>::max() ||
+                running_offset > std::numeric_limits<std::uint32_t>::max() - field_bytes)
+                throw std::invalid_argument("Captured packed transfer requires aligned 32-bit field extents");
+            void *dev_ptr = (role == CapturedTransferEndpoint::Producer)
+                ? const_cast<void *>(resolved.source)
+                : resolved.destination;
+            packet.fields[packet.field_count++] = CapturedTransferPackedField{
+                .device_bytes = dev_ptr,
+                .payload_offset = static_cast<std::uint32_t>(running_offset),
+                .bytes = static_cast<std::uint32_t>(field_bytes),
+            };
+            running_offset += field_bytes;
+        }
+        if (running_offset != packed_message.bytes || !packet.valid())
+            throw std::invalid_argument("Captured packed transfer total bytes do not match packed message schema");
+
+        if (!backend->enqueueCapturedTransferChannelPacked(packet, device.ordinal, stream))
+            throw std::runtime_error("Captured packed transfer native submission failed");
+
+        if (role == CapturedTransferEndpoint::Consumer)
+        {
+            for (const auto &b : bindings)
+                if (const auto *storage = std::get_if<std::shared_ptr<TensorBase>>(&b.storage_))
+                    publishDeviceWrite(storage->get(), device, stream);
+        }
+    }
+
     void TransferEngine::validateCapturedTransferBatch(
         std::span<const CapturedTransferBinding> bindings, void *stream,
         const AcquiredDeviceTransferInput *fork) const
@@ -1125,8 +1243,9 @@ namespace llaminar2
         for (size_t i = 0; i < bindings.size(); ++i)
         {
             const auto &binding = bindings[i];
-            if (binding.device_ != device || binding.native_.role != role)
-                throw std::invalid_argument("Captured endpoint batch mixes physical devices or endpoint roles");
+            if (binding.device_ != device || binding.native_.role != role ||
+                binding.native_.skip_if_device_word_nonzero)
+                throw std::invalid_argument("Captured endpoint batch mixes physical devices, endpoint roles, or conditional guards");
             const auto begin = reinterpret_cast<std::uintptr_t>(binding.device_bytes_);
             for (size_t j = 0; j < i; ++j)
             {

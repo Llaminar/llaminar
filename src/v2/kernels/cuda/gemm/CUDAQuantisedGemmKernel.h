@@ -40,6 +40,8 @@
 #pragma once
 
 #include "CUDAWeightPacker.h"
+#include <optional>
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "tensors/TensorKernels.h"
 #include "tensors/BlockStructures.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -102,7 +104,10 @@ namespace llaminar2
          * - Activation quantization: Per-row symmetric, fused with GEMM launch
          */
 
-        class CUDAQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer
+        class CUDAQuantisedGemmKernel
+            : public ITensorGemm,
+              public IWorkspaceConsumer,
+              public ILMHeadShadowProvider
         {
         public:
             struct Impl; // Forward declaration for PIMPL (definition in .cpp)
@@ -170,6 +175,10 @@ namespace llaminar2
              * @param source_identity Exact GGUF arithmetic provenance
              * @param allocation_format Optional reusable-slot capacity; zero
              *        payload identifies an ordinary immutable allocation
+             * @param metadata_layout Packed metadata layout written by the
+             *        producer (nativeQuantisedMetadataLayout); zero is the
+             *        per-block-plane representation. Reusable coded slots
+             *        admit only arrivals with the same native representation.
              */
             CUDAQuantisedGemmKernel(
                 int N, int K, int cuda_device_id,
@@ -177,7 +186,8 @@ namespace llaminar2
                 uint8_t codebook_id, uint32_t blocks_per_row,
                 std::shared_ptr<void> lifetime_owner,
                 NativeQuantisedSourceIdentity source_identity,
-                NativeQuantisedReusableDeviceAllocationFormat allocation_format = {});
+                NativeQuantisedReusableDeviceAllocationFormat allocation_format = {},
+                uint8_t metadata_layout = 0);
 
             ~CUDAQuantisedGemmKernel() override;
 
@@ -284,6 +294,68 @@ namespace llaminar2
                 const IMPIContext *mpi_ctx = nullptr,
                 DeviceWorkspaceManager *workspace = nullptr) override;
 
+            /** @brief Outcome of M=1 fused LM-head + shard-local argmax dispatch. */
+            enum class FusedShardLocalArgmaxStatus
+            {
+                FusedLaunched,   ///< 1-launch fused Q6_K/Q8_0 kernel wrote compact `(value, global_idx)` pair.
+                GeneralRequired, ///< Shape, codebook, or policy requires general two-stage GEMM + argmax.
+                Error            ///< Contract violation or CUDA launch failure (fatal).
+            };
+
+            /**
+             * @brief Launch 1-kernel fused wide Q6_K / Q8_0 M=1 LM-head + shard-local argmax directly into `pairs_output`.
+             */
+            FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
+                const TensorBase *hidden_states,
+                TensorBase *pairs_output,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                float *partial_vals_device,
+                int32_t *partial_idxs_device,
+                int partial_capacity,
+                uint32_t *completion_counter_device,
+                DeviceWorkspaceManager *workspace);
+
+            /** @return Prepared NativeQuantised codebook ID (`8` Q6_K, `19` Q8_0, etc.), or `0` if unprepared. */
+            [[nodiscard]] uint8_t nativeCodebookId() const noexcept;
+
+            // =========================================================================
+            // Track 70 Certified Q4_0_L2opt M=1 LMHead Shadow Screen (ILMHeadShadowProvider)
+            // =========================================================================
+
+            [[nodiscard]] std::optional<LMHeadShadowSourceDescriptor> queryLMHeadShadowSource() override;
+
+            bool buildLMHeadShadowWeights(
+                const LMHeadShadowMutableDeviceView &dst_view,
+                void *stream) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeed(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefine(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
             bool supports_fused_projection() const override { return true; }
 
             /**
@@ -357,6 +429,10 @@ namespace llaminar2
              */
             WorkspaceRequirements getWorkspaceRequirements(
                 int m, int n = 0, int k = 0) const override;
+
+            /** @brief Single-projection workspace requirements without multi-stream fused prefill slots. */
+            WorkspaceRequirements getSingleProjectionWorkspaceRequirements(
+                int m, int n = 0, int k = 0) const;
 
             /**
              * @brief Add compact-decode scratch for concurrent grouped projections.

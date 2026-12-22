@@ -1,6 +1,6 @@
 ---
 name: llaminar-testing
-description: Run, maintain, and diagnose Llaminar's Unit/host PR checks on x86 and ARM64, AVX2 hardware-qualified production preflight and RC release gates, including full production preflight, frozen-history numerical panels, OpenCode stress and benchmarks. Use for test selection, canonical matrix changes and focused parity or HTTP/MPI diagnostics. Kernel tuning and cross-engine comparisons have separate skills.
+description: Run, maintain, and diagnose Llaminar's Unit/host PR checks on x86 and ARM64, AVX2 hardware-qualified production preflight and master release certification gates, including full production preflight, frozen-history numerical panels, OpenCode stress and benchmarks. Use for test selection, canonical matrix changes and focused parity or HTTP/MPI diagnostics. Kernel tuning and cross-engine comparisons have separate skills.
 ---
 
 # Llaminar Testing
@@ -9,7 +9,9 @@ Use the canonical Llaminar testing workflow from fast model-free prerequisites
 through real-weight diagnostics and Release server/image certification. Select
 the gate appropriate to the task; a focused pass is not a full model or image
 certificate. Reuse the existing drivers and typed matrix instead of maintaining
-another model/topology list.
+another model/topology list. For branch/release workflow rules, `ctest` quick
+commands, naming conventions, and `DebugEnv`/`StageDumper`/debugger usage, see
+[branch, release & diagnostics](references/branch-release-and-diagnostics.md).
 
 For mathematical model parity, use the production PyTorch parity framework in
 `tests/v2/integration/parity/` to prove the live inference path against an
@@ -27,15 +29,15 @@ a substitute. Preserve full layer/stage replay of the panel's exact histories
 for diagnosis. Read [accuracy panels](references/accuracy-panels.md) for the
 measurement contract, migration requirements and implementation boundaries.
 
-## PR checks, RC releases and diagnostics
+## PR checks, releases and diagnostics
 
-The RC release gate is **complete Unit/production preflight → frozen-history
-numerical panels → six five-phase OpenCode sessions → benchmark gates →
+The release certification gate is **complete Unit/production preflight → frozen-history
+numerical panels → six ten-phase OpenCode sessions → benchmark gates →
 independent release eligibility**. Preflight, panels and benchmarks cover
 AVX512 and AVX2; OpenCode runs once per blessed cell on AVX512. The sole blessed
 scope is dense Qwen3.8 and QFN, each on 4×ROCm TP, 2×CUDA TP and
 2×CUDA+4×ROCm+CPU TP-over-PP. The typed model definitions own eligibility.
-The RC gate does not run a separate HTTP suite. Manual generation, HTTP and
+The certification gate does not run a separate HTTP suite. Manual generation, HTTP and
 cross-host diagnostic tools below remain explicit independent workflows.
 
 Optional generation regression projects **MTP off (serial controls) and
@@ -49,26 +51,24 @@ separate explicit workflow. Never silently regenerate answers on drift.
 Keep the fresh/full/partial prefix probes, exact repeatability, actual dynamic
 MTP activity, movement obligations and captured production-path evidence.
 
-Non-draft feature PRs into `develop` use `.github/workflows/develop-pr.yml` through the
-protected `develop-pr-tests.yml@develop` reusable workflow. Both the caller and
+Non-draft feature PRs into `master` use `.github/workflows/pr.yml` through the
+protected `pr-tests.yml@master` reusable workflow. Both the caller and
 reusable job reject drafts before allocating runners; `ready_for_review` starts
-the checks when a draft becomes ready. The dedicated
-`llaminar-develop-108` runner (label `llaminar-develop-avx2`) builds the AVX2
-companion; the repository runner labeled `llaminar-avx512` builds AVX512. These
-full-backend `model-free` transactions run in parallel. Each runs complete
-device-free `Unit` and
-the production-preflight `host` lane selected by the canonical scheduler.
-The Unit/host container exposes no GPU devices or model mounts.
-Each job calls `run_develop_image_gate.py --cpu-isa <ISA>`
-without `--build-only` or `--publish`. CPU admission rejects unsupported
-hardware before compiling. Every discovered Unit and host test must run
-without skips. Unit uses unrestricted parallelism; host retains canonical
-serial scheduling. AVX2 adds `--pr-gpus CUDA+ROCm`; AVX512 selects `none`.
-The AVX2 driver then opens a separate GPU container and runs every supported
-CUDA, ROCm and exclusive test in the canonical `ProductionTestPreflight`
-inventory. The production scheduler and native hardware observation own
-selection, including mixed-backend and multi-rank cases. CUDA, ROCm and
-exclusive lanes run sequentially on this host's one CPU package. Both vendors
+the checks when a draft becomes ready. GitHub-hosted `ubuntu-24.04` runners fan
+out `AVX2` `Integration+Release` compile shards and stage a digest-pinned
+`model-free` `test-runner` image. Four parallel `ubuntu-24.04` runners then run
+disjoint shards of complete device-free `AVX2` `Unit` and the
+production-preflight `host` lane (with no GPU devices or model mounts), while
+the dedicated `llaminar-develop-108` runner (label `llaminar-develop-avx2`)
+concurrently pulls the staged `AVX2` image (zero local compile) and runs
+parallel `CUDA || ROCm` hardware preflight followed by the `exclusive` lane.
+Every discovered Unit and host test must run without skips. Unit uses
+unrestricted parallelism; host retains canonical serial scheduling.
+The AVX2 GPU preflight runs every supported CUDA, ROCm and exclusive test in
+the canonical `ProductionTestPreflight` inventory. The production scheduler and
+native hardware observation own selection, including mixed-backend and
+multi-rank cases. Single-vendor CUDA and ROCm containers run in parallel on
+`llaminar-develop-avx2`, followed by the `exclusive` mixed-vendor lane. Both vendors
 are required. Missing declared geometry produces a pre-launch JUnit skip in
 `pr-tests/gpu/hardware-skips.xml` with the original observations. Failures and
 runtime skips in selected tests fail the gate. Never infer GPU counts from
@@ -105,75 +105,78 @@ OCI digests, inputs and ISA. PR cache entries remain scoped to that merge ref;
 registry cache access is import-only. See `docs/production-ci.md` for host
 provisioning and cache ownership.
 
-`develop-pr-arm64.yml` builds the same `test-runner` and `runtime` Dockerfile
+`pr-arm64.yml` builds the same `test-runner` and `runtime` Dockerfile
 targets on GitHub's `ubuntu-24.04-arm` runner with NEON and CUDA `sm_121`.
 Use the `arm64-pr` installed inventory for this check. The driver
-`run_develop_pr_tests.py --arm64` verifies its receipt and runs only CMake's
+`run_pr_tests.py --arm64` verifies its receipt and runs only CMake's
 `ARM64PR` Unit and host preflight registrations, without GPUs or model mounts.
 A skip in any selected test fails the check. The QFN registrations replay
 production CPU components with generated weights. Full-model QFN qualification
 requires the published checkpoint. The check also smoke-tests the sibling
 Release runtime. Both ARM64 jobs restore the verified NEON OCI toolchain
-through `cache-develop-toolchain` and save a cold toolchain before compiling
+through `cache-toolchain` and save a cold toolchain before compiling
 Llaminar. ARM64 PRs retain BuildKit layers under `llaminar-build-neon-pr`
-on the PR merge ref and import trusted develop layers from GHCR.
+on the PR merge ref and import trusted `master` layers from GHCR.
 The PR check also restores the Dockerfile ccache mount from the latest
 cache for its admitted NEON toolchain manifest. A source tree that
 completes the gate can save its compiler objects on the same merge ref.
 See [production CI](../../docs/production-ci.md).
 
-Start ordinary work from current `develop` on `feat/<description>`; push and
-open a PR into `develop`. Use Conventional Commit messages and PR titles. See
-[AGENTS.md](../AGENTS.md#branch-and-release-workflow) for branch policy and the
-documentation/CI-only maintenance exception. Use the current protected
-workflow definitions when working from an older feature checkout.
+Start ordinary work from current `master` on `feat/<description>`; push and
+open a PR into `master`. Use Conventional Commit messages and PR titles. See
+[branch, release & diagnostics](references/branch-release-and-diagnostics.md) for
+branch policy and the documentation/CI-only maintenance exception. Use the
+current protected workflow definitions when working from an older feature checkout.
 
-The develop ruleset requires `Develop PR / Unit + hardware preflight (AVX2)`,
-`Develop PR / Unit + host (AVX512)` and `ARM64 build and Unit + host` on an
+The `master` ruleset requires `PR / Unit + hardware preflight (AVX2)`
+and `ARM64 build and Unit + host` on an
 up-to-date merge candidate. Keep the context names bound to their GitHub
 Actions job names. Preview the CI ruleset with
-`python3 scripts/ci/apply_master_ruleset.py --develop-only`. With repository
+`python3 scripts/ci/apply_master_ruleset.py --master-only`. With repository
 admin authorization, add `--apply` after confirming the context appears
 on a ready PR.
 The separate owner-approval ruleset uses only
-`@Llaminar/repository-approvers` on `develop`, `rc/*` and `master`. Native squash
+`@Llaminar/repository-approvers` on `master`. Native squash
 auto-merge waits for reviews and checks. The owner's PR-only approval override
 and dedicated release-evidence deploy key retain their existing exceptions.
-The develop CI ruleset also permits a PR-only repository-administrator bypass
+The `master` CI ruleset also permits a PR-only repository-administrator bypass
 when the user explicitly authorizes a manual merge. Native auto-merge must still
 wait for the required checks; an overridden check is not passing evidence.
 Never grant the general GitHub Actions app a ruleset bypass.
 
-The `develop` push workflow gives each x86 ISA separate toolchain preparation and
-Release build jobs on standard GitHub-hosted Ubuntu 24.04 runners. Each job has
-a four-hour limit. The Release job verifies its prepared OCI cache entry, then
-runs `run_develop_image_gate.py --build-only --stage` using its GHCR BuildKit layer cache.
-The jobs compile the full-backend AVX512 and AVX2 Release runtimes. A separate
-`--publish-staged` job authenticates both staging receipts and registry manifests
-before writing the branch and source-SHA tags. The native ARM64 job imports and
-exports the `build-cache-develop-neon` GHCR cache, builds and smoke-tests the
-Release CUDA+CPU image, and publishes `develop-arm64` and `sha-<commit>-arm64`.
+The `master` push workflow (`.github/workflows/ci.yml`) gives each x86 ISA
+separate toolchain preparation and Release build jobs on standard GitHub-hosted
+Ubuntu 24.04 runners. Each job has a four-hour limit. The Release job verifies
+its prepared OCI cache entry, then runs
+`run_image_gate.py --build-only --stage` using its GHCR BuildKit layer cache
+(`build-cache-master`). The jobs compile the full-backend AVX512 and AVX2
+Release runtimes. A separate `--publish-staged` job authenticates both staging
+receipts and registry manifests before writing `master`, `master-avx2`,
+`master-<commit>`, and `master-<commit>-avx2`. The native ARM64 job imports and
+exports the `build-cache-master-neon` GHCR cache, builds and smoke-tests the
+Release CUDA+CPU image, and publishes `master-arm64` and `sha-<commit>-arm64`.
 Publication omits Integration compilation and grants no release certificate.
-Publication has one concurrency group and
-cancels a superseded build when a new develop merge arrives. Complete Unit and
-production preflight remain mandatory in the explicit production pipeline
-through `run_production_prerequisites.py`. Production hardware has its own queue.
-The release path is **develop → rc/* → master**. Only explicit user direction
-starts a release candidate or master PR. Cut an RC only from a protected-develop
-commit with both source-pinned images already published. If maintenance skipped
-that publication, dispatch `ci.yml` on `develop` and wait for the pair first.
-Master rejects direct develop PRs. An RC may advance only through a develop PR
-whose resulting tree equals its develop source exactly; fixes remain ordinary
-develop work, and replacing a frozen candidate means cutting a fresh RC.
-`release_candidate.py` distinguishes the RC head from its frozen image source,
-so new develop commits cannot move an in-flight candidate's evidence.
+Publication has one concurrency group (`llaminar-master-images`) and cancels a
+superseded build when a new `master` merge arrives. Complete Unit and production
+preflight remain mandatory in the explicit production pipeline through
+`run_production_prerequisites.py`. Production hardware has its own queue.
 
-Every RC workflow job uses `llaminar-xeon-host`; the development runners do not
-participate. The non-draft RC-to-master gate runs complete Unit/production preflight in
-source/ISA-bound full-matrix companions, then frozen-history PyTorch KLD panels
-for dense Qwen3.8 and QFN on the six blessed controls, then five-phase OpenCode
-stress, and finally benchmarks. Native numerical fixtures retain actual source
-admission; no separate real-model matrix or standalone HTTP gate is added.
+Llaminar uses **trunk-based development on `master`** with vetted release tags
+(`v*` or `YYYY-MM-DD.N`). Only explicit user direction starts release
+certification or publishes a release tag. Certify a `master` commit only after
+both source-pinned x86 images have published (if maintenance skipped
+publication, dispatch `ci.yml` on `master` and wait for the pair first).
+`release_source.py` pins the target `master` commit and verifies its ancestry in
+protected `master` so newer commits cannot move an in-flight certification's
+evidence.
+
+Every release certification job in `.github/workflows/release-certification.yml`
+uses `llaminar-xeon-host`; the PR runners do not participate. The certification
+workflow runs complete Unit/production preflight in source/ISA-bound full-matrix
+companions, then frozen-history PyTorch KLD panels for dense Qwen3.8 and QFN on
+the six blessed controls, then ten-phase OpenCode stress, and finally
+benchmarks. Native numerical fixtures retain actual source admission; no
+separate real-model matrix or standalone HTTP gate is added.
 `release_accuracy_panels.py` projects the existing inventory's serial controls;
 it does not create a second topology matrix. The CPU/FP32 reference reads the
 same GGUF, including its quantization, through the registered reference model
@@ -194,7 +197,7 @@ and model payloads remain local; compact panel CSVs and fixture receipts become
 PR artifacts and release attachments.
 
 Only after both numerical lanes pass does the OpenCode matrix run one complete
-five-phase AVX512 app session per blessed cell. Require the existing full
+ten-phase AVX512 app session per blessed cell. Require the existing full
 phase, protocol, native response/call, runtime, driver/resource and retirement
 proofs, PMA-admitted context and reasoning/output budgets, no generation deadline
 and tool errors strictly below 5%. Its independent aggregate must pass before
@@ -203,16 +206,15 @@ coding proof and records their digests; both ISAs complete red/amber/green
 measurements even when one lane is red. An independent final eligibility check
 replays all phases. Manual diagnostic runs cannot satisfy this PR gate.
 
-After an explicitly authorized certified RC squash merge, the release publisher
-revalidates the exact RC lineage, master/image tree identity, all phase artifacts
+After an explicitly authorized release tag is pushed to a certified `master`
+commit (or `release.yml` is dispatched on `master`), the release publisher
+revalidates the exact `master` commit, image tree identity, all phase artifacts
 and eligibility certificate. It promotes the immutable image pair without a
-rebuild, tags a dated GitHub release, and attaches test-run identity, numerical
+rebuild, publishes the GitHub release, and attaches test-run identity, numerical
 row/summary CSVs and full compact accuracy, benchmark and coding evidence.
-Post-release upward-only high-water publication uses the current develop head
-as parent one and the certified master commit as parent two, preserving
-concurrent source and README changes. Keep develop deletion/force-push guards;
-its history must permit this certified ancestry join. Owner approval also
-covers rc/*, and the general Actions app receives no bypass. See
+Post-release upward-only high-water publication fast-forwards directly on
+`master`, preserving concurrent source and README changes while keeping
+deletion/force-push guards intact. The general Actions app receives no bypass. See
 `docs/production-ci.md` for exact workflow and publication boundaries.
 On the production ARC scale set, the runner uses the host Docker Unix socket
 rather than DIND so CI and local host work use one daemon and one safe Docker
@@ -221,7 +223,7 @@ workspace and model tmpfs mounts are explicit same-path roots declared through
 `LLAMINAR_DOCKER_SHARED_ROOTS`; consult `docs/production-ci.md` before changing
 the runner deployment.
 Run broader mathematical or fixed-depth MTP campaigns only for an explicitly
-selected diagnostic. This does not waive the required RC numerical panels.
+selected diagnostic. This does not waive the required release numerical panels.
 
 For detailed debugging of a numerical inference failure (including token drift,
 high KL divergence, NaN/Inf, or unexpected MoE routing), use the **production
@@ -238,7 +240,7 @@ the full mathematical suite is explicit opt-in only.
 For an image pipeline, `--diagnostic-mathematical-parity` is that explicit
 opt-in; `--through parity` alone is rejected. That standalone diagnostic pipeline
 offers `--through prerequisites` and `--through generation` boundaries before
-its HTTP tests; it does not define the RC workflow's phases.
+its HTTP tests; it does not define the release certification workflow's phases.
 The procedures below for numerical campaigns describe that diagnostic workflow,
 not an additional routine CI regression gate.
 
@@ -295,7 +297,7 @@ substitute for the production path.
 - For focused HTTP needle/long-context diagnostics, use
   `scripts/ci/run_model_parity_e2e.py`; for remote MPI, follow **Cross-host E2E
   diagnostics** below. Both derive their eligible cells from canonical
-  definitions. Neither is a required RC phase.
+  definitions. Neither is a required release certification phase.
 - For captured GPU stage-timing diagnostics, use the CUDA tuning skill's
   `references/native-graph-events.md` and its named-stage observer/report
   procedure. The current standalone observer consumes CUDA graphs. Canonical
@@ -329,11 +331,11 @@ substitute for the production path.
   cases when changing ownership; then run complete prerequisites and Release
   HTTP prefix/MTP cells. Allocation counters and a matched host-boundary trace
   must show setup materialization with no native pinned allocation in prefill.
-- For release certification, follow `master-pr-certification.yml` and
+- For release certification, follow `release-certification.yml` and
   `docs/production-ci.md`: complete preflight → blessed numerical panels →
-  OpenCode → benchmarks → eligibility, on the frozen published image pair.
+  OpenCode → benchmarks → eligibility, on the pinned `master` published image pair.
   `run_published_image_suite.py` authenticates each phase's predecessors;
-  standalone local results cannot satisfy the required PR checks.
+  standalone local results cannot satisfy the certification gate.
   Benchmarks consume the canonical `benchmark` production-default projection,
   not HTTP `server_args`: depth-15 initialization, forced movement and other
   correctness stress overrides must not enter timing. Preserve model/topology,
@@ -351,8 +353,8 @@ substitute for the production path.
   automatically an additional blessed release cell.
 - For explicitly requested standalone image qualification, use
   `scripts/ci/run_production_pipeline.py`. Its generation, HTTP and cross-host
-  sequence is separate from the RC release gate. It cannot authorize an RC merge
-  or replace the release publisher's evidence admission.
+  sequence is separate from the release certification gate. It cannot authorize
+  a release or replace the release publisher's evidence admission.
 - To explicitly inventory or run diagnostic mathematical campaigns, follow **Run a campaign**.
 - For numerical acceptance, first follow
   [accuracy panels](references/accuracy-panels.md), including migration before
@@ -371,7 +373,7 @@ substitute for the production path.
 
 ### Cross-host E2E diagnostics
 
-Remote MPI is an optional diagnostic outside the RC gate. Its cases are another
+Remote MPI is an optional diagnostic outside the release certification gate. Its cases are another
 typed E2E projection, not a second model matrix.
 The builder writes `cross-host-manifest.json` from the full inventory; the
 explicit standalone production pipeline runs the HTTP long-needle suite first,
@@ -533,18 +535,11 @@ ctest --test-dir build_v2_integration \
   -L '^ProductionTestPreflight$'
 ```
 
-Git pre-commit requires these two complete model-free suites on every branch.
-`LLAMINAR_PRECOMMIT_BUILD_DIR` selects an existing Integration tree.
-`LLAMINAR_PRECOMMIT_PREREQUISITES` explicitly reuses a passed canonical receipt
-only after the hook rebuilds and authenticates the unchanged complete inventory;
-source metadata also rejects later interpreted-test/policy edits. Stale or
-mismatched evidence is fatal. No raw gate-skip mode is provided.
-The hook builds their CMake-owned dependency targets and does not launch
-numerical campaigns, E2E, containers, Release builds, or benchmarks. Register
-the tracked hooks with `git config --local core.hooksPath .githooks`; see
-`.githooks/README.md`. Passing pre-commit is prerequisite evidence, not a
-numerical, HTTP, or performance certificate. Keep heavier manual/CI gates
-separate unless the user explicitly changes that policy.
+Git pre-commit builds `v2_unit_gate` and runs the complete Unit namespace on
+every branch. `LLAMINAR_PRECOMMIT_BUILD_DIR` selects an existing Integration
+tree. Register the tracked hooks with `git config --local core.hooksPath .githooks`.
+See [the hook guide](../../.githooks/README.md). Production preflight and its
+receipt validator remain part of the explicit qualification and CI workflows.
 
 For development, run the narrow affected backend or precision first. These are
 diagnostic subsets, not the final economy proof.

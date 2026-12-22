@@ -10,6 +10,7 @@
  */
 
 #include "TensorClasses.h"
+#include "SIMDHelpers.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"
 #include "../utils/DebugEnv.h"
@@ -18,15 +19,16 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "SIMDHelpers.h"
+#include <algorithm>
+#include <cmath>
+
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
-#include "SIMDHelpers.h"
-#include <algorithm>
-#include <cmath>
 #endif
 
 namespace llaminar2
@@ -623,6 +625,43 @@ namespace llaminar2
         std::memcpy(dst + 16, blk->qh, 4);
         ctx.scales_array[linear] = blk->d;
         ctx.mins_array[linear] = blk->m;
+    }
+
+
+    void Q5_1Tensor::unpack_superblock_to_int8(
+        size_t row_idx,
+        size_t superblock_idx,
+        int8_t *output,
+        float *scales,
+        float *mins) const
+    {
+        const size_t blocks_per_row = (shape_[1] + Q5_1Block::BLOCK_SIZE - 1) / Q5_1Block::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const Q5_1Block *blocks = reinterpret_cast<const Q5_1Block *>(data_ptr);
+        const size_t base_block = superblock_idx * 8;
+        const Q5_1Block *src = &blocks[row_idx * blocks_per_row + base_block];
+
+        // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
+        for (int i = 0; i < 8; ++i)
+        {
+            simd::unpack_q5_1_to_int8(src[i], output + i * 32);
+        }
+
+        if (scales)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                scales[i] = fp16_to_fp32(src[i].d);
+            }
+        }
+        if (mins)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                mins[i] = fp16_to_fp32(src[i].m);
+            }
+        }
     }
 
 } // namespace llaminar2

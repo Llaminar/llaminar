@@ -7,6 +7,7 @@ import argparse
 from collections.abc import Callable
 from contextlib import ExitStack
 import hashlib
+import array
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import select
 import pty
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,49 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: source.read(64 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def publish_child_logs(root: Path, stream=sys.stderr) -> None:
+    """Publish bounded owned logs without following directory or file symlinks.
+
+    Each file contributes at most 8 KiB (head and tail); the complete publication
+    is capped at 128 KiB across at most 64 files. File-relative opens bind the
+    inspected directory, and O_NOFOLLOW rejects substituted file symlinks.
+    """
+    remaining, count, observed = 128 * 1024, 0, 0
+    for directory, dirs, files, descriptor in os.fwalk(root, follow_symlinks=False):
+        dirs.sort()
+        if "output.log" not in files:
+            continue
+        observed += 1
+        if count >= 64 or remaining <= 0:
+            continue
+        label = Path(directory).relative_to(root) / "output.log"
+        try:
+            fd = os.open("output.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=descriptor)
+            with os.fdopen(fd, "rb") as log:
+                info = os.fstat(log.fileno())
+                import stat
+                if not stat.S_ISREG(info.st_mode):
+                    print(f"MPI child log rejected non-regular file: {label}", file=stream)
+                    continue
+                budget = min(8192, remaining)
+                head = log.read((budget + 1) // 2)
+                log.seek(max(len(head), info.st_size - budget // 2))
+                tail = log.read(budget // 2)
+            remaining -= len(head) + len(tail)
+            count += 1
+            print(f"--- MPI child output: {label} bytes={info.st_size} published={len(head)+len(tail)} ---", file=stream)
+            print(head.decode(errors="replace"), file=stream)
+            if info.st_size > len(head) + len(tail):
+                print("[MPI child log middle truncated]", file=stream)
+            print(tail.decode(errors="replace"), file=stream)
+        except OSError as error:
+            print(f"MPI child log unavailable: {label}: {error}", file=stream)
+    print(f"MPI child logs: observed={observed} published={count} payload_bytes={128*1024-remaining} omitted={observed-count}", file=stream)
+    if not observed:
+        print("MPI child logs missing: no owned output.log found", file=stream)
 
 
 def _wait(predicate, description: str, seconds: float = 15.0):
@@ -245,6 +290,12 @@ class Replay:
             for pid in (item["pid"], item.get("descendant"), *item.get("native_children", [])):
                 if pid is None:
                     continue
+                if os.environ.get("LLAMINAR_MPI_PROCESS_IDENTITY") == "proc-directory":
+                    # No PID pathname signalling. Any extant entry (including
+                    # a zombie or a reused PID) conservatively fails cleanup.
+                    if Path(f"/proc/{pid}/stat").exists():
+                        raise AssertionError(f"{directory.name}: process {pid} survived cleanup")
+                    continue
                 try:
                     descriptor = os.pidfd_open(pid)
                 except ProcessLookupError:
@@ -301,6 +352,34 @@ class Replay:
         self.finish(process, directory, 0, [observation])
         self.terminal()
         self.retirement()
+
+    def inherited_control(self) -> None:
+        """Keep the real proxy endpoint open and leave the killed proxy unreaped."""
+        report = self.root / "retained-control.json"
+        receiver_path = self.root / "retain.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(str(receiver_path))
+            receiver.settimeout(10)
+            process, directory = self.start("retained-control",
+                [sys.executable, __file__, "--child", "wait", str(report), str(self.outside)],
+                environment={"LD_PRELOAD": str(self.args.retain_proxy_socket),
+                             "LLAMINAR_TEST_RETAIN_PROXY_SOCKET": str(receiver_path)})
+            handles = array.array("i")
+            data, messages, flags, _ = receiver.recvmsg(1, socket.CMSG_SPACE(handles.itemsize), socket.MSG_CMSG_CLOEXEC)
+            for level, kind, value in messages:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    handles.frombytes(value)
+            try:
+                if data != b"P" or flags & socket.MSG_CTRUNC or len(handles) != 1:
+                    raise AssertionError("did not receive the real proxy endpoint")
+                state = _wait(lambda: _read(report), "retained endpoint child ready")
+                process.kill()
+                _wait(lambda: all(not Path(state[k]).exists() for k in ("temporary", "shared")),
+                      "exact parent death while its socket remains open")
+                self.finish(process, directory, -signal.SIGKILL, [state])
+            finally:
+                for descriptor in handles:
+                    os.close(descriptor)
 
     def retirement(self) -> None:
         """Keep the first failed-root diagnostic after an earlier root retired."""
@@ -761,9 +840,8 @@ def main() -> None:
     parser.add_argument("--singleton", type=Path)
     parser.add_argument("--module", type=Path, help="Exact built native module for the staged singleton")
     parser.add_argument("--mpirun", type=Path, required=True)
-    parser.add_argument("--case", choices=("launcher", "mpi", "native_options", "stubborn", "ctest_timeout",
-                                          "singleton", "staged_singleton", "identity", "retirement",
-                                          "root_retirement", "root_unlink", "root_identity", "all"), default="all")
+    parser.add_argument("--retain-proxy-socket", type=Path)
+    parser.add_argument("--case", choices=("launcher", "mpi", "native_options", "stubborn", "ctest_timeout", "singleton", "staged_singleton", "identity", "inherited_control", "retirement", "root_retirement", "root_unlink", "root_identity", "all"), default="all")
     parser.add_argument("--root-side", choices=("both", "shared", "temporary"), default="both")
     parser.add_argument("--repeat", type=int, choices=range(1, 21), default=1)
     args = parser.parse_args()
@@ -771,12 +849,16 @@ def main() -> None:
         parser.error("Actual frontend ownership cases require --singleton")
     if args.case in {"staged_singleton", "all"} and args.module is None:
         parser.error("Staged singleton requires --module")
-    # A staged test nests another native singleton under the CTest owner.
-    # Use a short, exclusive Linux scratch tree outside its TMPDIR, both to
-    # leave room for native socket suffixes and to preserve failure evidence.
+    if args.case == "inherited_control" and args.retain_proxy_socket is None:
+        parser.error("Inherited endpoint proof requires --retain-proxy-socket")
+    # A staged test nests another native singleton under the CTest owner, and
+    # the CTest owner may supply a deeply nested TMPDIR. Replay owns a
+    # separate private test directory in /tmp to keep nested native Unix
+    # socket names within the kernel pathname bound and to preserve
+    # failure evidence.
     staging = args.case in {"staged_singleton", "all"}
     root = Path(tempfile.mkdtemp(prefix="lm-stage-" if staging else "llaminar-mpi-replay-",
-                                 dir="/tmp" if staging else None))
+                                 dir="/tmp"))
     replay = Replay(args, root)
     passed = False
     failures = []
@@ -800,6 +882,10 @@ def main() -> None:
         if passed:
             shutil.rmtree(root)
         else:
+            # The CI container is ephemeral. Publish each owned child log into
+            # CTest's retained output before its private evidence root disappears.
+            # Never scan another session's files or infer native retirement here.
+            publish_child_logs(root)
             print(f"MPI lifetime evidence retained at {root}", file=sys.stderr)
 
 

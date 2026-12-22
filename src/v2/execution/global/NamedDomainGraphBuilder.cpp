@@ -70,7 +70,8 @@ namespace llaminar2
         IExecutionPlanBuilder &builder,
         const std::shared_ptr<ModelContext> &model_ctx,
         const std::shared_ptr<IMPIContext> &mpi_ctx,
-        std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings)
+        std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings,
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts)
     {
         if (!model_ctx || !mpi_ctx)
             throw std::invalid_argument("Named-domain graph requires admitted model and MPI authorities");
@@ -126,6 +127,7 @@ namespace llaminar2
             if (!context.prepared_weight_store)
                 context.prepared_weight_store = std::make_shared<PreparedWeightStore>();
             context.domain_registry = &domains;
+            context.precreated_local_tp_contexts = precreated_local_tp_contexts;
             if (!stage_bindings.empty())
             {
                 if (stage_bindings.size() != rank_plan.executeStages().size() ||

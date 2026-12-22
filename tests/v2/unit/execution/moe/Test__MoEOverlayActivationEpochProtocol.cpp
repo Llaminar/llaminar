@@ -12,7 +12,10 @@
 #include "execution/moe/MoEOverlayRouteTarget.h"
 #include "execution/moe/MoEOverlayInferenceOriginalSlot.h"
 #include "execution/moe/MoEOverlayNativeInvocationABI.h"
+#include "kernels/common/DeviceQ8ActivationNumericalContract.h"
+#include "kernels/cpu/moe/CPUMoEKernel.h"
 #include <array>
+#include <cmath>
 
 #include <gtest/gtest.h>
 
@@ -1214,6 +1217,322 @@ TEST(Test__MoEOverlayActivationEpochProtocol, GrantedDispatchResetStartsUnpublis
         ASSERT_TRUE(protocol.reset(*identity,&error))<<error;
         EXPECT_EQ(control.admission.ready_signal,0u);
         for(const auto& bank:control.buffers) { EXPECT_EQ(bank.dispatch_signal.value,0u);EXPECT_EQ(bank.dispatch_descriptor.timeline,0u); }
+    }
+}
+
+/**
+ * @test Replay exact Q8_1 prefill dispatch compaction and associative FixedPoint32Adaptive16 return folding.
+ *
+ * Proves:
+ *  1. MainPrefill exact Q8_1 wire compaction (2,880 B vs 10,240 B FP32 for d_model=2560, 3.56x smaller)
+ *     round-trips bit-identically through device_q8_activation_contract for non-zero and zero blocks.
+ *  2. FixedPoint32Adaptive16 integer accumulation is bitwise invariant under route permutation and
+ *     arbitrary tier-ownership splits across dynamic expert movement epochs, and sets row_wide_flags
+ *     precisely when any accumulated lane exceeds signed int16 range.
+ */
+TEST(Test__MoEOverlayActivationEpochProtocol, PrefillFixedPointAndExactQ8WireReplay)
+{
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FP32Canonical)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchOnly)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles)));
+    EXPECT_FALSE(moeOverlayActivationPrefillWirePolicyValid(6u));
+
+    // Verify wire policy matrix across roles & physical_rows (MTPDraft always stays FP32).
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16,
+        MoEOverlayInferenceGraphRole::MainPrefill, 64));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 16));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainPrefill, 1));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPDraft, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPDraft, 1));
+
+    constexpr std::size_t kWidth = 2560u;
+    constexpr std::size_t kBlocks = kWidth / 32u;
+    constexpr std::size_t kWireBytes = kWidth * sizeof(std::int8_t) + kBlocks * sizeof(float);
+    EXPECT_EQ(kWireBytes, 2880u);
+    EXPECT_EQ(kWidth * sizeof(float), 10240u);
+
+    std::vector<float> src(kWidth, 0.0f);
+    std::vector<std::int8_t> wire_qs(kWidth, 0);
+    std::vector<float> wire_scales(kBlocks, 0.0f);
+    std::vector<float> unpacked(kWidth, 0.0f);
+
+    for (int replay = 0; replay < 3; ++replay)
+    {
+        for (std::size_t b = 0; b < kBlocks; ++b)
+        {
+            // Include exact-zero blocks, small magnitudes, mixed signs, and high dynamic range.
+            if (b % 13u == 0u)
+            {
+                for (std::size_t l = 0; l < 32u; ++l) src[b * 32u + l] = 0.0f;
+                continue;
+            }
+            const float amp = (b % 5u == 0u) ? 24.0f : ((b % 5u == 1u) ? 0.025f : 1.75f);
+            for (std::size_t l = 0; l < 32u; ++l)
+            {
+                const float signed_phase = ((b * 31u + l * 7u + static_cast<std::size_t>(replay) * 3u) % 2u == 0u) ? 1.0f : -1.0f;
+                src[b * 32u + l] = signed_phase * amp * (static_cast<float>((l + 1u) * (b % 7u + 1u)) / 224.0f);
+            }
+        }
+        // Pack using the exact device Q8 activation numerical contract.
+        for (std::size_t b = 0; b < kBlocks; ++b)
+        {
+            float abs_max = 0.0f;
+            for (std::size_t l = 0; l < 32u; ++l)
+                abs_max = device_q8_activation_contract::maximumAbsoluteValue(abs_max, src[b * 32u + l]);
+            const float s = device_q8_activation_contract::scale(abs_max);
+            const float inv_s = device_fp32_contract::reciprocalPositive(s);
+            wire_scales[b] = s;
+            for (std::size_t l = 0; l < 32u; ++l)
+            {
+                const std::int32_t q = device_q8_activation_contract::quantizePreparedInverse(src[b * 32u + l], inv_s);
+                wire_qs[b * 32u + l] = static_cast<std::int8_t>(q);
+                unpacked[b * 32u + l] = static_cast<float>(q) * s;
+            }
+        }
+        // Re-quantizing unpacked FP32 rows must produce the EXACT same Q8_1 scale and bytes.
+        for (std::size_t b = 0; b < kBlocks; ++b)
+        {
+            float abs_max2 = 0.0f;
+            for (std::size_t l = 0; l < 32u; ++l)
+                abs_max2 = device_q8_activation_contract::maximumAbsoluteValue(abs_max2, unpacked[b * 32u + l]);
+            const float s2 = device_q8_activation_contract::scale(abs_max2);
+            const float inv_s2 = device_fp32_contract::reciprocalPositive(s2);
+            EXPECT_EQ(s2, wire_scales[b]) << "replay=" << replay << " block=" << b;
+            for (std::size_t l = 0; l < 32u; ++l)
+            {
+                const std::int32_t q2 = device_q8_activation_contract::quantizePreparedInverse(unpacked[b * 32u + l], inv_s2);
+                EXPECT_EQ(static_cast<std::int8_t>(q2), wire_qs[b * 32u + l])
+                    << "replay=" << replay << " block=" << b << " lane=" << l;
+            }
+        }
+    }
+
+    // Associative FixedPoint32Adaptive16 folding across arbitrary dynamic tier placements.
+    constexpr float kScale = 4096.0f;
+    constexpr float kInvScale = 1.0f / 4096.0f;
+    constexpr float kClamp = 16000.0f;
+    const auto quantize_fixed = [](float v) noexcept -> std::int32_t {
+        const float clamped = std::fmax(-kClamp, std::fmin(kClamp, v));
+        return static_cast<std::int32_t>(std::nearbyint(clamped * kScale));
+    };
+    constexpr std::size_t kTopK = 10u;
+    constexpr std::size_t kCols = 64u;
+    std::array<std::array<float, kCols>, kTopK> routes{};
+    for (std::size_t r = 0; r < kTopK; ++r)
+    {
+        for (std::size_t c = 0; c < kCols; ++c)
+        {
+            const float sign = ((r + c) % 2u == 0u) ? 1.0f : -1.0f;
+            // Column 63 intentionally pushes past signed int16 range (32767 / 4096 = 8.0) to exercise wide flag.
+            routes[r][c] = (c == 63u) ? (1.25f * static_cast<float>(r + 1u))
+                                      : (sign * (0.03f * static_cast<float>(r + 1u) + 0.0017f * static_cast<float>(c)));
+        }
+    }
+    // Baseline: all 10 routes summed sequentially in original order.
+    std::array<std::int32_t, kCols> baseline_i32{};
+    std::array<float, kCols> baseline_fp32{};
+    bool needs_wide = false;
+    for (std::size_t c = 0; c < kCols; ++c)
+    {
+        std::int32_t acc = 0;
+        for (std::size_t r = 0; r < kTopK; ++r) acc += quantize_fixed(routes[r][c]);
+        baseline_i32[c] = acc;
+        baseline_fp32[c] = static_cast<float>(acc) * kInvScale;
+        if (acc < -32768 || acc > 32767) needs_wide = true;
+    }
+    EXPECT_TRUE(needs_wide);
+    // Split across 3 tiers (CUDA:0, CUDA:1, ROCm:0..3) in permuted placement epochs.
+    const std::array<std::array<std::size_t, kTopK>, 3> epoch_orders{{
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+        {9, 7, 5, 3, 1, 8, 6, 4, 2, 0},
+        {4, 0, 8, 2, 6, 9, 5, 1, 7, 3},
+    }};
+    for (const auto &order : epoch_orders)
+    {
+        std::array<std::int32_t, kCols> tier0{}, tier1{}, tier2{};
+        for (std::size_t i = 0; i < kTopK; ++i)
+        {
+            const std::size_t r = order[i];
+            auto &bucket = (i < 3u) ? tier0 : ((i < 6u) ? tier1 : tier2);
+            for (std::size_t c = 0; c < kCols; ++c)
+                bucket[c] += quantize_fixed(routes[r][c]);
+        }
+        for (std::size_t c = 0; c < kCols; ++c)
+        {
+            const std::int32_t combined = tier0[c] + tier1[c] + tier2[c];
+            EXPECT_EQ(combined, baseline_i32[c]) << "col=" << c;
+            EXPECT_EQ(std::memcmp(&baseline_fp32[c], &(static_cast<const float &>(static_cast<float>(combined) * kInvScale)), sizeof(float)), 0);
+        }
+    }
+
+    // ExactQ8DispatchOnly wire-policy contract across all roles & physical_rows:
+    // enables 0-ULP ExactQ8 dispatch on MainPrefill (M > 1) ONLY, never FixedPoint return,
+    // never shared single-row hidden, and never decode/verifier/MTPDraft or M == 1.
+    constexpr auto kExactQ8Only = MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchOnly;
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(static_cast<std::uint32_t>(kExactQ8Only)));
+    EXPECT_FALSE(moeOverlayWirePolicyUsesSharedSingleRowHidden(kExactQ8Only));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainPrefill, 2));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainPrefill, 512));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainPrefill, 1));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 8));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MTPDraft, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainPrefill, 512));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8Only, MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 8));
+
+    // ExactQ8DispatchAllRoles wire-policy contract: enables 0-ULP ExactQ8 dispatch across
+    // MainPrefill + MainDecode + MTPGroupedVerifier (MTPDraft stays FP32), never FixedPoint return,
+    // and never shared single-row hidden.
+    constexpr auto kExactQ8All = MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles;
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(static_cast<std::uint32_t>(kExactQ8All)));
+    EXPECT_FALSE(moeOverlayWirePolicyUsesSharedSingleRowHidden(kExactQ8All));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8All, MoEOverlayInferenceGraphRole::MainPrefill, 512));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8All, MoEOverlayInferenceGraphRole::MainPrefill, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8All, MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(kExactQ8All, MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 8));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(kExactQ8All, MoEOverlayInferenceGraphRole::MTPDraft, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8All, MoEOverlayInferenceGraphRole::MainPrefill, 512));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8All, MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(kExactQ8All, MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 8));
+
+    // Bit-exact 0-ULP replay proof: CPUMoEKernel::unpackExactQ8WireToQ81Rows (AVX2/NEON/scalar)
+    // must match CPUMoEKernel::quantizeRouterQ8Rows bit-for-bit across all Q8_1Block fields
+    // (d, s, qs[32]), including zero blocks, extreme signed lanes, non-power-of-two widths,
+    // and indexed sparse source_row_indices.
+    CPUMoEKernel moe_kernel;
+    for (int d_model : {32, 96, 2560})
+    {
+        const int blocks_per_row = d_model / 32;
+        constexpr int kSourceRows = 9;
+        std::vector<float> fp32_src(static_cast<std::size_t>(kSourceRows) * static_cast<std::size_t>(d_model), 0.0f);
+        std::vector<float> exact_q8_wire(static_cast<std::size_t>(kSourceRows) * static_cast<std::size_t>(d_model), 0.0f);
+        for (int r = 0; r < kSourceRows; ++r)
+        {
+            float *row_fp32 = fp32_src.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(d_model);
+            auto *row_wire_bytes = reinterpret_cast<std::uint8_t *>(
+                exact_q8_wire.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(d_model));
+            auto *row_wire_qs = reinterpret_cast<std::int8_t *>(row_wire_bytes);
+            auto *row_wire_sc = reinterpret_cast<float *>(row_wire_bytes + static_cast<std::size_t>(d_model));
+            for (int b = 0; b < blocks_per_row; ++b)
+            {
+                const bool zero_block = (r == 0 && b == 0) || ((r + b) % 11 == 0);
+                float abs_max = 0.0f;
+                for (int l = 0; l < 32; ++l)
+                {
+                    const float val = zero_block
+                        ? 0.0f
+                        : (((r + b + l) % 2 == 0 ? 1.0f : -1.0f) *
+                           (0.013f * static_cast<float>((r * 7 + b * 3 + l) % 29 + 1)));
+                    row_fp32[b * 32 + l] = val;
+                    abs_max = device_q8_activation_contract::maximumAbsoluteValue(abs_max, val);
+                }
+                const float s = device_q8_activation_contract::scale(abs_max);
+                const float inv_s = device_fp32_contract::reciprocalPositive(s);
+                row_wire_sc[b] = s;
+                for (int l = 0; l < 32; ++l)
+                {
+                    const std::int32_t q =
+                        device_q8_activation_contract::quantizePreparedInverse(row_fp32[b * 32 + l], inv_s);
+                    row_wire_qs[b * 32 + l] = static_cast<std::int8_t>(q);
+                }
+            }
+        }
+        const std::array<int, 5> sparse_rows{7, 0, 4, 4, 8};
+        const std::size_t out_blocks = sparse_rows.size() * static_cast<std::size_t>(blocks_per_row);
+        std::vector<Q8_1Block> ref_q8(out_blocks), wire_q8(out_blocks);
+        ASSERT_TRUE(moe_kernel.quantizeRouterQ8Rows(
+            fp32_src.data(), kSourceRows, d_model,
+            sparse_rows.data(), static_cast<int>(sparse_rows.size()),
+            ref_q8.data(), ref_q8.size()));
+        ASSERT_TRUE(moe_kernel.unpackExactQ8WireToQ81Rows(
+            exact_q8_wire.data(), kSourceRows, d_model,
+            sparse_rows.data(), static_cast<int>(sparse_rows.size()),
+            wire_q8.data(), wire_q8.size()));
+        for (std::size_t blk = 0; blk < out_blocks; ++blk)
+        {
+            EXPECT_EQ(std::memcmp(&ref_q8[blk], &wire_q8[blk], sizeof(Q8_1Block)), 0)
+                << "d_model=" << d_model << " block=" << blk
+                << " ref.d=" << ref_q8[blk].d << " wire.d=" << wire_q8[blk].d;
+        }
+        // Both quantizeRouterQ8Rows and unpackExactQ8WireToQ81Rows reject output_rows < 1
+        // and non-multiple-of-32 d_model.
+        EXPECT_FALSE(moe_kernel.unpackExactQ8WireToQ81Rows(
+            exact_q8_wire.data(), kSourceRows, d_model, nullptr, 0, wire_q8.data(), wire_q8.size()));
+        EXPECT_FALSE(moe_kernel.unpackExactQ8WireToQ81Rows(
+            exact_q8_wire.data(), kSourceRows, d_model + 1, nullptr, 1, wire_q8.data(), wire_q8.size()));
+
+        // Single-row (executeSingleToken) & contiguous multi-row host-packet publication replay:
+        // when a multi-row ExactQ8 prefill/MTP bucket routes compact_live_rows == 1 to a CPU
+        // participant, publishTransportedExactQ8RouterHidden must unpack the ExactQ8 wire bytes
+        // into Q8_1 blocks byte-identical to publishTransportedRouterQ8Hidden on FP32 rows
+        // (regression for the OpenCode bucket=64 single-row ExactQ8-as-FP32 NaN/Inf fault).
+        for (int pub_rows : {1, 3})
+        {
+            const std::size_t pub_blocks =
+                static_cast<std::size_t>(pub_rows) * static_cast<std::size_t>(blocks_per_row);
+            CPUMoEKernel ref_pub_kernel;
+            CPUMoEKernel wire_pub_kernel;
+            ref_pub_kernel.bindRouterQ8HiddenStorage(AlignedVector<Q8_1Block>(pub_blocks));
+            wire_pub_kernel.bindRouterQ8HiddenStorage(AlignedVector<Q8_1Block>(pub_blocks));
+            ASSERT_TRUE(ref_pub_kernel.publishTransportedRouterQ8Hidden(
+                fp32_src.data(), pub_rows, d_model));
+            ASSERT_TRUE(wire_pub_kernel.publishTransportedExactQ8RouterHidden(
+                exact_q8_wire.data(), pub_rows, d_model));
+            const Q8_1Block *ref_ptr =
+                ref_pub_kernel.publishedRouterQ8Hidden(fp32_src.data(), pub_rows, d_model);
+            const Q8_1Block *wire_ptr =
+                wire_pub_kernel.publishedRouterQ8Hidden(exact_q8_wire.data(), pub_rows, d_model);
+            ASSERT_NE(ref_ptr, nullptr);
+            ASSERT_NE(wire_ptr, nullptr);
+            for (std::size_t blk = 0; blk < pub_blocks; ++blk)
+            {
+                EXPECT_EQ(std::memcmp(&ref_ptr[blk], &wire_ptr[blk], sizeof(Q8_1Block)), 0)
+                    << "d_model=" << d_model << " pub_rows=" << pub_rows << " blk=" << blk;
+            }
+            // Reject invalid arguments and leave publication invalidated.
+            EXPECT_FALSE(wire_pub_kernel.publishTransportedExactQ8RouterHidden(
+                nullptr, pub_rows, d_model));
+            EXPECT_EQ(wire_pub_kernel.publishedRouterQ8Hidden(exact_q8_wire.data(), pub_rows, d_model),
+                      nullptr);
+            EXPECT_FALSE(wire_pub_kernel.publishTransportedExactQ8RouterHidden(
+                exact_q8_wire.data(), 0, d_model));
+            EXPECT_FALSE(wire_pub_kernel.publishTransportedExactQ8RouterHidden(
+                exact_q8_wire.data(), pub_rows, d_model + 1));
+        }
     }
 }
 }

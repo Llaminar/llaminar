@@ -1145,6 +1145,37 @@ namespace llaminar2
         return {};
     }
 
+    MoEOverlayParticipantBankLease
+    MoEOverlayParticipantResidency::acquireLatest() const noexcept
+    {
+        auto state = state_;
+        state->acquires_in_flight_.fetch_add(
+            1, std::memory_order_seq_cst);
+
+        using NodePtr = decltype(state->slots_[0].published.load(std::memory_order_relaxed));
+        NodePtr best = nullptr;
+        for (std::size_t index = 0; index < state->capacity_; ++index)
+        {
+            auto *node = state->slots_[index].published.load(
+                std::memory_order_seq_cst);
+            if (!node)
+                continue;
+            if (!best || node->bank.epoch > best->bank.epoch)
+                best = node;
+        }
+        if (best)
+        {
+            best->reader_count.fetch_add(1, std::memory_order_relaxed);
+            state->acquires_in_flight_.fetch_sub(
+                1, std::memory_order_seq_cst);
+            return MoEOverlayParticipantBankLease(std::move(state), best);
+        }
+
+        state->acquires_in_flight_.fetch_sub(
+            1, std::memory_order_seq_cst);
+        return {};
+    }
+
     bool MoEOverlayParticipantResidency::abortUnpublished(
         uint64_t epoch) noexcept
     {
@@ -1779,6 +1810,21 @@ namespace llaminar2
         auto acquired=original->acquireEpoch(epoch);
         if(!acquired)throw std::logic_error("Joint requested epoch is absent or has a foreign fragment family");
         return std::shared_ptr<const JointLayer>(new JointLayer(std::move(*acquired)));
+    }
+
+    MoEOverlayParticipantBankLease
+    MoEOverlayParticipantResidencyRegistry::JointLayer::acquireLiveConstruction() const noexcept
+    {
+        if (!endpoint_ || !family_)
+            return {};
+        auto bank = endpoint_->acquireLatest();
+        if (!bank || bank->participant_id != participant_ || !bank->containsModelLayer(layer_))
+            return {};
+        const auto &layer = bank->layerForModelLayer(layer_);
+        if (layer.fragment_family != family_ || layer.fragment_family.owner_before(family_) ||
+            family_.owner_before(layer.fragment_family))
+            return {};
+        return bank;
     }
 
     std::optional<MoEOverlayParticipantResidencyRegistry::JointLayer>

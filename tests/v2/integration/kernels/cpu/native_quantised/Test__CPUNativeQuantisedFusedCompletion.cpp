@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2::test
 {

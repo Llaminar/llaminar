@@ -74,6 +74,8 @@ namespace llaminar2
         NativeAuxiliaryStream,    ///< Certified ordinary stream, retained by its exact native owner.
         NativeTransferEvent,     ///< Exact peer completion/timestamp event family, original physical lifetime.
         ServingResponsePool,    ///< Accepted serving response leases + retained delivery staging (host).
+        VisionHostTower,         ///< Host vision pipeline: host-tower weights and encode workspace, or (device tower) request preprocessing and load staging.
+        VisionDeviceTower,       ///< GPU vision tower BF16 weights and its one-image encode workspace (CUDA continuation).
         Count,                    ///< Sentinel; never a valid charge owner.
     };
 
@@ -151,6 +153,10 @@ namespace llaminar2
             return "native_transfer_event";
         case PhysicalMemoryOwner::ServingResponsePool:
             return "serving_response_pool";
+        case PhysicalMemoryOwner::VisionHostTower:
+            return "vision_host_tower";
+        case PhysicalMemoryOwner::VisionDeviceTower:
+            return "vision_device_tower";
         case PhysicalMemoryOwner::NativeAuxiliaryStream:
             return "native_auxiliary_stream";
         case PhysicalMemoryOwner::Count:

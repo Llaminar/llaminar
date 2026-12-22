@@ -71,6 +71,12 @@ namespace llaminar2
     class ROCmMoEKernel : public IMoEKernel, public ROCmKernelBase, public IResidentMoEFFNPreparation
     {
     public:
+        void setExpertSwiGLUActivationPolicy(ExpertSwiGLUActivationPolicy policy) override
+        {
+            swiglu_limit_ = policy.operandLimit();
+        }
+        bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit) override;
+
         /** @copydoc IResidentMoEFFNPreparation::prepareResidentMoEFFN */
         std::unique_ptr<PreparedResidentMoEFFN> prepareResidentMoEFFN(
             const ResidentMoEFFNRequest& request,void* stream) override;
@@ -206,6 +212,11 @@ namespace llaminar2
 
         /** @copydoc IMoEKernel::foldNodeLocalCanonicalRoutes */
         bool foldNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption) override;
+
+        /** @copydoc IMoEKernel::consumeSingleRowNodeLocalCanonicalRoutes */
+        bool consumeSingleRowNodeLocalCanonicalRoutes(
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption) override;
 
@@ -670,7 +681,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr) override;
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection) override;
 
         /**
          * @brief Execute fused workspace-native decode from device routing tensors.
@@ -906,7 +918,7 @@ namespace llaminar2
             uint32_t local_transfer_slot_count,
             const DeviceMoERebalanceConfig &config,
             DeviceMoERebalanceApplyStatus *status,
-            DeviceMoERebalanceGraphControllerState *controller_state = nullptr,
+            DeviceMoERebalanceArrivalScratch *arrival_scratch,
             uint32_t command_buffer_count = 1) override;
 
         bool initializeDeviceRebalanceGraphController(
@@ -1032,6 +1044,19 @@ namespace llaminar2
         bool commitGroupedVerifierHistograms(
             const MoEKernelLaunchContext &launch,
             DeviceMoELayerRuntime *runtime_layer,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k) override;
+
+        bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
             const int32_t *accepted_state_counts_device,
             const int32_t *publication_ok_flags_device,
             int request_count,
@@ -1213,6 +1238,7 @@ namespace llaminar2
         void clearGPUStreamBinding() override;
 
     private:
+        float swiglu_limit_ = 0.0f;
         /**
          * @brief Shared fused decode implementation after route metadata is resolved.
          *
@@ -1240,7 +1266,8 @@ namespace llaminar2
             MoEDecodeDescriptorSource descriptor_source,
             bool allow_router_q8_reuse,
             const char *counter_source,
-            ITensor *canonical_route_contributions);
+            ITensor *canonical_route_contributions,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection);
 
         static constexpr std::size_t kRuntimePointerArrayMaxTopK = 16;
         static constexpr std::size_t kRuntimePointerArrayTableSlots = 1024;

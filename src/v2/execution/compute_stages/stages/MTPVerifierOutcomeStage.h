@@ -55,6 +55,8 @@ namespace llaminar2
                 MTPVerifierOutcomeOwnershipPolicy::Unspecified;
             /** True when this participant's logits contain the full vocabulary. */
             bool participant_full_vocabulary = false;
+            /** Non-zero (>=2) when logits carries gathered shard-argmax pairs instead of full logits. */
+            int shard_argmax_participants = 0;
 
             std::string stage_name = "mtp_verifier_outcome";
         };

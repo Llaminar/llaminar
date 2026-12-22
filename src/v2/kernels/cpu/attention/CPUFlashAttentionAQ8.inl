@@ -143,7 +143,12 @@ bool compute_aq8kv(
                 std::fill(merged, merged + D, 0.0f);
             float *destination = output + static_cast<size_t>(row) * D;
             if constexpr (q8_values)
-                std::memcpy(destination, merged, D * sizeof(float));
+            {
+                if (execution_policy.q81_hadamard.v_basis != kv_hadamard::KVHadamardBasis::None)
+                    kv_hadamard::applyInverseHadamardHost(merged, destination, D, execution_policy.q81_hadamard.v_basis, 0);
+                else
+                    std::memcpy(destination, merged, D * sizeof(float));
+            }
             else
                 apply_rotation_transpose(context->for_layer(head_for_row(row)).rotation(), merged, destination);
         };

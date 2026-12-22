@@ -25,6 +25,7 @@
 namespace llaminar2
 {
     // Forward declarations
+    class ActivationRotation;
     class ITensorAttention;
     class PooledKVBlockForward;
     class TurboQuantContext;
@@ -144,6 +145,15 @@ namespace llaminar2
         ~AttentionComputeStage() override;
 
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+#ifdef HAVE_ROCM
+            if (params_.device_id.is_rocm())
+                return GraphLaunchPreparationPolicy::CaptureOnly;
+#endif
+            return GraphLaunchPreparationPolicy::None;
+        }
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
 
         bool execute(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::ATTENTION; }

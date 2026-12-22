@@ -87,6 +87,8 @@ struct MoEOverlayMemoryPlanInputRequest
 
     /** Original checked CPU pipeline program; borrowed through this complete planning transaction only. */
     const OriginalCPUPipelineProgram* original_cpu_stage_program=nullptr;
+    /** Request vision tower (--mmproj) of this rank; absent without one. */
+    std::optional<VisionTowerMemoryDemand> vision_tower;
 };
 
 /** @brief Complete local BOM input and the exact schedule/cache identity it prices. */

@@ -18,7 +18,26 @@
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek4/DeepSeekV4Weights.h"
+#include <unordered_map>
+#include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
+#include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
+#ifdef HAVE_CUDA
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#endif
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "memory/CPUGroupedMoEStorageLayout.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "planning/PersistentStateMemoryEstimator.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "models/qwen/LayerGraphIdentity.h"
@@ -43,10 +62,24 @@
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.h"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.h"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #endif
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+#endif
 #include "kernels/rope/RoPEWorkspaceContract.h"
 #include "utils/VramBillOfMaterials.h"
 #include "collective/VocabularyGatherWorkspaceContract.h"
@@ -184,6 +217,37 @@ std::pair<int, int> compactRoutedExpertWorkspaceRows(
     const ModelMemoryProfile& profile, const WorkspaceMemoryGeometry& geometry);
 
 /**
+ * @brief Whether this participant's router owns the CUDA Q8 gate cache.
+ *
+ * Mirrors MoERoutingStage: only an FP32 prepared router gate (resolved by the
+ * same representation contract the loader applies) binds the cache, and only
+ * while the Q8 router is enabled. A profile without router tensors keeps the
+ * conservative declaration.
+ */
+MoEWorkspaceBuffers::CUDARouterGateCache plannedCUDARouterGateCache(
+    const ModelMemoryProfile& profile, const WorkspaceMemoryGeometry& geometry)
+{
+    using Cache = MoEWorkspaceBuffers::CUDARouterGateCache;
+    if (!debugEnv().gemm.cuda_moe_router_q8)
+        return Cache::None;
+    bool any_router = false;
+    for (const auto& tensor : profile.tensors)
+    {
+        if (!tensor.name.ends_with(".ffn_gate_inp.weight"))
+            continue;
+        any_router = true;
+        const auto representation = PreparedWeightRepresentationContract::resolve(
+            WeightRole::MoERouter, tensor.quant_type, tensor.name, profile.architecture,
+            geometry.planning_policy.gdn_projection_arithmetic, geometry.planning_policy.moe_router_arithmetic);
+        const bool fp32_source = tensor.quant_type == "F32" || tensor.quant_type == "FP32";
+        if (representation == ModelPreparedWeightRepresentation::FP32 ||
+            (representation == ModelPreparedWeightRepresentation::SourceNative && fp32_source))
+            return Cache::Q8;
+    }
+    return any_router ? Cache::None : Cache::Q8;
+}
+
+/**
  * @brief Compute the exact MoE requirement contribution for one GPU participant.
  *
  * MoE scratch names coexist with the dense GEMM and recurrent names already
@@ -194,12 +258,25 @@ std::pair<int, int> compactRoutedExpertWorkspaceRows(
  * @param geometry Direct graph rows and any retained compact expert endpoint.
  * @return Aligned stable-name workspace requirement, without duplicate shared buffers.
  */
-size_t exactMoEWorkspaceBytes(
+/**
+ * @return Complete MoE graph-family workspace requirements for one device.
+ *
+ * Shared by the byte quote and the region-aware DeepSeek-V4 launch-scratch
+ * overlay so the MoE gate anchor and the chunk-local planes are priced once.
+ */
+WorkspaceRequirements exactMoEWorkspaceRequirements(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
     if (profile.expert_count == 0)
-        return 0;
+        return {};
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+    {
+        // NemoChonk lowers every GPU FFN/MoE layer (main + blk.40 MTP) into persistent
+        // cooperative megakernels backed by BufferArena::NEMOCHONK_MEGAKERNEL_SCRATCH,
+        // never instantiating legacy MoEWorkspaceBuffers::cudaMoE / rocmMoE.
+        return {};
+    }
 
     if (profile.expert_count < 0 ||
         profile.expert_used_count <= 0 ||
@@ -224,15 +301,169 @@ size_t exactMoEWorkspaceBytes(
     WorkspaceRequirements requirements;
     if (device.is_cuda())
     {
+#ifdef HAVE_CUDA
+        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next)
+        {
+            // Stationary TensorSharded CUDA QFN models lower every routed layer
+            // (0..main-1 and the 1L MTP sidecar) directly into persistent
+            // cooperative megakernels (RetainedCUDAPrefillHCFFN +
+            // RetainedCUDAGroupedVerifierHCFFN) with their own exact overlaid
+            // scratch banks, never instantiating legacy MoEWorkspaceBuffers::cudaMoE.
+            const int shards = std::max(1, geometry.total_shards);
+            const int routed_f = static_cast<int>(shardColumns(
+                static_cast<size_t>(profile.expert_feed_forward_length), shards));
+            const int shared_f = geometry.local_d_ff > 0
+                ? geometry.local_d_ff
+                : static_cast<int>(shardColumns(
+                      static_cast<size_t>(std::max(profile.d_ff, profile.expert_feed_forward_length)), shards));
+            const int low_rank = profile.flash_next->residual_gate_rank > 0
+                ? static_cast<int>(profile.flash_next->residual_gate_rank)
+                : 320;
+            const int verifier_rows = std::clamp(
+                geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
+                1, cuda::grouped_verifier::kMaxVerifierRows);
+            const std::size_t prefill_hc_bytes =
+                cuda::retained_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
+                    total_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const std::size_t verifier_hc_bytes =
+                cuda::grouped_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const int local_gdn_k_heads = std::max(1, profile.gdn_group_count / shards);
+            const int local_gdn_v_heads = std::max(1, profile.gdn_time_step_rank / shards);
+            const int local_qsa_q_heads = geometry.local_query_heads > 0
+                ? geometry.local_query_heads
+                : std::max(1, profile.n_heads / shards);
+            const std::size_t prefill_gdn_bytes =
+                cuda::retained_prefill_gdn::retainedCUDAPrefillGDNScratchBytes(
+                    total_rows, profile.d_model, low_rank, local_gdn_k_heads, local_gdn_v_heads);
+            const std::size_t verifier_gdn_bytes =
+                cuda::grouped_verifier_gdn::groupedVerifierGDNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank, local_gdn_v_heads);
+            const std::size_t prefill_qsa_pre_bytes =
+                cuda::retained_prefill_qsa::retainedCUDAPrefillQSAPreScratchBytes(
+                    total_rows, profile.d_model, low_rank);
+            const std::size_t prefill_qsa_post_bytes =
+                cuda::retained_prefill_qsa::retainedCUDAPrefillQSAPostScratchBytes(
+                    total_rows, local_qsa_q_heads * std::max(1, profile.head_dim), profile.d_model);
+            const std::size_t verifier_qsa_pre_bytes =
+                cuda::grouped_verifier_qsa::groupedVerifierQSAPreScratchBytes(
+                    verifier_rows, profile.d_model, low_rank);
+            const std::size_t verifier_qsa_post_bytes =
+                cuda::grouped_verifier_qsa::groupedVerifierQSAPostScratchBytes(
+                    verifier_rows, local_qsa_q_heads);
+            // All 6 persistent CUDA QFN megakernels execute strictly serially
+            // (`SerialGraphFamily`) and share one arena-overlaid transient bank.
+            const std::size_t overlaid_megakernel_bytes = std::max({
+                prefill_hc_bytes,
+                verifier_hc_bytes,
+                prefill_gdn_bytes,
+                verifier_gdn_bytes,
+                prefill_qsa_pre_bytes,
+                prefill_qsa_post_bytes,
+                verifier_qsa_pre_bytes,
+                verifier_qsa_post_bytes,
+            });
+            requirements.buffers.emplace_back(
+                "qfn_cuda_megakernel_scratch", overlaid_megakernel_bytes, 256, true);
+            // M1 RetainedCUDAGDN + RetainedCUDAQSAAttention retain compact ~64 KB banks.
+            requirements.buffers.emplace_back(
+                "qfn_cuda_retained_m1_scratch", 256u * 1024u, 256, true);
+            return requirements;
+        }
+#endif
         requirements = MoEWorkspaceBuffers::cudaMoE(
             total_rows,
             profile.d_model,
             profile.expert_feed_forward_length,
             profile.expert_count,
-            profile.expert_used_count);
+            profile.expert_used_count,
+            plannedCUDARouterGateCache(profile, geometry));
     }
     else if (device.is_rocm())
     {
+#ifdef HAVE_ROCM
+        // Every main routed layer and the 1L MTP predictor layer lower into
+        // persistent cooperative megakernels on ROCm QFN and never instantiate
+        // legacy MoEWorkspaceBuffers::rocmMoE (~760 MiB).
+        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next)
+        {
+            // TensorSharded ROCm QFN lowers every routed/GDN/QSA layer directly
+            // into persistent cooperative megakernels with an overlaid transient
+            // scratch bank, never instantiating legacy MoEWorkspaceBuffers::rocmMoE.
+            const int shards = std::max(1, geometry.total_shards);
+            const int routed_f = static_cast<int>(shardColumns(
+                static_cast<size_t>(profile.expert_feed_forward_length), shards));
+            const int shared_f = geometry.local_d_ff > 0
+                ? geometry.local_d_ff
+                : static_cast<int>(shardColumns(
+                      static_cast<size_t>(std::max(profile.d_ff, profile.expert_feed_forward_length)), shards));
+            const int low_rank = profile.flash_next->residual_gate_rank > 0
+                ? static_cast<int>(profile.flash_next->residual_gate_rank)
+                : 320;
+            const int verifier_rows = std::clamp(
+                geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
+                1, 16);
+            const std::size_t prefill_hc_bytes =
+                rocm::retained_prefill_hc_ffn::retainedROCmPrefillHCFFNScratchBytes(
+                    total_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const std::size_t verifier_hc_bytes =
+                rocm::grouped_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank,
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+            const int local_gdn_k_heads = std::max(1, profile.gdn_group_count / shards);
+            const int local_gdn_v_heads = std::max(1, profile.gdn_time_step_rank / shards);
+            const int local_qsa_q_heads = geometry.local_query_heads > 0
+                ? geometry.local_query_heads
+                : std::max(1, profile.n_heads / shards);
+            const std::size_t prefill_gdn_bytes =
+                rocm::retained_prefill_gdn::retainedROCmPrefillGDNScratchBytes(
+                    total_rows, profile.d_model, low_rank, local_gdn_k_heads, local_gdn_v_heads);
+            const std::size_t verifier_gdn_bytes =
+                rocm::grouped_verifier_gdn::groupedVerifierGDNScratchBytes(
+                    verifier_rows, profile.d_model, low_rank, local_gdn_v_heads);
+            const std::size_t prefill_qsa_pre_bytes =
+                rocm::retained_prefill_qsa::retainedROCmPrefillQSAPreScratchBytes(
+                    total_rows, profile.d_model, low_rank);
+            const std::size_t prefill_qsa_post_bytes =
+                rocm::retained_prefill_qsa::retainedROCmPrefillQSAPostScratchBytes(
+                    total_rows, profile.d_model, local_qsa_q_heads * std::max(1, profile.head_dim));
+            const std::size_t verifier_qsa_pre_bytes =
+                rocm::grouped_verifier_qsa::groupedVerifierQSAPreScratchBytes(
+                    verifier_rows, profile.d_model, low_rank);
+            const std::size_t verifier_qsa_post_bytes =
+                rocm::grouped_verifier_qsa::groupedVerifierQSAPostScratchBytes(
+                    verifier_rows, local_qsa_q_heads * std::max(1, profile.head_dim));
+            // ROCm QFN persistent megakernels register distinct SerialGraphFamily
+            // buffer names (qfn_retained_prefill_qsa_pre/post, gdn, hc_ffn, and
+            // grouped_verifier_*) rather than aliasing under one name; price each
+            // retained family member cleanly so PMA budget matches runtime.
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_hc_ffn", prefill_hc_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_gdn", prefill_gdn_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_qsa_pre", prefill_qsa_pre_bytes, 256, true);
+            requirements.buffers.emplace_back(
+                "qfn_retained_prefill_qsa_post", prefill_qsa_post_bytes, 256, true);
+            if (geometry.mtp_target_query_rows > 0)
+            {
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_hc_ffn", verifier_hc_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_gdn", verifier_gdn_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_qsa_pre", verifier_qsa_pre_bytes, 256, true);
+                requirements.buffers.emplace_back(
+                    "qfn_grouped_verifier_qsa_post", verifier_qsa_post_bytes, 256, true);
+            }
+            requirements.buffers.emplace_back(
+                "qfn_rocm_retained_m1_scratch", 1024u * 1024u, 256, true);
+            return requirements;
+        }
+#endif
         requirements = MoEWorkspaceBuffers::rocmMoE(
             total_rows,
             profile.d_model,
@@ -254,11 +485,12 @@ size_t exactMoEWorkspaceBytes(
         const auto compact_rows = compactRoutedExpertWorkspaceRows(profile, geometry).second;
         requirements.merge(device.is_cuda()
             ? MoEWorkspaceBuffers::cudaMoE(compact_rows, profile.d_model,
-                profile.expert_feed_forward_length, profile.expert_count, 1)
+                profile.expert_feed_forward_length, profile.expert_count, 1,
+                plannedCUDARouterGateCache(profile, geometry))
             : MoEWorkspaceBuffers::rocmMoE(compact_rows, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1, geometry.gate_up_publication, geometry.down_publication));
     }
-    return requirements.total_bytes_with_alignment();
+    return requirements;
 }
 
 /** @brief Add two byte counts while rejecting an unrepresentable plan. */
@@ -372,6 +604,41 @@ size_t exactHybridVerifierStateWorkspaceBytes(
         ? gdn_workspace::gpuVerifierRequestRows(geometry.mtp_target_query_rows,
               geometry.generation_request_capacity).requests()
         : std::max(1, geometry.batch_size);
+#ifdef HAVE_CUDA
+    if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+        geometry.mtp_target_query_rows <= cuda::grouped_verifier::kMaxVerifierRows)
+    {
+        if (geometry.gpu_gdn_retention)
+        {
+            const auto &contract = *geometry.gpu_gdn_retention;
+            const auto &native = contract.geometry();
+            if (contract.physicalRows() != geometry.mtp_target_query_rows ||
+                native.requests() != request_capacity ||
+                native.heads() != assignment.localValueHeads() ||
+                native.keyWidth() != profile.gdn_state_size || native.valueWidth() != profile.gdn_state_size)
+                throw std::invalid_argument("Explicit retained GDN geometry differs from admitted verifier ownership");
+        }
+        // RetainedCUDAGroupedVerifierGDNStage records compact per-row recurrence
+        // deltas (k_norm, v_delta, beta) and short-conv snapshots rather than
+        // full dense [M, H, D, D] recurrence state matrices.
+        const std::size_t conv_state_floats = checkedMultiply(
+            local_channels,
+            static_cast<std::size_t>(profile.gdn_conv_kernel_size - 1),
+            "QFN CUDA verifier short-conv state");
+        const std::size_t conv_bytes = checkedMultiply(
+            checkedMultiply(static_cast<std::size_t>(geometry.mtp_target_query_rows),
+                conv_state_floats, "QFN CUDA verifier short-conv rows"),
+            sizeof(float), "QFN CUDA verifier short-conv bytes");
+        const std::size_t rec_bytes =
+            cuda::grouped_verifier_gdn::groupedVerifierGDNCompactRecurrenceBytes(
+                geometry.mtp_target_query_rows, assignment.localValueHeads());
+        const std::size_t per_layer = checkedAdd(
+            alignedWorkspaceBytes(conv_bytes),
+            alignedWorkspaceBytes(rec_bytes),
+            "QFN CUDA verifier compact per-layer snapshots");
+        return checkedMultiply(layer_count, per_layer, "QFN CUDA verifier compact GDN snapshots");
+    }
+#endif
     const auto recurrence = [&] {
         if (geometry.gpu_gdn_retention)
         {
@@ -432,9 +699,11 @@ bool isRoutedExpertWeight(std::string_view name)
 /** @brief Whether a tensor is prepared through the quantized NativeQuantised GEMM. */
 bool isQuantizedMatrixWeight(const TensorSizeInfo& tensor)
 {
+    // Integer tables (e.g. DeepSeek-V4 INT32 hash routing) are lookups, not projections.
     return tensor.K > 0u && tensor.elements >= tensor.K &&
            tensor.elements % tensor.K == 0u &&
-           !tensor.quant_type.empty() && !isFloatingWeight(tensor);
+           !tensor.quant_type.empty() && !isFloatingWeight(tensor) &&
+           tensor.quant_type != "I32" && tensor.quant_type != "INT32";
 }
 
 /** @brief Whether a matrix supplies the terminal vocabulary projection. */
@@ -641,7 +910,8 @@ bool workspaceOwnsTensorImpl(
     const WorkspaceMemoryGeometry& geometry)
 {
     const auto role = workspaceSourceRole(tensor,profile,geometry);
-    if (role == WeightRole::ImmutableRowTable || isImmutableFP32WeightRole(role)) return false;
+    if (role == WeightRole::ImmutableRowTable || isImmutableFP32WeightRole(role) ||
+        isDeepSeekV4NativeOperandRole(role)) return false;
     if (tensor.layer_index < 0)
     {
         if ((workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding))
@@ -708,6 +978,23 @@ WorkspaceMatrixShape localWorkspaceMatrixShape(
     {
         const auto [mode, dimension] =
             sharding.getModeAndDimension(tensor.name);
+        if (isDeepSeekV4AttentionShardDimension(dimension))
+        {
+            if (!geometry.has_exact_tensor_parallel_assignment)
+                throw std::invalid_argument("DeepSeek-V4 TP workspace requires the original participant assignment");
+            // These are the already projected fields of the typed participant,
+            // not a new N/K split. The same source rectangle drives the loader
+            // and prepared-weight BOM as well as this workspace consumer.
+            const DeviceShardingAssignment participant{.device = geometry.device,
+                .head_start = geometry.local_query_head_start, .head_count = geometry.local_query_heads,
+                .kv_head_start = geometry.local_kv_head_start, .kv_head_count = geometry.local_kv_heads,
+                .local_rank = geometry.shard_index};
+            const auto local = WeightShardGeometryResolver(profile, geometry.device, geometry.shard_index,
+                geometry.total_shards, participant).resolve(tensor);
+            if (!local.matrix()) return {}; // Raw sink vector has no projection workspace.
+            return {.output_columns = checkedWorkspaceDimension(local.matrix()->rows, "DeepSeek-V4 local N"),
+                .input_columns = checkedWorkspaceDimension(local.matrix()->columns, "DeepSeek-V4 local K")};
+        }
         if (mode != WeightShardingMode::Replicate)
         {
             const auto source_ffn = dimension == WeightDimensionType::FFNHidden
@@ -892,11 +1179,11 @@ std::pair<int, int> compactRoutedExpertWorkspaceRows(
  * shapes. All serial down operations share one named maximum-sized transform;
  * quantized projections independently merge one Q8 input-bank name.
  */
-size_t exactCPUProjectionWorkspaceBytes(
-    const ModelMemoryProfile& profile, const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
+WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryProfile& profile,
+    const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema, int groupedRows)
 {
     if (!geometry.device.is_cpu())
-        return 0u;
+        return {};
     WorkspaceRequirements requirements;
     const WeightShardingConfig *sharding = nullptr;
     bool has_terminal = false;
@@ -904,6 +1191,8 @@ size_t exactCPUProjectionWorkspaceBytes(
     const int rows = checkedWorkspaceDimension(checkedMultiply(
         static_cast<size_t>(std::max(1, geometry.batch_size)),
         static_cast<size_t>(std::max(1, geometry.resident_graph_rows)), "CPU SwiGLU rows"), "CPU SwiGLU rows");
+    const int projectionRows = groupedRows ? groupedRows : rows;
+    const int terminalRows = groupedRows ? groupedRows : std::max({1, geometry.batch_size, geometry.mtp_target_query_rows});
     // Local ExpertOverlay work remains sparse even on the continuation. Its
     // per-route bank is merged by name with dense scratch, never added as an
     // independently guessed reserve. Explicit capacities are already batched.
@@ -928,8 +1217,8 @@ size_t exactCPUProjectionWorkspaceBytes(
                 throw std::runtime_error("CPU Q8 admission requires complete projection geometry");
             const int ordinary_rows = isTerminalProjectionWeight(tensor.name) ||
                 isRetainedMTPSidecarLayer(tensor, profile, geometry)
-                ? std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}) : rows;
-            const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,rows);
+                ? terminalRows : projectionRows;
+            const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,projectionRows);
             const auto serial_shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false);
             requirements.merge(Qwen4ExpProjectionWorkspace::requirements(geometry.device,
                 geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
@@ -958,7 +1247,7 @@ size_t exactCPUProjectionWorkspaceBytes(
             isRoutedExpertWeight(tensor.name) && compact_expert_rows > 0
                 ? compact_expert_rows
                 : (isRetainedMTPSidecarLayer(tensor, profile, geometry)
-                    ? std::max(1, geometry.mtp_target_query_rows) : rows),
+                    ? std::max(1, geometry.mtp_target_query_rows) : projectionRows),
             shape.input_columns));
     }
     if (weightScopeOwnsTerminal(geometry.weight_components) && !has_terminal && tied_embedding)
@@ -975,11 +1264,60 @@ size_t exactCPUProjectionWorkspaceBytes(
             throw std::runtime_error("CPU tied-output admission requires complete projection geometry");
         const auto serial_shape = localWorkspaceMatrixShape(terminal, profile, geometry, *sharding, false);
         requirements.merge(CPUProjectionWorkspaceContract::sourceNative(terminal.quant_type,
-            {.rows = std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}),
+            {.rows = terminalRows,
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
-    return requirements.total_bytes_with_alignment();
+    return requirements;
+}
+
+/** @brief Quote target and DSpark invocation scratch with the native serial layout compiler. */
+size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
+    const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
+{
+    const auto &paired = geometry.dspark_cpu_workspace;
+    if (paired)
+    {
+        paired->requireOriginal(profile, geometry.device, geometry.max_context_rows);
+        if (!geometry.device.is_cpu() || geometry.total_shards != 1 || geometry.batch_size != 1 ||
+            geometry.first_layer != 0 || (geometry.last_layer != -1 && geometry.last_layer != profile.mainLayerCount() - 1) ||
+            geometry.apportioned_routed_experts || geometry.compact_routed_expert_token_rows || geometry.mtp_target_query_rows ||
+            geometry.generation_request_capacity != 1 || geometry.weight_components != WeightComponentScope::EmbeddingAndTerminal)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace requires the original serial continuation family");
+    }
+    if (!geometry.device.is_cpu()) return 0u;
+    auto target = exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, 0);
+    if (!paired) return target.total_bytes_with_alignment();
+
+    const int workers = geometry.device_compute_units;
+    const auto execution = geometry.cpu_execution;
+    const int width = paired->targetWidth();
+    target.cpu_grouped_moe_storage = std::make_shared<const CPUGroupedMoEStorageLayout>(CPUGroupedMoEStorageLayout::declare(
+        std::max(geometry.resident_graph_rows, width), profile.d_model, profile.expert_feed_forward_length,
+        profile.expert_count, profile.expert_used_count, geometry.device));
+    // Exact CPU leaves share a dead-on-handoff invocation ABI. Do not merge
+    // by name any backing whose contents may outlive its graph invocation.
+    std::vector<WorkspaceRequirements> participants;
+    const auto append = [&](WorkspaceRequirements requirements) {
+        for (const auto &buffer : requirements.buffers)
+            if ((buffer.name != kCPUProjectionQ8 && buffer.name != kCPUProjectionPartials && buffer.name != kCPUSwiGLUInput) ||
+                buffer.alignment != 64 || buffer.regime != WorkspaceExecutionRegime::Any ||
+                buffer.content_lifetime != WorkspaceContentLifetime::ParticipantExecution)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace has a foreign scratch identity: " + buffer.name);
+        participants.push_back(std::move(requirements));
+    };
+    target.merge(paired->contextRequirements(paired->prefillSuffixRows(geometry.resident_graph_rows), workers, execution));
+    append(std::move(target));
+    append(paired->draftRequirements(workers, execution));
+    for (int rows = 1; rows <= width; ++rows)
+    {
+        append(exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, rows));
+        append(paired->contextRequirements(rows, workers, execution));
+    }
+    const auto layout = DeviceWorkspaceManager::planSerialFamily(participants);
+    if (!layout.valid())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace family: " + layout.error);
+    return layout.totalPhysicalBytes();
 }
 
 /** @return Original exact source without repeated directory scans on retained-source inputs. */
@@ -1061,6 +1399,13 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
 
         const bool terminal = isTerminalProjectionWeight(tensor.name);
         has_explicit_terminal = has_explicit_terminal || terminal;
+        if (profile.architecture == "nemochonk" && !terminal)
+            continue;
+        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next &&
+            isRoutedExpertWeight(tensor.name))
+        {
+            continue;
+        }
         const bool mtp_sidecar = isRetainedMTPSidecarLayer(
             tensor, profile, geometry);
         int projection_rows=qwenPredictorProjectionRows(tensor,profile,geometry,
@@ -1111,6 +1456,8 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
     std::vector<int> fused_columns;
     for (const auto& anchor : profile.tensors)
     {
+        if (profile.architecture == "nemochonk")
+            break;
         if (!WorkspaceMemoryEstimator::ownsProjectionSource(anchor, profile, geometry) ||
             !isQuantizedMatrixWeight(anchor))
         {
@@ -1287,7 +1634,32 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         };
     };
 
-    WorkspaceRequirements requirements;
+    const int ordinary_terminal_rows = std::max(
+        1,
+        geometry.ordinary_terminal_projection.resolveForSequence(
+            geometry.batch_size,
+            std::max(1, geometry.resident_graph_rows)));
+    const int compact_decode_rows = std::max(
+        1,
+        geometry.mtp_target_query_rows > 0
+            ? geometry.mtp_target_query_rows
+            : geometry.batch_size);
+    const auto mergeFilteredRegime = [](
+        WorkspaceRequirements& dst,
+        WorkspaceRequirements src,
+        WorkspaceExecutionRegime dropped)
+    {
+        std::erase_if(src.buffers, [dropped](const WorkspaceDescriptor& desc) {
+            return desc.regime == dropped;
+        });
+        dst.merge(src);
+    };
+
+    WorkspaceRequirements prefill_requirements;
+    WorkspaceRequirements decode_requirements;
+    const auto hardware_binding = geometry.device_compute_units != 0
+        ? cuda::NativeQuantisedWorkspaceHardware::checked(geometry.device.ordinal, geometry.device_compute_units)
+        : cuda::NativeQuantisedWorkspaceHardware::withoutSMObservation(geometry.device.ordinal);
     bool has_explicit_terminal = false;
     const TensorSizeInfo* tied_embedding = nullptr;
     for (const auto& tensor : profile.tensors)
@@ -1300,45 +1672,99 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
                 tied_embedding = &tensor;
             continue;
         }
-        if (!isQuantizedMatrixWeight(tensor))
+        if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(tensor, profile, geometry))
             continue;
 
         const bool terminal = isTerminalProjectionWeight(tensor.name);
         has_explicit_terminal = has_explicit_terminal || terminal;
+        if (profile.architecture == "nemochonk" && !terminal)
+            continue;
         const bool mtp_sidecar = isRetainedMTPSidecarLayer(
             tensor, profile, geometry);
-        int projection_rows=qwenPredictorProjectionRows(tensor,profile,geometry,
-            terminal || mtp_sidecar ? terminal_rows : prefill_rows,prefill_rows);
+        // Stationary TensorSharded CUDA QFN lowers every main-layer non-PLE
+        // projection (GDN, QSA, HC, shared/routed MoE) and every 1L MTP sidecar
+        // FFN/MoE projection (matching line 1578 & Qwen4ExpPredictorGraph.cpp)
+        // into persistent cooperative megakernels with their own overlaid
+        // scratch bank, never instantiating standalone CUDAQuantisedGemmKernel
+        // scratch for those layers.
+        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+            !terminal && tensor.layer_index >= 0 &&
+            tensor.name.find("ple") == std::string::npos &&
+            (!mtp_sidecar || isRoutedExpertWeight(tensor.name) ||
+             tensor.name.find(".ffn_") != std::string::npos))
+        {
+            continue;
+        }
+        int decode_proj_rows = qwenPredictorProjectionRows(
+            tensor, profile, geometry,
+            terminal || mtp_sidecar ? terminal_rows : compact_decode_rows,
+            compact_decode_rows);
+        int prefill_proj_rows = terminal
+            ? ordinary_terminal_rows
+            : qwenPredictorProjectionRows(
+                  tensor, profile, geometry,
+                  mtp_sidecar ? terminal_rows : prefill_rows, prefill_rows);
         // CUDA and ROCm retain the same compact endpoint row ownership. Only
         // the requirement factory's device-specific dispatch policy differs.
         if (isRoutedExpertWeight(tensor.name))
-            projection_rows = std::max(projection_rows, compact_expert_rows);
+        {
+            prefill_proj_rows = std::max(prefill_proj_rows, compact_expert_rows);
+            decode_proj_rows = std::max(decode_proj_rows, compact_expert_rows);
+        }
         const WorkspaceMatrixShape shape = localWorkspaceMatrixShape(
             tensor, profile, geometry, sharding, full_terminal);
         if (!shape.valid())
             continue;
+        const auto codebooks = nativeCodebooks(tensor);
         logVramBomLine(
             "workspace_admission_cuda_projection",
             "device=" + geometry.device.toString() +
                 " tensor=" + tensor.name +
-                " rows=" + std::to_string(projection_rows) +
+                " rows=" + std::to_string(terminal || mtp_sidecar ? decode_proj_rows : prefill_proj_rows) +
                 " output_columns=" +
                 std::to_string(shape.output_columns) +
                 " input_columns=" +
                 std::to_string(shape.input_columns) +
                 " terminal=" + (terminal ? "true" : "false"));
-        requirements.merge(Qwen4ExpProjectionWorkspace::requirements(geometry.device,
-            geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
-            tensor.name,tensor.quant_type,projection_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile));
-        requirements.merge(
+        const bool allow_concurrent_prefill =
+            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next);
+        if (!mtp_sidecar ||
+            (geometry.cuda_qfn_persistent_megakernels &&
+             prefill_proj_rows > terminal_rows))
+        {
+            mergeFilteredRegime(
+                prefill_requirements,
+                Qwen4ExpProjectionWorkspace::requirements(geometry.device,
+                    geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+                    tensor.name,tensor.quant_type,prefill_proj_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile),
+                WorkspaceExecutionRegime::CompactDecodeOnly);
+            mergeFilteredRegime(
+                prefill_requirements,
+                cuda::quantized_gemm_workspace::projectionRequirements(
+                    prefill_proj_rows,
+                    shape.output_columns,
+                    shape.input_columns,
+                    hardware_binding,
+                    codebooks,
+                    allow_concurrent_prefill),
+                WorkspaceExecutionRegime::CompactDecodeOnly);
+        }
+        mergeFilteredRegime(
+            decode_requirements,
+            Qwen4ExpProjectionWorkspace::requirements(geometry.device,
+                geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+                tensor.name,tensor.quant_type,decode_proj_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile),
+            WorkspaceExecutionRegime::PrefillOnly);
+        mergeFilteredRegime(
+            decode_requirements,
             cuda::quantized_gemm_workspace::projectionRequirements(
-                projection_rows,
+                decode_proj_rows,
                 shape.output_columns,
                 shape.input_columns,
-                geometry.device_compute_units != 0
-                    ? cuda::NativeQuantisedWorkspaceHardware::checked(geometry.device.ordinal, geometry.device_compute_units)
-                    : cuda::NativeQuantisedWorkspaceHardware::withoutSMObservation(geometry.device.ordinal),
-                nativeCodebooks(tensor)));
+                hardware_binding,
+                codebooks,
+                allow_concurrent_prefill),
+            WorkspaceExecutionRegime::PrefillOnly);
     }
 
     if (weightScopeOwnsTerminal(geometry.weight_components) && !has_explicit_terminal && tied_embedding)
@@ -1347,21 +1773,37 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         terminal.name = "output.weight";
         const WorkspaceMatrixShape shape = localWorkspaceMatrixShape(
             terminal, profile, geometry, sharding, full_terminal);
-        requirements.merge(
+        const auto codebooks = nativeCodebooks(terminal);
+        mergeFilteredRegime(
+            prefill_requirements,
+            cuda::quantized_gemm_workspace::projectionRequirements(
+                ordinary_terminal_rows,
+                shape.output_columns,
+                shape.input_columns,
+                hardware_binding,
+                codebooks),
+            WorkspaceExecutionRegime::CompactDecodeOnly);
+        mergeFilteredRegime(
+            decode_requirements,
             cuda::quantized_gemm_workspace::projectionRequirements(
                 terminal_rows,
                 shape.output_columns,
                 shape.input_columns,
-                geometry.device_compute_units != 0
-                    ? cuda::NativeQuantisedWorkspaceHardware::checked(geometry.device.ordinal, geometry.device_compute_units)
-                    : cuda::NativeQuantisedWorkspaceHardware::withoutSMObservation(geometry.device.ordinal),
-                nativeCodebooks(terminal)));
+                hardware_binding,
+                codebooks),
+            WorkspaceExecutionRegime::PrefillOnly);
     }
 
     for (const auto& anchor : profile.tensors)
     {
-        if (!WorkspaceMemoryEstimator::ownsProjectionSource(anchor, profile, geometry) ||
-            !isQuantizedMatrixWeight(anchor))
+        if (profile.architecture == "nemochonk")
+            break;
+        if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
+            continue;
+        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+            (!isRetainedMTPSidecarLayer(anchor, profile, geometry) ||
+             isRoutedExpertWeight(anchor.name) ||
+             anchor.name.find(".ffn_") != std::string::npos))
         {
             continue;
         }
@@ -1458,7 +1900,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
             const int fused_rows = isRetainedMTPSidecarLayer(
                                        anchor, profile, geometry)
                                        ? terminal_rows
-                                       : prefill_rows;
+                                       : compact_decode_rows;
             WorkspaceRequirements fused_requirements;
             cuda::quantized_gemm_workspace::
                 appendFusedProjectionRequirements(
@@ -1471,15 +1913,22 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
              * A retained graph binds one stable fused-scatter arena name.
              * Every layer may require a different extent, but those layers
              * execute serially and DeviceWorkspaceManager materializes only
-             * the widest named buffer.  Merge the layer-local declaration so
-             * admission follows that exact ownership rule; appending directly
-             * would incorrectly charge one physical arena per model layer.
+             * the widest named buffer.  Merge the layer-local declaration into
+             * the compact-decode regime matching WorkspaceAllocator.
              */
-            requirements.merge(fused_requirements);
+            mergeFilteredRegime(
+                decode_requirements,
+                std::move(fused_requirements),
+                WorkspaceExecutionRegime::PrefillOnly);
         }
     }
 
-    return requirements.total_bytes_with_alignment();
+    // Match runtime WorkspaceAllocator::SerialDeviceFamilyLargestParticipant:
+    // PrefillOnly and CompactDecodeOnly regimes execute serially and overlay
+    // one physical arena sized for the larger complete regime.
+    return std::max(
+        prefill_requirements.total_bytes_with_alignment(),
+        decode_requirements.total_bytes_with_alignment());
 #endif
 }
 
@@ -1612,6 +2061,14 @@ size_t maximumFloatingProjectionColumns(
     for (const auto& tensor : profile.tensors)
     {
         const bool routed = isRoutedExpertWeight(tensor.name);
+        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+            tensor.layer_index >= 0 &&
+            tensor.name.find("ple") == std::string::npos &&
+            (!isRetainedMTPSidecarLayer(tensor, profile, geometry) ||
+             routed || tensor.name.find(".ffn_") != std::string::npos))
+        {
+            continue;
+        }
         if (tensor.layer_index < geometry.first_layer ||
             tensor.layer_index > geometry.last_layer ||
             (routed_only && !routed) ||
@@ -1640,12 +2097,12 @@ size_t maximumFloatingProjectionColumns(
             routed && geometry.apportioned_routed_experts;
         if (!whole_overlay_expert && sharding != nullptr)
         {
-            const WeightShardingMode mode = sharding->getMode(tensor.name);
-            if (mode == WeightShardingMode::ColumnParallel ||
-                mode == WeightShardingMode::RowParallel)
+            const auto [mode, dimension] = sharding->getModeAndDimension(tensor.name);
+            if (isDeepSeekV4AttentionShardDimension(dimension))
+                columns = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false).output_columns;
+            else if (mode == WeightShardingMode::ColumnParallel || mode == WeightShardingMode::RowParallel)
             {
-                const size_t shards =
-                    static_cast<size_t>(geometry.total_shards);
+                const size_t shards = static_cast<size_t>(geometry.total_shards);
                 columns = (columns + shards - 1) / shards;
             }
         }
@@ -1666,7 +2123,7 @@ size_t gpuFloatingPointWorkspaceBytes(
     size_t execution_rows,
     bool routed_only, LazyWorkspaceSharding &schema)
 {
-    if (!geometry.device.is_gpu())
+    if (!geometry.device.is_gpu() || profile.architecture == "nemochonk")
         return 0;
 
     const size_t columns = maximumFloatingProjectionColumns(
@@ -1680,18 +2137,26 @@ size_t gpuFloatingPointWorkspaceBytes(
         const auto &sharding = schema.get();
         for (const auto &tensor : profile.tensors)
         {
-            if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) ||
-                PreparedWeightRepresentationContract::effectiveGDNArithmetic(
-                    workspaceSourceRole(tensor,profile,geometry), tensor.quant_type, tensor.name, profile.architecture,
-                    geometry.planning_policy.gdn_projection_arithmetic) != GDNProjectionArithmetic::FP16) continue;
+            if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
+            if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                tensor.layer_index >= 0 &&
+                !isRetainedMTPSidecarLayer(tensor, profile, geometry))
+                continue;
+            const auto arithmetic = PreparedWeightRepresentationContract::effectiveGDNArithmetic(
+                workspaceSourceRole(tensor,profile,geometry), tensor.quant_type, tensor.name, profile.architecture,
+                geometry.planning_policy.gdn_projection_arithmetic);
+            if (arithmetic != GDNProjectionArithmetic::FP16 && arithmetic != GDNProjectionArithmetic::FP32) continue;
+            // Explicit operands declare their fixed-K chain bank; half also its A bank.
+            const auto operand = arithmetic == GDNProjectionArithmetic::FP16
+                ? FloatingActivationOperandPrecision::FP16RNE : FloatingActivationOperandPrecision::FP32;
             const auto shape = localWorkspaceMatrixShape(tensor, profile, geometry, sharding, false);
-            if (!shape.valid()) throw std::invalid_argument("GDN half workspace has no source matrix geometry: " + tensor.name);
+            if (!shape.valid()) throw std::invalid_argument("GDN explicit-operand workspace has no source matrix geometry: " + tensor.name);
             if (geometry.device.is_rocm())
                 scoped_gdn.merge(rocm::floating_gemm_workspace::projectionRequirements(
-                    execution_rows, shape.input_columns, FloatingActivationOperandPrecision::FP16RNE));
+                    execution_rows, shape.input_columns, operand));
             else
                 scoped_gdn.merge(cuda::floating_gemm_workspace::projectionRequirements(
-                    execution_rows, shape.output_columns, shape.input_columns, FloatingActivationOperandPrecision::FP16RNE));
+                    execution_rows, shape.output_columns, shape.input_columns, operand));
         }
     }
 
@@ -1726,6 +2191,14 @@ bool hasFullAttentionLayer(
     int first_layer,
     int last_layer)
 {
+    // Model-owned attention state (DeepSeek-V4) has no full-attention cache
+    // layer: no RoPE ABI, attention member or KV conversion consumer exists.
+    if (profile.totalLayerCount() > 0 &&
+        PersistentStateMemoryEstimator::layerStateKind(
+            profile, std::clamp(first_layer, 0, profile.totalLayerCount() - 1)) ==
+            LayerStateKind::ModelOwned)
+        return false;
+
     const bool explicit_full_attention = std::any_of(
         profile.tensors.begin(),
         profile.tensors.end(),
@@ -1814,6 +2287,11 @@ WorkspaceRequirements exactAttentionMemberRequirements(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    // DeepSeek-V4 builds no AttentionComputeStage: its sparse MQA kernel owns
+    // arena-declared scratch (DeepSeekV4BufferLayout), so no FA2/split-decode
+    // workspace exists to admit.
+    if (profile.deepseek_v4)
+        return {};
     const bool has_exact_local_query_heads =
         geometry.local_query_heads > 0;
     if (geometry.device_compute_units <= 0 || geometry.batch_size <= 0 ||
@@ -1952,6 +2430,12 @@ WorkspaceRequirements exactAttentionMemberRequirements(
         }
     }
 
+    const int rocm_replicated_gqa_n_rep =
+        (local_query_heads < profile.n_heads &&
+         local_kv_heads == profile.n_kv_heads &&
+         profile.n_kv_heads > 0)
+            ? (profile.n_heads / profile.n_kv_heads)
+            : 0;
     const attention::AttentionWorkspaceCardinality cardinality =
         attention::planAttentionWorkspaceCardinality(
             geometry.resident_graph_rows,
@@ -1963,8 +2447,16 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                .local_kv_heads = local_kv_heads,
                .head_dim = profile.head_dim,
                .context_rows = geometry.max_context_rows,
-               .decode_splits =
-                   attention_workspace::kMaximumDecodeSplits,
+               .decode_splits = geometry.device.is_cuda()
+                   ? attention_workspace::cudaGQADecodeSplitCapacity(
+                         local_query_heads, local_kv_heads, geometry.max_context_rows)
+                   : (geometry.device.is_rocm()
+                          ? rocm::fa2_policy::rocmGQADecodeSplitCapacity(
+                                local_query_heads,
+                                local_kv_heads,
+                                geometry.max_context_rows,
+                                rocm_replicated_gqa_n_rep)
+                          : attention_workspace::kMaximumDecodeSplits),
                .partial_output_floor_bytes = partial_output,
                .partial_m_floor_bytes = partial_m,
                .partial_l_floor_bytes = partial_l,
@@ -1972,7 +2464,14 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                // Reserve the union required by the FP32-compatible graph so a
                // later precision choice cannot invalidate physical capacity.
                .include_device_params = true,
-               .include_fp32_kv_conversion = true,
+               .include_fp32_kv_conversion =
+                   geometry.device.is_rocm()
+                       ? rocm::fa2_policy::rocmFA2NeedsFP32KVConversion(
+                             profile.head_dim,
+                             geometry.attention_kv_format,
+                             debugEnv().rocm.fa_disable_native_kv)
+                       : true,
+               .include_split_done_counters = geometry.device.is_rocm(),
            });
 }
 
@@ -1986,6 +2485,8 @@ size_t exactAttentionWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     WorkspaceRequirements requirements;
     // Match QwenGraphBase's typed main-reader selection. QFN .attn_q sources
     // feed selected-index QSA whose scratch belongs to BufferArena, not a
@@ -2024,6 +2525,10 @@ size_t exactKVConversionWorkspaceBytes(
         throw std::runtime_error(
             "KV workspace planning requires positive batch, context, head, and TP geometry");
     }
+    // DeepSeek-V4's model-owned attention banks publish no KV precision-
+    // conversion scratch; every other model keeps the canonical pair, even
+    // when its full-attention evidence is carried by a single layer marker.
+    const bool main_converts = !profile.deepseek_v4;
 
     const int local_kv_heads =
         geometry.local_kv_heads > 0
@@ -2036,8 +2541,9 @@ size_t exactKVConversionWorkspaceBytes(
         static_cast<size_t>(local_kv_heads),
         static_cast<size_t>(profile.head_dim),
         "KV conversion local width");
-    WorkspaceRequirements requirements =
-        kv_cache_workspace::conversionRequirements({
+    WorkspaceRequirements requirements;
+    if (main_converts)
+        requirements = kv_cache_workspace::conversionRequirements({
             .configured_batch_size = geometry.batch_size,
             .configured_context_rows = geometry.max_context_rows,
             .requested_graph_rows = geometry.resident_graph_rows,
@@ -2079,6 +2585,8 @@ size_t exactRoPEWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     if (!hasFullAttentionLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -2101,7 +2609,7 @@ size_t exactRoPEWorkspaceBytes(
                })
             .total_bytes_with_alignment();
     }
-    if (!geometry.device.is_gpu())
+    if (!geometry.device.is_gpu() || profile.architecture == "nemochonk")
         return 0u;
     return rope_workspace::requirements({
                .graph_rows = geometry.resident_graph_rows,
@@ -2201,10 +2709,35 @@ bool WorkspaceMemoryEstimator::ownsProjectionSource(const TensorSizeInfo &tensor
     return workspaceOwnsTensorImpl(tensor, profile, geometry);
 }
 
+bool WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+    const TensorSizeInfo &tensor, const ModelMemoryProfile &profile,
+    const WorkspaceMemoryGeometry &geometry)
+{
+    return ownsProjectionSource(tensor, profile, geometry) &&
+        workspaceSourceRole(tensor, profile, geometry) != WeightRole::Embedding &&
+        isQuantizedMatrixWeight(tensor) &&
+        (geometry.routed_projection_workspace !=
+            RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard ||
+            !isRoutedExpertWeight(tensor.name));
+}
+
+size_t WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(
+    const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry)
+{
+    LazyWorkspaceSharding schema(profile);
+    return exactCUDAQuantizedGemmWorkspaceBytes(profile, geometry, schema);
+}
+
 size_t WorkspaceMemoryEstimator::estimate(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    const bool native_routed_projection_owner = geometry.routed_projection_workspace ==
+        RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    if (native_routed_projection_owner &&
+        (!profile.deepseek_v4 || !geometry.device.is_cuda() || geometry.total_shards < 2 ||
+         !geometry.runtime_device_policy_available || geometry.mtp_target_query_rows != 0))
+        throw std::invalid_argument("Native DeepSeek-V4 routed projection quote requires its admitted ordinary CUDA shard");
     if(geometry.source_tensor_index)geometry.source_tensor_index->requireProfile(profile);
     if (geometry.gpu_gdn_retention &&
         (!geometry.device.is_gpu() || geometry.mtp_target_query_rows <= 0))
@@ -2301,24 +2834,188 @@ size_t WorkspaceMemoryEstimator::estimate(
      */
     const size_t exact_quantized_gemm_bytes = std::max(
         cuda_quantized_gemm_bytes, rocm_quantized_gemm_bytes);
+    // A native shard can have an exact empty generic projection family.
+    // Do not reinterpret that declaration as missing device/source geometry.
     const size_t dense_baseline_bytes =
-        exact_quantized_gemm_bytes > 0u
+        exact_quantized_gemm_bytes > 0u || native_routed_projection_owner
             ? 0u
             : legacy_dense_baseline_bytes;
     size_t bytes = std::max(
         dense_baseline_bytes, exact_quantized_gemm_bytes);
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
+    auto moe_workspace = geometry.device.is_gpu()
+        ? exactMoEWorkspaceRequirements(profile, geometry)
+        : WorkspaceRequirements{};
+#ifdef HAVE_CUDA
+    // One typed launch-scratch region collects every chunk-local prefill plane
+    // below; the region-aware total overlays them on the existing MoE gate
+    // anchor (rule 15, proven disjoint [write,last-read] intervals, one stream).
+    WorkspaceRequirements dsv4_launch_scratch;
+    if (profile.deepseek_v4 && profile.deepseek_v4->csa_layers && geometry.device.is_cuda() &&
+        geometry.total_shards > 1 && geometry.resident_graph_rows > 0)
+    {
+        const auto *hardware = geometry.runtime_device_policy_available
+            ? &cudaHardwareMetadata().at(geometry.device.ordinal) : nullptr;
+        // Both scorer modes use the same persistent layout; only CTA-local scratch differs.
+        (void)deepseek4::resolveCountedIndexerArithmetic(true, deepseek4::kDeepSeekV4HopperSplitCompiled,
+            hardware != nullptr, hardware ? hardware->sm_major : 0, hardware ? hardware->sm_minor : 0);
+    }
+    const auto dsv4AliasedPlane = [](WorkspaceDescriptor descriptor) {
+        descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
+    };
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled && profile.deepseek_v4 && geometry.device.is_cuda() &&
+        geometry.total_shards > 1 && geometry.resident_graph_rows > 0 && geometry.first_layer <= geometry.last_layer)
+    {
+        // Without runtime hardware facts, quote for possible Hopper TP.
+        // Whole-projection Wo and builds without the objects have no bank.
+        const auto outputMember = [&] {
+            if (!geometry.runtime_device_policy_available)
+                return deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
+            const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
+            return deepseek4::deepSeekV4OutputArithmetic(true, deepseek4::PrefillWoPlacement::LocalTensorParallel,
+                h.sm_major, h.sm_minor);
+        }();
+        if (outputMember == deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)
+        {
+            const auto &m = *profile.deepseek_v4;
+            const auto shards = DeepSeekV4TensorParallelGeometry::partition(m, geometry.total_shards);
+            const auto &local = shards.shard(geometry.shard_index);
+            const auto groupWidth = checkedMultiply(m.heads / m.o_groups, m.head_dim, "DeepSeek-V4 wo_a K");
+            const auto fullWidth = checkedMultiply(local.group_count, m.o_rank, "DeepSeek-V4 wo_b K");
+            const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 Wo rows");
+            const auto split = deepseek4::prefillOutputSplitBytes(
+                checkedWorkspaceDimension(rows, "DeepSeek-V4 Wo rows"), local.group_count,
+                checkedWorkspaceDimension(groupWidth, "DeepSeek-V4 wo_a K"),
+                checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
+            std::unordered_map<std::string_view, const TensorSizeInfo *> sourceTensors;
+            sourceTensors.reserve(profile.tensors.size());
+            for (const auto &t : profile.tensors) sourceTensors.emplace(t.name,&t);
+            const auto layerWeights = [&](int layer) {
+                const auto prefix="blk."+std::to_string(layer)+".";
+                return loadDeepSeekV4LayerWeights([&](const std::string &name) -> const TensorSizeInfo * {
+                    const auto it=sourceTensors.find(prefix+name);
+                    return it==sourceTensors.end() ? nullptr : it->second;
+                });
+            };
+            const auto sourceType = [](const TensorSizeInfo *t) {
+                const auto type=t ? tensorTypeFromName(t->quant_type) : std::nullopt;
+                if (!type) throw std::invalid_argument("DeepSeek-V4 Hopper workspace quote lacks a known original projection source");
+                return *type;
+            };
+            bool hasSplitWo=false;
+            for (int layer=geometry.first_layer;layer<=geometry.last_layer;++layer)
+            {
+                const auto w=layerWeights(layer);
+                const bool splitWo=deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
+                hasSplitWo |= splitWo;
+                if (m.csa_layers && deepseek4::countedSparseRecipe(deepseek4::requestedCountedSparseRecipe(),
+                    splitWo,4)==deepseek4::CountedSparseRecipe::HopperR4K64 &&
+                    !deepseek4::r4K64Geometry(checkedWorkspaceDimension(rows,"DeepSeek-V4 R4 K64 rows"),
+                        local.head_count,m.head_dim,m.rope_dim,m.window,m.index_topk,local.group_count,
+                        checkedWorkspaceDimension(groupWidth,"DeepSeek-V4 R4 K64 group")))
+                    throw std::invalid_argument("DeepSeek-V4 R4 K64 quote requires the original M4096/32x512/Hopper stripe geometry");
+            }
+            if (hasSplitWo) dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
+                deepseek4::kSplitOutputAlignment, true}));
+            // Only the router's normalized-hidden plane is new; shared Down
+            // continues with the original workspace and arithmetic.
+            const auto post = deepseek4::countedPrefillPostRoundedBytes(
+                checkedWorkspaceDimension(rows, "DeepSeek-V4 post rows"), m.hidden);
+            dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillPostRoundedBank, post,
+                deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
+            // Packed grouped post reuses two distinct allocations: the
+            // activation retires before compact Down writes Gate, while
+            // middle shares the otherwise idle floating Up plane.
+            if (deepseek4::requiresGroupedRoutedPrefillWorkspace(geometry.deepseek_v4_resolved_routed_prefill_arithmetic))
+            {
+                const auto postRows = checkedWorkspaceDimension(rows, "DeepSeek-V4 grouped post rows");
+                if (geometry.deepseek_v4_grouped_routed_intermediate <= 0)
+                    throw std::invalid_argument("DeepSeek-V4 grouped post quote requires an admitted local routed interval");
+                const auto localF = checkedWorkspaceDimension(geometry.deepseek_v4_grouped_routed_intermediate,
+                    "DeepSeek-V4 grouped post local routed interval");
+                for (auto descriptor : {WorkspaceDescriptor{deepseek4::kPrefillRoutedActivationBank,
+                        deepseek4::countedPrefillRoutedBytes(postRows, m.experts_used, unsigned(m.hidden)),
+                        deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly},
+                    WorkspaceDescriptor{deepseek4::kPrefillRoutedMiddleBank,
+                        deepseek4::countedPrefillRoutedBytes(postRows, m.experts_used, localF),
+                        deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly}})
+                {
+                    deepseek4::describeGroupedPostScratchLifetime(descriptor);
+                    dsv4_launch_scratch.buffers.push_back(std::move(descriptor));
+                }
+            }
+            const auto denseIngress = [&] {
+                if (!geometry.runtime_device_policy_available) return true;
+                const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
+                return deepseek4::deepSeekV4SplitIngressSelected(
+                    deepseek4::deepSeekV4QueryPrefillPolicy(deepseek4::PostAttentionBoundary::LocalIntermediateShard),
+                    h.sm_major, h.sm_minor);
+            }();
+            if (denseIngress)
+            {
+                const auto trunk = checkedMultiply(m.hc, m.hidden, "DeepSeek-V4 ingress trunk K");
+                const auto mixer = checkedMultiply(m.hc, 2u + m.hc, "DeepSeek-V4 ingress HC N");
+                std::size_t ingressBytes=0;
+                for (int layer=geometry.first_layer;layer<=geometry.last_layer;++layer)
+                {
+                    const auto w=layerWeights(layer);
+                    // The original model metadata already authenticates the exact
+                    // compression schedule; here presence selects its typed wave roster.
+                    const auto ratio=w.indexer_q_b ? 4 : w.compressor.kv ? 128 : 0;
+                    deepseek4::HopperIngressPlan::Formats formats{};
+                    visitDeepSeekV4HopperIngressSources(w,ratio,[&](deepseek4::HopperIngressRole role,const TensorSizeInfo *t) {
+                        formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(sourceType(t));
+                    });
+                    const auto planned = deepseek4::HopperIngressPlan::resolve(formats).workspace(
+                        checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
+                        checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
+                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
+                    ingressBytes=std::max(ingressBytes,planned.split.bytes());
+                }
+                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingressBytes,
+                    deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
+            }
+        }
+        const auto &m = *profile.deepseek_v4;
+        // Dense CUDA TP owns a full-depth layer roster. One required bank
+        // has the maximum original compressed pool size across serial layers.
+        if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())
+        {
+            const int ratio = m.csa_layers ? 4 : 128;
+            if (!geometry.runtime_device_policy_available || deepseek4::cuda::prefillDecodedKVSelected(geometry.device,
+                    deepseek4::cuda::NativeAttentionPhase::CountedTensorParallelPrefill, ratio))
+            {
+                const auto context = static_cast<std::size_t>(std::max(1, geometry.max_context_rows));
+                const auto pool = checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows");
+                const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 decoded KV chunk rows");
+                const deepseek4::PrefillDecodedKVLayout layout(m.head_dim, pool, m.window,
+                    checkedWorkspaceDimension(rows, "DeepSeek-V4 decoded KV chunk rows"));
+                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane(deepseek4::prefillDecodedKVDescriptor(layout)));
+            }
+        }
+    }
+    if (!dsv4_launch_scratch.buffers.empty())
+    {
+        // The common addition below charges the whole merged envelope once.
+        if (const auto *middle = dsv4_launch_scratch.find(deepseek4::kPrefillRoutedMiddleBank))
+        {
+            const auto *up = moe_workspace.find(MoEWorkspaceBuffers::PREFILL_UP);
+            if (!up || up->size_bytes < middle->size_bytes)
+                throw std::logic_error("DeepSeek-V4 grouped BF16 middle requires its admitted canonical Up plane");
+        }
+        for (auto &descriptor : moe_workspace.buffers)
+            if (descriptor.name == deepseek4::kPrefillGateAnchor)
+                descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        moe_workspace.merge(dsv4_launch_scratch);
+    }
+#endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
 
-    const size_t moe_bytes = geometry.device.is_gpu()
-        ? exactMoEWorkspaceBytes(profile, geometry)
-        : 0u;
-    bytes = checkedAdd(
-        bytes,
-        moe_bytes,
-        "MoE graph-family requirements");
+    const size_t moe_bytes = moe_workspace.total_bytes_with_alignment();
+    bytes = checkedAdd(bytes, moe_bytes, "MoE graph-family and launch-scratch requirements");
 
     size_t gdn_handoff_bytes = 0u;
     if (geometry.gdn_live_state_handoff)
@@ -2380,8 +3077,10 @@ size_t WorkspaceMemoryEstimator::estimate(
         floating_projection_bytes,
         "GPU floating projection requirements");
 
+
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&
+        !((geometry.cuda_qfn_persistent_megakernels || geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
         hasHybridRecurrentLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -2418,16 +3117,81 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
     }
 
+    // Account for LMHeadStage's SerialGraphFamily argmax-completion counter
+    // (LMHeadStage.cpp:1254-1262) whenever this participant owns a terminal
+    // vocabulary projection (quantized or floating). Production GPU arena
+    // logits are device-resident (never mapped), so ROCM_FP32_MAPPED_REDIRECT
+    // is not charged here.
+    if (geometry.device.is_gpu() && weightScopeOwnsTerminal(geometry.weight_components))
+    {
+        const bool has_terminal_projection = std::any_of(
+            profile.tensors.begin(), profile.tensors.end(),
+            [&](const TensorSizeInfo& tensor) {
+                return WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
+                       (isTerminalProjectionWeight(tensor.name) ||
+                        workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding);
+            });
+        if (has_terminal_projection)
+        {
+            WorkspaceRequirements lm_head_control;
+            lm_head_control.buffers.emplace_back(
+                GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION,
+                sizeof(std::uint32_t),
+                256,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+            // Reserve rounded-up 256B alignment headroom matching linear arena packing.
+            const size_t aligned_lm_head_bytes =
+                (lm_head_control.total_bytes_with_alignment() + 255u) & ~size_t{255u};
+            bytes = checkedAdd(
+                bytes, aligned_lm_head_bytes, "LMHead argmax-completion control workspace");
+        }
+    }
+
+    // Account for TPAllreduceStage's canonical rank-order bank workspace on
+    // NemoChonk multi-GPU TP participants (fused [d_model | d_latent] AllReduce).
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu() &&
+        geometry.total_shards > 1)
+    {
+        size_t latent_width = 0u;
+        for (const auto& tensor : profile.tensors)
+        {
+            if (tensor.name.ends_with(".ffn_latent_down.weight") &&
+                tensor.K > 0 && tensor.elements >= tensor.K)
+            {
+                latent_width = std::max(latent_width, tensor.elements / tensor.K);
+            }
+        }
+        const size_t fused_width = checkedAdd(
+            static_cast<size_t>(std::max(1, profile.d_model)),
+            latent_width,
+            "NemoChonk fused AllReduce row width");
+        const size_t decode_rows = static_cast<size_t>(
+            std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}));
+        const size_t raw_rank_bytes = checkedMultiply(
+            checkedMultiply(static_cast<size_t>(geometry.total_shards), decode_rows,
+                            "NemoChonk TP canonical rank rows"),
+            checkedMultiply(fused_width, sizeof(float),
+                            "NemoChonk TP canonical rank row bytes"),
+            "NemoChonk TP canonical rank-order AllReduce bytes");
+        const size_t canonical_rank_bytes = (raw_rank_bytes + 255u) & ~size_t{255u};
+        bytes = checkedAdd(
+            bytes, canonical_rank_bytes, "NemoChonk TP canonical rank-order AllReduce workspace");
+    }
+
     // Terminal storage follows authored ordinary output demand and the existing
     // retained verifier union. Resident rows bound demand; they never imply it.
     // This named scratch is disjoint from the projection's live output bank.
+    size_t vocab_gather_bytes = 0u;
     if (geometry.mtp_terminal_logits_collective ==
         MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather)
     {
-        bytes = checkedAdd(bytes, VocabularyGatherWorkspaceContract::requirements(
+        vocab_gather_bytes = VocabularyGatherWorkspaceContract::requirements(
             std::max(geometry.ordinary_terminal_projection.resolveForSequence(
                 geometry.batch_size, geometry.resident_graph_rows), geometry.mtp_target_query_rows), profile.vocab_size)
-                .total_bytes_with_alignment(), "native terminal vocabulary transpose");
+                .total_bytes_with_alignment();
+        bytes = checkedAdd(bytes, vocab_gather_bytes, "native terminal vocabulary transpose");
     }
 
     size_t compact_family_bytes = 0u;
@@ -2460,12 +3224,63 @@ size_t WorkspaceMemoryEstimator::estimate(
              * Main and compact graph participants are serial and therefore
              * share the larger transient envelope. Per-layer rollback slots
              * remain live across that participant and are added exactly once.
+             *
+             * For stationary CUDA QFN megakernels, WorkspaceAllocator overlays
+             * disjoint stage/family scratch (attention_bytes + vocab_gather_bytes
+             * + CompactDecodeOnly persistent_hybrid_snapshot_bytes) with the
+             * PrefillOnly blk.1.ple_key floating_projection_bytes bank.
              */
-            bytes = std::max(bytes, compact_family_bytes);
+            if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+                floating_projection_bytes > 0u)
+            {
+                // Only `cuda_fp32_mapped_redirect` aliases with disjoint stage/family
+                // scratch (`attention_bytes + vocab_gather_bytes + persistent_hybrid`);
+                // `cuda_blas_matmul_workspace` (4 MiB), `cuda_concurrent_decode_gemv_kpar_partials`
+                // (2.5 MiB), and `tp_allreduce_canonical_rank_banks` (0.31 MiB) stay non-overlaid.
+                constexpr size_t kCuBLASFixedWorkspaceBytes = 4ULL * 1024ULL * 1024ULL + 4096ULL;
+                constexpr size_t kQFNNonOverlaidSharedRuntimeBytes = 4ULL * 1024ULL * 1024ULL;
+                const size_t redirect_bytes = floating_projection_bytes > kCuBLASFixedWorkspaceBytes
+                    ? (floating_projection_bytes - kCuBLASFixedWorkspaceBytes)
+                    : 0u;
+                const size_t prefill_base =
+                    bytes - attention_bytes - vocab_gather_bytes - redirect_bytes;
+                const size_t overlaid_disjoint = checkedAdd(
+                    checkedAdd(attention_bytes, vocab_gather_bytes,
+                               "QFN overlaid attention and vocabulary scratch"),
+                    persistent_hybrid_snapshot_bytes,
+                    "QFN overlaid hybrid rollback state");
+                const size_t prefill_total = checkedAdd(
+                    checkedAdd(
+                        prefill_base,
+                        std::max(redirect_bytes, overlaid_disjoint),
+                        "QFN overlaid workspace envelope"),
+                    kQFNNonOverlaidSharedRuntimeBytes,
+                    "QFN non-overlaid decode/collective workspace");
+                const size_t compact_total = checkedAdd(
+                    compact_family_bytes,
+                    persistent_hybrid_snapshot_bytes,
+                    "QFN compact family with hybrid rollback state");
+                bytes = std::max(prefill_total, compact_total);
+            }
+            else
+            {
+                bytes = std::max(bytes, compact_family_bytes);
+                bytes = checkedAdd(
+                    bytes,
+                    persistent_hybrid_snapshot_bytes,
+                    "retained hybrid MTP rollback state");
+            }
+        }
+        else if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        {
+            // NemoChonk main and compact MTP graph families execute serially and overlay
+            // terminal LMHead + collective workspaces; retain the max plus 8 MiB collective/
+            // runtime headroom so PMA stays strictly >= observed reusable_workspace_bytes.
+            constexpr size_t kNemoChonkSharedRuntimeWorkspaceBytes = 8ULL * 1024ULL * 1024ULL;
             bytes = checkedAdd(
-                bytes,
-                persistent_hybrid_snapshot_bytes,
-                "retained hybrid MTP rollback state");
+                std::max(bytes, compact_family_bytes),
+                kNemoChonkSharedRuntimeWorkspaceBytes,
+                "NemoChonk serial graph-family shared runtime workspace");
         }
         else
         {

@@ -202,6 +202,22 @@ namespace llaminar2
             return Base::deviceRingHeadPtr(kv_idx, seq_idx);
         }
 
+        int *mutableDeviceCachedTokenCountPtr(int layer, int seq_idx = 0) override
+        {
+            int kv_idx = layer_map_.toKVIndex(normalizeLayerIndex(layer));
+            if (kv_idx < 0)
+                return nullptr;
+            return Base::mutableDeviceCachedTokenCountPtr(kv_idx, seq_idx);
+        }
+
+        int *mutableDeviceRingHeadPtr(int layer, int seq_idx = 0) override
+        {
+            int kv_idx = layer_map_.toKVIndex(normalizeLayerIndex(layer));
+            if (kv_idx < 0)
+                return nullptr;
+            return Base::mutableDeviceRingHeadPtr(kv_idx, seq_idx);
+        }
+
         bool get_kv(int layer, int seq_idx,
                     ITensor **out_k, ITensor **out_v,
                     int *out_kv_len = nullptr) override
@@ -586,7 +602,10 @@ namespace llaminar2
             {
                 const int gdn_idx =
                     layer_map_.toGDNIndex(normalizeLayerIndex(layer));
-                if(gdn_idx<0 || gdn_idx>=static_cast<int>(gdn_states_.size()))return false;
+                // Model-state layers own no cache payload: only their
+                // auxiliary scope (if any) is reset here.
+                if(!layer_map_.isModelState(normalizeLayerIndex(layer)) &&
+                   (gdn_idx<0 || gdn_idx>=static_cast<int>(gdn_states_.size())))return false;
                 if(auto *aux=this->auxiliaryState())aux->reset(
                     {first_layer_index_+normalizeLayerIndex(layer),1,seq_idx,1},context.execution_stream);
                 return true;
@@ -612,6 +631,13 @@ namespace llaminar2
             if (kv_idx >= 0)
             {
                 return CUDARingKVCacheBase::resetLayerState(kv_idx, context);
+            }
+            if (layer_map_.isModelState(normalizeLayerIndex(layer)))
+            {
+                // No cache payload exists for a model-state layer.
+                if(auto *aux=this->auxiliaryState())aux->reset(
+                    {first_layer_index_+normalizeLayerIndex(layer),1,0,this->request_capacity()},context.execution_stream);
+                return true;
             }
             int gdn_idx = layer_map_.toGDNIndex(normalizeLayerIndex(layer));
             if (gdn_idx < 0 || gdn_idx >= static_cast<int>(gdn_states_.size()))
@@ -720,7 +746,7 @@ namespace llaminar2
         {
             const int local_layer = normalizeLayerIndex(layer);
             return local_layer >= 0 && local_layer < total_layers_ &&
-                   !layer_map_.isFullAttention(local_layer);
+                   layer_map_.isGDN(local_layer);
         }
         bool isFullAttentionLayer(int layer) const override
         {
@@ -784,6 +810,14 @@ namespace llaminar2
         size_t gdnMemoryBytes() const override
         {
             return gdn_state_arena_.bytes();
+        }
+
+        /** @copydoc IKVCache::importModelStateFrontier */
+        bool importModelStateFrontier(int seq_idx, int tokens, void *stream) override
+        {
+            if (layer_map_.kvLayerCount() != 0 || layer_map_.gdnLayerCount() != 0)
+                return false;
+            return Base::importSequenceOnlyState(seq_idx, tokens, stream);
         }
 
         HybridPrefixStateMetadata hybridPrefixStateMetadata() const override

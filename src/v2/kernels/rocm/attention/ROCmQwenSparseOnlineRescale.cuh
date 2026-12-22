@@ -7,9 +7,22 @@
  */
 #pragma once
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include "kernels/qwen4exp/QwenSparseMath.h"
 #include <cmath>
 namespace llaminar2::qwen4exp::rocm_sparse_detail
 {
+using detail::RunningAnchorFP16Mode;
+using detail::RunningAnchorTileSkip;
+using detail::classifyRunningAnchorTileSkip;
+using detail::kRunningAnchorFullSkipGapN64;
+using detail::kRunningAnchorPvSkipGradualGap;
+using detail::kRunningAnchorPvSkipClassicGap;
+using detail::kRunningAnchorPvSkipPostRoundFtzGap;
+using detail::openCellMarginBF16;
+using detail::openCellMarginFP16;
+using detail::gatedMultiTileOmissionRadius;
+using detail::certifySingleQ8Group32;
 /** @brief The two original online-max scales; no accumulated value is rewritten. */
 struct SparseHalfOnlineScales
 {

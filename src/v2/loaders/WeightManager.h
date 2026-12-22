@@ -1257,6 +1257,25 @@ namespace llaminar2
             const ExpertGemmRegistry::StaticProjectionLayer *existing = nullptr,
             const WeightRequirement *original_tied_source = nullptr);
 
+        /**
+         * @brief Authenticate DeepSeek-V4 logical ownership before a native source read or cache lookup.
+         * @param name Exact original GGUF operand.
+         * @param assignment Participant installed in the retained plan.
+         * @param tp Retained immutable plan of the operation.
+         * @return Original format and exact native rectangle (vector slices use physical K).
+         */
+        NativeWeightSourceProjection deepSeekV4AttentionSource(const std::string &name,
+            const DeviceShardingAssignment &assignment, const TensorParallelConfig &tp) const;
+
+        /**
+         * @brief Translate an authenticated native rectangle into retained graph binding coordinates.
+         * @param source Original source geometry and its participant window.
+         * @return Logical row/column coordinates for an already compact native operand.
+         */
+        static WeightSliceSpec deepSeekV4WeightSliceSpec(const NativeWeightSourceProjection &source);
+
+        mutable std::once_flag deepseek_v4_source_once_; ///< Parses only the immutable original directory.
+        mutable std::unique_ptr<struct DeepSeekV4MemoryGeometry> deepseek_v4_source_geometry_;
         IModelLoader &loader_;                                                      ///< Model loader (GGUF, mock, etc.)
         std::shared_ptr<IMPIContext> mpi_ctx_;                                      ///< MPI context (nullptr = single rank)
         std::shared_ptr<WeightPlacementMap> placement_map_;                         ///< Fine-grained placement decisions

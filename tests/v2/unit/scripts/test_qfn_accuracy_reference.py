@@ -731,5 +731,30 @@ class QFNAccuracySubsetTests(unittest.TestCase):
             self.assertEqual((old_dir/name).read_bytes(),(self.args.output/name).read_bytes())
         self.assertNotEqual(old['authored_panel_digest'],new['authored_panel_digest'])
 
+    def test_original_source_accepts_three_shard_and_four_shard_qfn_models(self):
+        """Multi-shard QFN quants (e.g. 3-shard UD-IQ1_M) are admitted; 0 or >16 reject."""
+        def make_model(count):
+            files = []
+            for idx in range(count):
+                f = self.directory / f'qfn-part-{count}-{idx}.gguf'
+                f.write_bytes(b'GGUF' + bytes([idx]))
+                files.append(f)
+            children = [SimpleNamespace(file_path=p) for p in files[1:]]
+            parser = SimpleNamespace(
+                file_path=files[0],
+                _split_parsers=children,
+                metadata={'general.architecture': 'qwen4exp'},
+            )
+            return SimpleNamespace(
+                weights=SimpleNamespace(parser=parser),
+                hf_model=SimpleNamespace(config=SimpleNamespace(vocab_size=248320)),
+            )
+
+        for count in (1, 3, 4, 16):
+            src = panel.original_source(make_model(count), None)
+            self.assertEqual(len(src['shards']), count)
+        with self.assertRaises(ValueError):
+            panel.original_source(make_model(17), None)
+
 if __name__ == '__main__':
     unittest.main()

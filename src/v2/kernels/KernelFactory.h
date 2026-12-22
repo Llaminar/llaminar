@@ -89,6 +89,7 @@
 namespace llaminar2
 {
     namespace qwen4exp { class IQwen4ExpKernels; class IQwenSparseAttentionKernels; }
+    namespace deepseek4 { class IDeepSeekV4Kernels; }
     // KVCache types
     class IKVCache;
     class ICPUKVCache;
@@ -297,6 +298,12 @@ namespace llaminar
                 /// When non-null, createKVCache() produces a hybrid cache that only allocates
                 /// KV entries for full-attention layers and manages GDN state for GDN layers.
                 const ::llaminar2::HybridKVCacheConfig *hybrid_config = nullptr;
+
+                /// When true on GPU with Q8_1 precision, construct native linear Hadamard Q8_1
+                /// ring storage (`CUDARingKVCache<Q8_1>` / `ROCmRingKVCache<Q8_1>`) rather than
+                /// `AQ8-K/Q8_1-V` TurboQuant storage. Used by hybrid-model MTP shifted sidecars
+                /// (`blk.48`) so their storage codec and PMA BOM match the primary hybrid KV cache.
+                bool prefer_native_q8_1_ring = false;
 
                 /**
                  * @brief Check if this config requests a hybrid (FA+GDN) cache
@@ -883,6 +890,15 @@ namespace llaminar
                  */
                 static std::unique_ptr<llaminar2::qwen4exp::IQwen4ExpKernels>
                 createQwen4Exp(::llaminar2::DeviceId device);
+
+            /**
+             * @brief Create the stateless DeepSeek-V4 primitive bundle for one participant.
+             * @param device Exact CPU or CUDA participant.
+             * @throws std::invalid_argument "DeepSeek V4: ROCm unimplemented" for ROCm and for
+             *         backends not compiled into this binary.
+             */
+            static std::unique_ptr<::llaminar2::deepseek4::IDeepSeekV4Kernels>
+                createDeepSeekV4(::llaminar2::DeviceId device);
 
                 /**
                  * @brief Bind sparse indexer/attention kernels to one graph participant.

@@ -51,10 +51,15 @@
 
 #include <cuda_runtime.h>
 
+#include "CUDACanonicalKPartitionFold.cuh"
 #include "CUDANativeQuantisedPrefillHostPolicy.h"
 #include "CUDANativeQuantisedPrefillShard.h"
 #include "CUDANativeQuantisedPrefillDiagnostics.h"
 #include "CUDANativeQuantisedPrefillDevice.cuh"
+#include "CUDANativeQuantisedResidentBK64.cuh"
+#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7
+#include "CUDANativeQuantisedResidentQ8Tile.cuh"
+#endif
 #include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "kernels/common/WorkspaceOverwriteContract.h"
 #include "utils/DebugEnv.h"
@@ -92,9 +97,7 @@ namespace
         if (idx >= total)
             return;
 
-        float sum = 0.0f;
-        for (int z = 0; z < k_partitions; ++z)
-            sum += partials[z * total + idx];
+        float sum = ::llaminar2::cuda::canonicalKpartSum(partials, idx, total, k_partitions);
 
         if (beta != 0.0f && C_existing)
             sum += beta * C_existing[idx];
@@ -1109,9 +1112,7 @@ namespace
     bool launchNativeQuantisedTC_BK64(
         const int8_t *d_A_int8,
         const uint8_t *d_payload,
-        const uint16_t *d_scales,
-        const uint16_t *d_mins,
-        const uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const int32_t *d_sums_A_block,
@@ -1147,7 +1148,7 @@ namespace
                             /*STAGES_=*/2,
                             /*CANONICAL_KPART=*/false, block_size, min_blocks,
                             Staging><<<grid, block, 0, cuda_stream>>>(
-              d_A_int8, d_payload, d_scales, d_mins, d_emins, d_C_fp32,
+              d_A_int8, d_payload, d_meta, d_C_fp32,
               d_scales_A_block, d_sums_A_block, d_C_existing, d_bias, M, N, K,
               alpha, beta,
               CanonicalM1PartitionGeometry{
@@ -1177,9 +1178,7 @@ namespace
     bool launchNativeQuantisedTC_BK64CanonicalKpart(
         const int8_t *d_A_int8,
         const uint8_t *d_payload,
-        const uint16_t *d_scales,
-        const uint16_t *d_mins,
-        const uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const int32_t *d_sums_A_block,
@@ -1228,7 +1227,7 @@ namespace
                             /*STAGES_=*/2,
                             /*CANONICAL_KPART=*/true, block_size, min_blocks,
                             Staging><<<grid, block, 0, static_cast<cudaStream_t>(producer_stream)>>>(
-              d_A_int8, d_payload, d_scales, d_mins, d_emins, written.data(),
+              d_A_int8, d_payload, d_meta, written.data(),
               d_scales_A_block, d_sums_A_block, d_C_existing, d_bias, M, N, K,
               alpha, beta,
               CanonicalM1PartitionGeometry{
@@ -1671,9 +1670,7 @@ namespace
     bool launchGenericPrefillBK64(
         const int8_t *d_A_int8,
         const uint8_t *d_payload,
-        const uint16_t *d_scales,
-        const uint16_t *d_mins,
-        const uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const int32_t *d_sums_A_block,
@@ -1736,7 +1733,7 @@ namespace
                     recordLastLaunchSelection(
                         -3, sk, true, false, use_exact_overlay);
                     return launchNativeQuantisedTC_BK256<128, 64, 4, 2>(
-                        d_A_int8, d_payload, d_scales, d_C_fp32,
+                        d_A_int8, d_payload, d_meta.primary, d_C_fp32,
                         d_scales_A_block, M, N, K, alpha, beta,
                         d_C_existing, d_bias, cuda_stream,
                         serial_m1_k_partitions,
@@ -1746,7 +1743,7 @@ namespace
                 recordLastLaunchSelection(
                     -2, sk, true, false, use_exact_overlay);
                 return launchNativeQuantisedTC_BK256<128, 128, 4, 4>(
-                    d_A_int8, d_payload, d_scales, d_C_fp32,
+                    d_A_int8, d_payload, d_meta.primary, d_C_fp32,
                     d_scales_A_block, M, N, K, alpha, beta,
                     d_C_existing, d_bias, cuda_stream,
                     serial_m1_k_partitions,
@@ -1832,7 +1829,7 @@ namespace
                 use_exact_overlay, Staging);                                          \
             return launchNativeQuantisedTC_BK64CanonicalKpart<                             \
                 CB, BM_, BN_, WM_, WN_, Staging>(                                     \
-                d_A_int8, d_payload, d_scales, d_mins, d_emins,                      \
+                d_A_int8, d_payload, d_meta,                      \
                 d_C_fp32, d_scales_A_block, d_sums_A_block,                           \
                 M, N, K, alpha, beta, d_C_existing, d_bias, cuda_stream,              \
                 prefill_ctx, serial_m1_k_partitions);                                 \
@@ -1840,7 +1837,7 @@ namespace
         recordLastLaunchSelection(                                                    \
             static_cast<int>(tc.tile), 1, false, false, use_exact_overlay, Staging);  \
         return launchNativeQuantisedTC_BK64<CB, BM_, BN_, WM_, WN_, Staging>(              \
-            d_A_int8, d_payload, d_scales, d_mins, d_emins, d_C_fp32,                 \
+            d_A_int8, d_payload, d_meta, d_C_fp32,                 \
             d_scales_A_block, d_sums_A_block, M, N, K, alpha, beta,                   \
             d_C_existing, d_bias, cuda_stream,                                        \
             serial_m1_k_partitions, serial_m1_uses_ordered_reducer);                  \
@@ -1876,6 +1873,31 @@ namespace
     template <uint8_t CB>
     inline constexpr bool kShardOwnsCodebook =
         prefillShardIndexForCodebook(CB) == LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD;
+
+    /**
+     * @brief Retain only the metadata planes the codebook's prefill consumes.
+     *
+     * Per-block codebooks keep the secondary plane only when their decoder
+     * requires it and the effective-minimum plane only for dual-scale
+     * asymmetric formats. Superblock-coded codebooks always keep their code and
+     * superblock planes and never carry an effective-minimum plane.
+     */
+    template <uint8_t CB>
+    __host__ __device__ ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes prefillMetadataPlanes(
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes planes)
+    {
+        using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CB>;
+        if (planes.coded())
+            planes.emins = nullptr;
+        else
+        {
+            if constexpr (!Traits::requires_secondary_metadata)
+                planes.secondary = nullptr;
+            if constexpr (!Traits::is_dual_scale_asym)
+                planes.emins = nullptr;
+        }
+        return planes;
+    }
 
     /** @brief Launch an owned codebook; other codebooks are never instantiated here. */
     template <uint8_t CB, class... Args>
@@ -1918,6 +1940,83 @@ namespace
     }
 } // namespace
 
+namespace llaminar2::cuda::prefill
+{
+    /** @brief Evaluate an authenticated matching codebook in its physical shard only. */
+    template<unsigned CB, class IQGrids>
+    static __device__ __forceinline__ bool runResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
+        const std::int8_t *codes, const float *scales, int rows, unsigned mTile, unsigned nTile,
+        ResidentBK64Scratch &storage, const IQGrids &iq)
+    {
+        if constexpr (!kShardOwnsCodebook<CB>)
+            return false;
+        else
+        {
+            if (projection.weights.codebook_id != CB) return false;
+            using Geometry = ResidentBK64Geometry;
+            using Scratch = BK64TileScratch<CB, Geometry::rows, Geometry::columns, Geometry::stages>;
+            static_assert(sizeof(Scratch) <= sizeof(ResidentBK64Scratch));
+            static_assert(alignof(Scratch) <= alignof(ResidentBK64Scratch));
+            // Every runtime-selected body uses the original in-tile ordered
+            // reducer, not a second tensor layout or per-format global buffer.
+            executeNativeQuantisedBK64Tile<CB, Geometry::rows, Geometry::columns,
+                Geometry::warpsM, Geometry::warpsN, Geometry::stages>(
+                codes, projection.weights.payload,
+                prefillMetadataPlanes<CB>(native_quantised_scale::metadataPlanes(projection.weights)),
+                projection.output, scales, nullptr, nullptr, nullptr,
+                rows, projection.weights.n, projection.weights.k, 1.0f, 0.0f,
+                projection.serial, projection.orderedReducer, {mTile, nTile, 0u},
+                *reinterpret_cast<Scratch *>(storage.bytes), iq);
+            return true;
+        }
+    }
+
+    /** @brief Use the same codebook-to-shard inventory as the standalone dispatcher. */
+    template<class IQGrids, unsigned... CB>
+    static __device__ __forceinline__ bool visitResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
+        const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage,
+        const IQGrids &iq, std::integer_sequence<unsigned, CB...>)
+    {
+        return (runResidentOwnedBK64Tile<CB>(projection, codes, scales, rows, row, col, storage, iq) || ...);
+    }
+
+#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7 && !defined(LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY)
+/** @copydoc llaminar2::cuda::prefill::residentBK64Q8Tile */
+__device__ void residentBK64Q8Tile(const ResidentBK64Projection &projection,
+    const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage)
+{
+    static_assert(kShardOwnsCodebook<kResidentBK64Q8_0>);
+    if (!canUseResidentQ8Tile(projection.weights) || reinterpret_cast<std::uintptr_t>(codes) % 16u)
+        __trap();
+    executeResidentQ8Tile(projection, codes, scales, rows, row, col, *reinterpret_cast<ResidentQ8TileScratch *>(storage.bytes));
+}
+#endif
+
+/** @brief Device-callable leaf, linked into the enclosing grid; never a separate launch. */
+__device__ void LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD)(
+    const ResidentBK64Projection &projection,
+#ifdef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
+    const ResidentDenseK32Bank &bank, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage,
+    const BorrowedResidentBK64IQ &iq)
+#else
+    const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage)
+#endif
+{
+#ifdef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
+    const auto *codes = bank.codes;
+    const auto *scales = bank.scales;
+#else
+    constexpr llaminar2::cuda_native_quantised::SymbolBackedIQGrids iq{};
+#endif
+    // Eight-bit domain is total. Unowned cases are constexpr-discarded and
+    // must not instantiate codebook decoder bodies in this translation unit.
+    if (!visitResidentOwnedBK64Tile(projection, codes, scales, rows, row, col, storage, iq,
+            std::make_integer_sequence<unsigned, 256>{}))
+        __trap();
+}
+} // namespace llaminar2::cuda::prefill
+
+#ifndef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
 extern "C"
 {
     /**
@@ -1932,9 +2031,7 @@ extern "C"
     bool LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD_SYMBOL(cudaNativeQuantisedPrefill_launch)(
         const int8_t *d_A_int8,
         const uint8_t *d_payload,
-        const uint16_t *d_scales,
-        const uint16_t *d_mins,
-        const uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const int32_t *d_sums_A_block,
@@ -1957,58 +2054,58 @@ extern "C"
         // --- Single-scale formats (no min correction) ---
         case 0:
             ok = ownedLaunchGenericPrefillBK64<0>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<0>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 4:
             ok = ownedLaunchGenericPrefillBK64<4>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<4>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case llaminar2::kNativeQuantisedMXFP4Codebook:
             ok = ownedLaunchGenericPrefillBK64<llaminar2::kNativeQuantisedMXFP4Codebook>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<llaminar2::kNativeQuantisedMXFP4Codebook>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
-            if (!d_mins) return false;
+            if (!d_meta.secondary) return false;
             ok = ownedLaunchGenericPrefillBK64<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 6: // Q5_0
             ok = ownedLaunchGenericPrefillBK64<6>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<6>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 11: // IQ3_S
-            if (!d_mins) return false; // Mandatory original source nibble.
+            if (!d_meta.secondary) return false; // Mandatory original source nibble.
             ok = ownedLaunchGenericPrefillBK64<11>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<11>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 12: // IQ3_XXS
             ok = ownedLaunchGenericPrefillBK64<12>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<12>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 15: // IQ2_XXS
             ok = ownedLaunchGenericPrefillBK64<15>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<15>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
@@ -2016,28 +2113,28 @@ extern "C"
 
         // --- Asymmetric formats (need min correction, d_mins required) ---
         case 5: // Q4_1 / Q4_K
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<5>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<5>(d_meta), d_C_fp32, d_scales_A_block,
                 d_sums_A_block, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 7: // Q5_1 / Q5_K
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<7>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<7>(d_meta), d_C_fp32, d_scales_A_block,
                 d_sums_A_block, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 16: // IQ1_S
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<16>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<16>(d_meta), d_C_fp32, d_scales_A_block,
                 d_sums_A_block, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
@@ -2045,55 +2142,55 @@ extern "C"
 
         // --- Dual-scale formats (separate lo/hi scales via split MMA) ---
         case 8: // Q6_K
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<8>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<8>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 9: // Q3_K
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<9>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<9>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 10: // Q2_K (dual-scale + asymmetric via emins)
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<10>(
-                d_A_int8, d_payload, d_scales, d_mins, d_emins, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<10>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 13: // IQ2_S
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<13>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<13>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 14: // IQ2_XS
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<14>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<14>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
         case 17: // IQ1_M (dual-scale + delta correction)
-            if (!d_mins)
+            if (!d_meta.secondary)
                 return false;
             ok = ownedLaunchGenericPrefillBK64<17>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<17>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
@@ -2102,23 +2199,20 @@ extern "C"
         // --- 8-bit format (no decode overhead, single-scale) ---
         case 19: // Q8_0
             ok = ownedLaunchGenericPrefillBK64<19>(
-                d_A_int8, d_payload, d_scales, nullptr, nullptr, d_C_fp32, d_scales_A_block,
+                d_A_int8, d_payload, prefillMetadataPlanes<19>(d_meta), d_C_fp32, d_scales_A_block,
                 nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
                 serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
                 cuda_stream, prefill_ctx);
             break;
 
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            if (!d_mins || !d_sums_A_block)
-                return false;
-            ok = ownedLaunchGenericPrefillBK64<
-                llaminar2::kNativeQuantisedExpandedInt8MinCodebook>(
-                d_A_int8, d_payload, d_scales, d_mins, nullptr, d_C_fp32,
-                d_scales_A_block, d_sums_A_block, M, N, K, alpha, beta,
-                d_C_existing, d_bias, serial_m1_k_partitions,
-                serial_m1_uses_ordered_reducer, cuda_stream, prefill_ctx);
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
+            ok = ownedLaunchGenericPrefillBK64<llaminar2::kNativeQuantisedQ2_0Codebook>(
+                d_A_int8, d_payload, prefillMetadataPlanes<llaminar2::kNativeQuantisedQ2_0Codebook>(d_meta),
+                d_C_fp32, d_scales_A_block,
+                nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
+                serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
+                cuda_stream, prefill_ctx);
             break;
-
         default:
             return false;
         }
@@ -2183,7 +2277,7 @@ extern "C"
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(17);
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(19);
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(
-                llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                llaminar2::kNativeQuantisedQ2_0Codebook);
         default:
             return false;
         }
@@ -2258,7 +2352,7 @@ extern "C"
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(17);
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(19);
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(
-                llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                llaminar2::kNativeQuantisedQ2_0Codebook);
         default:
             return false;
         }
@@ -2268,3 +2362,4 @@ extern "C"
         return queried;
     }
 } // extern "C"
+#endif // LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY

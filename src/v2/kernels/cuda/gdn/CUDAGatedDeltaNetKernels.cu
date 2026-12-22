@@ -30,6 +30,7 @@
 #include "../ops/CUDAHelpers.cuh"
 #include "../../../utils/DebugEnv.h"
 #include "kernels/gdn/GDNDeinterleaveRows.h"
+#include "kernels/gdn/GDNInPlaceShortConv.h"
 #include "kernels/gdn/GDNMergedRecurrence.h"
 #include "kernels/gdn/GDNDenseCompactSnapshots.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
@@ -1585,10 +1586,10 @@ namespace
     // =========================================================================
 
     __global__ void cuda_short_conv1d_decode_kernel(
-        const float *__restrict__ input,  // [channels]
+        const float *input,  // [channels]
         const float *__restrict__ weight, // [channels, kernel_size]
         const float *__restrict__ bias,   // [channels] or nullptr
-        float *__restrict__ output,       // [channels]
+        float *output,       // [channels]
         const float *initial_conv_state,
         float *updated_conv_state,
         int channels, int kernel_size,
@@ -1605,7 +1606,9 @@ namespace
         float sum = 0.0f;
         for (int k = 0; k < ks_minus1; k++)
             sum += initial_conv_state[ch * ks_minus1 + k] * weight[ch * kernel_size + k];
-        sum += input[ch] * weight[ch * kernel_size + ks_minus1];
+        // Preserve the raw projection before publishing a possibly aliased output.
+        const float raw_input = input[ch];
+        sum += raw_input * weight[ch * kernel_size + ks_minus1];
 
         if (bias)
             sum += bias[ch];
@@ -1620,7 +1623,7 @@ namespace
         for (int k = 0; k < ks_minus1 - 1; k++)
             updated_conv_state[ch * ks_minus1 + k] =
                 initial_conv_state[ch * ks_minus1 + k + 1];
-        updated_conv_state[ch * ks_minus1 + ks_minus1 - 1] = input[ch];
+        updated_conv_state[ch * ks_minus1 + ks_minus1 - 1] = raw_input;
     }
 
     // =========================================================================
@@ -1706,6 +1709,7 @@ namespace
      * final speculative state. There is one launch for the complete matrix and
      * no host or launch-level row replay.
      */
+    template<bool AliasedSnapshot = false, bool AliasedK4 = false>
     __global__ void cuda_short_conv1d_small_m_kernel(
         const float *__restrict__ input,
         const float *__restrict__ weight,
@@ -1736,6 +1740,15 @@ namespace
                 raw_effective < 1 ? 1 : (raw_effective > seq_len ? seq_len : raw_effective);
         }
 
+        if constexpr (AliasedK4)
+        {
+            llaminar2::gdn::publishInPlaceShortConvChannel(output, weight, bias,
+                initial_conv_state, updated_conv_state, state_snapshots,
+                snapshot_stride_floats, max_snapshot_rows, seq_len, effective_seq_len,
+                channels, ch, apply_silu);
+            return;
+        }
+
         const float *channel_weight =
             weight + static_cast<size_t>(ch) * static_cast<size_t>(kernel_size);
         const float *channel_initial_state =
@@ -1743,8 +1756,13 @@ namespace
                 ? initial_conv_state + static_cast<size_t>(ch) * static_cast<size_t>(ks_minus1)
                 : nullptr;
 
-        for (int t = 0; t < seq_len; ++t)
+        // With a complete snapshot matrix, each earlier raw row stays live
+        // until its last consumer. Visit aliases back to front and author
+        // the immutable raw snapshot before overwriting the current row.
+        const float *const original = AliasedSnapshot ? output : input;
+        for (int row = 0; row < seq_len; ++row)
         {
+            const int t = AliasedSnapshot ? seq_len - 1 - row : row;
             float sum = 0.0f;
             if (t < effective_seq_len)
             {
@@ -1753,7 +1771,7 @@ namespace
                     const int src_t = t - ks_minus1 + k;
                     const float val =
                         (src_t >= 0)
-                            ? input[static_cast<size_t>(src_t) * channels + ch]
+                            ? original[static_cast<size_t>(src_t) * channels + ch]
                             : (channel_initial_state
                                    ? channel_initial_state[ks_minus1 + src_t]
                                    : 0.0f);
@@ -1765,7 +1783,6 @@ namespace
                 if (apply_silu)
                     sum = sum / (1.0f + expf(-sum));
             }
-            output[static_cast<size_t>(t) * channels + ch] = sum;
 
             if (state_snapshots && t < effective_seq_len && t < max_snapshot_rows)
             {
@@ -1778,13 +1795,17 @@ namespace
                     const int src_t = t - ks_minus1 + 1 + state_idx;
                     snapshot[state_idx] =
                         (src_t >= 0)
-                            ? input[static_cast<size_t>(src_t) * channels + ch]
+                            ? original[static_cast<size_t>(src_t) * channels + ch]
                             : (channel_initial_state
                                    ? channel_initial_state[ks_minus1 + src_t]
                                    : 0.0f);
                 }
             }
+            output[static_cast<size_t>(t) * channels + ch] = sum;
         }
+
+        if constexpr (AliasedSnapshot)
+            return; // The complete snapshot owns terminal state publication.
 
         const bool terminal_state_is_snapshotted =
             state_snapshots != nullptr && max_snapshot_rows >= seq_len;
@@ -1797,7 +1818,7 @@ namespace
                 const int src_t = effective_seq_len - ks_minus1 + state_idx;
                 state[state_idx] =
                     (src_t >= 0 && src_t < effective_seq_len)
-                        ? input[static_cast<size_t>(src_t) * channels + ch]
+                        ? original[static_cast<size_t>(src_t) * channels + ch]
                     : channel_initial_state[ks_minus1 + src_t];
             }
         }
@@ -3161,14 +3182,20 @@ extern "C"
         {
             int threads = 256;
             int blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_small_m_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output,
-                initial_conv_state, updated_conv_state,
-                nullptr,
-                state_snapshots,
-                snapshot_stride_floats,
-                max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+            const auto submit = [&]<bool Aliased>() {
+                cuda_short_conv1d_small_m_kernel<Aliased><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                    input, weight, bias, output,
+                    initial_conv_state, updated_conv_state,
+                    nullptr,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            };
+            if (input == output)
+                submit.template operator()<true>();
+            else
+                submit.template operator()<false>();
         }
         else if (seq_len == 1)
         {
@@ -3183,14 +3210,20 @@ extern "C"
         {
             int threads = 256;
             int blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_small_m_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output,
-                initial_conv_state, updated_conv_state,
-                nullptr,
-                state_snapshots,
-                snapshot_stride_floats,
-                max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+            const auto submit = [&]<bool Aliased>() {
+                cuda_short_conv1d_small_m_kernel<false, Aliased><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                    input, weight, bias, output,
+                    initial_conv_state, updated_conv_state,
+                    nullptr,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            };
+            if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
+                submit.template operator()<true>();
+            else
+                submit.template operator()<false>();
         }
         else
         {
@@ -3244,14 +3277,20 @@ extern "C"
         {
             int threads = 256;
             int blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_small_m_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output,
-                initial_conv_state, updated_conv_state,
-                device_effective_seq_len,
-                state_snapshots,
-                snapshot_stride_floats,
-                max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+            const auto submit = [&]<bool Aliased>() {
+                cuda_short_conv1d_small_m_kernel<Aliased><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                    input, weight, bias, output,
+                    initial_conv_state, updated_conv_state,
+                    device_effective_seq_len,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            };
+            if (input == output)
+                submit.template operator()<true>();
+            else
+                submit.template operator()<false>();
         }
         else if (seq_len == 1)
         {
@@ -3266,14 +3305,20 @@ extern "C"
         {
             int threads = 256;
             int blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_small_m_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output,
-                initial_conv_state, updated_conv_state,
-                device_effective_seq_len,
-                state_snapshots,
-                snapshot_stride_floats,
-                max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+            const auto submit = [&]<bool Aliased>() {
+                cuda_short_conv1d_small_m_kernel<false, Aliased><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                    input, weight, bias, output,
+                    initial_conv_state, updated_conv_state,
+                    device_effective_seq_len,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            };
+            if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
+                submit.template operator()<true>();
+            else
+                submit.template operator()<false>();
         }
         else
         {

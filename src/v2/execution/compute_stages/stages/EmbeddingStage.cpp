@@ -17,6 +17,7 @@
 #include "../../../kernels/KernelFactory.h"
 #include "../../../loaders/PreparedWeightStore.h"
 #include <cstring>
+#include <iomanip>
 
 namespace llaminar2
 {

@@ -53,13 +53,13 @@ class CodingEvidenceTests(unittest.TestCase):
         native = {'Running': False, 'Pid': 0, 'Status': 'exited', 'OOMKilled': False,
                   'ExitCode': 0, 'Error': ''}
         app = finished_report(errors=1, task_errors=['generated app has a failing test'])
-        group = {'requests': 15, 'prompt_tokens': 3000, 'restored_tokens': 2500,
+        group = {'requests': 30, 'prompt_tokens': 3000, 'restored_tokens': 2500,
                  'token_reuse_rate': 2500 / 3000, 'ttft_mean_seconds': 2,
                  'ttft_median_seconds': 1, 'ttft_p95_seconds': 4, 'prefill_seconds': 40}
         empty = {'requests': 0, 'prompt_tokens': 0, 'restored_tokens': 0,
                  'token_reuse_rate': None, 'ttft_mean_seconds': None,
                  'ttft_median_seconds': None, 'ttft_p95_seconds': None, 'prefill_seconds': 0}
-        app['results'][0]['prefix_reuse'] = {'schema': 1, 'complete': True, 'requests': 15,
+        app['results'][0]['prefix_reuse'] = {'schema': 1, 'complete': True, 'requests': 30,
             'scope': 'exclusive_sequential_workload_request_boundary_observations',
             'groups': {'all': dict(group), 'ordinary': dict(group),
                        'compaction': dict(empty), 'post_compaction': dict(empty)},
@@ -87,7 +87,7 @@ class CodingEvidenceTests(unittest.TestCase):
                                               'context_tokens': 131072, 'context_alignment_tokens': 64},
                            'admission_probes': [{'context_tokens': 131072, 'outcome': 'accepted',
                                                  'retired_container': native}],
-                           'native': {'complete': True, 'passed': True, 'joined_responses': 15,
+                           'native': {'complete': True, 'passed': True, 'joined_responses': 30,
                                       'verified_native_calls': 21, 'changed_responses': 0, 'changes': []},
                            'perf': {'world_size': 1, 'records': [
                                {'domain': 'server', 'name': 'process_identity', 'rank': 0,
@@ -337,29 +337,26 @@ class CodingEvidenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix_cli.main(['prepare', *wrong])
 
-    def test_workflow_runs_only_on_master_pr_after_accuracy_and_keeps_all_failures(self):
-        workflow = yaml.load((ROOT / '.github/workflows/master-pr-certification.yml').read_text(),
+    def test_workflow_runs_only_on_master_certification_after_accuracy_and_keeps_all_failures(self):
+        workflow = yaml.load((ROOT / '.github/workflows/release-certification.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow['on']), {'pull_request'})
-        self.assertEqual(workflow['on']['pull_request']['branches'], ['master'])
+        self.assertEqual(set(workflow['on']), {'push', 'workflow_dispatch'})
         jobs = workflow['jobs']
-        self.assertEqual(jobs['coding_matrix']['needs'], ['source', 'accuracy'])
-        self.assertEqual(jobs['coding_cells']['needs'], ['source', 'coding_matrix'])
-        self.assertEqual(jobs['coding_cells']['strategy']['fail-fast'], 'false')
-        self.assertIn('needs.coding_matrix.outputs.matrix', jobs['coding_cells']['strategy']['matrix'])
-        self.assertEqual(jobs['coding_cells']['concurrency'], jobs['benchmarks']['concurrency'])
-        self.assertEqual(set(jobs['coding']['needs']), {'source', 'coding_matrix', 'coding_cells'})
-        self.assertEqual(jobs['coding']['if'], '${{ always() && !github.event.pull_request.draft }}')
-        from apply_master_ruleset import REQUIRED_CHECKS
-        self.assertIn(jobs['coding']['name'], REQUIRED_CHECKS)
-        command = '\n'.join(step.get('run', '') for step in jobs['coding_cells']['steps'])
-        self.assertIn('--accuracy-bundle', command)
-        self.assertIn('--expected-source-revision', command)
+        self.assertEqual(jobs['certify']['needs'], ['source'])
+        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon'])
+        self.assertEqual(jobs['certify']['concurrency']['group'], 'llaminar-xeon-gpu-gate')
+        self.assertEqual(jobs['promote']['needs'], ['source', 'certify'])
+        from apply_master_ruleset import RELEASE_CERTIFICATION_PHASES
+        self.assertIn(jobs['certify']['name'], RELEASE_CERTIFICATION_PHASES)
+        command = '\n'.join(step.get('run', '') for step in jobs['certify']['steps'])
+        self.assertIn('scripts/ci/run_rc_qfn_certification.py certify', command)
         self.assertNotIn('--turn-wall-time-limit', command)
         self.assertNotIn('--request-inactivity-timeout', command)
-        aggregate = next(step for step in jobs['coding']['steps'] if 'MATRIX_RESULT' in step.get('env', {}))
-        self.assertEqual(aggregate['env']['MATRIX_RESULT'], '${{ needs.coding_cells.result }}')
-        self.assertIn('--jobs-result "$MATRIX_RESULT"', aggregate['run'])
+        upload = next(step for step in jobs['certify']['steps']
+                      if step.get('uses', '').startswith('actions/upload-artifact'))
+        self.assertEqual(upload['if'], 'always()')
+        self.assertIn('opencode-*.json', upload['with']['path'])
+        self.assertIn('rc-failures.json', upload['with']['path'])
 
 
 if __name__ == '__main__':

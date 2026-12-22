@@ -288,9 +288,9 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # inference, and the one wait site belongs solely to this boundary.
         ("src/v2/execution/local_execution/graph/DeviceGraphExecutor.cpp", "DeviceGraphExecutor::acquireGraphSnapshotArenaOnHost", "backend_event", 1),
         ("src/v2/execution/local_execution/graph/StageTimeline.h", "collect", "worker_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::exportCompletedDeviceMoERebalanceMaintenanceStats", "worker_stream", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "completeMTPDiagnosticObservation", "backend_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "logMTPGraphReuseBoundaryDiagnostics", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp", "DeviceGraphOrchestrator::exportCompletedDeviceMoERebalanceMaintenanceStats", "worker_stream", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "completeMTPDiagnosticObservation", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "logMTPGraphReuseBoundaryDiagnostics", "backend_event", 1),
         ("src/v2/kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp", "CUDAQuantisedGemmKernel::multiply_fused_tensor_impl", "raw_stream", 2),
         ("src/v2/kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp", "CUDAQuantisedGemmKernel::multiply_with_fused_swiglu", "raw_stream", 1),
         ("src/v2/kernels/cuda/gemm/CuBLASGemmKernel.cu", "CuBLASGemmKernel::execute_batched_same_a", "raw_stream", 1),
@@ -305,7 +305,7 @@ ALLOWANCES: tuple[Allowance, ...] = (
         "graph_ownership",
         ("src/v2/execution/local_execution/graph/DeviceGraphExecutor_GraphCapture.cpp", "DeviceGraphExecutor::GraphSegmentCache::waitForCaptureStreamFence", "worker_event", 1),
         ("src/v2/execution/local_execution/graph/DeviceGraphExecutor_GraphCapture.cpp", "waitForPublishedCaptureStreamTerminal", "worker_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "initializeMoEOverlayEpochExecutionBinding", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp", "initializeMoEOverlayEpochExecutionBinding", "backend_event", 1),
     ),
     *reviewed(
         "heterogeneous_staging",
@@ -319,8 +319,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         ("src/v2/collective/backends/HostBackendROCm.cpp", "hipCopyToHost", "raw_stream", 1),
         ("src/v2/execution/local_execution/coherence/CrossDomainTransfer.cpp", "CrossDomainTransfer::transferCpuToGpuImpl", "backend_sync_copy", 1),
         ("src/v2/execution/local_execution/coherence/CrossDomainTransfer.cpp", "CrossDomainTransfer::transferGpuToCpuImpl", "backend_sync_copy", 1),
-        ("src/v2/execution/local_execution/orchestrators/RankOrchestrator.cpp", "RankOrchestrator::buildRankStochasticDistributionFromLocalTP", "backend_sync_compute", 1),
-        ("src/v2/execution/local_execution/orchestrators/RankOrchestrator.cpp", "RankOrchestrator::buildRankStochasticTargetDistributionsFromLocalTPRows", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/RankOrchestratorForward.cpp", "RankOrchestrator::buildRankStochasticDistributionFromLocalTP", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/RankOrchestratorMTP.cpp", "RankOrchestrator::buildRankStochasticTargetDistributionsFromLocalTPRows", "backend_sync_compute", 1),
         # Only the explicit cross-vendor/host staging boundary blocks. Local
         # and same-vendor GPU copies acquire/publish exact stream events.
         ("src/v2/transfer/TransferEngine.cpp", "TransferEngine::copyActivation", "backend_sync_copy", 2),
@@ -346,8 +346,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
     ),
     *reviewed(
         "host_dispatch",
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::observeDeviceGenerationDispatchTicket", "backend_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::observeDeviceMoERebalanceDispatchTicket", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeDeviceGenerationDispatchTicket", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp", "DeviceGraphOrchestrator::observeDeviceMoERebalanceDispatchTicket", "backend_event", 1),
     ),
     *reviewed(
         "host_result",
@@ -364,8 +364,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # to establish this exact event completion is fatal. This is not a
         # model, command, activation, prefill or request-dispatch wait budget.
         ("src/v2/execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp", "PipelineDeviceGeneration::finishForwardOnly", "backend_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::copyDeviceSpeculativeOutcomesToHostForDiagnostics", "worker_stream", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::finishDeviceResidentGenerationImpl", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp", "DeviceGraphOrchestrator::copyDeviceSpeculativeOutcomesToHostForDiagnostics", "worker_stream", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::finishDeviceResidentGenerationImpl", "backend_event", 1),
         # Rank's private final aggregation re-observes the query-only reader's
         # exact published terminal event after ALL participant result bridges.
         # This never authorizes ticket dispatch, transaction or PLE-stage waits.
@@ -373,14 +373,20 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # Explicit bounded diagnostics first authenticate the ordinary terminal
         # controller, then copy only the populated transaction trace. This one
         # additional terminal wait never belongs to generation or dispatch.
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::observeMTPDepthTransactionTraceTerminal", "backend_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::forwardMTPBatchAndSampleGreedy", "backend_sync_compute", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::forwardMTPBatchFromLastDraftAndSampleGreedy", "backend_sync_compute", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "sampleGreedyCandidateFromTensor", "backend_sync_compute", 2),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::sampleGreedyFromAllPositionLogitsOnDeviceRows", "backend_sync_compute", 2),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::sampleOnDeviceAtLogicalPosition", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeMTPDepthTransactionTraceTerminal", "backend_event", 1),
+        # DeepSeek-V4 CUDA DSpark: the one terminal host boundary per decode
+        # window, after the device-controlled WHILE parent retired. The first
+        # wait reads the fixed controller row and anchor; only an authenticated
+        # retirement admits the second, which reads exactly the new response
+        # interval [first, last). Nothing inside the window waits on the host.
+        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTerminal", "worker_stream", 2),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchAndSampleGreedy", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchFromLastDraftAndSampleGreedy", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "sampleGreedyCandidateFromTensor", "backend_sync_compute", 2),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp", "DeviceGraphOrchestrator::sampleGreedyFromAllPositionLogitsOnDeviceRows", "backend_sync_compute", 2),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::sampleOnDeviceAtLogicalPosition", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/LogitsGatherer.cpp", "LogitsGatherer::copyLocalSpanToHost", "backend_sync_copy", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sample", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleGreedyFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleGreedyRowsFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/transfer/TransferEngine.cpp", "TransferEngine::waitForEventWithProxy", "backend_event", 1),
@@ -390,6 +396,10 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # One cold exact setup stream retires native frame initialization before
         # its addresses enter captured broadcasts. Replay/reset cannot enter create.
         ("src/v2/collective/DeviceCountedAllGather.cpp", "DeviceCountedAllGather::create", "worker_stream", 1),
+        # Startup-only weight upload of the DeepSeek-V4 device vision tower:
+        # each bounded host staging region retires before it is reused. Request
+        # encoding (encodeIntoBank) orders by events and never synchronizes.
+        ("src/v2/kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu", "DeepSeekV4DeviceVisionTower::create", "worker_stream", 1),
         # Sole cold metadata publication event, completed before raw sequence
         # pointers reach independent streams; never a reset/append/capture wait.
         ("src/v2/kernels/KVCacheMetadataInitialization.h", "completeColdKVMetadataInitialization", "backend_event", 1),
@@ -407,7 +417,7 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # repeats only an already-empty retirement. The transport remains alive.
         ("src/v2/execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp", "PipelineDeviceGeneration::retireForwardOnlyBeforeStageRelease", "backend_event", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::retirePublishedDeviceWorkBeforeArenaRelease", "backend_event", 2),
-        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp", "DeviceGraphOrchestrator::retirePendingPrefixPayloadUses", "backend_event", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorLiveState.cpp", "DeviceGraphOrchestrator::retirePendingPrefixPayloadUses", "backend_event", 1),
         # A standalone hosted prefill has no generation parent to close its
         # storage interval. At request reset only, join the already-owned
         # terminal event before authenticating close and retiring the worker.
@@ -427,8 +437,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # before allocation borrowers, tensors and original PMA claims retire.
         # Native phase enqueue, capture preparation and healthy replay never wait.
         ("src/v2/kernels/qwen4exp/PooledImmutableNativeStorage.cpp", "retirePooledNativeSetupOwner", "backend_event", 1),
-        ("src/v2/execution/local_execution/orchestrators/RankOrchestrator.cpp", "RankOrchestrator::synchronizeDevices", "backend_device", 2),
-        ("src/v2/execution/local_execution/orchestrators/RankOrchestrator.cpp", "RankOrchestrator::synchronizeDevices", "rank_device", 1),
+        ("src/v2/execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp", "RankOrchestrator::synchronizeDevices", "backend_device", 2),
+        ("src/v2/execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp", "RankOrchestrator::synchronizeDevices", "rank_device", 1),
         ("src/v2/execution/moe/DeviceMoEOverlayEpochArena.cpp", "DeviceMoEOverlayEpochArena::DeviceMoEOverlayEpochArena", "worker_stream", 1),
         ("src/v2/execution/moe/DeviceMoETransferSlotDirectory.cpp", "DeviceMoETransferSlotDirectory::createImpl", "worker_stream", 1),
         ("src/v2/execution/moe/MoEExpertWeightService.cpp", "finish", "worker_stream", 1),
@@ -438,6 +448,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # before freeing PMA allocations. Ready per-token execution never waits.
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::publish", "raw_stream", 1),
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::~ROCmPeerPushResources", "raw_stream", 1),
+        ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::publish", "raw_stream", 1),
+        ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::~CUDAPeerPushResources", "raw_stream", 1),
         # Untimed planning observations retain their terminal host destinations,
         # including on failure from any one of the evidence plane copies.
         ("src/v2/planning/PlanningGPUCohortServiceMeasurement.cpp", "PlanningGPUExpertMeasurement::measurePreparedCohort", "backend_sync_copy", 1),
@@ -455,7 +467,6 @@ ALLOWANCES: tuple[Allowance, ...] = (
         ("src/v2/kernels/cuda/kvcache/CUDARingKVCacheTQ.cu", "CUDARingKVCacheTQ::CUDARingKVCacheTQ", "raw_stream", 1),
         ("src/v2/kernels/cuda/kvcache/CUDARingKVCacheTQ.cu", "CUDARingKVCacheTQ::publishBatchedEntryTables", "backend_sync_copy", 3),
         ("src/v2/kernels/rocm/gemm/ROCmQuantisedGemmKernel.cpp", "ROCmQuantisedGemmKernel::ensureWeightsConverted", "raw_stream", 1),
-        ("src/v2/kernels/rocm/kvcache/ROCmRingKVCache.cpp", "ROCmRingKVCache<Precision>::allocate_pool", "raw_stream", 1),
         ("src/v2/kernels/rocm/kvcache/ROCmRingKVCache.cpp", "ROCmRingKVCache<Precision>::initializeBatchedEntryPointerTables", "backend_sync_copy", 2),
         ("src/v2/kernels/rocm/kvcache/ROCmRingKVCacheTQ.hip", "ROCmRingKVCacheTQ::ROCmRingKVCacheTQ", "raw_stream", 1),
         ("src/v2/kernels/rocm/kvcache/ROCmRingKVCacheTQ.hip", "ROCmRingKVCacheTQ::publishBatchedEntryTables", "backend_sync_copy", 3),
@@ -505,50 +516,28 @@ class Callsite:
     line: int
 
 
+_COMMENT_OR_LITERAL_PATTERN = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:\*/|$)"
+    r"|\"(?:\\[\s\S]?|[^\"\\])*(?:\"|$)"
+    r"|'(?:\\[\s\S]?|[^'\\])*(?:'|$)"
+)
+_NON_NEWLINE_PATTERN = re.compile(r"[^\n]+")
+
+
+def _blank_preserving_newlines(match: re.Match[str]) -> str:
+    """Replace matched comment/literal characters with spaces, keeping newlines."""
+
+    text = match.group(0)
+    if "\n" not in text:
+        return " " * len(text)
+    return _NON_NEWLINE_PATTERN.sub(lambda span: " " * len(span.group(0)), text)
+
+
 def strip_comments_and_literals(source: str) -> str:
     """Replace comments and literals with spaces while preserving newlines."""
 
-    out = list(source)
-    index = 0
-    size = len(source)
-    while index < size:
-        if source.startswith("//", index):
-            end = source.find("\n", index + 2)
-            if end < 0:
-                end = size
-            for cursor in range(index, end):
-                out[cursor] = " "
-            index = end
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            end = size if end < 0 else end + 2
-            for cursor in range(index, end):
-                if out[cursor] != "\n":
-                    out[cursor] = " "
-            index = end
-            continue
-        if source[index] in {'"', "'"}:
-            quote = source[index]
-            out[index] = " "
-            index += 1
-            while index < size:
-                if source[index] == "\\":
-                    out[index] = " "
-                    if index + 1 < size and source[index + 1] != "\n":
-                        out[index + 1] = " "
-                    index += 2
-                    continue
-                if source[index] == quote:
-                    out[index] = " "
-                    index += 1
-                    break
-                if source[index] != "\n":
-                    out[index] = " "
-                index += 1
-            continue
-        index += 1
-    return "".join(out)
+    return _COMMENT_OR_LITERAL_PATTERN.sub(_blank_preserving_newlines, source)
 
 
 def matching_braces(source: str) -> dict[int, int]:
@@ -567,7 +556,7 @@ def matching_braces(source: str) -> dict[int, int]:
 FUNCTION_PATTERN = re.compile(
     r"""
     (?P<name>
-        (?:[A-Za-z_~][A-Za-z0-9_:~<>]*::)*
+        (?:[A-Za-z_~][A-Za-z0-9_:~<>]*::)?
         (?:operator\s*[^\s(]+|[A-Za-z_~][A-Za-z0-9_~<>]*)
     )
     \s*\(

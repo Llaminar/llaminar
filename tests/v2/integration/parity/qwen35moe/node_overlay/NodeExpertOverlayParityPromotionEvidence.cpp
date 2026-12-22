@@ -9,6 +9,8 @@
 #include "NodeExpertOverlayParityFixture.h"
 #include "app/modes/MoEMovementLedgerJson.h"
 #include <iomanip>
+#include <fstream>
+#include "utils/Logger.h"
 
 namespace llaminar2::test::parity::qwen35moe::node_overlay
 {

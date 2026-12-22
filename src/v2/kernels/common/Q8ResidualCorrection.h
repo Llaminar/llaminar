@@ -16,7 +16,6 @@
 #include "DeviceNativeQuantisedMatrixDesc.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "interfaces/IWorkspaceConsumer.h"
-#include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include <limits>
 #include <optional>
 #include <memory>
@@ -29,6 +28,7 @@ namespace llaminar2 {
 class TensorBase;
 class HCDownOutputPublication;
 struct NativeEmbeddingIQTables;
+struct WorkspaceRequirements;
 /** @brief Explicit GPU-only short-K projection/read epilogue, retaining gate logits.
  * The immutable normalized branches remain borrowed from their original arena;
  * mixed output is separate. Neither operand changes the Q8 publication policy.
@@ -174,28 +174,14 @@ inline const std::string kGPUProjectionPrimaryQ8Scales=GemmWorkspaceBuffers::SCA
  * @return Only the residual byte and scale banks, suitable for metadata-only BOMs.
  * The ordinary primary banks retain their existing names and admission authority.
  */
-inline WorkspaceRequirements gpuQ8ResidualCorrectionAdditionalWorkspaceRequirements(int m,int n,int k) {
- validateQ8ResidualCorrectionGeometry(m,n,k);const auto values=static_cast<std::size_t>(m)*k;
- WorkspaceRequirements result;
- result.buffers.push_back({kGPUProjectionResidualQ8,values,256,true});
- result.buffers.push_back({kGPUProjectionResidualQ8Scales,values/32*sizeof(float),256,true});
- return result;
-}
+WorkspaceRequirements gpuQ8ResidualCorrectionAdditionalWorkspaceRequirements(int m,int n,int k);
 /** @brief Minimal named banks for both simultaneous GPU Q8 terms.
  * @param m Retained physical capacity, never a communication/live extent.
  * @param n Exact native output width.
  * @param k Exact native input width.
  * @return Two byte banks and two block-scale banks; no output/weight duplicate.
  */
-inline WorkspaceRequirements gpuQ8ResidualCorrectionWorkspaceRequirements(int m,int n,int k) {
- const auto additional=gpuQ8ResidualCorrectionAdditionalWorkspaceRequirements(m,n,k);
- WorkspaceRequirements result;
- result.buffers.push_back({kGPUProjectionPrimaryQ8,additional.buffers[0].size_bytes,256,true});
- result.buffers.push_back(additional.buffers[0]);
- result.buffers.push_back({kGPUProjectionPrimaryQ8Scales,additional.buffers[1].size_bytes,256,true});
- result.buffers.push_back(additional.buffers[1]);
- return result;
-}
+WorkspaceRequirements gpuQ8ResidualCorrectionWorkspaceRequirements(int m,int n,int k);
 /** @brief Exact prepared HC-up primary program, independent of physical M.
  * CUDA retains its blockwise FP32 scale and native reciprocal/multiply/RNE.
  * ROCm borrows canonical finite-half q8Scale and quantizeQ8 with the native

@@ -7,9 +7,54 @@
 
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
+#include "transfer/TransferEngine.h"
+
+#include <span>
+
+namespace llaminar2::cuda_moe_packet
+{
+    /** @brief Original one-row packet with its registered, conditionally copied payload. */
+    struct ResidentMappedDispatch
+    {
+        MoEOverlayActivationSingleRowDispatchPackLaunch launch;
+        DeviceToMappedHostCopy copy;
+    };
+
+    /**
+     * @brief Admit the original lane's native metadata warp before capture.
+     * @param device_ordinal Exact prepared CUDA device.
+     * @return Whether the exact device admits the compiled warp launch.
+     */
+    bool prepareResidentDispatchPacket(int device_ordinal);
+
+    /**
+     * @brief Record independent packet lanes on the current retained frontier.
+     * @param lanes Prevalidated topology-ordered native packet bindings.
+     * @param device_ordinal Exact CUDA device admitted for the program.
+     * @param stream Original non-default stream recording the complete parent.
+     * @return Whether every lease is recorded and the current frontier joins them.
+     */
+    bool recordResidentDispatchPackets(std::span<const ResidentMappedDispatch> lanes,
+        int device_ordinal, void* stream);
+
+}
+
+namespace llaminar2 { struct MoEOverlayHostedDispatchPackLaunch; }
 
 extern "C"
 {
+    /**
+     * @brief Record exactly the original hosted ticket's live outbound work.
+     * @param launch Capture-bound ticket, placement and bounded scratch.
+     * @param device_ordinal Exact GPU owning the prepared epochs and stream.
+     * @param stream Explicit original publisher's native stream.
+     * @return False for an invalid binding or rejected native submission. A bulk caller
+     *         publishes the original timeline after the entire ordered range.
+     */
+    bool cudaMoEOverlayPackHostedDispatchTicket(
+        const llaminar2::MoEOverlayHostedDispatchPackLaunch *launch,
+        int device_ordinal, void *stream);
+
     /** @brief Enqueue deterministic continuation dispatch compaction. */
     bool cudaMoEOverlayActivationPackDispatch(
         const llaminar2::MoEOverlayActivationDispatchPackLaunch *launch,
@@ -102,6 +147,12 @@ extern "C"
 
     /** @brief Validate staged peer rows, fold in route order, and acknowledge. */
     bool cudaMoEOverlayFoldNodeLocalCanonicalRoutes(
+        const llaminar2::MoENodeLocalRouteConsumeLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
+    /** @brief Single-row fused acquire, validate, direct-mapped fold, and acknowledge. */
+    bool cudaMoEOverlayConsumeSingleRowNodeLocalCanonicalRoutes(
         const llaminar2::MoENodeLocalRouteConsumeLaunch *launch,
         int device_ordinal,
         void *stream);

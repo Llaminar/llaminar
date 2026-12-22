@@ -6,6 +6,8 @@
  * GraphCacheConfig defaults, and ForwardGraphCache invalidation.
  * Model-free replay probes also enforce source-definition ownership, one
  * executable per retained parent, and no launch/recapture on request reset.
+ * The mapped decode fixture checks that shared FFN stays inside the original
+ * CPU-ticket producer on both GPU graph types.
  */
 
 #include <gtest/gtest.h>
@@ -35,6 +37,7 @@
 #include "execution/local_execution/orchestrators/PipelineForwardGraphEdges.h"
 #include "execution/moe/MoEOverlayRetainedParentComposer.h"
 #include "execution/compute_stages/stages/MoEOverlayActivationPacketStages.h"
+#include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "memory/BufferArena.h"
 #include "memory/StageBufferContract.h"
 #include "backends/IGPUGraphCapture.h"
@@ -201,9 +204,14 @@ namespace
             return failure_role_ ==
                    ConcurrentManualFailureRole::DeviceIngressPublisher;
         }
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return stage_owned_packet_role_;
+        }
         StageDumpInfo buildDumpInfoImpl() const override { return {}; }
 
         CollectiveGraphCaptureAuthority collective_authority_=CollectiveGraphCaptureAuthority::RuntimeBackend;
+        StageOwnedActivationPacketRole stage_owned_packet_role_ = StageOwnedActivationPacketRole::None;
         int execute_calls_ = 0;
         int abort_publications_ = 0;
         std::function<void()> execution_observer_; ///< Observe actual worker/immutable capture scope in replay regressions.
@@ -5420,6 +5428,329 @@ TEST(Test__GraphSegmentCache,
         GraphHeterogeneousTicketUnitDisposition::TransactionTerminal);
 }
 
+/** @test An early CPU packet and the local FFN keep one captured producer and the original ingress. */
+TEST(Test__GraphSegmentCache, HeterogeneousTicketMappedSharedFFNOrdering)
+{
+    for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        for (const bool authority : {true, false})
+        {
+            SCOPED_TRACE(device.toString());
+            SCOPED_TRACE(authority);
+            ComputeGraph graph;
+            const auto add_gpu = [&](const std::string &name, ComputeStageType type) {
+                addFakeSegmentStage(graph, name, true, false, type, false, false, false, nullptr, device);
+            };
+            add_gpu("router", ComputeStageType::COPY);
+            if (authority)
+            {
+                add_gpu("packet", ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK);
+                auto *packet = dynamic_cast<FakeSegmentStage *>(graph.getNode("packet")->stage.get());
+                ASSERT_NE(packet, nullptr);
+                packet->collective_authority_ = CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
+                graph.addDependency("packet", "router");
+            }
+            add_gpu("routed", ComputeStageType::MOE_PROJECTION_PHASE);
+            graph.addDependency("routed", authority ? "packet" : "router");
+            if (authority)
+            {
+                addFakeSegmentStage(graph, "cpu_service", false, true, ComputeStageType::COPY,
+                    false, false, false, nullptr, DeviceId::cpu(), true);
+                graph.addDependency("cpu_service", "routed");
+            }
+            add_gpu("shared", ComputeStageType::MOE_SHARED_EXPERT_FFN);
+            graph.addDependency("shared", "router");
+            add_gpu("ingress", ComputeStageType::COPY);
+            graph.addDependency("ingress", authority ? "cpu_service" : "routed");
+            graph.addDependency("ingress", "shared");
+            graph.setNativeCaptureEnvelope(authority
+                ? GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction
+                : GraphNativeCaptureEnvelope::HeterogeneousTicketFollowerTransaction);
+            graph.setHeterogeneousTicketUnitContract("routed", {.identity = "original_cpu_cutpoint"});
+            graph.setTerminalNode("ingress");
+            graph.setHeterogeneousTicketUnitContract("ingress", {
+                .identity = "original_terminal",
+                .disposition = GraphHeterogeneousTicketUnitDisposition::TransactionTerminal});
+
+            EXPECT_THROW(orderMappedDecodeSharedFFN(graph, "shared", std::nullopt, "ingress"),
+                std::invalid_argument);
+            ASSERT_NO_THROW(orderMappedDecodeSharedFFN(graph, "shared",
+                authority ? std::optional<std::string>{"packet"} : std::nullopt, "routed"));
+            DeviceGraphExecutor::GraphSegmentCache cache;
+            const auto collectives = graph.collectiveNodeNames();
+            ASSERT_NO_THROW(DeviceGraphCaptureController::buildCapturePlan(graph, cache, &collectives,
+                false, false, DeviceGraphExecutor::GraphReplayPlanPolicy::AllowHeterogeneousBoundarySegmentation));
+            ASSERT_EQ(cache.segments.size(), authority ? 3u : 2u);
+            ASSERT_TRUE(cache.segments.front().capturable);
+            const auto &producer = cache.segments.front().stage_names;
+            const auto shared = std::find(producer.begin(), producer.end(), "shared");
+            ASSERT_NE(shared, producer.end());
+            EXPECT_LT(shared, std::find(producer.begin(), producer.end(), "routed"));
+            if (authority)
+            {
+                EXPECT_LT(std::find(producer.begin(), producer.end(), "packet"), shared);
+                EXPECT_FALSE(cache.segments[1].capturable);
+                EXPECT_EQ(cache.segments[1].stage_names, std::vector<std::string>{"cpu_service"});
+            }
+            EXPECT_TRUE(cache.segments.back().capturable);
+            EXPECT_EQ(cache.segments.back().stage_names, std::vector<std::string>{"ingress"});
+        }
+    }
+}
+
+/** @test Local program lowering preserves external ticket and collective ordering and capture cutpoints. */
+TEST(Test__GraphSegmentCache, HeterogeneousTicketMappedLocalProgramContract)
+{
+    const auto device = DeviceId::cuda(0);
+    const auto program = [&] { return std::make_unique<FakeSegmentStage>(device, true); };
+    ComputeGraph graph;
+    for (const char* name : {"hc", "router", "routed", "shared", "packet", "cutpoint", "ingress"})
+        graph.addNode(name, program(), device);
+    addFakeSegmentStage(graph, "cpu", false, true, ComputeStageType::COPY,
+        false, false, false, nullptr, DeviceId::cpu(), true);
+    graph.addDependency("router", "hc").addDependency("routed", "router")
+        .addDependency("shared", "hc").addDependency("packet", "router")
+        .addDependency("cutpoint", "routed").addDependency("cutpoint", "packet")
+        .addDependency("cpu", "cutpoint").addDependency("ingress", "cpu")
+        .addDependency("ingress", "shared");
+    graph.setGraphCaptureWaveContract("router", {.identity = "route"});
+    graph.setGraphCaptureWaveContract("routed", {.identity = "local"});
+    graph.setGraphCaptureWaveContract("packet", {.identity = "transport"});
+
+    const std::vector<std::string> members{"hc", "router", "routed", "shared"};
+    const std::array exports{LocalRegionExport{"router", {"packet"}}, LocalRegionExport{"shared", {"ingress"}}};
+    const auto policy = LocalRegionCapturePolicy::HeterogeneousTicketLocal;
+    EXPECT_THROW(graph.replaceClosedLocalRegion(members, "routed", program(), exports, policy), std::invalid_argument);
+
+    graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+    graph.setHeterogeneousTicketUnitContract("cutpoint", {.identity = "cpu_cutpoint"});
+    graph.setTerminalNode("ingress");
+    graph.setHeterogeneousTicketUnitContract("ingress", {.identity = "terminal",
+        .disposition = GraphHeterogeneousTicketUnitDisposition::TransactionTerminal});
+
+    EXPECT_THROW(graph.replaceClosedLocalRegion(members, "routed", program(), exports), std::invalid_argument);
+    EXPECT_THROW(graph.replaceClosedLocalRegion(
+        {"hc", "router", "routed", "shared", "packet", "cutpoint"}, "routed", program(), {}, policy),
+        std::invalid_argument);
+    ASSERT_NO_THROW(graph.replaceClosedLocalRegion(members, "routed", program(), exports, policy));
+    EXPECT_FALSE(graph.getNode("routed")->graph_capture_wave);
+    EXPECT_EQ(graph.getNode("router"), nullptr);
+    EXPECT_EQ(graph.getNode("packet")->graph_capture_wave->identity, "transport");
+    EXPECT_EQ(graph.getNode("packet")->dependencies, std::vector<std::string>{"routed"});
+    EXPECT_EQ(graph.getNode("cutpoint")->heterogeneous_ticket_unit_contract->identity, "cpu_cutpoint");
+    EXPECT_EQ(graph.getNode("ingress")->heterogeneous_ticket_unit_contract->identity, "terminal");
+
+    DeviceGraphExecutor::GraphSegmentCache cache;
+    ASSERT_NO_THROW(DeviceGraphCaptureController::buildCapturePlan(graph, cache, nullptr, false, false,
+        DeviceGraphExecutor::GraphReplayPlanPolicy::AllowHeterogeneousBoundarySegmentation));
+    ASSERT_EQ(cache.segments.size(), 3u);
+    EXPECT_EQ(cache.segments[0].stage_names, (std::vector<std::string>{"routed", "packet", "cutpoint"}));
+    EXPECT_EQ(cache.segments[1].stage_names, std::vector<std::string>{"cpu"});
+    EXPECT_EQ(cache.segments[2].stage_names, std::vector<std::string>{"ingress"});
+}
+
+/** @test A follower retains a cutpoint on its existing fused local producer. */
+TEST(Test__GraphSegmentCache, HeterogeneousTicketMappedFollowerLocalProgramContract)
+{
+    const auto device = DeviceId::cuda(0);
+    const auto program = [&] { return std::make_unique<FakeSegmentStage>(device, true); };
+    ComputeGraph graph;
+    for (const char* name : {"router", "routed", "ingress"})
+        graph.addNode(name, program(), device);
+    graph.addDependency("routed", "router").addDependency("ingress", "routed");
+    graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketFollowerTransaction);
+    graph.setGraphCaptureWaveContract("routed", {.identity = "local"});
+    graph.setHeterogeneousTicketUnitContract("routed", {.identity = "cpu_cutpoint"});
+    graph.setTerminalNode("ingress");
+    graph.setHeterogeneousTicketUnitContract("ingress", {.identity = "terminal",
+        .disposition = GraphHeterogeneousTicketUnitDisposition::TransactionTerminal});
+
+    ASSERT_NO_THROW(graph.replaceClosedLocalRegion({"router", "routed"}, "routed", program(), {},
+        LocalRegionCapturePolicy::HeterogeneousTicketLocal));
+    ASSERT_TRUE(graph.getNode("routed")->heterogeneous_ticket_unit_contract);
+    EXPECT_EQ(graph.getNode("routed")->heterogeneous_ticket_unit_contract->identity, "cpu_cutpoint");
+    EXPECT_FALSE(graph.getNode("routed")->graph_capture_wave);
+    DeviceGraphExecutor::GraphSegmentCache cache;
+    ASSERT_NO_THROW(DeviceGraphCaptureController::buildCapturePlan(graph, cache, nullptr, false, false,
+        DeviceGraphExecutor::GraphReplayPlanPolicy::AllowHeterogeneousBoundarySegmentation));
+    ASSERT_EQ(cache.segments.size(), 2u);
+    EXPECT_EQ(cache.segments[0].stage_names, std::vector<std::string>{"routed"});
+    EXPECT_EQ(cache.segments[1].stage_names, std::vector<std::string>{"ingress"});
+}
+
+/** @test HeterogeneousTicketLocal admits absorbing a GPU ticket publisher read by manual CPU host boundaries. */
+TEST(Test__GraphSegmentCache, HeterogeneousTicketMappedLocalProgramManualHostTicketExportContract)
+{
+    const auto gpu0 = DeviceId::rocm(0);
+    const auto gpu1 = DeviceId::rocm(1);
+    const auto program = [&](DeviceId dev) { return std::make_unique<FakeSegmentStage>(dev, true); };
+
+    // 1. Positive contract: Region 1 on GPU0 absorbs `ticket_publish` whose outside consumers are
+    //    manual CPU dispatch stages on DeviceId::cpu() while preserving the BeforeManualBoundary cutpoint.
+    {
+        ComputeGraph graph;
+        for (const char *name : {"hc", "router", "ticket_publish", "shared", "routed", "ingress"})
+            graph.addNode(name, program(gpu0), gpu0);
+        addFakeSegmentStage(graph, "cpu_dispatch", false, true, ComputeStageType::COPY,
+            false, false, false, nullptr, DeviceId::cpu(), true);
+        addFakeSegmentStage(graph, "cpu_rank_dispatch", false, true, ComputeStageType::COPY,
+            false, false, false, nullptr, DeviceId::cpu(), true);
+        graph.addDependency("router", "hc")
+            .addDependency("ticket_publish", "router")
+            .addDependency("shared", "hc")
+            .addDependency("shared", "ticket_publish")
+            .addDependency("routed", "router")
+            .addDependency("routed", "shared")
+            .addDependency("cpu_dispatch", "ticket_publish")
+            .addDependency("cpu_rank_dispatch", "ticket_publish")
+            .addTypedDependency("cpu_dispatch", "routed", GraphDependencyKind::HostSubmissionOrder)
+            .addTypedDependency("cpu_rank_dispatch", "routed", GraphDependencyKind::HostSubmissionOrder)
+            .addDependency("ingress", "routed")
+            .addDependency("ingress", "cpu_dispatch")
+            .addDependency("ingress", "cpu_rank_dispatch")
+            .addDependency("ingress", "shared");
+        graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+        graph.setGraphCaptureWaveContract("ticket_publish", {.identity = "ticket"});
+        graph.setHeterogeneousTicketUnitContract("routed", {.identity = "pre_cpu_cutpoint"});
+        graph.setTerminalNode("ingress");
+        graph.setHeterogeneousTicketUnitContract("ingress", {.identity = "terminal",
+            .disposition = GraphHeterogeneousTicketUnitDisposition::TransactionTerminal});
+
+        const std::vector<std::string> members{"hc", "router", "ticket_publish", "shared", "routed"};
+        const auto exports = graph.discoverLocalRegionExports(members, "routed");
+        const auto policy = LocalRegionCapturePolicy::HeterogeneousTicketLocal;
+
+        // Unannotated policy must still reject manual CPU exports.
+        EXPECT_THROW(graph.replaceClosedLocalRegion(members, "routed", program(gpu0), exports),
+            std::invalid_argument);
+
+        ASSERT_NO_THROW(graph.replaceClosedLocalRegion(members, "routed", program(gpu0), exports, policy));
+        EXPECT_EQ(graph.getNode("ticket_publish"), nullptr);
+        EXPECT_EQ(graph.getNode("router"), nullptr);
+        ASSERT_TRUE(graph.getNode("routed")->heterogeneous_ticket_unit_contract);
+        EXPECT_EQ(graph.getNode("routed")->heterogeneous_ticket_unit_contract->identity, "pre_cpu_cutpoint");
+        EXPECT_EQ(graph.getNode("cpu_dispatch")->dependencies, std::vector<std::string>{"routed"});
+        EXPECT_EQ(graph.getNode("cpu_rank_dispatch")->dependencies, std::vector<std::string>{"routed"});
+        ASSERT_NO_THROW(graph.validateDeclarativeInvariants());
+
+        DeviceGraphExecutor::GraphSegmentCache cache;
+        ASSERT_NO_THROW(DeviceGraphCaptureController::buildCapturePlan(graph, cache, nullptr, false, false,
+            DeviceGraphExecutor::GraphReplayPlanPolicy::AllowHeterogeneousBoundarySegmentation));
+        ASSERT_EQ(cache.segments.size(), 3u);
+        EXPECT_TRUE(cache.segments[0].capturable);
+        EXPECT_EQ(cache.segments[0].stage_names, std::vector<std::string>{"routed"});
+        EXPECT_FALSE(cache.segments[1].capturable);
+        EXPECT_EQ(cache.segments[1].stage_names, (std::vector<std::string>{"cpu_dispatch", "cpu_rank_dispatch"}));
+        EXPECT_TRUE(cache.segments[2].capturable);
+        EXPECT_EQ(cache.segments[2].stage_names, std::vector<std::string>{"ingress"});
+    }
+
+    // 2. Negative contracts: foreign GPU readers and non-manual CPU readers remain strictly rejected.
+    {
+        ComputeGraph graph;
+        for (const char *name : {"router", "routed"})
+            graph.addNode(name, program(gpu0), gpu0);
+        graph.addNode("foreign_gpu", program(gpu1), gpu1);
+        graph.addDependency("routed", "router").addDependency("foreign_gpu", "router");
+        graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+        graph.setHeterogeneousTicketUnitContract("routed", {.identity = "pre_cpu_cutpoint"});
+        const auto exports = graph.discoverLocalRegionExports(
+            std::vector<std::string>{"router", "routed"}, "routed");
+        EXPECT_THROW(graph.replaceClosedLocalRegion({"router", "routed"}, "routed", program(gpu0),
+            exports, LocalRegionCapturePolicy::HeterogeneousTicketLocal), std::invalid_argument);
+    }
+    {
+        ComputeGraph graph;
+        for (const char *name : {"router", "routed"})
+            graph.addNode(name, program(gpu0), gpu0);
+        addFakeSegmentStage(graph, "non_manual_cpu", false, /*manual_boundary=*/false, ComputeStageType::COPY,
+            false, false, false, nullptr, DeviceId::cpu(), false);
+        graph.addDependency("routed", "router").addDependency("non_manual_cpu", "router");
+        graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+        graph.setHeterogeneousTicketUnitContract("routed", {.identity = "pre_cpu_cutpoint"});
+        const auto exports = graph.discoverLocalRegionExports(
+            std::vector<std::string>{"router", "routed"}, "routed");
+        EXPECT_THROW(graph.replaceClosedLocalRegion({"router", "routed"}, "routed", program(gpu0),
+            exports, LocalRegionCapturePolicy::HeterogeneousTicketLocal), std::invalid_argument);
+    }
+}
+
+/** @test Retained parent discovery honors typed megakernel-owned activation packet roles and rejects unbalanced graphs. */
+TEST(Test__GraphSegmentCache, HeterogeneousTicketMappedStageOwnedActivationPacketRoleContract)
+{
+    const auto gpu0 = DeviceId::rocm(0);
+    auto makeAuthorityGraph = [&](IComputeStage::StageOwnedActivationPacketRole region1_role,
+                                  IComputeStage::StageOwnedActivationPacketRole region2_role,
+                                  GraphNativeCaptureEnvelope envelope =
+                                      GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction) {
+        ComputeGraph graph;
+        auto region1 = std::make_unique<FakeSegmentStage>(gpu0, true);
+        region1->stage_owned_packet_role_ = region1_role;
+        auto region2 = std::make_unique<FakeSegmentStage>(gpu0, true);
+        region2->stage_owned_packet_role_ = region2_role;
+        graph.addNode("region1", std::move(region1), gpu0);
+        if (envelope == GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction)
+        {
+            auto cpu_service = std::make_unique<FakeSegmentStage>(
+                DeviceId::cpu(), false, /*manual_boundary=*/true, ComputeStageType::COPY,
+                false, false, false, nullptr, false,
+                ManualGraphBoundaryScheduling::ConcurrentTicketService,
+                ConcurrentManualFailureRole::DeviceIngressPublisher);
+            graph.addNode("cpu_service", std::move(cpu_service), DeviceId::cpu());
+            graph.addDependency("cpu_service", "region1");
+            graph.addNode("region2", std::move(region2), gpu0);
+            graph.addDependency("region2", "cpu_service");
+        }
+        else
+        {
+            graph.addNode("region2", std::move(region2), gpu0);
+            graph.addDependency("region2", "region1");
+        }
+        graph.setNativeCaptureEnvelope(envelope);
+        graph.setTerminalNode("region2");
+        return graph;
+    };
+
+    // 1. Balanced megakernel-absorbed Dispatch + Return succeeds under authority ticket envelope.
+    {
+        auto graph = makeAuthorityGraph(
+            IComputeStage::StageOwnedActivationPacketRole::Dispatch,
+            IComputeStage::StageOwnedActivationPacketRole::Return);
+        const auto plan = makeMoEOverlayRetainedParentPlan(graph);
+        ASSERT_TRUE(plan.has_value());
+        EXPECT_TRUE(plan->valid());
+    }
+    // 2. Single-stage DispatchAndReturn satisfies both packet directions.
+    {
+        auto graph = makeAuthorityGraph(
+            IComputeStage::StageOwnedActivationPacketRole::DispatchAndReturn,
+            IComputeStage::StageOwnedActivationPacketRole::None);
+        const auto plan = makeMoEOverlayRetainedParentPlan(graph);
+        ASSERT_TRUE(plan.has_value());
+        EXPECT_TRUE(plan->valid());
+    }
+    // 3. Unbalanced Dispatch-only or Return-only fails hard as an incomplete packet protocol.
+    {
+        auto dispatch_only = makeAuthorityGraph(
+            IComputeStage::StageOwnedActivationPacketRole::Dispatch,
+            IComputeStage::StageOwnedActivationPacketRole::None);
+        EXPECT_THROW((void)makeMoEOverlayRetainedParentPlan(dispatch_only), std::runtime_error);
+
+        auto return_only = makeAuthorityGraph(
+            IComputeStage::StageOwnedActivationPacketRole::None,
+            IComputeStage::StageOwnedActivationPacketRole::Return);
+        EXPECT_THROW((void)makeMoEOverlayRetainedParentPlan(return_only), std::runtime_error);
+    }
+    // 4. Follower envelope rejects stage-owned continuation packet roles.
+    {
+        auto follower_conflict = makeAuthorityGraph(
+            IComputeStage::StageOwnedActivationPacketRole::Dispatch,
+            IComputeStage::StageOwnedActivationPacketRole::Return,
+            GraphNativeCaptureEnvelope::HeterogeneousTicketFollowerTransaction);
+        EXPECT_THROW((void)makeMoEOverlayRetainedParentPlan(follower_conflict), std::runtime_error);
+    }
+}
+
 /**
  * @brief Prove the typed ticket envelope admits only its exact segmented plan.
  *
@@ -8009,6 +8340,137 @@ TEST(Test__GraphSegmentCache, VariantSignatureChangeRecapturesBeforeReplay)
     EXPECT_NE(cache.capture_variant_signature, first_signature);
     EXPECT_EQ(worker_resolver_calls, 0)
         << "Variant recapture already owns an explicit worker and must not resolve a second physical context.";
+}
+
+TEST(Test__GraphSegmentCache,
+     MaterializeWithoutLaunchSealsPostPreparationVariantSignature)
+{
+    class PrepSealedVariantStage final : public IComputeStage
+    {
+    public:
+        PrepSealedVariantStage(DeviceId device, uint64_t *prepared_variant)
+            : IComputeStage(device), prepared_variant_(prepared_variant)
+        {
+        }
+
+        bool execute(IDeviceContext *) override { return true; }
+        ComputeStageType type() const override { return ComputeStageType::GDN_PROJECTION; }
+        std::string name() const override { return "prep_sealed_variant_stage"; }
+        bool supportsBackend(ComputeBackendType) const override { return true; }
+        CoherencePolicy coherencePolicy() const override { return CoherencePolicy::NONE; }
+        bool isGraphCapturable() const override { return prepared_; }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+            return GraphLaunchPreparationPolicy::CaptureOnly;
+        }
+        bool prepareGraphLaunch(IDeviceContext *, void *stream) override
+        {
+            prepared_ = true;
+            setGPUStream(stream);
+            return true;
+        }
+        uint64_t graphCaptureVariantSignature() const override
+        {
+            return prepared_ ? *prepared_variant_ : 0x11u;
+        }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+
+    private:
+        bool prepared_ = false;
+        uint64_t *prepared_variant_ = nullptr;
+    };
+
+    uint64_t prepared_variant = 0x22u;
+    ComputeGraph graph;
+    graph.addNode(
+        "retained_gdn",
+        std::make_unique<PrepSealedVariantStage>(DeviceId::rocm(0), &prepared_variant),
+        DeviceId::rocm(0));
+
+    FakeReplayGPUContext gpu_ctx;
+    DeviceGraphExecutor executor;
+    BufferArena arena;
+    executor.setArena(&arena);
+    executor.setWorkerGPUContextResolver(
+        [&](DeviceId device) -> IWorkerGPUContext *
+        {
+            return device.is_gpu() ? &gpu_ctx : nullptr;
+        });
+    DeviceGraphExecutor::GraphSegmentCache cache;
+    llaminar2::testing::MockDeviceContext ctx(DeviceId::rocm(0), ComputeBackendType::GPU_ROCM);
+
+    ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+        graph,
+        &ctx,
+        cache,
+        gpu_ctx.defaultStream(),
+        &gpu_ctx,
+        /*collective_nodes=*/nullptr,
+        /*collectives_graph_capturable=*/false,
+        /*force_recapture=*/false,
+        /*defer_final_sync=*/true,
+        /*capture_boundary=*/{},
+        DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+        /*launch_dependency=*/{},
+        std::span<const BufferId>{},
+        /*retained_parent_composer=*/{},
+        DeviceGraphExecutor::GraphInitialSubmissionPolicy::MaterializeWithoutLaunch));
+    ASSERT_TRUE(cache.initialized);
+    ASSERT_FALSE(cache.needs_capture);
+    ASSERT_EQ(cache.segments.size(), 1u);
+    const IGPUGraphCapture *const original_capture = cache.segments.front().capture.get();
+    const uint64_t original_capture_count = cache.successful_capture_count;
+    const uint64_t sealed_signature = cache.capture_variant_signature;
+    EXPECT_EQ(sealed_signature, DeviceGraphCaptureController::computeCaptureVariantSignature(graph));
+
+    // Transaction 0 and steady replay must reuse the materialized executable
+    // without triggering a spurious variant recapture that bumps capture_generation.
+    for (int step = 0; step < 2; ++step)
+    {
+        graph.reset();
+        ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+            graph,
+            &ctx,
+            cache,
+            gpu_ctx.defaultStream(),
+            &gpu_ctx,
+            /*collective_nodes=*/nullptr,
+            /*collectives_graph_capturable=*/false,
+            /*force_recapture=*/false,
+            /*defer_final_sync=*/true,
+            /*capture_boundary=*/{},
+            DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+            /*launch_dependency=*/{},
+            std::span<const BufferId>{},
+            /*retained_parent_composer=*/{},
+            DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch));
+        EXPECT_EQ(cache.variant_recapture_count, 0u);
+        EXPECT_EQ(cache.successful_capture_count, original_capture_count);
+        EXPECT_EQ(cache.segments.front().capture.get(), original_capture);
+    }
+
+    // Genuine post-capture drift must still invalidate and recapture cleanly.
+    prepared_variant = 0x33u;
+    graph.reset();
+    ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+        graph,
+        &ctx,
+        cache,
+        gpu_ctx.defaultStream(),
+        &gpu_ctx,
+        /*collective_nodes=*/nullptr,
+        /*collectives_graph_capturable=*/false,
+        /*force_recapture=*/false,
+        /*defer_final_sync=*/true,
+        /*capture_boundary=*/{},
+        DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+        /*launch_dependency=*/{},
+        std::span<const BufferId>{},
+        /*retained_parent_composer=*/{},
+        DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch));
+    EXPECT_EQ(cache.variant_recapture_count, 1u);
+    EXPECT_NE(cache.capture_variant_signature, sealed_signature);
 }
 
 TEST(Test__GraphSegmentCache, ROCmRecaptureSkipsInPlaceGraphUpdate)

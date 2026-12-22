@@ -13,26 +13,10 @@
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../../interfaces/IModelContext.h"
 #include <stdexcept>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2
 {
-int GraphConfig::residualWidth() const
-{
-    if (!flash_next)
-        return d_model;
-    if (d_model != static_cast<int>(flash_next->activations().compute))
-        throw std::invalid_argument("Flash Next graph compute width disagrees with its immutable metadata");
-    return static_cast<int>(flash_next->activations().trunk);
-}
-
-int GraphConfig::terminalHeadWidth() const
-{
-    if (!flash_next)
-        return d_model;
-    (void)residualWidth(); // One authentication for all role-specific geometry.
-    return static_cast<int>(flash_next->activations().terminal_head);
-}
-
 bool Qwen4ExpGraphConfigBuilder::populateFromModelContext(IModelContext &ctx, GraphConfig &config)
 {
     const auto loader = ctx.loader();

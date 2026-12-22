@@ -14,6 +14,7 @@
 #include <future>
 #include <thread>
 #include <tuple>
+#include <chrono>
 
 using namespace llaminar2;
 

@@ -105,6 +105,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets.
+            std::optional<DeviceRowRange> prefill_live_rows;
 
             /**
              * @brief Independent arithmetic for original prepared QKV only.
@@ -193,6 +195,13 @@ namespace llaminar2
         ITensorGemm *requireCorrectedQKVEngine() const;
 
         Params params_;
+        // Epoch-keyed cache of prepared engine pointers & operand precisions for
+        // graphCaptureVariantSignature(), avoiding 4x/layer shared_mutex acquisitions
+        // across all GPUs on every replay token while immediately re-resolving on
+        // any PreparedWeightStore mutationEpoch() change.
+        mutable std::uint64_t sig_cache_store_epoch_ = 0;
+        mutable std::array<ITensorGemm *, 4> sig_cache_engines_{};
+        mutable std::array<std::uint64_t, 4> sig_cache_precisions_{};
     };
 
 } // namespace llaminar2

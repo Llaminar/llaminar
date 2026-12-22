@@ -277,6 +277,66 @@ namespace llaminar2
         }
 
         /**
+         * @brief Return the canonical always-on Q8_1 Hadamard storage policy for this cache.
+         *
+         * All V and PostRotary K use FullHead (H_head for power-of-2 head_dim >= 32).
+         * PreRotary K uses SplitNoPE64 ([0..rotary_dim) unrotated, [rotary_dim..head_dim)
+         * rotated in H64 blocks) when NoPE >= 64, or None when NoPE < 64.
+         */
+        [[nodiscard]] virtual kv_hadamard::KVHadamardQ81Policy q81HadamardPolicy() const
+        {
+            const int heads = local_n_kv_heads();
+            const int head_dim = (heads > 0) ? (local_kv_dim() / heads) : 0;
+            return kv_hadamard::resolveKVHadamardPolicy(
+                k_precision() == ActivationPrecision::Q8_1,
+                v_precision() == ActivationPrecision::Q8_1,
+                q81_key_policy_.transformsOnRead(),
+                q81_key_policy_.partial_rotary_factor,
+                head_dim);
+        }
+
+        /**
+         * @brief Bind the immutable key-cache RoPE encoding used to resolve Q8_1 Hadamard K basis.
+         *
+         * Must be called during graph construction before tokens are appended. If tokens were
+         * already written to the cache (e.g., standalone preloaded converted-view fixtures),
+         * the stored basis remains immutable so dequantization never disagrees with written bytes.
+         */
+        virtual void configureQ81KeyCachePolicy(const attention::AttentionKeyCachePolicy &policy)
+        {
+            if (k_precision() != ActivationPrecision::Q8_1)
+                return;
+            const int heads = local_n_kv_heads();
+            const int head_dim = (heads > 0) ? (local_kv_dim() / heads) : 0;
+            const auto candidate = kv_hadamard::resolveKVHadamardPolicy(
+                true,
+                v_precision() == ActivationPrecision::Q8_1,
+                policy.transformsOnRead(),
+                policy.partial_rotary_factor,
+                head_dim);
+            const auto current = q81HadamardPolicy();
+            if (q81_key_policy_bound_)
+            {
+                if (current != candidate)
+                {
+                    throw std::logic_error(
+                        "IKVCache Q8_1 Hadamard key policy cannot change to a conflicting basis");
+                }
+                return;
+            }
+            if (q81_data_written_)
+                return;
+            q81_key_policy_ = policy;
+            q81_key_policy_bound_ = true;
+        }
+
+        /** @brief Record that Q8_1 bytes have been appended under the current Hadamard basis. */
+        void markQ81DataWritten() noexcept { q81_data_written_ = true; }
+
+        /** @brief Clear the written-data latch after a full cache reset when unbound. */
+        void clearQ81DataWritten() noexcept { q81_data_written_ = false; }
+
+        /**
          * @brief Descriptor for copying a logical KV block in oldest-to-newest order.
          *
          * The token range is logical within the sequence, not a physical ring row
@@ -657,10 +717,11 @@ namespace llaminar2
         }
 
         /**
-         * @brief Publish progress after a GPU recurrent layer without KV appends.
+         * @brief Publish progress after a GPU recurrent or model-state layer without KV appends.
          *
-         * Hybrid caches advance once, at their last recurrent layer, only when
-         * no attention layer already owns the sequence frontier. Other layers
+         * Hybrid caches advance once, at their last layer, only when no
+         * attention layer already owns the sequence frontier (all-GDN slices
+         * and DeepSeek-V4's model_state layers, whose terminal layer calls this). Other layers
          * are explicit no-ops. GPU implementations consume resident real row
          * counts; this interface never observes or mirrors device values.
          *
@@ -679,6 +740,29 @@ namespace llaminar2
             (void)request_count;
             (void)rows_device;
             (void)captured_rows;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Publish a restored prefix frontier for a cache of model-state layers only.
+         *
+         * Attention layers advance their frontier when their blocks import and
+         * GDN layers when their recurrent image imports. A cache whose every
+         * layer is model-owned has neither, so a prefix restore publishes the
+         * immutable archive frontier here after the model banks import. CPU
+         * frontiers are orchestrator positions; GPU frontiers are device rows
+         * written on @p stream without a host read.
+         *
+         * @param seq_idx Restored request slot.
+         * @param tokens Authenticated restored prefix length.
+         * @param stream Exact ordered restore stream (null on CPU).
+         * @return False when this cache owns attention or GDN payload, or rejects the frontier.
+         */
+        virtual bool importModelStateFrontier(int seq_idx, int tokens, void *stream)
+        {
+            (void)seq_idx;
+            (void)tokens;
             (void)stream;
             return false;
         }
@@ -798,6 +882,28 @@ namespace llaminar2
          * into CUDA/HIP cache internals.
          */
         virtual const int *deviceRingHeadPtr(int layer, int seq_idx = 0) const
+        {
+            (void)layer;
+            (void)seq_idx;
+            return nullptr;
+        }
+
+        /**
+         * @brief Mutable device pointer to the canonical live cached-token count
+         *        for fused megakernels that perform KV append and metadata advance.
+         */
+        virtual int *mutableDeviceCachedTokenCountPtr(int layer, int seq_idx = 0)
+        {
+            (void)layer;
+            (void)seq_idx;
+            return nullptr;
+        }
+
+        /**
+         * @brief Mutable device pointer to the canonical live ring head
+         *        for fused megakernels that perform KV append and metadata advance.
+         */
+        virtual int *mutableDeviceRingHeadPtr(int layer, int seq_idx = 0)
         {
             (void)layer;
             (void)seq_idx;
@@ -1557,6 +1663,9 @@ namespace llaminar2
     private:
         StateOwnership state_ownership_{};
         bool state_ownership_bound_ = false;
+        attention::AttentionKeyCachePolicy q81_key_policy_{};
+        bool q81_key_policy_bound_ = false;
+        bool q81_data_written_ = false;
         std::shared_ptr<void> physical_memory_lease_;
         std::unique_ptr<ICacheAuxiliaryState> auxiliary_state_;
     };

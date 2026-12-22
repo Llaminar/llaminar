@@ -42,6 +42,8 @@ namespace llaminar2::cpu::native_quantised
         IQ1_S = 16,
         IQ1_M = 17,
         IQ4_XS = 18,
+        MXFP4 = 25,
+        Q2_0 = 26,
     };
 
     /**
@@ -293,6 +295,32 @@ namespace llaminar2::cpu::native_quantised
         static constexpr int8_t nibble_bias = 0;
     };
 
+    template <>
+    struct CPUNativeQuantisedTraits<NativeFormat::MXFP4>
+    {
+        static constexpr uint8_t codebook_id = 25;
+        static constexpr int payload_bytes = 16;
+        static constexpr int block_elements = 32;
+        static constexpr AccumPattern pattern = AccumPattern::S;
+        static constexpr bool is_superblock = false;
+        static constexpr bool has_lut = true;
+        static constexpr float max_abs_factor = 12.0f;
+        static constexpr int8_t nibble_bias = 0;
+    };
+
+    template <>
+    struct CPUNativeQuantisedTraits<NativeFormat::Q2_0>
+    {
+        static constexpr uint8_t codebook_id = 26;
+        static constexpr int payload_bytes = 8;
+        static constexpr int block_elements = 32;
+        static constexpr AccumPattern pattern = AccumPattern::S;
+        static constexpr bool is_superblock = false;
+        static constexpr bool has_lut = false;
+        static constexpr float max_abs_factor = 2.0f;
+        static constexpr int8_t nibble_bias = 0;
+    };
+
     /**
      * @brief Runtime format info for dispatch.
      *
@@ -350,6 +378,10 @@ namespace llaminar2::cpu::native_quantised
             return {20, 32, false, false, false}; // Q8_1
         case 21:
             return {21, 32, false, true, false}; // Q8_K source normalized to INT8 blocks
+        case 25:
+            return {25, 16, false, false, true}; // MXFP4
+        case 26:
+            return {26, 8, false, false, false}; // Q2_0 (8-byte packed 2-bit)
         default:
             return {codebook_id, 0, false, false, false};
         }

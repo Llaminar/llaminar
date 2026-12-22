@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include "kernels/common/ExpertSwiGLUActivationPolicy.h"
+
 #include "../execution/config/RoutedExpertPolicy.h"
 #include "../execution/moe/MoEOverlayActivationPacketABI.h"
 #include "../execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
@@ -40,10 +42,12 @@
 #include <cstdint>
 #include <stdexcept>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace llaminar2
 {
+    struct MoEOverlayHostedDispatchPackLaunch;
     class MoEIntermediateShardDescriptorDeclaration;
     class OriginalM1HiddenQ8Binding;
     class OriginalM1HiddenQ8ReadView;
@@ -311,6 +315,48 @@ namespace llaminar2
     };
 
     /**
+     * @brief Router scoring function and expert-selection policy.
+     *
+     * Softmax is the ordinary Qwen router (softmax probabilities, top-k by
+     * logit, optional renormalization). SqrtSoftplus is DeepSeek-V4: scores
+     * s = sqrt(softplus(logit)); experts are selected by the top-k of
+     * s + selection_bias (ascending expert id on ties), or by hash_table[token]
+     * for hash-routed layers; weights are the unbiased s of the selected
+     * experts, normalized to sum 1 and multiplied by route_scale.
+     *
+     * Pointers are stable graph-construction addresses in the routing
+     * device's address space (host for CPU, device for GPU); the policy is
+     * fixed for the lifetime of the routed pipeline kernel that stores it.
+     */
+    struct MoERouterScoringPolicy
+    {
+        enum class Function : uint8_t { Softmax, SqrtSoftplus };
+        Function function = Function::Softmax;
+        const float *selection_bias = nullptr;   ///< [num_experts] FP32 (SqrtSoftplus score routing).
+        float route_scale = 1.0f;                ///< Multiplier after normalization.
+        const int32_t *hash_table = nullptr;     ///< [vocab, top_k] INT32 (hash routing) or null.
+        int hash_vocab = 0;                      ///< Rows of @c hash_table.
+        const int32_t *token_ids = nullptr;      ///< [rows] routed token ids (hash routing, image sentinels).
+        /**
+         * DeepSeek-V4 vision: rows whose token is one of the @c image_sentinel_count
+         * ids starting at @c image_sentinel_base select by s + @c image_bias on every
+         * layer (hash layers included); weights stay the unbiased s. Null disables.
+         */
+        const float *image_bias = nullptr;       ///< [num_experts] exp_probs_b_vl.
+        int32_t image_sentinel_base = 0;
+        int32_t image_sentinel_count = 0;
+
+        /** @return Whether @p token routes with the image bias. */
+        [[nodiscard]] bool isImageToken(int32_t token) const noexcept
+        {
+            return image_bias && token >= image_sentinel_base && token < image_sentinel_base + image_sentinel_count;
+        }
+
+        /** @return Whether this is the ordinary softmax router. */
+        [[nodiscard]] bool isSoftmax() const noexcept { return function == Function::Softmax; }
+    };
+
+    /**
      * @brief Device-agnostic MoE kernel interface
      *
      * Encapsulates all non-GEMM MoE operations. GEMM (gate/up/down projections)
@@ -325,6 +371,45 @@ namespace llaminar2
     class IMoEKernel : public ITensorKernel
     {
     public:
+        /**
+         * @brief Install this routed pipeline's router scoring policy before any launch.
+         * @throws std::invalid_argument when the backend does not implement @p policy.
+         */
+        virtual void setRouterScoringPolicy(const MoERouterScoringPolicy &policy)
+        {
+            if (!policy.isSoftmax())
+                throw std::invalid_argument("MoE router scoring policy is not implemented by this backend");
+        }
+        /** @brief Routed-expert and shared-expert SwiGLU clamp (0 = unclamped). */
+        virtual void setExpertSwiGLUActivationPolicy(ExpertSwiGLUActivationPolicy policy)
+        {
+            if (policy.clampsOperands())
+                throw std::invalid_argument("MoE SwiGLU clamp is not implemented by this backend");
+        }
+
+        /**
+         * @brief Clamp materialized FP32 gate/up projections in place (DeepSeek-V4).
+         *
+         * Used where a backend-independent fused SwiGLU/down GEMM consumes
+         * already materialized gate/up rows: clamping the operands first
+         * (`gate = min(gate, limit)`, `up = clamp(up, -limit, limit)`) yields
+         * exactly the clamped SwiGLU without changing the GEMM's arithmetic.
+         * The launch is ordered on this kernel's bound stream.
+         *
+         * @param gate Contiguous FP32 gate rows on this kernel's device.
+         * @param up Contiguous FP32 up rows on this kernel's device.
+         * @param count Elements to clamp from the start of both tensors.
+         * @param limit Positive clamp; <= 0 is a no-op that launches nothing.
+         * @return false on invalid bindings or launch failure.
+         */
+        virtual bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit)
+        {
+            (void)gate; (void)up; (void)count;
+            if (limit > 0.0f)
+                throw std::invalid_argument("MoE SwiGLU operand clamp is not implemented by this backend");
+            return true;
+        }
+
         ~IMoEKernel() override = default;
 
         // =================================================================
@@ -1530,7 +1615,9 @@ namespace llaminar2
          * sequence. When @p canonical_route_contributions is supplied, it is
          * the sole publication target; @p output belongs to the later
          * canonical reducer and may be absent. A declared dual-publication
-         * policy requires both destinations. The
+         * policy requires both destinations. When an intermediate-shard
+         * cohort owns the router multiply, each participant publishes raw
+         * expert rows and the cohort applies the original factors once. The
          * default returns false so existing backends keep the established
          * gate/up plus down path.
          */
@@ -1545,7 +1632,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr)
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection)
         {
             (void)runtime_layer;
             (void)input;
@@ -1557,6 +1645,7 @@ namespace llaminar2
             (void)intermediate;
             (void)descriptor_source;
             (void)canonical_route_contributions;
+            (void)weighting;
             return false;
         }
 
@@ -1726,6 +1815,20 @@ namespace llaminar2
         {
             (void)launch;
             (void)packet;
+            return false;
+        }
+
+        /**
+         * @brief Enqueue live original hosted dispatch payload on its retained producer stream.
+         * @param launch Exact stream of the existing ticket owner.
+         * @param ticket Immutable mapped ticket geometry and source placement.
+         * @return Whether the selected backend accepted this exact captured policy.
+         */
+        virtual bool packMoEOverlayHostedDispatchTicket(const MoEKernelLaunchContext &launch,
+            const MoEOverlayHostedDispatchPackLaunch &ticket)
+        {
+            (void)launch;
+            (void)ticket;
             return false;
         }
 
@@ -1916,6 +2019,23 @@ namespace llaminar2
          * heterogeneous return stages later in the captured graph.
          */
         virtual bool foldNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption)
+        {
+            (void)launch;
+            (void)consumption;
+            return false;
+        }
+
+        /**
+         * @brief Acquire, validate, directly fold, and acknowledge single-row
+         *        node-local canonical peer routes in one graph node.
+         *
+         * Preserves exact protocol validation, deterministic route order, and
+         * system-release acknowledgement while avoiding intermediate staging
+         * VRAM traffic and multi-kernel PCIe control round trips.
+         */
+        virtual bool consumeSingleRowNodeLocalCanonicalRoutes(
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption)
         {
@@ -2732,8 +2852,9 @@ namespace llaminar2
          * ticket. Source-side pack errors and destination-side unpack errors
          * are published as one transfer-wave status so the graph controller can
          * fail the wave before apply observes incomplete payloads. Sampling
-         * `controller_state->active_wave` here is forbidden because planning may
-         * already have advanced that cursor for the next overlapped transaction.
+         * the live controller cursor here is forbidden because planning may
+         * already have advanced it for the next overlapped transaction.
+         * @param arrival_scratch Participant-local retired claim scratch, exclusive through unpack completion.
          */
         virtual bool unpackDeviceRebalanceCollectivePayloads(
             const MoEKernelLaunchContext &launch,
@@ -2748,7 +2869,7 @@ namespace llaminar2
             uint32_t local_transfer_slot_count,
             const DeviceMoERebalanceConfig &config,
             DeviceMoERebalanceApplyStatus *status,
-            DeviceMoERebalanceGraphControllerState *controller_state = nullptr,
+            DeviceMoERebalanceArrivalScratch *arrival_scratch,
             uint32_t command_buffer_count = 1)
         {
             (void)launch;
@@ -2763,7 +2884,7 @@ namespace llaminar2
             (void)local_transfer_slot_count;
             (void)config;
             (void)status;
-            (void)controller_state;
+            (void)arrival_scratch;
             (void)command_buffer_count;
             return false;
         }
@@ -3135,6 +3256,53 @@ namespace llaminar2
         {
             (void)launch;
             (void)runtime_layer;
+            (void)accepted_state_counts_device;
+            (void)publication_ok_flags_device;
+            (void)request_count;
+            (void)rows_per_request;
+            (void)total_rows;
+            (void)num_experts;
+            (void)top_k;
+            return false;
+        }
+
+        /**
+         * @brief Commit accepted grouped-verifier rows across a contiguous layer range in one launch.
+         *
+         * All @p layer_count entries starting at @p runtime_layers with byte stride
+         * @p layer_stride_bytes execute concurrently in a single 2D launch so
+         * accepted-state publication avoids per-layer launch serialization.
+         *
+         * @param launch Explicit producer stream and persistent workspace.
+         * @param runtime_layers First contiguous device-resident per-layer runtime.
+         * @param layer_count Number of contiguous layers to commit (>= 1).
+         * @param layer_stride_bytes Byte stride between consecutive layer runtimes.
+         * @param accepted_state_counts_device Per-request committed row counts.
+         * @param publication_ok_flags_device Per-request metadata validity flags.
+         * @param request_count Number of active request rows.
+         * @param rows_per_request Physical padded verifier rows per request.
+         * @param total_rows Total physical rows represented by routing scratch.
+         * @param num_experts Number of routed experts per layer.
+         * @param top_k Number of route slots per physical row.
+         * @return true when the batched commit kernel was enqueued successfully.
+         */
+        virtual bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k)
+        {
+            (void)launch;
+            (void)runtime_layers;
+            (void)layer_count;
+            (void)layer_stride_bytes;
             (void)accepted_state_counts_device;
             (void)publication_ok_flags_device;
             (void)request_count;

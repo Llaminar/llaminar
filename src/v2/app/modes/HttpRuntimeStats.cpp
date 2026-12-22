@@ -9,6 +9,7 @@
 #include "app/modes/HttpRuntimeStats.h"
 #include <algorithm>
 #include <stdexcept>
+#include <chrono>
 
 namespace llaminar2
 {

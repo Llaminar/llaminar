@@ -1,0 +1,310 @@
+# RC tag release certification and automatic full-release promotion.
+# Tagging a protected master commit as an RC (YYYY-MM-DD.N-rc.M or vX.Y.Z-rc.M)
+# runs KLD accuracy, production benchmarks, and 10-phase OpenCode stress on
+# QFN across NUMA 1 ROCm (4xMI50 UD-Q4_K_XL -> 8xMI50 PP 4+4 Q8_0 256K FP16 KV)
+# in parallel with NUMA 0 CUDA (2xRTX 3090 UD-IQ1_M) on the self-hosted Xeon
+# runner using the exact already-published GHCR AVX512 runtime image. Once all
+# three lanes pass, this workflow tags all 3 already-published and vetted GHCR
+# images (AVX512, AVX2, ARM64), creates and publishes the full release tag +
+# GitHub release with all reports attached, and untags the RC.
+name: Release certification (RC tag — parallel QFN Xeon lane)
+run-name: 'rc release certification — ${{ github.event_name == ''push'' && github.ref_name || inputs.rc_tag }}'
+
+on:
+  push:
+    tags:
+      - 'v*-rc.*'
+      - '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].*-rc.*'
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: RC tag on a protected master commit (e.g. 2026-12-15.1-rc.1 or v2.0.0-rc.1)
+        required: true
+        type: string
+      revision:
+        description: Optional 40-hex protected master commit SHA (blank resolves from rc_tag)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  actions: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: llaminar-rc-release-${{ github.event_name == 'push' && github.ref_name || inputs.rc_tag }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Admit RC master commit and wait for published images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      rc_tag: ${{ steps.admit.outputs.rc_tag }}
+      release_tag: ${{ steps.admit.outputs.release_tag }}
+      source_revision: ${{ steps.admit.outputs.source_revision }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - name: Admit RC tag on protected master history
+        id: admit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
+          INPUT_REVISION: ${{ inputs.revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/master:refs/remotes/origin/master
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            rc_tag="$REF_NAME"
+            target_sha="$EVENT_SHA"
+          else
+            rc_tag="$INPUT_RC_TAG"
+            if [[ -n "$INPUT_REVISION" ]]; then
+              target_sha="$INPUT_REVISION"
+            else
+              target_sha="$(git rev-parse "refs/tags/${rc_tag}^{commit}")"
+            fi
+          fi
+          release_tag="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import rc_release_contract as c; print(c.parse_rc_tag(sys.argv[1]))' "$rc_tag")"
+          python3 scripts/ci/release_source.py \
+            --repository "$REPOSITORY" \
+            --revision "$target_sha" \
+            --master-ref origin/master \
+            --output "$RUNNER_TEMP/release-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source.json" \
+            --github-output "$GITHUB_OUTPUT"
+          printf 'rc_tag=%s\nrelease_tag=%s\n' "$rc_tag" "$release_tag" >> "$GITHUB_OUTPUT"
+      - name: Wait for exact master CI image publication (AVX512, AVX2, ARM64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ steps.admit.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/wait_for_master_image_gate.py \
+            --repository "$REPOSITORY" \
+            --revision "$SOURCE_SHA" \
+            --allow-ancestor
+
+  certify:
+    name: Parallel QFN Xeon certification (4xMI50 + 8xMI50 PP 4+4 || 2xRTX 3090)
+    needs: [source]
+    runs-on:
+      - llaminar-xeon
+    timeout-minutes: 720
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          name: llaminar-ci
+          driver-opts: network=host
+          cleanup: false
+          keep-state: true
+          cache-binary: false
+      - name: Run Xeon QFN KLD, benchmark, and 10-phase OpenCode certification
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.source.outputs.source_revision }}
+          RC_TAG: ${{ needs.source.outputs.rc_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/master:refs/remotes/origin/master
+          exec python3 scripts/ci/run_rc_qfn_certification.py certify \
+            --repository "$REPOSITORY" \
+            --revision "$SOURCE_SHA" \
+            --rc-tag "$RC_TAG" \
+            --master-ref origin/master \
+            --output "$RUNNER_TEMP/llaminar-rc-cert-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Retain compact RC certification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-certification-${{ needs.source.outputs.source_revision }}
+          path: |
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/rc-certificate.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/release-source.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/images.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/benchmarks.svg
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/kld-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/kld-*.csv
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/benchmark-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/opencode-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/kld-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/kld-*.csv
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/benchmark-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/opencode-*.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/rc-failures.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*.log
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/*.log
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/*/*.log
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+  promote:
+    name: Tag vetted GHCR images, publish full release, and untag RC
+    needs: [source, certify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          version: v0.38.1
+          cache-binary: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc-certification-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/rc-proof
+      - name: Revalidate proof, promote AVX512/AVX2/ARM64 GHCR tags, publish release, and untag RC
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.source.outputs.source_revision }}
+          RC_TAG: ${{ needs.source.outputs.rc_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/master:refs/remotes/origin/master
+          python3 scripts/ci/promote_rc_release.py \
+            --repository "$REPOSITORY" \
+            --rc-tag "$RC_TAG" \
+            --revision "$SOURCE_SHA" \
+            --proof-dir "$RUNNER_TEMP/rc-proof" \
+            --output "$RUNNER_TEMP/llaminar-rc-promotion-$GITHUB_RUN_ID" \
+            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Retain promotion receipt and release notes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-promotion-${{ needs.source.outputs.source_revision }}
+          path: |
+            ${{ runner.temp }}/llaminar-rc-promotion-${{ github.run_id }}/rc-promotion.json
+            ${{ runner.temp }}/llaminar-rc-promotion-${{ github.run_id }}/release-notes.md
+          if-no-files-found: warn
+          retention-days: 90
+
+  documentation:
+    name: Publish release documentation and certificates
+    needs: [promote]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+
+  readme:
+    name: Update README with latest release and Docker images
+    needs: [source, promote]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc-certification-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/rc-proof
+      - name: Fast-forward master README.md with the published release and Docker images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEVELOP_DEPLOY_KEY }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.source.outputs.source_revision }}
+          RC_TAG: ${{ needs.source.outputs.rc_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_DEPLOY_KEY" || {
+            echo '::error::release evidence deploy key is not configured'
+            exit 1
+          }
+          git fetch origin +refs/heads/master:refs/remotes/origin/master
+          release_key_dir="$(mktemp -d "$RUNNER_TEMP/llaminar-release-key.XXXXXX")"
+          cleanup_release_key() {
+            if test -f "$release_key_dir/key"; then
+              shred -u -- "$release_key_dir/key"
+            fi
+            if test -f "$release_key_dir/known_hosts"; then
+              shred -u -- "$release_key_dir/known_hosts"
+            fi
+            rmdir -- "$release_key_dir"
+          }
+          trap cleanup_release_key EXIT
+          printf '%s\n' "$RELEASE_DEPLOY_KEY" > "$release_key_dir/key"
+          chmod 600 "$release_key_dir/key"
+          gh api meta --jq '.ssh_keys[]' | awk '{print "github.com " $0}' \
+            > "$release_key_dir/known_hosts"
+          test -s "$release_key_dir/known_hosts" || {
+            echo '::error::GitHub SSH host keys are unavailable'
+            exit 1
+          }
+          export GIT_SSH_COMMAND="ssh -i $release_key_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$release_key_dir/known_hosts -o StrictHostKeyChecking=yes"
+          python3 scripts/ci/publish_release_readme.py \
+            --repository "$REPOSITORY" \
+            --rc-tag "$RC_TAG" \
+            --revision "$SOURCE_SHA" \
+            --proof-dir "$RUNNER_TEMP/rc-proof" \
+            --push-url "git@github.com:${REPOSITORY}.git" \
+            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/llaminar-rc-readme-$GITHUB_RUN_ID"
+      - name: Retain README publication receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-readme-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/llaminar-rc-readme-${{ github.run_id }}/readme-publication.json
+          if-no-files-found: warn
+          retention-days: 90

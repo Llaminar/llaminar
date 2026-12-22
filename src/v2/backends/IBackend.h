@@ -39,6 +39,7 @@ namespace llaminar2
     struct CapturedTransferChannelDeviceBinding;
     struct PipelineActivationFanoutValidation;
     struct CapturedTransferChannelBatch;
+    struct CapturedTransferPackedMessage;
     struct MappedTransferProgressClaim;
     struct MappedTransferProgressCommand;
     struct MappedTransferProgressCompletion;
@@ -588,6 +589,25 @@ namespace llaminar2
          * **Thread Safety**: Caller must ensure device is set before calling
          */
         virtual void *allocate(size_t bytes, int device_id) = 0;
+
+        /**
+         * @brief Allocate device memory coherent with direct GPU-to-GPU peer writes.
+         *
+         * On CUDA, standard device allocations are already L2-coherent with peer
+         * BAR1 writes observed through cache-volatile loads (__ldcv), so CUDA
+         * inherits @ref allocate. On ROCm, PCIe peer BAR writes bypass the
+         * receiver's L2 cache, so ROCmBackend overrides this to allocate uncached
+         * device memory (`hipDeviceMallocUncached`) under the same canonical
+         * pointer registry and capture-lease contract as @ref allocate.
+         *
+         * @param bytes Number of bytes to allocate
+         * @param device_id GPU device ID (0-based)
+         * @return Pointer to allocated memory (nullptr on failure); release with @ref free.
+         */
+        virtual void *allocatePeerCoherent(size_t bytes, int device_id)
+        {
+            return allocate(bytes, device_id);
+        }
 
         /**
          * @brief Free device memory
@@ -1196,6 +1216,103 @@ namespace llaminar2
          * transfer, host observation, event operation, or synchronization is
          * permitted. All pointers are device-resident and @p stream is mandatory.
          */
+        /**
+         * @brief Enqueue shard-local deterministic argmax packing `(value, __int_as_float(global_id))` pairs.
+         *
+         * Reduces only `[vocab_offset, vocab_offset + local_cols)` per row (with optional speculative
+         * branch history penalties) into `2` FP32 words per active row so the subsequent collective
+         * transports `8 * live_rows` bytes instead of the full vocabulary shard.
+         */
+        virtual bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
+            const void *local_logits_device,
+            int rows,
+            int local_cols,
+            int vocab_offset,
+            const void *verifier_input_tokens_device,
+            const void *generated_token_counts_device,
+            const void *penalty_policy_device,
+            const void *active_rows_device,
+            void *out_pairs_device,
+            void *partial_vals,
+            void *partial_idxs,
+            int partial_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)local_logits_device; (void)rows; (void)local_cols; (void)vocab_offset;
+            (void)verifier_input_tokens_device; (void)generated_token_counts_device;
+            (void)penalty_policy_device; (void)active_rows_device; (void)out_pairs_device;
+            (void)partial_vals; (void)partial_idxs; (void)partial_capacity;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Pack this shard's runner-up logit (`pairs_output[2]`) from already-produced
+         *        partial `(val, idx)` buffers into the 16-byte `(top1_val, top1_idx, top2_val, 0)`
+         *        draft shard-argmax quad prior to cross-TP AllGather.
+         */
+        virtual bool enqueuePackShardTop2ConfidenceFromPartialsDevice(
+            void *pairs_output_device,
+            const void *partial_vals_device,
+            const void *partial_idxs_device,
+            int scan_count,
+            int vocab_offset,
+            bool indices_are_local,
+            int device_id,
+            void *stream)
+        {
+            (void)pairs_output_device; (void)partial_vals_device; (void)partial_idxs_device;
+            (void)scan_count; (void)vocab_offset; (void)indices_are_local;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Finalize `participants` gathered `(value, global_id[, second_val, pad])` slots into MTP chain draft slots.
+         */
+        virtual bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+            const void *gathered_pairs_device,
+            int participants,
+            void *out_value_device,
+            void *out_index_device,
+            void *chain_condition_token_device,
+            void *chain_position_id_device,
+            int chain_position_increment,
+            int device_id,
+            void *stream,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0,
+            int pair_stride = 2)
+        {
+            (void)gathered_pairs_device; (void)participants; (void)out_value_device;
+            (void)out_index_device; (void)chain_condition_token_device;
+            (void)chain_position_id_device; (void)chain_position_increment;
+            (void)device_id; (void)stream;
+            (void)generation_control_device; (void)draft_slot; (void)pair_stride;
+            return false;
+        }
+
+        /**
+         * @brief Finalize rank-major `[participants, rows, 2]` gathered shard-argmax pairs per active row.
+         */
+        virtual bool enqueueFinalizeShardArgmaxRowsDevice(
+            const void *gathered_pairs_device,
+            int rows,
+            int participants,
+            const void *active_rows_device,
+            void *out_values_device,
+            void *out_indices_device,
+            int device_id,
+            void *stream,
+            int output_stride = 1)
+        {
+            (void)gathered_pairs_device; (void)rows; (void)participants;
+            (void)active_rows_device; (void)out_values_device; (void)out_indices_device;
+            (void)device_id; (void)stream; (void)output_stride;
+            return false;
+        }
+
         virtual bool enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
             const void *data_device,
             int rows,
@@ -1210,7 +1327,9 @@ namespace llaminar2
             void *partial_vals,
             void *partial_idxs,
             int partial_capacity,
-            int output_stride = 1)
+            int output_stride = 1,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0)
         {
             (void)data_device;
             (void)rows;
@@ -1226,6 +1345,8 @@ namespace llaminar2
             (void)partial_idxs;
             (void)partial_capacity;
             (void)output_stride;
+            (void)generation_control_device;
+            (void)draft_slot;
             return false;
         }
 
@@ -1528,17 +1649,20 @@ namespace llaminar2
         /**
          * @brief GPU-side top-k selection over FP32 data
          *
-         * Finds the k largest elements (value and index) entirely on the GPU.
-         * Results are in descending order of value (highest first).
-         * Used for top-k/top-p sampling to avoid a full D2H transfer.
+         * Finds the min(k, n) largest elements (value and index) entirely on the
+         * GPU. Results are written in descending order of value (lower index wins
+         * ties) to out_values[0..min(k, n)-1] and out_indices[0..min(k, n)-1].
+         * When k > n, the remaining tail slots [n, k) are explicitly sentinel-filled
+         * with (-infinity, -1) so reused caller buffers can never leak stale entries.
+         * Used for bounded top-k/top-p sampling to avoid a full D2H transfer.
          *
          * @param data_device Device pointer to FP32 data
-         * @param n Number of elements
-         * @param k Number of top elements to select (1..256)
+         * @param n Number of elements (> 0)
+         * @param k Number of top elements to select (1..256; > 256 returns false)
          * @param device_id Device where data resides
-         * @param out_values Host buffer for k float values (descending order)
-         * @param out_indices Host buffer for k int indices
-         * @return true if executed on device, false if not supported
+         * @param out_values Host buffer for k float values (descending order, non-null)
+         * @param out_indices Host buffer for k int indices (non-null)
+         * @return true if executed on device, false if unsupported or invalid arguments
          */
         virtual bool topKF32(const void *data_device, int n, int k, int device_id,
                              float *out_values, int *out_indices, void *stream)
@@ -3242,6 +3366,33 @@ namespace llaminar2
         }
 
         /**
+         * @brief Initialize dispatch tickets with an optional device-resident
+         *        H-14 prompt-suffix active predicate (`next_suffix_active_device`).
+         */
+        virtual bool enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+            uint64_t session_epoch,
+            uint64_t workspace_generation,
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            return enqueueInitializeDeviceGenerationDispatchTicket(
+                session_epoch,
+                workspace_generation,
+                control_device,
+                control_stride,
+                request_count,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
+        /**
          * @brief Publish one immutable scheduling snapshot per request row.
          *
          * The graph-captured kernel reads only the authoritative generation
@@ -3250,6 +3401,78 @@ namespace llaminar2
          * by a HIP host scheduler.  No response token, compact verifier outcome,
          * cache position, or sampler state crosses this interface.
          */
+        /**
+         * @brief Return whether this backend supports direct GPU-to-mapped-host
+         *        publication of immutable 64B scheduling tickets with system fence.
+         */
+        [[nodiscard]] virtual bool supportsMappedHostDispatchTicketPublication() const noexcept
+        {
+            return false;
+        }
+
+        /**
+         * @brief Publish one immutable scheduling snapshot per request row and
+         *        mirror directly into host-mapped pinned memory when non-null.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)mapped_host_tickets_device;
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
+        /**
+         * @brief Publish immutable scheduling snapshots with an optional
+         *        device-resident H-14 prompt-suffix active predicate.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            if (mapped_host_tickets_device && supportsMappedHostDispatchTicketPublication())
+            {
+                return enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+                    control_device,
+                    control_stride,
+                    request_count,
+                    maintenance_due_device,
+                    dispatch_tickets_device,
+                    mapped_host_tickets_device,
+                    device_id,
+                    stream);
+            }
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
         virtual bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,
@@ -3264,6 +3487,64 @@ namespace llaminar2
             (void)request_count;
             (void)maintenance_due_device;
             (void)dispatch_tickets_device;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Post-admission device initialization for the H-14 prompt-suffix
+         *        automaton (`Fresh` and `ContinueResponse`).
+         */
+        virtual bool enqueueInitializePromptSuffixAfterAdmission(
+            void *sam_base_device,
+            const void *first_condition_token_device,
+            const void *generation_control_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            bool append_first_condition_token,
+            bool is_continue_response,
+            bool allow_initial_probe,
+            int initial_draft_depth,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)first_condition_token_device;
+            (void)generation_control_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
+            (void)append_first_condition_token;
+            (void)is_continue_response;
+            (void)allow_initial_probe;
+            (void)initial_draft_depth;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Graph-captured per-transaction commit, Track 77C/D profitability
+         *        gate update, and next-transaction prompt-suffix probe on device.
+         */
+        virtual bool enqueueCommitAndProbePromptSuffix(
+            void *sam_base_device,
+            const void *response_tokens_device,
+            int response_token_capacity,
+            const void *generation_control_device,
+            const void *outcome_meta_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)response_tokens_device;
+            (void)response_token_capacity;
+            (void)generation_control_device;
+            (void)outcome_meta_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
             (void)device_id;
             (void)stream;
             return false;
@@ -4304,6 +4585,44 @@ namespace llaminar2
             return false;
         }
 
+        /** @brief One bounded device-to-mapped-host segment inside a fused batch publication. */
+        struct MappedHostCopySegment
+        {
+            void *dst = nullptr;
+            const void *src = nullptr;
+            size_t bytes = 0u;
+        };
+
+        /**
+         * @brief Copy a small batch of bounded device regions to mapped host
+         *        aliases and publish one system-release timeline word in a
+         *        single kernel node.
+         *
+         * @param segments Exact bounded device->mapped-host segments (1..6).
+         * @param segment_count Number of active entries in @p segments.
+         * @param publication_signal Optional mapped-host 64-bit release word.
+         * @param publication_value Value release-stored after all copies join.
+         * @param device_id Exact source GPU ordinal.
+         * @param stream Exact non-null stream whose event owns publication.
+         * @return True only when the fused kernel launch was accepted.
+         */
+        virtual bool copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+            const MappedHostCopySegment *segments,
+            size_t segment_count,
+            uint64_t *publication_signal,
+            uint64_t publication_value,
+            int device_id,
+            void *stream)
+        {
+            (void)segments;
+            (void)segment_count;
+            (void)publication_signal;
+            (void)publication_value;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
         /**
          * @brief Resolve both mapped-copy kernels before concurrent execution.
          * @param device_id Exact GPU whose module generation must be prepared.
@@ -4383,6 +4702,20 @@ namespace llaminar2
             const CapturedTransferChannelBatch &batch, int device_id, void *stream)
         {
             (void)batch; (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Enqueue one single-CTA packed multi-field scatter/gather transfer on a channel.
+         * @param packet Validated single-channel binding + contiguous 4-byte-aligned field table.
+         * @param device_id Exact local GPU ordinal.
+         * @param stream Exact non-null execution/capture stream.
+         * @return True only when the native fused kernel launch succeeds.
+         */
+        virtual bool enqueueCapturedTransferChannelPacked(
+            const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+        {
+            (void)packet; (void)device_id; (void)stream;
             return false;
         }
 

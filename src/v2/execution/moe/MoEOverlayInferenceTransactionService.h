@@ -671,23 +671,26 @@ namespace llaminar2
             /** @brief Build the only valid ordinary successor (serial depth zero). */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition ordinaryDecode() noexcept
             {
-                return {Kind::OrdinaryDecode, 0};
+                return {Kind::OrdinaryDecode, 0, false};
             }
 
             /**
              * @brief Build a speculative successor with its controller-selected depth.
              * @param draft_depth Positive depth; the coordinator validates family capacity.
+             * @param skip_neural_draft True when prompt-suffix speculation bypasses all
+             *        neural MTPDraft sidecars and submits only MTPGroupedVerifier.
              */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition speculativeMTP(
-                int draft_depth) noexcept
+                int draft_depth,
+                bool skip_neural_draft = false) noexcept
             {
-                return {Kind::SpeculativeMTP, draft_depth};
+                return {Kind::SpeculativeMTP, draft_depth, skip_neural_draft};
             }
 
             /** @brief Build the command-terminal successor. */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition terminal() noexcept
             {
-                return {Kind::Terminal, -1};
+                return {Kind::Terminal, -1, false};
             }
 
             /** @return Semantic successor category without exposing mutable state. */
@@ -704,19 +707,31 @@ namespace llaminar2
                 return draft_depth_;
             }
 
+            /** @return True when prompt-suffix speculation skips neural MTPDraft graphs. */
+            [[nodiscard]] constexpr bool skipNeuralDraft() const noexcept
+            {
+                return skip_neural_draft_;
+            }
+
             /** @brief Compare two authenticated ticket decisions exactly. */
             [[nodiscard]] constexpr bool operator==(
                 const HostedGraphSequenceTransition &) const noexcept = default;
 
         private:
             /** @brief Construct only through the explicit semantic factories. */
-            constexpr HostedGraphSequenceTransition(Kind kind, int draft_depth) noexcept
-                : kind_(kind), draft_depth_(draft_depth)
+            constexpr HostedGraphSequenceTransition(
+                Kind kind,
+                int draft_depth,
+                bool skip_neural_draft) noexcept
+                : kind_(kind),
+                  draft_depth_(draft_depth),
+                  skip_neural_draft_(skip_neural_draft)
             {
             }
 
             Kind kind_; ///< Immutable policy selected by the device ticket.
             int draft_depth_; ///< Depth meaningful only for ordinary/MTP successors.
+            bool skip_neural_draft_; ///< True when suffix match bypasses MTPDraft graphs.
         };
 
         /** @brief Setup-owned publishers and fixed command capacities. */
@@ -1070,6 +1085,27 @@ namespace llaminar2
             return config_.graph_plan;
         }
 
+        /**
+         * @brief Bind whether speculative MTP draft sidecars require remote follower tickets.
+         *
+         * Setup-only contract called by symmetric continuation participants
+         * before any outer command starts. When every routed MTP predictor
+         * layer has frozen zero quota on all external tiers (100% resident in
+         * the continuation tier), draft sidecars execute purely locally and
+         * speculative sequences contain only the grouped verifier follower
+         * transaction. Symmetric participants must declare identical intent.
+         *
+         * @param required True when MTPDraft graphs publish remote follower tickets.
+         * @param error Optional stable rejection diagnostic.
+         * @return True when bound cleanly or matched an identical prior binding.
+         */
+        bool bindMTPDraftRemoteParticipation(
+            bool required,
+            std::string *error = nullptr);
+
+        /** @return Whether speculative sequences expect remote MTPDraft tickets. */
+        [[nodiscard]] bool mtpDraftRequiresRemoteFollower() const noexcept;
+
     private:
         /** @brief Preallocated poll-only fence aggregating participant events. */
         class CompletionFenceSet;
@@ -1099,6 +1135,7 @@ namespace llaminar2
             ExecutionSequenceState state = ExecutionSequenceState::Idle;
             int draft_depth = -1;
             int next_graph_ordinal = 0;
+            bool mtp_draft_remote = true;
             std::uint64_t placement_epoch = 0;
             std::uint64_t sequence_id = 0;
             /** Host RCU lifetime matching @ref placement_epoch. */
@@ -1120,7 +1157,9 @@ namespace llaminar2
             /** @return Exact number of graph groups required by this shape. */
             [[nodiscard]] int expectedGraphCount() const noexcept
             {
-                return draft_depth == 0 ? 1 : draft_depth + 1;
+                if (draft_depth == 0)
+                    return 1;
+                return mtp_draft_remote ? draft_depth + 1 : 1;
             }
 
             /** @brief Reset to the only reusable state. */
@@ -1129,6 +1168,7 @@ namespace llaminar2
                 state = ExecutionSequenceState::Idle;
                 draft_depth = -1;
                 next_graph_ordinal = 0;
+                mtp_draft_remote = true;
                 placement_epoch = 0;
                 sequence_id = 0;
                 placement_epoch_lease.reset();
@@ -1213,7 +1253,10 @@ namespace llaminar2
          */
         bool closeCompletedPrefillScheduleLocked(std::string *error);
         /** @brief Open one graph sequence while mutex_ is already held. */
-        bool beginGraphSequenceLocked(int draft_depth, std::string *error);
+        bool beginGraphSequenceLocked(
+            int draft_depth,
+            std::string *error,
+            bool skip_neural_draft = false);
         /** @brief Publish the probe terminal once every local boundary exists. */
         bool tryPublishPrefillInterferenceCompletionLocked(
             GraphGroupSlot &transaction,
@@ -1266,6 +1309,7 @@ namespace llaminar2
         MoEOverlayInterferenceProbeTicket declared_prefill_probe_ticket_{};
         bool declared_prefill_probe_released_ = false;
         bool declared_prefill_terminal_published_ = false;
+        std::optional<bool> bound_mtp_draft_remote_participation_;
         std::string failure_;
         /**
          * Original host parent; survives command/request reset. Declared after

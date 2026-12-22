@@ -65,6 +65,7 @@ inline size_t rawBlockSizeBytes(RepackFormat format)
     case RepackFormat::Q8_0:    return 34;  // Q8_0Block
     case RepackFormat::Q8_1:    return 36;  // Q8_1Block
     case RepackFormat::Q8_K:    return sizeof(Q8_KBlock); // Original FP32-scale source
+    case RepackFormat::Q2_0:    return sizeof(Q2_0Block); // Q2_0Block (64 elements, 18 bytes)
     default:                    return 0;   // Not supported for reverse repack
     }
 }
@@ -83,7 +84,9 @@ inline size_t rawBlockBufferSize(RepackFormat format, int N, int K)
     if (block_bytes == 0) return 0;
     const size_t blocks_per_row = format == RepackFormat::Q8_K
                                       ? static_cast<size_t>((K + 255) / 256)
-                                      : static_cast<size_t>((K + 31) / 32);
+                                      : (format == RepackFormat::Q2_0
+                                             ? static_cast<size_t>((K + 63) / 64)
+                                             : static_cast<size_t>((K + 31) / 32));
     return static_cast<size_t>(N) * blocks_per_row * block_bytes;
 }
 

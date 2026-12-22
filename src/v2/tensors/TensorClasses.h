@@ -104,7 +104,6 @@
 #include "TensorLayout.h"         // Tensor memory layout contracts
 #include "NativeQuantisedFormatInfo.h" // Format metadata returned by IINT8Unpackable::vnniFormatInfo()
 #include "VnniPackContext.h"      // Packing context for IINT8Unpackable::packVnniBlock()
-#include "SIMDHelpers.h"
 #include "AlignedVector.h"
 #include "CoherenceState.h"       // Explicit coherence state machine
 #include "CoherenceAuditLog.h"    // Per-tensor coherence audit ring buffer
@@ -114,7 +113,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <any>
-#include <iostream>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -125,9 +123,6 @@ namespace llaminar2
     namespace qwen4exp::detail { class PooledNativeRootStorage; }
     // Forward declaration for backend dependency injection
     class IBackend;
-
-    // Forward declaration for activation rotation (kurtosis reduction)
-    class ActivationRotation;
 
     // All block structures are now defined in BlockStructures.h
     // This eliminates circular dependencies between Tensors.h and SIMDHelpers.h
@@ -708,7 +703,7 @@ namespace llaminar2
     {
         friend class FP32StorageReshape; ///< Arena-only FP32 shape metadata delegates to its root.
         friend class NativeAllGatherStage; ///< Capture-only seal authenticates arena transport-count storage.
-        friend class Qwen4ExpPreparedStorage; ///< Stage metadata seals canonical native storage before capture.
+        friend class PreparedStorage; ///< Stage metadata seals canonical native storage before capture.
         friend class DeviceGenerationControlBinding; ///< Read-only borrow authenticates canonical controller storage/backend.
         friend class DeviceRequestQueryBinding; ///< Read-only query borrow authenticates original ingress allocator/backend/runtime.
         friend class TensorSlice;                                         // Allow TensorSlice to access protected byte_size()/raw_host_data_ptr()
@@ -1158,6 +1153,7 @@ namespace llaminar2
         virtual void publishGraphOwnedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -1213,6 +1209,7 @@ namespace llaminar2
         virtual void publishCompletedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -1863,32 +1860,6 @@ namespace llaminar2
         virtual void setLayout(TensorLayout layout) { layout_ = layout; }
 
         // =========================================================================
-        // Activation Rotation (kurtosis reduction before Q8_1 quantization)
-        // =========================================================================
-
-        /**
-         * @brief Set the block-diagonal rotation for this tensor.
-         *
-         * On weight tensors: signals that this weight was pre-rotated, and
-         * GEMM kernels should apply the same rotation to activations before
-         * quantizing.
-         *
-         * On activation tensors: signals that this tensor should be rotated
-         * before quantization.
-         *
-         * The rotation is NOT owned — caller must ensure it outlives the tensor.
-         *
-         * @param rot Rotation to apply, or nullptr to clear
-         */
-        void setActivationRotation(const ActivationRotation *rot) { activation_rotation_ = rot; }
-
-        /**
-         * @brief Get the activation rotation for this tensor, if any.
-         * @return Rotation pointer, or nullptr if none set
-         */
-        const ActivationRotation *activationRotation() const { return activation_rotation_; }
-
-        // =========================================================================
         // Backend Dependency Injection (for testing)
         // =========================================================================
 
@@ -1932,9 +1903,6 @@ namespace llaminar2
 
         // Tensor layout contract (Phase 3)
         TensorLayout layout_ = TensorLayout::UNKNOWN;
-
-        // Block-diagonal rotation for kurtosis reduction (non-owning)
-        const ActivationRotation *activation_rotation_ = nullptr;
 
         // ===== Debug Validity Assertion Helper =====
 #ifndef NDEBUG
@@ -2041,9 +2009,9 @@ namespace llaminar2
         void dumpCoherenceAuditLog() const
         {
 #if LLAMINAR_ASSERTIONS_ACTIVE
-            coherence_audit_log_.dump(std::cerr,
-                                      debug_name_.empty() ? "(unnamed)" : debug_name_.c_str(),
-                                      static_cast<const void *>(this));
+            coherence_audit_log_.dumpToStderr(
+                debug_name_.empty() ? "(unnamed)" : debug_name_.c_str(),
+                static_cast<const void *>(this));
 #endif
         }
 
@@ -2098,6 +2066,16 @@ namespace llaminar2
                        CompletionEventProtection::DeviceValueAndHostSource;
         }
 
+        /** @brief Require an unsealed allocation before mutable publication or rebinding. */
+        void requireMutableRawStorage_() const;
+        /** @brief Original immutable raw GPU weight and the PMA lease for its actual allocation. */
+        struct AccountedRawGPUWeight;
+        std::shared_ptr<const AccountedRawGPUWeight> accounted_raw_gpu_weight_;
+        /** @brief Non-migrating mutable device activation and its exact original PMA claim. */
+        struct AccountedGPUActivation;
+        std::shared_ptr<AccountedGPUActivation> accounted_gpu_activation_;
+        /** @brief Claim the original arena bytes before allocating; caller holds coherence_mutex_. */
+        void *allocateAccountedGPUActivation(IBackend &backend, DeviceId device, std::size_t bytes);
         std::optional<DeviceId> gpu_device_;      // Which GPU device (nullopt = not on GPU)
         void *device_completion_event_ = nullptr; // Exact event for completion_event_protection_.
         std::optional<DeviceId> event_device_;    // Device where device_completion_event_ was created.
@@ -2610,6 +2588,7 @@ namespace llaminar2
 
     private:
         friend class FP32StorageReshape; ///< Construct shape metadata without another allocation.
+        friend class TransferEngine; ///< Only a cold native source can construct an accounted device root.
         /** Tag selecting shape-only construction before mapped allocation. */
         struct MappedStorageConstructionTag final
         {
@@ -2837,7 +2816,7 @@ namespace llaminar2
             // Convert block from FP16 to FP32
             for (size_t i = 0; i < elements_to_convert; ++i)
             {
-                output[i] = simd::fp16_to_fp32(fp16_row[i]);
+                output[i] = llaminar2::fp16_to_fp32(fp16_row[i]);
             }
 
             // Zero-pad remainder if K is not multiple of BLOCK_SIZE
@@ -3083,7 +3062,10 @@ namespace llaminar2
             // Convert entire row from BF16 to FP32
             for (size_t i = 0; i < cols; ++i)
             {
-                output[i] = simd::bf16_to_fp32(bf16_row[i]);
+                const uint32_t bits = static_cast<uint32_t>(bf16_row[i]) << 16;
+                float val;
+                std::memcpy(&val, &bits, sizeof(val));
+                output[i] = val;
             }
         }
 
@@ -3501,6 +3483,7 @@ namespace llaminar2
         struct DeviceOnlyStorageTag final {};
         /** @brief Source-owned PMA root factory alone supplies this checked GPU-only constructor. */
         INT32Tensor(const std::vector<size_t> &shape, DeviceId device, DeviceOnlyStorageTag);
+        friend class TransferEngine; ///< Cold source-owned native root materialization only.
         bool device_only_ = false; ///< Root has no native host bytes or diagnostic dequantized mirror.
 
         std::vector<size_t> shape_;
@@ -3629,36 +3612,7 @@ namespace llaminar2
             size_t superblock_idx,
             int8_t *output,
             float *scales = nullptr,
-            float *mins = nullptr) const override
-        {
-            const size_t blocks_per_row = (shape_[1] + IQ4_NLBlock::BLOCK_SIZE - 1) / IQ4_NLBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ4_NLBlock *blocks = reinterpret_cast<const IQ4_NLBlock *>(data_ptr);
-            const size_t base_block = superblock_idx * 8;
-            const IQ4_NLBlock *src = &blocks[row_idx * blocks_per_row + base_block];
-
-            // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
-            for (int i = 0; i < 8; ++i)
-            {
-                simd::unpack_iq4_nl_to_int8(src[i], output + i * 32);
-            }
-
-            if (scales)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    scales[i] = fp16_to_fp32(src[i].d);
-                }
-            }
-            if (mins)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    mins[i] = 0.0f; // IQ4_NL is symmetric
-                }
-            }
-        }
+            float *mins = nullptr) const override;
 
         // Format conversion (TensorBase interface - delegates to decode methods)
         void to_fp32(float *dst) const override { decode_to_fp32(dst); }
@@ -3938,15 +3892,6 @@ namespace llaminar2
 
             // Copy 8 consecutive blocks (8 × 32 = 256 bytes)
             const Q8_0Block *src = &blocks[row_idx * blocks_per_row + base_block];
-#if defined(__AVX512F__)
-            // 4 × 64-byte stores = 256 bytes
-            for (int i = 0; i < 4; ++i)
-            {
-                __m512i data = _mm512_loadu_si512(reinterpret_cast<const char *>(src) + i * 64 + 2); // Skip 2-byte scale per block pair
-                // Note: Q8_0Block is 34 bytes (2 scale + 32 data), so blocks aren't contiguous
-                // Fall back to per-block copy
-            }
-#endif
             // Blocks aren't contiguous in memory (each has a 2-byte scale header)
             // So we copy each block's qs array separately but in one function call
             for (int i = 0; i < 8; ++i)
@@ -5257,36 +5202,7 @@ namespace llaminar2
             size_t superblock_idx,
             int8_t *output,
             float *scales = nullptr,
-            float *mins = nullptr) const override
-        {
-            const size_t blocks_per_row = (shape_[1] + Q4_0Block::BLOCK_SIZE - 1) / Q4_0Block::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const Q4_0Block *blocks = reinterpret_cast<const Q4_0Block *>(data_ptr);
-            const size_t base_block = superblock_idx * 8;
-            const Q4_0Block *src = &blocks[row_idx * blocks_per_row + base_block];
-
-            // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
-            for (int i = 0; i < 8; ++i)
-            {
-                simd::unpack_q4_0_to_int8(src[i], output + i * 32);
-            }
-
-            if (scales)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    scales[i] = fp16_to_fp32(src[i].d);
-                }
-            }
-            if (mins)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    mins[i] = 0.0f; // Q4_0 is symmetric
-                }
-            }
-        }
+            float *mins = nullptr) const override;
 
         // View support (row-slice only due to block alignment)
         std::shared_ptr<TensorBase> create_view(
@@ -5500,36 +5416,7 @@ namespace llaminar2
             size_t superblock_idx,
             int8_t *output,
             float *scales = nullptr,
-            float *mins = nullptr) const override
-        {
-            const size_t blocks_per_row = (shape_[1] + Q4_1Block::BLOCK_SIZE - 1) / Q4_1Block::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const Q4_1Block *blocks = reinterpret_cast<const Q4_1Block *>(data_ptr);
-            const size_t base_block = superblock_idx * 8;
-            const Q4_1Block *src = &blocks[row_idx * blocks_per_row + base_block];
-
-            // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
-            for (int i = 0; i < 8; ++i)
-            {
-                simd::unpack_q4_1_to_int8(src[i], output + i * 32);
-            }
-
-            if (scales)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    scales[i] = fp16_to_fp32(src[i].d);
-                }
-            }
-            if (mins)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    mins[i] = fp16_to_fp32(src[i].m);
-                }
-            }
-        }
+            float *mins = nullptr) const override;
 
         // View support (row-slice only due to block alignment)
         std::shared_ptr<TensorBase> create_view(
@@ -5729,36 +5616,7 @@ namespace llaminar2
             size_t superblock_idx,
             int8_t *output,
             float *scales = nullptr,
-            float *mins = nullptr) const override
-        {
-            const size_t blocks_per_row = (shape_[1] + Q5_0Block::BLOCK_SIZE - 1) / Q5_0Block::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const Q5_0Block *blocks = reinterpret_cast<const Q5_0Block *>(data_ptr);
-            const size_t base_block = superblock_idx * 8;
-            const Q5_0Block *src = &blocks[row_idx * blocks_per_row + base_block];
-
-            // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
-            for (int i = 0; i < 8; ++i)
-            {
-                simd::unpack_q5_0_to_int8(src[i], output + i * 32);
-            }
-
-            if (scales)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    scales[i] = fp16_to_fp32(src[i].d);
-                }
-            }
-            if (mins)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    mins[i] = 0.0f; // Q5_0 is symmetric
-                }
-            }
-        }
+            float *mins = nullptr) const override;
 
         // Per-block decode to Q8_0 (used by Q8_0WeightAccessor)
         void decode_to_q8_0(size_t row_idx, size_t k_block_offset, Q8_0Block *output) const;
@@ -5961,36 +5819,7 @@ namespace llaminar2
             size_t superblock_idx,
             int8_t *output,
             float *scales = nullptr,
-            float *mins = nullptr) const override
-        {
-            const size_t blocks_per_row = (shape_[1] + Q5_1Block::BLOCK_SIZE - 1) / Q5_1Block::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const Q5_1Block *blocks = reinterpret_cast<const Q5_1Block *>(data_ptr);
-            const size_t base_block = superblock_idx * 8;
-            const Q5_1Block *src = &blocks[row_idx * blocks_per_row + base_block];
-
-            // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
-            for (int i = 0; i < 8; ++i)
-            {
-                simd::unpack_q5_1_to_int8(src[i], output + i * 32);
-            }
-
-            if (scales)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    scales[i] = fp16_to_fp32(src[i].d);
-                }
-            }
-            if (mins)
-            {
-                for (int i = 0; i < 8; ++i)
-                {
-                    mins[i] = fp16_to_fp32(src[i].m);
-                }
-            }
-        }
+            float *mins = nullptr) const override;
 
         // Per-block decode to Q8_0 (used by Q8_0WeightAccessor)
         void decode_to_q8_0(size_t row_idx, size_t k_block_offset, Q8_0Block *output) const;
@@ -7374,25 +7203,7 @@ namespace llaminar2
             size_t offset = 0) override;
 
         // ITensorGemmTileDataProvider interface (inline for zero overhead in GEMM hot path)
-        __attribute__((always_inline)) void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ4_XSBlock::BLOCK_SIZE - 1) / IQ4_XSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ4_XSBlock *blocks = reinterpret_cast<const IQ4_XSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            int8_t temp_int8[32];
-            simd::unpack_iq4_xs_to_int8(blocks[super_block_idx], sub_block_idx, temp_int8);
-            float scale = simd::get_iq4_xs_scale(blocks[super_block_idx], sub_block_idx);
-
-            for (int i = 0; i < 32; ++i)
-            {
-                output[i] = temp_int8[i] * scale;
-            }
-        }
+        void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override;
 
         __attribute__((always_inline))
         const void *
@@ -7413,31 +7224,9 @@ namespace llaminar2
         size_t block_size() const override { return 32; } // Logical block size (sub-block)
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ4_XSBlock::BLOCK_SIZE - 1) / IQ4_XSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ4_XSBlock *blocks = reinterpret_cast<const IQ4_XSBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq4_xs_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ4_XSBlock::BLOCK_SIZE - 1) / IQ4_XSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ4_XSBlock *blocks = reinterpret_cast<const IQ4_XSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq4_xs_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -7618,31 +7407,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_XXSBlock::BLOCK_SIZE - 1) / IQ2_XXSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_XXSBlock *blocks = reinterpret_cast<const IQ2_XXSBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq2_xxs_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_XXSBlock::BLOCK_SIZE - 1) / IQ2_XXSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_XXSBlock *blocks = reinterpret_cast<const IQ2_XXSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq2_xxs_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -7827,31 +7594,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_XSBlock::BLOCK_SIZE - 1) / IQ2_XSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_XSBlock *blocks = reinterpret_cast<const IQ2_XSBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq2_xs_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_XSBlock::BLOCK_SIZE - 1) / IQ2_XSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_XSBlock *blocks = reinterpret_cast<const IQ2_XSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq2_xs_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -8013,18 +7758,7 @@ namespace llaminar2
             size_t offset = 0) override;
 
         // ITensorGemmTileDataProvider interface (inline for zero overhead in GEMM hot path)
-        __attribute__((always_inline)) void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::decode_iq3xxs_subblock_to_fp32(blocks[super_block_idx], sub_block_idx, output);
-        }
+        void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override;
 
         __attribute__((always_inline))
         const void *
@@ -8044,31 +7778,9 @@ namespace llaminar2
         size_t block_size() const override { return 32; } // Logical block size (sub-block)
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq3_xxs_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq3_xxs_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -8249,31 +7961,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_SBlock::BLOCK_SIZE - 1) / IQ2_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_SBlock *blocks = reinterpret_cast<const IQ2_SBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq2_s_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ2_SBlock::BLOCK_SIZE - 1) / IQ2_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ2_SBlock *blocks = reinterpret_cast<const IQ2_SBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq2_s_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -8435,18 +8125,7 @@ namespace llaminar2
             size_t offset = 0) override;
 
         // ITensorGemmTileDataProvider interface (inline for zero overhead in GEMM hot path)
-        __attribute__((always_inline)) void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_SBlock::BLOCK_SIZE - 1) / IQ3_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_SBlock *blocks = reinterpret_cast<const IQ3_SBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::decode_iq3s_subblock_to_fp32(blocks[super_block_idx], sub_block_idx, output);
-        }
+        void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override;
 
         __attribute__((always_inline))
         const void *
@@ -8462,31 +8141,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_SBlock::BLOCK_SIZE - 1) / IQ3_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_SBlock *blocks = reinterpret_cast<const IQ3_SBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq3_s_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ3_SBlock::BLOCK_SIZE - 1) / IQ3_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ3_SBlock *blocks = reinterpret_cast<const IQ3_SBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq3_s_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -8671,31 +8328,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ1_SBlock::BLOCK_SIZE - 1) / IQ1_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ1_SBlock *blocks = reinterpret_cast<const IQ1_SBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq1_s_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ1_SBlock::BLOCK_SIZE - 1) / IQ1_SBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ1_SBlock *blocks = reinterpret_cast<const IQ1_SBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq1_s_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -8880,31 +8515,9 @@ namespace llaminar2
         }
 
         // IINT8Unpackable interface
-        __attribute__((always_inline)) void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ1_MBlock::BLOCK_SIZE - 1) / IQ1_MBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ1_MBlock *blocks = reinterpret_cast<const IQ1_MBlock *>(data_ptr);
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
 
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            simd::unpack_iq1_m_to_int8(blocks[super_block_idx], sub_block_idx, output);
-        }
-
-        __attribute__((always_inline)) float get_block_scale(size_t row_idx, size_t k_block_offset) const override
-        {
-            const size_t super_blocks_per_row = (shape_[1] + IQ1_MBlock::BLOCK_SIZE - 1) / IQ1_MBlock::BLOCK_SIZE;
-            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
-            if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
-            const IQ1_MBlock *blocks = reinterpret_cast<const IQ1_MBlock *>(data_ptr);
-
-            const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
-            const size_t sub_block_idx = k_block_offset % 8;
-
-            return simd::get_iq1_m_scale(blocks[super_block_idx], sub_block_idx);
-        }
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
 
         size_t superblock_size() const override { return 256; }
         const NativeQuantisedFormatInfo *vnniFormatInfo() const override
@@ -9144,6 +8757,162 @@ namespace llaminar2
         std::shared_ptr<void> mmap_owner_;     // Keeps mmap region alive for zero-copy tensors
         size_t data_byte_size_ = 0;            // Byte size for mmap-backed tensors
         DeviceId device_;
+        mutable std::vector<float> dequant_cache_;
+        bool raw_data_released_ = false;
+    };
+
+
+    // ===== Q2_0 Tensor (2-bit symmetric quantization, 64 elements / 18 bytes) =====
+
+    // Implementation: Q2_0Tensor.cpp
+    /**
+     * @brief Q2_0 quantized tensor (2-bit uniform symmetric quantization)
+     *
+     * Block format: 64 elements per block, FP16 scale + 16 bytes of 2-bit codes (q - 1 in {-1, 0, +1, +2}).
+     * Decomposes losslessly into two 32-element K32 NativeQuantised blocks (codebook_id = 25, 8B payload).
+     */
+    class Q2_0Tensor : public TypedTensorBase<Q2_0Tensor, Q2_0Block>, public TensorBase, public ITensorGemmTileDataProvider, public IQ8_0Decodable, public IINT8Unpackable
+    {
+    public:
+        using value_type = Q2_0Block;
+        static constexpr int static_type_id() { return TensorTypeId::Q2_0; }
+
+        const Q2_0Block *data_impl() const { return reinterpret_cast<const Q2_0Block *>(raw_host_data_ptr()); }
+        Q2_0Block *mutable_data_impl() { throw std::runtime_error("Q2_0Tensor: weight tensors are read-only"); }
+        const Q2_0Block *blocks() const { return typed_data(); }
+
+        Q2_0Tensor(const std::vector<size_t> &shape, const std::vector<uint8_t> &raw_data);
+        Q2_0Tensor(const std::vector<size_t> &shape, AlignedVector<uint8_t> raw_data,
+                   DeviceId device = DeviceId::cpu());
+        Q2_0Tensor(const std::vector<size_t> &shape, const uint8_t *mmap_data,
+                   size_t byte_size, std::shared_ptr<void> mmap_lifetime_owner);
+        ~Q2_0Tensor() override;
+
+        const std::vector<size_t> &shape() const override { return shape_; }
+        TensorType native_type() const override { return TensorType::Q2_0; }
+        DeviceId home_device() const override { return device_; }
+
+        const float *data() const override;
+        float *mutable_data() override;
+
+        int native_type_id() const final { return TensorBase::native_type_id(); }
+        size_t size_bytes() const final { return TensorBase::size_bytes(); }
+        const void *raw_data() const final { return TensorBase::raw_data(); }
+        void *raw_mutable_data() final { return TensorBase::raw_mutable_data(); }
+
+        bool copyFrom(const TensorBase *src) override;
+        std::unique_ptr<ITensorGemm> createGemm() override;
+
+        void release_raw_data() override
+        {
+            if (!is_view_ && !raw_data_released_)
+            {
+                raw_data_.clear();
+                raw_data_.shrink_to_fit();
+            }
+            raw_data_released_ = true;
+        }
+        bool is_raw_data_released() const override { return raw_data_released_ || (parent_ && parent_->is_raw_data_released()); }
+        bool is_view() const override { return is_view_; }
+        bool is_mmap_data() const override { return mmap_owner_ != nullptr; }
+
+        void release_host_weight_data() override
+        {
+            unpinHostMemory();
+            release_raw_data();
+            {
+                decltype(dequant_cache_) tmp;
+                std::swap(dequant_cache_, tmp);
+            }
+            mmap_owner_.reset();
+        }
+
+        void to_fp32(float *dst) const override { to_fp32_via_blocks(dst); }
+        void to_bf16(uint16_t *dst) const override;
+        void to_fp16(uint16_t *dst) const override;
+        void to_int8_blocked(int8_t *dst_int8, float *dst_scales, size_t block_size = 32) const override;
+        bool to_int8_perchannel(int8_t *dst_int8, float *dst_col_scales, float *dst_row_scales = nullptr) const override
+        {
+            return to_int8_perchannel_via_blocks(dst_int8, dst_col_scales, dst_row_scales);
+        }
+        void to_fp32_row(size_t row_idx, float *buffer) const override;
+        void to_fp32_span(size_t offset, size_t count, float *buffer) const override;
+
+        void decode_to_q8_0(size_t row_idx, size_t k_block_offset, Q8_0Block *output) const override;
+        void unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const override;
+        float get_block_scale(size_t row_idx, size_t k_block_offset) const override;
+
+        size_t superblock_size() const override { return 256; }
+        const NativeQuantisedFormatInfo *vnniFormatInfo() const override
+        {
+            return &native_quantised_formats::Q2_0;
+        }
+        void packVnniBlock(const VnniPackContext &ctx, int source_n, int destination_n, int b) const override;
+        void unpack_superblock_to_int8(
+            size_t row_idx, size_t superblock_idx, int8_t *output,
+            float *scales = nullptr, float *mins = nullptr) const override;
+
+        std::shared_ptr<TensorBase> create_view(const std::vector<size_t> &new_shape, size_t offset = 0) override;
+
+        void decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const override;
+
+        __attribute__((always_inline))
+        const void *get_raw_block_at(size_t row_idx, size_t k_block_offset) const override
+        {
+            const size_t raw_bpr = (shape_[1] + Q2_0Block::BLOCK_SIZE - 1) / Q2_0Block::BLOCK_SIZE;
+            const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+            if (!data_ptr)
+                throw std::runtime_error("Native tensor raw source was retired");
+            const Q2_0Block *blocks = reinterpret_cast<const Q2_0Block *>(data_ptr);
+            return &blocks[row_idx * raw_bpr + (k_block_offset >> 1)];
+        }
+
+        size_t decoder_rows() const override { return shape_[0]; }
+        size_t decoder_cols() const override { return shape_[1]; }
+        size_t block_size() const override { return 32; }
+
+        static void decodeBlock(const Q2_0Block &block, float *output);
+        static void decodeBlockScalar(const Q2_0Block &block, float *output);
+#if defined(__AVX512F__)
+        static void decodeBlockAVX512(const Q2_0Block &block, float *output);
+#endif
+#if defined(__AVX2__)
+        static void decodeBlockAVX2(const Q2_0Block &block, float *output);
+#endif
+
+    protected:
+        void *raw_host_data_ptr() override
+        {
+            if (is_raw_data_released()) return nullptr;
+            return is_view_ ? const_cast<uint8_t *>(raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
+        }
+        const void *raw_host_data_ptr() const override
+        {
+            if (is_raw_data_released()) return nullptr;
+            return is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
+        }
+        size_t byte_size() const override
+        {
+            return data_byte_size_ > 0 ? data_byte_size_ :
+                (is_view_ ? (shape_.size() == 2
+                    ? nativeMatrixExtent<Q2_0Block>(shape_[0], shape_[1])
+                    : nativeTensorExtent<Q2_0Block>(shape_)) : raw_data_.size());
+        }
+
+    private:
+        Q2_0Tensor(const std::vector<size_t> &shape, const uint8_t *parent_raw_data,
+                   size_t byte_offset, std::shared_ptr<TensorBase> parent);
+
+        std::vector<size_t> shape_;
+        bool is_view_;
+        AlignedVector<uint8_t> raw_data_;
+        const uint8_t *raw_data_ptr_;
+        size_t view_byte_offset_;
+        std::shared_ptr<TensorBase> parent_;
+        std::shared_ptr<void> mmap_owner_;
+        size_t data_byte_size_ = 0;
+        DeviceId device_;
+        void *device_blocks_;
         mutable std::vector<float> dequant_cache_;
         bool raw_data_released_ = false;
     };

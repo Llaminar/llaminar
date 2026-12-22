@@ -1024,15 +1024,18 @@ namespace llaminar2
         int owner_participant) const
     {
         std::vector<int> experts;
-        for (const auto &owner : owners_)
+        auto it = std::lower_bound(
+            owners_.begin(), owners_.end(), layer_idx,
+            [](const MoEExpertOwner &candidate, int target_layer)
+            { return candidate.layer_idx < target_layer; });
+        for (; it != owners_.end() && it->layer_idx == layer_idx; ++it)
         {
-            if (owner.layer_idx == layer_idx &&
-                (owner.shard_cohort ? std::any_of(owner.shard_cohort->participants().begin(),
-                    owner.shard_cohort->participants().end(),[&](const auto& p){return p.participant_id==owner_participant;})
-                 : owner.owner_participant == owner_participant))
+            const auto &owner = *it;
+            if (owner.shard_cohort ? std::any_of(owner.shard_cohort->participants().begin(),
+                    owner.shard_cohort->participants().end(), [&](const auto &p) { return p.participant_id == owner_participant; })
+                : owner.owner_participant == owner_participant)
                 experts.push_back(owner.expert_id);
         }
-        std::sort(experts.begin(), experts.end());
         return experts;
     }
 

@@ -18,7 +18,7 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: self-hosted
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
 

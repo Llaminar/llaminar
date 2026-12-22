@@ -437,7 +437,9 @@ void Perf__RCCLAllreduceLatency::runRankOrderedReplay(RankOrderedReplayMode mode
                         if (tinyPush && fused) {
                             unsigned long long metadata=0;
                             ASSERT_EQ(hipMemcpy(&metadata,pushStorage[rank].metadata,sizeof(metadata),hipMemcpyDeviceToHost),hipSuccess);
-                            ASSERT_EQ(metadata,size_t(capturedTransactions)*operations*llaminar2::PeerPushLayout::blocksFor(elements)*sizeof(std::uint64_t)*(ranks-1));
+                            const std::size_t expected_blocks = llaminar2::PeerPushLayout::blocksFor(elements);
+                            ASSERT_EQ(metadata, size_t(capturedTransactions)*operations *
+                                expected_blocks * sizeof(std::uint64_t) * (ranks - 1));
                         }
                         if (mixedPrefill) {
                             std::vector<std::uint16_t> actualPrefill(2*prefillElements);

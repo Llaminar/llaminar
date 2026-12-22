@@ -20,9 +20,14 @@
 #include "execution/local_execution/graph/ForwardGraphSubmissionIntent.h"
 #include "execution/moe/MoEOverlaySparseCollective.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
+#ifdef HAVE_CUDA
+#include "backends/cuda/CUDAGraphCapture.h"
+#include "execution/moe/MoEExpertOwnerMap.h"
+#include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#endif
 #include "OriginalMappedComponentResources.h"
-#include "kernels/cuda/moe/CUDAMoEKernel.h"
-#include "kernels/rocm/moe/ROCmMoEKernel.h"
+#include "kernels/KernelFactory.h"
+#include "kernels/common/DeviceFP32NumericalContract.h"
 #include "transfer/TransferEngine.h"
 
 #include <algorithm>
@@ -80,11 +85,7 @@ namespace
     /** @return Production MoE kernel selected solely from endpoint device type. */
     std::unique_ptr<IMoEKernel> kernelFor(DeviceId device)
     {
-        if (device.is_cuda())
-            return std::make_unique<CUDAMoEKernel>(device.ordinal);
-        if (device.is_rocm())
-            return std::make_unique<ROCmMoEKernel>(device.ordinal);
-        return nullptr;
+        return llaminar::v2::kernels::KernelFactory::createMoEKernel(device);
     }
 
     /** @brief One raw allocation tracked with its exact backend owner. */
@@ -118,7 +119,7 @@ namespace
             mapped_claims_.reserve(2);mapped_regions_.reserve(2);arenas_.reserve(1);graphs_.reserve(2);
             root_stream=source.stream(root);
             producer_stream=source.stream(producer,producer==root &&
-                program_.kind!=OriginalMappedComponentProgram::Kind::TicketCompletion);
+                program_.kind==OriginalMappedComponentProgram::Kind::Ticket);
             root_terminal=source.event(root,0);producer_terminal=source.event(producer,producer==root?1:0);
         }
         ~SparseRouteExchangeResources() {
@@ -358,13 +359,16 @@ namespace
      * @param d_model Hidden width, including partial-warp tails.
      * @param pattern Alternate empty, sparse and full publications
      *        without rebinding the captured capacity or clearing old device rows.
+     * @param work Declared native return work policy; counted uses only retained replay.
      */
     void runCanonicalRouteTicketReuseProof(
         OriginalMappedComponentSource& original,DeviceId continuation_device,
         std::size_t route_capacity,
         std::int32_t d_model = 3072,
-        TicketRoutePattern pattern = TicketRoutePattern::Full)
+        TicketRoutePattern pattern = TicketRoutePattern::Full,
+        MoEOverlayCanonicalRouteTicketWork work = MoEOverlayCanonicalRouteTicketWork::OriginalProtocol)
     {
+        const bool counted = work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows;
         SCOPED_TRACE(continuation_device.toString());
         SCOPED_TRACE("capacity=" + std::to_string(route_capacity) + " width=" + std::to_string(d_model));
         /* Exercise both decode and prefill-sized grids at the real hidden
@@ -377,8 +381,9 @@ namespace
             route_capacity * static_cast<std::size_t>(d_model);
         const std::size_t payload_bytes = element_count * sizeof(float);
 
-        SparseRouteExchangeResources resources(original,
-            {OriginalMappedComponentProgram::Kind::Ticket,route_capacity,std::size_t(d_model),20,true},continuation_device,continuation_device);
+        SparseRouteExchangeResources resources(original, {.kind=OriginalMappedComponentProgram::Kind::Ticket,
+            .rows=route_capacity,.width=std::size_t(d_model),.epochs=20,.retained=true,.canonical_work=work},
+            continuation_device,continuation_device);
         ASSERT_NE(resources.root_backend, nullptr);
         ASSERT_GT(
             resources.root_backend->deviceCount(),
@@ -425,17 +430,7 @@ namespace
         ASSERT_TRUE(storage.hasValidBoundIdentity());
         metadata_arena->requireDeclarationConsumed();resources.requireDeclarationConsumed();
 
-        std::unique_ptr<IMoEKernel> kernel;
-        if (continuation_device.is_cuda())
-        {
-            kernel = std::make_unique<CUDAMoEKernel>(
-                continuation_device.ordinal);
-        }
-        else if (continuation_device.is_rocm())
-        {
-            kernel = std::make_unique<ROCmMoEKernel>(
-                continuation_device.ordinal);
-        }
+        auto kernel = kernelFor(continuation_device);
         ASSERT_NE(kernel, nullptr);
 
         MoEOverlayCanonicalRouteTicketConsumeLaunch ticket{
@@ -450,6 +445,8 @@ namespace
                 static_cast<float *>(output_device),
             .route_capacity = route_capacity,
             .d_model = d_model,
+            .output_fixed_point_int32_bits = counted ? 1u : 0u,
+            .work = work,
         };
         ASSERT_TRUE(ticket.valid());
 
@@ -466,21 +463,17 @@ namespace
          * capture. Aborts release the sequence without manufacturing route
          * rows; subsequent retained success replays reuse the same storage.
          */
-        ASSERT_TRUE(storage.publishAbort());
-        EXPECT_FALSE(storage.payloadReady());
-        ASSERT_TRUE(kernel->consumeMoEOverlayCanonicalRouteTicket(
-            MoEKernelLaunchContext{.stream = resources.root_stream},
-            ticket));
-        ASSERT_TRUE(resources.root_backend->recordEvent(
-            resources.root_terminal,
-            continuation_device.ordinal,
-            resources.root_stream));
-        ASSERT_TRUE(awaitEvent(
-            resources.root_backend,
-            resources.root_terminal,
-            std::chrono::seconds(5),
-            continuation_device.ordinal));
-        EXPECT_FALSE(storage.payloadReady());
+        if (!counted)
+        {
+            ASSERT_TRUE(storage.publishAbort());
+            EXPECT_FALSE(storage.payloadReady());
+            ASSERT_TRUE(kernel->consumeMoEOverlayCanonicalRouteTicket({.stream = resources.root_stream}, ticket));
+            ASSERT_TRUE(resources.root_backend->recordEvent(
+                resources.root_terminal, continuation_device.ordinal, resources.root_stream));
+            ASSERT_TRUE(awaitEvent(resources.root_backend, resources.root_terminal,
+                std::chrono::seconds(5), continuation_device.ordinal));
+            EXPECT_FALSE(storage.payloadReady());
+        }
 
         auto &worker = GPUDeviceContextPool::instance().getContext(
             continuation_device);
@@ -492,8 +485,17 @@ namespace
             ASSERT_TRUE(kernel->consumeMoEOverlayCanonicalRouteTicket(
                 MoEKernelLaunchContext{.stream = resources.root_stream}, ticket));
             recording.finish();
+            if (continuation_device.is_cuda())
+                EXPECT_EQ(RetainedParticipantGraphExecutableFixtureAccess::recordedComputeNodeCount(consumer_owner),
+                    route_capacity <= 32u ? 1u : 3u)
+                    << "A bounded CUDA ticket must not record a separate wait or release launch";
             ASSERT_TRUE(consumer->prepareRuntimeContextStorage(original.memory()));
             ASSERT_TRUE(consumer->instantiate());
+#ifdef HAVE_CUDA
+            if (counted)
+                EXPECT_EQ(RetainedParticipantGraphExecutableFixtureAccess::loweredLiveLaunchSiteCount<CUDAGraphCapture>(
+                    consumer_owner), 1u);
+#endif
         });
         ASSERT_TRUE(consumer && consumer->hasExecutable());
         bool consumer_pending = false;
@@ -516,17 +518,21 @@ namespace
         {
             const std::uint64_t residency_epoch =
                 first_residency_epoch + replay;
-            auto publication = storage.arm(residency_epoch);
-            ASSERT_TRUE(publication)
-                << "replay=" << replay;
-            EXPECT_FALSE(storage.arm(residency_epoch + 1u))
-                << "a producer cannot arm one ticket twice";
+            const bool abort = counted && replay % 7u == 6u;
+            const bool fixed_point = counted && !abort && replay % 3u == 1u;
+            auto publication = abort ? MoEOverlayCanonicalRouteReturnTicketStorage::Publication{}
+                                     : storage.arm(residency_epoch);
+            if (!abort)
+            {
+                ASSERT_TRUE(publication) << "replay=" << replay;
+                EXPECT_FALSE(storage.arm(residency_epoch + 1u)) << "a producer cannot arm one ticket twice";
+            }
 
             const std::array live_extents{
                 std::size_t{0}, std::size_t{1}, std::min(std::size_t{3}, route_capacity),
                 route_capacity, route_capacity / 2u, route_capacity - 1u};
-            const std::size_t live_routes = pattern == TicketRoutePattern::Varying
-                ? live_extents[replay % live_extents.size()] : route_capacity;
+            const std::size_t live_routes = abort ? 0u : (pattern == TicketRoutePattern::Varying
+                ? live_extents[replay % live_extents.size()] : route_capacity);
             // Unpublished slots must retain their prior bytes. Keeping the old
             // bank catches capacity-sized reads/writes on empty or sparse replay.
             auto *const original_slots = storage.originalRouteSlotsHost();
@@ -543,8 +549,9 @@ namespace
                     (entry + 2u * replay + 1u) % route_capacity;
                 original_slots[entry] =
                     static_cast<std::int32_t>(original_slot);
-                compact_slots[entry] =
-                    static_cast<std::int32_t>(compact_slot);
+                const bool wide = !fixed_point || entry % 2u == 0u;
+                compact_slots[entry] = static_cast<std::int32_t>(compact_slot) |
+                    (fixed_point && wide ? kMoEOverlayCanonicalTicketCompactWideFlag : 0);
                 for (std::size_t column = 0u;
                      column < static_cast<std::size_t>(d_model);
                      ++column)
@@ -555,14 +562,21 @@ namespace
                     // changes even unpublished source rows to expose overreads.
                     const auto bits = static_cast<std::uint32_t>(
                         0x9e3779b9u * (replay + 1u) + 0x85ebca6bu * entry + column);
-                    const float value = std::bit_cast<float>(bits);
-                    contribution_rows[
-                        compact_slot * static_cast<std::size_t>(d_model) +
-                        column] = value;
+                    float value;
+                    auto *row = contribution_rows + compact_slot * static_cast<std::size_t>(d_model);
+                    if (wide)
+                    {
+                        value = std::bit_cast<float>(bits);
+                        row[column] = value;
+                    }
+                    else
+                    {
+                        const auto compact = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(bits));
+                        std::memcpy(reinterpret_cast<std::byte *>(row) + column * sizeof(compact), &compact, sizeof(compact));
+                        value = std::bit_cast<float>(static_cast<std::int32_t>(compact));
+                    }
                     if (entry < live_routes)
-                        expected[
-                            original_slot * static_cast<std::size_t>(d_model) +
-                            column] = value;
+                        expected[original_slot * static_cast<std::size_t>(d_model) + column] = value;
                 }
             }
 
@@ -595,16 +609,20 @@ namespace
                 &consumer_ready));
             EXPECT_FALSE(consumer_ready)
                 << "Consumer completed without its CPU publication";
-            EXPECT_FALSE(storage.arm(residency_epoch + 1u))
-                << "unpublished payload is still owned by its CPU producer";
-
-            ASSERT_TRUE(publication.publish(live_routes))
-                << "replay=" << replay;
-            // A live captured consumer may acknowledge before publish returns.
-            // The durable success receipt, not transient readiness, is proof.
-            ASSERT_TRUE(storage.publicationSucceededFor(residency_epoch));
-            EXPECT_FALSE(publication.publish(live_routes))
-                << "publication requires one fresh arm transition";
+            if (abort)
+            {
+                ASSERT_TRUE(storage.publishAbort());
+            }
+            else
+            {
+                EXPECT_FALSE(storage.arm(residency_epoch + 1u))
+                    << "unpublished payload is still owned by its CPU producer";
+                ASSERT_TRUE(fixed_point ? publication.publishFixedPointPrefill(live_routes) : publication.publish(live_routes))
+                    << "replay=" << replay;
+                // The exact receipt survives immediate device acknowledgement.
+                ASSERT_TRUE(storage.publicationSucceededFor(residency_epoch));
+                EXPECT_FALSE(publication.publish(live_routes));
+            }
 
             ASSERT_TRUE(awaitEvent(
                 resources.root_backend,
@@ -618,11 +636,8 @@ namespace
                 << "Pending captured CPU ticket blocked native background copies";
             EXPECT_FALSE(storage.payloadReady())
                 << "GPU did not acknowledge replay=" << replay;
-            EXPECT_TRUE(storage.publicationSucceededFor(residency_epoch))
-                << "the CPU protocol terminal must accept an exact publication "
-                   "even when the concurrent GPU parent acknowledged it first; "
-                   "replay="
-                << replay;
+            EXPECT_EQ(storage.publicationSucceededFor(residency_epoch), !abort)
+                << "The CPU protocol retains exact success/abort independent of acknowledgement order; replay=" << replay;
             EXPECT_FALSE(
                 storage.publicationSucceededFor(residency_epoch + 1u));
 
@@ -677,7 +692,7 @@ namespace
         const std::uint32_t invariant_epoch_begin = epochs - 2u;
 
         SparseRouteExchangeResources resources(original,
-            {OriginalMappedComponentProgram::Kind::Sparse,rows,d_model,epochs,replay_through_retained_graphs},root_device,producer_device);
+            {OriginalMappedComponentProgram::Kind::Sparse,rows,d_model,epochs,replay_through_retained_graphs,ownership},root_device,producer_device);
         ASSERT_NE(resources.root_backend, nullptr);
         ASSERT_NE(resources.producer_backend, nullptr);
         ASSERT_GT(resources.root_backend->deviceCount(), root_device.ordinal);
@@ -725,19 +740,26 @@ namespace
         std::vector<std::vector<float>> root_route_epochs(epochs);
         std::vector<std::vector<float>> producer_route_epochs(epochs);
         std::vector<std::vector<float>> expected_epochs(epochs);
+        std::vector<std::vector<float>> weight_epochs(joint ? epochs : 0);
+        bool distinguishes_weight_order = false;
         for (std::uint32_t epoch = 0u; epoch < epochs; ++epoch)
         {
             route_participant_epochs[epoch].resize(route_slots);
             root_route_epochs[epoch].resize(route_elements);
             producer_route_epochs[epoch].resize(route_elements);
             expected_epochs[epoch].assign(expected.size(), 0.0f);
+            if (joint)
+                weight_epochs[epoch].resize(route_slots);
             for (std::uint32_t slot = 0u; slot < route_slots; ++slot)
             {
                 const bool producer_owns = sparse_owner_stride == 0u
                     ? ((slot + epoch) % 3u) != 0u
                     : epoch != 0u && ((slot + epoch) % sparse_owner_stride) == 0u;
                 const auto route_epoch = std::min(epoch, invariant_epoch_begin);
-                const bool cohort_owns = epoch != 0u && ((slot + route_epoch) % 3u) != 0u;
+                const bool cohort_owns = epoch != 0u && ((slot + epoch) % 3u) != 0u;
+                const float weight = 0.3f + static_cast<float>((slot + route_epoch) % 4u) * 0.03125f;
+                if (joint)
+                    weight_epochs[epoch][slot] = weight;
                 route_participant_epochs[epoch][slot] =
                     joint ? (cohort_owns ? root_participant : -1)
                           : (producer_owns ? producer_participant : root_participant);
@@ -754,20 +776,36 @@ namespace
                             : route == 0u
                                   ? 1.0e20f
                                   : route == 2u ? -1.0e20f : 1.0f;
-                    root_route_epochs[epoch][route_index] = base;
-                    producer_route_epochs[epoch][route_index] =
-                        epoch < invariant_epoch_begin
-                            ? base + 32.0f
-                            : base;
-                    const float local = root_route_epochs[epoch][route_index];
-                    const float remote = producer_route_epochs[epoch][route_index];
-                    const float contribution = joint ? (cohort_owns ? (0.0f + local) + remote : local)
-                                                     : (producer_owns ? remote : local);
+                    float local = base;
+                    float remote = epoch < invariant_epoch_begin ? base + 32.0f : base;
+                    float contribution = producer_owns ? remote : local;
+                    if (joint)
+                    {
+                        // A placement change switches between two raw GPU fragments
+                        // and the completed CPU row already weighted in its return.
+                        // Cancellation makes multiplying each fragment observably wrong.
+                        if (route == 0u && column == 0u)
+                        {
+                            local = 100000000.0f;
+                            remote = -99999992.0f;
+                        }
+                        using namespace device_fp32_contract;
+                        contribution = multiply(add(local, remote), weight);
+                        if (cohort_owns)
+                            distinguishes_weight_order |=
+                                contribution != add(multiply(local, weight), multiply(remote, weight));
+                        else
+                            local = contribution;
+                    }
+                    root_route_epochs[epoch][route_index] = local;
+                    producer_route_epochs[epoch][route_index] = remote;
                     expected_epochs[epoch][
                         static_cast<std::size_t>(slot / top_k) * d_model + column] += contribution;
                 }
             }
         }
+        if (joint)
+            ASSERT_TRUE(distinguishes_weight_order);
         ASSERT_EQ(
             std::memcmp(
                 expected_epochs[invariant_epoch_begin].data(),
@@ -855,6 +893,8 @@ namespace
             root_device,
             root_peer_bindings.size() *
                 sizeof(MoENodeLocalRoutePeerDeviceBinding));
+        void *const weights_device = joint ? resources.allocate(
+            resources.root_backend, root_device, route_slots * sizeof(float)) : nullptr;
         resources.requireDeclarationConsumed();
         ASSERT_TRUE(std::all_of(
             resources.allocations.begin(), resources.allocations.end(),
@@ -928,6 +968,8 @@ namespace
             .top_k = top_k,
             .d_model = d_model,
             .ownership = ownership,
+            .cohort_route_weights = static_cast<const float *>(weights_device),
+            .cohort_route_capacity = joint ? route_slots : 0u,
         };
         const MoENodeLocalRoutePublishLaunch publish{
             .lane = resources.exchange->producerBinding(producer_device),
@@ -1008,6 +1050,12 @@ namespace
                 participant_bytes,
                 root_device.ordinal,
                 resources.root_stream));
+            if (joint)
+            {
+                ASSERT_TRUE(resources.root_backend->hostToDeviceOnStream(
+                    weights_device, weight_epochs[epoch].data(), route_slots * sizeof(float),
+                    root_device.ordinal, resources.root_stream));
+            }
             // Submit the waiter first to prove the root graph does not rely on
             // host ordering. Both endpoint streams then advance through their
             // monotonic SPSC epochs without an intervening host observation.
@@ -1378,19 +1426,35 @@ namespace
         }
     }
 
-    /** @brief One actual original source covers the full existing ticket geometry/policy roster. */
-    void originalCanonicalTicketReplay(DeviceType family) {
+    /** @brief Partition the ticket geometry/policy roster so each MPI process stays <= 4 GiB host graph budget. */
+    enum class CanonicalTicketCohort { Full, Varying, HighAndCompletion };
+    /** @brief One actual original source covers one disjoint slice of the ticket geometry/policy roster. */
+    void originalCanonicalTicketReplay(DeviceType family, CanonicalTicketCohort cohort) {
         originalRankLocalReplay(family,1,[&](const auto& devices) {
             std::vector<OriginalMappedComponentProgram> programs;
-            for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,10>{{
-                {8,3072},{512,3072},{4800,3072},{19,67},{128,3072},{19,67},{19,257},{19,513},{640,2560},{4480,2560}}})
-                programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
-            programs.push_back({OriginalMappedComponentProgram::Kind::TicketCompletion,4480,2560,4,true});
+            if (cohort == CanonicalTicketCohort::Full) {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,5>{{
+                    {8,3072},{512,3072},{4800,3072},{19,67},{6,4096}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+            } else if (cohort == CanonicalTicketCohort::Varying) {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,4>{{
+                    {128,3072},{19,67},{19,257},{19,513}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+            } else {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,2>{{
+                    {640,2560},{4480,2560}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+                programs.push_back({OriginalMappedComponentProgram::Kind::TicketCompletion,4480,2560,4,true});
+            }
             OriginalMappedComponentSource original(devices,programs);
-            runCanonicalContributorCompletionReplay(original,devices[0],programs.back());
-            for(std::size_t profile=0;profile+1<programs.size();++profile)
-                runCanonicalRouteTicketReuseProof(original,devices[0],programs[profile].rows,programs[profile].width,
-                    profile<4?TicketRoutePattern::Full:TicketRoutePattern::Varying);
+            const std::size_t ticketCount = cohort == CanonicalTicketCohort::HighAndCompletion
+                ? programs.size() - 1 : programs.size();
+            if (cohort == CanonicalTicketCohort::HighAndCompletion)
+                runCanonicalContributorCompletionReplay(original,devices[0],programs.back());
+            const auto pattern = cohort == CanonicalTicketCohort::Full
+                ? TicketRoutePattern::Full : TicketRoutePattern::Varying;
+            for(std::size_t profile=0;profile<ticketCount;++profile)
+                runCanonicalRouteTicketReuseProof(original,devices[0],programs[profile].rows,programs[profile].width,pattern);
         });
     }
     /** @brief Original sparse row/stride record; runtime ownership still comes from real discovery. */
@@ -1408,7 +1472,7 @@ namespace
         originalRankLocalReplay(families,[&](const auto& devices) {
             std::vector<OriginalMappedComponentProgram> programs;
             for(const auto& profile:profiles)programs.push_back({OriginalMappedComponentProgram::Kind::Sparse,
-                profile.rows,profile.width,profile.epochs,profile.retained});
+                profile.rows,profile.width,profile.epochs,profile.retained,profile.ownership});
             OriginalMappedComponentSource original(devices,programs);
             for(const auto& profile:profiles)runSparseCanonicalRouteExchange(original,devices[0],devices[1],
                 profile.rows,profile.width,profile.epochs,profile.retained,profile.stride,profile.ownership);
@@ -1427,16 +1491,61 @@ namespace
 
 
 TEST(Test__MappedActivationPacketCUDAAndROCm,
-     CPUCanonicalRouteTicketReusesSafelyOnCUDA)
+     CPUCanonicalRouteTicketFullReusesSafelyOnCUDA)
 {
-    originalCanonicalTicketReplay(DeviceType::CUDA);
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::Full);
 }
 
 TEST(Test__MappedActivationPacketCUDAAndROCm,
-     CPUCanonicalRouteTicketReusesSafelyOnROCm)
+     CPUCanonicalRouteTicketVaryingReusesSafelyOnCUDA)
 {
-    originalCanonicalTicketReplay(DeviceType::ROCm);
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::Varying);
 }
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnCUDA)
+{
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::HighAndCompletion);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketFullReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::Full);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketVaryingReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::Varying);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::HighAndCompletion);
+}
+
+#ifdef HAVE_CUDA
+#include "HostedDispatchPayloadReplay.inc"
+
+/** @test Original bulk capture skips empty and abort payload work and replays mixed live FP32/fixed returns. */
+TEST(Test__MappedActivationPacketCUDAAndROCm, CUDACountedCanonicalReturnReplay)
+{
+    originalRankLocalReplay(DeviceType::CUDA, 1, [&](const auto &devices) {
+        using Program = OriginalMappedComponentProgram;
+        constexpr auto work = MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows;
+        const std::vector<Program> programs{
+            {.kind=Program::Kind::Ticket,.rows=37,.width=257,.epochs=20,.retained=true,.canonical_work=work},
+            {.kind=Program::Kind::Ticket,.rows=641,.width=513,.epochs=20,.retained=true,.canonical_work=work},
+        };
+        OriginalMappedComponentSource original(devices, programs);
+        for (const auto &program : programs)
+            runCanonicalRouteTicketReuseProof(original, devices.front(), program.rows,
+                static_cast<std::int32_t>(program.width), TicketRoutePattern::Varying, work);
+    });
+}
+#endif
 
 TEST(Test__MappedActivationPacketCUDAAndROCm,
      SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync)

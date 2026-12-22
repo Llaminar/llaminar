@@ -2639,3 +2639,74 @@ TEST(Test__WorkspaceAllocator, PersistentParticipantRejectsTransientCPUGroupedBu
     EXPECT_EQ(authority->claimedBytes(DeviceId::cpu(),PhysicalMemoryOwner::ExecutionWorkspace,
         PhysicalMemoryMaterializationKind::NewAllocation),0u);
 }
+
+/**
+ * @test Track 31B trimmed terminal stages (e.g. single-row hc_head_read_down in
+ *       a 512-row --no-mtp prefill bucket) must preserve their declared row
+ *       count during SerialDeviceFamilyLargestParticipant materialization so
+ *       they match the exact preflight capacity without inflating to 512 rows.
+ */
+TEST(Test__WorkspaceAllocator, TrimmedSingleRowPrefillStagePreservesDeclaredRowExtent)
+{
+    if (!hasCPUBackend())
+        initCPUBackend(-1);
+    const auto cpu = DeviceId::cpu();
+    auto authority = makeWorkspaceAuthority(cpu, 256u * 1024u);
+    WorkspaceAllocator allocator(authority);
+
+    ComputeGraph decode_graph;
+    decode_graph.addNode(
+        "hc_head_read_down",
+        std::make_unique<DeclaredShapeWorkspaceStage>(
+            cpu, std::vector<size_t>{1, 10240}, std::vector<size_t>{1, 320},
+            /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true),
+        cpu);
+
+    ComputeGraph prefill_512_graph;
+    auto trimmed_head = std::make_unique<DeclaredShapeWorkspaceStage>(
+        cpu, std::vector<size_t>{1, 10240}, std::vector<size_t>{1, 320},
+        /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true);
+    auto *trimmed_head_ptr = trimmed_head.get();
+    prefill_512_graph.addNode("hc_head_read_down", std::move(trimmed_head), cpu);
+
+    auto preflight_hints = tinyHints();
+    preflight_hints.batch_size = 1;
+    preflight_hints.max_seq_len = 1;
+    preflight_hints.serial_family_max_rows = 512;
+    preflight_hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+    WorkspaceBudgetConfig budget;
+    budget.min_budget = budget.max_budget = 256u * 1024u;
+
+    ASSERT_TRUE(allocator.allocateForGraphFamily(
+        decode_graph,
+        WorkspaceGraphParticipantRole::Decode,
+        {WorkspaceGraphParticipant{
+            .graph = &prefill_512_graph,
+            .role = WorkspaceGraphParticipantRole::Prefill,
+        }},
+        preflight_hints,
+        {},
+        budget));
+    auto *workspace = allocator.getDeviceWorkspace(cpu);
+    ASSERT_NE(workspace, nullptr);
+    const size_t published_bytes = workspace->getBufferSize("declared_shape_scratch");
+    const uint64_t generation = allocator.deviceGeneration(cpu);
+
+    // Materialize the 512-row prefill bucket with LargestParticipant policy:
+    // hc_head_read_down declares m=1 < max_seq_len=512 and must NOT inflate to 512.
+    auto prefill_hints = preflight_hints;
+    prefill_hints.max_seq_len = 512;
+    prefill_hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant;
+    ASSERT_TRUE(allocator.allocateForGraphFamily(
+        prefill_512_graph,
+        WorkspaceGraphParticipantRole::Prefill,
+        {},
+        prefill_hints,
+        {},
+        budget));
+    EXPECT_EQ(trimmed_head_ptr->boundWorkspace(), workspace);
+    EXPECT_EQ(workspace->getBufferSize("declared_shape_scratch"), published_bytes);
+    EXPECT_EQ(allocator.deviceGeneration(cpu), generation);
+}

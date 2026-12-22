@@ -26,6 +26,29 @@ namespace llaminar2
     class NativeVocabularyAllGatherStage final : public IComputeStage, public IWorkspaceConsumer
     {
     public:
+        /** @brief Wire payload specialization over the admitted vocabulary pair. */
+        enum class PayloadMode : std::uint8_t
+        {
+            FullVocabulary,      ///< Transport full `[live_rows, local_vocabulary]` FP32 logits and assemble row-major.
+            ShardArgmaxPairs,    ///< Transport only `[live_rows, 2]` `(val, global_id)` pairs into disjoint rank-major slice.
+            ShardArgmaxTop2Quads,///< Transport `[live_rows, 4]` `(top1_val, top1_global_id, top2_val, 0)` quads for Dynamic MTP 2.0.
+        };
+
+        /** @brief Row-major full-vocabulary placement strategy (Track 25B direct PeerPush vs rank-major transpose). */
+        enum class PlacementMode : std::uint8_t
+        {
+            Auto,               ///< Use DirectPeerPush when local PeerPush binding is admitted; else rank-major transpose.
+            DirectPeerPush,     ///< Require direct 2D-tiled row-major PeerPush placement with zero workspace (hard error if unavailable).
+            RankMajorTranspose, ///< Explicit rank-major allgather + column-shard transpose (benchmark/non-P2P baseline).
+        };
+
+        /** @brief 64-byte-aligned FP32 element offset in `full_logits` where gathered rank-major pairs begin. */
+        static constexpr std::size_t shardArgmaxGatherOffsetFloats(int row_capacity) noexcept
+        {
+            const std::size_t send_floats = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1) * 2u;
+            return (send_floats + 15u) & ~std::size_t(15u);
+        }
+
         /** @brief Immutable participant geometry and already admitted tensor owners. */
         struct Params
         {
@@ -39,6 +62,8 @@ namespace llaminar2
             int participant = -1;
             BufferId input_id = BufferId::LOGITS_LOCAL;
             BufferId output_id = BufferId::LOGITS;
+            PayloadMode payload_mode = PayloadMode::FullVocabulary;
+            PlacementMode placement_mode = PlacementMode::Auto;
             std::string stage_name;
             unsigned long long *payload_bytes = nullptr; ///< Optional device-owned transport evidence.
         };

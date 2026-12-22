@@ -12,6 +12,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../../SourceShardReader.h"
 #include "execution/moe/DeviceMoERebalanceABI.h"
 
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "utils/Logger.h"
 
 namespace llaminar2::test
 {
@@ -97,13 +99,7 @@ namespace llaminar2::test
 
         std::string readFile(const fs::path &path)
         {
-            std::ifstream input(path);
-            if (!input)
-                return {};
-
-            std::ostringstream buffer;
-            buffer << input.rdbuf();
-            return buffer.str();
+            return llaminar2::test_support::readSourceFileOrFamily(path);
         }
 
         /**
@@ -240,9 +236,9 @@ namespace llaminar2::test
             for (const auto predicate : {
                 "config_.moe_rebalance.mode!=MoERebalanceRuntimeMode::Dynamic",
                 "moe_pipeline_stage_bindings_.size()!=moe_pipeline_prepared_plan_->stages().size()",
-                "constboolall_no_peer=std::all_of(",
-                "binding&&binding->owners().authority->noPeerResidency().has_value()",
-                "if(all_no_peer)returntrue;"})
+                "constboolall_stationary_or_no_peer=std::all_of(",
+                "binding->owners().authority->noPeerResidency().has_value()||binding->owners().authority->stationaryTensorShardResidency().has_value()",
+                "if(all_stationary_or_no_peer)returntrue;"})
             {
                 const auto gate = pipeline.find(predicate);
                 if (gate == std::string::npos || gate >= pipeline_launch)
@@ -1789,13 +1785,14 @@ namespace llaminar2::test
         EXPECT_NE(runtime.find("participantMaskCount(resident_mask) > 1u"), std::string::npos)
             << "Host-published placement banks must mark whether hot-cache stats can ever be useful.";
 
-        auto expectStaticFastSkip = [](const std::string &source, const char *label)
+        auto expectStaticFastSkip = [](const std::string &source,
+                                       const char *load_marker, const char *label)
         {
             const size_t helper_pos =
                 source.find("runtime_resolve_decode_dispatch");
             ASSERT_NE(helper_pos, std::string::npos) << label;
             const size_t helper_end =
-                source.find("int default_load[kDeviceMoEMaxParticipants]", helper_pos);
+                source.find(load_marker, helper_pos);
             ASSERT_NE(helper_end, std::string::npos) << label;
             const std::string prefix = source.substr(helper_pos, helper_end - helper_pos);
             EXPECT_NE(
@@ -1814,8 +1811,8 @@ namespace llaminar2::test
                 << label << " must maintain the gate after device-side rebalance applies.";
         };
 
-        expectStaticFastSkip(cuda, "CUDA");
-        expectStaticFastSkip(rocm, "ROCm");
+        expectStaticFastSkip(cuda, "auto &default_load = scratch.default_load", "CUDA");
+        expectStaticFastSkip(rocm, "int default_load[kDeviceMoEMaxParticipants]", "ROCm");
     }
 
     /**
@@ -1906,7 +1903,9 @@ namespace llaminar2::test
             if (std::string_view(backend) == "CUDA")
             {
                 expect_requirement_before_shape(
-                    "softmax_topk_decode_runtime_kernel(");
+                    "softmax_topk_decode_runtime_body(");
+                expect_requirement_before_shape(
+                    "softmax_topk_decode_independent_body(");
                 expect_requirement_before_shape(
                     "decode_route_select_runtime_kernel(");
             }
@@ -1931,9 +1930,9 @@ namespace llaminar2::test
         ASSERT_NE(helper, std::string::npos)
             << "CUDA decode runtime routing should share the block-wide top-k helper.";
 
-        const size_t begin = cuda.find("__global__ void softmax_topk_decode_runtime_kernel(");
+        const size_t begin = cuda.find("void softmax_topk_decode_runtime_body(");
         ASSERT_NE(begin, std::string::npos);
-        const size_t end = cuda.find("__global__ void decode_route_select_runtime_kernel(", begin);
+        const size_t end = cuda.find("void softmax_topk_decode_independent_body(", begin);
         ASSERT_NE(end, std::string::npos);
         const std::string body = cuda.substr(begin, end - begin);
 
@@ -2792,7 +2791,7 @@ namespace llaminar2::test
         const std::string contents = readFile(graph_path);
         ASSERT_FALSE(contents.empty()) << graph_path;
 
-        const size_t ffn_start = contents.find("ComputeGraph Qwen35MoEGraph::buildFFNGraph(");
+        const size_t ffn_start = contents.find("ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(");
         ASSERT_NE(ffn_start, std::string::npos);
         const size_t ffn_end = contents.find("// =====================================================================",
                                              contents.find("Stage 3: MoE Expert Compute", ffn_start));
@@ -2801,7 +2800,7 @@ namespace llaminar2::test
 
         EXPECT_NE(ffn_body.find("use_mtp_runtime_table = mtp_sidecar_context"),
                   std::string::npos);
-        EXPECT_NE(ffn_body.find("std::max(config_.n_layers, layer_idx - config_.pp_layer_offset + 1)"),
+        EXPECT_NE(ffn_body.find("std::max(core_.config().n_layers, layer_idx - core_.config().pp_layer_offset + 1)"),
                   std::string::npos);
         EXPECT_EQ(ffn_body.find("std::max(config_.n_layers, layer_idx + 1)"),
                   std::string::npos)
@@ -2920,11 +2919,15 @@ namespace llaminar2::test
         const std::string contents = readFile(graph_path);
         ASSERT_FALSE(contents.empty()) << graph_path;
 
-        const size_t ffn_start = contents.find("ComputeGraph Qwen35MoEGraph::buildFFNGraph(");
+        const size_t ffn_start = contents.find("ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(");
         ASSERT_NE(ffn_start, std::string::npos);
         const size_t set_terminal = contents.find("graph.setTerminalNode(ffn_terminal)", ffn_start);
         ASSERT_NE(set_terminal, std::string::npos);
-        const std::string ffn_body = contents.substr(ffn_start, set_terminal - ffn_start);
+        const size_t overlay_start = contents.find("void MoERoutedFFNService::buildFFNExpertOverlayBranch(");
+        ASSERT_NE(overlay_start, std::string::npos);
+        const std::string ffn_body =
+            contents.substr(ffn_start, set_terminal - ffn_start) + "\n" +
+            contents.substr(overlay_start);
 
         EXPECT_NE(ffn_body.find("first_device_rebalance_decode_layer"), std::string::npos);
         EXPECT_NE(ffn_body.find("last_device_rebalance_decode_layer"), std::string::npos);
@@ -2932,8 +2935,8 @@ namespace llaminar2::test
         EXPECT_NE(ffn_body.find("grouped_main_verifier_layer"), std::string::npos);
         EXPECT_NE(ffn_body.find("device_rebalance_decode_layer"), std::string::npos);
         EXPECT_NE(ffn_body.find("total_tokens == 1"), std::string::npos);
-        EXPECT_NE(ffn_body.find("layer_idx == config_.pp_layer_offset"), std::string::npos);
-        EXPECT_NE(ffn_body.find("config_.compute_all_position_logits"), std::string::npos)
+        EXPECT_NE(ffn_body.find("layer_idx == core_.config().pp_layer_offset"), std::string::npos);
+        EXPECT_NE(ffn_body.find("core_.config().compute_all_position_logits"), std::string::npos)
             << "Grouped all-position MTP rows must create the production decode-maintenance binding.";
         EXPECT_NE(ffn_body.find("device_side_graph_rebalance_candidate ="), std::string::npos);
         EXPECT_EQ(ffn_body.find("device_side_graph_rebalance_candidate =\n            false"),
@@ -3075,14 +3078,14 @@ namespace llaminar2::test
         EXPECT_NE(
             ffn_body.find(
                 "expert_params.my_socket_id =\n"
-                "                    std::max(0, config_.tp_device_idx)"),
+                "                    std::max(0, core_.config().tp_device_idx)"),
             std::string::npos)
             << "Standard LocalTP expert stages must use the participant-local "
                "graph identity instead of shared mutable TP-context state.";
         EXPECT_NE(
             ffn_body.find(
                 "expert_params.participant_count =\n"
-                "                    config_.tp_ctx && config_.tp_ctx->degree() > 0"),
+                "                    core_.config().tp_ctx && core_.config().tp_ctx->degree() > 0"),
             std::string::npos)
             << "Expert stages must carry the typed TP context's full domain size "
                "for variable 2+ card domains.";
@@ -3193,7 +3196,7 @@ namespace llaminar2::test
             << "Collective payload slots must use the canonical descriptor-aware wire-stride contract.";
         EXPECT_NE(ffn_body.find("moe_rebalance_transfer_states_"), std::string::npos)
             << "The legacy split copy/apply path must share one transfer stream/event state.";
-        EXPECT_NE(contents.find("ComputeGraph Qwen35MoEGraph::buildDeviceMoERebalanceMaintenanceGraph"),
+        EXPECT_NE(contents.find("ComputeGraph MoERoutedFFNService::buildDeviceMoERebalanceMaintenanceGraph"),
                   std::string::npos)
             << "The maintenance graph hook owns rolling-window device rebalance replay when enabled.";
         EXPECT_EQ(contents.find("moe_device_rebalance_maintenance_apply"),
@@ -3250,9 +3253,18 @@ namespace llaminar2::test
             << "Histogram sidebands and the legacy payload path use gathers, not activation allreduces.";
         EXPECT_NE(ffn_body.find("moe_rebalance_histogram_sideband"),
                   std::string::npos);
-        EXPECT_NE(ffn_body.find("std::max<uint32_t>(1u, wave_count)"),
-                  std::string::npos)
-            << "Even diagnostic histogram sidebands must be sized by the rolling wave, not the full model.";
+        const auto histogram_sideband_begin = ffn_body.find("auto makeGraphRebalanceStateSidebands");
+        const auto histogram_sideband_end = ffn_body.find("auto takeGraphRebalanceStateSidebands");
+        ASSERT_NE(histogram_sideband_begin, std::string::npos);
+        ASSERT_NE(histogram_sideband_end, std::string::npos);
+        ASSERT_LT(histogram_sideband_begin, histogram_sideband_end);
+        const auto histogram_sideband = ffn_body.substr(histogram_sideband_begin,
+            histogram_sideband_end - histogram_sideband_begin);
+        EXPECT_NE(histogram_sideband.find("DeviceMoERebalanceWorkspaceCapacity::fromRuntime(binding.config"),
+                  std::string::npos);
+        EXPECT_NE(histogram_sideband.find("capacity.matchesHistogramConfig(binding.config)"), std::string::npos);
+        EXPECT_NE(histogram_sideband.find("capacity.localHistogramWords()"), std::string::npos)
+            << "Even diagnostic histogram sidebands must use the admitted rolling-wave wire extent.";
         EXPECT_EQ(ffn_body.find("moe_rebalance_directory_sideband"),
                   std::string::npos)
             << "Collective payload transfer should not allgather peer descriptor directories.";
@@ -4007,10 +4019,10 @@ namespace llaminar2::test
         EXPECT_EQ(qwen35_moe.find("config_.tp_ctx->myIndex()"),
                   std::string::npos)
             << "MoE graph construction must not query shared LocalTP current-device state.";
-        EXPECT_NE(qwen35_moe.find("std::max(0, config_.tp_device_idx)"),
+        EXPECT_NE(qwen35_moe.find("std::max(0, core_.config().tp_device_idx)"),
                   std::string::npos);
         EXPECT_NE(qwen35_moe.find(
-                      "config_.tp_device_idx ==\n"
+                      "core_.config().tp_device_idx ==\n"
                       "                                    canonical_route_root_participant"),
                   std::string::npos)
             << "Canonical route ownership must be selected from the participant-local graph identity.";
@@ -4437,7 +4449,7 @@ namespace llaminar2::test
                "allocation boundary";
         EXPECT_NE(
             withoutWhitespace(qwen_graph).find(
-                "if(!joint_local_target&&hasActiveExpertMask(local_params.expert_mask)&&"
+                "if(!joint_local_target&&core_.hasActiveExpertMask(local_params.expert_mask)&&"
                 "!MoELocalExpertStage::prepareExpertGemmEngines("),
             std::string::npos)
             << "The continuation graph must retain a mapped endpoint whose "
@@ -6276,9 +6288,9 @@ namespace llaminar2::test
         ASSERT_FALSE(directory.empty()) << directory_path;
 
         const size_t reset_start =
-            contents.find("void Qwen35MoEGraph::resetState(void *execution_stream)");
+            contents.find("void MoERoutedFFNService::resetState(void *execution_stream)");
         ASSERT_NE(reset_start, std::string::npos);
-        const size_t reset_end = contents.find("void Qwen35MoEGraph::resetPrefixCacheRuntimeStateWithoutSnapshot",
+        const size_t reset_end = contents.find("void MoERoutedFFNService::resetPrefixCacheRuntimeStateWithoutSnapshot",
                                                reset_start);
         ASSERT_NE(reset_end, std::string::npos);
         const std::string reset_body = contents.substr(reset_start, reset_end - reset_start);
@@ -6809,9 +6821,9 @@ namespace llaminar2::test
     {
         const fs::path root = findRepoRoot();
         const fs::path decode_path =
-            root / "src/v2/kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip";
+            root / "src/v2/kernels/rocm/gemm/ROCmMoEGroupedDecodeKernels.hip";
         const fs::path prefill_path =
-            root / "src/v2/kernels/rocm/gemm/ROCmMoEGroupedPrefillKernels.hip";
+            root / "src/v2/kernels/rocm/gemm/ROCmMoEGroupedPrefillShardImpl.hip.inc";
         ASSERT_TRUE(fs::exists(decode_path)) << decode_path;
         ASSERT_TRUE(fs::exists(prefill_path)) << prefill_path;
 
@@ -6933,8 +6945,8 @@ namespace llaminar2::test
         };
 
         require_fused_publication(cuda_contents,
+                                  "void softmax_topk_decode_runtime_body(",
                                   "__global__ void softmax_topk_decode_runtime_kernel(",
-                                  "__global__ void decode_route_select_runtime_kernel(",
                                   "CUDA softmax-topk");
         require_fused_publication(cuda_contents,
                                   "__global__ void decode_route_select_runtime_kernel(",
@@ -6994,7 +7006,7 @@ namespace llaminar2::test
 
         EXPECT_NE(
             cuda_kernel.find(
-                "expert_indices[out] = static_cast<float>(selected[k])"),
+                "expert_indices[out] = static_cast<float>(expert)"),
             std::string::npos)
             << "CUDA softmax/top-k must publish final FP32 expert IDs";
         EXPECT_NE(
@@ -7004,7 +7016,7 @@ namespace llaminar2::test
             << "ROCm softmax/top-k must publish final FP32 expert IDs";
         EXPECT_NE(
             cuda_kernel.find(
-                "selected_packet[out] = {static_cast<float>(selected[k]), probability}"),
+                "selected_packet[out] = {static_cast<float>(expert), probability}"),
             std::string::npos)
             << "CUDA owned top-k must publish the unchanged pair without another packing launch";
         EXPECT_NE(
@@ -7310,11 +7322,11 @@ namespace llaminar2::test
             << "Format admission must cover the complete stage runtime interval, including terminal MTP layers";
         EXPECT_NE(graph.find("DeviceMoETransferSlotDirectory::profileForLayerFormats"),
                   std::string::npos)
-            << "Qwen MoE graph construction must merge exact layer formats into one explicit profile";
+            << "Qwen MoE graph construction must group exact layer formats into one explicit family profile";
         EXPECT_NE(graph.find("collectGraphRebalanceTransferProfile"),
                   std::string::npos)
             << "Prefill LLEP and decode maintenance must share the same stage-scoped format admission";
-        EXPECT_NE(graph.find("graphRebalanceTransferDirectoryKey"),
+        EXPECT_NE(graph.find("existing->second->requireCaptureIdentity("),
                   std::string::npos)
             << "Prefill and maintenance must derive persistent transfer storage "
                "identity through one device-domain key builder";
@@ -8733,19 +8745,11 @@ namespace llaminar2::test
                 graph,
                 "rebalance_config.transfer_slot_directory_capacity ="),
             2u);
-        EXPECT_EQ(
-            countOccurrences(graph, "transfer_capacity.active_slots;"),
-            2u);
-        EXPECT_EQ(
-            countOccurrences(graph, "transfer_capacity.total_slots;"),
-            3u)
-            << "Both configs use total addressability and the directory boundary derives its slot count from the typed capacity";
-        EXPECT_EQ(
-            countOccurrences(
-                graph,
-                "transfer_capacity,\n"),
-            4u)
-            << "The typed capacity must cross the helper, production create, prefill, and decode boundaries intact";
+        EXPECT_EQ(countOccurrences(graph, "rebalance_config.transfer_slot_layer_ranges ="), 2u);
+        EXPECT_EQ(countOccurrences(graph, "= graphTransferDirectoryCapacity(rebalance_config);"), 2u)
+            << "Prefill and decode must derive capacity through the same resolver";
+        EXPECT_NE(graph.find("const std::string transfer_key = graphRebalanceDomainKey();"), std::string::npos)
+            << "A different layout must not open a second cache entry for the same domain";
 
         EXPECT_GE(moe_rebalance_abi::kVersion, 16u)
             << "Projection-aware descriptors require the revised host/device ABI";
@@ -8755,7 +8759,7 @@ namespace llaminar2::test
             << "The ABI must retain sealed demand with the cross-domain route identity.";
         EXPECT_NE(abi.find("kCommandHeaderBytes = 128u"), std::string::npos);
         EXPECT_NE(
-            abi.find("kConfigBytes = 140u"),
+            abi.find("kConfigBytes = 152u"),
             std::string::npos);
 
         for (const auto &[backend, source] :
@@ -9033,7 +9037,7 @@ namespace llaminar2::test
             // Inlining/launch annotations are implementation details. Delimit
             // by the next function's name so compiler tuning cannot hide the
             // projected-command invariant checked below.
-            const size_t end = contents.find("void rebalance_copy_bytes(", begin);
+            const size_t end = contents.find("_pack_rebalance_directory(", begin);
             ASSERT_NE(end, std::string::npos) << backend << " compact source descriptor kernel end marker missing";
             const std::string body = contents.substr(begin, end - begin);
 
@@ -9073,7 +9077,7 @@ namespace llaminar2::test
             EXPECT_EQ(contents.find(retired), std::string::npos) << retired;
         const size_t typed_begin = contents.find("bool launchDecodeGateLogitsForGateType(");
         ASSERT_NE(typed_begin, std::string::npos);
-        const size_t typed_end = contents.find("\n}\n\nnamespace llaminar2", typed_begin);
+        const size_t typed_end = contents.find("\n    }\n\n}", typed_begin);
         ASSERT_NE(typed_end, std::string::npos);
         const std::string typed = contents.substr(typed_begin, typed_end - typed_begin);
         const size_t half_begin = typed.find("case llaminar2::TensorType::FP16:");
@@ -9302,11 +9306,11 @@ namespace llaminar2::test
             std::string::npos)
             << "Graph lowering must consume the typed prefill economy boundary.";
         EXPECT_NE(
-            graph.find(
-                "if (gpu_llep_prefill_candidate &&\n"
-                "            !llep_prefill_transport_supported)"),
+            graph.find("if (gpu_llep_prefill_candidate && !native_arrival_transport)"),
             std::string::npos)
             << "Requested GPU LLEP must fail hard when full graph transport is unavailable.";
+        EXPECT_NE(graph.find("Arrival::declare("), std::string::npos)
+            << "Graph lowering must consume the typed arrival-site declaration.";
         EXPECT_NE(
             graph.find(
                 "if (llep_prefill_requested &&\n"
@@ -10167,10 +10171,10 @@ namespace llaminar2::test
         ASSERT_FALSE(graph.empty()) << graph_path;
 
         const size_t capture_start =
-            graph.find("bool Qwen35MoEGraph::capturePrefixCacheRuntimeState(");
+            graph.find("bool MoERoutedFFNService::capturePrefixCacheRuntimeState(");
         ASSERT_NE(capture_start, std::string::npos);
         const size_t restore_start =
-            graph.find("Qwen35MoEGraph::restorePrefixCacheRuntimeState(",
+            graph.find("MoERoutedFFNService::restorePrefixCacheRuntimeState(",
                        capture_start);
         ASSERT_NE(restore_start, std::string::npos);
         const std::string capture_body =
@@ -10229,13 +10233,13 @@ namespace llaminar2::test
                "model-runtime reset boundary instead of reusing request reset.";
         const size_t prefix_reset_start =
             graph.find(
-                "void Qwen35MoEGraph::resetPrefixCacheRuntimeStateWithoutSnapshot(\n"
+                "void MoERoutedFFNService::resetPrefixCacheRuntimeStateWithoutSnapshot(\n"
                 "        void *execution_stream)");
         ASSERT_NE(prefix_reset_start, std::string::npos);
         const size_t prefix_reset_end =
             graph.find(
-                "const Qwen35MoEGraph::GraphSideRebalanceBinding *\n"
-                "    Qwen35MoEGraph::findDeviceMoERebalanceMaintenanceBinding",
+                "const MoERoutedFFNService::GraphSideRebalanceBinding *\n"
+                "    MoERoutedFFNService::findDeviceMoERebalanceMaintenanceBinding",
                 prefix_reset_start);
         ASSERT_NE(prefix_reset_end, std::string::npos);
         const std::string prefix_reset_body =
@@ -10582,9 +10586,9 @@ namespace llaminar2::test
         ASSERT_FALSE(base.empty()) << base_path;
         ASSERT_FALSE(mtp.empty()) << mtp_path;
 
-        EXPECT_NE(base.find("bool QwenGraphBase::usesVocabParallelEmbeddingForCurrentGraph() const"),
+        EXPECT_NE(base.find("bool ParticipantGraphCore::usesVocabParallelEmbeddingForCurrentGraph() const"),
                   std::string::npos);
-        EXPECT_NE(base.find("int QwenGraphBase::embeddingVocabOffsetForCurrentGraph(DeviceId device) const"),
+        EXPECT_NE(base.find("int ParticipantGraphCore::embeddingVocabOffsetForCurrentGraph(DeviceId device) const"),
                   std::string::npos);
         EXPECT_NE(base.find("return usesVocabParallelEmbeddingForCurrentGraph()"),
                   std::string::npos)
@@ -11759,7 +11763,10 @@ namespace llaminar2::test
                 for (const auto signature : {
                          "json requireQFNPath(",
                          "std::uint64_t qfnTPHostPublications(std::size_t participants)",
-                         "json completedQFNRankPathRecords()"})
+                         "json completedQFNRankPathRecords()",
+                         // DeepSeek-V4 chunk invariance reads the completed
+                         // forward-graph records after its observation retired.
+                         "json runChunkInvarianceObserver("})
                 {
                     const auto observer = braceBalancedDeclarationRegion(
                         non_observer_source, signature);

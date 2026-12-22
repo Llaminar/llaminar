@@ -27,9 +27,14 @@
 
 #include "planning/PlanningObservedResource.h"
 #include "MoEOverlayLocalCapacityPlanner.h"
+#include "MoEIntermediateShardStaticGraphAdmission.h"
+#include "MoEIntermediateShardArenaGeometry.h"
+#include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -927,6 +932,22 @@ namespace llaminar2
                         if (domain.name == overlay_plan.continuation_domain)
                         {
                             config.routed_compute_policy = domain.routed_compute_policy;
+                            const bool native_shard = device.is_gpu() && rank_plan.usesLocalTP() &&
+                                continuation_uses_dense_tp && total_shards > 1 &&
+                                domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
+                            const auto shard_path = selectGPUIntermediateShardGraphPath(&overlay_plan, device,
+                                native_shard, profile.deepseek_v4.has_value(), config.mtp_enabled);
+                            config.routed_projection_workspace = routedProjectionWorkspaceOwnership(shard_path);
+                            if (shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
+                                config.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
+                            config.cuda_qfn_persistent_megakernels =
+                                device.is_cuda() &&
+                                profile.flash_next.has_value() &&
+                                hasStationaryTensorShardTopology(overlay_plan);
+                            config.rocm_qfn_persistent_megakernels =
+                                device.is_rocm() &&
+                                profile.flash_next.has_value() &&
+                                domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
@@ -983,6 +1004,16 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
+                if (profile.deepseek_v4)
+                {
+                    const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
+                    if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
+                        !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
+                            [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
+                        throw std::invalid_argument("DeepSeek-V4 overlay BOM lacks the original dense TP assignment");
+                    config.bindTensorParallelAssignment(retained->forRank(config.shard_index));
+                    return;
+                }
                 std::vector<float> weights = configured_weights;
                 if (weights.empty())
                     weights.assign(devices.size(), 1.0f);
@@ -1175,6 +1206,56 @@ namespace llaminar2
                 }
                 if(config.associated_host_memory)config.associated_host_memory=source->originalResource(DeviceId::cpu());
             }
+            // Resolve the opt-in once for the whole continuation cohort. Invalid
+            // placements must not silently execute a different arithmetic policy.
+            if (deepseek4::requiresGroupedRoutedPrefillWorkspace(input.requested_routed_prefill_arithmetic))
+            {
+                if (!profile.deepseek_v4 || !rank_plan.usesLocalTP() || rank_plan.usesLocalPP() ||
+                    !std::all_of(rank_plan.local_tp_devices.begin(), rank_plan.local_tp_devices.end(),
+                        [](const auto &participant) { return participant.toLocalDeviceId().is_cuda(); }))
+                    throw std::invalid_argument("Grouped routed prefill requires a homogeneous local Hopper TP cohort");
+                const auto &m = *profile.deepseek_v4;
+                const auto nativeShard = [](const DevicePlanConfig &config) {
+                    return config.routed_projection_workspace ==
+                        RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+                };
+                const auto sourceEncodings = [&] {
+                    for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+                        for (const auto &[suffix, encoding] : deepseek4::groupedRoutedOriginalEncodings)
+                        {
+                            const auto name = "blk." + std::to_string(layer) + "." + std::string(suffix);
+                            if (std::none_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor) {
+                                    return tensor.name == name && tensor.quant_type == encoding;
+                                })) return false;
+                        }
+                    return true;
+                };
+                const auto supportsGrouped = [&](const DevicePlanConfig &cfg) {
+                    const auto observed = std::find_if(inventory.gpus.begin(), inventory.gpus.end(), [&](const auto &gpu) {
+                        return gpu.type == cfg.device.type && gpu.local_device_id == cfg.device.ordinal;
+                    });
+                    if (observed == inventory.gpus.end())
+                        throw std::logic_error("Grouped routed admission lost its original CUDA inventory member");
+                    return deepseek4::hasGroupedRoutedPost(deepseek4::deepSeekV4CountedRoutedPost({.cuda = true,
+                        .sm_major = observed->compute_capability_major, .sm_minor = observed->compute_capability_minor,
+                        .boundary = deepseek4::PostAttentionBoundary::LocalIntermediateShard,
+                        .routed_arithmetic = input.requested_routed_prefill_arithmetic}));
+                };
+                const bool admitted = m.hidden == 4096 && m.experts == 256 && m.experts_used == 6 &&
+                    static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard)) ==
+                        rank_plan.local_tp_devices.size() && sourceEncodings() &&
+                    std::all_of(configs.begin(), configs.end(), [&](const auto &cfg) {
+                        return !nativeShard(cfg) || (supportsGrouped(cfg) && MoEIntermediateShardArenaGeometry::resolve(profile,
+                            cfg.total_shards, cfg.shard_index, cfg.tensor_parallel_assignment, cfg.first_layer,
+                            cfg.last_layer < 0 ? profile.mainLayerCount() - 1 : std::min(cfg.last_layer, profile.mainLayerCount() - 1),
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate() == 1024);
+                    });
+                if (!admitted)
+                    throw std::invalid_argument("Grouped routed prefill requires the compiled Hopper MXFP4 4096x1024 intermediate shard");
+                for (auto &cfg : configs)
+                    if (nativeShard(cfg))
+                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic = input.requested_routed_prefill_arithmetic;
+            }
             return {.device_inputs = std::move(configs), .resource_devices = std::move(resource_devices),
                 .endpoint_devices = std::move(endpoint_devices), .activation_channel_plan = std::move(activation_channel_plan),
                 .cpu_joint=std::move(cpu_joint)};
@@ -1212,6 +1293,17 @@ namespace llaminar2
             // turn these fixed-BOM inputs into a second live allocation ledger.
             result.device_inputs = std::move(prepared.device_inputs);
 
+            // Auxiliary owners charge the exact same allocator observation as
+            // the fixed graph BOM, including GB10's shared host pool and the
+            // original observation adopted during native context preparation.
+            const auto resourceFor = [&](DeviceId device) -> PhysicalMemoryResource
+            {
+                if (const auto *fixed = result.fixed_memory_plan.physicalPlan().find({rank_plan.rank, device}))
+                    return fixed->resource();
+                const auto [total, available] = inventoryMemory(inventory, device);
+                return withObservedBacking({rank_plan.rank, device, total,
+                    usableMemory(available, device, input)}, inventory);
+            };
             PhysicalMemoryPlanBuilder physical_plan_builder;
             // SERVING POOL (host owner line, exact typed demand, added ONCE for
             // this rank when the fail-closed owner decision produced it).
@@ -1282,14 +1374,17 @@ namespace llaminar2
                 const auto backend=BackendSelector::resolve(domain.backend,devices);
                 if(backend!=CollectiveBackendType::NCCL && backend!=CollectiveBackendType::RCCL)
                     throw std::invalid_argument("GPU expert native context BOM requires original NCCL/RCCL");
+                const int expert_collective_rows = std::max(
+                    1,
+                    input.resident_graph_rows > 0
+                        ? std::min(std::max(1, rank_plan.runtime.max_seq_len), input.resident_graph_rows)
+                        : resolveActivationBufferSeqLen(rank_plan.runtime.max_seq_len, devices.front()));
                 const auto collective=CollectiveMemoryEstimator::localTP(
-                    rank_plan.runtime.max_seq_len,profile.d_model,backend);
+                    expert_collective_rows,profile.d_model,backend);
                 for(const auto device:devices) {
                     if(!resource_devices.contains(device))
                         throw std::invalid_argument("GPU expert native context BOM omitted an original local resource");
-                    const auto [total,available]=inventoryMemory(inventory,device);
-                    physical_plan_builder.add({.world_rank=rank_plan.rank,.device=device,
-                        .total_bytes=total,.admission_available_bytes=usableMemory(available,device,input)},
+                    physical_plan_builder.add(resourceFor(device),
                         PhysicalMemoryOwner::LocalCollective,collective.perDeviceBytes());
                 }
             }
@@ -1300,12 +1395,10 @@ namespace llaminar2
             if (!input.native_context_budgets.empty()) {
                 if (rank_plan.runtime.native_context_preparation)
                     throw std::logic_error("Native birth budget cannot duplicate its live source declaration");
-                const auto [host_total,host_available]=inventoryMemory(inventory,DeviceId::cpu());
-                const PhysicalMemoryResource host{rank_plan.rank,DeviceId::cpu(),host_total,usableMemory(host_available,DeviceId::cpu(),input)};
+                const auto host = resourceFor(DeviceId::cpu());
                 std::vector<PhysicalMemoryResource> devices;
                 for(const auto device:resource_devices)if(device.is_gpu() && quoted_native_contexts.emplace(rank_plan.rank,device).second){
-                    const auto [total,available]=inventoryMemory(inventory,device);
-                    devices.push_back({rank_plan.rank,device,total,usableMemory(available,device,input)});
+                    devices.push_back(resourceFor(device));
                 }
                 const auto native_bom = planningNativeContextBOM(input.native_context_budgets, host, devices);
                 for (const auto& row : native_bom.resources()) physical_plan_builder.add(row);
@@ -1318,13 +1411,9 @@ namespace llaminar2
                 MoEOverlayMigrationStorageKind::PhysicalResidencyFabric) {
                 const auto counts=MoEOverlayCapacityAdmission::executionStreamCounts(overlay_plan,rank_plan.rank,
                     std::max<std::size_t>(1,rank_plan.runtime.moe_rebalance.resolvedMigrationExecutionStreams()));
-                const auto [host_total,host_available]=inventoryMemory(inventory,DeviceId::cpu());
-                const PhysicalMemoryResource host{rank_plan.rank,DeviceId::cpu(),host_total,
-                    usableMemory(host_available,DeviceId::cpu(),input)};
+                const auto host = resourceFor(DeviceId::cpu());
                 for(const auto& [device,count]:counts){
-                    const auto [total,available]=inventoryMemory(inventory,device);
-                    const auto quote=TransferEngine::persistentTransferExecutionLanesBOM(count,host,
-                        {rank_plan.rank,device,total,usableMemory(available,device,input)});
+                    const auto quote=TransferEngine::persistentTransferExecutionLanesBOM(count,host,resourceFor(device));
                     for(const auto& resource:quote.resources())physical_plan_builder.add(resource);
                 }
                 if(!counts.empty()) {
@@ -1346,11 +1435,9 @@ namespace llaminar2
                         return originalMoEOverlayDirectedPeerAccess(inventory,accessor,allocation);});
                     result.physical_gpu_lane_demand=demand;
                     for(const auto& [device,count]:originalMoEOverlayPeerEventCounts(*demand)) {
-                        const auto [total,available]=inventoryMemory(inventory,device);
                         // Both canonical production fabric creators enable economy timing.
                         // Quote actual operation owners; shared stream count is independent.
-                        const auto one=ExpertTierGpuPeerTransferLane::nativeEventsBOM(host,
-                            {rank_plan.rank,device,total,usableMemory(available,device,input)},true);
+                        const auto one=ExpertTierGpuPeerTransferLane::nativeEventsBOM(host,resourceFor(device),true);
                         for(const auto& resource:one.resources()) {
                             PhysicalMemoryBOMBuilder scaled(resource.resource());
                             for(size_t index=0;index<PhysicalMemoryBOM::ownerCount();++index){
@@ -1386,13 +1473,8 @@ namespace llaminar2
                 throw std::invalid_argument("Mapped Batch continuation requires its original retained source inventory");
             for (const auto& [device, channels] : batch_channels)
             {
-                const auto [host_total, host_available] = inventoryMemory(inventory, DeviceId::cpu());
-                const PhysicalMemoryResource host{.world_rank = rank_plan.rank, .device = DeviceId::cpu(),
-                    .total_bytes = host_total,
-                    .admission_available_bytes = usableMemory(host_available, DeviceId::cpu(), input)};
-                const auto [total, available] = inventoryMemory(inventory, device);
-                const PhysicalMemoryResource gpu{.world_rank = rank_plan.rank, .device = device,
-                    .total_bytes = total, .admission_available_bytes = usableMemory(available, device, input)};
+                const auto host = resourceFor(DeviceId::cpu());
+                const auto gpu = resourceFor(device);
                 const auto add = [&](const PhysicalMemoryPlan& contribution) {
                     for (const auto& resource : contribution.resources()) physical_plan_builder.add(resource);
                 };
@@ -1424,13 +1506,8 @@ namespace llaminar2
             for (const auto device : local_grant_gpus)
             {
                 if (cold_publication_priced.contains(device)) continue;
-                const auto [host_total, host_available] = inventoryMemory(inventory, DeviceId::cpu());
-                const PhysicalMemoryResource host{.world_rank = rank_plan.rank, .device = DeviceId::cpu(),
-                    .total_bytes = host_total,
-                    .admission_available_bytes = usableMemory(host_available, DeviceId::cpu(), input)};
-                const auto [total, available] = inventoryMemory(inventory, device);
-                const PhysicalMemoryResource gpu{.world_rank = rank_plan.rank, .device = device,
-                    .total_bytes = total, .admission_available_bytes = usableMemory(available, device, input)};
+                const auto host = resourceFor(DeviceId::cpu());
+                const auto gpu = resourceFor(device);
                 const auto cold_publication = MoEOverlayActivationBatchResources::coldPublicationBOM(host, gpu);
                 for (const auto& resource : cold_publication.resources())
                     physical_plan_builder.add(resource);
@@ -1457,11 +1534,7 @@ namespace llaminar2
                     const auto declaration = MoEOverlayNodeLocalRouteExchange::declareStorage(
                         {.devices=devices,.root_device=root,.identity="continuation:"+continuation->name},
                         rows, profile.expert_used_count, profile.d_model);
-                    const auto [ht,ha] = inventoryMemory(inventory,DeviceId::cpu());
-                    const auto [gt,ga] = inventoryMemory(inventory,root);
-                    const auto bom = declaration.bom(
-                        {rank_plan.rank,DeviceId::cpu(),ht,usableMemory(ha,DeviceId::cpu(),input)},
-                        {rank_plan.rank,root,gt,usableMemory(ga,root,input)});
+                    const auto bom = declaration.bom(resourceFor(DeviceId::cpu()), resourceFor(root));
                     for (const auto& resource:bom.resources()) physical_plan_builder.add(resource);
                 }
             }
@@ -1474,11 +1547,7 @@ namespace llaminar2
                     throw std::invalid_argument("Follower terminal BOM changed its original retained slot geometry");
                 const auto cache_count = MoEOverlayActivationChannelPlanner::followerCaptureCacheCount(
                     input.activation_channel_row_capacity, family, input.activation_prefill_graph_rows);
-                const auto [host_total, host_available] = inventoryMemory(inventory, DeviceId::cpu());
-                const PhysicalMemoryResource host{
-                    .world_rank = rank_plan.rank, .device = DeviceId::cpu(),
-                    .total_bytes = host_total,
-                    .admission_available_bytes = usableMemory(host_available, DeviceId::cpu(), input)};
+                const auto host = resourceFor(DeviceId::cpu());
                 bool terminal_holder_priced=false;
                 for (const auto& channel : result.activation_channel_plan.channels)
                 {
@@ -1487,11 +1556,7 @@ namespace llaminar2
                     {
                         if (!endpoint.device.is_gpu())
                             throw std::invalid_argument("Native follower terminals require original GPU endpoints");
-                        const auto [total, available] = inventoryMemory(inventory, endpoint.device);
-                        const PhysicalMemoryResource gpu = withObservedBacking({
-                            .world_rank = rank_plan.rank, .device = endpoint.device,
-                            .total_bytes = total,
-                            .admission_available_bytes = usableMemory(available, endpoint.device, input)}, inventory);
+                        const auto gpu = resourceFor(endpoint.device);
                         for (std::size_t cache = 0; cache < cache_count; ++cache)
                         {
                             if(!terminal_holder_priced){
@@ -1513,6 +1578,29 @@ namespace llaminar2
                             }
                         }
                     }
+                }
+            }
+
+            // An ordinary colocated DeepSeek continuation owns one exclusive
+            // directory shared between serial publisher stages, not per graph
+            // bucket. The host part is a temporary cold roster upload only.
+            if (const auto ordinary = profile.deepseek_v4 && family.max_mtp_draft_depth == 0 && family.mtp_source_layers.empty()
+                    ? deepseek4::OrdinaryResidentRequest::from(family.max_request_count, rank_plan.runtime.mtp) : std::nullopt)
+            {
+                const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
+                    ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
+                if (!input.cluster_inventory)
+                    throw std::invalid_argument("DeepSeek-V4 hosted dispatch planning requires the original execution communicator");
+                if (const auto hosted = ordinary->hostedTopology(overlay_plan, rank_plan.rank,
+                        input.cluster_inventory->world_size, transfer))
+                {
+                    const MoEOverlayHostedDispatchArenaGeometry outbound{
+                        family.first_model_layer, family.main_layer_count,
+                        input.activation_channel_row_capacity, static_cast<std::uint32_t>(hosted->cpu_members.size())};
+                    physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.bytes());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.directoryOffset());
                 }
             }
 
@@ -1598,19 +1686,14 @@ namespace llaminar2
             }
 
             const auto policy_workspace = rank_plan.runtime.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic
-                ? declareMoEOverlayDynamicPolicyWorkspace(*input.overlay_plan, static_cast<std::uint32_t>(profile.expert_count))
+                ? declareMoEOverlayDynamicPolicyWorkspace(
+                      *input.overlay_plan,
+                      static_cast<std::uint32_t>(profile.expert_count),
+                      static_cast<std::uint32_t>(family.routedLayerCapacity()))
                 : std::optional<MoEOverlayDynamicPolicyWorkspaceDeclaration>{};
             for (const DeviceId device : resource_devices)
             {
-                const auto [total_bytes, available_bytes] =
-                    inventoryMemory(inventory, device);
-                const PhysicalMemoryResource resource = withObservedBacking({
-                    .world_rank = rank_plan.rank,
-                    .device = device,
-                    .total_bytes = total_bytes,
-                    .admission_available_bytes = usableMemory(
-                        available_bytes, device, input),
-                }, inventory);
+                const auto resource = resourceFor(device);
                 const std::size_t activation_staging_bytes =
                     result.activation_channel_plan.stagingBytesFor(
                         rank_plan.rank, device);
@@ -1618,6 +1701,37 @@ namespace llaminar2
                 const auto continuation = std::find_if(result.device_inputs.begin(), result.device_inputs.end(),
                     [&](const auto &config) { return config.device == device &&
                         config.execution_role == DeviceExecutionMemoryRole::ContinuationGraph; });
+                if (!device.is_cuda() || continuation == result.device_inputs.end())
+                    captured_inventory.cuda_arrival_owners = {};
+                if (device.is_gpu() && continuation == result.device_inputs.end() &&
+                    endpoint_devices.contains(device) &&
+                    input.activation_batch_inventory &&
+                    profile.flash_next &&
+                    input.overlay_plan &&
+                    input.overlay_plan->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident)
+                {
+                    // Pure RoutedExpertParticipant GPU followers never instantiate
+                    // trunk main-forward, verifier, MTP sidecar, or controller graphs;
+                    // they retain exactly one mapped follower graph per distinct
+                    // (graph_family_ordinal, physical_rows) shape plus optional dynamic
+                    // finite-epoch helpers (added below).
+                    std::set<std::pair<std::size_t, int>> follower_shapes;
+                    for (const auto &source : input.activation_batch_inventory->sources())
+                    {
+                        if (source.physical_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.physical_rows);
+                        if (source.maximum_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.maximum_rows);
+                    }
+                    for (const int rows : input.activation_prefill_graph_rows)
+                    {
+                        if (rows > 0)
+                            follower_shapes.emplace(0u, rows);
+                    }
+                    captured_inventory = CapturedGraphExecutableInventory{};
+                    captured_inventory.auxiliary_executable_count =
+                        std::max<std::size_t>(follower_shapes.size(), input.activation_graph_family_count);
+                }
                 if (device.is_gpu() && continuation != result.device_inputs.end())
                 {
                     const auto query_programs = profile.sparseQueryProgramCount();
@@ -1635,6 +1749,19 @@ namespace llaminar2
                     if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.auxiliary_executable_count)
                         throw std::overflow_error("ExpertOverlay ordinary native owner inventory overflows");
                     captured_inventory.auxiliary_executable_count += ordinary;
+                    if (captured_inventory.bounded_megakernel_executable_count > 0u)
+                    {
+                        if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.bounded_megakernel_executable_count)
+                            throw std::overflow_error("ExpertOverlay bounded megakernel ordinary owner inventory overflows");
+                        captured_inventory.bounded_megakernel_executable_count += ordinary;
+                    }
+                    // The copy source is itself executable, and the standalone
+                    // cadence imports it without retiring either owner. Native
+                    // generation/follower parents already pay their base slots.
+                    const auto maintenance = captured_inventory.cuda_arrival_owners.standaloneMaintenanceExecutableCount();
+                    if (maintenance > std::numeric_limits<std::size_t>::max() - captured_inventory.auxiliary_executable_count)
+                        throw std::overflow_error("ExpertOverlay CUDA maintenance owner inventory overflows");
+                    captured_inventory.auxiliary_executable_count += maintenance;
                 }
                 if(device.is_gpu() && endpoint_devices.contains(device) &&
                    rank_plan.runtime.moe_rebalance.mode==MoERebalanceRuntimeMode::Dynamic &&
@@ -1741,7 +1868,6 @@ namespace llaminar2
                     probe != gpu_service_device_bytes.end())
                 {
                     prepared_service_bytes = probe->second;
-                    const auto [host_total, host_available] = inventoryMemory(inventory, DeviceId::cpu());
                     // The planning root may lack this rank's backend: price its
                     // adapter from the owner's declaration. A live native source
                     // means this process owns the device and compiles its backend.
@@ -1755,9 +1881,7 @@ namespace llaminar2
                     else
                         graph_objects = input.native_graph_objects;
                     const auto service_graph_bom = RetainedParticipantGraphExecutable::calibrationBOM(
-                        {.world_rank = rank_plan.rank, .device = DeviceId::cpu(),
-                         .total_bytes = host_total, .admission_available_bytes = usableMemory(host_available, DeviceId::cpu(), input)},
-                        resource, graph_objects);
+                        resourceFor(DeviceId::cpu()), resource, graph_objects);
                     for (const auto& contribution : service_graph_bom.resources())
                         physical_plan_builder.add(contribution);
                 }
@@ -1783,6 +1907,12 @@ namespace llaminar2
                     .add(
                         PhysicalMemoryOwner::ActivationTransportStaging,
                         activation_staging_bytes);
+                // The request vision tower: device weights/workspace on the
+                // continuation GPU, host request/load bytes on the rank's one
+                // host resource (cpu:0, like the other per-rank host owners).
+                if (input.vision_tower && (device == DeviceId::cpu() || device.is_gpu()))
+                    for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                        additions.add(owner, input.vision_tower->bytesFor(device, owner));
                 physical_plan_builder.add(additions.build());
             }
 

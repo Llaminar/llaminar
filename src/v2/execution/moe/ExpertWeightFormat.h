@@ -40,7 +40,7 @@ namespace llaminar2
     struct ExpertWeightFormat
     {
         ExpertWeightFormatKind kind = ExpertWeightFormatKind::Invalid;
-        NativeQuantisedSourceIdentity native_quantised;
+        NativeQuantisedSourceIdentity native_quantised{};
 
         /** @brief Construct a validated quantized source-format identity. */
         [[nodiscard]] static ExpertWeightFormat nativeQuantised(

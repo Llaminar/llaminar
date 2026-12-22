@@ -666,18 +666,17 @@ TEST(Test__RamPrefixStorageBackend, FlashNextAuxiliarySectionsHaveExactLiveOwner
     ASSERT_TRUE(handle.valid());
     ASSERT_TRUE(handle.model_auxiliary_storage);
     ASSERT_EQ(handle.model_auxiliary_storage->size(), 40u);
-    EXPECT_EQ(handle.mainAuxiliaryBlockData(0), handle.model_auxiliary_payload);
-    EXPECT_EQ(handle.mtpAuxiliaryBlockData(0), handle.model_auxiliary_storage->data() + 8);
+    EXPECT_EQ(handle.mainAuxiliaryBlockData(), handle.model_auxiliary_payload);
+    EXPECT_EQ(handle.mtpAuxiliaryBlockData(), handle.model_auxiliary_storage->data() + 8);
     EXPECT_EQ(handle.mainAuxiliaryEndpointData(), handle.model_auxiliary_storage->data() + 12);
     EXPECT_EQ(handle.mtpAuxiliaryEndpointData(), handle.model_auxiliary_storage->data() + 24);
     EXPECT_EQ(handle.total_bytes, 72u);
     auto rows = PrefixPayloadReadLease::sequenceRows(handle);
     EXPECT_EQ(rows.source().layout.modelAuxiliaryBytes(), 12u);
-    EXPECT_EQ(rows.source().mtpAuxiliaryBlockData(0), handle.mtpAuxiliaryBlockData(0));
+    EXPECT_EQ(rows.source().mtpAuxiliaryBlockData(), handle.mtpAuxiliaryBlockData());
     EXPECT_EQ(rows.source().mainAuxiliaryEndpointData(), nullptr);
     EXPECT_EQ(rows.source().mtpAuxiliaryEndpointData(), nullptr);
     EXPECT_EQ(handle.layout.modelAuxiliaryBytes(), 40u);
-    EXPECT_THROW(handle.mainAuxiliaryBlockData(1), std::out_of_range);
     EXPECT_TRUE(backend.release(handle));
 }
 
@@ -689,14 +688,14 @@ TEST(Test__RamPrefixStorageBackend, FlashNextAuxiliaryAllowsZeroPoolStrideAndChe
     RamPrefixStorageBackend backend(256u);
     auto handle = backend.allocate(keyFor(0), layout);
     ASSERT_TRUE(handle.valid());
-    EXPECT_EQ(handle.mainAuxiliaryBlockData(0), nullptr);
+    EXPECT_EQ(handle.mainAuxiliaryBlockData(), nullptr);
     EXPECT_EQ(handle.mainAuxiliaryEndpointData(), handle.model_auxiliary_payload);
     EXPECT_EQ(handle.layout.modelAuxiliaryBytes(), 20u);
     EXPECT_TRUE(backend.release(handle));
     layout.main_auxiliary.kind.reset();
     EXPECT_FALSE(backend.allocate(keyFor(1), layout).valid());
     layout.main_auxiliary.kind = CacheAuxiliaryStateKind::QwenFlashNext;
-    layout.main_auxiliary.bytes_per_attention_layer = std::numeric_limits<size_t>::max();
+    layout.main_auxiliary.block_bytes = std::numeric_limits<size_t>::max();
     EXPECT_FALSE(backend.allocate(keyFor(2), layout).valid());
 }
 

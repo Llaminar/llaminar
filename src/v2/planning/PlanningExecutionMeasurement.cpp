@@ -19,6 +19,7 @@
 #include "backends/IGPUGraphCapture.h"
 #include "backends/RetainedParticipantGraphExecutable.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -227,13 +228,44 @@ namespace llaminar2
         for (size_t window = 0; window < work.size(); ++window)
         {
             const auto start = ticks[2 * window], stop = ticks[2 * window + 1];
-            if (!start || stop <= start) throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped");
+            if (!start || stop <= start)
+                throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped (start=" +
+                    std::to_string(start) + ", stop=" + std::to_string(stop) + ")");
             observations.emplace_back(work[window].unit(), work[window].perInvocation(),
                 double(stop - start) / double(owner.frequency),
                 work[window].provenance() + "; captured fixed-device-clock window=" + std::to_string(window) +
                 "; timed graph replay; final timestamp-bank readback only");
         }
         return observations;
+    }
+
+    std::uint64_t PlanningCapturedGPUClockSampler::sampleSingleWindowTicksFromPreparedParent(
+        const IGPUGraphCapture &graph)
+    {
+        auto &owner = *impl_;
+        owner.requireOriginal();
+        if (owner.sealed != &graph || windowCount() != 1u || !graph.hasExecutable() ||
+            graph.executionStream() != owner.stream.get())
+            throw std::invalid_argument("Captured clock timed transaction lost its original seal");
+        if (!graph.launchOnStream(owner.stream.get()))
+            throw std::runtime_error("Captured clock timed graph submission failed");
+        owner.clock.enqueueReadback(owner.stream);
+        owner.awaitGraphCompletion();
+        const auto ticks = owner.clock.ticks();
+        if (ticks.size() != 2u)
+            throw std::runtime_error("Captured clock returned an incomplete timestamp bank");
+        const auto start = ticks[0], stop = ticks[1];
+        if (!start || stop < start)
+            throw std::runtime_error("Captured clock interval is unwritten, reversed or wrapped (start=" +
+                std::to_string(start) + ", stop=" + std::to_string(stop) + ")");
+        return stop - start;
+    }
+
+    void PlanningCapturedGPUClockSampler::awaitStreamCompletion()
+    {
+        auto &owner = *impl_;
+        owner.requireOriginal();
+        owner.awaitGraphCompletion();
     }
 
     PlanningServiceObservation PlanningExecutionMeasurement::cpu(
@@ -413,6 +445,83 @@ namespace llaminar2
         if(!impl_)throw std::logic_error("Prepared GPU observation was moved");
         impl_->requireOwner();return impl_->body->nodeCount();
     }
+    void PlanningPreparedGPUObservation::stabilizeDeviceClock(
+        double min_warmup_seconds, int max_warmup_launches, double max_warmup_seconds,
+        const IGPUGraphCapture *warmup_body)
+    {
+        if (!impl_) throw std::logic_error("Prepared GPU observation was moved");
+        auto &owner = *impl_;
+        owner.requireOwner();
+        if (owner.state != Impl::State::Prepared || owner.publish)
+            throw std::logic_error("Prepared GPU clock stabilization requires a prepared contiguous GPU observation");
+        if (!std::isfinite(min_warmup_seconds) || min_warmup_seconds <= 0.0 ||
+            !std::isfinite(max_warmup_seconds) || max_warmup_seconds < min_warmup_seconds ||
+            max_warmup_launches <= 0)
+            throw std::invalid_argument("Prepared GPU clock stabilization requires positive bounded duration and launch limits");
+        const IGPUGraphCapture *target_body = warmup_body ? warmup_body : owner.body.get();
+        if (!target_body || !target_body->hasExecutable() || target_body->executionStream() != owner.stream.get())
+            throw std::invalid_argument("Prepared GPU clock stabilization requires an instantiated same-stream warmup body");
+        owner.state = Impl::State::Failed;
+        const auto start_wall = std::chrono::steady_clock::now();
+        int launched = 0;
+        int burst = std::min(4, max_warmup_launches);
+        double prev_body_s = 0.0;
+        double min_body_s = std::numeric_limits<double>::infinity();
+        int stable_bursts = 0;
+        while (launched < max_warmup_launches)
+        {
+            const auto burst_start = std::chrono::steady_clock::now();
+            for (int i = 0; i < burst; ++i)
+            {
+                if (!target_body->launchOnStream(owner.stream.get()))
+                    throw std::runtime_error("Prepared GPU clock stabilization body submission failed");
+            }
+            owner.timer->awaitStreamCompletion();
+            const auto burst_end = std::chrono::steady_clock::now();
+            launched += burst;
+            const double burst_wall = std::max(
+                std::chrono::duration<double>(burst_end - burst_start).count(), 1e-9);
+            const double total_elapsed = std::chrono::duration<double>(burst_end - start_wall).count();
+            const double cur_body_s = burst_wall / static_cast<double>(burst);
+            min_body_s = std::min(min_body_s, cur_body_s);
+            if (prev_body_s > 0.0)
+            {
+                // Steady state: burst latency stopped improving by >6% and stays near
+                // the fastest observed burst (guards against multi-step DPM ramps).
+                if (cur_body_s >= prev_body_s * 0.94 && cur_body_s <= min_body_s * 1.08)
+                    ++stable_bursts;
+                else
+                    stable_bursts = 0;
+            }
+            prev_body_s = cur_body_s;
+            if (launched >= max_warmup_launches || total_elapsed >= max_warmup_seconds)
+                break;
+            if (total_elapsed >= min_warmup_seconds && stable_bursts >= 2)
+                break;
+            // Size uninterrupted ~8 ms bursts so GPUs maintain near-100% command-queue
+            // occupancy across multi-step SMU/PMU boost transitions without sync bubbles.
+            const double target = std::ceil(0.008 / std::max(cur_body_s, 1e-6));
+            const int desired = target > 512.0 ? 512 : std::max(1, static_cast<int>(target));
+            burst = std::min(desired, max_warmup_launches - launched);
+        }
+        owner.state = Impl::State::Prepared;
+    }
+    std::unique_ptr<IGPUGraphCapture> PlanningPreparedGPUObservation::releaseBodyAfterObserve()
+    {
+        if (!impl_) throw std::logic_error("Prepared GPU observation was moved");
+        auto &owner = *impl_;
+        owner.requireOwner();
+        if (owner.state != Impl::State::Consumed || owner.publish)
+            throw std::logic_error("Prepared GPU body transfer requires a consumed contiguous GPU observation");
+        // Retire parent, markers, timer, and clock bank first so only the standalone
+        // production body executable remains live for subsequent phase clock warmup.
+        owner.timer.reset();
+        owner.parent.reset();
+        owner.stop.reset();
+        owner.start.reset();
+        owner.clock.reset();
+        return std::move(owner.body);
+    }
     PlanningServiceObservation PlanningPreparedGPUObservation::observe()
     {
         if(!impl_)throw std::logic_error("Prepared GPU observation was moved");
@@ -420,16 +529,28 @@ namespace llaminar2
         if(owner.state!=Impl::State::Prepared)throw std::logic_error("Prepared GPU observation is incomplete or consumed");
         owner.state=Impl::State::Consumed;
         if(owner.publish) {
-            double seconds=0;
-            const std::array work{owner.work};
+            // Fixed device clocks (e.g. GeForce %globaltimer at 1024 ns steps) can
+            // quantize a single sub-microsecond transfer to stop == start. Exclude
+            // discarded warmup ticks from the positive-sum check and sum raw ticks
+            // across all kTimedInvocations replays so 0-tick quantized samples stay
+            // statistically unbiased while unwritten/reversed/all-zero clocks fail closed.
+            std::uint64_t total_ticks = 0u;
             for(int sample=0;sample<=PlanningExecutionMeasurement::kTimedInvocations;++sample) {
                 // The previous compact readback and Ordering completion retire
                 // before CPU writes these same mapped pages again. No host
                 // submission gap can enter the captured timestamp interval.
                 owner.publish();
-                const auto observed=owner.timer->samplesFromPreparedParent(work,*owner.parent).front();
-                if(sample)seconds+=observed.elapsedSeconds();
+                const auto delta = owner.timer->sampleSingleWindowTicksFromPreparedParent(*owner.parent);
+                if (sample)
+                {
+                    if (delta > std::numeric_limits<std::uint64_t>::max() - total_ticks)
+                        throw std::overflow_error("Captured clock accumulated tick sum overflow");
+                    total_ticks += delta;
+                }
             }
+            if (total_ticks == 0u)
+                throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped (total_ticks=0 across timed published samples)");
+            const double seconds = double(total_ticks) / double(owner.clock->ticksPerSecond());
             return {owner.work.unit(),owner.work.perInvocation()*PlanningExecutionMeasurement::kTimedInvocations,seconds,
                 owner.work.provenance()+"; fresh host publication before every invocation; one warmup excluded; "
                 "timed_invocations=3; sum of captured fixed-device-clock intervals; compact readback after every replay"};

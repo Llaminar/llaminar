@@ -112,7 +112,14 @@ Separate QFN pilot/calibration and failure-replay tools remain available:
 - `python/reference/qwen4exp_accuracy_panel.py` collects original-reference
   final-logit histories through the canonical reference forward path.
 - `scripts/ci/model_kld_corpus_v2.py` owns row coordinates, prompt-balanced
-  aggregation, paired comparisons and pilot/calibration policies.
+  aggregation, paired comparisons and pilot/calibration policies. Each group
+  summary also carries an `uncertainty` block from
+  `full_vocabulary_metrics.prompt_balanced_interval`: prompt and row counts
+  and a 95% Student-t interval over prompt means for the absolute KL, total
+  variation, top-1 and top-5 means and for the paired KL delta. One prompt
+  reports `insufficient_data`; prompts that all agree report
+  `no_observed_spread`. The block is reporting only: no limit reads it and
+  no verdict depends on it.
 - `scripts/ci/run_model_kld_canaries.py` and
   `scripts/ci/model_kld_corpus_execution.py` own native panel execution.
 - `tests/v2/integration/parity/README.md`, **Frozen QFN histories and full-stage
@@ -128,10 +135,64 @@ scorer, topology inventory or private acceptance runner. Add focused regressions
 for row alignment, scoring, reset, source identity and full-stage replay as part
 of that migration, then run the migrated panel.
 
-The older dense/MoE canaries in `scripts/ci/model_kld_canary.py` remain separate
-from the RC panel adapter. Convert any unmigrated test before running it under
-this policy; do not label legacy results as panel coverage. Broad diagnostic
-coverage does not add blessed release cells. A skill edit does not change
-executable registrations or grant a CI/image certificate. Keep
-large corpus payloads in the optional `Llaminar/corpora` repository and use the
+### DeepSeek-V4 frozen-history paired panel
+
+DeepSeek-V4 is not yet bound into the shared full-stage framework above. Its
+arithmetic changes are compared with a focused paired panel. It is a paired
+diagnostic between a control build and a candidate build on the same frozen
+histories. It is not a release panel, grants no release eligibility and changes
+no release acceptance.
+
+- `scripts/ci/deepseek4_frozen_panel.py collect` writes the CPU/FP32 exact-GGUF
+  reference bank with `python/reference/deepseek4.py`. `--execution` and
+  `--threads` are required and recorded in the receipt. `incremental-cached`
+  is the reference order. `layer-major` reads the weights once and is a
+  diagnostic order: call its bank `layer_major`, and do not call it equivalent
+  beyond the extent a dated provenance record proves on a real checkpoint.
+- `llaminar_model_kld_canary --workload DESCRIPTOR --output FRESH_DIR -- ENGINE_ARGS`
+  observes the same descriptor natively: exact model file, one local rank, MTP
+  off, prefix cache disabled, byte-equal reset replay. A rejected request does
+  not create the directory or replace an existing receipt.
+- `scripts/ci/deepseek4_frozen_panel.py score` scores one topology. Inputs are
+  the authored history descriptor, the CPU/FP32 exact-GGUF reference receipt
+  and the control and candidate native observation receipts. It uses
+  `full_vocabulary_metrics` for rows and the release panel's unchanged
+  `summarize` for prompt-balanced means, and publishes no absolute verdict.
+  It rejects incomplete, misaligned or changed banks, a native observation
+  whose reset replay was not byte-equal, and reference source files that are
+  no longer the pinned files.
+- `scripts/ci/deepseek4_frozen_panel.py gate` applies
+  `scripts/ci/deepseek4_fixed_k_paired_gate.json` to the score receipts of
+  every required topology, prints the verdict and exits nonzero on failure.
+  The policy file is the only owner of the limits. Do not add a second gate.
+- `tests/v2/unit/scripts/test_deepseek4_frozen_panel.py` replays the retained
+  real verdicts byte for byte from scored-metric fixtures and proves the
+  rejections on authored logits.
+
+```bash
+python3 scripts/ci/deepseek4_frozen_panel.py collect WORKLOAD.json REFERENCE \
+    --execution incremental-cached --threads 4
+llaminar_model_kld_canary --workload WORKLOAD.json --output CANDIDATE -- ENGINE_ARGS
+python3 scripts/ci/deepseek4_frozen_panel.py score WORKLOAD.json REFERENCE/reference.json \
+    CONTROL/logits.json CANDIDATE/logits.json cuda-tp2 cuda-tp2.score.json
+python3 scripts/ci/deepseek4_frozen_panel.py gate scripts/ci/deepseek4_fixed_k_paired_gate.json \
+    cuda-tp2.score.json cuda-hosted-cpu-experts.score.json > paired-gate.json
+```
+
+Score receipts are byte-reproducible only with the same NumPy build and BLAS
+thread count, because the shared KL reduction is a BLAS dot product. Verdicts
+do not depend on it. Nothing runs `collect` or the observer by default. Keep
+descriptors with private prompt tokens, logit banks and weights out of the
+source tree. Changing `python/` or `release_accuracy_panels.py` changes the
+key of every release reference pack; bring the invalidation scope and cost to
+the owner before such a change, and never reuse a pack across keys.
+
+The obsolete legacy single-prompt dense/MoE `kld-canary`
+(`scripts/ci/model_kld_canary.py`, `scripts/ci/approved_model_kld_corpus.json`)
+has been retired; the multi-prompt frozen-history PyTorch/HF KLD panel is the
+sole golden accuracy reference. Convert any unmigrated test before running it
+under this policy; do not label legacy results as panel coverage. Broad
+diagnostic coverage does not add blessed release cells. A skill edit does not
+change executable registrations or grant a CI/image certificate. Keep large
+corpus payloads in the optional `Llaminar/corpora` repository and use the
 existing typed matrix for backend/topology coverage.

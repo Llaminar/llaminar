@@ -10,6 +10,7 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/NativeCooperativeKernel.h"
+#include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/common/ResidentMoEFFNProgramEvidence.h"
 #include <optional>
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
@@ -53,7 +54,7 @@ private:
 /** @brief Decoder structures bound into one finite family, independent of model/source residency. */
 enum class ResidentMoEFFNDecoderStructure : std::uint8_t
 {
-    AffineAndByte=1, ///< Q4/Q5 affine payloads, signed Q8 and expanded INT8/min.
+    AffineAndByte=1, ///< Q4/Q5 affine payloads and signed Q8.
     LinearPackedAndSubscale=2, ///< Linear packed Q4/Q5 and Q2/Q3/Q6 subscale payloads.
     IQ3AndIQ4Grid=4, ///< IQ3/IQ4 lookup grids, including original IQ4_XS metadata.
     IQ1AndIQ2Grid=8 ///< IQ1/IQ2 low-bit lookup grids and correction metadata.
@@ -79,9 +80,9 @@ struct ResidentMoEFFNExecutionMasks
 class ResidentMoEFFNDecoderProgram final
 {
 public:
-    static constexpr std::uint32_t affine_and_byte=(1u<<5)|(1u<<7)|(1u<<19)|
-        (1u<<kNativeQuantisedExpandedInt8MinCodebook);
-    static constexpr std::uint32_t linear_packed_and_subscale=(1u<<0)|(1u<<6)|(1u<<8)|(1u<<9)|(1u<<10);
+    static constexpr std::uint32_t affine_and_byte=(1u<<5)|(1u<<7)|(1u<<19);
+    static constexpr std::uint32_t linear_packed_and_subscale=(1u<<0)|(1u<<6)|(1u<<8)|(1u<<9)|(1u<<10)|
+        (1u<<kNativeQuantisedQ2_0Codebook);
     static constexpr std::uint32_t iq3_and_iq4_grid=(1u<<4)|(1u<<11)|(1u<<12)|
         (1u<<kNativeQuantisedIQ4XSSourceScaleCodebook)|(1u<<kNativeQuantisedMXFP4Codebook);
     static constexpr std::uint32_t iq1_and_iq2_grid=(1u<<13)|(1u<<14)|(1u<<15)|(1u<<16)|(1u<<17);
@@ -293,6 +294,7 @@ struct ResidentMoEFFNArgs
     float *route_contributions=nullptr,*routed_output=nullptr,*shared_output=nullptr,*combined_output=nullptr;
     float *shared_gate_output=nullptr,*shared_up_output=nullptr;
     ResidentMoEPartitionPolicy routed_gate_policy,routed_down_policy,shared_gate_policy,shared_down_policy;
+    float routed_swiglu_limit=0.0f, shared_swiglu_limit=0.0f;
 };
 /** @brief Original immutable source masks required to resolve all reachable descriptor policies. */
 struct ResidentMoEFFNPolicyMasks
@@ -326,6 +328,8 @@ private:
         std::optional<NativeCooperativeKernelAdmission> cooperative);
     ResidentMoEFFNProgramEvidence evidence_;
     std::optional<NativeCooperativeKernelAdmission> cooperative_;
+    NativeEmbeddingIQTables iq_tables_{};
+    bool uses_fast_full_entry_=false;
 };
 /**
  * @param program Authenticated original execution envelope, including admitted future representations.

@@ -25,6 +25,10 @@
 #include "../../../execution/moe/MoEOverlayNodeLocalRankBatchTransport.h"
 #include "../../../memory/BufferId.h"
 
+#ifdef HAVE_CUDA
+#include "kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.h"
+#endif
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -32,6 +36,7 @@
 
 namespace llaminar2
 {
+    class IEarlyPacketPublication;
     class IBackend;
     class IMoEKernel;
     class TensorBase;
@@ -83,6 +88,9 @@ namespace llaminar2
         /** @return Immutable lane, layer, and graph-family capture identity. */
         [[nodiscard]] const Params &getParams() const noexcept { return params_; }
 
+        /** @brief Bind the original GPU router export before native capture. */
+        void bindEarlyRoutePublication(std::shared_ptr<IEarlyPacketPublication> publication, const int32_t* live_rows);
+
         /** @return Immutable original-slot, lane, role and retained-row capture identity. */
         std::uint64_t graphCaptureVariantSignature() const override;
 
@@ -125,6 +133,12 @@ namespace llaminar2
         StageDumpInfo buildDumpInfoImpl() const override;
 
     private:
+        /**
+         * @brief Record the original packet against the selected native frontier.
+         * @param ctx Original participant execution context.
+         * @return Whether the full original dispatch was recorded.
+         */
+        bool executePacket(IDeviceContext *ctx);
         /** @return Whether topology and shape are valid before device allocation. */
         bool hasStaticContract() const noexcept;
         /** @return Whether every captured device pointer is final. */
@@ -134,6 +148,7 @@ namespace llaminar2
         std::unique_ptr<IMoEKernel> moe_kernel_;
         /** Setup proof that the exact capture stream joined grant creation. */
         bool grant_initialization_joined_ = false;
+        std::shared_ptr<IEarlyPacketPublication> early_route_publication_;
     };
 
     /**
@@ -357,6 +372,9 @@ namespace llaminar2
         /** @return Immutable topology and tensor bindings used by this batch. */
         [[nodiscard]] const Params &getParams() const noexcept { return params_; }
 
+        /** @brief Bind the original GPU router export before native capture. */
+        void bindEarlyRoutePublication(std::shared_ptr<IEarlyPacketPublication> publication, const int32_t* live_rows);
+
         /** @return Immutable original-slot, lane, role and retained-row capture identity. */
         std::uint64_t graphCaptureVariantSignature() const override;
 
@@ -368,6 +386,11 @@ namespace llaminar2
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
         {
             return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
+        }
+        /** @return Stage-owned mapped activation dispatch packet authority. */
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return StageOwnedActivationPacketRole::Dispatch;
         }
         /** @return Stable batch-stage diagnostic name. */
         std::string name() const override;
@@ -399,6 +422,12 @@ namespace llaminar2
         StageDumpInfo buildDumpInfoImpl() const override;
 
     private:
+        /**
+         * @brief Record the original packet batch against the selected native frontier.
+         * @param ctx Original participant execution context.
+         * @return Whether the full original dispatch batch was recorded.
+         */
+        bool executePacket(IDeviceContext *ctx);
         /** @return Whether lane topology and source tensor geometry are valid. */
         bool hasStaticContract() const noexcept;
         /** @return Whether every persistent device address is capture-ready. */
@@ -418,6 +447,7 @@ namespace llaminar2
             descriptor_storage_;
         /** Setup proof covering every main or persistent lane stream. */
         bool grant_initialization_joined_ = false;
+        std::shared_ptr<IEarlyPacketPublication> early_route_publication_;
     };
 
     /**
@@ -671,6 +701,11 @@ namespace llaminar2
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
         {
             return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
+        }
+        /** @return Stage-owned mapped activation return packet authority. */
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return StageOwnedActivationPacketRole::Return;
         }
         /** @return Stable batch-stage diagnostic name. */
         std::string name() const override;

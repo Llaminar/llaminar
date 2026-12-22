@@ -99,9 +99,10 @@ def validate_optional_native_cohort_requirement(requirement: dict) -> None:
         if not isinstance(isa, str) or re.fullmatch(syntax, isa) is None:
             raise ValueError("invalid optional preflight native ISA")
     if "ordinal" in requirement:
-        if (not set(requirement) <= required | {"ordinal", "native_isa"} or locality != "original-numa-local-rank"
+        if (not set(requirement) <= required | {"ordinal", "native_isa"}
+                or (locality != "original-numa-local-rank" and not (locality == "local-host" and "native_isa" in requirement))
                 or type(requirement["ordinal"]) is not int or requirement["ordinal"] != 0 or degree != 1):
-            raise ValueError("invalid native bootstrap ordinal requirement")
+            raise ValueError("invalid native ordinal requirement")
         return
     if "requires_host_native_atomics" in requirement:
         if (set(requirement) != required | {"requires_host_native_atomics"}
@@ -172,6 +173,18 @@ def optional_native_cohort_absence(requirement: dict, hardware: dict) -> dict | 
                     or len(set(uuids)) != len(uuids) or len(set(ordinals)) != len(ordinals)):
                 raise ValueError("local physical counts require unique native GPU identities")
             isa = requirement.get("native_isa")
+            if "ordinal" in requirement:
+                # Local non-MPI fixtures use CUDA/HIP visible ordinal zero.
+                # Its NUMA may be unknown; a peer cannot lend its ISA.
+                ordinal = requirement["ordinal"]
+                device = observed.get((backend, ordinal, -1))
+                target = device.get("native_isa") if device else None
+                if device and (not isinstance(target, str) or not target):
+                    raise ValueError("missing original ordinal native ISA observation")
+                observed_isa = target.partition(":")[0] if target else None
+                if observed_isa != isa:
+                    return {**absence, "observed_ordinal_native_isa": observed_isa}
+                return None
             counts[backend] = sum(isa is None or device.get("native_isa", "").split(":", 1)[0] == isa
                                   for device in devices)
         if requirement.get("requires_host_native_atomics") and counts["rocm"]:

@@ -171,7 +171,11 @@ namespace llaminar2
         }
         secondary_device_buffers_.clear();
 
-        // Free GPU memory if allocated
+        // Native allocation retirement must precede release of the original physical claim.
+        const bool accounted = accounted_raw_gpu_weight_ || accounted_gpu_activation_;
+        const bool attest_activation_retirement = accounted_gpu_activation_ && gpu_data_ptr_ && vramBomEnabled();
+        std::string activation_retirement;
+        if (accounted && gpu_data_ptr_ && !gpu_device_.has_value()) std::terminate();
         if (gpu_data_ptr_ && gpu_device_.has_value())
         {
             IBackend *backend = resolveBackend(*gpu_device_);
@@ -189,11 +193,19 @@ namespace llaminar2
                         CompletionEventProtection::None;
                 }
 
+                if (attest_activation_retirement)
+                    activation_retirement = "action=retire device=" + gpu_device_->toString() +
+                        " ptr=" + vramBomPointer(gpu_data_ptr_) + " pma_owner=activation_arena";
                 backend->free(gpu_data_ptr_, backend_device_id);
             }
+            else if (accounted) std::terminate();
             gpu_data_ptr_ = nullptr;
             applyCoherenceOp_(CoherenceOp::RELEASE_DEVICE); // GPU memory freed
         }
+        accounted_raw_gpu_weight_.reset();
+        accounted_gpu_activation_.reset();
+        if (attest_activation_retirement)
+            logVramBomLine("tensor_device_owner", activation_retirement);
 
         // Phase 10: TensorBase destructor NEVER touches global KernelFactory state.
         // Cleanup of KernelFactory registries is the exclusive responsibility of
@@ -616,6 +628,8 @@ namespace llaminar2
             return "IQ1_M";
         case TensorType::MXFP4:
             return "MXFP4";
+        case TensorType::Q2_0:
+            return "Q2_0";
         default:
             return "Unknown";
         }
@@ -877,6 +891,8 @@ namespace llaminar2
     void TensorBase::invalidateGpuData()
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
+        requireMutableRawStorage_();
+        if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation has no host writer");
 
         /*
          * mutable_data()/raw_mutable_data() reuse the host allocation.  If its
@@ -904,9 +920,17 @@ namespace llaminar2
         }
     }
 
+    void TensorBase::requireMutableRawStorage_() const
+    {
+        if (accounted_raw_gpu_weight_)
+            throw std::invalid_argument("An accounted immutable raw GPU weight cannot be mutated, rebound, or independently released");
+    }
+
     void TensorBase::publishHostWriteState()
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
+        requireMutableRawStorage_();
+        if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation has no host writer");
 
         /*
          * A queued H2D copy still reads the host allocation even though both
@@ -982,6 +1006,9 @@ namespace llaminar2
     bool TensorBase::allocateOnDevice(DeviceId target_device, void *stream)
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
+        requireMutableRawStorage_();
+        if (accounted_gpu_activation_ && target_device != home_device())
+            throw std::invalid_argument("An accounted device activation cannot change its original device");
 
         // CPU devices: host memory is the device, no allocation needed
         if (!target_device.is_gpu())
@@ -1094,7 +1121,8 @@ namespace llaminar2
         if (!gpu_data_ptr_)
         {
             auto alloc_start = std::chrono::high_resolution_clock::now();
-            gpu_data_ptr_ = target_backend->allocate(bytes, backend_device_id);
+            gpu_data_ptr_ = accounted_gpu_activation_ ? allocateAccountedGPUActivation(*target_backend, target_device, bytes)
+                                                      : target_backend->allocate(bytes, backend_device_id);
             auto alloc_end = std::chrono::high_resolution_clock::now();
             auto alloc_us = std::chrono::duration_cast<std::chrono::microseconds>(alloc_end - alloc_start).count();
 
@@ -1137,6 +1165,9 @@ namespace llaminar2
                         " name=" + (debugName().empty() ? std::string{"(unnamed)"} : debugName()) +
                         " shape=" + shape_text.str() +
                         " dtype=" + dtype_name() +
+                        // This tag describes this root's own lease, not an inference
+                        // from the device-wide committed total or pointer geometry.
+                        " pma_owner=" + (accounted_gpu_activation_ ? "activation_arena" : "not_attested") +
                         " " + vramBomBytes(bytes));
             }
 
@@ -1175,6 +1206,7 @@ namespace llaminar2
         }
 
         std::lock_guard<std::mutex> lock(coherence_mutex_);
+        requireMutableRawStorage_();
 
         if (!publication_device.is_gpu())
         {
@@ -1366,6 +1398,11 @@ namespace llaminar2
 
     bool TensorBase::releaseDeviceMemory()
     {
+        {
+            std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
+            if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation retires only with its native root");
+        }
         // Structural views never own an allocation to release. In particular,
         // a base-qualified call must not silently succeed on dormant view fields.
         if (transferStorageOwner() != this)
@@ -1753,12 +1790,15 @@ namespace llaminar2
 
     void *TensorBase::getOrAllocateDeviceBuffer(DeviceId device)
     {
+        if (accounted_gpu_activation_ && (device != home_device() || !gpu_data_ptr_))
+            throw std::invalid_argument("An accounted device activation must allocate through its canonical setup path");
         // Check if this is the current primary device
         if (gpu_device_.has_value() && *gpu_device_ == device)
         {
             return gpu_data_ptr_;
         }
 
+        requireMutableRawStorage_();
         // Check secondary buffers
         int key = packDeviceId(device);
         auto it = secondary_device_buffers_.find(key);

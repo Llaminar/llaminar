@@ -42,6 +42,7 @@
 #include "tensors/TensorClasses.h"
 #include "backends/BackendManager.h"
 #include <hip/hip_runtime.h>
+#include <iostream>
 #endif
 
 using namespace llaminar2;

@@ -17,14 +17,20 @@
  */
 
 #include "GEMMStage.h"
+#include "StageWeightBytesEstimate.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#endif
+#ifdef HAVE_CUDA
+#include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #endif
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/HCBranchNormSingleQ8Publication.h"
 #include "kernels/common/HCDownProjectionInput.h"
 #include <bit>
 #include "kernels/common/FloatingProjectionRows.h"
+#include "kernels/common/PrefillMInvariantScope.h"
 #include "kernels/common/GPUQ8ResidualNative.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../ComputeStageUtils.h"
@@ -42,9 +48,34 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <iomanip>
 
 namespace llaminar2
 {
+    namespace
+    {
+        // Standalone GEMMStage executes a single matrix projection and never
+        // invokes multi-stream executeFused(), so extra concurrent prefill
+        // accumulator/kpart slots reserved for fused bundles are unused here.
+        void trimUnusedConcurrentPrefillSlots(WorkspaceRequirements &requirements, int rows)
+        {
+            std::erase_if(requirements.buffers, [](const WorkspaceDescriptor &desc) {
+                return desc.name == GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32;
+            });
+            if (rows > 16 && debugEnv().gemm.cuda_concurrent_prefill)
+            {
+                for (auto &desc : requirements.buffers)
+                {
+                    if (desc.name == GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS &&
+                        desc.size_bytes >= 4u && (desc.size_bytes % 4u) == 0u)
+                    {
+                        desc.size_bytes /= 4u;
+                    }
+                }
+            }
+        }
+    } // namespace
+
     WorkspaceRequirements GEMMStage::getWorkspaceRequirements(int m, int n, int k) const
     {
         const int rows = std::max({1, m, params_.m});
@@ -53,9 +84,33 @@ namespace llaminar2
             auto *gemm=dynamic_cast<ITensorGemm*>(kernel);
             if(!gemm)throw std::logic_error("Two-term Q8 requires an actual prepared tensor GEMM");
             const int columns=params_.output_range.empty()?params_.n:static_cast<int>(params_.output_range.size());
-            return gemm->q8ResidualCorrectionWorkspaceRequirements(rows,columns,params_.k);
+            auto requirements = gemm->q8ResidualCorrectionWorkspaceRequirements(rows,columns,params_.k);
+            trimUnusedConcurrentPrefillSlots(requirements, rows);
+            return requirements;
         }
-        auto requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+        WorkspaceRequirements requirements;
+#ifdef HAVE_CUDA
+        if (auto *consumer = const_cast<GEMMStage *>(this)->getKernelAsWorkspaceConsumer())
+        {
+            if (const auto *cuda_gemm = dynamic_cast<const cuda::CUDAQuantisedGemmKernel *>(consumer))
+            {
+                requirements = cuda_gemm->getSingleProjectionWorkspaceRequirements(rows, n, k);
+            }
+            else
+            {
+                requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+                trimUnusedConcurrentPrefillSlots(requirements, rows);
+            }
+        }
+        else
+        {
+            requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+            trimUnusedConcurrentPrefillSlots(requirements, rows);
+        }
+#else
+        requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+        trimUnusedConcurrentPrefillSlots(requirements, rows);
+#endif
         // Execution selects the transform from the gate operand. The legacy
         // diagnostic flag is not an independent source of operation intent.
         if (params_.gate_input)
@@ -257,6 +312,43 @@ namespace llaminar2
             gate_input || do_swiglu || bias || bias_tensor || bias_required || !output_range.empty() || alpha!=1.0f || beta!=0.0f))
             errors << "Counted floating requests require explicit decode-equivalent arithmetic, exact rows, no prefix/bias/fusion, alpha1 beta0. ";
 
+        // Typed ordinary-prefill arithmetic policy: only a plain CUDA FP32 NxK
+        // transpose-B projection with alpha=1/beta=0, M>1, no epilogue, may
+        // request M-invariant fixed-order FP32 arithmetic. This is a typed
+        // operator declaration, never a shape/name heuristic.
+        if (prefill_projection_arithmetic == PrefillProjectionArithmetic::MInvariantFixedOrder &&
+            (!device_id.is_cuda() || !B || B->native_type() != TensorType::FP32 ||
+             !A || A->native_type() != TensorType::FP32 ||
+             !C || C->native_type() != TensorType::FP32 || alpha != 1.0f || beta != 0.0f || bias || bias_tensor ||
+             gate_input || do_swiglu || !output_range.empty() || request_rows || verifier_row_range ||
+             projection_row_work || gated_norm || hc_down_output || hc_residual_down || hc_short_k_read ||
+             hc_branch_norm_input || force_decode_equivalent_verifier_prefill || m <= 1))
+            errors << "MInvariantFixedOrder requires one plain CUDA FP32 NxK prefill projection with M>1. "
+                    << "(m=" << m << " n=" << n << " k=" << k
+                    << " cuda=" << device_id.is_cuda()
+                    << " fp32A=" << static_cast<int>(A ? A->native_type() : TensorType::FP32)
+                    << " fp32B=" << static_cast<int>(B ? B->native_type() : TensorType::FP32)
+                    << " fp32C=" << static_cast<int>(C ? C->native_type() : TensorType::FP32)
+                    << " alpha=" << alpha << " beta=" << beta
+                    << " bias=" << (bias != nullptr) << " bias_tensor=" << (bias_tensor != nullptr)
+                    << " gate=" << (gate_input != nullptr) << " swiglu=" << do_swiglu
+                    << " output_range=" << output_range.size()
+                    << " request_rows=" << request_rows.has_value() << " verifier=" << verifier_row_range.has_value()
+                    << " proj_work=" << projection_row_work.has_value() << " gated=" << gated_norm.has_value()
+                    << " hc_down=" << hc_down_output.has_value() << " hc_res=" << hc_residual_down.has_value()
+                    << " hc_short=" << hc_short_k_read.has_value()
+                    << " hc_branch=" << (hc_branch_norm_input != nullptr)
+                    << " force_decode=" << force_decode_equivalent_verifier_prefill << "). ";
+
+        if (prefill_projection_arithmetic == PrefillProjectionArithmetic::MInvariantDecodeOperands &&
+            (!device_id.is_cuda() || m <= 1 || !B || B->native_type() == TensorType::FP32 ||
+             !A || A->native_type() != TensorType::FP32 || !C || C->native_type() != TensorType::FP32 ||
+             alpha != 1.0f || beta != 0.0f || bias || bias_tensor || gate_input || do_swiglu ||
+             !output_range.empty() || request_rows || verifier_row_range || projection_row_work ||
+             gated_norm || hc_down_output || hc_residual_down || hc_short_k_read || hc_branch_norm_input ||
+             force_decode_equivalent_verifier_prefill))
+            errors << "MInvariantDecodeOperands requires one original non-FP32 CUDA NxK projection with M>1. ";
+
         // Check bias requirement
         if (bias_required)
         {
@@ -317,7 +409,7 @@ namespace llaminar2
             const auto& norm=*params_.gated_norm;
             const auto binding=params_.prepared_store&&params_.prepared_ref
                 ?params_.prepared_store->binding(*params_.prepared_ref):std::nullopt;
-            if(!params_.device_id.is_rocm()||!gatedNormSingleQ8Geometry(params_.m,params_.k,norm.parameters)||
+            if(!params_.device_id.is_rocm()||!gatedNormSingleQ8BatchedGeometry(params_.m,params_.k,norm.parameters)||
                params_.quantized_operand_precision!=QuantizedActivationOperandPrecision::SingleQ8||
                !params_.A||!params_.B||!params_.C||!norm.gate||!norm.gamma||params_.A==params_.C||
                params_.A==norm.gate||params_.A==norm.gamma||params_.C==norm.gate||params_.C==norm.gamma||
@@ -331,9 +423,20 @@ namespace llaminar2
                params_.projection_row_work||params_.verifier_row_range||params_.request_rows||
                params_.force_decode_equivalent_verifier_prefill||!binding||!binding->immutable||
                binding->tensor!=params_.B||params_.prepared_ref->device!=params_.device_id||
-               !validateMatrixExtent(dynamic_cast<const TensorBase*>(norm.gate),"gated norm gate",1,params_.k)||
+               !validateMatrixExtent(dynamic_cast<const TensorBase*>(norm.gate),"gated norm gate",params_.m,params_.k)||
                norm.gamma->numel()<128)
-                throw std::invalid_argument("Gated-norm SingleQ8 requires exact prepared ordinary ROCm M1, disjoint gate/gain/output and retained in-place FP32 ownership");
+                throw std::invalid_argument("Gated-norm SingleQ8 requires exact prepared ordinary ROCm, disjoint gate/gain/output and retained in-place FP32 ownership");
+        }
+        if (params_.prefill_projection_arithmetic == PrefillProjectionArithmetic::MInvariantFixedOrder)
+        {
+            params_.validate("GEMMStage");
+            const auto *b_shape = params_.B;
+            const bool weight_is_nk =
+                b_shape && b_shape->shape().size() >= 2 &&
+                b_shape->shape()[0] == static_cast<size_t>(params_.n) &&
+                b_shape->shape()[1] == static_cast<size_t>(params_.k);
+            if (!weight_is_nk)
+                throw std::invalid_argument("MInvariantFixedOrder requires a weight stored as [N,K]");
         }
         if(params_.hc_down_output) {
             const auto& out=*params_.hc_down_output;
@@ -358,7 +461,10 @@ namespace llaminar2
            params_.hc_prepublished_down->raw()!=params_.A||params_.hc_prepublished_down->activated()!=params_.hc_residual_down->activated))
             throw std::invalid_argument("HC up must consume its exact original reducer publication");
         if(params_.hc_branch_norm_input) {
-            if(!params_.device_id.is_gpu()||params_.m!=1||params_.k!=params_.hc_branch_norm_input->width()||
+            if(!params_.device_id.is_gpu()||params_.m<=0||
+                (params_.m>1&&!params_.device_id.is_rocm())||
+                params_.m!=params_.hc_branch_norm_input->rows()||
+                params_.k!=params_.hc_branch_norm_input->width()||
                 params_.device_id!=params_.hc_branch_norm_input->device()||
                 params_.quantized_operand_precision!=QuantizedActivationOperandPrecision::SingleQ8||
                 params_.hc_residual_down||params_.hc_short_k_read||params_.gated_norm||params_.request_rows||
@@ -368,7 +474,7 @@ namespace llaminar2
                 !params_.a_buffer_id||!params_.c_buffer_id||!params_.prepared_store||!params_.prepared_ref||
                 !params_.A||!params_.B||!params_.C||params_.A==params_.C||params_.A->native_type()!=TensorType::FP32||
                 params_.C->native_type()!=TensorType::FP32)
-                throw std::invalid_argument("HC norm SingleQ8 consumer requires its original plain prepared GPU M1 projection");
+                throw std::invalid_argument("HC norm SingleQ8 consumer requires its original plain prepared GPU projection");
             const auto binding=params_.prepared_store->binding(*params_.prepared_ref);
             if(!binding||!binding->immutable||binding->tensor!=params_.B||params_.prepared_ref->device!=params_.device_id||
                 !native_quantised_formats::forQuantType(tensorTypeName(params_.B->native_type())))
@@ -377,7 +483,9 @@ namespace llaminar2
         if(params_.hc_short_k_read) {
             const auto& read=*params_.hc_short_k_read;
             const auto distinct=[&](const ITensor* a,const ITensor* b){return a&&b&&a!=b;};
-            if(!params_.hc_residual_down||!params_.device_id.is_gpu()||params_.m!=1||params_.n%4||
+            const bool validRows = (params_.m==1) ||
+                (params_.device_id.is_rocm() && params_.m>1 && params_.m<=128 && (params_.n%8)==0);
+            if(!params_.hc_residual_down||!params_.device_id.is_gpu()||!validRows||params_.n%4||
                params_.k<64||params_.k>512||params_.n<4*params_.k||
                !read.normalized||!read.mixed||read.normalized->native_type()!=TensorType::FP32||
                read.mixed->native_type()!=TensorType::FP32||
@@ -390,9 +498,9 @@ namespace llaminar2
                read.normalized_buffer==params_.hc_residual_down->buffer||
                read.mixed_buffer==*params_.a_buffer_id||read.mixed_buffer==*params_.c_buffer_id||
                read.mixed_buffer==params_.hc_residual_down->buffer||read.mixed_buffer==read.normalized_buffer||
-               !validateMatrixExtent(read.normalized,"HC short-K normalized",1,params_.n)||
-               !validateMatrixExtent(read.mixed,"HC short-K mixed",1,params_.n/4))
-                throw std::invalid_argument("HC short-K read requires a closed distinct GPU M1 four-branch operation");
+               !validateMatrixExtent(read.normalized,"HC short-K normalized",params_.m,params_.n)||
+               !validateMatrixExtent(read.mixed,"HC short-K mixed",params_.m,params_.n/4))
+                throw std::invalid_argument("HC short-K read requires a closed distinct GPU four-branch operation");
         }
         if(params_.hc_residual_down) {
             // HC's builder supplies the already-local source/ref. Resolving a
@@ -441,6 +549,92 @@ namespace llaminar2
         }
     }
 
+    struct GEMMStage::RetainedCPUSingleRowState
+    {
+        const cpu::native_quantised::CPUNativeQuantisedGemmKernel *kernel = nullptr;
+        cpu::native_quantised::CPUNativeQuantisedGemmKernel::RetainedSingleRowBinding binding{};
+        int effective_n = 0;
+        bool ready = false;
+    };
+
+    GEMMStage::~GEMMStage() = default;
+
+    IComputeStage::CPURetainedTeamMode GEMMStage::cpuRetainedTeamMode() const noexcept
+    {
+        const bool static_single_verifier_row =
+            !params_.verifier_row_range.has_value() ||
+            (params_.verifier_row_range->physicalRows() == 1 &&
+             params_.verifier_row_range->capacity() == 1 &&
+             params_.verifier_row_range->countOwner() == nullptr);
+        if (params_.device_id.is_gpu() || params_.m != 1 ||
+            params_.projection_row_work || params_.request_rows ||
+            !static_single_verifier_row ||
+            params_.gated_norm || params_.hc_branch_norm_input || params_.hc_down_output ||
+            params_.hc_prepublished_down || params_.hc_short_k_read ||
+            params_.gate_input || params_.do_swiglu ||
+            params_.bias || params_.bias_tensor ||
+            params_.alpha != 1.0f || params_.beta != 0.0f ||
+            !params_.A || !params_.B || !params_.C ||
+            params_.A->native_type() != TensorType::FP32 ||
+            params_.C->native_type() != TensorType::FP32 ||
+            !params_.prepared_store || !params_.prepared_ref.has_value() ||
+            !getWorkspace())
+        {
+            return CPURetainedTeamMode::None;
+        }
+        if (!native_quantised_formats::forQuantType(tensorTypeName(params_.B->native_type())))
+            return CPURetainedTeamMode::None;
+        const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
+        if (!b_base)
+            return CPURetainedTeamMode::None;
+        if (params_.hc_residual_down &&
+            params_.hc_residual_down->verifier_kernel_policy != LocalGPUExpertKernelPolicy::Generic)
+        {
+            return CPURetainedTeamMode::None;
+        }
+        return CPURetainedTeamMode::CollectiveTeam;
+    }
+
+    void GEMMStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+        {
+            if (retained_cpu_state_)
+                retained_cpu_state_->ready = false;
+            return;
+        }
+        if (!retained_cpu_state_)
+            retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
+        retained_cpu_state_->ready = false;
+
+        const bool is_sliced = !params_.output_range.empty();
+        const int effective_n = is_sliced ? static_cast<int>(params_.output_range.size()) : params_.n;
+        if (!cache_resolved_)
+        {
+            cached_gemm_ = resolvePreparedGemmForStage("GEMMStage", params_, is_sliced);
+            if (!cached_gemm_)
+                return;
+            cache_resolved_ = true;
+        }
+        auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_gemm_);
+        if (!native_kernel)
+            return;
+        const auto *a_base = dynamic_cast<const TensorBase *>(params_.A);
+        auto *c_base = dynamic_cast<TensorBase *>(params_.C);
+        TensorBase *hc_activated = params_.hc_residual_down ? params_.hc_residual_down->activated : nullptr;
+        const bool two_term =
+            params_.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8;
+        if (!native_kernel->prepareSingleRowRetainedBinding(
+                a_base, c_base, hc_activated, effective_n, params_.k,
+                two_term, getWorkspace(), retained_cpu_state_->binding))
+        {
+            return;
+        }
+        retained_cpu_state_->kernel = native_kernel;
+        retained_cpu_state_->effective_n = effective_n;
+        retained_cpu_state_->ready = true;
+    }
+
     /** @copydoc GEMMStage::hcActivatedOutput */
     TensorBase* GEMMStage::hcActivatedOutput() const {
         return params_.hc_down_output?params_.hc_down_output->publication->activated():params_.hc_residual_down->activated;
@@ -480,7 +674,7 @@ namespace llaminar2
         result.weight_geometry={static_cast<uint64_t>(weights.n),static_cast<uint64_t>(weights.k),
             weights.blocks_per_row,weights.codebook_id,weights.allocation_payload_bytes_per_block,
             weights.allocation_has_mins,weights.allocation_has_emins,weights.source_codebook_id,
-            weights.source_is_superblock,weights.source_identity_present,weights.reserved,weights.reserved_tail};
+            weights.source_is_superblock,weights.source_identity_present,weights.metadata_layout,weights.reserved_tail};
         const std::array<const TensorBase*,5> tensors{dynamic_cast<const TensorBase*>(params_.A),
             hcActivatedOutput(),dynamic_cast<const TensorBase*>(params_.C),
             params_.hc_short_k_read?params_.hc_short_k_read->normalized:nullptr,
@@ -505,8 +699,31 @@ namespace llaminar2
 
     void GEMMStage::requireHCNativePublicationBinding() const
     {
-        if(!hc_native_binding_||hc_native_binding_->identity!=currentHCNativePublicationIdentity())
+        if(!hc_native_binding_)
             throw std::logic_error("HC captured publication operands changed after launch preparation");
+        // Fast path when PreparedWeightStore mutationEpoch() and workspace ID are unchanged:
+        // avoids 2x shared_mutex acquisitions per HC stage on every replay token while still
+        // validating exact workspace, stream, tensor pointers/leases, hc_down publication, and banks.
+        const std::uint64_t store_epoch=params_.prepared_store?params_.prepared_store->mutationEpoch():0u;
+        auto* workspace=getWorkspace();
+        const bool store_unchanged=(store_epoch!=0u && store_epoch==hc_native_binding_->validated_store_epoch &&
+            workspace && workspace->device()==params_.device_id && workspace->isAllocated() &&
+            workspace->id()==hc_native_binding_->identity.workspace_id);
+        if(!store_unchanged) {
+            if(hc_native_binding_->identity!=currentHCNativePublicationIdentity())
+                throw std::logic_error("HC captured publication operands changed after launch preparation");
+            hc_native_binding_->validated_store_epoch=store_epoch;
+        } else if(params_.hc_down_output) {
+            const auto& publication=*params_.hc_down_output->publication;
+            publication.validatePrepared();
+            const auto* producer=publication.preparedProducer();
+            const std::array<const void*,2> fns=producer
+                ? std::array<const void*,2>{producer->producerResources().function,producer->reducerResources().function}
+                : std::array<const void*,2>{nullptr,nullptr};
+            if(static_cast<std::uint64_t>(publication.producerProgram())!=hc_native_binding_->identity.hc_down_program ||
+               fns!=hc_native_binding_->identity.hc_down_functions)
+                throw std::logic_error("HC captured publication operands changed after launch preparation");
+        }
         // Session reset may clear the host execution stream without changing a
         // retained graph. A subsequent non-null binding must remain exact.
         if(hasGPUStream()&&requireGPUStream()!=hc_native_binding_->stream)
@@ -517,7 +734,10 @@ namespace llaminar2
             params_.hc_short_k_read?params_.hc_short_k_read->mixed:nullptr};
         for(size_t i=0;i<tensors.size();++i) {
             if(i>=3&&!params_.hc_short_k_read)continue;
-            if(tensors[i]->shape()!=hc_native_binding_->shapes[i] || !hc_native_binding_->operands[i])
+            if(!tensors[i] || tensors[i]->gpu_data_ptr()!=hc_native_binding_->identity.pointers[i] ||
+               tensors[i]->size_bytes()!=hc_native_binding_->identity.bytes[i] ||
+               tensors[i]->native_type()!=hc_native_binding_->identity.types[i] ||
+               tensors[i]->shape()!=hc_native_binding_->shapes[i] || !hc_native_binding_->operands[i])
                 throw std::logic_error("HC captured publication tensor shape/owner changed after preparation");
             TransferEngine{}.requireCapturedDeviceStorage(*hc_native_binding_->operands[i],
                 *tensors[i],params_.device_id,hc_native_binding_->identity.bytes[i]);
@@ -553,12 +773,12 @@ namespace llaminar2
         DeviceNativeQuantisedMatrixDesc weights;
         if(!result.engine||!result.engine->inspectPreparedNativeQuantisedMatrixDesc(weights))
             throw std::logic_error("Gated-norm binding requires original prepared native source planes");
-        (void)requireQ8ResidualNativeMatrix(weights,1,params_.n,params_.k);
+        (void)requireQ8ResidualNativeMatrix(weights,params_.m,params_.n,params_.k);
         result.weight_planes={weights.payload,weights.scales,weights.mins,weights.emins};
         result.weight_geometry={static_cast<uint64_t>(weights.n),static_cast<uint64_t>(weights.k),
             weights.blocks_per_row,weights.codebook_id,weights.allocation_payload_bytes_per_block,
             weights.allocation_has_mins,weights.allocation_has_emins,weights.source_codebook_id,
-            weights.source_is_superblock,weights.source_identity_present,weights.reserved,weights.reserved_tail};
+            weights.source_is_superblock,weights.source_identity_present,weights.metadata_layout,weights.reserved_tail};
         const std::array<const TensorBase*,4> tensors{dynamic_cast<const TensorBase*>(params_.A),
             dynamic_cast<const TensorBase*>(params_.gated_norm->gate),
             dynamic_cast<const TensorBase*>(params_.gated_norm->gamma),dynamic_cast<const TensorBase*>(params_.C)};
@@ -566,13 +786,13 @@ namespace llaminar2
             if(!tensors[i]||tensors[i]->current_device()!=std::optional{params_.device_id}||!tensors[i]->gpu_data_ptr())
                 throw std::logic_error("Gated-norm operands were not allocation-prebound");
             result.pointers[i]=tensors[i]->gpu_data_ptr();
-            const auto needed=static_cast<size_t>(i==2?128:i==3?params_.n:params_.k)*sizeof(float);
+            const auto needed=static_cast<size_t>(i==2?128:(i==3?static_cast<size_t>(params_.m)*params_.n:static_cast<size_t>(params_.m)*params_.k))*sizeof(float);
             result.bytes[i]=std::max(tensors[i]->size_bytes(),needed);result.types[i]=tensors[i]->native_type();
         }
         auto* consumer=dynamic_cast<IWorkspaceConsumer*>(result.engine);
         if(!consumer||consumer->getWorkspace()!=workspace)
             throw std::logic_error("Gated-norm binding requires the prepared engine's exact bound workspace");
-        const auto requirements=consumer->getWorkspaceRequirements(1,params_.n,params_.k);
+        const auto requirements=consumer->getWorkspaceRequirements(params_.m,params_.n,params_.k);
         for(size_t i=0;i<gatedNormBanks.size();++i) {
             const auto* need=requirements.find(gatedNormBanks[i]);
             result.pointers[i+4]=workspace->getBuffer(gatedNormBanks[i]);
@@ -580,9 +800,10 @@ namespace llaminar2
             if(!need||!result.pointers[i+4]||result.bytes[i+4]<need->size_bytes)
                 throw std::logic_error("Gated-norm binding lacks an original admitted quantization/projection bank");
         }
+        const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
         result.engine->validate_gated_rmsnorm_single_q8({*const_cast<TensorBase*>(tensors[0]),
-            *tensors[1],*tensors[2],params_.gated_norm->parameters},const_cast<TensorBase*>(tensors[3]),
-            params_.n,params_.k,workspace);
+            *tensors[1],*tensors[2],params_.gated_norm->parameters,params_.m,livePtr},
+            const_cast<TensorBase*>(tensors[3]),params_.n,params_.k,workspace);
         return result;
     }
 
@@ -619,8 +840,10 @@ namespace llaminar2
         bindStageStream(engine);
         if(gated_norm_binding_) {requireGatedNormBinding();return true;}
         const auto& norm=*params_.gated_norm;
+        const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
         engine->validate_gated_rmsnorm_single_q8({*const_cast<TensorBase*>(dynamic_cast<const TensorBase*>(params_.A)),
-            *dynamic_cast<const TensorBase*>(norm.gate),*dynamic_cast<const TensorBase*>(norm.gamma),norm.parameters},
+            *dynamic_cast<const TensorBase*>(norm.gate),*dynamic_cast<const TensorBase*>(norm.gamma),norm.parameters,
+            params_.m,livePtr},
             dynamic_cast<TensorBase*>(params_.C),params_.n,params_.k,getWorkspace());
         GatedNormBinding binding;binding.identity=currentGatedNormIdentity();binding.stream=stream;
         const std::array<const TensorBase*,4> tensors{dynamic_cast<const TensorBase*>(params_.A),
@@ -637,13 +860,19 @@ namespace llaminar2
 
     void GEMMStage::requireHCDownInputSource() const
     {
+        if(!hc_down_input_source_)
+            throw std::logic_error("HC norm SingleQ8 consumer lost its exact prepared source descriptor");
+        const std::uint64_t store_epoch=params_.prepared_store?params_.prepared_store->mutationEpoch():0u;
+        if(store_epoch!=0u && store_epoch==hc_down_input_source_epoch_)
+            return;
         const auto binding=params_.prepared_store&&params_.prepared_ref?params_.prepared_store->binding(*params_.prepared_ref):std::nullopt;
         auto* engine=binding&&binding->immutable&&binding->tensor==params_.B&&params_.prepared_ref->device==params_.device_id
             ?params_.prepared_store->gemmKernel(*params_.prepared_ref):nullptr;
         DeviceNativeQuantisedMatrixDesc current;
-        if(!hc_down_input_source_||!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(current)||
+        if(!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(current)||
            std::bit_cast<std::array<std::uint64_t,7>>(current)!=std::bit_cast<std::array<std::uint64_t,7>>(*hc_down_input_source_))
             throw std::logic_error("HC norm SingleQ8 consumer lost its exact prepared source descriptor");
+        hc_down_input_source_epoch_=store_epoch;
     }
 
     bool GEMMStage::prepareGraphLaunch(IDeviceContext* ctx,void* stream)
@@ -658,7 +887,7 @@ namespace llaminar2
                 auto* engine=params_.prepared_store->gemmKernel(*params_.prepared_ref);DeviceNativeQuantisedMatrixDesc source;
                 if(!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(source))
                     throw std::logic_error("HC norm SingleQ8 consumer has no original prepared source");
-                (void)requireQ8ResidualNativeMatrix(source,1,params_.n,params_.k);hc_down_input_source_=source;
+                (void)requireQ8ResidualNativeMatrix(source,params_.m,params_.n,params_.k);hc_down_input_source_=source;
             }
             requireHCDownInputSource();
         }
@@ -715,8 +944,11 @@ namespace llaminar2
 
     uint64_t GEMMStage::graphCaptureVariantSignature() const
     {
-        if(params_.quantized_operand_precision==QuantizedActivationOperandPrecision::SingleQ8 &&
-           !params_.verifier_row_range && !params_.request_rows && !projection_row_work_ && !params_.gated_norm && !params_.hc_down_output && !params_.hc_branch_norm_input)return 0;
+        // Fixed-row terminal HC has no count pointer, but still embeds a nonordinary
+        // projection entry. Only the ordinary policy may use the empty variant.
+        if(params_.prefill_projection_arithmetic == PrefillProjectionArithmetic::Ordinary &&
+           params_.quantized_operand_precision==QuantizedActivationOperandPrecision::SingleQ8 &&
+           !params_.verifier_row_range && !params_.prefill_live_rows && !params_.request_rows && !projection_row_work_ && !params_.gated_norm && !params_.hc_down_output && !params_.hc_branch_norm_input)return 0;
         if(params_.hc_branch_norm_input) {
             params_.hc_branch_norm_input->validateConsumer(*dynamic_cast<const TensorBase*>(params_.A),*dynamic_cast<const TensorBase*>(params_.C),getWorkspace(),hasGPUStream()?requireGPUStream():nullptr);
             if(hc_down_input_source_)requireHCDownInputSource();
@@ -742,6 +974,7 @@ namespace llaminar2
         }
         mix(reinterpret_cast<std::uintptr_t>(params_.A));mix(reinterpret_cast<std::uintptr_t>(params_.B));
         mix(reinterpret_cast<std::uintptr_t>(params_.C));mix(params_.force_decode_equivalent_verifier_prefill);
+        mix(static_cast<uint64_t>(params_.prefill_projection_arithmetic));
         if(params_.hc_residual_down) {
             mix(0x4843444f574e0001ULL);
             const auto& hc=*params_.hc_residual_down;
@@ -784,6 +1017,17 @@ namespace llaminar2
             mix(params_.verifier_row_range ? 1 : 0);
             const auto rows=params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(params_.m));
             const auto row_identity = rows.captureIdentity();
+            mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
+            mix(row_identity.count_capacity);
+            mix(row_identity.first_physical_row);
+            mix(row_identity.physical_rows);
+            mix(row_identity.repeats_per_row);
+            mix(row_identity.schema_version);
+        }
+        if (params_.prefill_live_rows)
+        {
+            const auto row_identity = params_.prefill_live_rows->captureIdentity();
+            mix(0x50524546494c4c01ULL);
             mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
             mix(row_identity.count_capacity);
             mix(row_identity.first_physical_row);
@@ -989,6 +1233,25 @@ namespace llaminar2
 
     bool GEMMStage::execute(IDeviceContext *ctx)
     {
+        if (llaminar::v2::inLexicalWorkshare() &&
+            retained_cpu_state_ && retained_cpu_state_->ready && retained_cpu_state_->kernel)
+        {
+            retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
+            if (omp_get_thread_num() == 0)
+            {
+                if (retained_cpu_state_->binding.two_term)
+                {
+                    recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::ResidualCorrected);
+                    recordGDNOutputResidualSubmission(retained_cpu_state_->effective_n);
+                }
+                else
+                {
+                    recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::Ordinary);
+                }
+            }
+            return true;
+        }
+
         ScopedGemmContext gemm_ctx(params_.gemm_context);
 
         if (!ctx)
@@ -1113,9 +1376,10 @@ namespace llaminar2
         if(params_.gated_norm) {
             requireGatedNormBinding();bindStageStream(gemm);
             const auto& norm=*params_.gated_norm;
+            const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
             const bool success=gemm->multiply_gated_rmsnorm_single_q8(
                 {*const_cast<TensorBase*>(A_extent),*requireTensorBase(norm.gate,"gated norm gate"),
-                 *requireTensorBase(norm.gamma,"gated norm gamma"),norm.parameters},
+                 *requireTensorBase(norm.gamma,"gated norm gamma"),norm.parameters,params_.m,livePtr},
                 C_extent,effective_n,params_.k,getWorkspace());
             if(success) {
                 publishStageOutput(const_cast<TensorBase*>(A_extent));publishStageOutput(C_extent);
@@ -1128,6 +1392,9 @@ namespace llaminar2
             if(params_.hc_branch_norm_input)requireHCDownInputSource();
             if(params_.hc_down_output)requireHCNativePublicationBinding();
             bindStageStream(gemm);
+            std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_scope;
+            if (params_.prefill_live_rows)
+                prefill_scope.emplace(*params_.prefill_live_rows);
             const auto* publication=params_.hc_down_output?params_.hc_down_output->publication.get():nullptr;
             const bool success=gemm->multiply_hc_down_projection({*A_extent,params_.hc_branch_norm_input.get()},
                 C_extent,effective_n,params_.k,getWorkspace(),publication);
@@ -1185,14 +1452,48 @@ namespace llaminar2
                                                 << " for weight ITensor*=" << static_cast<const void *>(params_.B)
                                                 << " TensorBase*=" << static_cast<const void *>(B_base));
 
-        if (params_.request_rows || (params_.force_decode_equivalent_verifier_prefill &&
+        const bool originalEncodingHead = params_.prefill_projection_arithmetic ==
+            PrefillProjectionArithmetic::MInvariantDecodeOperands;
+        if (originalEncodingHead || params_.request_rows || (params_.force_decode_equivalent_verifier_prefill &&
             (params_.m > 1 || params_.verifier_row_range.has_value())))
         {
             auto *A_base = requireTensorBase(params_.A, "input A");
             auto *C_base = asTensorBase(params_.C, "output C");
-            const bool success = executeDecodeEquivalentVerifierPrefill(A_base, C_base, gemm, effective_n);
-            if (success) recordHCUpSubmission(effective_n, HCUpSubmissionOperation::DecodeEquivalent);
+            const bool success = executeGroupedDecodeEquivalentProjection(A_base, C_base, gemm, effective_n);
+            if (success && !originalEncodingHead) recordHCUpSubmission(effective_n, HCUpSubmissionOperation::DecodeEquivalent);
             return success;
+        }
+
+        // Ordinary prefill: honor the device-resident live prefix on padded buckets.
+        std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+        if (params_.prefill_live_rows.has_value() && params_.m > 1 && params_.device_id.is_gpu())
+        {
+            prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
+        }
+        // Typed operator policy: chunk-size-invariant fixed-order FP32 arithmetic.
+        std::optional<PrefillMInvariantScope> prefill_m_invariant_scope;
+        if (params_.prefill_projection_arithmetic ==
+            PrefillProjectionArithmetic::MInvariantFixedOrder)
+        {
+            prefill_m_invariant_scope.emplace();
+            // Proof-of-path: the fixed-order body may only be selected while
+            // this typed scope is active. The counter is emitted once per
+            // host-side execute/capture submission with the actual geometry so
+            // qualifications can assert the M-invariant branch ran.
+            if (PerfStatsCollector::isDomainEnabled("kernel"))
+            {
+                PerfStatsCollector::addCounter(
+                    "kernel",
+                    "cuda_fp32_m_invariant_fixed_order_prefill_calls",
+                    1.0,
+                    "gemm",
+                    "cuda:" + std::to_string(params_.device_id.ordinal),
+                    PerfStatsCollector::Tags{
+                        {"m", std::to_string(params_.m)},
+                        {"n", std::to_string(params_.n)},
+                        {"k", std::to_string(params_.k)},
+                        {"policy", "m_invariant_fixed_order"}});
+            }
         }
 
         // Fused SwiGLU + GEMM: output = W @ (silu(gate) * up)
@@ -1249,7 +1550,7 @@ namespace llaminar2
         }
     }
 
-    bool GEMMStage::executeDecodeEquivalentVerifierPrefill(
+    bool GEMMStage::executeGroupedDecodeEquivalentProjection(
         const TensorBase *A_base,
         TensorBase *C_base,
         ITensorGemm *gemm,
@@ -1280,10 +1581,12 @@ namespace llaminar2
 
         // Nested tensor adapters inherit this geometry while retaining their
         // backend-specific serial arithmetic policy. No device count is read here.
-        auto verifier_rows = projection_row_work_
+        const bool originalEncodingHead = params_.prefill_projection_arithmetic ==
+            PrefillProjectionArithmetic::MInvariantDecodeOperands;
+        auto groupedRows = projection_row_work_
             ? gemm->beginVerifierDecodeEquivalentScope(std::nullopt)
             : params_.request_rows ? gemm->beginFloatingRequestRowsScope(*params_.request_rows)
-            : gemm->beginVerifierDecodeEquivalentScope(params_.verifier_row_range);
+            : gemm->beginVerifierDecodeEquivalentScope(originalEncodingHead ? params_.prefill_live_rows : params_.verifier_row_range);
         bool success = false;
         if (params_.gate_input)
         {
@@ -1325,8 +1628,8 @@ namespace llaminar2
         if (is_gpu)
             gpuExecution().publish(C_base);
         PerfStatsCollector::addCounter(
-            "mtp",
-            "gemm_grouped_decode_equivalent_verifier_prefill_rows",
+            originalEncodingHead ? "kernel" : "mtp",
+            originalEncodingHead ? "gemm_original_encoding_m_invariant_rows" : "gemm_grouped_decode_equivalent_verifier_prefill_rows",
             static_cast<double>(params_.m),
             {},
             params_.device_id.to_string(),
@@ -1346,13 +1649,10 @@ namespace llaminar2
     size_t GEMMStage::estimatedMemoryBytes() const
     {
         // A: m * k reads, B: k * n reads, C: m * n writes (+ reads if beta != 0)
-        size_t a_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
-        size_t c_bytes = static_cast<size_t>(params_.m) * params_.n * sizeof(float);
-
-        // B may be quantized, so we estimate based on tensor
-        // For now, assume FP32 - tensor introspection would be better
-        size_t b_bytes = static_cast<size_t>(params_.k) * params_.n * sizeof(float);
-
+        const size_t a_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
+        const size_t c_bytes = static_cast<size_t>(params_.m) * params_.n * sizeof(float);
+        const size_t b_bytes = estimatedWeightMatrixBytes(
+            params_.B, static_cast<size_t>(params_.n), static_cast<size_t>(params_.k));
         return a_bytes + b_bytes + c_bytes;
     }
 

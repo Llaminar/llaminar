@@ -28,6 +28,7 @@
 #include "app/modes/ServingBatchDriver.h"
 #include "app/modes/ServingResponseLeasePool.h"
 #include "app/modes/ServerMode.h"
+#include "planning/PhysicalMemoryAuthority.h"
 #include "app/modes/ServerRankMembership.h"
 #include "app/modes/ServerExecutionEvidence.h"
 #include "app/modes/ChatCompletionHandler.h"
@@ -414,7 +415,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             flushPerfStatsFromEnv();
             return 1;
@@ -424,6 +425,18 @@ namespace llaminar2
     // Global signal handling for clean shutdown
     static std::atomic<bool> g_shutdown_requested{false};
     static httplib::Server *g_server_ptr = nullptr;
+
+    /** @brief Withdraw the signal handler's service reference before destroying its endpoint owner. */
+    class ActiveHttpServer final
+    {
+    public:
+        /** @brief Publish the bound lexical HTTP owner for this process. */
+        explicit ActiveHttpServer(httplib::Server &server) noexcept { g_server_ptr = &server; }
+        ActiveHttpServer(const ActiveHttpServer &) = delete;
+        ActiveHttpServer &operator=(const ActiveHttpServer &) = delete;
+        /** @brief Retire the reference on bind failure, exceptions and normal service completion. */
+        ~ActiveHttpServer() { g_server_ptr = nullptr; }
+    };
 
     static void signal_handler(int /*sig*/)
     {
@@ -522,7 +535,8 @@ namespace llaminar2
     }
 
     nlohmann::json serverRuntimeDescription(const RankExecutionPlan &plan,
-                                            const OrchestrationConfig &config, int world_size)
+                                            const OrchestrationConfig &config, int world_size,
+                                            const PhysicalMemoryPlan *memory)
     {
         const auto participants = serverExecutionParticipants(plan, config, world_size);
         const auto policy = serverExecutionPolicyTags(plan, config);
@@ -539,6 +553,20 @@ namespace llaminar2
                 {"devices", std::move(members)}, {"backend", collectiveBackendTypeToString(domain.backend)}});
         }
         const auto &runtime = plan.runtime;
+        json admission = nullptr;
+        if (memory)
+        {
+            json resources = json::array();
+            for (const auto &bom : memory->resources())
+            {
+                const auto &resource = bom.resource();
+                resources.push_back({{"rank", resource.world_rank}, {"device", resource.device.toString()},
+                    {"incremental_bytes", bom.incrementalBytes()},
+                    {"available_bytes", resource.admission_available_bytes}});
+            }
+            admission = {{"resources", std::move(resources)}};
+        }
+        const auto &schedule = runtime.overlay_prefill_schedule;
         return {
             {"topology", {{"source", "resolved_execution_plan"}, {"scope", "serving_rank"},
                 {"rank", plan.rank}, {"world_size", world_size},
@@ -547,6 +575,9 @@ namespace llaminar2
                 {"global_tp_domain_size", plan.global_tp_domain_size},
                 {"expert_overlay", policy.at("expert_overlay") == "true"}}},
             {"configuration", {{"context_tokens", config.max_seq_len},
+                {"prefill", {{"resident_rows", runtime.resident_graph_rows},
+                    {"segment_rows", schedule.enabled() ? schedule.graph_row_capacity : runtime.resident_graph_rows}}},
+                {"memory_admission", std::move(admission)},
                 {"mtp", {{"enabled", runtime.mtp.enabled},
                     {"verify_mode", mtpVerifyModeToString(runtime.mtp.verify_mode)},
                     {"depth_policy", mtpDepthPolicyModeToString(runtime.mtp.depth_policy.mode)},
@@ -971,7 +1002,7 @@ namespace llaminar2
                               << " entering MPI worker loop for inference participation");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             exportTerminalMovement(*runner);
             flushPerfStatsFromEnv();
             return 0;
@@ -988,7 +1019,7 @@ namespace llaminar2
             LOG_ERROR("Server mode requires a model with a chat template.");
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
-            runner->shutdown();
+            ctx.shutdownInference();
             flushPerfStatsFromEnv();
             return 1;
         }
@@ -1002,7 +1033,7 @@ namespace llaminar2
                 << runner->lastError());
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
-            runner->shutdown();
+            ctx.shutdownInference();
             flushPerfStatsFromEnv();
             return 1;
         }
@@ -1010,272 +1041,243 @@ namespace llaminar2
         // Extract model name from path for response metadata
         std::string model_name = std::filesystem::path(config.model_path).stem().string();
 
-        ChatCompletionHandler handler(*runner, *tokenizer, model_name);
-        // Adopted §9.4: one resolved serving capacity backs the execution response
-        // pool: --parallel N running requests plus a fixed number waiting or
-        // still being delivered. N is exact and refused when it cannot be served.
-        std::optional<ResolvedServingCapacity> resolved_capacity;
-        try
-        {
-            resolved_capacity.emplace(resolveInstalledServingCapacity(config.servingCapacityRequest()));
-        }
-        catch (const std::invalid_argument &error)
-        {
-            std::cerr << "Serving capacity admission failed: " << error.what() << "\n";
-            runner->shutdownMPIWorkers();
-            runner->shutdown();
-            return 1;
-        }
-        // PMA-RESERVED SERVING POOL CAPACITY (REQUIRED): serving requires the
-        // runner's published physical-memory authority. A missing authority is a
-        // fatal startup diagnostic — production never runs an unbacked pool and
-        // never falls back. The executor additionally requires the admitted
-        // ServingResponsePool owner line (exact typed demand; addServingPoolDemand
-        // in the memory plan) and reserves the capacity there (typed-layout
-        // materialization belongs to the real serving-engine slice).
-        const auto serving_memory_authority = runner->physicalMemoryAuthority();
-        if (!serving_memory_authority)
-        {
-            LOG_ERROR("Server mode requires the runner's physical-memory authority; "
-                      "refusing to start with an unbacked serving pool.");
-            runner->shutdownMPIWorkers();
-            runner->shutdown();
-            flushPerfStatsFromEnv();
-            return 1;
-        }
-        // One response-storage authority per serving mode, both committing the
-        // admitted ServingResponsePool owner line: the serialized executor runs
-        // one request at a time; continuous batching admits against PMA-backed
-        // response buffers and per-request decision storage.
-        const int batch_capacity = resolved_capacity->residentSlots();
-        // Serving rows serve every N (including 1) wherever the runner provides
-        // them; the serialized executor remains only for topologies without
-        // serving rows yet (GPU, MTP, hybrid, multi-rank).
-        const bool serving_rows = !mpi_coordinated && runner->servingBatchCapacity() >= batch_capacity;
-        if (batch_capacity > 1 &&
-            (mpi_coordinated || runner->servingBatchCapacity() < batch_capacity))
-        {
-            // --parallel N > 1 is exact: never silently serialize requests.
-            LOG_ERROR("--parallel " << batch_capacity
-                      << " requests continuous batching, which is unavailable: "
-                      << (mpi_coordinated ? std::string("multi-rank continuous batching is not implemented yet")
-                          : runner->servingBatchCapacity() > 0
-                              ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) +
-                                    " concurrent requests"
-                              : runner->servingBatchUnsupportedReason()));
-            if (mpi_coordinated)
-                runner->shutdownMPIWorkers();
-            runner->shutdown();
-            flushPerfStatsFromEnv();
-            return 1;
-        }
-        PerfStatsCollector::addCounter("server", "serving_path", 1.0, "startup", {},
-                                       {{"path", serving_rows ? "serving_rows" : "serialized"},
-                                        {"parallel", std::to_string(batch_capacity)}});
-        if (!serving_rows)
-            LOG_INFO("Serving path: serialized executor (" << (mpi_coordinated ? std::string("multi-rank")
-                                                                              : runner->servingBatchUnsupportedReason())
-                                                           << ")");
-        std::optional<SerializedInferenceExecutor> serialized_executor;
-        std::unique_ptr<ServingResponseLeasePool> response_leases;
-        if (serving_rows)
-            response_leases = std::make_unique<ServingResponseLeasePool>(
-                *resolved_capacity, serving_memory_authority, ServingPoolPerResponseBudget::defaultPolicy(),
-                ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()));
-        else
-            serialized_executor.emplace(*resolved_capacity, serving_memory_authority,
-                                        ServingPoolPerResponseBudget::defaultPolicy());
-        httplib::Server svr;
-        g_server_ptr = &svr;
-        RequestLogState request_log_state;
-
-        // The dedicated worker retains model/OpenMP ownership. HTTP waiters
-        // cannot consume the capacity reserved for passive control requests.
-        configureInferenceHttpServer(svr, static_cast<std::size_t>(servingHttpWorkerCount(*resolved_capacity)));
-
-        // Install signal handlers for graceful shutdown
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-#ifdef SIGPIPE
-        // HTTP clients can close a connection while the server is still
-        // writing a response. Treat that as an ordinary request failure path
-        // instead of letting the process die from SIGPIPE.
-        std::signal(SIGPIPE, SIG_IGN);
-#endif
-
-        svr.set_pre_routing_handler(
-            [&request_log_state](const httplib::Request &req, httplib::Response &) {
-                request_log_state.start(req);
-                return httplib::Server::HandlerResponse::Unhandled;
-            });
-
-        // CORS headers for Open WebUI and other browser-based clients
-        svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
-                                 {"Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"},
-                                 {"Access-Control-Allow-Headers", "Content-Type, Authorization"}});
-
-        // Handle CORS preflight
-        svr.Options("/v1/chat/completions",
-                    [](const httplib::Request &, httplib::Response &res)
-                    {
-                        res.status = 204;
-                    });
-
-        // ─── GET /health ─────────────────────────────────────────────
-        // Fatal serving policy: a failed continuous-batching session keeps the
-        // process up but reports 503 on /health and inference, so the
-        // operator's supervisor restarts it. Installed below when batching.
-        auto serving_failure = std::make_shared<std::function<std::string()>>([] { return std::string{}; });
-        svr.Get("/health", [serving_failure](const httplib::Request &, httplib::Response &res)
-                {
-            const auto failure = (*serving_failure)();
-            json response = failure.empty() ? json{{"status", "ok"}}
-                                             : json{{"status", "failed"}, {"reason", failure}};
-            if (!failure.empty())
-                res.status = 503;
-            res.set_content(response.dump(), "application/json"); });
-
-        // ─── GET /v1/models ──────────────────────────────────────────
-        // OpenAI clients commonly discover a server's usable model before
-        // presenting it in their UI.  The response is immutable for this
-        // server lifetime because its model was admitted before bind(2).
-        registerOpenAIModelDiscoveryEndpoint(svr, model_name);
-        HttpProcessStatsOptions process_options;
-        process_options.filesystems.push_back(std::filesystem::absolute(config.model_path).parent_path());
-        if (runner->executionPlan().runtime.prefix_cache.enabled &&
-            runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
-            process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
-        // The serving mode chosen below replaces this source before listening.
-        auto queue_stats = serialized_executor
-            ? serializedInferenceQueueStats(*serialized_executor)
-            : std::make_shared<std::function<json()>>([] { return json::object(); });
-        registerRuntimeStatsEndpoint(svr, handler, queue_stats, model_name,
-            serverRuntimeDescription(runner->executionPlan(), runner->config(), mpi_ctx->world_size()),
-            [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
-                logServedRequest(req, res, request_log_state);
-            }, std::make_shared<HttpProcessStats>(std::move(process_options)));
-
-        if (shutdownEndpointEnabled())
-        {
-            svr.Post("/admin/shutdown",
-                     [](const httplib::Request &, httplib::Response &res)
-                     {
-                         json response = {{"status", "shutting_down"}};
-                         res.status = 202;
-                         res.set_content(response.dump(), "application/json");
-
-                         std::thread([] {
-                             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                             g_shutdown_requested.store(true);
-                             if (g_server_ptr)
-                                 g_server_ptr->stop();
-                         }).detach();
-                     });
-        }
-
-        // ─── POST /v1/chat/completions ───────────────────────────────
-
-        // Continuous batching: chat requests run concurrently through the
-        // runner-owned serving session; one driver thread owns it. Topologies
-        // without serving rows keep the serialized executor.
-        std::unique_ptr<ServingBatchDriver> batch_driver;
-        auto stream_observer = [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
-            request_log_state.attachStreamedResponseBody(request, std::move(body));
-        };
-        if (serving_rows)
-        {
-            // The decision store is materialized from the committed serving
-            // pool (one FP32 vocabulary row per running request).
-            batch_driver = std::make_unique<ServingBatchDriver>(
-                *runner, batch_capacity, config.max_seq_len,
-                response_leases->claimDecisionStorage(
-                    ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()).bytesFor(batch_capacity)));
-            // Install lanes (and snapshot request metadata) before the driver
-            // thread owns the runner.
-            handler.setGenerationLaneFactory(
-                [driver = batch_driver.get()] { return driver->makeLane(); },
-                [driver = batch_driver.get()](const std::function<void(IOrchestrationRunner &)> &access) {
-                    driver->call(access);
-                });
-            std::string batch_error;
-            if (!batch_driver->start(batch_error))
+        // The handler owns an image encoder lease. Its endpoints and joined
+        // request executor must leave scope before exclusive model retirement.
+        const int service_status = [&]() -> int {
+            ChatCompletionHandler handler(*runner, *tokenizer, model_name, ctx.image_encoder);
+            // Adopted §9.4: one resolved serving capacity backs the execution response
+            // pool: --parallel N running requests plus a fixed number waiting or
+            // still being delivered. N is exact and refused when it cannot be served.
+            std::optional<ResolvedServingCapacity> resolved_capacity;
+            try
             {
-                LOG_ERROR("Continuous-batching session failed to open: " << batch_error);
+                resolved_capacity.emplace(resolveInstalledServingCapacity(config.servingCapacityRequest()));
+            }
+            catch (const std::invalid_argument &error)
+            {
+                std::cerr << "Serving capacity admission failed: " << error.what() << "\n";
+                runner->shutdownMPIWorkers();
+                runner->shutdown();
+                return 1;
+            }
+            // PMA-RESERVED SERVING POOL CAPACITY (REQUIRED): serving requires the
+            // runner's published physical-memory authority. A missing authority is a
+            // fatal startup diagnostic — production never runs an unbacked pool and
+            // never falls back. The executor additionally requires the admitted
+            // ServingResponsePool owner line (exact typed demand; addServingPoolDemand
+            // in the memory plan) and reserves the capacity there (typed-layout
+            // materialization belongs to the real serving-engine slice).
+            const auto serving_memory_authority = runner->physicalMemoryAuthority();
+            if (!serving_memory_authority)
+            {
+                LOG_ERROR("Server mode requires the runner's physical-memory authority; "
+                          "refusing to start with an unbacked serving pool.");
+                runner->shutdownMPIWorkers();
                 runner->shutdown();
                 flushPerfStatsFromEnv();
                 return 1;
             }
-            *serving_failure = [driver = batch_driver.get()] { return driver->failure(); };
-            registerBatchedChatCompletionEndpoint(svr, handler, *response_leases, stream_observer,
-                                                  [driver = batch_driver.get()] { return driver->failure(); });
-            *queue_stats = [leases = response_leases.get(), driver = batch_driver.get()] {
-                const auto lease_state = leases->snapshot();
-                const auto occupancy = driver->occupancy();
-                return json{{"mode", "continuous_batching"},
-                            {"response_buffers", lease_state.response_leases},
-                            {"responses", lease_state.responses},
-                            {"accepted_capacity", lease_state.execution_capacity},
-                            {"executing", lease_state.executing},
-                            {"parallel", driver->capacity()},
-                            {"active", occupancy.resident}, {"queued", occupancy.queued},
-                            {"committed_bytes", lease_state.committed_bytes},
-                            {"materialized_bytes", lease_state.materialized_bytes}};
+            // One response-storage authority per serving mode, both committing the
+            // admitted ServingResponsePool owner line: the serialized executor runs
+            // one request at a time; continuous batching admits against PMA-backed
+            // response buffers and per-request decision storage.
+            const int batch_capacity = resolved_capacity->residentSlots();
+            // Serving rows serve every N (including 1) wherever the runner provides
+            // them; the serialized executor remains only for topologies without
+            // serving rows yet (GPU, MTP, hybrid, multi-rank).
+            const bool serving_rows = !mpi_coordinated && runner->servingBatchCapacity() >= batch_capacity;
+            if (batch_capacity > 1 &&
+                (mpi_coordinated || runner->servingBatchCapacity() < batch_capacity))
+            {
+                // --parallel N > 1 is exact: never silently serialize requests.
+                LOG_ERROR("--parallel " << batch_capacity
+                          << " requests continuous batching, which is unavailable: "
+                          << (mpi_coordinated ? std::string("multi-rank continuous batching is not implemented yet")
+                              : runner->servingBatchCapacity() > 0
+                                  ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) +
+                                        " concurrent requests"
+                                  : runner->servingBatchUnsupportedReason()));
+                if (mpi_coordinated)
+                    runner->shutdownMPIWorkers();
+                runner->shutdown();
+                flushPerfStatsFromEnv();
+                return 1;
+            }
+            PerfStatsCollector::addCounter("server", "serving_path", 1.0, "startup", {},
+                                           {{"path", serving_rows ? "serving_rows" : "serialized"},
+                                            {"parallel", std::to_string(batch_capacity)}});
+            if (!serving_rows)
+                LOG_INFO("Serving path: serialized executor (" << (mpi_coordinated ? std::string("multi-rank")
+                                                              : runner->servingBatchUnsupportedReason())
+                                                                   << ")");
+            std::optional<SerializedInferenceExecutor> serialized_executor;
+            std::unique_ptr<ServingResponseLeasePool> response_leases;
+            if (serving_rows)
+                response_leases = std::make_unique<ServingResponseLeasePool>(
+                    *resolved_capacity, serving_memory_authority, ServingPoolPerResponseBudget::defaultPolicy(),
+                    ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()));
+            else
+                serialized_executor.emplace(*resolved_capacity, serving_memory_authority,
+                                            ServingPoolPerResponseBudget::defaultPolicy());
+            httplib::Server svr;
+            ActiveHttpServer active_server(svr);
+            RequestLogState request_log_state;
+
+            // The dedicated worker retains model/OpenMP ownership. HTTP waiters
+            // cannot consume the capacity reserved for passive control requests.
+            configureInferenceHttpServer(svr, static_cast<std::size_t>(servingHttpWorkerCount(*resolved_capacity)));
+
+            // Install signal handlers for graceful shutdown
+            std::signal(SIGINT, signal_handler);
+            std::signal(SIGTERM, signal_handler);
+    #ifdef SIGPIPE
+            // HTTP clients can close a connection while the server is still
+            // writing a response. Treat that as an ordinary request failure path
+            // instead of letting the process die from SIGPIPE.
+            std::signal(SIGPIPE, SIG_IGN);
+    #endif
+
+            svr.set_pre_routing_handler(
+                [&request_log_state](const httplib::Request &req, httplib::Response &) {
+                    request_log_state.start(req);
+                    return httplib::Server::HandlerResponse::Unhandled;
+                });
+
+            // CORS headers for Open WebUI and other browser-based clients
+            svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
+                                     {"Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"},
+                                     {"Access-Control-Allow-Headers", "Content-Type, Authorization"}});
+
+            // Handle CORS preflight
+            svr.Options("/v1/chat/completions",
+                        [](const httplib::Request &, httplib::Response &res)
+                        {
+                            res.status = 204;
+                        });
+
+            // ─── GET /health ─────────────────────────────────────────────
+            // Fatal serving policy: a failed continuous-batching session keeps the
+            // process up but reports 503 on /health and inference, so the
+            // operator's supervisor restarts it. Installed below when batching.
+            auto serving_failure = std::make_shared<std::function<std::string()>>([] { return std::string{}; });
+            svr.Get("/health", [serving_failure](const httplib::Request &, httplib::Response &res)
+                    {
+                const auto failure = (*serving_failure)();
+                json response = failure.empty() ? json{{"status", "ok"}}
+                                                 : json{{"status", "failed"}, {"reason", failure}};
+                if (!failure.empty())
+                    res.status = 503;
+                res.set_content(response.dump(), "application/json"); });
+
+            // ─── GET /v1/models ──────────────────────────────────────────
+            // OpenAI clients commonly discover a server's usable model before
+            // presenting it in their UI.  The response is immutable for this
+            // server lifetime because its model was admitted before bind(2).
+            registerOpenAIModelDiscoveryEndpoint(svr, model_name);
+            HttpProcessStatsOptions process_options;
+            process_options.filesystems.push_back(std::filesystem::absolute(config.model_path).parent_path());
+            if (runner->executionPlan().runtime.prefix_cache.enabled &&
+                runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
+                process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
+            const auto admission = serving_memory_authority ? serving_memory_authority->admission() : nullptr;
+            const auto description = serverRuntimeDescription(runner->executionPlan(), runner->config(),
+                mpi_ctx->world_size(), admission ? &admission->plan() : nullptr);
+            // The serving mode chosen below replaces this source before listening.
+            auto queue_stats = serialized_executor
+                ? serializedInferenceQueueStats(*serialized_executor)
+                : std::make_shared<std::function<json()>>([] { return json::object(); });
+            registerRuntimeStatsEndpoint(svr, handler, queue_stats, model_name, description,
+                [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
+                    logServedRequest(req, res, request_log_state);
+                }, std::make_shared<HttpProcessStats>(std::move(process_options)));
+
+            if (shutdownEndpointEnabled())
+            {
+                svr.Post("/admin/shutdown",
+                         [](const httplib::Request &, httplib::Response &res)
+                         {
+                             json response = {{"status", "shutting_down"}};
+                             res.status = 202;
+                             res.set_content(response.dump(), "application/json");
+
+                             std::thread([] {
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                                 g_shutdown_requested.store(true);
+                                 if (g_server_ptr)
+                                     g_server_ptr->stop();
+                             }).detach();
+                         });
+            }
+
+            // ─── POST /v1/chat/completions ───────────────────────────────
+
+            // Continuous batching: chat requests run concurrently through the
+            // runner-owned serving session; one driver thread owns it. Topologies
+            // without serving rows keep the serialized executor.
+            std::unique_ptr<ServingBatchDriver> batch_driver;
+            auto stream_observer = [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
+                request_log_state.attachStreamedResponseBody(request, std::move(body));
             };
-            LOG_INFO("Serving rows (continuous batching): parallel=" << batch_capacity << ", waiting="
-                     << resolved_capacity->queueCapacity() << ", response buffers="
-                     << resolved_capacity->responseLeases() << " (PMA serving pool "
-                     << response_leases->snapshot().committed_bytes << " bytes)");
-        }
-        else
-        {
-            registerChatCompletionEndpoint(svr, handler, *serialized_executor, stream_observer);
-        }
-
-        // Bind the socket before announcing readiness. cpp-httplib combines
-        // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()
-        // enters the blocking accept loop.
-        const std::string serve_endpoint = config.serve_host + ":" + std::to_string(config.serve_port);
-        LOG_INFO("Llaminar server starting on " << serve_endpoint);
-
-        if (!svr.bind_to_port(config.serve_host, config.serve_port))
-        {
-            if (!g_shutdown_requested.load())
+            if (serving_rows)
             {
-                LOG_ERROR("Failed to start server on " << serve_endpoint);
-            }
-            if (mpi_coordinated)
-                runner->shutdownMPIWorkers();
-            if (batch_driver)
-                batch_driver->stop(); // the driver thread must stop using the runner first
-            runner->shutdown();
-            flushPerfStatsFromEnv();
-            return 1;
-        }
-
-        LOG_INFO("Llaminar is ready and serving on " << serve_endpoint);
-
-        // Report RSS at server-ready point (after arena + KV cache init)
-#ifdef __linux__
-        {
-            ::malloc_trim(0); // Return freed init memory to OS
-            std::ifstream proc_status("/proc/self/status");
-            std::string line;
-            while (std::getline(proc_status, line))
-            {
-                if (line.compare(0, 6, "VmRSS:") == 0 ||
-                    line.compare(0, 8, "RssAnon:") == 0)
+                // The decision store is materialized from the committed serving
+                // pool (one FP32 vocabulary row per running request).
+                batch_driver = std::make_unique<ServingBatchDriver>(
+                    *runner, batch_capacity, config.max_seq_len,
+                    response_leases->claimDecisionStorage(
+                        ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()).bytesFor(batch_capacity)));
+                // Install lanes (and snapshot request metadata) before the driver
+                // thread owns the runner.
+                handler.setGenerationLaneFactory(
+                    [driver = batch_driver.get()] { return driver->makeLane(); },
+                    [driver = batch_driver.get()](const std::function<void(IOrchestrationRunner &)> &access) {
+                        driver->call(access);
+                    });
+                std::string batch_error;
+                if (!batch_driver->start(batch_error))
                 {
-                    LOG_INFO("[ServerReady] " << line);
+                    LOG_ERROR("Continuous-batching session failed to open: " << batch_error);
+                    runner->shutdown();
+                    flushPerfStatsFromEnv();
+                    return 1;
                 }
+                *serving_failure = [driver = batch_driver.get()] { return driver->failure(); };
+                registerBatchedChatCompletionEndpoint(svr, handler, *response_leases, stream_observer,
+                                                      [driver = batch_driver.get()] { return driver->failure(); });
+                *queue_stats = [leases = response_leases.get(), driver = batch_driver.get()] {
+                    const auto lease_state = leases->snapshot();
+                    const auto occupancy = driver->occupancy();
+                    return json{{"mode", "continuous_batching"},
+                                {"response_buffers", lease_state.response_leases},
+                                {"responses", lease_state.responses},
+                                {"accepted_capacity", lease_state.execution_capacity},
+                                {"executing", lease_state.executing},
+                                {"parallel", driver->capacity()},
+                                {"active", occupancy.resident}, {"queued", occupancy.queued},
+                                {"committed_bytes", lease_state.committed_bytes},
+                                {"materialized_bytes", lease_state.materialized_bytes}};
+                };
+                LOG_INFO("Serving rows (continuous batching): parallel=" << batch_capacity << ", waiting="
+                         << resolved_capacity->queueCapacity() << ", response buffers="
+                         << response_leases->snapshot().committed_bytes << " bytes)");
             }
-        }
-#endif
-
-        if (!listenInferenceHttpServer(svr))
-        {
-            if (!g_shutdown_requested.load())
+            else
             {
-                LOG_ERROR("Server stopped unexpectedly while serving on " << serve_endpoint);
+                registerChatCompletionEndpoint(svr, handler, *serialized_executor, stream_observer);
+            }
+
+            // Bind the socket before announcing readiness. cpp-httplib combines
+            // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()
+            // enters the blocking accept loop.
+            const std::string serve_endpoint = config.serve_host + ":" + std::to_string(config.serve_port);
+            LOG_INFO("Llaminar server starting on " << serve_endpoint);
+
+            if (!svr.bind_to_port(config.serve_host, config.serve_port))
+            {
+                if (!g_shutdown_requested.load())
+                {
+                    LOG_ERROR("Failed to start server on " << serve_endpoint);
+                }
                 if (mpi_coordinated)
                     runner->shutdownMPIWorkers();
                 if (batch_driver)
@@ -1284,27 +1286,65 @@ namespace llaminar2
                 flushPerfStatsFromEnv();
                 return 1;
             }
-        }
 
-        // All HTTP workers have drained their responses. Join inference before
-        // retiring model/MPI owners; no maintenance or GPU cancellation occurs.
-        if (batch_driver)
-            batch_driver->stop();
-        if (response_leases)
-            response_leases->close();
-        if (serialized_executor)
-            serialized_executor->shutdown();
-        LOG_INFO("Server shut down.");
-        g_server_ptr = nullptr;
+            const auto &configuration = description.at("configuration");
+            LOG_INFO("[ServerReady] context_tokens=" << configuration.at("context_tokens")
+                << " prefill=" << configuration.at("prefill").dump()
+                << " memory_admission=" << configuration.at("memory_admission").dump());
+            LOG_INFO("Llaminar is ready and serving on " << serve_endpoint);
+
+            // Report RSS at server-ready point (after arena + KV cache init)
+    #ifdef __linux__
+            {
+                ::malloc_trim(0); // Return freed init memory to OS
+                std::ifstream proc_status("/proc/self/status");
+                std::string line;
+                while (std::getline(proc_status, line))
+                {
+                    if (line.compare(0, 6, "VmRSS:") == 0 ||
+                        line.compare(0, 8, "RssAnon:") == 0)
+                    {
+                        LOG_INFO("[ServerReady] " << line);
+                    }
+                }
+            }
+    #endif
+
+            if (!listenInferenceHttpServer(svr))
+            {
+                if (!g_shutdown_requested.load())
+                {
+                    LOG_ERROR("Server stopped unexpectedly while serving on " << serve_endpoint);
+                    if (mpi_coordinated)
+                        runner->shutdownMPIWorkers();
+                    if (batch_driver)
+                        batch_driver->stop(); // the driver thread must stop using the runner first
+                    runner->shutdown();
+                    flushPerfStatsFromEnv();
+                    return 1;
+                }
+            }
+
+            // All HTTP workers have drained their responses. Join inference before
+            // retiring model/MPI owners; no maintenance or GPU cancellation occurs.
+            if (batch_driver)
+                batch_driver->stop();
+            if (response_leases)
+                response_leases->close();
+            if (serialized_executor)
+                serialized_executor->shutdown();
+            LOG_INFO("Server shut down.");
+            return 0;
+        }();
 
         // Release every follower from the coordinated command loop.
         if (mpi_coordinated)
             runner->shutdownMPIWorkers();
 
-        runner->shutdown();
-        exportTerminalMovement(*runner);
+        ctx.shutdownInference();
+        if (service_status == 0) exportTerminalMovement(*runner);
         flushPerfStatsFromEnv();
-        return 0;
+        return service_status;
     }
     catch (const std::exception &e)
     {

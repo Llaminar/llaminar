@@ -1,8 +1,10 @@
 # 🚿 Llaminar
 
 Llaminar runs large language models on CPUs, NVIDIA GPUs, AMD GPUs, or a mix of
-all three. It is written in C++ and includes its own kernels for quantised models.
-You can serve a model from one machine or share the work across a cluster.
+all three. Written in C++, it pairs a **persistent cooperative per-layer
+megakernel architecture** (for both prefill and decode) with its own
+NativeQuantised kernels, device-resident captured GPU graphs, and automatic
+multi-GPU / cluster placement.
 
 Give Llaminar a GGUF model and a context size, and its auto planner chooses how
 to use your hardware. You can start serving immediately, or save the plan to
@@ -11,12 +13,11 @@ placement let you make use of additional GPUs and CPU memory as your needs grow.
 
 Llaminar is in **alpha**. Expect rough edges while development continues.
 
-[Release benchmarks](#latest-release-benchmarks) · [Quickstart](#quickstart) ·
-[Documentation](https://llaminar.github.io/llaminar/) ·
-[Tested configurations](#e2e-tested-auto-recipes) ·
-[Planning and topology](#planning-and-topology) ·
-[Run a benchmark](#benchmarks) · [Development](#development) ·
-[Architecture](#llaminar-architecture)
+[Latest release & Docker images](#latest-release--docker-images) · [Supported models](#supported-models) ·
+[Megakernel architecture](#persistent-cooperative-megakernel-architecture) ·
+[Quickstart](#quickstart) · [Documentation](https://llaminar.github.io/llaminar/) ·
+[Tested configurations](#tested-auto-recipes) · [Planning and topology](#planning-and-topology) ·
+[Run a benchmark](#benchmarks) · [Development](#development) · [Architecture](#llaminar-architecture)
 
 **Discord:** https://discord.com/channels/1404857025854312528/1519609695793446979
 
@@ -26,55 +27,66 @@ The current builds target the following hardware:
 
 | Hardware | Support |
 |---|---|
-| x86-64 CPUs | Separate AVX512-VNNI and AVX2 images |
-| NVIDIA GPUs | CUDA `sm86`, initially tested on RTX 3090 |
+| x86-64 CPUs | Separate `AVX512-VNNI` and `AVX2` images (CPU + CUDA + ROCm) |
+| ARM64 CPUs & DGX Spark | Native Linux `ARM64` (`NEON`) image with NVIDIA GB10 (`sm_121`) CUDA support |
+| NVIDIA GPUs | CUDA `sm86` (RTX 3090 / 3080) and `sm_121` (GB10 / DGX Spark) |
 | AMD GPUs | ROCm `gfx906` (Instinct MI50) and `gfx1100` (Radeon RX 7900 XTX) |
 
 You can combine supported CPUs and GPUs in the same deployment, including
-NVIDIA and AMD cards together. The [recipes below](#e2e-tested-auto-recipes)
-show the configurations covered by our end-to-end tests.
+NVIDIA and AMD cards together. The [recipes below](#tested-auto-recipes)
+show the certified and tested configurations.
 
 ## Supported Models
 
-Use a GGUF file from one of these supported model families:
+Llaminar is focused on and certified for the following flagship GGUF model families:
 
-* Qwen 2.5 (dense)
-* Qwen 3 (dense)
-* Qwen 3.5/3.6 (dense and MoE), including Qwen 3.8 dense GGUFs
-* Qwen Flash Next (MoE)
+* **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
+* **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
+* **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
-The tested examples below include Qwen 3.8 27B, Qwen 3.6 MoE 35B,
-Ornith 1.5 MoE 35B, and Qwen 3.5 MoE 122B.
+Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 
-## Latest release benchmarks
+## Latest release & Docker images
 
-The [latest release](https://llaminar.github.io/llaminar/releases/latest/)
-includes HTTP end-to-end test certificates and benchmark certificates for both
-the AVX512 and AVX2 images. The chart below shows that release's measured results.
+Every vetted release updates this section automatically after passing parallel
+Xeon certification (**PyTorch/HF full-vocabulary KLD panels**, **production
+benchmarks**, and **10-phase OpenCode stress**) across `4xMI50` (ROCm TP=4) and
+`2xRTX 3090` (CUDA TP=2), promoting the exact vetted `AVX512`, `AVX2`, and
+`ARM64` GHCR runtime images without rebuilding.
 
-**Prefill** is how quickly the model reads your prompt. **Decode** is how quickly
-it writes the answer. Both are measured in tokens per second; higher is faster.
-Click the chart to download the full-size SVG.
+<!-- latest-release:begin -->
 
-<!-- The release workflow publishes this stable Pages URL from the latest
-published release's original evidence. No dates, counts, or commit pins here. -->
-[![Latest release benchmark results: prefill and decode speed for AVX512 and AVX2, grouped by model size](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)
+**Latest vetted release:** [`2026-12-15.1`](https://github.com/Llaminar/llaminar/releases/tag/2026-12-15.1) (2026-12-17) · commit [`c89d87c21afc`](https://github.com/Llaminar/llaminar/commit/c89d87c21afcafc48209e236bafa77101d480403) · [Release docs & certificates](https://llaminar.github.io/llaminar/releases/latest/)
 
-Each pair of bars compares the two CPU builds on the same model and hardware.
-Use the printed token rates to compare different configurations: each pair has
-its own scale, with AVX512 as the reference. The chart also lists the prompt
-and output lengths used for each measurement.
+| Platform / CPU | Pinned release (`2026-12-15.1`) | Latest `master` |
+|---|---|---|
+| Linux x86-64 (`AVX512-VNNI`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-12-15.1` | `ghcr.io/llaminar/llaminar:master` |
+| Linux x86-64 (`AVX2`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-12-15.1-avx2` | `ghcr.io/llaminar/llaminar:master-avx2` |
+| Linux ARM64 (`NEON`, CPU + CUDA `sm_121` / DGX Spark) | `ghcr.io/llaminar/llaminar:2026-12-15.1-arm64` | `ghcr.io/llaminar/llaminar:master-arm64` |
 
-[Release notes and test reports](https://llaminar.github.io/llaminar/releases/latest/) ·
-[Detailed results and image digests (JSON)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmark-results.json) ·
-[Benchmark your own hardware](#benchmarks)
+Certified in parallel on `llaminar-xeon` ([certification run](https://github.com/Llaminar/llaminar/actions/runs/49942372886)) across `4xMI50` (ROCm TP=4) and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production benchmarks (MTP Off + Dynamic MTP on realistic prose & C++20 code prompts), and 10-phase OpenCode stress:
+
+| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4xMI50 (ROCm TP=4) · QFN UD-Q4_K_XL | `UD-Q4_K_XL` | 2,471.4 | 148.7 | 201.5 | 220.5 | `0.027282` | `0.021710` | PASS (122 reqs) |
+| 2xRTX 3090 (CUDA TP=2) · QFN UD-IQ1_M | `UD-IQ1_M` | 3,207.5 | 129.3 | 209.5 | 280.7 | `0.009325` | `0.011478` | PASS (80 reqs) |
+
+_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._
+
+[![Latest release benchmark results (2026-12-15.1)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)
+
+[GitHub release & assets](https://github.com/Llaminar/llaminar/releases/tag/2026-12-15.1) · [Release notes & test certificates](https://llaminar.github.io/llaminar/releases/latest/) · [Benchmark your own hardware](#benchmarks)
+
+<!-- latest-release:end -->
 
 ## Quickstart
 
-The easiest way to get started is with Docker. You will need a Linux x86-64
-machine, a supported GGUF model, and enough RAM or GPU memory to hold it.
-The image includes Llaminar and its runtime libraries. Install your GPU's driver
-on the host and download the model separately.
+The easiest way to get started is with Docker. You will need a Linux x86-64 or
+ARM64 machine, a supported GGUF model (such as **Qwen 3.8 Flash Next** or
+**Qwen 3.8 27B Dense**), and enough RAM or GPU memory to hold it. The image
+includes Llaminar and its runtime libraries. Install your GPU's driver on the
+host and download the model separately.
 
 The three steps below start an OpenAI-compatible HTTP server. Run the setup
 commands in the same **Bash** terminal so their variables stay available.
@@ -82,19 +94,21 @@ commands in the same **Bash** terminal so their variables stay available.
 ### 1. Choose the image and model
 
 Choose the image that matches your **CPU**, even if you will run inference on a
-GPU. Both images support CPU, NVIDIA, and AMD execution. If your CPU does not
+GPU. Both x86-64 images support CPU, NVIDIA, and AMD execution; the ARM64 image
+supports NEON CPU and NVIDIA GB10 (`sm_121`). If your x86-64 CPU does not
 support AVX512-VNNI, use the AVX2 image.
 
-| Host CPU | Certified release (default) | Nightly development |
+| Host CPU | Latest `master` (default) | Pinned release tag |
 |---|---|---|
-| AVX512-VNNI | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:develop` |
-| AVX2 | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:develop-avx2` |
+| x86-64 `AVX512-VNNI` | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:<tag>` |
+| x86-64 `AVX2` | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:<tag>-avx2` |
+| ARM64 `NEON` (DGX Spark / GB10) | `ghcr.io/llaminar/llaminar:master-arm64` | `ghcr.io/llaminar/llaminar:<tag>-arm64` |
 
-Use `master` for the latest tested release. The optional `develop` tags provide
-nightly builds with newer changes; they pass unit and integration preflight
-tests but have not completed release certification. These tags move as new
-images are published. To keep a deployment on one version, use a dated release
-tag or image digest from the [release notes](https://github.com/Llaminar/llaminar/releases/latest).
+Use `master` / `master-avx2` / `master-arm64` for the latest build from `master`.
+Every push to `master` builds and publishes updated branch and source-SHA runtime
+images across all three architectures. To pin a deployment to a vetted, certified
+release, use the release tag advertised in [Latest release & Docker images](#latest-release--docker-images)
+or the [GitHub Releases page](https://github.com/Llaminar/llaminar/releases/latest).
 
 Set `MODEL_DIR` to the folder where you downloaded your model. Docker makes
 that folder available as `/models` inside the container, so `LLAMINAR_MODEL`
@@ -106,7 +120,7 @@ export MODEL_DIR=/opt/llaminar-models
 export LLAMINAR_MODEL=/models/Qwen3.8-27B-IQ4_XS.gguf
 export LLAMINAR_IMAGE=ghcr.io/llaminar/llaminar:master
 # For an AVX2 host, use ghcr.io/llaminar/llaminar:master-avx2 instead.
-# For a nightly build, use the corresponding develop tag in the table above.
+# For a pinned certified release, use a release tag from the table above.
 
 docker pull "$LLAMINAR_IMAGE"
 
@@ -224,6 +238,7 @@ You can add these options to the command when you need them:
 | Require multi-token prediction (MTP) | Add `--mtp`; the GGUF must include complete MTP weights |
 | Disable MTP on a GGUF with MTP weights | Add `--no-mtp` |
 | Connect from another machine | Change to `--host 0.0.0.0` and use the server's IP address |
+| Accept images (vision checkpoints) | Add `--mmproj <projector GGUF>`; send OpenAI `image_url` parts with `data:` URLs. Single-shot chat (`--chat-single`) attaches files with `--image <file>` (repeatable) |
 
 QFN can explicitly partition its original native table by head with
 `--ngram-storage vram --ngram-distribution fixed-head-sharded`. This requires
@@ -395,6 +410,11 @@ batch size one, and MTP disabled with no reserved draft capacity. Other CUDA
 and ROCm configurations keep a mirrored head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
+Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
+homogeneous multi-GPU Qwen Flash Next domains (reusing the TP-sharded predictor
+weights and shifted KV cache) and `replicated-per-participant` elsewhere, and
+can be overridden with `--mtp-sidecar-dense-policy tensor-parallel` or
+`--mtp-sidecar-dense-policy replicated-per-participant`.
 
 Wait for the server to become ready, then use another terminal:
 
@@ -558,32 +578,66 @@ and tiers yourself, omit those filters because the placement is already given.
 
 </details>
 
-### E2E-tested auto recipes
+### Tested auto recipes
 
 Choose your model, then expand the hardware configuration you want to try.
-There is an example for every configuration in our HTTP end-to-end (E2E) test
-suite, plus the remote CPU tests. Each local command starts one server using
-the image and Docker options you set up in [Quickstart](#quickstart).
+The flagship recipes below cover **Qwen 3.8 Flash Next (QFN)** and **Qwen 3.8
+27B Dense** across our certified and tested GPU topologies. Each local command
+starts one server using the image and Docker options you set up in
+[Quickstart](#quickstart).
 
 Before running a recipe, download its named GGUF into `MODEL_DIR` and select
-the matching NVIDIA, AMD, mixed-GPU, or CPU-only `DEVICE_ARGS` setup. All
-examples use dynamic MTP and FP16 KV-cache storage. Multi-device MoE examples
-also enable dynamic expert movement, so busy experts can move between devices
-as demand changes. Model activations remain FP32. Native GPU TP sums default
-to FP16 transport for dense and MoE models, including decode rows. Use
-`--tp-allreduce-precision fp32` for an explicit FP32 policy. Graph-declared
-lossless assembly and canonical rank-order folds keep their FP32 contracts.
+the matching NVIDIA, AMD, mixed-GPU, or CPU-only `DEVICE_ARGS` setup. Model
+activations remain FP32. Native GPU TP sums default to FP16 transport for dense
+and MoE models, including decode rows. Use `--tp-allreduce-precision fp32` for
+an explicit FP32 policy. DeepSeek-V4 declares FP32 TP sums itself and rejects
+any other explicit precision.
 
 The commands ask auto to use a particular device count and strategy. The
 planner still chooses the individual devices, how layers or experts are
-distributed, and how much memory each group can use. If the requested layout
-does not fit, it reports the problem. For unrestricted selection, use the
-shorter [Quickstart command](#3-serve-and-send-a-request).
+distributed, and how much memory each group can use. For unrestricted selection,
+use the shorter [Quickstart command](#3-serve-and-send-a-request).
 
-These are serving examples for the tested layouts. The test runner supplies
-its own prompts and checks when certifying a release.
+#### Qwen 3.8 Flash Next (QFN, MoE)
 
-#### Qwen 3.8 dense 27B
+Qwen 3.8 Flash Next is certified in parallel on every RC release across `4xMI50`
+(ROCm TP=4) and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD
+accuracy, production benchmarks, and 5-phase OpenCode stress. Supply the shared
+MTP sidecar (`--mtp-model`) for dynamic speculative decoding.
+
+<details>
+<summary>4 ROCm GPUs (4xMI50) · UD-Q4_K_XL · 64K context + shared MTP</summary>
+
+Run QFN `UD-Q4_K_XL` all-GPU across four 32 GB MI50 cards with RAM ngram storage
+and the shared Q8_0 MTP sidecar.
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+  --mtp-model /models/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --context-length 65536 --only-backends rocm --only-strategies tp \
+  --auto-device-counts rocm=4 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>2 CUDA GPUs (2xRTX 3090) · UD-IQ1_M · 48K context + Q8_1 KV + shared MTP</summary>
+
+Run QFN `UD-IQ1_M` all-GPU across two 24 GB RTX 3090 cards with Hadamard-rotated
+Q8_1 KV cache, RAM ngram storage, and the shared Q8_0 MTP sidecar.
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen3.8-Flash-Next-GGUF/UD-IQ1_M/Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf \
+  --mtp-model /models/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --context-length 49152 --only-backends cuda --only-strategies tp \
+  --auto-device-counts cuda=2 --kv-cache-precision q8_1 --ngram-storage ram
+```
+
+</details>
+
+#### Qwen 3.8 27B (Dense)
 
 Start with one GPU if the model fits. The multi-GPU examples let you try
 splitting work within each layer (TP) or placing different layers on different
@@ -1204,6 +1258,18 @@ These creators reject an unowned external MPI launch; use the wrapper above.
 Native communication-library file lifetimes remain part of their separately
 qualified SDK closure.
 
+The default exact process identity policy is `pidfd`. On Linux systems with
+proc task-directory descriptor signalling but without `pidfd_open`, explicitly
+set `LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory` on the owned launcher or
+frontend. This policy requires procfs for the current PID namespace and a
+kernel that accepts **readable task-directory descriptors** in `pidfd_send_signal`.
+The original proxy and guardian are observed through retained task descriptors,
+including zombie detection independent of inherited control sockets. Only a
+child authenticated by the sole, wait-owning subreaper can acquire a signalling
+descriptor; signals never use bare PIDs. Both policies use the same native MPI
+root publication and `waitpid` retirement proof. The explicit policy does not
+admit a bare external MPI launch or switch policies on a failed check.
+
 The guardian also handles abrupt application or launcher exits. If the guardian
 itself is killed, it cannot certify retirement, so its original private roots
 remain for explicit recovery. New runs use different roots; no startup scans or
@@ -1308,9 +1374,10 @@ for matching workloads and profiling across engines.
 
 ### Release results and reports
 
-The [release chart near the top of this page](#latest-release-benchmarks)
-links to the release and its attached JSON reports. Those reports contain the
-exact model files, settings, hardware, and image digests used for measurement.
+The [Latest release & Docker images section near the top of this page](#latest-release--docker-images)
+is updated automatically on every vetted release publication and links to the
+release, promoted GHCR images (`AVX512`, `AVX2`, `ARM64`), benchmark chart, and
+attached KLD, benchmark, and OpenCode certification reports.
 
 <details>
 <summary>CI benchmark report recorded in this checkout</summary>
@@ -1330,13 +1397,13 @@ Tested image source: [`557f0f97d15d`](https://github.com/Llaminar/llaminar/commi
 
 </details>
 
-Release benchmarks run after both images pass their full HTTP E2E suites.
-Master PRs then run real OpenCode app-development sessions across every blessed
-E2E configuration on both images, checking tool parsing, progress, native output
-and bounded resource use. Model-authored app quality is reported separately;
-tool errors must remain below 5%.
-CI also tracks [previous best results](benchmarks/production/high_water.json)
-to catch performance regressions. See the
+Tagging a protected `master` commit as an RC (`YYYY-MM-DD.N-rc.M` or
+`vX.Y.Z-rc.M`) runs parallel Xeon certification across `4xMI50` (`UD-Q4_K_XL`)
+and `2xRTX 3090` (`UD-IQ1_M`) covering full-vocabulary PyTorch/HF KLD panels,
+production benchmarks, and 5-phase OpenCode stress. Once both lanes pass, the
+workflow promotes the vetted `AVX512`, `AVX2`, and `ARM64` GHCR images without
+rebuilding, publishes the full GitHub release, untags the RC, updates this
+README, and publishes the public docs archive. See the
 [production CI guide](docs/production-ci.md) for the release process and the
 [testing workflow](.agents/llaminar-testing/SKILL.md) for running its checks.
 
@@ -1469,20 +1536,22 @@ without driving maintenance.
 
 ### CI and branch approvals
 
-PRs into `develop` build AVX512 and AVX2 test images in parallel on separate
-self-hosted runners. Each runs the complete device-free Unit suite
-and the host lane of production preflight; both checks and owner approval
-are required. AVX2 also runs every hardware-supported production preflight test in
-a separate GPU container, including CUDA, ROCm, mixed-backend and exclusive
-lanes. Explicit hardware requirements record unavailable topologies as
-unqualified; missing GPUs, selected-test failures and skips block the gate.
-After merge, standard GitHub-hosted Ubuntu runners build the AVX512 and AVX2
-Release development images in parallel and publish the verified pair. Each ISA
-prepares its toolchain cache in a separate job before building the runtime.
-Both workflows cache complete toolchain images keyed by dependency inputs and
-ISA. Production validation and
-release certification remain separate. Different PRs can run concurrently; a
-new develop merge cancels any older image build. See [the CI workflow](docs/production-ci.md).
+PRs into `master` build AVX512 and AVX2 test images in parallel on separate
+self-hosted runners (alongside the native ARM64 check). Each runs the complete
+device-free Unit suite and the host lane of production preflight; all three
+checks and owner approval are required. AVX2 also runs every hardware-supported
+production preflight test in a separate GPU container, including CUDA, ROCm,
+mixed-backend and exclusive lanes. Explicit hardware requirements record
+unavailable topologies as unqualified; missing GPUs, selected-test failures and
+skips block the gate. After merge to `master`, standard GitHub-hosted Ubuntu
+runners build the AVX512, AVX2, and ARM64 Release runtime images in parallel and
+publish `master`, `master-avx2`, `master-arm64`, and source-SHA tags. Tagging a
+protected `master` commit as an RC (`YYYY-MM-DD.N-rc.M` or `vX.Y.Z-rc.M`) triggers
+parallel Xeon certification (`4xMI50` ∥ `2xRTX 3090`: KLD, benchmark, and 5-phase
+OpenCode), automatically promotes all three vetted GHCR images to the full
+release tag, publishes the GitHub release, untags the RC, and updates `README.md`
+and public docs. Different PRs can run concurrently; a new `master` push cancels
+any older image build. See [the CI workflow](docs/production-ci.md).
 
 ### Build from source
 
@@ -1523,8 +1592,8 @@ On DGX Spark, use the native ARM64 CPU and CUDA image. The runtime includes
 CUDA code for GB10 (`sm_121`) and baseline NEON CPU kernels.
 
 ```bash
-docker pull ghcr.io/llaminar/llaminar:develop-arm64
-docker run --rm --gpus all ghcr.io/llaminar/llaminar:develop-arm64 --help
+docker pull ghcr.io/llaminar/llaminar:master-arm64
+docker run --rm --gpus all ghcr.io/llaminar/llaminar:master-arm64 --help
 ```
 
 To build the same runtime locally on an ARM64 host:
@@ -1738,9 +1807,49 @@ source tree or Docker build context.
 
 ## Llaminar Architecture
 
-Llaminar builds a compute graph for each model, assigns its work to the chosen
-devices, and coordinates communication between them. The same runtime supports
-one device, multiple GPUs, CPU sockets, and clusters of machines.
+### Persistent Cooperative Megakernel Architecture
+
+Rather than dispatching fragmented per-operator kernel chains for every norm,
+projection, activation, router, and residual add, Llaminar's execution engine is
+built around **persistent cooperative per-layer megakernels** for both
+**prefill** and **decode**.
+
+Between mandatory graph boundaries (cross-device collectives, standalone
+attention/KV-cache stages, or declared heterogeneous boundaries), each layer
+collapses participant-local compute into resident cooperative launches backed by
+an arena-owned overlaid scratch bank — eliminating inter-op kernel launch
+overhead and intermediate global-memory round-trips:
+
+* **Decode megakernels:** Each layer splits cleanly across two resident
+  cooperative launches around the attention/collective boundary:
+  1. **Pre-attention megakernel** — norms, residual/hyperconnection
+     projections, Q/K/V/gate projections, and self-contained linear/recurrent
+     state updates (e.g. GDN).
+  2. **Post-attention / FFN / MoE megakernel** — residual write, norm/HC read,
+     router + top-k + active-expert dispatch, shared and routed
+     Gate/Up/SwiGLU/Down projections, and deterministic fixed-order route fold
+     and gated combine — including grouped MTP verification with serial-row byte
+     equivalence.
+* **Prefill megakernels:** Apply the same persistent cooperative structure
+  across chunked live rows using tensor cores / matrix instructions where
+  supported. Self-contained recurrent/linear layers fuse pre-attention through
+  output projection into a single resident launch, while attention layers fuse
+  cleanly around sparse/flash attention and preserve linear long-context scaling
+  (64K+).
+* **Complete codebook coverage & zero register spills:** Every megakernel
+  supports all NativeQuantised codebooks (plus floating weight encodings) with
+  compile-time specializations for hot codebook pairs backed by a complete
+  general entry point — never an automatic fallback to unfused stages — and is
+  enforced to compile with **zero register spills** across shipping GPU targets.
+* **Capture-safe, live-work, and backend-symmetric:** Megakernels execute inside
+  complete captured CUDA/HIP graphs on explicit non-null streams with pre-bound
+  persistent workspaces, device-read live row counts, fixed-order deterministic
+  reductions, and symmetric execution across CUDA, ROCm, and NUMA/SIMD-aware
+  CPU backends.
+
+Llaminar pairs this megakernel engine with a declarative compute graph that
+assigns work across one device, multiple GPUs, CPU sockets, or clusters of
+machines.
 
 <details>
 <summary>How model graphs, MPI, collectives, and GPU capture fit together</summary>
@@ -1845,8 +1954,34 @@ activation/workspace VRAM; larger chunks may improve prefill throughput.
 The option replaces the startup `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES` list with
 the canonical buckets up to that size, including the exact requested endpoint.
 Without the option, an explicit environment bucket list remains authoritative.
+
 ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
+
+**DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
+Leave these process-start switches unset for the default arithmetic, which is
+required for any topology with a CPU participant:
+
+```sh
+export LLAMINAR_DSV4_FP8_INDEXER=1
+export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
+export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # default exact-q8
+export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
+```
+
+Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
+The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
+`LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
+fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
+segment option, without the max-bucket option). Arithmetic choices participate
+in graph and prefix identity.
+
+On two H100 NVL with TP2, cold uncached 32K prefill took 4.372 s (median of
+five) with the four switches and about 7.2 s with the default arithmetic; the
+2.033 s target is vLLM's time on the same cards. The four-switch profile fails
+2 of 47 paired TP2 accuracy checks, so it is a diagnostic, not a certified
+mode. Details: `docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md` and
+`DEEPSEEK_V4_ACCURACY.md`.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

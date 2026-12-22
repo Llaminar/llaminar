@@ -46,6 +46,19 @@ inline constexpr bool gatedNormSingleQ8Geometry(int rows,int columns,
         parameters.gamma_period==128&&validGatedNormActivation(parameters.activation);
 }
 /**
+ * @brief Prove the closed ordinary single- or multi-row geometry using immutable metadata.
+ * @param rows Physical rows (>= 1), not an observed device count.
+ * @param columns Original local FP32/quantized feature width.
+ * @param parameters Exact original normalization policy.
+ * @return Whether every complete 128-wide head owns all of its original 32-value Q8 blocks.
+ */
+inline constexpr bool gatedNormSingleQ8BatchedGeometry(int rows,int columns,
+    const GatedRMSNormProjectionParameters& parameters) noexcept
+{
+    return rows>=1&&columns>0&&columns%128==0&&parameters.norm_dim==128&&
+        parameters.gamma_period==128&&validGatedNormActivation(parameters.activation);
+}
+/**
  * @brief Borrow the original tensors for one immediate, in-place composite.
  * @details Values is both raw recurrence input and retained normalized output;
  * gate/gamma are immutable. No quantized buffer or ownership escapes the call.
@@ -56,5 +69,7 @@ struct GatedRMSNormProjectionInput
     const TensorBase& gate; ///< Original learned gate output, read-only.
     const TensorBase& gamma; ///< Original gain tensor, read-only.
     GatedRMSNormProjectionParameters parameters; ///< Frozen numeric policy.
+    int rows=1; ///< Physical row count (>= 1).
+    const int* live_rows=nullptr; ///< Optional device-owned live row count for prefill.
 };
 } // namespace llaminar2

@@ -16,6 +16,7 @@
 #include "../../../tensors/TensorKernels.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/Logger.h"
+#include "kernels/gdn/GDNInPlaceShortConv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -295,6 +296,11 @@ namespace llaminar2
         }
 
         bool supportsPaddedPrefillRealLength() const override { return true; }
+        /** @brief Borrow the already-bound immutable device conv state for an enclosing native megakernel. */
+        float *borrowedLiveDeviceState(int required_state_size) const noexcept
+        {
+            return stateForSize(required_state_size);
+        }
         bool supportsRequestLiveStateBank(int request_count, int state_size) const override
         {
             return device_state_bound_ &&
@@ -360,11 +366,13 @@ namespace llaminar2
                 return false;
             float *effective_output = output;
 
-            // GDN QKV short-conv is commonly in-place. Prefill needs scratch
-            // so one timestep cannot clobber another; decode also needs it so
-            // the history update stores the raw projection, not the convolved
-            // output row.
-            const bool needs_scratch = (input == output);
+            // One scalar owner keeps the raw sample through its history update.
+            // A complete snapshot producer keeps its original neighborhoods alive.
+            const bool snapshot_producer = verifier_state_capture_ &&
+                verifier_state_capture_size_ >= required_state_size &&
+                verifier_state_capture_rows_ >= seq_len;
+            const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size);
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;
@@ -420,7 +428,11 @@ namespace llaminar2
                 return false;
             float *effective_output = output;
 
-            const bool needs_scratch = (input == output);
+            const bool snapshot_producer = verifier_state_capture_ &&
+                verifier_state_capture_size_ >= required_state_size &&
+                verifier_state_capture_rows_ >= seq_len;
+            const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size);
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;

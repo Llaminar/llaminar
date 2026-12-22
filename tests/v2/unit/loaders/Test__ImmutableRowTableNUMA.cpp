@@ -12,6 +12,7 @@
 #include "memory/NUMAAllocator.h"
 #include <gtest/gtest.h>
 #include "utils/HostPageSize.h"
+#include "utils/NUMATopology.h"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -79,15 +80,21 @@ std::shared_ptr<PhysicalMemoryAuthority> authority(const ImmutableRowTableSource
 class SourceSocket final
 {
     cpu_set_t affinity_{};std::array<unsigned long,16> nodes_{};int mode_=MPOL_DEFAULT;
+    bool policy_bound_=false;
 public:
     /** @brief Establish an actual source socket, independently from the table's target node. */
     SourceSocket(int cpu,int node)
     {
-        if(::sched_getaffinity(0,sizeof(affinity_),&affinity_) ||
-           ::get_mempolicy(&mode_,nodes_.data(),nodes_.size()*64,nullptr,0))
+        if(::sched_getaffinity(0,sizeof(affinity_),&affinity_))
+            throw std::runtime_error("cannot capture source socket state");
+        // A kernel without NUMA support exposes no memory-policy API; there the
+        // source socket is the CPU affinity alone and no policy is bound.
+        policy_bound_=::get_mempolicy(&mode_,nodes_.data(),nodes_.size()*64,nullptr,0)==0;
+        if(!policy_bound_&&!llaminar2::nonNUMAKernelSingleNode(0))
             throw std::runtime_error("cannot capture source socket state");
         cpu_set_t target;CPU_ZERO(&target);CPU_SET(cpu,&target);
         if(::sched_setaffinity(0,sizeof(target),&target))throw std::runtime_error("cannot bind source CPU");
+        if(!policy_bound_)return;
         auto selected=nodes_;selected.fill(0);selected.at(node/64)|=1ul<<(node%64);
         if(::set_mempolicy(MPOL_BIND,selected.data(),selected.size()*64))
         {
@@ -98,7 +105,8 @@ public:
     /** @brief Restore exact incoming thread state after the owned table has retired. */
     ~SourceSocket()
     {
-        ::set_mempolicy(mode_,mode_==MPOL_DEFAULT?nullptr:nodes_.data(),mode_==MPOL_DEFAULT?0:nodes_.size()*64);
+        if(policy_bound_)
+            ::set_mempolicy(mode_,mode_==MPOL_DEFAULT?nullptr:nodes_.data(),mode_==MPOL_DEFAULT?0:nodes_.size()*64);
         ::sched_setaffinity(0,sizeof(affinity_),&affinity_);
     }
 };
@@ -168,7 +176,13 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
         added.erase(std::remove_if(added.begin(),added.end(),[](auto r){return r.end-r.begin!=SparseRows::Bytes;}),added.end());
         ASSERT_EQ(added.size(),1u) << "One exact, separately owned RAM mapping must become immutable";
         for(const auto offset:{size_t{0},SparseRows::Bytes/2,SparseRows::Bytes-4096})
-            EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),target);
+            if(numa.isNUMAAvailable())
+                EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),target);
+            else
+                // Kernel without NUMA support: the address-to-node query is
+                // unobservable; the single implicit node owns every page, which
+                // the capability probe above already certified.
+                EXPECT_EQ(numa.getNUMANodeForAddress(reinterpret_cast<void*>(added[0].begin+offset)),-1);
         EXPECT_EQ(table.hostDevice(),device);
         EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
                   PhysicalMemoryMaterializationKind::NewAllocation),SparseRows::Bytes);
@@ -187,6 +201,76 @@ TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
     EXPECT_TRUE(file.cold());
     EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
+}
+
+/** @test Parallel RAM materialization (>32 MiB) preserves exact bytes across worker chunks and NUMA placement. */
+TEST(ImmutableRowTableNUMA, ParallelLargeRAMTablePreservesEveryByteAcrossWorkers)
+{
+    constexpr size_t kRowBytes = 4096u;
+    constexpr size_t kRows = 12288u; // 48 MiB -> spans 3 x 16 MiB parallel pread chunks
+    constexpr size_t kTotalBytes = kRows * kRowBytes;
+    char pattern[] = "/tmp/llaminar-ram-parallel-XXXXXX";
+    const int fd = ::mkstemp(pattern);
+    ASSERT_GE(fd, 0);
+    const std::string path = pattern;
+    struct UnlinkGuard
+    {
+        std::string p;
+        ~UnlinkGuard() { ::unlink(p.c_str()); }
+    } unlink_guard{path};
+
+    // Write distinct deterministic header/tail words at every row across all chunks.
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(kTotalBytes)), 0);
+    const std::array<size_t, 8> probe_rows = {0u, 1u, 4095u, 4096u, 8191u, 8192u, 10000u, kRows - 1u};
+    for (const size_t row : probe_rows)
+    {
+        std::array<uint32_t, 1024> buf{};
+        for (size_t i = 0; i < buf.size(); ++i)
+            buf[i] = static_cast<uint32_t>((row + 1u) * 2654435761u ^ (i * 40503u));
+        const ssize_t written = ::pwrite(fd, buf.data(), kRowBytes, static_cast<off_t>(row * kRowBytes));
+        ASSERT_EQ(written, static_cast<ssize_t>(kRowBytes));
+    }
+    ::close(fd);
+
+    const ImmutableRowTableSource source{
+        .path = path,
+        .tensor_name = "fixture.parallel_ple.weight",
+        .rows = kRows,
+        .row_elements = 1024u,
+        .format = GGUFTensorType::F32};
+    const DeviceId device = DeviceId::cpu();
+    auto memory = authority(source, device);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM, 4096, 1);
+
+    auto &numa = NUMAAllocator::instance();
+    const int cpu = ::sched_getcpu();
+    ASSERT_GE(cpu, 0);
+    const int target = ::numa_node_of_cpu(cpu);
+    void *probe = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(probe, MAP_FAILED);
+    const bool capable = numa.prepareExternalReceiveRangeOnNode(probe, 4096, target);
+    ::munmap(probe, 4096);
+    const auto host_placement = capable
+        ? ImmutableRowTableHostPlacement::onNode(target)
+        : ImmutableRowTableHostPlacement::taskPolicy();
+
+    ImmutableRowTable table(source, policy, device, memory, host_placement);
+    std::vector<int64_t> ids;
+    ids.reserve(probe_rows.size());
+    for (const size_t row : probe_rows)
+        ids.push_back(static_cast<int64_t>(row));
+    std::vector<std::byte> gathered(ids.size() * kRowBytes, std::byte{0xAA});
+    table.gather(ids, gathered);
+
+    for (size_t k = 0; k < probe_rows.size(); ++k)
+    {
+        const size_t row = probe_rows[k];
+        std::array<uint32_t, 1024> expected{};
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = static_cast<uint32_t>((row + 1u) * 2654435761u ^ (i * 40503u));
+        EXPECT_EQ(std::memcmp(gathered.data() + k * kRowBytes, expected.data(), kRowBytes), 0)
+            << "Mismatch on row " << row;
+    }
 }
 } // namespace
 } // namespace llaminar2::test

@@ -257,3 +257,90 @@ TEST(PlanningForwardStateWork, QualifiedProxyUsesIndependentBandwidthAndExactCPU
     arithmetic.device = DeviceId::cuda(0);
     EXPECT_THROW(planningStateServiceSeconds(work, arithmetic, memory), std::invalid_argument);
 }
+
+TEST(PlanningForwardStateWork, SparseAttentionLayersBoundPairsAndKVReadsBySelectedTokenBudget)
+{
+    auto make_base_profile = []() {
+        ModelMemoryProfile profile;
+        profile.n_layers = 4;
+        profile.mtp_layer_count = 0;
+        profile.n_heads = 24;
+        profile.n_kv_heads = 2;
+        profile.head_dim = 256;
+        profile.d_model = 2560;
+        profile.d_ff = 512;
+        profile.vocab_size = 4096;
+        profile.max_seq_len = 65536;
+        profile.gdn_group_count = 16;
+        profile.gdn_time_step_rank = 32;
+        profile.gdn_state_size = 128;
+        profile.gdn_inner_size = 4096;
+        profile.gdn_conv_kernel_size = 4;
+        return profile;
+    };
+
+    ModelMemoryProfile dense_profile = make_base_profile();
+    dense_profile.architecture = "qwen35";
+    dense_profile.full_attention_interval = 2; // Layers 0, 2 are GDN; layers 1, 3 are dense attention.
+    const PlanningModelMetadata dense_meta(std::move(dense_profile), 4);
+
+    ModelMemoryProfile sparse_profile = make_base_profile();
+    sparse_profile.architecture = "qwen4exp";
+    sparse_profile.full_attention_interval = 2;
+    Qwen4ExpMemoryGeometry sparse;
+    sparse.selected_token_budget = 2048;
+    sparse.maximum_selected_tokens = 2051;
+    sparse.compression_ratio = 4;
+    sparse.indexer_query_heads = 4;
+    sparse.indexer_key_heads = 1;
+    sparse.indexer_head_dimension = 128;
+    sparse.sparse_decoder_layers = {1, 3}; // Layers 0, 2 are GDN; layers 1, 3 are sparse attention.
+    sparse_profile.flash_next = sparse;
+    const PlanningModelMetadata sparse_meta(std::move(sparse_profile), 4);
+
+    auto device = participant(DeviceId::rocm(0));
+    device.max_seq_len = 65536;
+    device.activation_seq_len = 512;
+
+    // Below sparse budget (512 + 64 <= 2048): sparse layer matches dense layer identically.
+    const auto dense_short_layers = compilePlanningForwardStateWork(dense_meta, device, PlanningMainForwardPhase::Prefill, {64, 512});
+    const auto sparse_short_layers = compilePlanningForwardStateWork(sparse_meta, device, PlanningMainForwardPhase::Prefill, {64, 512});
+    ASSERT_EQ(sparse_short_layers.size(), 4u);
+    EXPECT_TRUE(std::holds_alternative<PlanningGDNStateWork>(sparse_short_layers[0].operation));
+    const auto &dense_short = std::get<PlanningAttentionStateWork>(dense_short_layers[1].operation);
+    const auto &sparse_short = std::get<PlanningAttentionStateWork>(sparse_short_layers[1].operation);
+    EXPECT_DOUBLE_EQ(sparse_short.causal_pairs, dense_short.causal_pairs);
+    EXPECT_DOUBLE_EQ(sparse_short.operations, dense_short.operations);
+    EXPECT_DOUBLE_EQ(sparse_short.kv_read_bytes, dense_short.kv_read_bytes);
+
+    // Boundary-straddling chunk (ctx=2000, M=100, K=2048): exact sum_{r=0..99} min(2001 + r, 2048).
+    const auto boundary = compilePlanningForwardStateWork(sparse_meta, device, PlanningMainForwardPhase::Prefill, {100, 2000});
+    const auto &sparse_boundary = std::get<PlanningAttentionStateWork>(boundary[1].operation);
+    double expected_pairs = 0.0;
+    for (int r = 0; r < 100; ++r) expected_pairs += std::min(2001.0 + r, 2048.0);
+    EXPECT_DOUBLE_EQ(sparse_boundary.causal_pairs, expected_pairs);
+
+    // Long-context prefill (ctx=16384, M=512): attention pairs cap at 512*2048 + pooled indexer work.
+    const auto dense_pf_layers = compilePlanningForwardStateWork(dense_meta, device, PlanningMainForwardPhase::Prefill, {512, 16384});
+    const auto sparse_pf_layers = compilePlanningForwardStateWork(sparse_meta, device, PlanningMainForwardPhase::Prefill, {512, 16384});
+    const auto &dense_pf = std::get<PlanningAttentionStateWork>(dense_pf_layers[1].operation);
+    const auto &sparse_pf = std::get<PlanningAttentionStateWork>(sparse_pf_layers[1].operation);
+    EXPECT_DOUBLE_EQ(sparse_pf.causal_pairs, 512.0 * 2048.0);
+    const double full_pairs = PlanningForwardInvocation(512, 16384).causalPairs();
+    const double expected_pf_ops =
+        24.0 * (512.0 * 2048.0) * (4.0 * 256.0 + 5.0) +
+        4.0 * (full_pairs / 4.0) * (2.0 * 128.0 + 2.0);
+    EXPECT_DOUBLE_EQ(sparse_pf.operations, expected_pf_ops);
+    EXPECT_LT(sparse_pf.operations, dense_pf.operations * 0.2);
+
+    // Long-context M=1 decode (ctx=32768): sparse KV read bounds to 2048 positions + pooled indexer keys.
+    const auto dense_dec_layers = compilePlanningForwardStateWork(dense_meta, device, PlanningMainForwardPhase::Decode, {1, 32768});
+    const auto sparse_dec_layers = compilePlanningForwardStateWork(sparse_meta, device, PlanningMainForwardPhase::Decode, {1, 32768});
+    const auto &dense_dec = std::get<PlanningAttentionStateWork>(dense_dec_layers[1].operation);
+    const auto &sparse_dec = std::get<PlanningAttentionStateWork>(sparse_dec_layers[1].operation);
+    EXPECT_DOUBLE_EQ(sparse_dec.causal_pairs, 2048.0);
+    const double pos_bytes = dense_dec.kv_write_bytes;
+    const double expected_dec_kv_read = 2048.0 * pos_bytes + (32769.0 / 4.0) * 1.0 * 128.0 * sizeof(uint16_t);
+    EXPECT_DOUBLE_EQ(sparse_dec.kv_read_bytes, expected_dec_kv_read);
+    EXPECT_LT(sparse_dec.kv_read_bytes, dense_dec.kv_read_bytes * 0.15);
+}

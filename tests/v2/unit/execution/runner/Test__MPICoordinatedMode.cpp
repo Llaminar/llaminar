@@ -16,6 +16,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../../SourceShardReader.h"
 #include <gmock/gmock.h>
 
 #include "execution/runner/OrchestrationRunner.h"
@@ -1046,11 +1047,9 @@ namespace
          * maintenance Barrier until SHUTDOWN has released that receive. The
          * runtime test above proves wire identity and this source invariant
          * locks down the otherwise unobservable cross-component ordering. */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto function_begin = text.find(
             "void OrchestrationRunner::shutdownMPIWorkers()");
         ASSERT_NE(function_begin, std::string::npos);
@@ -1086,11 +1085,9 @@ namespace
         /* A one-rank topology has no command wire to observe, so lock down the
          * lifecycle edge structurally. Real device integration independently
          * proves that this drain retires old banks and recycles live slots. */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto function_begin = text.find(
             "void OrchestrationRunner::shutdownMPIWorkers()");
         ASSERT_NE(function_begin, std::string::npos);
@@ -1736,11 +1733,9 @@ namespace
          * device-free tests, while production parity proves this exact branch
          * with a retained transaction follower and real weights.
          */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto prefill_case = text.find("case MPICommand::PREFILL:");
         ASSERT_NE(prefill_case, std::string::npos);
         const auto next_case = text.find(
@@ -2102,6 +2097,60 @@ namespace
         EXPECT_EQ(mock->clearCacheCount(), 2);
         // All script entries consumed
         EXPECT_EQ(mpi->scriptPosition(), mpi->scriptSize());
+    }
+
+    TEST_F(Test__MPICoordinatedMode, ClearCacheSkipsRedundantBackToBackCleanResetOnRootButResetsWhenDirty)
+    {
+        // Coordinated root: first clearCache() resets & broadcasts; immediate
+        // back-to-back clearCache() skips redundant MPI/GPU reset; prefill()
+        // dirties state so the next clearCache() runs cleanly again.
+        {
+            auto [runner, mock, mpi] = createRunner(0, 2);
+            runner->setMPICoordinatedMode(true);
+
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 1);
+
+            // Second consecutive clearCache() with no intervening request state
+            // mutation must skip redundant broadcast and runner reset.
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 1);
+
+            // Prefill marks state dirty -> next clearCache() must broadcast & reset.
+            ASSERT_TRUE(runner->prefill({1, 2, 3}));
+            mpi->clearRecords();
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+
+            // Immediately calling clearCache() again (simulating entry clearCache
+            // right after exit ~RequestCacheCleanup) is skipped cleanly.
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+
+            // Toggling coordinated mode invalidates clean tracking.
+            runner->setMPICoordinatedMode(false);
+            runner->clearCache();
+            EXPECT_EQ(mock->clearCacheCount(), 3);
+        }
+
+        // Non-root coordinated worker MUST NEVER skip CLEAR_CACHE received from root,
+        // even when two CLEAR_CACHE commands arrive back-to-back.
+        {
+            auto scripted = std::make_shared<ScriptedMPIContext>(1, 2);
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::CLEAR_CACHE)});
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::CLEAR_CACHE)});
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::SHUTDOWN)});
+
+            auto [runner, mock, mpi] = createWorkerRunner(scripted);
+            runner->runMPIWorkerLoop();
+
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+            EXPECT_EQ(mpi->scriptPosition(), mpi->scriptSize());
+        }
     }
 
 } // namespace

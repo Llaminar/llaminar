@@ -1,0 +1,1711 @@
+/**
+ * @file DeepSeekV4Graph.cpp
+ * @brief Bind DeepSeek-V4 model operands to participant-local graph stages.
+ *
+ * Attention dataflow for layer l (rows M, all buffers arena-owned):
+ *   NORMALIZED = HCRead(trunk)                                      [M, d]
+ *   DSV4_QR    = RMS(NORMALIZED . q_a) * q_a_norm                   [M, q_rank]
+ *   DSV4_Q     = RoPE_tail(RMS_head(DSV4_QR . q_b))                 [M, H*hd]
+ *   K_PROJ     = QAT_fp8(RoPE_tail(RMS(NORMALIZED . kv) * kv_norm)) [M, hd]
+ *   ratio>0:  pool <- QAT-packed gated pooling of completed blocks, reading
+ *             this chunk's projections from scratch and earlier positions
+ *             from the FP32 compressor state; then state <- last 2*ratio rows
+ *   ratio==4: indexer q = QAT_fp4(Hadamard(RoPE(qr . idx_q))), weights and its
+ *             own compressor (MXFP4 pool) -> top-k compressed blocks
+ *   DSV4_ATTN  = inverse-RoPE(sink softmax attention over window + compressed),
+ *                window keys from K_PROJ (this chunk) or the packed raw ring
+ *   raw ring  <- packed last `window` rows of K_PROJ (after attention)
+ *   DSV4_OA    = grouped wo_a(DSV4_ATTN);  ATTN_PROJ = DSV4_OA . wo_b
+ *   trunk      = HCWrite(trunk, ATTN_PROJ)
+ * The canonical KV cache owns only the sequence frontier (its DeepSeek-V4
+ * layers are model_state layers); on GPU the terminal layer advances it once.
+ * Ordering: every consumer depends on its producers' node names. Persistent
+ * window/state banks are read before they are overwritten (raw_store after
+ * attention, comp_store after comp_pool), and wo_b waits for every bank writer
+ * so the next layer cannot reuse the chunk scratch they read. A separately
+ * admitted CPU verifier instead borrows those committed banks for reading and
+ * orders disjoint tentative producers before it returns.
+ */
+#include "DeepSeekV4Graph.h"
+#include "DeepSeekV4Hyperconnection.h"
+#include "DeepSeekV4PrefillWirePolicy.h"
+#include "DeepSeekV4Schema.h"
+#include "../../utils/DebugEnv.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "execution/prefix_cache/PrefixCacheFingerprint.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "DeepSeekV4DSparkCPUTargetCapture.h"
+#include "DeepSeekV4DSparkCPUAcceptedState.h"
+#include "DeepSeekV4DSparkCommittedContextGraph.h"
+#include "DeepSeekV4DSparkCUDACommittedContext.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "loaders/ModelContext.h"
+#include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
+#include "DeepSeekV4VerifierAttentionGraph.h"
+#include "DeepSeekV4VerifierBankPublicationStage.h"
+#include "DeepSeekV4AuxiliaryState.h"
+#include "DeepSeekV4Config.h"
+#include <span>
+#include <vector>
+#include "DeepSeekV4ImagePreprocess.h"
+#include "DeepSeekV4RouterDeclaration.h"
+#include "DeepSeekV4IngressIdentity.h"
+#include "../../collective/ILocalTPContext.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4CompressedStatePublication.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
+#include "DeepSeekV4ResidentAdmission.h"
+#include "DeepSeekV4TensorParallelGeometry.h"
+#include "DeepSeekV4DenseCUDADomain.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+#include "DeepSeekV4OutputSplitPlan.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#endif
+#include "../../execution/compute_stages/ComputeStageFactory.h"
+#include "../../execution/local_execution/graph/GraphResolver.h"
+#include "../../execution/prefix_cache/PrefixCacheFingerprint.h"
+#include "../../memory/BufferArena.h"
+#include "../../backends/ExplicitGPUStream.h"
+#include "../../kernels/IHybridKVCache.h"
+#include "../../kernels/KernelFactory.h"
+#include "../../transfer/TransferEngine.h"
+#include "../../tensors/Tensors.h"
+
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+namespace llaminar2
+{
+MoERoutedModelPolicy DeepSeekV4Graph::makeMoEPolicy()
+{
+    MoERoutedModelPolicy policy;
+    policy.architecture_name = "deepseek4";
+    policy.declares_resident_local_whole_experts = [this](DeviceId device) {
+        return declaresResidentLocalWholeExperts(device);
+    };
+    policy.hosted_dispatch_family_topology = [this](DeviceId device) {
+        return hostedDispatchFamilyTopology(device);
+    };
+    policy.hosted_dispatch_topology_for_forward = [this](DeviceId device) {
+        return hostedDispatchTopologyForForward(device);
+    };
+    policy.configure_router = [this](MoERoutingStage::Params &route, int layer_idx, const LayerWeights &layer) {
+        deepseek4::bindRouterDeclaration(route, *core_.config().deepseek_v4, layer_idx, layer,
+            core_.modelForwardInput(), !deepseek4::graphAdmitsPromptImages(core_.config()));
+    };
+    policy.routed_swiglu_activation = [this](int layer_idx) {
+        return core_.config().deepseek_v4->layer(layer_idx).routedSwiGLU;
+    };
+    policy.shared_swiglu_activation = [this](int layer_idx) {
+        return core_.config().deepseek_v4->layer(layer_idx).sharedSwiGLU;
+    };
+    policy.allow_ungated_shared_expert = true;
+    policy.supports_compact_endpointless_intermediate_shard = true;
+    policy.prefill_return_wire = deepseek4::kPrefillReturnWire;
+    policy.add_ffn_residual_block_read = [this](
+        ComputeGraph &graph, const std::string &prefix, ActivationBuffers &buffers,
+        int layer_idx, int rows, DeviceId device) -> ResidualBlockReadHandle {
+        auto read = std::make_shared<DeepSeekV4BlockRead>(
+            addDeepSeekV4BlockRead(core_, graph, prefix, buffers, layer_idx, rows, device,
+                                   DeepSeekV4ResidualBlock::FeedForward));
+        std::string terminal = read->terminal();
+        return ResidualBlockReadHandle{
+            .terminal_node = std::move(terminal),
+            .write_block = [this, read = std::move(read)](
+                ComputeGraph &g, ActivationBuffers &bufs, const std::string &dependency) mutable {
+                return addDeepSeekV4BlockWrite(core_, g, std::move(*read), bufs, dependency);
+            },
+        };
+    };
+    policy.on_ffn_sum_node = [this](int layer_idx, const std::string &ffn_sum_node) {
+        layer_frontiers_[layer_idx].ffn_sum_node = ffn_sum_node;
+    };
+    return policy;
+}
+
+ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
+{
+    ParticipantForwardHooks hooks;
+    hooks.owner = this;
+    hooks.build_attention = [this](
+        const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx, int seq_len, int batch_size,
+        IKVCache *kv_cache, const int *position_ids, DeviceId device,
+        const std::vector<int> *sequence_lengths, const void *position_ids_device,
+        const int32_t *sequence_lengths_device) {
+        return buildAttentionGraph(layer, buffers, layer_idx, seq_len, batch_size, kv_cache,
+            position_ids, device, sequence_lengths, position_ids_device, sequence_lengths_device);
+    };
+    hooks.build_ffn = [this](
+        const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx, int seq_len, int batch_size,
+        DeviceId device, void *device_state_publication_stream,
+        const int32_t *sequence_lengths_device, const int32_t *absolute_position_ids_device) {
+        return buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device,
+            device_state_publication_stream, sequence_lengths_device, absolute_position_ids_device);
+    };
+    hooks.embedding_destination = [this](TensorBase * /*ordinary_trunk*/) {
+        auto *tensor = core_.buffers().layer_buffers.get(BufferId::QFN_EMBEDDING_ROWS);
+        if (!tensor)
+            throw std::invalid_argument("DeepSeek-V4 vocabulary lookup requires QFN_EMBEDDING_ROWS");
+        return tensor;
+    };
+    hooks.embedding_buffer_id = []() { return BufferId::QFN_EMBEDDING_ROWS; };
+    hooks.add_embedding_trunk_expansion = [this](
+        ComputeGraph &graph, TensorBase *embedding, TensorBase *trunk,
+        const std::string &dependency, int rows, DeviceId device) {
+        std::optional<PromptEmbeddingBank> prefill_images;
+        if (auto bank = promptEmbeddingBank())
+        {
+            if (core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+                prefill_images = std::move(bank);
+        }
+        return addDeepSeekV4EmbeddingTrunkExpansion(
+            core_, graph, embedding, trunk, dependency, rows, device, std::move(prefill_images));
+    };
+    hooks.add_final_norm = [this](
+        ComputeGraph &graph, TensorBase *hidden, TensorBase *normalized_out,
+        const std::string &prev_node, int total_tokens, DeviceId device,
+        BufferId input_buffer_id, const int32_t * /*sequence_lengths_device*/) {
+        return addDeepSeekV4HeadRead(core_, graph, hidden, normalized_out, prev_node,
+                                     total_tokens, device, input_buffer_id);
+    };
+    hooks.add_terminal_head_input = [this](
+        ComputeGraph &graph, const ForwardInput &input, const std::string &upstream, DeviceId device) {
+        const int last_layer = core_.config().pp_layer_offset + core_.config().n_layers - 1;
+        std::string last_attn_retire;
+        if (auto it = layer_frontiers_.find(last_layer); it != layer_frontiers_.end())
+        {
+            if (!it->second.attention_node.empty() && graph.getNode(it->second.attention_node))
+                last_attn_retire = it->second.attention_node;
+            else if (!it->second.raw_store_node.empty() && graph.getNode(it->second.raw_store_node))
+                last_attn_retire = it->second.raw_store_node;
+        }
+        return addDeepSeekV4TerminalHeadInput(core_, graph, input, upstream, device, last_attn_retire);
+    };
+    hooks.add_standalone_lm_head_norm = [this](
+        ComputeGraph &graph, TensorBase *hidden_states, TensorBase * /*norm_gamma*/,
+        int total_tokens, DeviceId device) {
+        TensorBase *head_rows = core_.buffers().layer_buffers.normalized;
+        addDeepSeekV4HeadRead(core_, graph, hidden_states, head_rows, {}, total_tokens,
+                              device, BufferId::HIDDEN_STATE);
+        return std::make_pair(head_rows, BufferId::NORMALIZED);
+    };
+    hooks.post_layer_composition = [this](
+        ComputeGraph &graph, const ParticipantLayerComposition &composition) {
+        postLayerComposition(graph, composition);
+    };
+    hooks.maybe_add_embedding_diagnostic_checkpoints = [this](
+        ComputeGraph &graph, TensorBase *source, BufferId source_buffer_id,
+        const std::string &dependency, int total_tokens, DeviceId device) {
+        return moe_.maybeAddEmbeddingDiagnosticCheckpoints(
+            graph, source, source_buffer_id, dependency, total_tokens, device);
+    };
+    hooks.maybe_add_final_norm_diagnostic_checkpoint = [this](
+        ComputeGraph &graph, const std::string &boundary, TensorBase *source,
+        BufferId source_buffer_id, const std::string &dependency,
+        int total_tokens, DeviceId device, const int32_t *sequence_lengths_device) {
+        return moe_.maybeAddFinalNormDiagnosticCheckpoint(
+            graph, boundary, source, source_buffer_id, dependency, total_tokens, device, sequence_lengths_device);
+    };
+    hooks.force_decode_equivalent_verifier_lm_head =
+        core_.config().default_device.is_cuda() && core_.config().deepseek_v4_verifier;
+    return hooks;
+}
+
+std::optional<MoEOverlayHostedDispatchTopology>
+DeepSeekV4Graph::hostedDispatchFamilyTopology(DeviceId device) const
+{
+    const auto &cfg = core_.config();
+    if (!cfg.deepseek_v4 || !device.is_cuda() ||
+        !cfg.moe.routed_expert_plan || !cfg.moe.overlay_mpi_ctx)
+        return std::nullopt;
+    const auto request = deepseek4::OrdinaryResidentRequest::from(cfg.max_request_count, cfg.mtp);
+    if (!request) return std::nullopt;
+    auto topology = request->hostedTopology(*cfg.moe.routed_expert_plan, cfg.moe.overlay_mpi_ctx->rank(),
+        cfg.moe.overlay_mpi_ctx->world_size(),
+        debugEnv().moe_expert_overlay.dense_transfer ? MoEExpertTransferMode::DenseFullSequence
+                                                     : MoEExpertTransferMode::SparseTokenRows);
+    if (topology && topology->source != device) return std::nullopt;
+    return topology;
+}
+
+std::optional<MoEOverlayHostedDispatchTopology>
+DeepSeekV4Graph::hostedDispatchTopologyForForward(DeviceId device) const
+{
+    const auto &cfg = core_.config();
+    if (!cfg.deepseek_v4 || !device.is_cuda() || !core_.activeForwardInputConstruction())
+        return std::nullopt;
+    const auto request = deepseek4::OrdinaryResidentRequest::from(cfg.max_request_count, cfg.mtp);
+    if (!request || !request->admits(core_.modelForwardInput())) return std::nullopt;
+    return hostedDispatchFamilyTopology(device);
+}
+
+void DeepSeekV4Graph::setModelContext(std::shared_ptr<IModelContext> model_ctx)
+{
+    if (moe_.hasBoundProjectionArena() && core_.modelContext() != model_ctx)
+        throw std::logic_error("Cannot replace the source identity of a bound projection graph");
+    core_.setModelContext(std::move(model_ctx));
+    moe_.bindProjectionArena();
+}
+
+DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
+    : core_(config, std::move(mpi)),
+      moe_(core_, makeMoEPolicy()),
+      counted_sparse_layer_recipes_(deepseek4::countedSparseLayerRecipes(
+          config.deepseek_v4 && !config.deepseek_v4_verifier ? deepseek4::requestedCountedSparseRecipe() :
+              deepseek4::CountedSparseRecipe::Original, config.pp_layer_offset, config.n_layers,
+          [&](int layer) { return config.deepseek_v4->layer(layer).ratio; }))
+{
+    if (!core_.config().deepseek_v4)
+        throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
+    if (core_.config().default_device.is_rocm())
+        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
+    // The original directory has already resolved the arithmetic family.
+    // Freeze it on the CUDA owner before any graph or prefix identity is
+    // built; host execution keeps its ordinary original-weight arithmetic.
+    if (!core_.config().default_device.is_cuda()) core_.mutableConfig().deepseek4_head_mix_arithmetic=PrefillProjectionArithmetic::Ordinary;
+    else if (core_.config().deepseek4_head_mix_arithmetic==PrefillProjectionArithmetic::Ordinary)
+        throw std::invalid_argument("DeepSeek-V4 CUDA graph lacks its original terminal HC arithmetic family");
+    if (!counted_sparse_layer_recipes_.empty())
+    {
+#ifdef HAVE_CUDA
+        bool admitted=deepseek4::kDeepSeekV4HopperSplitCompiled && core_.config().default_device.is_cuda() &&
+            hasDenseAttentionTP() && core_.config().pp_contexts.empty() && !deepseek4::graphAdmitsPromptImages(core_.config());
+        if (admitted)
+            for (unsigned rank=0; rank<core_.config().tp_config->worldSize(); ++rank)
+            {
+                const auto &shard=core_.config().tp_config->forRank(rank);
+                if (!shard.device.is_cuda() || shard.head_count!=32) { admitted=false; break; }
+                const auto &hw=cudaHardwareMetadata().at(shard.device.ordinal);
+                if (hw.sm_major!=9 || hw.sm_minor) { admitted=false; break; }
+            }
+        if (!admitted)
+#endif
+            throw std::invalid_argument("DeepSeek-V4 R4 K64 requires text-only homogeneous Hopper TP with 32 local heads");
+        if (std::ranges::find(counted_sparse_layer_recipes_, deepseek4::CountedSparseRecipe::HopperR4K64) ==
+            counted_sparse_layer_recipes_.end())
+            throw std::invalid_argument("DeepSeek-V4 R4 K64 requires at least one nonterminal R4 layer");
+    }
+    if (const auto &verifier = core_.config().deepseek_v4_verifier)
+    {
+        if (!(core_.config().default_device.is_cpu() || core_.config().default_device.is_cuda()) || verifier->geometry().device != core_.config().default_device ||
+            !core_.config().grouped_mtp_verifier || !core_.config().compute_all_position_logits ||
+            core_.config().attention_state_owner != AttentionStateOwner::ModelBanks || core_.config().live_mtp_request_batch_condition ||
+            core_.config().tp_ctx || core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() ||
+            core_.config().n_layers != core_.config().deepseek_v4->layers() ||
+            verifier->bankLayout().contextLimit() != core_.config().max_seq_len ||
+            verifier->bankLayout().rawWindow() != core_.config().deepseek_v4->window())
+            throw std::invalid_argument("DeepSeek-V4 verifier requires one original target and exact grouped logits admission");
+    }
+}
+
+GraphSchema DeepSeekV4Graph::getSchema() const
+{
+    DeepSeekV4SchemaFactory factory;
+    auto schema = factory.createSchema();
+    if (const auto *projection = moe_.projectionArena())
+        projection->replaceWholeExpertSchema(schema);
+    if (const auto *fragments = moe_.intermediateShardArena())
+        fragments->bindSchema(schema);
+    applyDeepSeekV4BufferLayout(schema, deepseek4::graphPromptImageLayout(core_.config()),
+        coreAttentionActivationLayout(core_.config().attention_state_owner, core_.config().default_device));
+    return schema;
+}
+
+bool DeepSeekV4Graph::hasDenseAttentionTP() const
+{
+    return core_.config().tp_config && core_.config().tp_config->worldSize() > 1;
+}
+
+DeepSeekV4AttentionShard DeepSeekV4Graph::attentionShard(DeviceId device) const
+{
+    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4);
+    if (!hasDenseAttentionTP())
+        return DeepSeekV4TensorParallelGeometry::partition(model, 1).shard(0);
+    const auto &assignment = core_.config().tp_config->forRank(core_.config().local_rank);
+    if (assignment.device != device || assignment.head_count != core_.config().local_n_heads ||
+        assignment.kv_head_count != core_.config().local_n_kv_heads)
+        throw std::invalid_argument("DeepSeek-V4 graph differs from its retained TP participant");
+    const auto partition = DeepSeekV4TensorParallelGeometry::partition(model, core_.config().tp_config->worldSize());
+    return partition.shardForAssignment(assignment);
+}
+
+GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
+{
+    auto resolver = core_.getResolverConfig(seq_len);
+    moe_.applyMoEResolverConfig(resolver, seq_len);
+    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4);
+    const int rows = std::max(resolver.seq_len, core_.config().max_activation_rows);
+    applyDeepSeekV4BufferGeometry(resolver, model, rows, core_.config().max_seq_len, attentionShard(core_.config().default_device));
+    // The persistent attention banks are written by participant-local device
+    // stages. CPU participants still own ordinary host storage for them.
+    for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
+                          BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
+                          BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Image request producers publish directly to the participant bank/map
+    // from explicit staging or the rooted device encoder, not host mirrors.
+    for (const auto id : {BufferId::DSV4_IMAGE_BANK, BufferId::DSV4_IMAGE_ROW_MAP})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // All model-declared scratch is produced by the graph, including embedding output rows.
+    for (const auto &entry : deepSeekV4BufferDeclarations())
+        if (entry.spec.semantic == BufferSemantic::Scratch)
+            resolver.gpu_root_storage.emplace(entry.id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Inherited attention slots have the same local producers: HC read,
+    // raw KV projection, and the attention output projection before TP sum.
+    for (const auto id : {BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // The local residual trunk is produced by device embedding/HC or the
+    // ordered pipeline ingress, never by a host mirror of this GPU root.
+    resolver.gpu_root_storage.emplace(BufferId::HIDDEN_STATE, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Terminal row selection writes these compact device operands for the
+    // head. Neither the sampler nor HTTP observes their host storage.
+    for (const auto id : {BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Router selections are device-written inputs to the dispatch packer. The
+    // CPU tier receives its own published packet, not these canonical roots.
+    for (const auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Shared-expert scratch and ordered routed/shared fold outputs belong to
+    // the local graph participant, not to the CPU expert transport storage.
+    for (const auto id : {BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH,
+                          BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    return resolver;
+}
+
+void DeepSeekV4Graph::setArena(BufferArena *arena)
+{
+    if ((std::holds_alternative<CaptureManifest>(cpu_capture_) || cuda_prefill_tape_ ||
+         std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_)) && arena != core_.arena())
+        throw std::invalid_argument("DeepSeek-V4 paired HC tape cannot rebind the admitted arena");
+    core_.setArena(arena);
+    for (const auto &entry : deepSeekV4BufferDeclarations())
+    {
+        core_.mutableBuffers().layer_buffers.extensions.erase(entry.id);
+        if (arena)
+            if (auto *view = dynamic_cast<TensorBase *>(arena->getTensor(entry.id)))
+                core_.mutableBuffers().layer_buffers.extensions.emplace(entry.id, view);
+    }
+}
+
+void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
+{
+    if (!std::holds_alternative<std::monostate>(cpu_capture_) || !manifest || !core_.arena() || !core_.arena()->isAllocated() ||
+        !core_.config().default_device.is_cpu() || core_.config().tp_ctx || core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() ||
+        !core_.modelContext() || core_.modelContext()->concreteLoader().dsparkManifest() != manifest.get() ||
+        core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
+        manifest->hidden() != core_.config().deepseek_v4->hidden() || manifest->targetLayers().back() >= core_.config().deepseek_v4->layers())
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original admitted active pair before forward construction");
+    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
+    auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(role));
+    if (!root || root->transferStorageOwner() != root || root->home_device() != core_.config().default_device ||
+        root->native_type() != TensorType::FP32 || root->shape() !=
+            std::vector<std::size_t>{static_cast<std::size_t>(manifest->window()), static_cast<std::size_t>(manifest->captureWidth())})
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape lacks its admitted FP32 root");
+    core_.mutableBuffers().layer_buffers.extensions.insert_or_assign(role, root);
+    cpu_capture_.emplace<CaptureManifest>(std::move(manifest));
+}
+
+void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+    if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || core_.config().deepseek_v4_verifier ||
+        core_.config().default_device != sidecar->device() || core_.config().max_seq_len > sidecar->manifest().contextLimit())
+        throw std::invalid_argument("DeepSeek-V4 CPU paired prefill requires its original admitted ordinary target");
+    for (const auto &entry : deepseek4::makeDSparkCPUPairedContextWorkspace(sidecar->manifest(), sidecar->device()))
+    {
+        const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(entry.id));
+        const auto type = entry.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
+        if (!root || root->home_device() != sidecar->device() || root->transferStorageOwner() != root || !root->raw_data() ||
+            root->native_type() != type || root->shape() != entry.descriptor.shape)
+            throw std::invalid_argument("DeepSeek-V4 CPU paired prefill lacks its exact prepared context root");
+    }
+    sealCPUTargetCapture(CaptureManifest(sidecar, &sidecar->manifest()));
+    cpu_prefill_sidecar_ = std::move(sidecar);
+}
+
+GraphArenaStorageEntry DeepSeekV4Graph::declareCUDAPrefillHCTape(
+    const deepseek4::DeepSeekV4DSparkManifest &manifest, DeviceId device)
+{
+    const auto window = static_cast<std::size_t>(manifest.window());
+    const auto width = static_cast<std::size_t>(manifest.captureWidth());
+    if (!device.is_valid() || !device.is_cuda() || !width || !window ||
+        window > std::numeric_limits<std::size_t>::max() / sizeof(float) / width)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original CUDA window and feature width");
+    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
+    return {role, {.name = bufferIdName(role), .role = BufferRole::INOUT, .shape = {window, width},
+        .tensor_type = BufferTensorType::FP32, .device = device}};
+}
+
+void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+#ifdef HAVE_CUDA
+    if (!sidecar || cuda_prefill_tape_ || !std::holds_alternative<std::monostate>(cpu_capture_) || !core_.arena() || !core_.arena()->isAllocated() ||
+        !core_.config().deepseek_v4 || !core_.config().default_device.is_cuda() || sidecar->device() != core_.config().default_device || core_.config().tp_ctx ||
+        core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() || core_.config().moe.routed_expert_plan ||
+        core_.config().moe.owner_participant_count > 1 || core_.config().n_layers != core_.config().deepseek_v4->layers() || !core_.modelContext() ||
+        core_.modelContext()->concreteLoader().dsparkManifest() != &sidecar->manifest() ||
+        core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
+        sidecar->manifest().hidden() != core_.config().deepseek_v4->hidden() ||
+        core_.config().max_seq_len > sidecar->manifest().contextLimit() ||
+        sidecar->manifest().targetLayers().back() >= core_.config().n_layers)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original admitted singleton pair before forward construction");
+    const auto preparation = core_.modelContext()->nativeContextPreparation();
+    const auto decl = declareCUDAPrefillHCTape(sidecar->manifest(), sidecar->device());
+    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(decl.id));
+    if (!preparation || !core_.arena()->usesPhysicalMemoryAuthority(*preparation->memory()) || !root || root->is_view() ||
+        root->transferStorageOwner() != root || root->home_device() != sidecar->device() ||
+        root->native_type() != TensorType::FP32 || root->shape() != decl.descriptor.shape ||
+        root->size_bytes() != decl.descriptor.sizeBytes())
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape lacks its original PMA-backed physical arena root");
+    TransferEngine::instance().requireGPUActivationRoot(*root, *preparation->memory(), sidecar->device());
+    cuda_prefill_tape_ = std::move(sidecar);
+#else
+    (void)sidecar;
+    throw std::invalid_argument("DeepSeek-V4 native prefill HC tape requires the CUDA backend");
+#endif
+}
+
+void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+    if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || !core_.modelContext())
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs an original admitted model and arena");
+    const auto ring = deepseek4::DSparkCUDACommittedContext::declareRing(sidecar->manifest(), sidecar->device());
+    const auto source = core_.modelContext()->nativeContextPreparation();
+    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(ring.id));
+    if (!source || !root || root->native_type() != TensorType::INT32 || root->shape() != ring.descriptor.shape)
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs its exact original packed ring root");
+    TransferEngine::instance().requireGPUActivationRoot(*root, *source->memory(), sidecar->device());
+    sealCUDAPrefillHCTape(std::move(sidecar));
+    cuda_prefill_publication_ = CUDAPrefillPublication::JoinedContext;
+}
+
+void DeepSeekV4Graph::retireCPUPairedPrefill() noexcept
+{
+    if (!cpu_prefill_sidecar_) return;
+    cpu_prefill_sidecar_.reset();
+    cpu_capture_.emplace<CPUPairedDefinitionRetired>();
+}
+
+void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const
+{
+    if (input.execution_role != ForwardExecutionRole::MainInference || input.device != core_.config().default_device ||
+        !input.device_state_publication_stream || !input.kv_cache || !devicePrefillChunkOwnsInput(input))
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape requires its original counted CUDA ticket");
+    const auto request = DeviceRequestQueryBinding::fromArena(*core_.arena(), input.device);
+    const auto &chunk = *input.device_prefill_chunk;
+    using B = BufferId;
+    const auto ingress = [&](B role, int words) {
+        const auto tensor = core_.arena()->getSharedTensor(role);
+        if (!tensor || tensor->is_view() || tensor->transferStorageOwner() != tensor.get() ||
+            tensor->native_type() != TensorType::INT32 || tensor->current_device() != input.device ||
+            tensor->size_bytes() / sizeof(std::int32_t) < static_cast<std::size_t>(words) || !tensor->gpu_data_ptr())
+            throw std::invalid_argument("DeepSeek-V4 native prefill HC tape lacks the original chunk arena storage");
+        return static_cast<const std::int32_t *>(tensor->gpu_data_ptr());
+    };
+    const auto *const geometry = ingress(B::PREFILL_CHUNK_GEOMETRY, 2);
+    if (chunk.backend != getBackendFor(input.device) || chunk.request_token_ids_device != request.tokens() ||
+        chunk.request_position_ids_device != request.positions() || chunk.request_total_rows_device != request.lengths() ||
+        chunk.request_row_capacity != request.rowCapacity() ||
+        chunk.cached_tokens_device != input.kv_cache->deviceSequenceCachedTokenCountPtr() ||
+        chunk.chunk_token_ids_device != ingress(B::PREFILL_CHUNK_TOKEN_IDS, chunk.bucket_seq_len) ||
+        chunk.chunk_position_ids_device != ingress(B::PREFILL_CHUNK_POSITION_IDS, chunk.bucket_seq_len) ||
+        chunk.chunk_real_rows_device != geometry || chunk.chunk_row_stride_device != geometry + 1)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape rejects a substituted request, count or cache frontier");
+}
+
+std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierActivations(
+    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending)
+{
+    const auto &geometry = pending.geometry();
+    const auto device = geometry.device;
+    if (!device.is_cuda() || geometry.maxRows <= 0 ||
+        geometry.heads != model.heads() || geometry.headDim != model.headDim() ||
+        pending.bankLayout().layers() != static_cast<std::size_t>(model.layers()))
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier activation quote does not match the target");
+    const auto rows = static_cast<std::size_t>(geometry.maxRows);
+    std::vector<GraphArenaStorageEntry> roots(pending.entries().begin(), pending.entries().end());
+    for (auto [id, columns] : {std::pair{BufferId::MOE_EXPERT_INDICES, model.expertsUsed()},
+                             std::pair{BufferId::MOE_EXPERT_WEIGHTS, model.expertsUsed()},
+                             std::pair{BufferId::MOE_COMBINED_OUTPUT, model.hidden()},
+                             std::pair{BufferId::MOE_SHARED_EXPERT_OUTPUT, model.hidden()}})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+            .shape = {rows, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
+    roots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
+        .shape = {rows, static_cast<std::size_t>(model.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
+    for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
+            .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    roots.push_back({BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, {.name = "dspark_accepted_counts", .role = BufferRole::INOUT,
+        .shape = {1u, 2u}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    constexpr auto receiptWords = (sizeof(deepseek4::DSparkGenerationDecision) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t);
+    roots.push_back({BufferId::DSPARK_VERIFY_DECISION_RECEIPT, {.name = "dspark_decision_receipt", .role = BufferRole::INOUT,
+        .shape = {1u, receiptWords}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    // One partial per admitted row is sufficient for the strided reduction. The
+    // exact child supplies its own width; this declaration does not launch work.
+    for (auto [id, type] : {std::pair{BufferId::DSPARK_VERIFY_GREEDY_IDS, BufferTensorType::INT32},
+                            std::pair{BufferId::DSPARK_VERIFY_GREEDY_VALUES, BufferTensorType::FP32}})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+            .shape = {2u, rows}, .tensor_type = type, .device = device}});
+    return roots;
+}
+
+std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
+    BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const
+{
+    const auto device = core_.config().default_device;
+    if (!device.is_cuda() || !core_.arena() || !core_.modelContext() || !core_.preparedWeightStore() ||
+        core_.config().deepseek_v4_verifier || !pending || pending->geometry().device != device ||
+        pending->bankLayout().contextLimit() != core_.config().max_seq_len)
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier requires its original prepared target and matching layout");
+    auto grouped = core_.config();
+    grouped.grouped_mtp_verifier = true;
+    grouped.compute_all_position_logits = true;
+    grouped.deepseek_v4_verifier = std::move(pending);
+    auto builder = std::make_unique<DeepSeekV4Graph>(grouped, core_.mpiContext());
+    builder->setModelContext(core_.modelContext());
+    builder->setWeightBindings(core_.weightBindings());
+    builder->setPreparedWeightStore(core_.preparedWeightStore());
+    builder->setArena(&arena);
+    auto bindings = core_.buffers();
+    const auto root = [&](BufferId id) {
+        auto *tensor = dynamic_cast<TensorBase *>(arena.getTensor(id));
+        if (!tensor || tensor->home_device() != device || tensor->transferStorageOwner() != tensor ||
+            tensor->native_type() != TensorType::FP32 || !tensor->gpu_data_ptr())
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted FP32 root ") + bufferIdName(id));
+        return tensor;
+    };
+    bindings.logits = root(BufferId::ALL_POSITION_LOGITS);
+    for (auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
+                    BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+        bindings.layer_buffers.extensions.insert_or_assign(id, root(id));
+    builder->setBuffers(bindings);
+    if (cuda_prefill_tape_)
+    {
+        constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+        if (arena.getTensor(id) != core_.arena()->getTensor(id))
+            throw std::invalid_argument("DeepSeek-V4 verifier must borrow the original target HC tape root");
+        builder->sealCUDAPrefillHCTape(cuda_prefill_tape_);
+    }
+    return builder;
+}
+
+const std::int32_t *DeepSeekV4Graph::cudaAcceptedCounts() const
+{
+    const auto device = core_.config().default_device;
+    if (!device.is_cuda() || !core_.arena() || !core_.config().deepseek_v4_verifier)
+        throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf requires its exact verifier builder");
+    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    if (!root || root->transferStorageOwner() != root || root->home_device() != device ||
+        root->current_device() != device || root->native_type() != TensorType::INT32 ||
+        root->size_bytes() != 2 * sizeof(std::int32_t) || !root->gpu_data_ptr())
+        throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf lost its admitted count root");
+    return static_cast<const std::int32_t *>(root->gpu_data_ptr());
+}
+
+void DeepSeekV4Graph::enqueueCUDAAcceptedFrontier(IKVCache &cache, void *stream) const
+{
+    (void)ExplicitGPUStream(stream);
+    const auto *counts = cudaAcceptedCounts();
+    const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache.auxiliaryState());
+    if (!state || &state->cache() != &cache || state->device() != core_.config().default_device ||
+        !cache.deviceSequenceCachedTokenCountPtr())
+        throw std::invalid_argument("DeepSeek-V4 accepted frontier requires its original CUDA cache");
+    if (!cache.advanceRecurrentSequenceState(core_.config().n_layers - 1, 1, counts + 1,
+            core_.config().deepseek_v4_verifier->geometry().maxRows, stream))
+        throw std::runtime_error("DeepSeek-V4 cache rejected its accepted CUDA frontier");
+}
+
+ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) const
+{
+    const auto *counts = cudaAcceptedCounts();
+    const auto device = core_.config().default_device;
+    auto stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
+        *core_.arena(), *core_.config().deepseek_v4_verifier, cache,
+        {device, cache.deviceSequenceCachedTokenCountPtr(), counts, counts + 1});
+    ComputeGraph graph;
+    const auto name = stage->name();
+    graph.addNode(name, std::move(stage), device);
+    graph.setTerminalNode(name);
+    return graph;
+}
+
+std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache &cache, void *stream)
+{
+    const auto &layout = core_.config().deepseek_v4_verifier;
+    const auto device = core_.config().default_device;
+    if (!device.is_cuda() || !layout || !core_.arena() || !stream)
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier family requires its admitted builder and stream");
+    const auto width = layout->geometry().maxRows;
+    const auto inputRoot = [&](BufferId id) {
+        auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
+        if (!root || root->home_device() != device || root->transferStorageOwner() != root ||
+            root->native_type() != TensorType::INT32 ||
+            root->size_bytes() != static_cast<std::size_t>(width) * sizeof(std::int32_t) || !root->gpu_data_ptr())
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted row input ") + bufferIdName(id));
+        return static_cast<const std::int32_t *>(root->gpu_data_ptr());
+    };
+    ForwardInput input;
+    input.device = device;
+    input.batch_size = 1;
+    input.execution_phase = ForwardExecutionPhase::Decode;
+    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    input.position_policy = ForwardPositionPolicy::ExplicitRows;
+    input.kv_cache = &cache;
+    input.device_state_publication_stream = stream;
+    input.token_ids_device = inputRoot(BufferId::MTP_VERIFIER_INPUT_TOKENS);
+    input.position_ids_device = inputRoot(BufferId::MTP_VERIFIER_POSITION_IDS);
+    std::vector<ComputeGraph> family;
+    family.reserve(width);
+    for (int rows = 1; rows <= width; ++rows)
+    {
+        input.seq_len = rows;
+        ForwardOutput output;
+        family.push_back(buildForwardGraph(input, output));
+    }
+    return family;
+}
+
+ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
+{
+    if (std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_))
+        throw std::logic_error("DeepSeek-V4 CPU paired forward definition has retired");
+    const bool grouped = input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+    const auto &verifier = core_.config().deepseek_v4_verifier;
+    if (grouped != static_cast<bool>(verifier))
+        throw std::invalid_argument("DeepSeek-V4 grouped verifier requires its explicit exact target builder");
+    if (verifier &&
+        (input.execution_phase != ForwardExecutionPhase::Decode || input.batch_size != 1 ||
+         input.seq_len <= 0 || input.seq_len > verifier->geometry().maxRows ||
+         (input.bucket_seq_len > 0 && input.bucket_seq_len != input.seq_len) ||
+         (input.real_seq_len > 0 && input.real_seq_len != input.seq_len) ||
+         input.position_policy != ForwardPositionPolicy::ExplicitRows ||
+         input.sequence_lengths || input.sequence_lengths_device || input.device != verifier->geometry().device ||
+         (input.device.is_cuda() ? (!input.token_ids_device || !input.position_ids_device || !input.device_state_publication_stream || input.token_ids || input.position_ids)
+                                 : (!input.token_ids || !input.position_ids || input.device_state_publication_stream)) ||
+         !input.kv_cache || input.rehydrate_prefix_runtime_on_device))
+        throw std::invalid_argument("DeepSeek-V4 verifier forward needs exact explicit rows and its original committed cache");
+    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        requireOriginalCUDAPrefillTapeInput(input);
+    const bool pairedPrefill = cpu_prefill_sidecar_ && input.execution_phase == ForwardExecutionPhase::Prefill;
+    if (pairedPrefill &&
+        (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
+         input.device != core_.config().default_device || input.seq_len <= 0 || input.seq_len > core_.config().max_seq_len ||
+         (input.real_seq_len > 0 && input.real_seq_len != input.seq_len) ||
+         (input.bucket_seq_len > 0 && input.bucket_seq_len != input.seq_len) ||
+         input.position_policy != ForwardPositionPolicy::ExplicitRows || !input.position_ids || input.position_ids_device ||
+         input.sequence_lengths || input.sequence_lengths_device || input.device_state_publication_stream))
+        throw std::invalid_argument("DeepSeek-V4 CPU paired prefill requires the original exact, unpadded host position rows");
+    if (std::holds_alternative<std::monostate>(cpu_capture_)) cpu_capture_.emplace<UnpairedDefinitionStarted>();
+    layer_frontiers_.clear();
+    auto graph = core_.buildForwardGraph(input, output, makeForwardHooks());
+    if (pairedPrefill)
+    {
+        // The normal terminal already depends on both selected HC producers.
+        // Only the same source position suffix may enter the paired draft ring.
+        using B = BufferId;
+        const auto root = [&](B role) -> TensorBase & { return dynamic_cast<TensorBase &>(*core_.arena()->getTensor(role)); };
+        deepseek4::appendDSparkCPUCommittedPrefillSuffix(graph, cpu_prefill_sidecar_, input.seq_len,
+            {{root(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
+             {root(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
+             {root(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+             NativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
+             {root(B::DSPARK_RING), B::DSPARK_RING}});
+    }
+    if (cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        appendCUDAPairedPrefill(graph, input);
+    return graph;
+}
+
+
+ComputeGraph DeepSeekV4Graph::buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output)
+{
+    layer_frontiers_.clear();
+    return core_.buildFullForwardGraph(input, output, makeForwardHooks());
+}
+
+ComputeGraph DeepSeekV4Graph::buildPartialForwardGraph(
+    const ForwardInput &input, ForwardOutput &output,
+    int first_layer, int last_layer, bool has_embedding, bool has_lm_head)
+{
+    layer_frontiers_.clear();
+    return core_.buildPartialForwardGraph(
+        input, output, first_layer, last_layer, has_embedding, has_lm_head, makeForwardHooks());
+}
+
+ComputeGraph DeepSeekV4Graph::buildUnifiedPipelineGraph(const ForwardInput &input, ForwardOutput &output)
+{
+    layer_frontiers_.clear();
+    return core_.buildUnifiedPipelineGraph(input, output, makeForwardHooks());
+}
+
+ComputeGraph DeepSeekV4Graph::buildLayerGraph(const LayerContext &ctx)
+{
+    layer_frontiers_.erase(ctx.layer_idx);
+    return core_.buildLayerGraph(ctx, makeForwardHooks());
+}
+
+void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const
+{
+    const auto predecessor = graph.terminalNode();
+    const auto *edge = graph.getNode(predecessor);
+    if (!edge || edge->device != input.device || !input.kv_cache || !input.kv_cache->auxiliaryState() ||
+        input.kv_cache->first_layer_index() != 0 || input.kv_cache->n_layers() != core_.config().n_layers)
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill cannot replace its original target/cache authority");
+    auto context = deepseek4::DSparkCUDACommittedContext::makeStage(cuda_prefill_tape_, *core_.arena(), input.seq_len);
+    const auto contextName = context->name();
+    graph.addNode(contextName, std::move(context), input.device);
+    graph.addDependency(contextName, predecessor);
+
+    // Every selected HC store precedes the original terminal. The paired
+    // context store must complete before the sole cache frontier is visible.
+    using B = BufferId;
+    using Stage = DeepSeekV4PrimitiveStage;
+    const auto bind = [&](B id) { return IntInput{IntBinding{
+        dynamic_cast<TensorBase &>(*core_.arena()->getTensor(id)), id}}; };
+    const auto terminal = "layer" + std::to_string(core_.config().n_layers - 1) + "_sequence_frontier";
+    graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{.device_id = input.device,
+        .rows = {input.seq_len, bind(B::PREFILL_CHUNK_GEOMETRY)},
+        .operation = Stage::AdvanceSequenceFrontier{input.kv_cache, core_.config().n_layers - 1, bind(B::PREFILL_CHUNK_POSITION_IDS)}}), input.device);
+    graph.addDependency(terminal, contextName);
+    graph.setTerminalNode(terminal);
+}
+
+void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
+{
+    if (core_.config().deepseek_v4_verifier)
+        throw std::logic_error("DeepSeek-V4 verifier borrows the ordinary cache; it cannot attach another state owner");
+    const auto *hybrid = dynamic_cast<const IHybridKVCache *>(&cache);
+    if (core_.config().attention_state_owner != AttentionStateOwner::ModelBanks || !hybrid ||
+        hybrid->kvLayerCount() != 0 || hybrid->gdnLayerCount() != 0 || cache.n_layers() != core_.config().n_layers ||
+        cache.first_layer_index() != core_.config().pp_layer_offset || cache.auxiliaryState())
+        throw std::invalid_argument("DeepSeek-V4 requires its frontier-only cache of model_state layers");
+    const DeviceId device = core_.config().default_device;
+    const auto bank = promptEmbeddingBank();
+    if (!device.is_gpu())
+    {
+        if (publicationStream)
+            throw std::invalid_argument("DeepSeek-V4 CPU state banks have no GPU publication stream");
+        // Host-owned vision map: every position keeps its token embedding
+        // until a request admits image rows.
+        if (bank)
+            std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
+        attachAuxiliaryState(cache, nullptr);
+        return;
+    }
+    (void)ExplicitGPUStream(publicationStream);
+    const auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
+    if (bank)
+        for (TensorBase *root : {bank->rows, bank->map})
+        {
+            TransferEngine::prepareDeviceOutput(root, device, publicationStream);
+            kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), publicationStream);
+            TransferEngine::publishDeviceWrite(root, device, publicationStream);
+        }
+    for (const BufferId role : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
+                                BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
+    {
+        auto *bank = core_.buffers().layer_buffers.get(role);
+        if (!bank)
+            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
+        TransferEngine::prepareDeviceOutput(bank, device, publicationStream);
+        kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), publicationStream);
+        TransferEngine::publishDeviceWrite(bank, device, publicationStream);
+    }
+    // Append-only pools need no zeroing (frontiers hide unwritten rows), but
+    // prefix restore writes them, so they must exist before attachment.
+    for (const BufferId role : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
+        if (auto *pool = core_.buffers().layer_buffers.get(role))
+            TransferEngine::prepareDeviceOutput(pool, device, publicationStream);
+    attachAuxiliaryState(cache, publicationStream);
+}
+
+void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStream) const
+{
+    const auto &m = *core_.config().deepseek_v4;
+    const auto layout = deepSeekV4StateLayout(m, 1, core_.config().max_seq_len);
+    const auto root = [&](BufferId role) -> TensorBase * {
+        auto *tensor = core_.buffers().layer_buffers.get(role);
+        if (!tensor)
+            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
+        return tensor;
+    };
+    using Owner = DeepSeekV4AuxiliaryState;
+    const auto bank = [&](BufferId role, std::size_t wordsOrElements) {
+        return Owner::Bank{root(role), role, wordsOrElements * sizeof(std::int32_t)};
+    };
+    // Memory admission derives the same extents from planning geometry
+    // through deepSeekV4ArchiveGeometry(DeepSeekV4MemoryGeometry, ...).
+    auto geometry = deepSeekV4ArchiveGeometry(m, core_.config().max_seq_len);
+    std::vector<Owner::Layer> layers;
+    for (int il = 0; il < m.layers(); ++il)
+    {
+        const int ratio = m.layer(il).ratio;
+        Owner::Layer entry;
+        entry.layer = core_.config().pp_layer_offset + il;
+        entry.ring = bank(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(il));
+        if (ratio != 0)
+        {
+            const auto state = layout.compStateElementOffset(m, il);
+            entry.compKV = bank(BufferId::DSV4_COMP_RING_KV, state);
+            entry.compScore = bank(BufferId::DSV4_COMP_RING_SCORE, state);
+            entry.compPool = bank(BufferId::DSV4_COMP_POOL, layout.compPoolWordOffset(m, il));
+        }
+        if (ratio == 4)
+        {
+            const auto state = layout.indexerStateElementOffset(m, il);
+            entry.idxKV = bank(BufferId::DSV4_IDX_RING_KV, state);
+            entry.idxScore = bank(BufferId::DSV4_IDX_RING_SCORE, state);
+            entry.idxPool = bank(BufferId::DSV4_IDX_POOL, layout.indexerPoolWordOffset(m, il));
+        }
+        layers.push_back(entry);
+    }
+    cache.attachAuxiliaryState(std::make_unique<Owner>(Owner::Params{
+        .cache = cache, .device = core_.config().default_device, .geometry = std::move(geometry),
+        .layers = std::move(layers)}), publicationStream);
+}
+
+std::optional<IGraphBuilder::PromptEmbeddingBank> DeepSeekV4Graph::promptEmbeddingBank() const
+{
+    if (!deepseek4::graphAdmitsPromptImages(core_.config()))
+        return std::nullopt;
+    auto *rows = core_.buffers().layer_buffers.get(BufferId::DSV4_IMAGE_BANK);
+    auto *map = core_.buffers().layer_buffers.get(BufferId::DSV4_IMAGE_ROW_MAP);
+    if (!rows || !map)
+        throw std::invalid_argument("DeepSeek-V4 vision checkpoint is missing its admitted image bank or row map");
+    PromptEmbeddingBank bank{rows, map, core_.config().d_model, std::nullopt};
+    if (!hasDenseAttentionTP())
+        return bank;
+    // Dense TP: the sealed publication names the original roster. Its first
+    // member is the continuation GPU that owns the single tower; every member
+    // receives the live rows through the same native LocalTP communicator
+    // that carries the text collectives.
+    const auto &tp = *core_.config().tp_config;
+    auto *local = core_.config().tp_ctx && core_.config().tp_ctx->isLocal() ? static_cast<ILocalTPContext *>(core_.config().tp_ctx) : nullptr;
+    if (!local || local->degree() != tp.worldSize() || core_.config().tp_device_idx < 0 ||
+        core_.config().tp_device_idx >= tp.worldSize() || tp.forRank(core_.config().tp_device_idx).device != core_.config().default_device ||
+        !core_.config().default_device.is_cuda())
+        throw std::invalid_argument("DeepSeek-V4 TP prompt-image publication requires its original native CUDA roster");
+    bank.peer = PromptEmbeddingPeerRoute{.context = local, .participant = core_.config().tp_device_idx,
+        .participants = tp.worldSize(), .root = 0, .root_device = tp.forRank(0).device,
+        .device = core_.config().default_device};
+    return bank;
+}
+
+void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMaterial &material) const
+{
+    moe_.appendPrefixCacheFingerprintMaterial(material);
+    // Only the sealed TP image contract adds a field. Text TP and the
+    // singleton are unchanged, so their published archives stay valid. The
+    // projector itself is provenance of each image row hash, not of the
+    // text-only prefix, so text archives remain shareable across projectors.
+    if (hasDenseAttentionTP() && deepseek4::graphAdmitsPromptImages(core_.config()))
+        material.topology.push_back({"dsv4.prompt_image_publication", "rooted_broadcast"});
+    // The durable prefill-arithmetic identity is resolved from the same family
+    // predicates and role rules the selector sites consume (no second table).
+    // CPU participants emit nothing (byte-identical material); every CUDA
+    // DeepSeek-V4 family carries its member values, so older keys miss.
+    // core_.config().default_device is the orchestrator's own device:
+    // InferenceRunnerFactory passes one per-participant device both to the
+    // graph config (after overlay execution-device resolution) and to the
+    // orchestrator's inference state, so the hosted lane's CUDA participant and
+    // every TP participant resolve against their own device. The CPU hosted
+    // participant is not CUDA and emits nothing.
+    // Durable terminal payload identity: the terminal head mix is the op whose
+    // arithmetic produces the archived FINAL_NORM/LM_HEAD row (via
+    // hc_head_mixes). The graph owner froze the family contract in config
+    // (never keyed on any single bucket M); hash it so RAM/SSD terminal
+    // hidden/logits archived under a different contract are never restored.
+    // Field order does not enter the runtime hash.
+    if (core_.config().default_device.is_cuda())
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(material.runtime, core_.config().deepseek4_head_mix_arithmetic);
+    if (core_.config().default_device.is_cuda() && core_.config().deepseek_v4)
+    {
+        // S3: the hook only gathers facts; the pure header function composes
+        // the values (the same function the device-free tests call).
+        const auto roster = deepSeekV4PrefillArithmeticRosterFacts();
+        appendDeepSeekV4HCMixerFingerprintField(material.runtime, deepseek4::startupPrefillHCMixerArithmetic());
+        if (const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster))
+            appendDeepSeekV4PrefillArithmeticFingerprintFields(material.runtime,
+                (*values)[0], (*values)[1], (*values)[2], deepseek4::deepSeekV4PrefillRouterArithmeticFieldValue(roster),
+                deepseek4::resolveSharedArithmetic(core_.config().default_device, "deepseek4"));
+        appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(material.runtime, roster);
+#ifdef HAVE_CUDA
+        const bool splitIngress = std::any_of(roster.begin(), roster.end(), [](const auto &f) {
+            return f.cuda && !f.base_ffn && f.row_authority == deepseek4::DeepSeekV4PrefillRowAuthority::CountedMainPrefill &&
+                deepseek4::deepSeekV4SplitIngressSelected(deepseek4::deepSeekV4QueryPrefillPolicy(f.boundary),
+                    f.sm_major, f.sm_minor);
+        });
+        if (splitIngress)
+        {
+            // Only general layers contribute a new identity field. Preserve
+            // the published BF16/FP32 hot member's durable identity.
+            deepseek4::IngressSources::appendPrefix(material.runtime, core_.config().deepseek_v4->layers(), [&](int layer) {
+                const auto weights = core_.layerWeightBindingsForGraph(layer);
+                deepseek4::IngressSources sources;
+                visitDeepSeekV4HopperIngressSources(weights.deepseek_v4,core_.config().deepseek_v4->layer(layer).ratio,
+                    [&](deepseek4::HopperIngressRole role,const WeightBinding *weight) {
+                        if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress identity lacks its original role");
+                        sources.bind(role, weight->tensor->native_type());
+                    });
+                return sources;
+            });
+        }
+        // Leave the published exact identity unchanged; never share FP8 prefixes with it.
+        deepseek4::appendIndexerArithmeticFingerprint(material.runtime, deepseek4::prefillIndexerArithmetic());
+        deepseek4::appendCountedSparseLayerRecipes(material.runtime, core_.config().pp_layer_offset,
+                                                  counted_sparse_layer_recipes_);
+        const auto qp = deepseek4::cuda::prefillDecodedKVArithmetic();
+        if (qp == deepseek4::DecodedSparseQP::RoundedBF16)
+        {
+            bool hasCompressed = false;
+            const auto &m = *core_.config().deepseek_v4;
+            for (int layer = 0; layer < m.layers() && !hasCompressed; ++layer)
+            {
+                const auto ratio = m.layer(layer).ratio;
+                hasCompressed = ratio == 4 || ratio == 128;
+            }
+            if (const auto sparse = deepseek4::deepSeekV4DecodedSparseQPFieldValue(roster, qp, hasCompressed))
+                material.runtime.push_back({"deepseek4_prefill_sparse_arithmetic", *sparse});
+        }
+#endif
+    }
+}
+
+deepseek4::CountedRoutedArithmetic DeepSeekV4Graph::countedRoutedArithmetic() const
+{
+    const auto resolved = core_.config().deepseek_v4_routed_prefill_arithmetic;
+    if (deepseek4::requiresGroupedRoutedPrefillWorkspace(resolved) &&
+        (!hasDenseAttentionTP() || !core_.config().deepseek_v4 || !core_.config().deepseek_v4->groupedRoutedPrefillEncodings()))
+        throw std::logic_error("DeepSeek-V4 grouped routed graph lost its admitted source or native TP owner");
+    return resolved;
+}
+
+std::vector<deepseek4::DeepSeekV4PrefillFacts>
+DeepSeekV4Graph::deepSeekV4PrefillArithmeticRosterFacts() const
+{
+    std::vector<deepseek4::DeepSeekV4PrefillFacts> roster;
+#ifndef HAVE_CUDA
+    return roster;
+#else
+    using deepseek4::PostAttentionBoundary;
+    using deepseek4::DeepSeekV4PrefillFacts;
+    using deepseek4::DeepSeekV4PrefillRowAuthority;
+    const auto device = core_.config().default_device;
+    if (!device.is_cuda())
+        return roster;
+    // Row authority per builder config: a verifier config names the
+    // exact-verifier lane (Original members + the native verifier triplet); a
+    // main MTP config keeps the counted main-lane family (MTP-ness and
+    // verifier-ness are separately hashed by material.mtp). No
+    // builder-config field identifies a draft-only config (see the header
+    // note); draft lanes share the config-level family and are never claimed
+    // counted (7.2 iv residual; 7.9 states NOT DETERMINED + consequence).
+    const bool verifier_config = core_.config().deepseek_v4_verifier != nullptr;
+    const auto boundary_opt = postAttentionBoundaryFamily(device);
+    const bool base_ffn = !boundary_opt.has_value();
+    const auto row_authority = verifier_config ? DeepSeekV4PrefillRowAuthority::ExactVerifier
+                                               : DeepSeekV4PrefillRowAuthority::CountedMainPrefill;
+    const auto fact_for = [&](DeviceId participant) {
+        DeepSeekV4PrefillFacts facts;
+        facts.cuda = true;
+        const auto &hw = cudaHardwareMetadata().at(participant.ordinal);
+        facts.sm_major = hw.sm_major;
+        facts.sm_minor = hw.sm_minor;
+        if (boundary_opt)
+            facts.boundary = *boundary_opt;
+        facts.base_ffn = base_ffn;
+        facts.row_authority = row_authority;
+        facts.routed_arithmetic = verifier_config ? deepseek4::CountedRoutedArithmetic::ExactQ8
+                                                  : countedRoutedArithmetic();
+        if (deepseek4::requiresGroupedRoutedPrefillWorkspace(facts.routed_arithmetic) &&
+            !deepseek4::hasGroupedRoutedPost(deepseek4::deepSeekV4CountedRoutedPost(facts)))
+            throw std::logic_error("DeepSeek-V4 grouped routed graph disagrees with Hopper TP admission");
+        return facts;
+    };
+    if (!hasDenseAttentionTP())
+    {
+        roster.push_back(fact_for(device));
+        return roster;
+    }
+    // Ordered roster (dense TP): forRank(0..world-1), symmetric on both
+    // participants; the contract below is the ordered arithmetic contract.
+    for (int rank = 0; rank < static_cast<int>(core_.config().tp_config->worldSize()); ++rank)
+        roster.push_back(fact_for(core_.config().tp_config->forRank(rank).device));
+    return roster;
+#endif
+}
+
+deepseek4::ImageSentinelIds DeepSeekV4Graph::imageSentinelIds() const
+{
+    if (!deepseek4::graphAdmitsPromptImages(core_.config())) return {};
+    return {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount};
+}
+
+std::optional<IntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) const
+{
+    if (!deepseek4::graphAdmitsPromptImages(core_.config())) return std::nullopt;
+    const auto &input = core_.modelForwardInput();
+    const auto *tokens = device.is_gpu() ? static_cast<const std::int32_t *>(input.token_ids_device)
+                                         : reinterpret_cast<const std::int32_t *>(input.token_ids);
+    if (!tokens)
+        throw std::invalid_argument("DeepSeek-V4 vision attention requires execution-device token ids");
+    return IntInput(NativeIntInput{device, tokens, static_cast<std::size_t>(rows)});
+}
+
+DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
+{
+    const auto &m = *core_.config().deepseek_v4;
+    auto layout = deepSeekV4StateLayout(m, 1, core_.config().max_seq_len);
+    // The admitted score scratch fixes the bounded indexer pass height.
+    const auto *scores = core_.buffers().layer_buffers.get(BufferId::DSV4_IDX_SCORES);
+    if (!scores)
+        throw std::invalid_argument("DeepSeek-V4 graph requires its admitted indexer score scratch");
+    if (scores->numel() % static_cast<std::size_t>(layout.csaPoolRows) != 0)
+        throw std::logic_error("DeepSeek-V4 indexer score scratch is not a whole number of pool rows");
+    layout.indexerScoreRows = static_cast<int>(scores->numel() / static_cast<std::size_t>(layout.csaPoolRows));
+    return layout;
+}
+
+ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
+    const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx, int seq_len, int batch_size,
+    IKVCache *kv_cache, const int *position_ids, DeviceId device, const std::vector<int> *sequence_lengths,
+    const void *position_ids_device, const int32_t *sequence_lengths_device)
+{
+    (void)sequence_lengths;
+    (void)sequence_lengths_device; // Row counts come from modelExtensionRows (one row authority).
+    if (batch_size != 1)
+        throw std::invalid_argument("DeepSeek-V4 graphs currently admit exactly one request per graph");
+    if (device.is_rocm())
+        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
+    const auto &m = *core_.config().deepseek_v4;
+    const auto &policy = m.layer(layer_idx);
+    const int rows = seq_len * batch_size;
+    const std::string prefix = "layer" + std::to_string(layer_idx) + "_";
+    const auto bindings = core_.layerWeightBindingsForGraph(layer_idx);
+    const auto &w = bindings.deepseek_v4;
+    const bool tp = hasDenseAttentionTP();
+    const auto shard = attentionShard(device);
+    bool workspace_declaration = false;
+    if (tp)
+    {
+        const auto request = deepseek4::OrdinaryResidentRequest::from(core_.config().max_request_count, core_.config().mtp);
+        if (request && core_.activeForwardInputConstruction())
+            workspace_declaration = request->declaresWorkspace(core_.modelForwardInput());
+        if (!device.is_cuda() || !core_.config().tp_ctx || !core_.config().tp_ctx->isLocal() || !core_.config().moe.routed_expert_plan ||
+            core_.config().tp_ctx->backend() != CollectiveBackendType::NCCL || core_.config().tp_ctx->degree() != core_.config().tp_config->worldSize() ||
+            core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() || core_.config().n_layers != m.layers() ||
+            !request || !core_.activeForwardInputConstruction() || (!workspace_declaration && !request->admits(core_.modelForwardInput())))
+            throw std::invalid_argument("DeepSeek-V4 sharded attention requires an ordinary full-depth captured CUDA continuation");
+        const auto domain = deepseek4::DenseCUDADomain::bind(*core_.config().moe.routed_expert_plan, DeepSeekV4MemoryGeometry::fromConfig(m));
+        if (domain.domain().participants.size() != static_cast<std::size_t>(core_.config().tp_config->worldSize()) ||
+            !std::equal(domain.domain().participants.begin(), domain.domain().participants.end(), core_.config().tp_config->assignments().begin(),
+                [](const auto &endpoint, const auto &assignment) { return endpoint.toLocalDeviceId() == assignment.device; }))
+            throw std::invalid_argument("DeepSeek-V4 dense attention requires the original ExpertOverlay member order");
+    }
+    ComputeGraph graph;
+    if (workspace_declaration)
+        graph.markWorkspaceDeclaration();
+
+    auto read = addDeepSeekV4BlockRead(core_, graph, prefix, buffers, layer_idx, rows, device,
+                                       DeepSeekV4ResidualBlock::Attention);
+    const std::string normalized = read.terminal();
+    const auto stage_rows = core_.modelExtensionRows(rows, device);
+
+    const auto *positions_data = device.is_gpu() ? static_cast<const std::int32_t *>(position_ids_device)
+                                                 : reinterpret_cast<const std::int32_t *>(position_ids);
+    if (!positions_data)
+        throw std::invalid_argument("DeepSeek-V4 attention requires row positions on its execution device");
+    const IntInput positions(NativeIntInput{device, positions_data, static_cast<std::size_t>(rows)});
+
+    const auto tensor = [&](BufferId role) -> TensorBase & {
+        // Core activation roles are typed fields; DeepSeek-V4 roles are extensions.
+        TensorBase *value = role == BufferId::NORMALIZED ? buffers.normalized
+                          : role == BufferId::K_PROJ ? buffers.K
+                          : role == BufferId::V_PROJ ? buffers.V
+                          : role == BufferId::ATTN_PROJ ? buffers.attn_proj
+                          : role == BufferId::HIDDEN_STATE ? buffers.current_hidden
+                          : buffers.get(buffers.idFor(role));
+        if (!value)
+            throw std::invalid_argument("DeepSeek-V4 is missing admitted arena buffer " + std::string(bufferIdName(role)));
+        return *value;
+    };
+    const auto f32 = [&](BufferId role, std::size_t element_offset = 0) {
+        return FloatBinding{tensor(role), buffers.idFor(role), element_offset * sizeof(float)};
+    };
+    const auto i32 = [&](BufferId role) { return IntBinding{tensor(role), buffers.idFor(role)}; };
+    if (const auto &verifier = core_.config().deepseek_v4_verifier)
+    {
+        const auto *owned = kv_cache ? dynamic_cast<const DeepSeekV4AuxiliaryState *>(kv_cache->auxiliaryState()) : nullptr;
+        if (stage_rows.liveRows || !core_.arena() || !core_.preparedWeightStore() || !owned || owned->device() != device ||
+            verifier->geometry().device != device || owned->archiveGeometry().contextTokens != verifier->bankLayout().contextLimit() ||
+            owned->archiveGeometry().layers.size() != verifier->bankLayout().layers())
+            throw std::invalid_argument("DeepSeek-V4 verifier lost the original cache, arena or exact-row owner");
+        const auto original = owned->readLayer(layer_idx);
+        if (!original)
+            throw std::invalid_argument("DeepSeek-V4 verifier has no original committed layer region");
+        const auto id = [&](BufferId role) { return buffers.idFor(role); };
+        // The parent publishes these same explicit positions from the
+        // pre-transaction frontier before entering any layer.
+        const auto projected = deepseek4::appendDeepSeekV4VerifierAttentionLayer(graph, *core_.arena(), *verifier, m, layer_idx,
+            original->participantLayer, *original, w, *core_.preparedWeightStore(), rows, {device, positions_data, 1},
+            {device, positions_data, static_cast<std::size_t>(rows)},
+            {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
+             id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
+             id(BufferId::ATTN_PROJ)}, normalized);
+        const auto terminal = addDeepSeekV4BlockWrite(core_, graph, std::move(read), buffers, projected.output);
+        graph.setTerminalNode(terminal);
+        return graph;
+    }
+    const auto layout = stateLayout();
+    const auto gain = [&](const WeightBinding *binding, const char *name) {
+        if (!binding || !binding->tensor)
+            throw std::invalid_argument(std::string("DeepSeek-V4 layer is missing ") + name);
+        return ImmutableWeightBinding(*binding->tensor);
+    };
+    const auto gemm = [&](const std::string &node, const WeightBinding *weight, BufferId input, BufferId output,
+                          const std::string &dependency) {
+        if (!weight || !weight->tensor)
+            throw std::invalid_argument("DeepSeek-V4 projection " + node + " lacks its frozen weight");
+        GEMMStage::Params params{
+            .device_id = device,
+            .A = &tensor(input),
+            .B = weight->tensor,
+            .C = &tensor(output),
+            .m = rows,
+            .n = static_cast<int>(weight->tensor->shape()[0]),
+            .k = static_cast<int>(weight->tensor->shape()[1]),
+            .a_buffer_id = buffers.idFor(input),
+            .c_buffer_id = buffers.idFor(output),
+            .prepared_ref = core_.preparedRefForGraphWeight(weight, device),
+            .prepared_store = core_.preparedWeightStore(),
+        };
+        graph.addNode(node, ComputeStageFactory::createGEMM(params), device);
+        graph.addDependency(node, dependency);
+        return node;
+    };
+    using Stage = DeepSeekV4PrimitiveStage;
+    const auto prim = [&](const std::string &node, Stage::Operation operation,
+                          std::initializer_list<std::string> dependencies) {
+        graph.addNode(node, std::make_unique<Stage>(Stage::Params{
+            .device_id = device, .mpi_ctx = core_.mpiContext().get(), .rows = stage_rows, .operation = std::move(operation)}),
+            device);
+        for (const auto &dependency : dependencies) graph.addDependency(node, dependency);
+        return node;
+    };
+    deepseek4::RopePolicy no_rope;
+    no_rope.ropeDim = 0;
+    const float eps = m.normEps();
+    const int hd = m.headDim();
+
+    // ---------------------------------------------------------------- query
+    const auto q_a = gemm(prefix + "q_a", w.q_a, BufferId::NORMALIZED, BufferId::DSV4_QR, normalized);
+    const auto q_a_norm = prim(prefix + "q_a_norm", Stage::HeadNormRope{1, m.qLoraRank(), true, eps,
+        gain(w.q_a_norm, "attn_q_a_norm"), no_rope, false, deepseek4::ActivationQuant::None, std::nullopt,
+        f32(BufferId::DSV4_QR)}, {q_a});
+    const auto q_b = gemm(prefix + "q_b", w.q_b, BufferId::DSV4_QR, BufferId::DSV4_Q, q_a_norm);
+    const auto q_rope = prim(prefix + "q_norm_rope", Stage::HeadNormRope{shard.head_count, hd, true, eps, std::nullopt,
+        policy.rope, false, deepseek4::ActivationQuant::None, positions, f32(BufferId::DSV4_Q)}, {q_b});
+    auto &frontiers = layer_frontiers_[layer_idx];
+    frontiers.q_norm_rope_node = q_rope;
+
+    // ---------------------------------------------------------------- raw kv (QAT FP8 nope + BF16 rope)
+    const auto kv = gemm(prefix + "kv", w.kv, BufferId::NORMALIZED, BufferId::K_PROJ, normalized);
+    const auto kv_rope = prim(prefix + "kv_norm_rope", Stage::HeadNormRope{1, hd, true, eps,
+        gain(w.kv_norm, "attn_kv_a_norm"), policy.rope, false, deepseek4::ActivationQuant::FP8NopeBF16Rope, positions,
+        f32(BufferId::K_PROJ)}, {kv});
+    std::vector<std::string> attention_dependencies{q_rope, kv_rope};
+    std::vector<std::string> bank_writers;
+    const auto i32at = [&](BufferId role, std::size_t words) {
+        return IntBinding{tensor(role), buffers.idFor(role), words * sizeof(std::int32_t)};
+    };
+
+    // ---------------------------------------------------------------- compressor + indexer
+    const auto decode_row = deepseek4::ExactDecodeRow::from(
+        core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
+    const auto carry_policy = deepseek4::compressedStateCarryPolicy(decode_row);
+    const int terminal_layer = core_.config().pp_layer_offset + core_.config().n_layers - 1;
+    const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
+        core_.activeForwardInputConstruction() && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
+        core_.modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+    const bool standaloneFrontier = kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier;
+#ifdef HAVE_CUDA
+    const GraphComposer composer(graph);
+    auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
+        core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
+    using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
+    const auto sparseRecipe = counted_sparse_layer_recipes_.empty() ? deepseek4::CountedSparseRecipe::Original :
+        counted_sparse_layer_recipes_.at(layer_idx - core_.config().pp_layer_offset);
+    const bool requestedR4K64 = sparseRecipe == deepseek4::CountedSparseRecipe::HopperR4K64;
+    const bool fusedWo = tp && prefill_rows && !workspace_declaration && !standaloneFrontier &&
+        (rows >= static_cast<int>(deepseek4::kSplitOutputRows / 2) || requestedR4K64) && deepseek4::kDeepSeekV4HopperSplitCompiled &&
+        deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
+        (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) && device.is_cuda() &&
+        cudaHardwareMetadata().at(device.ordinal).sm_major == 9 && cudaHardwareMetadata().at(device.ordinal).sm_minor == 0 &&
+        w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
+        deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
+                                      deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
+    // A cached fast prefix may extend only through the same arithmetic on
+    // later chunks. The private recipe admits partial live rows within the
+    // fixed physical bucket, not an automatic exact R4 retry in another one.
+    if (!workspace_declaration && core_.activeForwardInputConstruction() &&
+        core_.modelForwardInput().execution_phase==ForwardExecutionPhase::Prefill && requestedR4K64 &&
+        (!fusedWo || prefill_rows->rows.physicalRows()!=deepseek4::kR4K64PhysicalRows))
+    {
+        const auto physicalRows = prefill_rows ? prefill_rows->rows.physicalRows() : 0;
+        throw std::invalid_argument("DeepSeek-V4 R4 K64 prefix extension requires the same M4096 fused counted chunk: layer=" +
+            std::to_string(layer_idx) + " terminal_layer=" + std::to_string(terminal_layer) +
+            " physical_rows=" + std::to_string(physicalRows) + " counted_ingress=" +
+            std::to_string(prefill_rows.has_value()) + " local_tp=" + std::to_string(bool(tp)) +
+            " ratio=" + std::to_string(policy.ratio) + " stage_rows=" + std::to_string(rows) +
+            " standalone_frontier=" + std::to_string(standaloneFrontier) +
+            " paired_frontier=" + std::to_string(pairedFrontier) +
+            " hopper_split_compiled=" + std::to_string(deepseek4::kDeepSeekV4HopperSplitCompiled) +
+            " rounded_bf16=" + std::to_string(deepseek4::cuda::prefillDecodedKVArithmetic() ==
+                                             deepseek4::DecodedSparseQP::RoundedBF16) +
+            " hopper=" + std::to_string(device.is_cuda() && cudaHardwareMetadata().at(device.ordinal).sm_major == 9 &&
+                                        cudaHardwareMetadata().at(device.ordinal).sm_minor == 0) +
+            " split_weights=" + std::to_string(w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
+                deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
+                                              deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)) +
+            " fused_wo=" + std::to_string(fusedWo));
+    }
+    if (prefill_rows && !workspace_declaration)
+    {
+        prefill_rows->sparseRecipe = sparseRecipe;
+        prefill_rows->modelLayer = layer_idx;
+    }
+    if (tp && prefill_rows)
+        prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
+            policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode);
+    // The same boundary policy is used by retained admission and the
+    // prefix identity resolver. Decode, verifier and draft never enter here.
+    if (prefill_rows)
+        prefill_rows->queryArithmetic = deepseek4::deepSeekV4QueryPrefillPolicy(tp
+            ? deepseek4::PostAttentionBoundary::LocalIntermediateShard
+            : hostedDispatchTopologyForForward(device).has_value() ? deepseek4::PostAttentionBoundary::ColocatedCPU
+                                                                   : deepseek4::PostAttentionBoundary::DeviceOnly);
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled && workspace_declaration && tp &&
+        core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+    {
+        deepseek4::HopperIngressPlan::Formats formats{};
+        visitDeepSeekV4HopperIngressSources(w, policy.ratio, [&](deepseek4::HopperIngressRole role, const WeightBinding *weight) {
+            if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress quote lacks an original role weight");
+            formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(weight->tensor->native_type());
+        });
+        deepseek4::declareCountedAttentionIngressWorkspace(graph, core_.modelForwardInput(), composer.ref(normalized),
+            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats);
+    }
+    std::optional<deepseek4::DecodeIngressRegion> ingress;
+    std::optional<GraphNodeRef> shortlist;
+    if (decode_row || prefill_rows)
+        ingress = deepseek4::DecodeIngressRegion{composer.ref(normalized), composer.ref(q_a), composer.ref(q_a_norm),
+            composer.ref(q_b), composer.ref(q_rope), composer.ref(kv), composer.ref(kv_rope), std::nullopt, std::nullopt};
+#endif
+    const auto compressedBank = [&](const std::string &name, const std::string &kv_dependency,
+                                    const std::string &score_dependency, Stage::CompressorPool operation) {
+        operation.carry = carry_policy;
+        return deepseek4::appendCompressedStatePublication(graph, prefix + name,
+            {.device = device, .mpi = core_.mpiContext().get(), .rows = stage_rows, .pool = std::move(operation)},
+            kv_dependency, score_dependency);
+    };
+    std::optional<IntBinding> pool;
+    std::optional<IntBinding> selected;
+    int pool_rows = 1;
+    if (policy.ratio != 0)
+    {
+        const deepseek4::CompressorGeometry geometry{policy.ratio, hd,
+            policy.ratio == 4 ? layout.csaPoolRows : layout.hcaPoolRows, deepseek4::CompressedStream::Attention,
+            policy.rope.ropeDim};
+        pool_rows = geometry.poolRows;
+        const auto state_offset = layout.compStateElementOffset(m, layer_idx);
+        const auto pool_offset = layout.compPoolWordOffset(m, layer_idx);
+        const auto c_kv = gemm(prefix + "comp_kv", w.compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_COMP_KV, normalized);
+        const auto c_sc = gemm(prefix + "comp_gate", w.compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_COMP_SCORE, normalized);
+#ifdef HAVE_CUDA
+        if (ingress) ingress->compressor = deepseek4::DecodeCompressorRegion{composer.ref(c_kv), composer.ref(c_sc)};
+#endif
+        const auto ape = gain(w.compressor.ape, "attn_compressor_ape");
+        const auto compressed = compressedBank("comp", c_kv, c_sc, {geometry, positions,
+            f32(BufferId::DSV4_COMP_KV), f32(BufferId::DSV4_COMP_SCORE), ape,
+            f32(BufferId::DSV4_COMP_RING_KV, state_offset), f32(BufferId::DSV4_COMP_RING_SCORE, state_offset),
+            gain(w.compressor.norm, "attn_compressor_norm"), eps, policy.rope,
+            i32at(BufferId::DSV4_COMP_POOL, pool_offset)});
+#ifdef HAVE_CUDA
+        if (ingress)
+            ingress->compressor->publication = deepseek4::CompactStateRegion{
+                composer.ref(compressed.pool), composer.ref(compressed.carry)};
+#endif
+        attention_dependencies.push_back(compressed.pool);
+        if (compressed.carry != compressed.pool) bank_writers.push_back(compressed.carry);
+        pool = i32at(BufferId::DSV4_COMP_POOL, pool_offset);
+        if (policy.ratio == 4)
+        {
+            const int ihd = m.indexerHeadDim();
+            const deepseek4::CompressorGeometry indexer_geometry{4, ihd, layout.csaPoolRows,
+                deepseek4::CompressedStream::Indexer, 0};
+            const auto istate = layout.indexerStateElementOffset(m, layer_idx);
+            const auto ipool = layout.indexerPoolWordOffset(m, layer_idx);
+            const auto i_q = gemm(prefix + "idx_q", w.indexer_q_b, BufferId::DSV4_QR, BufferId::DSV4_IDX_Q, q_a_norm);
+            const auto i_q_rope = prim(prefix + "idx_q_rope", Stage::HeadNormRope{m.indexerHeads(), ihd, false, eps,
+                std::nullopt, policy.rope, false, deepseek4::ActivationQuant::HadamardFP4, positions,
+                f32(BufferId::DSV4_IDX_Q)}, {i_q});
+            const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, BufferId::DSV4_IDX_W, normalized);
+            const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_IDX_KV, normalized);
+            const auto i_sc = gemm(prefix + "idx_gate", w.indexer_compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_IDX_SCORE, normalized);
+#ifdef HAVE_CUDA
+            if (ingress) ingress->indexer = deepseek4::DecodeIndexerRegion{
+                {composer.ref(i_kv), composer.ref(i_sc)}, composer.ref(i_w), composer.ref(i_q), composer.ref(i_q_rope)};
+#endif
+            const auto i_ape = gain(w.indexer_compressor.ape, "indexer_compressor_ape");
+            const auto indexer = compressedBank("idx", i_kv, i_sc, {indexer_geometry, positions,
+                f32(BufferId::DSV4_IDX_KV), f32(BufferId::DSV4_IDX_SCORE), i_ape,
+                f32(BufferId::DSV4_IDX_RING_KV, istate), f32(BufferId::DSV4_IDX_RING_SCORE, istate),
+                gain(w.indexer_compressor.norm, "indexer_compressor_norm"), eps, policy.rope,
+                i32at(BufferId::DSV4_IDX_POOL, ipool)});
+#ifdef HAVE_CUDA
+            if (ingress)
+                ingress->indexer->compressor.publication = deepseek4::CompactStateRegion{
+                    composer.ref(indexer.pool), composer.ref(indexer.carry)};
+#endif
+            if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);
+            const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
+            std::optional<FloatBinding> scores;
+            if (device.is_gpu()) scores = f32(BufferId::DSV4_IDX_SCORES);
+            const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
+                m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
+                f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), scores,
+                i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len}, {i_q_rope, i_w, indexer.pool});
+#ifdef HAVE_CUDA
+            shortlist = composer.ref(topk);
+#endif
+            attention_dependencies.push_back(topk);
+            selected = i32(BufferId::DSV4_IDX_SELECTED);
+        }
+    }
+
+    // ---------------------------------------------------------------- sparse attention + output
+    const auto access = policy.ratio == 0 ? deepseek4::CompressedAccess::None
+                      : policy.ratio == 4 ? deepseek4::CompressedAccess::Selected
+                                          : deepseek4::CompressedAccess::All;
+    const auto raw_ring = i32at(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(layer_idx));
+    std::optional<FloatBinding> split_decode_partial;
+    if (device.is_cuda() && core_.activeForwardInputConstruction() &&
+        core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Decode &&
+        core_.modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
+        split_decode_partial = f32(BufferId::DSV4_ATTN_PARTIAL);
+    graph.addNode(prefix + "attention", std::make_unique<Stage>(Stage::Params{
+        .device_id = device, .mpi_ctx = core_.mpiContext().get(), .rows = stage_rows,
+        .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
+            access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
+            f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
+            split_decode_partial, imageTokens(rows, device), imageSentinelIds()}}),
+        device);
+    for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
+    // The window ring is overwritten only after attention read the previous window.
+    frontiers.attention_node = prefix + "attention";
+    const auto raw_store = prim(prefix + "raw_store", Stage::RawStore{layout.kv, m.window(), positions,
+        f32(BufferId::K_PROJ), raw_ring}, {prefix + "attention"});
+    frontiers.raw_store_node = raw_store;
+    bank_writers.push_back(raw_store);
+
+    // The cache owns no DeepSeek-V4 payload; the terminal layer publishes the
+    // forward's real rows to its device frontier exactly once (GPU). CPU
+    // execution keeps positions in the orchestrator's host state.
+    if (standaloneFrontier)
+        bank_writers.push_back(prim(prefix + "sequence_frontier", Stage::AdvanceSequenceFrontier{kv_cache, layer_idx,
+            positions}, {prefix + "attention"}));
+
+    if (!w.output_a || !w.output_a->tensor)
+        throw std::invalid_argument("DeepSeek-V4 layer is missing attn_output_a");
+    const auto wo_a = prim(prefix + "wo_a", Stage::GroupedProjection{shard.group_count, m.outputLoraRank(),
+        m.heads() * hd / m.outputGroups(), DeepSeekV4NativeWeightBinding(*w.output_a->tensor),
+        f32(BufferId::DSV4_ATTN), f32(BufferId::DSV4_OA)}, {prefix + "attention"});
+    const auto wo_b = gemm(prefix + "wo_b", w.output_b, BufferId::DSV4_OA, BufferId::ATTN_PROJ, wo_a);
+    // Bank writers read this layer's K_PROJ / compressor scratch: the next
+    // layer (ordered after this terminal) must not overwrite it earlier.
+    for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
+
+    auto attentionResult = wo_b;
+    if (tp)
+    {
+        attentionResult = prefix + "wo_b_sum";
+        auto sum = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ), static_cast<std::size_t>(rows) * m.hidden(),
+            device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
+        GraphComposer tpComposer(graph);
+        (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
+            .data_deps = {tpComposer.ref(wo_b)}});
+    }
+    frontiers.wo_a_node = wo_a;
+    frontiers.wo_b_node = wo_b;
+    frontiers.projection_sum_node = tp ? attentionResult : std::string{};
+    const auto terminal = addDeepSeekV4BlockWrite(core_, graph, std::move(read), buffers, attentionResult);
+#ifdef HAVE_CUDA
+    // Workspace-family construction precedes the device row publication.
+    // Quote the dedicated stage's bank here without inventing a live owner
+    // or lowering an executable stand-in for either Wo projection.
+    if (tp && device.is_cuda() && core_.activeForwardInputConstruction() && !core_.config().deepseek_v4_verifier &&
+        core_.modelForwardInput().graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+    {
+        graph.markWorkspaceDeclaration();
+        deepseek4::declareCountedAttentionOutputWorkspace(graph, device, rows, composer.ref(wo_a), composer.ref(wo_b));
+    }
+    if (workspace_declaration && tp && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+        deepseek4::declareCountedDecodedKVWorkspace(graph, device, composer.ref(prefix + "attention"));
+    if (ingress)
+        deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                          : deepseek4::AttentionIngressRows{*prefill_rows},
+            std::move(*ingress));
+    const bool resident_layer = tp || hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
+    if (tp && !workspace_declaration && !decode_row && !prefill_rows)
+        throw std::invalid_argument("DeepSeek-V4 dense TP capture requires the original decode or counted prefill owner");
+    // A counted local attention region has the original row authority even
+    // when the later expert service is a separate MPI ticket. If no resident
+    // post owns this complete projection, contract wo_a/wo_b and the raw
+    // publication together before the original HC consumer.
+    const bool standalone_counted_output = prefill_rows && !resident_layer;
+    std::optional<deepseek4::AttentionProjectionFrontier> tpProjection;
+    if (tp && !workspace_declaration)
+        tpProjection.emplace(deepseek4::AttentionProjectionFrontier{composer.ref(wo_a), composer.ref(wo_b),
+            composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
+    if (prefill_rows || (decode_row && resident_layer))
+        deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                          : deepseek4::AttentionIngressRows{*prefill_rows},
+            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
+             (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
+                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention},
+            fusedWo ? &tpProjection.value() : nullptr);
+    // A non-executable declaration contributes the staging/collective geometry
+    // before device row owners exist. It can never submit the primitive nodes.
+    if (tpProjection && !fusedWo)
+        deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                                     : deepseek4::AttentionIngressRows{*prefill_rows}, *tpProjection);
+    else if (standalone_counted_output)
+        deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
+            {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});
+    else if (decode_row && !resident_layer)
+        deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
+#endif
+    graph.setTerminalNode(terminal);
+    return graph;
+}
+
+bool DeepSeekV4Graph::declaresResidentLocalWholeExpertsFamily(DeviceId device) const
+{
+    // Family part: config-only conditions, identical to the launch
+    // predicate below minus the forward input and the per-forward role gate.
+    // Dense TP is excluded through the same authority postAttentionBoundaryFamily
+    // uses (the retained TP partition), not only through the communicator, so the
+    // two families stay disjoint whichever is bound first.
+#ifdef HAVE_CUDA
+    if (!device.is_cuda() || core_.config().moe.routed_expert_plan ||
+        core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() ||
+        (core_.config().tp_ctx && core_.config().tp_ctx->degree() != 1) || hasDenseAttentionTP() || core_.config().moe.owner_participant_count > 1 || !core_.config().deepseek_v4 || core_.config().n_layers != core_.config().deepseek_v4->layers())
+        return false;
+    return deepseek4::OrdinaryResidentRequest::from(core_.config().max_request_count, core_.config().mtp).has_value() ||
+        core_.config().deepseek_v4_verifier != nullptr;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
+{
+#ifdef HAVE_CUDA
+    if (!declaresResidentLocalWholeExpertsFamily(device) || !core_.activeForwardInputConstruction())
+        return false;
+    if (core_.config().deepseek_v4_verifier)
+    {
+        const auto &input = core_.modelForwardInput();
+        return input.execution_role == ForwardExecutionRole::GroupedMTPVerifier && input.batch_size == 1 &&
+            input.seq_len > 0 && input.seq_len <= core_.config().deepseek_v4_verifier->geometry().maxRows;
+    }
+    const auto request = deepseek4::OrdinaryResidentRequest::from(core_.config().max_request_count, core_.config().mtp);
+    return request && request->admits(core_.modelForwardInput());
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+std::optional<deepseek4::PostAttentionBoundary>
+DeepSeekV4Graph::postAttentionBoundaryFamily(DeviceId device) const
+{
+    // ONE family -> boundary mapping, consumed by the fingerprint
+    // resolver AND by postLayerComposition. The three family predicates are
+    // mutually exclusive by construction (plan presence separates the
+    // resident family from the hosted/dense-TP families; dense TP needs a
+    // multi-participant TP domain while the hosted topology names a
+    // single-participant continuation); a violated invariant throws instead of
+    // silently ordering two authorities.
+    const bool hosted = hostedDispatchFamilyTopology(device).has_value();
+    const bool resident = declaresResidentLocalWholeExpertsFamily(device);
+    const bool tp = hasDenseAttentionTP();
+    const int held = (hosted ? 1 : 0) + (resident ? 1 : 0) + (tp ? 1 : 0);
+    if (held > 1)
+        throw std::logic_error("DeepSeek-V4 prefill family predicates are not mutually exclusive");
+    if (hosted)
+        return deepseek4::PostAttentionBoundary::ColocatedCPU;
+    if (tp)
+        return deepseek4::PostAttentionBoundary::LocalIntermediateShard;
+    if (resident)
+        return deepseek4::PostAttentionBoundary::DeviceOnly;
+    return std::nullopt;
+}
+
+void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const ParticipantLayerComposition &layer)
+{
+#ifdef HAVE_CUDA
+    if (core_.config().deepseek_v4_verifier && layer.device.is_cuda())
+    {
+        const auto &input = core_.modelForwardInput();
+        const GraphComposer composer(graph);
+        const auto projection = deepseek4::deepSeekV4VerifierProjectionPrefix(layer.layer) + "wo_b";
+        std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
+        if (cuda_prefill_tape_)
+        {
+            const auto &manifest = cuda_prefill_tape_->manifest();
+            const auto layers = manifest.targetLayers();
+            const auto selected = std::ranges::lower_bound(layers, layer.layer);
+            if (selected != layers.end() && *selected == layer.layer)
+            {
+                constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+                auto &root = dynamic_cast<TensorBase &>(*core_.arena()->getTensor(id));
+                tape.emplace(deepseek4::DSparkPrefillHCTapeBinding{{root, id}, manifest.window(),
+                    static_cast<int>(layers.size()), static_cast<int>(selected - layers.begin()), std::nullopt});
+            }
+        }
+        deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
+            {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)}, std::move(tape));
+        return;
+    }
+    if (hasDenseAttentionTP())
+    {
+        const auto &input = core_.modelForwardInput();
+        const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill) return;
+        const auto &recorded = layer_frontiers_.at(layer.layer);
+        const GraphComposer composer(graph);
+        const deepseek4::PostAttentionFrontier frontiers{
+            .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
+            .projectionSum = composer.ref(recorded.projection_sum_node), .ffnSum = composer.ref(recorded.ffn_sum_node)};
+        if (declaration)
+        {
+            deepseek4::declareCountedRoundedPostWorkspace(graph, input, frontiers, countedRoutedArithmetic());
+            return;
+        }
+        const auto rows = core_.modelExtensionRows(input.seq_len, layer.device);
+        const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
+        auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
+        const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
+        if (!prefill && !decode)
+            throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
+        if (prefill)
+        {
+            prefill->routedArithmetic = countedRoutedArithmetic();
+            prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(recorded.q_norm_rope_node), *prefill);
+        }
+        if (layer.layer > core_.config().pp_layer_offset)
+            deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
+                composer.ref(recorded.q_norm_rope_node));
+        deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
+                                                         : deepseek4::AttentionIngressRows{*decode},
+            frontiers, deepseek4::PostAttentionBoundary::LocalIntermediateShard);
+        return;
+    }
+    const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
+    const bool resident = declaresResidentLocalWholeExperts(layer.device);
+    if (!hosted && !resident && !cuda_prefill_tape_) return;
+    const auto &input = core_.modelForwardInput();
+    std::span<const int> tapeLayers;
+    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        tapeLayers = cuda_prefill_tape_->manifest().targetLayers();
+    const auto tapeLayer = std::ranges::lower_bound(tapeLayers, layer.layer);
+    const bool hasTape = tapeLayer != tapeLayers.end() && *tapeLayer == layer.layer;
+    if (!hosted && !resident)
+    {
+        if (hasTape) throw std::invalid_argument("DeepSeek-V4 native prefill tape requires the original resident local FFN");
+        return;
+    }
+    if (hosted && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+        throw std::logic_error("DeepSeek-V4 admitted hosted layer has no original captured ticket boundary");
+    const auto stageRows = core_.modelExtensionRows(input.seq_len, layer.device);
+    const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
+    const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, stageRows, positions);
+    const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, stageRows, positions);
+    if (!decode && !prefill)
+        throw std::invalid_argument("DeepSeek-V4 hosted post requires the original ordinary decode or counted prefill row owner");
+    std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
+    if (hasTape)
+    {
+        constexpr auto root = BufferId::DSPARK_CONTEXT_CAPTURE;
+        auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(root));
+        if (hosted || !prefill || decode || !tensor)
+            throw std::invalid_argument("DeepSeek-V4 native prefill tape lost the original counted local publication edge");
+        tape.emplace(deepseek4::DSparkPrefillHCTapeBinding{{*tensor, root}, cuda_prefill_tape_->manifest().window(),
+            static_cast<int>(tapeLayers.size()), static_cast<int>(tapeLayer - tapeLayers.begin()), prefill->rows.captureIdentity()});
+    }
+    const auto &recorded = layer_frontiers_.at(layer.layer);
+    const GraphComposer composer(graph);
+    deepseek4::lowerPackedPostAttention(graph, decode ? deepseek4::AttentionIngressRows{*decode}
+                                                      : deepseek4::AttentionIngressRows{*prefill},
+        {composer.ref(recorded.wo_a_node), composer.ref(recorded.wo_b_node),
+            composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal), {}},
+        // The SAME family->boundary mapping the fingerprint resolver
+        // uses. Identical on this path: dense TP returned above; here hosted_fwd
+        // or resident_fwd holds; hosted_fwd implies the hosted family (forward
+        // gates subsume the config-only family predicate) and resident_fwd
+        // implies the resident family, whose plan-absence condition excludes the
+        // hosted family - exactly one holds, so the value equals the family
+        // predicate result the fingerprint consumes.
+        postAttentionBoundaryFamily(layer.device).value(), std::move(tape));
+#else
+    (void)graph;
+    (void)layer;
+#endif
+}
+ComputeGraph DeepSeekV4Graph::buildFFNGraph(const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx,
+    int seq_len, int batch_size, DeviceId device, void *device_state_publication_stream,
+    const std::int32_t *sequence_lengths_device, const std::int32_t *absolute_position_ids_device)
+{
+    const auto *capture = std::get_if<CaptureManifest>(&cpu_capture_);
+    const bool capturesLayer = capture && std::ranges::binary_search((*capture)->targetLayers(), layer_idx);
+    if (capturesLayer && (batch_size != 1 || device != core_.config().default_device))
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original single participant");
+    auto graph = moe_.buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device,
+        device_state_publication_stream, sequence_lengths_device, absolute_position_ids_device);
+    if (!capturesLayer) return graph;
+    const auto &input = core_.modelForwardInput();
+    const auto retention = input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.execution_role == ForwardExecutionRole::MainInference
+        ? deepseek4::DSparkCPUCaptureRows::CommittedSuffix : deepseek4::DSparkCPUCaptureRows::FixedRows;
+    const auto rows = core_.modelExtensionRows(seq_len, device);
+    std::optional<NativeIntInput> liveRows;
+    if (rows.liveRows)
+    {
+        const auto *native = std::get_if<NativeIntInput>(&rows.liveRows->value);
+        if (!native || retention != deepseek4::DSparkCPUCaptureRows::CommittedSuffix)
+            throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot infer an independent live row count");
+        liveRows = *native;
+    }
+    auto *tape = buffers.get(BufferId::DSPARK_CONTEXT_CAPTURE);
+    if (!buffers.current_hidden || !tape || core_.arena()->getTensor(BufferId::DSPARK_CONTEXT_CAPTURE) != tape)
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape lost its original FFN trunk or arena root");
+    (void)deepseek4::appendDSparkCPUTargetHCCapture(graph, layer_idx, **capture, device, seq_len, core_.config().deepseek_v4->hcMult(),
+        retention, {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)}, {*tape, BufferId::DSPARK_CONTEXT_CAPTURE},
+        liveRows);
+    return graph;
+}
+} // namespace llaminar2

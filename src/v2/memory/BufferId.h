@@ -106,7 +106,6 @@ namespace llaminar2
         STOCHASTIC_DRAFT_TOKEN_IDS,  ///< Compact MTP draft distribution token ids [3, 256]
         STOCHASTIC_DRAFT_PROBS,      ///< Compact MTP draft distribution probabilities [3, 256]
         STOCHASTIC_PROCESSED_LOGITS, ///< Full-vocab processed-logit staging rows [4, vocab]
-        STOCHASTIC_INVERSE_REJECTION_SAMPLES, ///< vLLM inverse-exp samples [3, vocab]
         STOCHASTIC_TARGET_SAMPLE_TOKENS, ///< Device-resident sampled main/verifier target tokens [1, 4]
         SAMPLING_REQUEST_SEEDS, ///< Request-admitted UINT64 seeds in INT32 [requests,2] byte storage; stable capture address.
         STOCHASTIC_DRAFT_SAMPLE_TOKENS, ///< Device-resident sampled MTP draft tokens [1, 3]
@@ -126,6 +125,7 @@ namespace llaminar2
         MTP_GENERATION_RESPONSE_TOKENS, ///< Persistent device-owned response ledger [request, max_seq_len]
         MTP_GENERATION_CONTROL,         ///< Persistent device-owned generation controller [request, control_words]
         MTP_GENERATION_DISPATCH_TICKETS, ///< Narrow immutable HIP scheduler snapshots [request, ticket_words]
+        MTP_PROMPT_SUFFIX_AUTOMATON,     ///< Device-resident H-14 prompt-suffix automaton flat image (header + states + edges + hash + history)
 
         // ── Prefix cache restore/harvest staging ───────────────────────────
         PREFIX_K_STAGING,
@@ -212,6 +212,8 @@ namespace llaminar2
         QFN_QSA_REPLAY, ///< Execution-owned immutable transaction base per request/layer.
         QFN_QSA_POOLED_KEYS, ///< Accepted complete indexer pools and overwriteable candidate suffix.
         QFN_QSA_PARTIAL_KEYS, ///< Accepted incomplete raw pool banks.
+        QFN_QSA_POOLED_KEYS_Q8, ///< ROCm Phase 2A per-pool symmetric INT8 screening sidecar (136 B/pool).
+        QFN_QSA_QUERY_Q8_META, ///< ROCm Phase 2A per-row quantized query and 16-subset Joint ReLU bounds (896 B/row).
 
         QFN_QSA_CANDIDATE_RAW_KEYS, ///< Retained MTP target keys by local sparse layer and flattened verifier row.
         QFN_QSA_CANDIDATE_COPY_BYTES, ///< Native UINT64 live candidate bytes by sparse layer/request (two INT32 words).
@@ -235,6 +237,110 @@ namespace llaminar2
         GDN_PREPARED_QK, ///< Scalar producer-normalized Q/K; transient activation, not recurrent state.
         MTP_LOCAL_HOT_TERMINAL_OBSERVATION, ///< Separate terminal-only packed controller and local report; never execution state.
         QFN_NGRAM_SHARD_PIPELINE_NATIVE, ///< Original fixed-range request/response subspans and storage-only receipt rows.
+        // DeepSeek-V4 hyper-connection, compressed sparse attention and routing roles.
+        DSV4_HC_MIXES, ///< Hyper-connection mix logits [rows, (2+hc)*hc] (or [rows, hc] for the head).
+        DSV4_HC_POST, ///< Hyper-connection write weights [rows, hc] of the pending block.
+        DSV4_HC_COMB, ///< Sinkhorn hc x hc combination [rows, hc*hc] of the pending block.
+        DSV4_QR, ///< Normalized low-rank query [rows, q_lora_rank].
+        DSV4_Q, ///< Per-head normalized rotated queries [rows, heads*head_dim].
+        DSV4_COMP_KV, ///< Compressor kv projection [rows, coff*head_dim].
+        DSV4_COMP_SCORE, ///< Compressor gate projection [rows, coff*head_dim].
+        DSV4_IDX_Q, ///< Indexer rotated queries [rows, index_heads*index_head_dim].
+        DSV4_IDX_W, ///< Indexer head weights [rows, index_heads].
+        DSV4_IDX_KV, ///< Indexer compressor kv projection [rows, 2*index_head_dim].
+        DSV4_IDX_SCORE, ///< Indexer compressor gate projection [rows, 2*index_head_dim].
+        DSV4_IDX_SCORES, ///< Bounded indexer score scratch [score_rows, csa_pool_rows] (<= 64 MiB).
+        DSV4_IDX_SELECTED, ///< Selected compressed block ids [rows, index_topk].
+        DSV4_ATTN, ///< De-rotated sparse attention output [rows, heads*head_dim].
+        DSV4_ATTN_PARTIAL, ///< One decode row of split softmax state in padded head tiles.
+        DSV4_OA, ///< Grouped low-rank output [rows, groups*rank].
+        DSV4_RAW_RING, ///< Persistent packed raw window rings [layer][sequence][window] of 584-byte records (INT32 words).
+        DSV4_COMP_RING_KV, ///< Persistent FP32 compressor kv state [layer][sequence][2*ratio] of compressed layers.
+        DSV4_COMP_RING_SCORE, ///< Persistent FP32 compressor score(+ape) state of compressed layers.
+        DSV4_COMP_POOL, ///< Persistent packed compressed kv pools [layer][sequence][ctx/ratio] (INT32 words).
+        DSV4_IDX_RING_KV, ///< Persistent FP32 indexer compressor kv state [layer][sequence][8] of ratio-4 layers.
+        DSV4_IDX_RING_SCORE, ///< Persistent FP32 indexer compressor score(+ape) state of ratio-4 layers.
+        DSV4_IDX_POOL, ///< Persistent packed MXFP4 indexer key pools [layer][sequence][ctx/4] (INT32 words).
+        DSV4_IMAGE_BANK, ///< Vision request rows [sentinels + image slots, d_model] uploaded at admission.
+        DSV4_IMAGE_ROW_MAP, ///< Vision bank row per absolute position [ctx] (INT32, -1 = token embedding).
+        DSV4_ROUTE_IDS, ///< Routed expert ids [rows, top_k] (INT32).
+        DSV4_ROUTE_WEIGHTS, ///< Routing weights [rows, top_k].
+        DSV4_ROUTER_LOGITS, ///< Router GEMM output [rows, experts].
+        DSPARK_VERIFY_PENDING_RAW, ///< Exact tentative rows in the original raw record format.
+        DSPARK_VERIFY_PENDING_ATTN_POOL, ///< Newly completed main pool records in original layer order.
+        DSPARK_VERIFY_PENDING_IDX_POOL, ///< Newly completed Lightning Indexer key records.
+        DSPARK_VERIFY_PENDING_ATTN_KV, ///< Original tentative compressor KV projection rows.
+        DSPARK_VERIFY_PENDING_ATTN_SCORE, ///< Original tentative compressor score rows, with APE after publication.
+        DSPARK_VERIFY_PENDING_IDX_KV, ///< Original tentative indexer compressor KV projection rows.
+        DSPARK_VERIFY_PENDING_IDX_SCORE, ///< Original tentative indexer compressor score rows, with APE after publication.
+        DSPARK_VERIFY_WORK_OFFSETS, ///< One CUDA row-prefix schedule, reused across ordered indexer/attention phases.
+        DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
+        DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
+        DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
+        DSPARK_CONTEXT_CAPTURE, ///< Surviving committed target HC rows.
+        DSPARK_CONTEXT_PROJECTED, ///< Main-projection output reused by all draft stages.
+        DSPARK_CONTEXT_LATENT, ///< Per-layer KV latent before packed-ring publication.
+        DSPARK_RING, ///< One participant's original packed committed draft ring.
+        DSPARK_TRUNK, ///< Fixed block's HC residual trunk.
+        DSPARK_POSITIONS, ///< Original fixed draft block coordinates.
+        DSPARK_HC_MIX, ///< Draft HC mixing logits.
+        DSPARK_HC_POST, ///< Per-row draft HC post weights.
+        DSPARK_HC_COMB, ///< Draft HC residual mixing matrix.
+        DSPARK_NORMALIZED, ///< One normalized model-width row per draft position.
+        DSPARK_QUERY_RANK, ///< Draft query low-rank projection.
+        DSPARK_QUERY, ///< One rotated query per draft row and head.
+        DSPARK_KV, ///< Temporary draft block keys and values.
+        DSPARK_ATTN, ///< Noncausal attention output before wo_a.
+        DSPARK_OUT_RANK, ///< Grouped draft output projection ranks.
+        DSPARK_OUT, ///< Draft output projection before HC publication.
+        DSPARK_CPU_DECODED_CONTEXT, ///< CPU live packed-ring decode scratch.
+        DSPARK_ROUTE_IDS, ///< Native CPU draft routing expert ordinals.
+        DSPARK_ROUTE_WEIGHTS, ///< Draft top-k route weights.
+        DSPARK_ROUTED, ///< Completed draft routed expert sum.
+        DSPARK_SHARED, ///< Completed draft shared expert output.
+        DSPARK_COMBINED, ///< Sum of both draft FFN producers.
+        DSPARK_SHARED_GATE, ///< Draft shared expert gate scratch.
+        DSPARK_SHARED_UP, ///< Draft shared expert up scratch.
+        DSPARK_BLOCK_IDS, ///< Original anchor/noise embedding rows.
+        DSPARK_EMBEDDING, ///< Draft block embeddings from the target table.
+        DSPARK_HEAD_RAW, ///< Pre-norm draft head rows consumed by confidence.
+        DSPARK_LOGITS, ///< Target LM and Markov draft logits.
+        DSPARK_MARKOV_W1, ///< Original one-row Markov predecessor lookup.
+        DSPARK_MARKOV_BIAS, ///< One prepared W2 bias row before publication.
+        DSPARK_CONF_INPUT, ///< One ordered native confidence operand.
+        DSPARK_TOPK_VALS, ///< CPU draft partial/support scratch values.
+        DSPARK_TOPK_IDS, ///< CPU draft partial support ordinals.
+        DSPARK_CONFIDENCE, ///< Native raw confidence for the proposed rows.
+        DSPARK_SUPPORT, ///< Exact proposed distribution token support.
+        DSPARK_PROPOSALS, ///< Realized draft tokens in Markov order.
+        DSPARK_PROBABILITY, ///< Actual compact q consumed by the verifier.
+        DSPARK_HEAD_MIX, ///< Fixed draft HC head coefficients, distinct from layer mixer scratch.
+        DSPARK_VERIFY_ACCEPTED_COUNTS, ///< Device-owned evaluated and accepted row counts.
+        DSPARK_VERIFY_DECISION_RECEIPT, ///< Transient native decision consumed after frontier publication.
+        DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
+        DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
+        DSPARK_CUDA_CONTROL, ///< CUDA DSpark selector words, native predicates and admitted depth bands.
+
+        // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
+        NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
+        NEMOCHONK_STREAMS,              ///< 3-stream constant wide residual [M, 3, H].
+        NEMOCHONK_SHORTCUT,             ///< Pre-mixer wide-res read + ffn_pre_exp_norm for Latent Shortcut MoE [M, H].
+        NEMOCHONK_MIXER_OUT,            ///< Mixer output partial [M, H] before PeerPush AllReduce.
+        NEMOCHONK_MTP_STREAMS,          ///< MTP blk.40 single-stream residual [M, H].
+        NEMOCHONK_GDP_CONV_STATE,       ///< Persistent GDP depthwise conv1d history [num_gdp, reqs, 3, local_channels].
+        NEMOCHONK_GDP_RECURRENCE_STATE, ///< Persistent compact GDP state [num_gdp, reqs, h_local, 128, 64] (half llama.cpp size).
+        NEMOCHONK_GDP_CONV_SNAPSHOT,    ///< MTP rollback snapshot for GDP conv state.
+        NEMOCHONK_GDP_STATE_SNAPSHOT,   ///< MTP rollback snapshot for GDP recurrent state.
+        NEMOCHONK_MQA_K_CACHE,          ///< Persistent MQA K cache [num_mqa + mtp, max_ctx, 256].
+        NEMOCHONK_MQA_V_CACHE,          ///< Persistent MQA V cache [num_mqa + mtp, max_ctx, 256].
+        NEMOCHONK_IDX_K_CACHE,          ///< Persistent DSA Lightning Indexer K cache [num_mqa + mtp, max_ctx, 128].
+        NEMOCHONK_IDX_Q,                ///< DSA indexer query scratch [M, 4, 128].
+        NEMOCHONK_IDX_W,                ///< DSA indexer head weights scratch [M, 4].
+        NEMOCHONK_IDX_SCORES,           ///< DSA indexer causal scores [M, max_ctx].
+        NEMOCHONK_IDX_TOPK,             ///< DSA selected top-k KV indices [M, 2048].
+        NEMOCHONK_MOE_LATENT,           ///< MoE latent projection [M, 768].
+        NEMOCHONK_MOE_FUSED_AR,         ///< Contiguous [shared_partial (H) | routed_partial (768)] single AllReduce bank.
+        NEMOCHONK_MEGAKERNEL_SCRATCH,   ///< Overlaid persistent cooperative megakernel scratch bank.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -357,8 +463,6 @@ namespace llaminar2
             return "STOCHASTIC_DRAFT_PROBS";
         case BufferId::STOCHASTIC_PROCESSED_LOGITS:
             return "STOCHASTIC_PROCESSED_LOGITS";
-        case BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES:
-            return "STOCHASTIC_INVERSE_REJECTION_SAMPLES";
         case BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS:
             return "STOCHASTIC_TARGET_SAMPLE_TOKENS";
         case BufferId::SAMPLING_REQUEST_SEEDS:
@@ -399,6 +503,8 @@ namespace llaminar2
             return "MTP_GENERATION_CONTROL";
         case BufferId::MTP_GENERATION_DISPATCH_TICKETS:
             return "MTP_GENERATION_DISPATCH_TICKETS";
+        case BufferId::MTP_PROMPT_SUFFIX_AUTOMATON:
+            return "MTP_PROMPT_SUFFIX_AUTOMATON";
         case BufferId::MTP_SHIFTED_PREFILL_TOKEN_IDS:
             return "MTP_SHIFTED_PREFILL_TOKEN_IDS";
         case BufferId::MTP_SHIFTED_PREFILL_POSITION_IDS:
@@ -546,6 +652,8 @@ namespace llaminar2
         case BufferId::QFN_QSA_REPLAY: return "QFN_QSA_REPLAY";
         case BufferId::QFN_QSA_POOLED_KEYS: return "QFN_QSA_POOLED_KEYS";
         case BufferId::QFN_QSA_PARTIAL_KEYS: return "QFN_QSA_PARTIAL_KEYS";
+        case BufferId::QFN_QSA_POOLED_KEYS_Q8: return "QFN_QSA_POOLED_KEYS_Q8";
+        case BufferId::QFN_QSA_QUERY_Q8_META: return "QFN_QSA_QUERY_Q8_META";
         case BufferId::QFN_PLE_TRANSACTION_LIVE: return "QFN_PLE_TRANSACTION_LIVE";
         case BufferId::QFN_PLE_RETAINED_TOKENS: return "QFN_PLE_RETAINED_TOKENS";
         case BufferId::QFN_PLE_RETAINED_NORMALIZED: return "QFN_PLE_RETAINED_NORMALIZED";
@@ -567,6 +675,107 @@ namespace llaminar2
         case BufferId::QFN_POOLED_SOURCE_FRAME:return "QFN_POOLED_SOURCE_FRAME";
         case BufferId::QFN_POOLED_SOURCE_NATIVE:return "QFN_POOLED_SOURCE_NATIVE";
         case BufferId::GDN_PREPARED_QK: return "GDN_PREPARED_QK";
+        case BufferId::DSV4_HC_MIXES: return "DSV4_HC_MIXES";
+        case BufferId::DSV4_HC_POST: return "DSV4_HC_POST";
+        case BufferId::DSV4_HC_COMB: return "DSV4_HC_COMB";
+        case BufferId::DSV4_QR: return "DSV4_QR";
+        case BufferId::DSV4_Q: return "DSV4_Q";
+        case BufferId::DSV4_COMP_KV: return "DSV4_COMP_KV";
+        case BufferId::DSV4_COMP_SCORE: return "DSV4_COMP_SCORE";
+        case BufferId::DSV4_IDX_Q: return "DSV4_IDX_Q";
+        case BufferId::DSV4_IDX_W: return "DSV4_IDX_W";
+        case BufferId::DSV4_IDX_KV: return "DSV4_IDX_KV";
+        case BufferId::DSV4_IDX_SCORE: return "DSV4_IDX_SCORE";
+        case BufferId::DSV4_IDX_SCORES: return "DSV4_IDX_SCORES";
+        case BufferId::DSV4_IDX_SELECTED: return "DSV4_IDX_SELECTED";
+        case BufferId::DSV4_ATTN: return "DSV4_ATTN";
+        case BufferId::DSV4_ATTN_PARTIAL: return "DSV4_ATTN_PARTIAL";
+        case BufferId::DSV4_OA: return "DSV4_OA";
+        case BufferId::DSV4_IMAGE_BANK: return "DSV4_IMAGE_BANK";
+        case BufferId::DSV4_IMAGE_ROW_MAP: return "DSV4_IMAGE_ROW_MAP";
+        case BufferId::DSV4_RAW_RING: return "DSV4_RAW_RING";
+        case BufferId::DSV4_COMP_RING_KV: return "DSV4_COMP_RING_KV";
+        case BufferId::DSV4_COMP_RING_SCORE: return "DSV4_COMP_RING_SCORE";
+        case BufferId::DSV4_COMP_POOL: return "DSV4_COMP_POOL";
+        case BufferId::DSV4_IDX_RING_KV: return "DSV4_IDX_RING_KV";
+        case BufferId::DSV4_IDX_RING_SCORE: return "DSV4_IDX_RING_SCORE";
+        case BufferId::DSV4_IDX_POOL: return "DSV4_IDX_POOL";
+        case BufferId::DSV4_ROUTE_IDS: return "DSV4_ROUTE_IDS";
+        case BufferId::DSV4_ROUTE_WEIGHTS: return "DSV4_ROUTE_WEIGHTS";
+        case BufferId::DSV4_ROUTER_LOGITS: return "DSV4_ROUTER_LOGITS";
+        case BufferId::DSPARK_VERIFY_PENDING_RAW: return "DSPARK_VERIFY_PENDING_RAW";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_POOL: return "DSPARK_VERIFY_PENDING_ATTN_POOL";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_POOL: return "DSPARK_VERIFY_PENDING_IDX_POOL";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_KV: return "DSPARK_VERIFY_PENDING_ATTN_KV";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_SCORE: return "DSPARK_VERIFY_PENDING_ATTN_SCORE";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_KV: return "DSPARK_VERIFY_PENDING_IDX_KV";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE: return "DSPARK_VERIFY_PENDING_IDX_SCORE";
+        case BufferId::DSPARK_VERIFY_WORK_OFFSETS: return "DSPARK_VERIFY_WORK_OFFSETS";
+        case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
+        case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
+        case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";
+        case BufferId::DSPARK_CONTEXT_CAPTURE: return "DSPARK_CONTEXT_CAPTURE";
+        case BufferId::DSPARK_CONTEXT_PROJECTED: return "DSPARK_CONTEXT_PROJECTED";
+        case BufferId::DSPARK_CONTEXT_LATENT: return "DSPARK_CONTEXT_LATENT";
+        case BufferId::DSPARK_RING: return "DSPARK_RING";
+        case BufferId::DSPARK_TRUNK: return "DSPARK_TRUNK";
+        case BufferId::DSPARK_POSITIONS: return "DSPARK_POSITIONS";
+        case BufferId::DSPARK_HC_MIX: return "DSPARK_HC_MIX";
+        case BufferId::DSPARK_HC_POST: return "DSPARK_HC_POST";
+        case BufferId::DSPARK_HC_COMB: return "DSPARK_HC_COMB";
+        case BufferId::DSPARK_NORMALIZED: return "DSPARK_NORMALIZED";
+        case BufferId::DSPARK_QUERY_RANK: return "DSPARK_QUERY_RANK";
+        case BufferId::DSPARK_QUERY: return "DSPARK_QUERY";
+        case BufferId::DSPARK_KV: return "DSPARK_KV";
+        case BufferId::DSPARK_ATTN: return "DSPARK_ATTN";
+        case BufferId::DSPARK_OUT_RANK: return "DSPARK_OUT_RANK";
+        case BufferId::DSPARK_OUT: return "DSPARK_OUT";
+        case BufferId::DSPARK_CPU_DECODED_CONTEXT: return "DSPARK_CPU_DECODED_CONTEXT";
+        case BufferId::DSPARK_ROUTE_IDS: return "DSPARK_ROUTE_IDS";
+        case BufferId::DSPARK_ROUTE_WEIGHTS: return "DSPARK_ROUTE_WEIGHTS";
+        case BufferId::DSPARK_ROUTED: return "DSPARK_ROUTED";
+        case BufferId::DSPARK_SHARED: return "DSPARK_SHARED";
+        case BufferId::DSPARK_COMBINED: return "DSPARK_COMBINED";
+        case BufferId::DSPARK_SHARED_GATE: return "DSPARK_SHARED_GATE";
+        case BufferId::DSPARK_SHARED_UP: return "DSPARK_SHARED_UP";
+        case BufferId::DSPARK_BLOCK_IDS: return "DSPARK_BLOCK_IDS";
+        case BufferId::DSPARK_EMBEDDING: return "DSPARK_EMBEDDING";
+        case BufferId::DSPARK_HEAD_RAW: return "DSPARK_HEAD_RAW";
+        case BufferId::DSPARK_LOGITS: return "DSPARK_LOGITS";
+        case BufferId::DSPARK_MARKOV_W1: return "DSPARK_MARKOV_W1";
+        case BufferId::DSPARK_MARKOV_BIAS: return "DSPARK_MARKOV_BIAS";
+        case BufferId::DSPARK_CONF_INPUT: return "DSPARK_CONF_INPUT";
+        case BufferId::DSPARK_TOPK_VALS: return "DSPARK_TOPK_VALS";
+        case BufferId::DSPARK_TOPK_IDS: return "DSPARK_TOPK_IDS";
+        case BufferId::DSPARK_CONFIDENCE: return "DSPARK_CONFIDENCE";
+        case BufferId::DSPARK_SUPPORT: return "DSPARK_SUPPORT";
+        case BufferId::DSPARK_PROPOSALS: return "DSPARK_PROPOSALS";
+        case BufferId::DSPARK_PROBABILITY: return "DSPARK_PROBABILITY";
+        case BufferId::DSPARK_HEAD_MIX: return "DSPARK_HEAD_MIX";
+        case BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS: return "DSPARK_VERIFY_ACCEPTED_COUNTS";
+        case BufferId::DSPARK_VERIFY_DECISION_RECEIPT: return "DSPARK_VERIFY_DECISION_RECEIPT";
+        case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
+        case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
+        case BufferId::DSPARK_CUDA_CONTROL: return "DSPARK_CUDA_CONTROL";
+        case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
+        case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
+        case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";
+        case BufferId::NEMOCHONK_MIXER_OUT: return "NEMOCHONK_MIXER_OUT";
+        case BufferId::NEMOCHONK_MTP_STREAMS: return "NEMOCHONK_MTP_STREAMS";
+        case BufferId::NEMOCHONK_GDP_CONV_STATE: return "NEMOCHONK_GDP_CONV_STATE";
+        case BufferId::NEMOCHONK_GDP_RECURRENCE_STATE: return "NEMOCHONK_GDP_RECURRENCE_STATE";
+        case BufferId::NEMOCHONK_GDP_CONV_SNAPSHOT: return "NEMOCHONK_GDP_CONV_SNAPSHOT";
+        case BufferId::NEMOCHONK_GDP_STATE_SNAPSHOT: return "NEMOCHONK_GDP_STATE_SNAPSHOT";
+        case BufferId::NEMOCHONK_MQA_K_CACHE: return "NEMOCHONK_MQA_K_CACHE";
+        case BufferId::NEMOCHONK_MQA_V_CACHE: return "NEMOCHONK_MQA_V_CACHE";
+        case BufferId::NEMOCHONK_IDX_K_CACHE: return "NEMOCHONK_IDX_K_CACHE";
+        case BufferId::NEMOCHONK_IDX_Q: return "NEMOCHONK_IDX_Q";
+        case BufferId::NEMOCHONK_IDX_W: return "NEMOCHONK_IDX_W";
+        case BufferId::NEMOCHONK_IDX_SCORES: return "NEMOCHONK_IDX_SCORES";
+        case BufferId::NEMOCHONK_IDX_TOPK: return "NEMOCHONK_IDX_TOPK";
+        case BufferId::NEMOCHONK_MOE_LATENT: return "NEMOCHONK_MOE_LATENT";
+        case BufferId::NEMOCHONK_MOE_FUSED_AR: return "NEMOCHONK_MOE_FUSED_AR";
+        case BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH: return "NEMOCHONK_MEGAKERNEL_SCRATCH";
         case BufferId::_COUNT:
             return "_COUNT";
         }

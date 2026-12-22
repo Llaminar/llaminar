@@ -18,6 +18,7 @@
  */
 
 #include "ExecutionPlanBuilder.h"
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "planning/RankHardwareOwnership.h"
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
@@ -29,6 +30,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include "models/ModelCapabilities.h"
 
 namespace llaminar2
 {
@@ -133,21 +135,72 @@ namespace llaminar2
             const std::vector<RankExecutionPlan> &plans,
             const std::vector<float> &weights, bool single_full_stage)
         {
-            if (!single_full_stage || plans.size() != 1 || config.batch_size != 1 ||
+            if (plans.empty() || config.batch_size != 1 ||
                 config.disable_gpu_tp || config.heterogeneous_mode)
                 return OrdinaryHeadDomain::Unmeasured;
             if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled &&
                 config.moe_routed_expert_plan->continuation_domain_spec.effectiveDensePolicy() !=
                     DenseParallelPolicy::TensorParallel)
                 return OrdinaryHeadDomain::Unmeasured;
-            const auto &plan = plans.front();
-            if (!plan.has_embedding || !plan.has_lm_head || plan.first_layer != 0 ||
-                plan.last_layer != model.n_layers - 1 || plan.usesPipelineParallel() ||
-                plan.usesLocalPP() || plan.usesGlobalTP() ||
-                plan.local_tp_backend != CollectiveBackendType::RCCL ||
-                plan.runtime.ordinary_terminal_projection.hasExplicitRows())
+
+            const RankExecutionPlan *terminal_plan = nullptr;
+            if (single_full_stage)
+            {
+                if (plans.size() != 1)
+                    return OrdinaryHeadDomain::Unmeasured;
+                const auto &plan = plans.front();
+                if (!plan.has_embedding || !plan.has_lm_head || plan.first_layer != 0 ||
+                    plan.last_layer != model.n_layers - 1 || plan.usesPipelineParallel() ||
+                    plan.usesLocalPP() || plan.usesGlobalTP())
+                    return OrdinaryHeadDomain::Unmeasured;
+                terminal_plan = &plan;
+            }
+            else
+            {
+                // Multi-rank cross-domain full-model pipeline: every rank owns
+                // one contiguous non-overlapping stage slice with no local-PP or
+                // global-TP, covering [0, n_layers - 1] cleanly so the terminal
+                // homogeneous local GPU TP domain can run VocabularySharded
+                // LM_HEAD + compact 8B shard-local argmax on ordinary decode.
+                if (plans.size() < 2)
+                    return OrdinaryHeadDomain::Unmeasured;
+                std::vector<const RankExecutionPlan *> stage_plans;
+                stage_plans.reserve(plans.size());
+                for (const auto &plan : plans)
+                {
+                    if (!plan.usesPipelineParallel() || plan.usesLocalPP() ||
+                        plan.usesGlobalTP() || plan.first_layer < 0 ||
+                        plan.last_layer < plan.first_layer ||
+                        plan.last_layer >= model.n_layers)
+                        return OrdinaryHeadDomain::Unmeasured;
+                    stage_plans.push_back(&plan);
+                }
+                std::sort(stage_plans.begin(), stage_plans.end(),
+                    [](const RankExecutionPlan *a, const RankExecutionPlan *b)
+                    { return a->first_layer < b->first_layer; });
+                if (stage_plans.front()->first_layer != 0 ||
+                    !stage_plans.front()->has_embedding ||
+                    stage_plans.front()->has_lm_head ||
+                    stage_plans.back()->last_layer != model.n_layers - 1 ||
+                    !stage_plans.back()->has_lm_head ||
+                    stage_plans.back()->has_embedding)
+                    return OrdinaryHeadDomain::Unmeasured;
+                for (std::size_t i = 0; i < stage_plans.size(); ++i)
+                {
+                    if (i > 0 && stage_plans[i - 1]->last_layer + 1 != stage_plans[i]->first_layer)
+                        return OrdinaryHeadDomain::Unmeasured;
+                    if (i > 0 && i + 1 < stage_plans.size() &&
+                        (stage_plans[i]->has_embedding || stage_plans[i]->has_lm_head))
+                        return OrdinaryHeadDomain::Unmeasured;
+                }
+                terminal_plan = stage_plans.back();
+            }
+
+            if ((terminal_plan->local_tp_backend != CollectiveBackendType::RCCL &&
+                 terminal_plan->local_tp_backend != CollectiveBackendType::NCCL) ||
+                terminal_plan->runtime.ordinary_terminal_projection.hasExplicitRows())
                 return OrdinaryHeadDomain::Unmeasured;
-            if (!weights.empty() && (weights.size() != 4 ||
+            if (!weights.empty() && (weights.size() != terminal_plan->local_tp_devices.size() ||
                 !std::isfinite(weights.front()) || weights.front() <= 0 ||
                 !std::all_of(weights.begin(), weights.end(),
                     [&](float weight) { return weight == weights.front(); })))
@@ -171,11 +224,70 @@ namespace llaminar2
          * The RTX 3090 and MI50 results are bounded to the native Q6_K head and
          * three-/sixteen-row dynamic verifier families on one rank. Both retain
          * the replicated sidecar and prove their native vocabulary publication.
-         * Ordinary QFN Q8_0 MI50 TP4 is bounded to an equal full-model local
-         * domain, one selected final row, and no retained MTP capacity.
-         * Other architectures, precision modes, distributed cliques and explicit choices retain
-         * their own policies. No model path or filename participates.
+         * Ordinary and single-request MTP QFN heads across all native quantised
+         * terminal-head codebooks (`Q8_0`, `Q6_K`, etc.) on homogeneous rank-local
+         * MI50 and RTX 3090 domains use `VocabularySharded` with native local
+         * vocabulary gather (ordinary non-MTP remains bounded to an equal full-model
+         * local domain, one selected final row, and no retained MTP capacity).
+         * Other architectures, unauthenticated/absent sources, distributed cliques
+         * and explicit choices retain their own policies. No model path or filename participates.
          */
+        /** @brief Return true when a domain owns >=2 distinct homogeneous local GPUs on one rank. */
+        bool isDistinctLocalGPUDomain(
+            const std::vector<GlobalDeviceAddress> &devices,
+            const std::vector<int> &ranks) noexcept
+        {
+            if (devices.size() < 2 || ranks.size() != devices.size())
+                return false;
+            for (std::size_t index = 0; index < devices.size(); ++index)
+            {
+                if ((devices[index].device_type != DeviceType::ROCm &&
+                     devices[index].device_type != DeviceType::CUDA) ||
+                    devices[index].device_type != devices.front().device_type ||
+                    ranks[index] != ranks.front())
+                    return false;
+                for (std::size_t prior = 0; prior < index; ++prior)
+                    if (devices[prior].device_type == devices[index].device_type &&
+                        devices[prior].device_ordinal == devices[index].device_ordinal)
+                        return false;
+            }
+            return true;
+        }
+
+        /**
+         * @brief Seal sidecar dense/KV placement intent using the terminal execution domain.
+         * @param requested Automatic intent or an explicit physical policy.
+         * @param devices Terminal/continuation participants, excluding expert-only tiers.
+         * @param ranks Aligned physical owners, including repeated remote ordinals.
+         * @param model Authenticated architecture and geometry.
+         * @return TensorParallel for homogeneous multi-GPU QFN domains, else ReplicatedPerParticipant.
+         * @throws std::invalid_argument if automatic intent has no domain to inspect.
+         *
+         * Qwen4Exp (QFN) predictor `blk.48` dense Q/K/V/Wo and shifted KV cache are
+         * already TP-sharded in the primary weight set; replicating them in
+         * `AdditionalModelWeights` duplicates ~97 MiB/GPU and doubles/quadruples
+         * predictor Q/Wo DRAM traffic. Homogeneous multi-GPU QFN domains therefore
+         * default to `TensorParallel`, while non-QFN architectures (Qwen3.5/3.6) and
+         * single-device/CPU domains retain `ReplicatedPerParticipant`.
+         */
+        MTPSidecarDensePolicy mtpSidecarDensePolicyForDomain(
+            MTPSidecarDensePolicy requested,
+            const std::vector<GlobalDeviceAddress> &devices,
+            const std::vector<int> &ranks,
+            const ModelConfig &model)
+        {
+            if (requested != MTPSidecarDensePolicy::Automatic)
+            {
+                (void)mtpSidecarDenseIsReplicated(requested); // Reject invalid enum values.
+                return requested;
+            }
+            if (devices.empty())
+                throw std::invalid_argument("MTP sidecar-dense defaults require a resolved execution domain");
+            if (model.name == "qwen4exp" && isDistinctLocalGPUDomain(devices, ranks))
+                return MTPSidecarDensePolicy::TensorParallel;
+            return MTPSidecarDensePolicy::ReplicatedPerParticipant;
+        }
+
         MTPTerminalHeadPolicy mtpHeadPolicyForDomain(
             MTPTerminalHeadPolicy requested,
             const std::vector<GlobalDeviceAddress> &devices,
@@ -202,27 +314,28 @@ namespace llaminar2
             const bool ordinary_qfn = model.name == "qwen4exp" && model.n_layers == 48 &&
                 model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
                 model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
-                model.terminal_head_source.present && !model.terminal_head_source.is_superblock &&
-                model.terminal_head_source.codebook_id == native_quantised_formats::Q8_0.codebook_id;
-            bool distinct_local_four = devices.size() == 4 && ranks.size() == 4;
-            for (std::size_t index = 0; distinct_local_four && index < devices.size(); ++index)
-                distinct_local_four = devices[index].device_type == DeviceType::ROCm &&
-                    ranks[index] == ranks.front() &&
-                    std::none_of(devices.begin(), devices.begin() + index,
-                        [&](const auto &prior) { return prior.device_type == devices[index].device_type &&
-                            prior.device_ordinal == devices[index].device_ordinal; });
-            if (ordinary_qfn && !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
-                ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow &&
-                distinct_local_four && profile == MTPDepthDefaultsProfile::ROCmMI50)
-                return MTPTerminalHeadPolicy::VocabularySharded;
+                model.terminal_head_source.present;
+            const bool ordinary_nemochonk = model.name == "nemochonk" && model.n_layers == 40 &&
+                model.hidden_size == 3072 && model.vocab_size == 262144 &&
+                model.terminal_head_source.present;
+            const bool distinct_local_gpu_domain = isDistinctLocalGPUDomain(devices, ranks);
             const bool measured_cards = profile == MTPDepthDefaultsProfile::CUDARTX3090 ||
                 profile == MTPDepthDefaultsProfile::ROCmMI50;
+            // Any homogeneous rank-local MI50 / RTX 3090 domain (>=2 distinct GPUs) benefits from
+            // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode
+            // across all authenticated native quantised terminal-head codebooks (Q8_0, Q6_K, etc.).
+            if ((ordinary_qfn || ordinary_nemochonk) && distinct_local_gpu_domain &&
+                measured_cards &&
+                ((!mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
+                  ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
+                 (mtp.enabled && mtp.max_request_batch == 1)))
+                return MTPTerminalHeadPolicy::VocabularySharded;
+            const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
+                mtp.sidecar_dense_policy, devices, ranks, model);
             if (measured_model && mtp.enabled && mtp.max_request_batch == 1 &&
                 mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && measured_verifier &&
-                mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant &&
-                devices.size() == 2 && ranks.size() == 2 && ranks[0] == ranks[1] &&
-                devices[0] != devices[1] &&
-                measured_cards)
+                resolved_sidecar_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant &&
+                distinct_local_gpu_domain && measured_cards)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             return std::all_of(devices.begin(), devices.end(), [](const auto &device)
                 { return device.device_type == DeviceType::CPU; })
@@ -321,9 +434,15 @@ namespace llaminar2
                         pp_stages.front().domain_name == terminal->name &&
                         pp_stages.front().first_layer == 0 &&
                         pp_stages.front().last_layer == model_config.n_layers - 1));
+            const auto sidecar_policy = mtpSidecarDensePolicyForDomain(
+                config.mtp.sidecar_dense_policy,
+                terminal ? terminal->devices : std::vector<GlobalDeviceAddress>{},
+                terminal ? terminal->device_ranks : std::vector<int>{},
+                model_config);
             for (auto &plan : plans)
             {
                 plan.runtime.mtp.depth_defaults_profile = profile;
+                plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
                 plan.runtime.mtp.terminal_head_policy = head_policy;
             }
         }
@@ -370,14 +489,87 @@ namespace llaminar2
                     terminal_ranks.push_back(plan.rank);
                 }
             }
+            std::vector<float> terminal_weights;
+            for (const auto &plan : plans)
+            {
+                if (plan.has_lm_head)
+                {
+                    terminal_weights = plan.local_tp_weights;
+                    break;
+                }
+            }
             const auto head_policy = mtpHeadPolicyForDomain(
                 config.mtp.terminal_head_policy, terminal_devices, terminal_ranks,
                 cluster_inventory, model_config, config.mtp,
                 ordinaryHeadDomain(config, model_config, plans,
-                    plans.empty() ? std::vector<float>{} : plans.front().local_tp_weights,
+                    terminal_weights,
                     config.pp_degree == 1));
             for (auto &plan : plans)
                 plan.runtime.mtp.terminal_head_policy = head_policy;
+            const auto sidecar_policy = mtpSidecarDensePolicyForDomain(
+                config.mtp.sidecar_dense_policy, terminal_devices, terminal_ranks, model_config);
+            for (auto &plan : plans)
+                plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
+        }
+
+        const auto caps = modelCapabilitiesOf(model_config.name);
+        // Every compute role, routed expert tiers included, must run on a
+        // backend the model declares. Checked here, before any weight loads.
+        const auto any_device = [&](const auto &predicate) {
+            const bool planned = std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                return predicate(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_stage_tp_info, [&](const auto &stage) {
+                        return std::ranges::any_of(stage.devices, predicate);
+                    }) || std::ranges::any_of(plan.my_domains, [&](const auto &domain) {
+                        return std::ranges::any_of(domain.devices, predicate);
+                    });
+            });
+            return planned || (config.moe_routed_expert_plan &&
+                std::ranges::any_of(config.moe_routed_expert_plan->domains, [&](const auto &domain) {
+                    return std::ranges::any_of(domain.participants, predicate);
+                }));
+        };
+        if (caps.compute != ModelBackendSupport{} && any_device([&](const GlobalDeviceAddress &device) {
+                return !caps.compute.admits(device.device_type);
+            }))
+            throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        // The vision tower runs on the dense continuation; expert-only tiers
+        // never execute it. Reject an unsupported continuation backend here,
+        // before the tower or any weight loads.
+        if (!config.mmproj_path.empty() &&
+            std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                const auto unsupported = [&](const GlobalDeviceAddress &device) {
+                    return !caps.prompt_images.admits(device.device_type);
+                };
+                return unsupported(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, unsupported) ||
+                    std::ranges::any_of(plan.local_pp_devices, unsupported);
+            }))
+            throw std::invalid_argument(std::string(caps.prompt_images_message));
+        // A CUDA participant must be servable by the objects in this binary;
+        // capability comes from the observed card the address names.
+        if (caps.cuda_build_requirement != ModelCUDABuildRequirement::None && any_device([&](const GlobalDeviceAddress &device) {
+                if (device.device_type != DeviceType::CUDA) return false;
+                return std::ranges::any_of(cluster_inventory.ranks, [&](const RankInventory &rank) {
+                    if (!device.isLocal() && rank.hostname != device.hostname) return false;
+                    return std::ranges::any_of(rank.gpus, [&](const DeviceInfo &gpu) {
+                        return gpu.type == DeviceType::CUDA && gpu.local_device_id == device.device_ordinal &&
+                            !caps.admitsCUDACapability(gpu.compute_capability_major, gpu.compute_capability_minor);
+                    });
+                });
+            }))
+            throw std::invalid_argument(std::string(caps.cuda_build_message));
+
+        if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
+        {
+            using deepseek4::FastArithmeticTopology;
+            const bool includes_cpu = any_device([](const GlobalDeviceAddress &device) {
+                return device.device_type == DeviceType::CPU;
+            });
+            deepseek4::requireFastArithmeticTopology(includes_cpu
+                ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
+            deepseek4::requireFastIndexerTopology(std::any_of(plans.begin(), plans.end(),
+                [](const auto &plan) { return plan.usesLocalTP(); }));
         }
 
         // Declared ngram source/cache roles may be outside compute domains,

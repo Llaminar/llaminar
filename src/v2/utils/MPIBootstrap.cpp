@@ -22,6 +22,7 @@
  */
 
 #include "MPIBootstrap.h"
+#include <iostream>
 #include "MPISessionOwner.h"
 #include "ScopedOpenMPPartitionAffinity.h"
 #include "Logger.h"
@@ -57,6 +58,7 @@ namespace llaminar2
         {
             constexpr const char *names[] = {
                 "LLAMINAR_LOG_LEVEL",
+                "LLAMINAR_PERF_STATS",
                 "LLAMINAR_PERF_STATS_JSON",
                 "LLAMINAR_PERF_STATS_CSV",
                 "LLAMINAR_PERF_STATS_FILTER",
@@ -68,6 +70,8 @@ namespace llaminar2
                 "LLAMINAR_GPU_STAGE_TIMING",
                 "LLAMINAR_GPU_STAGE_TIMING_DETAIL",
                 "LLAMINAR_PROFILING",
+                "LLAMINAR_QFN_CUDA_MAPPED_RETAINED_M1_HC_FFN_CANDIDATE",
+                "LLAMINAR_QFN_RETAINED_M1_HC_FFN_CANDIDATE",
             };
             for (const char *name : names)
             {

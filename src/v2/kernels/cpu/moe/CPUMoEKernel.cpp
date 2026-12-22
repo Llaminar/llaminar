@@ -24,9 +24,11 @@
 #include "../../cpu/primitives/SoftmaxPrimitives_New.h"
 #include "../../cpu/primitives/GPUAlignedExpertQ8Primitives.h"
 #include "../../cpu/primitives/SwiGLUPrimitives.h"
+#include "../../common/DeviceSwiGLUNumericalContract.h"
 #include "../../cpu/primitives/VectorPrimitives.h"
 #include "../gemm/CPUNativeQuantisedGemv.h"
 #include "../gemm/FloatingPointGemmKernel.h"
+#include "../../../utils/CPUFeatures.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
@@ -35,6 +37,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -764,6 +772,137 @@ namespace llaminar2
         return true;
     }
 
+    bool CPUMoEKernel::unpackExactQ8WireToQ81Rows(
+        const float *source,
+        int source_rows,
+        int d_model,
+        const int *source_row_indices,
+        int output_rows,
+        Q8_1Block *destination,
+        size_t destination_blocks)
+    {
+        if (!source || source_rows < 1 || d_model <= 0 ||
+            (d_model % Q8_1Block::BLOCK_SIZE) != 0 ||
+            output_rows < 1 || !destination)
+        {
+            return false;
+        }
+
+        const int blocks_per_row = d_model / Q8_1Block::BLOCK_SIZE;
+        if (static_cast<size_t>(output_rows) >
+            std::numeric_limits<size_t>::max() /
+                static_cast<size_t>(blocks_per_row))
+        {
+            return false;
+        }
+        const size_t required_blocks =
+            static_cast<size_t>(output_rows) *
+            static_cast<size_t>(blocks_per_row);
+        if (required_blocks > destination_blocks)
+            return false;
+        if (source_row_indices)
+        {
+            for (int output_row = 0; output_row < output_rows; ++output_row)
+            {
+                const int source_row = source_row_indices[output_row];
+                if (source_row < 0 || source_row >= source_rows)
+                    return false;
+            }
+        }
+
+        auto unpack_row = [&](int output_row)
+        {
+            const int source_row = source_row_indices
+                                       ? source_row_indices[output_row]
+                                       : output_row;
+            const auto *row_bytes = reinterpret_cast<const uint8_t *>(
+                source + static_cast<size_t>(source_row) *
+                             static_cast<size_t>(d_model));
+            const auto *src_qs = reinterpret_cast<const int8_t *>(row_bytes);
+            const auto *src_scales = reinterpret_cast<const float *>(
+                row_bytes + static_cast<size_t>(d_model));
+            Q8_1Block *row_q8 =
+                destination +
+                static_cast<size_t>(output_row) *
+                    static_cast<size_t>(blocks_per_row);
+
+#if defined(__AVX2__)
+            if (cpu_supports_avx2())
+            {
+                const __m256i sign_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+                const __m256i zero = _mm256_setzero_si256();
+                for (int b = 0; b < blocks_per_row; ++b)
+                {
+                    Q8_1Block &dst = row_q8[b];
+                    dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                    const __m256i qv = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(src_qs + static_cast<size_t>(b) * 32u));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst.qs), qv);
+                    // Map signed int8 [-128,127] -> unsigned [0,255] via XOR 0x80, sum 32 bytes via psadbw, subtract 32*128.
+                    const __m256i biased = _mm256_xor_si256(qv, sign_bias);
+                    const __m256i sad = _mm256_sad_epu8(biased, zero);
+                    const __m128i lo = _mm256_castsi256_si128(sad);
+                    const __m128i hi = _mm256_extracti128_si256(sad, 1);
+                    const __m128i sum2 = _mm_add_epi64(lo, hi);
+                    const int64_t total_u8 =
+                        _mm_cvtsi128_si64(sum2) +
+                        _mm_cvtsi128_si64(_mm_srli_si128(sum2, 8));
+                    dst.sum_qs = static_cast<int16_t>(total_u8 - 4096);
+                }
+                return;
+            }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+            for (int b = 0; b < blocks_per_row; ++b)
+            {
+                Q8_1Block &dst = row_q8[b];
+                dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                const int8_t *bq = src_qs + static_cast<size_t>(b) * 32u;
+                const int8x16_t v0 = vld1q_s8(bq);
+                const int8x16_t v1 = vld1q_s8(bq + 16);
+                vst1q_s8(dst.qs, v0);
+                vst1q_s8(dst.qs + 16, v1);
+                const int16x8_t p0 = vpaddlq_s8(v0);
+                const int16x8_t p1 = vpaddlq_s8(v1);
+                const int16x8_t p = vaddq_s16(p0, p1);
+                dst.sum_qs = static_cast<int16_t>(vaddvq_s16(p));
+            }
+            return;
+#endif
+            for (int b = 0; b < blocks_per_row; ++b)
+            {
+                Q8_1Block &dst = row_q8[b];
+                dst.d = canonicalPreparedHalfBits(src_scales[b]);
+                const int8_t *bq = src_qs + static_cast<size_t>(b) * 32u;
+                std::memcpy(dst.qs, bq, 32u);
+                int32_t s = 0;
+                for (int i = 0; i < 32; ++i)
+                    s += static_cast<int32_t>(bq[i]);
+                dst.sum_qs = static_cast<int16_t>(s);
+            }
+        };
+
+        constexpr size_t kMinimumValuesForTeam = 16384u;
+        const int useful_workers = std::min(output_rows, omp_get_max_threads());
+        const size_t total_values =
+            static_cast<size_t>(output_rows) * static_cast<size_t>(d_model);
+        if (useful_workers > 1 && total_values >= kMinimumValuesForTeam)
+        {
+            auto unpack_rows = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < output_rows; ++row)
+                    unpack_row(row);
+            };
+            OMP_WORKSHARE_REGION(unpack_rows);
+        }
+        else
+        {
+            for (int row = 0; row < output_rows; ++row)
+                unpack_row(row);
+        }
+        return true;
+    }
+
     const Q8_1Block *CPUMoEKernel::publishedRouterQ8Hidden(
         const float *source,
         int rows,
@@ -789,6 +928,53 @@ namespace llaminar2
         int d_model)
     {
         return publishRouterQ8Hidden(source, rows, d_model);
+    }
+
+    bool CPUMoEKernel::publishTransportedExactQ8RouterHidden(
+        const float *source,
+        int rows,
+        int d_model)
+    {
+        invalidateRouterQ8HiddenPublication();
+        if (!source || rows < 1 || d_model <= 0 ||
+            (d_model % Q8_1Block::BLOCK_SIZE) != 0)
+        {
+            return false;
+        }
+
+        const int blocks_per_row = d_model / Q8_1Block::BLOCK_SIZE;
+        const size_t required_blocks =
+            static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row);
+        if (!router_q8_hidden_ || required_blocks > router_q8_hidden_->size())
+            throw std::logic_error("CPU router publication requires a sufficient declared physical root");
+
+        if (!unpackExactQ8WireToQ81Rows(
+                source,
+                rows,
+                d_model,
+                /*source_row_indices=*/nullptr,
+                rows,
+                router_q8_hidden_->data(),
+                router_q8_hidden_->size()))
+        {
+            return false;
+        }
+
+        router_q8_hidden_source_ = source;
+        router_q8_hidden_rows_ = rows;
+        router_q8_hidden_d_model_ = d_model;
+        router_q8_hidden_valid_ = true;
+        if (PerfStatsCollector::isDomainEnabled("kernel"))
+            PerfStatsCollector::addCounter(
+                "kernel",
+                "cpu_moe_router_q8_hidden_publication_calls",
+                1.0,
+                "moe",
+                "cpu",
+                {{"rows", std::to_string(rows)},
+                 {"d_model", std::to_string(d_model)},
+                 {"wire", "exact_q8"}});
+        return true;
     }
 
     std::optional<CPUMoEKernel::RouterQ8ExpertMajorSchedule>
@@ -1178,6 +1364,51 @@ namespace llaminar2
                 float *probabilities =
                     result.router_logits.data() +
                     static_cast<size_t>(row) * num_experts;
+                if (!router_scoring_.isSoftmax())
+                {
+                    // DeepSeek-V4: s = sqrt(softplus(logit)); select by s + bias
+                    // (or the token's hash row); weights are the unbiased s,
+                    // normalized and scaled. Ties break to the lower expert id.
+                    for (int e = 0; e < num_experts; ++e)
+                    {
+                        const float x = probabilities[e];
+                        probabilities[e] = std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
+                    }
+                    thread_local std::vector<int> chosen;
+                    chosen.resize(static_cast<size_t>(top_k));
+                    const bool image_row = router_scoring_.image_bias && router_scoring_.token_ids &&
+                        router_scoring_.isImageToken(router_scoring_.token_ids[row]);
+                    if (router_scoring_.hash_table && !image_row)
+                    {
+                        const int token = router_scoring_.token_ids[row];
+                        for (int k = 0; k < top_k; ++k)
+                            chosen[k] = router_scoring_.hash_table[static_cast<size_t>(token) * top_k + k];
+                    }
+                    else
+                    {
+                        thread_local std::vector<int> order;
+                        order.resize(static_cast<size_t>(num_experts));
+                        std::iota(order.begin(), order.end(), 0);
+                        const float *bias = image_row ? router_scoring_.image_bias : router_scoring_.selection_bias;
+                        std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                            [probabilities, bias](int left, int right) {
+                                const float l = probabilities[left] + bias[left];
+                                const float r = probabilities[right] + bias[right];
+                                return l > r || (l == r && left < right);
+                            });
+                        std::copy(order.begin(), order.begin() + top_k, chosen.begin());
+                    }
+                    float sum = 0.0f;
+                    for (int k = 0; k < top_k; ++k) sum += probabilities[chosen[k]];
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const size_t route_index = static_cast<size_t>(row) * top_k + k;
+                        result.expert_indices[route_index] = chosen[k];
+                        result.expert_weights[route_index] =
+                            probabilities[chosen[k]] / sum * router_scoring_.route_scale;
+                    }
+                    continue;
+                }
                 primitives::softmax_row_fp32(probabilities, num_experts);
 
                 /*
@@ -1376,9 +1607,130 @@ namespace llaminar2
         OMP_WORKSHARE_REGION(do_work);
     }
 
+    namespace
+    {
+        inline void applySharedExpertGateAddRow(
+            float *shared_row,
+            const float *residual_row,
+            float *combined_row,
+            float gate,
+            int d_model,
+            ISALevel isa) noexcept
+        {
+            int j = 0;
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512)
+            {
+                const __m512 vgate = _mm512_set1_ps(gate);
+                for (; j + 16 <= d_model; j += 16)
+                {
+                    // Keep multiply and add separate to match the IEEE-754
+                    // two-rounding contract of IMoEKernel::sharedExpertGateAddFromTensors.
+                    const __m512 gated = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j));
+                    _mm512_storeu_ps(shared_row + j, gated);
+                    _mm512_storeu_ps(combined_row + j,
+                                     _mm512_add_ps(_mm512_loadu_ps(residual_row + j), gated));
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2)
+            {
+                const __m256 vgate = _mm256_set1_ps(gate);
+                for (; j + 8 <= d_model; j += 8)
+                {
+                    const __m256 gated = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j));
+                    _mm256_storeu_ps(shared_row + j, gated);
+                    _mm256_storeu_ps(combined_row + j,
+                                     _mm256_add_ps(_mm256_loadu_ps(residual_row + j), gated));
+                }
+            }
+#endif
+            (void)isa;
+            for (; j < d_model; ++j)
+            {
+                const float gated = gate * shared_row[j];
+                shared_row[j] = gated;
+                combined_row[j] = residual_row[j] + gated;
+            }
+        }
+    } // namespace
+
+    void CPUMoEKernel::sharedExpertGateAddFromTensors(
+        ITensor *input, ITensor *gate_inp, ITensor *shared_output,
+        ITensor *routed_residual, ITensor *combined_output,
+        int seq_len, int d_model)
+    {
+        const float *input_data = input->data();
+        const float *gate_data = gate_inp->data();
+        float *shared_data = shared_output->mutable_data();
+        const float *residual_data = routed_residual->data();
+        float *combined_data = combined_output->mutable_data();
+        const ISALevel isa = activeISALevel();
+
+        auto run_row = [=](int t) noexcept
+        {
+            const size_t row_offset = static_cast<size_t>(t) * static_cast<size_t>(d_model);
+            const float dot = primitives::vec_dot(gate_data, input_data + row_offset, d_model);
+            const float gate = 1.0f / (1.0f + std::exp(-dot));
+            applySharedExpertGateAddRow(
+                shared_data + row_offset,
+                residual_data + row_offset,
+                combined_data + row_offset,
+                gate,
+                d_model,
+                isa);
+        };
+
+        if (seq_len <= 2)
+        {
+            for (int t = 0; t < seq_len; ++t)
+                run_row(t);
+            return;
+        }
+
+        auto do_work = [=]()
+        {
+#pragma omp for schedule(static)
+            for (int t = 0; t < seq_len; ++t)
+                run_row(t);
+        };
+        OMP_WORKSHARE_REGION(do_work);
+    }
+
     void CPUMoEKernel::swiGLU(float *gate, const float *up, int count)
     {
+        if (swiglu_limit_ > 0.0f)
+        {
+            // `up` is read-only here; clamp both operands through the shared
+            // contract while producing the activation in place of `gate`.
+            for (int i = 0; i < count; ++i)
+                gate[i] = device_swiglu_contract::swigluValue(gate[i], up[i], swiglu_limit_);
+            return;
+        }
         primitives::compute_swiglu_gpu_aligned_expert(gate, up, gate, count);
+    }
+
+    bool CPUMoEKernel::clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit)
+    {
+        if (limit <= 0.0f)
+            return true;
+        auto *gate_tensor = dynamic_cast<FP32Tensor *>(gate);
+        auto *up_tensor = dynamic_cast<FP32Tensor *>(up);
+        if (!gate_tensor || !up_tensor || count < 0 ||
+            gate_tensor->numel() < static_cast<size_t>(count) || up_tensor->numel() < static_cast<size_t>(count))
+            return false;
+        float *g = gate_tensor->mutable_data();
+        float *u = up_tensor->mutable_data();
+        // Element-wise and order-free: exact min/max, so any partition is byte-identical.
+        auto clamp = [&]()
+        {
+#pragma omp for schedule(static)
+            for (int i = 0; i < count; ++i)
+                device_swiglu_contract::clampOperands(g[i], u[i], limit);
+        };
+        OMP_WORKSHARE_REGION(clamp);
+        return true;
     }
 
 } // namespace llaminar2

@@ -51,7 +51,7 @@ public:
     {
         using Storage = AlignedVector<T>;
         return Storage::requiredAllocationBytes(count, Storage::ALIGNMENT,
-            node_ < 0 ? Storage::StorageKind::Heap : Storage::StorageKind::AnonymousPageMapping);
+            node_ < 0 ? Storage::StorageKind::Heap : Storage::StorageKind::ExactNodePageMapping);
     }
     /**
      * @brief Explicit low-level allocation without an admission contract.
@@ -96,7 +96,7 @@ private:
             lease = std::make_shared<PhysicalMemoryAllocationLease>(authority->claimNewAllocation(allocator, owner, bytes));
         AlignedVector<T> storage;
         if (node_ < 0) storage.resize_uninitialized(count);
-        else storage = AlignedVector<T>::pageMappedUninitialized(count);
+        else storage = AlignedVector<T>::mappedUninitialized(count, AlignedVector<T>::StorageKind::ExactNodePageMapping);
         if (storage.allocationBytes() != bytes)
             throw std::logic_error("CPU root storage differs from preclaimed allocator geometry");
         if (authority) storage.retainAllocationLifetime(std::move(lease), bytes, authority, allocator, owner);

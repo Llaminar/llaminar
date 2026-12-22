@@ -36,7 +36,9 @@ namespace llaminar2
         LLAMA_3X,      ///< <|python_tag|>{"name":"...","parameters":{...}}
         FUNCTIONARY,   ///< Functionary v3.x format
         MISTRAL_NEMO,  ///< [TOOL_CALLS] format
+        MISTRAL_V15,   ///< Mistral V15: [TOOL_CALLS]<name>[ARGS]<json_obj> (NemoChonk)
         DEEPSEEK_R1,   ///< DeepSeek R1 format (with reasoning extraction)
+        DEEPSEEK_V4_DSML, ///< DeepSeek-V4: \n\n<｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>
         GENERIC,       ///< Generic fallback (wraps tool calls in JSON code blocks)
     };
 
@@ -59,8 +61,12 @@ namespace llaminar2
             return "Functionary";
         case ToolCallFormat::MISTRAL_NEMO:
             return "Mistral Nemo";
+        case ToolCallFormat::MISTRAL_V15:
+            return "Mistral V15";
         case ToolCallFormat::DEEPSEEK_R1:
             return "DeepSeek R1";
+        case ToolCallFormat::DEEPSEEK_V4_DSML:
+            return "DeepSeek V4 DSML";
         case ToolCallFormat::GENERIC:
             return "Generic";
         default:

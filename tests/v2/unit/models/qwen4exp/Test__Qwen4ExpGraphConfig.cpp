@@ -20,6 +20,7 @@
 #include "models/TerminalInputWeights.h"
 #include "tensors/Tensors.h"
 #include <gtest/gtest.h>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2::test
 {

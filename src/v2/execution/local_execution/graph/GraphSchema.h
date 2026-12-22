@@ -32,6 +32,7 @@
 #include "../../../utils/Sampler.h"
 #include "../../../utils/ToolCallTypes.h"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <variant>
@@ -381,32 +382,50 @@ namespace llaminar2
         Vocab,            ///< Vocabulary dimension (LM head) - uses vocab_start/vocab_count
         Bias1D,           ///< 1D bias that follows its weight's dimension type
         FusedQKVHeads,    ///< Fused QKV: independently shard [Q|K|V] sub-blocks.
-        ProportionalHeads ///< Proportional contiguous slice using head_start/head_count against totalHeads.
-                          ///< For weights whose output dim != n_heads (e.g. GDN ssm_alpha/beta with
-                          ///< n_v_heads != n_heads). Computes: start = total_size * head_start / totalHeads,
-                          ///< count = total_size * head_count / totalHeads.
+        ProportionalHeads, ///< Proportional contiguous slice using head_start/head_count against totalHeads.
+                           ///< For weights whose output dim != n_heads (e.g. GDN ssm_alpha/beta with
+                           ///< n_v_heads != n_heads). Computes: start = total_size * head_start / totalHeads,
+                           ///< count = total_size * head_count / totalHeads.
+        DeepSeekV4QueryRows,     ///< Original q_b rows from whole output-group-aligned query heads.
+        DeepSeekV4SinkElements,  ///< Original FP32 per-query-head sink vector elements.
+        DeepSeekV4GroupedRows,   ///< Original wo_a output rows, in complete groups.
+        DeepSeekV4OutputColumns, ///< Original wo_b input columns corresponding to local wo_a groups.
     };
 
     /**
      * @brief Pattern-based weight sharding rule
      *
      * Used to map GGUF tensor names to sharding modes.
-     * Patterns are matched using string contains (find != npos).
+     * Patterns match a substring by default. ExactLayerOperand matches the
+     * entire qualified operand after a canonical `blk.<decimal>.` prefix.
      */
     struct WeightShardingPattern
     {
-        std::string pattern;           ///< Substring pattern to match (e.g., "attn_q.weight")
+        enum class Match { Substring, ExactLayerOperand };
+        std::string pattern;           ///< Operand name or substring, as declared by match.
         WeightShardingMode mode;       ///< Sharding mode for matched weights
         WeightDimensionType dimension; ///< Which dimension to use for slicing
         std::string description;       ///< Human-readable explanation
+        Match match = Match::Substring; ///< Existing schemas keep substring matching.
 
         // Constructor for backward compatibility
         WeightShardingPattern(std::string p, WeightShardingMode m, std::string d)
             : pattern(std::move(p)), mode(m), dimension(WeightDimensionType::None), description(std::move(d)) {}
 
         // Full constructor with dimension type
-        WeightShardingPattern(std::string p, WeightShardingMode m, WeightDimensionType dim, std::string d)
-            : pattern(std::move(p)), mode(m), dimension(dim), description(std::move(d)) {}
+        WeightShardingPattern(std::string p, WeightShardingMode m, WeightDimensionType dim, std::string d,
+                              Match matching = Match::Substring)
+            : pattern(std::move(p)), mode(m), dimension(dim), description(std::move(d)), match(matching) {}
+
+        /** @param name Qualified source tensor name. @return Whether this declaration covers it. */
+        bool matches(std::string_view name) const
+        {
+            if (match == Match::Substring) return name.find(pattern) != std::string_view::npos;
+            if (!name.starts_with("blk.")) return false;
+            const auto separator = name.find('.', 4);
+            return separator != std::string_view::npos && separator > 4 &&
+                name.find_first_not_of("0123456789", 4) == separator && name.substr(separator + 1) == pattern;
+        }
     };
 
     /**
@@ -450,7 +469,7 @@ namespace llaminar2
             // Check patterns in order
             for (const auto &rule : patterns)
             {
-                if (name.find(rule.pattern) != std::string::npos)
+                if (rule.matches(name))
                 {
                     return rule.mode;
                 }
@@ -476,7 +495,7 @@ namespace llaminar2
             // Check patterns in order
             for (const auto &rule : patterns)
             {
-                if (name.find(rule.pattern) != std::string::npos)
+                if (rule.matches(name))
                 {
                     return rule.dimension;
                 }
@@ -506,7 +525,7 @@ namespace llaminar2
             // Check patterns in order
             for (const auto &rule : patterns)
             {
-                if (name.find(rule.pattern) != std::string::npos)
+                if (rule.matches(name))
                 {
                     return {rule.mode, rule.dimension};
                 }
@@ -537,10 +556,17 @@ namespace llaminar2
             if (name.find("token_embd") != std::string::npos)
                 return true;
             // SSM/GDN convolution kernels are not GEMM weights
-            if (name.find("ssm_conv1d") != std::string::npos)
+            if (name.find("ssm_conv1d") != std::string::npos ||
+                name.find("gdp_conv_") != std::string::npos)
                 return true;
-            // SSM/GDN per-head scalar parameters (e.g. ssm_a, ssm_dt) without .weight suffix
-            if (name.find(".ssm_a") != std::string::npos && name.find(".weight") == std::string::npos)
+            // SSM/GDN per-head scalar parameters (e.g. ssm_a, ssm_dt)
+            if (name.find(".ssm_a") != std::string::npos)
+                return true;
+            // NemoChonk Wide-Residual (3-stream HyperConnection) scalar/3x3 control weights
+            if (name == "hc_head_read.weight" ||
+                name.find(".hc_attn_") != std::string::npos ||
+                name.find(".hc_ffn_") != std::string::npos ||
+                name.find(".hc_moe_") != std::string::npos)
                 return true;
             // MoE 3D expert weight tensors (gate_exps, up_exps, down_exps)
             if (name.find("_exps.weight") != std::string::npos)

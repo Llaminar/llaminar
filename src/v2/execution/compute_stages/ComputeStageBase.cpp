@@ -19,6 +19,7 @@
 #include "../../kernels/KernelFactory.h"
 #include <chrono>
 #include <stdexcept>
+#include <iomanip>
 
 namespace llaminar2
 {
@@ -245,6 +246,30 @@ namespace llaminar2
             return "QWEN4EXP_PLE_GATE";
         case ComputeStageType::QWEN4EXP_PLE_CONV:
             return "QWEN4EXP_PLE_CONV";
+        case ComputeStageType::DEEPSEEK_V4_HC_READ:
+            return "DEEPSEEK_V4_HC_READ";
+        case ComputeStageType::DEEPSEEK_V4_HC_WRITE:
+            return "DEEPSEEK_V4_HC_WRITE";
+        case ComputeStageType::DEEPSEEK_V4_HC_EXPAND:
+            return "DEEPSEEK_V4_HC_EXPAND";
+        case ComputeStageType::DEEPSEEK_V4_HEAD_NORM_ROPE:
+            return "DEEPSEEK_V4_HEAD_NORM_ROPE";
+        case ComputeStageType::DEEPSEEK_V4_COMPRESSOR_STORE:
+            return "DEEPSEEK_V4_COMPRESSOR_STORE";
+        case ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL:
+            return "DEEPSEEK_V4_COMPRESSOR_POOL";
+        case ComputeStageType::DEEPSEEK_V4_RAW_STORE:
+            return "DEEPSEEK_V4_RAW_STORE";
+        case ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK:
+            return "DEEPSEEK_V4_INDEXER_TOPK";
+        case ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION:
+            return "DEEPSEEK_V4_SPARSE_ATTENTION";
+        case ComputeStageType::DEEPSEEK_V4_GROUPED_PROJECTION:
+            return "DEEPSEEK_V4_GROUPED_PROJECTION";
+        case ComputeStageType::DEEPSEEK_V4_ROUTE:
+            return "DEEPSEEK_V4_ROUTE";
+        case ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER:
+            return "DEEPSEEK_V4_SEQUENCE_FRONTIER";
         case ComputeStageType::QWEN4EXP_COMMIT_CONV_HISTORY:
             return "QWEN4EXP_COMMIT_CONV_HISTORY";
         case ComputeStageType::QWEN4EXP_COMMIT_TOKEN_HISTORY:
@@ -313,6 +338,16 @@ namespace llaminar2
             return "MTP_STOCHASTIC_OUTCOME";
         case ComputeStageType::MTP_SPEC_STATE_PUBLICATION:
             return "MTP_SPEC_STATE_PUBLICATION";
+        case ComputeStageType::SHARD_LOCAL_ARGMAX:
+            return "SHARD_LOCAL_ARGMAX";
+        case ComputeStageType::NEMOCHONK_GDP_MEGAKERNEL:
+            return "NEMOCHONK_GDP_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_MQA_DSA_MEGAKERNEL:
+            return "NEMOCHONK_MQA_DSA_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_FFN_MOE_MEGAKERNEL:
+            return "NEMOCHONK_FFN_MOE_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL:
+            return "NEMOCHONK_HEAD_MTP_MEGAKERNEL";
         default:
             return "UNKNOWN";
         }

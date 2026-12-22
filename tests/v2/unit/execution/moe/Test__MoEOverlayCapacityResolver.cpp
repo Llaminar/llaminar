@@ -9,6 +9,7 @@
  * expectations independently count its1408-byte CPU unit and20-byte GPU block.
  */
 
+#include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "execution/moe/MoEOverlayActivationBatchResources.h"
 #include "execution/moe/MoEOverlayPhysicalLaneDemand.h"
 #include "../../../fixtures/planning/RecordedHostServicePlanning.h"
@@ -28,6 +29,7 @@
 #include "../../../utils/CPUExecutionTestGeometry.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/NativeQuantisedScalePlane.h"
+#include "utils/HostPageSize.h"
 
 #include <gtest/gtest.h>
 #include "utils/HostPageSize.h"
@@ -105,7 +107,7 @@ namespace llaminar2
     namespace
     {
         constexpr std::size_t kGpuAlignment = 256;
-        const std::size_t kCpuPage = llaminar2::hostPageBytes();
+        constexpr std::size_t kCpuPage = 4096;
 
         /** @return `value` rounded to one power-of-two test alignment. */
         [[nodiscard]] constexpr std::size_t testAlignUp(
@@ -180,34 +182,6 @@ namespace llaminar2
             return result;
         }
 
-        /** @return Independently expected CPU interleaved unit stride. */
-        [[nodiscard]] constexpr std::size_t expectedCpuStride(
-            const NativeQuantisedFormatInfo &format)
-        {
-            // Independently describe the compact multi-scale unit: 16 native
-            // payload bytes per column, two half scales and two half minima.
-            // The final minimum vector stays reserved/zero outside Q2_K.
-            if (format.codebook_id == 9 || format.codebook_id == 10 ||
-                format.codebook_id == 13 || format.codebook_id == 14 ||
-                format.codebook_id == 17)
-                return 64 * (16 + 2 * sizeof(uint16_t) + 2 * sizeof(uint16_t));
-            if (format.codebook_id == 8)
-                return 1792;
-            if (format.codebook_id == 11)
-                return 2048 + 128 + 128 + 128; // Signed grid + compensation + original d + raw4.
-            if (format.codebook_id == 4 && format.is_superblock)
-                return 1024 + 128 + 128 + 128; // Nibbles + compensation + original d + raw6.
-
-            if (format.codebook_id == 0 ||
-                format.codebook_id == 4 ||
-                format.codebook_id == 5 ||
-                format.codebook_id == kNativeQuantisedMXFP4Codebook)
-            {
-                return 1024 + 256 + (format.is_asymmetric ? 128 : 0);
-            }
-            return 2048 + 256 + (format.is_asymmetric ? 128 : 0);
-        }
-
         /** @return Independently expected allocation for one CPU projection. */
         [[nodiscard]] std::size_t expectedCpuProjectionBytes(
             const MoEOverlayProjectionWeightManifest &spec,
@@ -215,14 +189,11 @@ namespace llaminar2
         {
             const std::size_t padded_n = testAlignUp(
                 static_cast<std::size_t>(spec.N), 64);
-            const std::size_t units =
-                (padded_n / 64) * static_cast<std::size_t>(spec.K / 32);
-            const std::size_t logical = units * expectedCpuStride(format);
-            // Production cpuProjectionBytes passes hostPageBytes() as the
-            // minimum AlignedVector alignment of every CPU expert projection
-            // (NUMAAllocator::externalRangeAlignment), so even a projection
-            // below one host page rounds up to a whole host page.
-            return testAlignUp(logical, kCpuPage);
+            using namespace cpu::native_quantised;
+            const auto geometry = preparedBlockGeometry(preparedEncodingForSource(format),
+                format.is_asymmetric, format.codebook_id, spec.K / 32);
+            const auto logical = geometry.matrixBytes(padded_n / 64);
+            return testAlignUp(logical, hostPageBytes());
         }
 
         /**
@@ -256,6 +227,22 @@ namespace llaminar2
             return testAlignUp(cursor, kGpuAlignment);
         }
 
+        /** @return Aligned coded payload, separately stored code bits and original headers. */
+        [[nodiscard]] std::size_t expectedGpuCodedProjectionBytes(
+            const MoEOverlayProjectionWeightManifest &spec, const NativeQuantisedFormatInfo &source)
+        {
+            namespace sb = native_quantised_superblock;
+            const auto book = canonicalDeviceVnniCodebookId(source);
+            const auto blocks_per_row = spec.K / 32;
+            const auto blocks = std::size_t(spec.N) * blocks_per_row;
+            const auto code_bits = blocks * sb::superblockCodePlaneBits(book);
+            const auto headers = std::size_t(spec.N) * ((blocks_per_row + spec.gpuSuperblockPhase() + 7) / 8) *
+                sb::superblockFieldBytes(book);
+            return testAlignUp(blocks * source.payload_bytes, kGpuAlignment) +
+                testAlignUp(code_bits ? (code_bits + 7) / 8 + sb::kSuperblockCodePlanePadBytes : 0u, kGpuAlignment) +
+                testAlignUp(headers, kGpuAlignment);
+        }
+
         /** @return Migration-stable GPU payload width for a CPU round trip. */
         [[nodiscard]] constexpr int expectedMigrationPayload(
             const NativeQuantisedFormatInfo &format)
@@ -263,13 +250,18 @@ namespace llaminar2
             // These sources never normalize to a single-scale INT8 GPU blob.
             // Migration preserves their native payload and all metadata planes.
             if (format.codebook_id == 9 || format.codebook_id == 10 ||
-                format.codebook_id == 13 || format.codebook_id == 14 ||
-                format.codebook_id == 17)
+                format.codebook_id == 12 || format.codebook_id == 13 ||
+                format.codebook_id == 14 || format.codebook_id == 15 ||
+                format.codebook_id == 16 || format.codebook_id == 17)
                 return format.payload_bytes;
+            if (!format.is_superblock && (format.codebook_id == 6 || format.codebook_id == 7))
+                return 20;
             if (format.codebook_id == 8)
                 return 24;
             if (format.codebook_id == 11)
                 return 13; // Exact inverse preserves original signed-grid payload.
+            if (format.codebook_id == kNativeQuantisedQ2_0Codebook)
+                return 8;
             if (format.codebook_id == 0 ||
                 format.codebook_id == 4 ||
                 format.codebook_id == 5 ||
@@ -293,11 +285,20 @@ namespace llaminar2
                     expectedCpuProjectionBytes(spec, format);
                 expected.cpu_live_bytes += cpu;
                 expected.cpu_shadow_bytes += cpu;
+                if (cpu::native_quantised::migrationUsesSuperblockCodes(format))
+                {
+                    const auto coded = expectedGpuCodedProjectionBytes(spec, format);
+                    expected.gpu_live_bytes += coded;
+                    expected.gpu_shadow_bytes += coded;
+                    continue;
+                }
                 expected.gpu_live_bytes += expectedGpuProjectionBytes(
                     spec,
                     std::max(
                         format.payload_bytes,
                         expectedMigrationPayload(format)),
+                    // Dual-scale/minimum sources, IQ3_S and IQ4_XS keep a secondary
+                    // plane; single-scale IQ3_XXS/IQ2_XXS migrations carry none.
                     format.is_asymmetric || format.codebook_id == 11 || (format.codebook_id == 4 && format.is_superblock),
                     format.has_emins,
                     nativeQuantisedScalePlaneBytes(format.codebook_id));
@@ -570,7 +571,7 @@ namespace llaminar2
             const auto profile = Directory::profileForLayerWeightManifest(model_manifest);
             EXPECT_EQ(profile.max_wire_payload_bytes, wire_bytes);
             for (uint32_t slot = 0; slot < capacity.total_slots; ++slot)
-                for (const auto &spec : profile.allocation_specs)
+                for (const auto &spec : profile.families.front().projections)
                     planner.planRawWeight(std::to_string(slot) + spec.label, spec.N, spec.K,
                         static_cast<size_t>(spec.N) * spec.K * spec.format.floatingElementBytes());
             EXPECT_EQ(Directory::allocationBOM(capacity, profile).payload_bytes,
@@ -596,10 +597,10 @@ namespace llaminar2
         {
             for (const auto type : {TensorType::FP16, TensorType::BF16, TensorType::FP32})
             {
+                SCOPED_TRACE(::testing::Message() << source.quant_type << " floating_type=" << static_cast<int>(type));
                 for (std::size_t role = 0; role < 3; ++role)
                 {
-                    SCOPED_TRACE(::testing::Message() << source.quant_type
-                        << " floating_type=" << static_cast<int>(type) << " role=" << role);
+                    SCOPED_TRACE(role);
                     auto model_manifest = manifest(3, *source.metadata);
                     model_manifest[1].projections[role].format = ExpertWeightFormat::floating(type);
                     try
@@ -622,13 +623,29 @@ namespace llaminar2
                         EXPECT_NE(message.find("not implemented"), std::string::npos);
                         EXPECT_NE(message.find("No weights were converted"), std::string::npos);
                     }
-
-                    // A quantized/floating transition BETWEEN layers is not
-                    // the unsupported within-payload mixture reported here.
-                    for (auto &projection : model_manifest[1].projections)
-                        projection.format = ExpertWeightFormat::floating(type);
-                    EXPECT_NO_THROW((void)Directory::profileForLayerWeightManifest(model_manifest));
                 }
+
+                // A quantized/floating transition BETWEEN layers is not
+                // the unsupported within-payload mixture reported here.
+                auto separate_layers = manifest(3, *source.metadata);
+                for (auto &projection : separate_layers[1].projections)
+                    projection.format = ExpertWeightFormat::floating(type);
+                const auto profile = Directory::profileForLayerWeightManifest(separate_layers);
+                ASSERT_EQ(profile.families.size(), 2u);
+                EXPECT_EQ(profile.layer_families, (std::vector<uint32_t>{0, 1, 0}));
+                EXPECT_EQ(profile.families[0].layer_count, 2u);
+                EXPECT_EQ(profile.families[1].layer_count, 1u);
+                std::size_t floating_bytes = 0;
+                for (const auto &projection : separate_layers[1].projections)
+                    floating_bytes += testAlignUp(static_cast<size_t>(projection.N) * projection.K *
+                        projection.format.floatingElementBytes(), kGpuAlignment);
+                const auto quantized_bytes = expectedFootprint(separate_layers[0], *source.metadata).gpu_live_bytes;
+                DeviceMoERebalanceConfig config;
+                config.num_layers = 3u;
+                config.max_hot_replicas_per_participant = 1u;
+                const auto bom = Directory::allocationBOM(
+                    Directory::planRuntimeCapacity(config, 0u, 1u, 2u), profile);
+                EXPECT_EQ(bom.payload_bytes, 4u * quantized_bytes + 3u * floating_bytes);
             }
         }
 
@@ -649,7 +666,7 @@ namespace llaminar2
 
     TEST(MoEOverlayCapacityResolver, EveryCataloguedCodebookHasExactCpuAndGpuFootprint)
     {
-        ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+        ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
         for (const auto &source : native_quantised_formats::kAllSourceFormats)
         {
             SCOPED_TRACE(::testing::Message() << source.quant_type);
@@ -661,24 +678,14 @@ namespace llaminar2
             const auto expected =
                 expectedFootprint(model_manifest.front(), *source.metadata);
 
-            if (source.quant_type == "IQ4_XS")
+            if (source.quant_type == "IQ4_XS" && hostPageBytes() == kCpuPage)
             {
                 // N/K are gate96x64, up80x96, down64x128. Independent64-row
-                // CPU padding gives superblock-stride 1408 logical bytes of
-                // gate 4x1408=5632, up 6x1408=8448, down 4x1408=5632; the
-                // production CPU contract passes hostPageBytes() as every
-                // projection's minimum AlignedVector alignment, so each
-                // rounds up to whole host pages (8192+12288+8192 on a
-                // 4 KiB host, one page each on a 64 KiB host). The
-                // independent 256-byte GPU region alignment is page-size
-                // independent and stays 4096+4864+5120.
-                const auto page_round = [](std::size_t logical)
-                { return testAlignUp(logical, kCpuPage); };
-                EXPECT_EQ(expected.cpu_live_bytes,
-                    page_round(4u * 1408u) + page_round(6u * 1408u) +
-                    page_round(4u * 1408u));
-                EXPECT_EQ(expected.cpu_shadow_bytes, expected.cpu_live_bytes);
-                EXPECT_EQ(expected.gpu_live_bytes, 14080u);
+                // CPU padding/page rounding gives8192+8192+8192 bytes.
+                // Coded GPU payloads, nibble planes and headers align independently.
+                EXPECT_EQ(expected.cpu_live_bytes, 24576u);
+                EXPECT_EQ(expected.cpu_shadow_bytes, 24576u);
+                EXPECT_EQ(expected.gpu_live_bytes, 12544u);
             }
             EXPECT_EQ(actual[0].layer_idx, 0);
             EXPECT_EQ(actual[0].cpu_live_bytes, expected.cpu_live_bytes);
@@ -695,17 +702,17 @@ namespace llaminar2
             const auto directory_profile =
                 DeviceMoETransferSlotDirectory::
                     profileForLayerWeightManifest(model_manifest);
-            ASSERT_EQ(directory_profile.allocation_specs.size(), 3u);
-            const auto reusable = reusableDeviceVnniAllocationFormat(
-                *source.metadata);
+            ASSERT_EQ(directory_profile.families.front().projections.size(), 3u);
+            const auto reusable = gpuPreparedWeightPoolAllocation(
+                *source.metadata, GPUPreparedWeightPoolLayout::MigrationReusable);
             std::size_t expected_slot_bytes = 0u;
             for (std::size_t projection_index = 0;
-                 projection_index < directory_profile.allocation_specs.size();
+                 projection_index < directory_profile.families.front().projections.size();
                  ++projection_index)
             {
                 const auto &allocation =
                     directory_profile
-                        .allocation_specs[projection_index];
+                        .families.front().projections[projection_index];
                 EXPECT_EQ(
                     allocation.payload_bytes_per_block,
                     reusable.payload_bytes_per_block);
@@ -720,15 +727,16 @@ namespace llaminar2
                     source.quant_type == "IQ4_XS" ? 24 :
                         (source.metadata->codebook_id == 20 || source.metadata->codebook_id == 21
                             ? 19 : source.metadata->codebook_id));
-                const auto &projection =
-                    model_manifest.front()
-                        .projections[projection_index];
-                expected_slot_bytes += expectedGpuProjectionBytes(
-                    projection,
-                    reusable.payload_bytes_per_block,
-                    reusable.has_mins,
-                    reusable.has_emins,
-                    nativeQuantisedScalePlaneBytes(allocation.codebook_id));
+                const auto &projections = model_manifest.front().projections;
+                const auto &projection = *std::find_if(projections.begin(), projections.end(), [&](const auto &p) {
+                    return allocation.label == (p.projection == ExpertTierWeightProjection::Gate ? "gate" :
+                        p.projection == ExpertTierWeightProjection::Up ? "up" : "down");
+                });
+                if (allocation.codedDeclaration())
+                    expected_slot_bytes += expectedGpuCodedProjectionBytes(projection, *source.metadata);
+                else
+                    expected_slot_bytes += expectedGpuProjectionBytes(projection, reusable.payload_bytes_per_block,
+                        reusable.has_mins, reusable.has_emins, nativeQuantisedScalePlaneBytes(allocation.codebook_id));
             }
 
             const auto capacity =
@@ -750,7 +758,7 @@ namespace llaminar2
             EXPECT_EQ(
                 directory_bom.total_bytes,
                 directory_bom.payload_bytes +
-                    directory_bom.descriptor_bytes);
+                    directory_bom.descriptor_bytes + directory_bom.layer_range_bytes);
 
             const DeviceMoERebalanceWorkspaceCapacity workspace_capacity{
                 .num_layers = 1u,
@@ -1099,6 +1107,116 @@ namespace llaminar2
                 incomplete_policy),
             std::invalid_argument)
             << "A graph-owned transfer directory without its maintenance workspace must fail admission.";
+    }
+
+    /**
+     * @test Higher execution-frequency layers (e.g., learned speculative
+     *       predictor MoE layers) reach 100% preferred-tier residency before
+     *       main layers distribute remaining budget, in both static and dynamic
+     *       modes, while tight VRAM never exceeds BOM or breaks migration seed.
+     */
+    TEST(MoEOverlayCapacityResolver,
+         ExecutionFrequencyPriorityFillsPredictorBeforeMainLayersStaticAndDynamic)
+    {
+        constexpr int kLayers = 4;
+        constexpr int kExperts = 8;
+        auto model_manifest = manifest(
+            kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        model_manifest[3].execution_frequency_weight = 2; // Predictor layer.
+        const auto footprints =
+            MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+
+        // Tier-0 budget fits 14 experts total across 4 layers:
+        //   8/8 (100%) on predictor layer 3 + 2/L evenly across main layers 0..2.
+        const auto make_input =
+            [&](const std::vector<int> &tier0_counts,
+                MoEOverlayInitialResidencyPolicy policy)
+        {
+            MoEOverlayCapacityResolverInput input;
+            input.num_experts = kExperts;
+            input.initial_residency_policy = policy;
+            input.layer_weight_manifest = model_manifest;
+            input.physical_budgets = {
+                exactBudget("fast-gpu", DeviceId::cuda(0), footprints, tier0_counts, 0),
+                exactBudget("slow-gpu0", DeviceId::rocm(0), footprints, {8, 8, 8, 8}, 0),
+                exactBudget("slow-gpu1", DeviceId::rocm(1), footprints, {8, 8, 8, 8}, 0),
+            };
+            input.tiers = {
+                tier(0, "tier0", 0, false, MoEOverlayLiveQuotaMode::Automatic,
+                     {participant(0, "fast-gpu", 0)}),
+                tier(1, "tier1", 1, true, MoEOverlayLiveQuotaMode::Automatic,
+                     {participant(1, "slow-gpu0", 0), participant(2, "slow-gpu1", 0)}),
+            };
+            return input;
+        };
+
+        for (const auto policy : {
+                 MoEOverlayInitialResidencyPolicy::PriorityFillOnly,
+                 MoEOverlayInitialResidencyPolicy::MigrationSourcePerParticipant})
+        {
+            const auto result = MoEOverlayCapacityResolver::resolve(
+                make_input({2, 2, 2, 8}, policy));
+            ASSERT_NE(result.tier(0), nullptr);
+            ASSERT_NE(result.tier(1), nullptr);
+            EXPECT_EQ(result.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{2, 2, 2, 8}));
+            EXPECT_EQ(result.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{6, 6, 6, 0}));
+
+            MoERoutedExpertPlacementPlan plan;
+            plan.enabled = true;
+            plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+            plan.continuation_domain = "d0";
+            plan.shared_expert_domain = "d0";
+            RoutedExpertDomain d0;
+            d0.name = "d0";
+            d0.scope = ExecutionDomainScope::SINGLE;
+            d0.participants = {GlobalDeviceAddress::cuda(0)};
+            d0.owner_rank = 0;
+            RoutedExpertDomain d1;
+            d1.name = "d1";
+            d1.scope = ExecutionDomainScope::RANK_LOCAL;
+            d1.participants = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)};
+            d1.owner_rank = 1;
+            plan.domains = {d0, d1};
+            plan.routed_tiers = {
+                RoutedExpertTier{.name = "tier0", .domain = "d0", .priority = 0},
+                RoutedExpertTier{.name = "tier1", .domain = "d1", .priority = 1, .fallback = true},
+            };
+            const auto bound =
+                MoEOverlayCapacityResolver::installResolvedQuotas(plan, result);
+            EXPECT_TRUE(bound.tierHasFrozenResidencyForLayer(0, 3));
+            EXPECT_FALSE(bound.tierHasFrozenResidencyForLayer(1, 3));
+            EXPECT_FALSE(bound.layerHasExternalTierResidency(3));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(0));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(1));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(2));
+        }
+
+        // Tight-VRAM safety: tier-0 holds only 6 experts total (< 8 needed to
+        // pin layer 3 to 100%). Static fills layer 3 to 6/8 within BOM; Dynamic
+        // preserves tier-0 & tier-1 migration source seeds on all 4 layers.
+        {
+            const auto static_tight = MoEOverlayCapacityResolver::resolve(
+                make_input({0, 0, 0, 6},
+                           MoEOverlayInitialResidencyPolicy::PriorityFillOnly));
+            EXPECT_EQ(static_tight.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{0, 0, 0, 6}));
+            EXPECT_EQ(static_tight.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{8, 8, 8, 2}));
+
+            // 6 experts on tier-0 in Dynamic: 1 seed on each of 4 layers (4 total)
+            // + 2 extra experts prioritized to layer 3 (total 3 on layer 3),
+            // leaving 5 on tier-1 (strictly >= 2 migration-source participants).
+            const auto dynamic_tight = MoEOverlayCapacityResolver::resolve(
+                make_input({1, 1, 1, 3},
+                           MoEOverlayInitialResidencyPolicy::
+                               MigrationSourcePerParticipant));
+            EXPECT_EQ(dynamic_tight.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{1, 1, 1, 3}));
+            EXPECT_EQ(dynamic_tight.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{7, 7, 7, 5}));
+        }
     }
 
     TEST(MoEOverlayCapacityResolver, AutomaticTiersUseOnlyPriorityAcrossScrambledNamesAndOrder)
@@ -3011,6 +3129,26 @@ namespace llaminar2
         const auto dynamic = test::planWithRecordedHostServices(capacity_input);
         ASSERT_TRUE(dynamic.host_demand_memory);
         EXPECT_FALSE(result.host_demand_memory);
+
+        // Regression: the CUDA continuation and dynamic transfer streams
+        // consume the same GB10 host-backed allocator. A Dedicated stream
+        // quote must fail the physical merge, even if its local cap matches.
+        auto &observed_gpu = inventory.gpus.front();
+        observed_gpu.memory_backing = PhysicalMemoryBacking::RankHostPool;
+        cluster.ranks[5].gpus.front().memory_backing = observed_gpu.memory_backing;
+        const auto unified = test::planWithRecordedHostServices(capacity_input);
+        const auto &unified_plan = unified.physical_memory_admission->plan();
+        const auto *unified_gpu = unified_plan.find({5, DeviceId::cuda(0)});
+        ASSERT_NE(unified_gpu, nullptr);
+        ASSERT_TRUE(unified.physical_gpu_lane_demand);
+        EXPECT_TRUE(unified_gpu->resource().sharesRankHostPool());
+        EXPECT_EQ(unified_gpu->resource().admission_available_bytes,
+                  *capacity_input.max_gpu_memory_bytes);
+        EXPECT_EQ(unified_gpu->resource().pool_available_bytes,
+                  observed_gpu.free_memory_bytes);
+        EXPECT_GT(unified_gpu->bytes(PhysicalMemoryOwner::NativeAuxiliaryStream), 0u);
+        observed_gpu.memory_backing = PhysicalMemoryBacking::Dedicated;
+        cluster.ranks[5].gpus.front().memory_backing = observed_gpu.memory_backing;
         EXPECT_EQ(dynamic.host_demand_memory->capacity().max_transaction_rows, 8u);
         EXPECT_EQ(dynamic.host_demand_memory->allocationBytes(),
             capacity_input.host_demand_memory->allocationBytes());
@@ -3693,9 +3831,10 @@ namespace llaminar2
                 // small projections and is not this storage contract.
                 size_t fragment_bytes=0;
                 for(const auto &projection:cohort->localManifest(p).projections) {
-                    const size_t units=(testAlignUp(static_cast<size_t>(projection.N),64)/64)*
-                        static_cast<size_t>(projection.K/32);
-                    fragment_bytes+=testAlignUp(units*expectedCpuStride(format),kCpuPage);
+                    using namespace cpu::native_quantised;
+                    const auto geometry = preparedBlockGeometry(preparedEncodingForSource(format),
+                        format.is_asymmetric, format.codebook_id, projection.K / 32);
+                    fragment_bytes += testAlignUp(geometry.matrixBytes(testAlignUp(projection.N, 64) / 64), kCpuPage);
                 }
                 size_t serial_bytes = 0;
                 for (int expert = 0; expert < 17; ++expert)

@@ -12,7 +12,9 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/local_execution/graph/StageVerifier.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cpu/CPURingKVCache.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseAttentionArithmetic.h"
@@ -240,16 +242,37 @@ TEST(QwenSparseAttentionStage, EveryCPUCodecAndLayoutUsesNativeRingAuthority)
                 Int(selected,BufferId::QFN_QSA_SELECTED),Int(count,BufferId::QFN_QSA_SELECTED_COUNT),Float(output,BufferId::ATTN_OUTPUT),
                 {},{},{},Int(observations,BufferId::QFN_QSA_OBSERVATIONS)}});
         EXPECT_TRUE(stage.execute(&context));
+        std::array<std::array<float,256>,2> expectedHadamardValues{};
+        const bool q81Hadamard = view.values.codec==TensorType::Q8_1 &&
+            view.values.q81_hadamard_basis!=kv_hadamard::KVHadamardBasis::None;
+        if(q81Hadamard) {
+            for(int kvHead=0;kvHead<2;++kvHead) {
+                for(int coordinate=0;coordinate<256;++coordinate) {
+                    double mean=0;
+                    for(int token=1;token<tokens;++token)
+                        mean+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+                    expectedHadamardValues[kvHead][coordinate]=static_cast<float>(mean);
+                }
+                kv_hadamard::applyInverseHadamardHost(
+                    expectedHadamardValues[kvHead].data(),
+                    expectedHadamardValues[kvHead].data(),
+                    256,view.values.q81_hadamard_basis,0);
+            }
+        }
         for(int head=0;head<24;++head) for(int coordinate=0;coordinate<256;++coordinate) {
             const int kvHead=head/12;
             double expected=0;
-            for(int token=1;token<tokens;++token) {
-                if(view.values.codec==TensorType::TQ4 || view.values.codec==TensorType::TQ8) {
-                    for(int d=0;d<256;++d) {
-                        const unsigned code=unsigned(token*19+kvHead*23+d*11)%(view.values.codec==TensorType::TQ4 ? 16u : 256u);
-                        expected+=double(view.values.rotations[kvHead][d*256+coordinate])*view.values.centroids[code]*0.5/(tokens-1);
-                    }
-                } else expected+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+            if(q81Hadamard) {
+                expected=static_cast<double>(expectedHadamardValues[kvHead][coordinate]);
+            } else {
+                for(int token=1;token<tokens;++token) {
+                    if(view.values.codec==TensorType::TQ4 || view.values.codec==TensorType::TQ8) {
+                        for(int d=0;d<256;++d) {
+                            const unsigned code=unsigned(token*19+kvHead*23+d*11)%(view.values.codec==TensorType::TQ4 ? 16u : 256u);
+                            expected+=double(view.values.rotations[kvHead][d*256+coordinate])*view.values.centroids[code]*0.5/(tokens-1);
+                        }
+                    } else expected+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+                }
             }
             EXPECT_NEAR(output.data()[head*256+coordinate],expected,2e-6);
         }
@@ -715,7 +738,8 @@ TEST(QwenSparseAttentionStage, AttentionArithmeticNamesDefaultsAndBackendAdmissi
         EXPECT_THROW(validateQwenSparseAttentionArithmetic(static_cast<SparseArithmetic>(255),backend),std::invalid_argument);
     }
     EXPECT_NO_THROW(validateQwenSparseAttentionArithmetic(SparseArithmetic::TileFP16WithFP32Totals,DeviceType::ROCm));
-    for(const auto backend:{DeviceType::CPU,DeviceType::CUDA,DeviceType::Vulkan,DeviceType::Metal,static_cast<DeviceType>(255)})
+    EXPECT_NO_THROW(validateQwenSparseAttentionArithmetic(SparseArithmetic::TileFP16WithFP32Totals,DeviceType::CUDA));
+    for(const auto backend:{DeviceType::CPU,DeviceType::Vulkan,DeviceType::Metal,static_cast<DeviceType>(255)})
         EXPECT_THROW(validateQwenSparseAttentionArithmetic(SparseArithmetic::TileFP16WithFP32Totals,backend),std::invalid_argument);
     for(const auto backend:{DeviceType::Vulkan,DeviceType::Metal,static_cast<DeviceType>(255)})
         EXPECT_THROW(validateQwenSparseAttentionArithmetic(SparseArithmetic::FixedFP32,backend),std::invalid_argument);
@@ -779,7 +803,8 @@ TEST(QwenSparseAttentionStage, AttentionArithmeticSelectedCaptureSealsStaticIden
     }
     auto cuda=f.params(cache,DeviceId::cuda(0));
     std::get<Stage::SelectedAttention>(cuda.operation).arithmetic=SparseArithmetic::TileFP16WithFP32Totals;
-    EXPECT_THROW((Stage(cuda)),std::invalid_argument); // Rejection precedes any backend factory or device access.
+    EXPECT_NE(sparseArithmeticSignature(cuda),0u);
+    EXPECT_NE(sparseArithmeticSignature(cuda),baseline);
 }
 
 #ifdef HAVE_ROCM
@@ -838,9 +863,10 @@ TEST(QwenSparseAttentionStage, Phase33NamesAndUnsupportedBackends)
     for(const auto text:{"","auto","Prefill8Decode33","prefill8_decode33 "})EXPECT_THROW(parseQwenSparseAttentionPhaseSchedule(text),std::invalid_argument);
     EXPECT_THROW(qwenSparseAttentionPartialCount(static_cast<A>(255)),std::invalid_argument);
     EXPECT_THROW(qwenSparseAttentionPhaseScheduleName(static_cast<S>(255)),std::invalid_argument);
-    for(auto backend:{DeviceType::CPU,DeviceType::CUDA,DeviceType::Vulkan,DeviceType::Metal,static_cast<DeviceType>(255)})
+    for(auto backend:{DeviceType::CPU,DeviceType::Vulkan,DeviceType::Metal,static_cast<DeviceType>(255)})
         EXPECT_THROW(validateQwenSparseAttentionArithmetic(A::TileFP16WithFP32Totals33,backend),std::invalid_argument);
     EXPECT_NO_THROW(validateQwenSparseAttentionArithmetic(A::TileFP16WithFP32Totals33,DeviceType::ROCm));
+    EXPECT_NO_THROW(validateQwenSparseAttentionArithmetic(A::TileFP16WithFP32Totals33,DeviceType::CUDA));
     QwenSparseAttention empty;empty.arithmetic=A::TileFP16WithFP32Totals33;
     EXPECT_THROW(cpuQwenSparseAttention(empty),std::invalid_argument); // No native binding is touched on CPU.
 }
@@ -905,7 +931,7 @@ TEST(QwenSparseAttentionStage, InstalledDefaultSetupResolvesBackendAndExplicitCh
                 const QwenSparseAttentionSetupGeometry geometry{
                     backend, storage, storage, requests, 256, 64};
                 const bool eligible =
-                    backend == DeviceType::ROCm && storage == TensorType::FP16 && requests == 1;
+                    (backend == DeviceType::ROCm || backend == DeviceType::CUDA) && storage == TensorType::FP16 && requests == 1;
                 const auto actual = resolveQwenSparseAttentionSetup({}, geometry);
                 EXPECT_EQ(actual.arithmetic, eligible ? A::TileFP16WithFP32Totals : A::FixedFP32);
                 EXPECT_EQ(actual.schedule, eligible ? S::Prefill8Decode33 : S::Uniform);
@@ -940,13 +966,17 @@ TEST(QwenSparseAttentionStage, InstalledDefaultSetupResolvesBackendAndExplicitCh
                      std::invalid_argument);
     EXPECT_THROW(resolveQwenSparseAttentionSetup({std::nullopt, static_cast<S>(255)}, native),
                  std::invalid_argument);
-    for (const auto backend : {DeviceType::CPU, DeviceType::CUDA})
     {
         auto other = native;
-        other.backend = backend;
+        other.backend = DeviceType::CPU;
         EXPECT_THROW(
             resolveQwenSparseAttentionSetup({A::TileFP16WithFP32Totals, std::nullopt}, other),
             std::invalid_argument);
+        auto cuda_native = native;
+        cuda_native.backend = DeviceType::CUDA;
+        EXPECT_EQ(
+            resolveQwenSparseAttentionSetup({A::TileFP16WithFP32Totals, std::nullopt}, cuda_native).schedule,
+            S::Prefill8Decode33);
     }
     for (const int bad : {0, -1})
     {
@@ -981,8 +1011,9 @@ TEST(QwenSparseAttentionStage, AdmittedDefaultProjectionRejectsMissingDuplicateA
     EXPECT_THROW(sealQwenSparseAttentionParticipants(
                      {{DeviceId::rocm(3), half, 0, 0}, {DeviceId::rocm(3), half, 0, 0}}),
                  std::invalid_argument);
-    EXPECT_THROW(sealQwenSparseAttentionParticipants({{DeviceId::cuda(0), half, 0, 0}}),
+    EXPECT_THROW(sealQwenSparseAttentionParticipants({{DeviceId::cpu(), half, 0, 0}}),
                  std::invalid_argument);
+    EXPECT_NO_THROW(sealQwenSparseAttentionParticipants({{DeviceId::cuda(0), half, 0, 0}}));
     EXPECT_THROW(sealQwenSparseAttentionParticipants(
                      {{DeviceId::rocm(0), {A::FixedFP32, S::Prefill8Decode33}, 0, 0}}),
                  std::invalid_argument);
@@ -1144,7 +1175,7 @@ TEST(QwenSparseAttentionStage, AttentionEvidenceCompletedCaptureKeepsPhaseAndSig
             // These are the complete supported immutable programs. The 33-part
             // program belongs only to explicit Decode and needs its admitted R
             // plus a real 33-part scratch extent, even in this metadata fixture.
-            if (!device.is_rocm() && arithmetic != SparseArithmetic::FixedFP32) continue;
+            if (!device.is_rocm() && !device.is_cuda() && arithmetic != SparseArithmetic::FixedFP32) continue;
             if (arithmetic == SparseArithmetic::TileFP16WithFP32Totals33 && phase != ForwardExecutionPhase::Decode) continue;
             SCOPED_TRACE(device.toString() + " " + std::string(qwen4exp::qwenSparseAttentionArithmeticName(arithmetic)));
             PerfStatsCollector::reset();
@@ -1248,5 +1279,81 @@ TEST(QwenSparseAttentionStage, AttentionEvidenceCPUExecutionRequiresSuccessfulNa
         EXPECT_TRUE(PerfStatsCollector::snapshot({"gpu_graph_inventory"}).empty());
         EXPECT_TRUE(std::all_of(fixture.output.data(), fixture.output.data() + 3 * 6144,
             [](float value) { return value == 1.0f; }));
+    }
+}
+
+/** @test Stage propagates CPU Q16_1 kvRotation into capture identity and rejects invalid codecs/devices. */
+TEST(QwenSparseAttentionStage, Q16RotationCaptureIdentityAndHardRejection)
+{
+    llaminar::v2::ThreadCountGuard threads(1);
+    CPUDeviceContext context(DeviceId::cpu(), 1);
+    MPIContext mpi(0, 1, MPI_COMM_WORLD);
+    CPURingKVCacheQ16_1 q16Cache(mpi, 1, 1, 8, 2, 256);
+    CPURingKVCacheFP32 fp32Cache(mpi, 1, 1, 8, 2, 256);
+    SparseArithmeticCaptureFixture fixture;
+    const ActivationRotation rot(256, 256, 42);
+    const ActivationRotation badDim(256, 128, 42);
+
+    // 1. Capture identity distinguishes rotated vs unrotated Q16_1 stages.
+    auto pUnrot = fixture.params(q16Cache);
+    auto pRot = fixture.params(q16Cache);
+    std::get<Stage::SelectedAttention>(pRot.operation).kvRotation = &rot;
+    Stage sUnrot(pUnrot), sRot(pRot);
+    EXPECT_NE(sUnrot.graphCaptureVariantSignature(), sRot.graphCaptureVariantSignature());
+
+    // 2. Non-Q16_1 cache, wrong block_dim, and GPU participants MUST fail hard at construction.
+    auto pBadCodec = fixture.params(fp32Cache);
+    std::get<Stage::SelectedAttention>(pBadCodec.operation).kvRotation = &rot;
+    EXPECT_THROW(Stage{pBadCodec}, std::invalid_argument);
+
+    auto pBadDim = fixture.params(q16Cache);
+    std::get<Stage::SelectedAttention>(pBadDim.operation).kvRotation = &badDim;
+    EXPECT_THROW(Stage{pBadDim}, std::invalid_argument);
+
+#ifdef HAVE_ROCM
+    SparseArithmeticMetadataCache metaCache(mpi);
+    auto pGpu = fixture.params(metaCache, DeviceId::rocm(0));
+    std::get<Stage::SelectedAttention>(pGpu.operation).kvRotation = &rot;
+    EXPECT_THROW(Stage{pGpu}, std::invalid_argument);
+#endif
+
+    // 3. Real stage execution on rotated Q16_1 matches unrotated basis witness.
+    FP32Tensor keys({2, 512}), values({2, 512});
+    std::fill_n(keys.mutable_data(), keys.numel(), 0.0f);
+    std::fill_n(values.mutable_data(), values.numel(), 0.0f);
+    for (int kv = 0; kv < 2; ++kv)
+    {
+        keys.mutable_data()[kv * 256 + 19] = 16.0f;
+        keys.mutable_data()[512 + kv * 256 + 19] = -16.0f;
+        values.mutable_data()[kv * 256 + 67] = 4.0f;
+        values.mutable_data()[512 + kv * 256 + 67] = -4.0f;
+    }
+    rot.rotate_rows_inplace(keys.mutable_data(), 2, 512);
+    rot.rotate_rows_inplace(values.mutable_data(), 2, 512);
+    const auto view = q16Cache.acquireSparseAttentionNativeView(0, 0, nullptr, {}, nullptr);
+    const auto q16BlockSize = static_cast<Q16BlockSize>(view.keys.q16_block_size);
+    Q16_1Tensor kQ16({2, 512}, q16BlockSize), vQ16({2, 512}, q16BlockSize);
+    ASSERT_TRUE(kQ16.copyFrom_fp32(keys.data()));
+    ASSERT_TRUE(vQ16.copyFrom_fp32(values.data()));
+    ASSERT_TRUE(q16Cache.importLogicalBlock({0, 0, 0, 2, nullptr}, kQ16.raw_data(), vQ16.raw_data()));
+
+    std::fill_n(fixture.query.mutable_data(), fixture.query.numel(), 0.0f);
+    for (int h = 0; h < 24; ++h)
+        fixture.query.mutable_data()[h * 256 + 19] = 16.0f;
+    auto *replay = static_cast<int *>(fixture.replay.raw_mutable_data());
+    replay[0] = 1; replay[1] = 1; replay[2] = 0;
+    auto *selected = static_cast<int *>(fixture.selected.raw_mutable_data());
+    auto *counts = static_cast<int *>(fixture.counts.raw_mutable_data());
+    selected[0] = 0; selected[1] = 1; counts[0] = 2;
+
+    std::fill_n(fixture.output.mutable_data(), fixture.output.numel(), -99.0f);
+    ASSERT_TRUE(sRot.execute(&context));
+    for (int h = 0; h < 24; ++h)
+    {
+        for (int d = 0; d < 256; ++d)
+        {
+            const float expected = (d == 67) ? 4.0f : 0.0f;
+            EXPECT_NEAR(fixture.output.data()[h * 256 + d], expected, 1.0e-3f) << "head=" << h << " d=" << d;
+        }
     }
 }

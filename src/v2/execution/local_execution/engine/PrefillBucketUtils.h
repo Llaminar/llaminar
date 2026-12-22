@@ -13,6 +13,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llaminar2
@@ -90,12 +91,39 @@ namespace llaminar2
 
         PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding; ///< Sealed physical-width law.
         std::vector<int> bucket_sizes;        ///< Candidate graph bucket lengths.
-        int fixed_chunk_real_tokens = 0;      ///< Real-token interval per chunk; 0 uses the largest bucket.
+        int fixed_chunk_real_tokens = 0;      ///< Real-token interval per chunk; 0 uses the largest bucket (locks physical width).
+        int adaptive_max_chunk_real_tokens = 0; ///< Optional balanced-PP real-token ceiling; 0 uses max bucket, tail keeps smallest retained bucket.
         int min_rebalance_interval_tokens = 0; ///< Real tokens before rebalance may run; 0 disables optional flag.
         int max_rebalance_interval_tokens = 0; ///< Real tokens before rebalance is required; 0 disables force flag.
         int real_token_start = 0;             ///< First real token offset covered by this schedule.
         int real_token_count = 0;             ///< Number of real tokens covered by this schedule.
+        /**
+         * Absolute [begin, end) position ranges no chunk boundary may split
+         * (image blocks attend bidirectionally inside one forward). Sorted,
+         * disjoint; a span longer than the chunk target fails planning.
+         */
+        std::vector<std::pair<int, int>> atomic_spans;
     };
+
+    /**
+     * @brief Derive an economical balanced-PP real-token chunk ceiling for medium multi-chunk prompts.
+     *
+     * When a prompt spans multiple concurrent balanced pipeline stages (at least 2 stages with
+     * `min_layers / max_layers >= 0.75`, e.g. `C24/R24`, excluding asymmetric `C16/R32` and
+     * strongly skewed `C42/R6`), greedy `max_bucket` chunking puts a full `512`-token chunk in
+     * chunk 0 followed by a short remainder (e.g. `512 + 83`), creating a large first-chunk fill
+     * bubble. Keeping the exact same chunk count `K = ceil(real_token_count / max_bucket)` (zero
+     * extra weight-BW passes) and balancing chunks at an exact retained bucket ceiling (e.g.
+     * `384 + 223`) cuts pipeline bubble on balanced PP topologies with zero new captures and zero
+     * regression on `PP=1`, asymmetric/unbalanced PP, or long (`64K`) prompts.
+     *
+     * @return Positive real-token ceiling strictly below `max_bucket`, or `0` to keep greedy chunking.
+     */
+    int resolveBalancedPPPrefillChunkRealTokens(
+        const std::vector<int> &stage_layer_counts,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
 
     /**
      * @brief Result of applying PrefillChunkSchedulerPolicy.
@@ -357,6 +385,24 @@ namespace llaminar2
      * @brief Plan a real-token range using an explicit chunk scheduling policy.
      */
     PrefillChunkSchedule planPrefillChunkSchedule(
+        const PrefillChunkSchedulerPolicy &policy);
+
+    /**
+     * @brief Check a planned schedule against the device-resident chunk cursor.
+     * @param schedule Successful plan of @p policy.
+     * @param policy The policy that produced it (its real range is the admitted request rows).
+     * @return Empty when every chunk's live rows equal what the captured GPU
+     *         chunk materializer derives on device, min(bucket, remaining
+     *         request rows); otherwise a diagnostic naming the first chunk.
+     * @details The GPU materializer advances from the device cache cursor and
+     * knows only the bucket width and the request total. A chunk the host
+     * planner shortened (so that an atomic image span does not straddle its
+     * end) is therefore not representable: the device would consume rows past
+     * the planned end and split the span. Such a request is rejected before any
+     * admission or cursor advance, never executed as a split text prefill.
+     */
+    std::optional<std::string> devicePrefillCursorScheduleMismatch(
+        const PrefillChunkSchedule &schedule,
         const PrefillChunkSchedulerPolicy &policy);
 
     /**

@@ -98,8 +98,44 @@ RUN if [ "$INSTALL_CUDA" = "true" ]; then \
 
 # The shared ROCm installer builds matching shipping-target BLAS and the repaired HIP
 # runtime from the pinned release sources, exactly like the shipping builder.
+# Wire the pinned ROCm Core SDK (/opt/rocm/core-X.Y -> /opt/rocm-sdk) as the sole
+# system ROCm installation across /opt/rocm, /usr/local/bin, /etc/profile.d, and
+# /etc/environment so interactive, non-login, sudo, and SSH shells all resolve it.
 RUN if [ "$INSTALL_ROCM" = "true" ]; then \
-        MODE=full /tmp/install-scripts/install-rocm.sh; \
+        MODE=full /tmp/install-scripts/install-rocm.sh && \
+        ROCM_SDK_REAL=$(readlink -f /opt/rocm-sdk) && \
+        ROCM_SDK_REL=$(basename "$ROCM_SDK_REAL") && \
+        for sub in .info amdgcn bin include lib libexec llvm share; do \
+            if [ -e "${ROCM_SDK_REAL}/${sub}" ]; then \
+                ln -sfn "${ROCM_SDK_REL}/${sub}" "/opt/rocm/${sub}"; \
+            fi; \
+        done && \
+        for tool in /opt/rocm-sdk/bin/*; do \
+            if [ -x "$tool" ] && [ ! -d "$tool" ]; then \
+                ln -sfn "$tool" "/usr/local/bin/$(basename "$tool")"; \
+            fi; \
+        done && \
+        printf '%s\n' \
+            'export ROCM_PATH=/opt/rocm-sdk' \
+            'export ROCM_HOME=/opt/rocm-sdk' \
+            'export HIP_PATH=/opt/rocm-sdk' \
+            'case ":${PATH}:" in *:/opt/rocm-sdk/bin:*) ;; *) export PATH="/opt/rocm-sdk/bin:/opt/rocm-sdk/lib/llvm/bin:${PATH}" ;; esac' \
+            'case ":${LD_LIBRARY_PATH:-}:" in *:/opt/rocm-sdk/lib:*) ;; *) export LD_LIBRARY_PATH="/opt/rocm-sdk/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ;; esac' \
+            > /etc/profile.d/llaminar-rocm-sdk.sh && \
+        chmod 644 /etc/profile.d/llaminar-rocm-sdk.sh && \
+        { \
+            grep -v -E '^(ROCM_PATH|ROCM_HOME|HIP_PATH|LD_LIBRARY_PATH|PATH)=' /etc/environment 2>/dev/null || true; \
+            echo 'PATH="/home/vscode/.local/bin:/usr/local/cuda/bin:/opt/rocm-sdk/bin:/opt/rocm-sdk/lib/llvm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'; \
+            echo 'ROCM_PATH="/opt/rocm-sdk"'; \
+            echo 'ROCM_HOME="/opt/rocm-sdk"'; \
+            echo 'HIP_PATH="/opt/rocm-sdk"'; \
+            echo 'LD_LIBRARY_PATH="/usr/local/cuda/lib64:/opt/rocm-sdk/lib"'; \
+        } > /etc/environment.tmp && mv /etc/environment.tmp /etc/environment && \
+        command -v rocprofv3 >/dev/null && \
+        rocprofv3 --version && \
+        command -v hipcc >/dev/null && \
+        hipcc --version && \
+        command -v amd-smi >/dev/null; \
     else \
         echo "Skipping ROCm installation"; \
     fi
@@ -141,6 +177,19 @@ RUN git clone https://github.com/Microsoft/vcpkg.git ~/vcpkg && \
     ~/vcpkg/bootstrap-vcpkg.sh && \
     echo 'export PATH="$HOME/vcpkg:$PATH"' >> ~/.bashrc
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Keep Codex's executable outside the state volume mounted at ~/.codex.
+# CODEX_HOME applies only to the installer, so sessions use the mounted state.
+RUN <<'INSTALL'
+#!/bin/bash
+set -euo pipefail
+curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_HOME="$HOME/.local/share/codex-cli" CODEX_NON_INTERACTIVE=1 sh
+curl -fsSL https://claude.ai/install.sh | bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+codex --version
+claude --version
+agy --version
+INSTALL
 
 RUN echo 'alias ll="ls -la"' >> ~/.bashrc && \
     echo 'alias la="ls -la"' >> ~/.bashrc && \

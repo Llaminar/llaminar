@@ -23,6 +23,7 @@
 #include <cmath>
 #include <random>
 #include <memory>
+#include "utils/Logger.h"
 
 using namespace llaminar2;
 

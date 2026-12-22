@@ -393,18 +393,22 @@ namespace
                     break; // Constructor rejects non-production declarations.
                 }
             }
-            PerfStatsCollector::ScopedTimer publication_wait(
-                "moe_overlay_endpoint",
-                "captured_ticket_publication_wait",
-                publication_phase,
-                params_.ticket_storage->sourceDevice().toString(),
-                {{"consumer", "expert_dispatch"},
-                 {"layer",
-                  params_.placement.has_value()
-                      ? std::to_string(params_.placement->layer)
-                      : std::string("invalid")},
-                 {"ordering", "mapped_system_release_acquire"},
-                 {"stream_synchronize", "false"}});
+            std::optional<PerfStatsCollector::ScopedTimer> publication_wait;
+            if (PerfStatsCollector::isDomainEnabled("moe_overlay_endpoint"))
+            {
+                publication_wait.emplace(
+                    "moe_overlay_endpoint",
+                    "captured_ticket_publication_wait",
+                    publication_phase,
+                    params_.ticket_storage->sourceDevice().toString(),
+                    PerfStatsCollector::Tags{{"consumer", "expert_dispatch"},
+                     {"layer",
+                      params_.placement.has_value()
+                          ? std::to_string(params_.placement->layer)
+                          : std::string("invalid")},
+                     {"ordering", "mapped_system_release_acquire"},
+                     {"stream_synchronize", "false"}});
+            }
             std::string publication_error;
             if (!params_.ticket_storage->awaitCapturedPublication(
                     &publication_error))
@@ -557,34 +561,47 @@ namespace
                 std::make_shared<MoEOverlayResidencyAuthority::TicketLease>(
                     std::move(*acquired));
             const auto &snapshot = **residency_lease;
-            if (!snapshot.valid() || !snapshot.placement_plan)
+            if (&snapshot == cached_validated_snapshot_ &&
+                snapshot.epoch == cached_validated_epoch_ &&
+                cached_validated_placement_ != nullptr)
             {
-                LOG_ERROR("[MoEExpertDispatchStage] Acquired invalid residency snapshot");
-                return false;
+                effective_placement = cached_validated_placement_;
             }
-            if (!sameTierTopology(
-                    params_.routed_tiers,
-                    snapshot.placement_plan->routed_tiers))
+            else
             {
-                LOG_ERROR("[MoEExpertDispatchStage] Published residency changed graph-frozen routed-tier topology");
-                return false;
-            }
-            if (!params_.continuation_domain.empty() &&
-                snapshot.placement_plan->continuation_domain !=
-                    params_.continuation_domain)
-            {
-                LOG_ERROR("[MoEExpertDispatchStage] Published residency changed the graph-frozen continuation domain");
-                return false;
-            }
+                if (!snapshot.valid() || !snapshot.placement_plan)
+                {
+                    LOG_ERROR("[MoEExpertDispatchStage] Acquired invalid residency snapshot");
+                    return false;
+                }
+                if (!sameTierTopology(
+                        params_.routed_tiers,
+                        snapshot.placement_plan->routed_tiers))
+                {
+                    LOG_ERROR("[MoEExpertDispatchStage] Published residency changed graph-frozen routed-tier topology");
+                    return false;
+                }
+                if (!params_.continuation_domain.empty() &&
+                    snapshot.placement_plan->continuation_domain !=
+                        params_.continuation_domain)
+                {
+                    LOG_ERROR("[MoEExpertDispatchStage] Published residency changed the graph-frozen continuation domain");
+                    return false;
+                }
 
-            effective_placement = findLayerPlacement(
-                *snapshot.placement_plan,
-                params_.placement->layer);
-            if (!effective_placement)
-            {
-                LOG_ERROR("[MoEExpertDispatchStage] Published residency has no placement for layer "
-                          << params_.placement->layer);
-                return false;
+                effective_placement = findLayerPlacement(
+                    *snapshot.placement_plan,
+                    params_.placement->layer);
+                if (!effective_placement)
+                {
+                    LOG_ERROR("[MoEExpertDispatchStage] Published residency has no placement for layer "
+                              << params_.placement->layer);
+                    return false;
+                }
+                cached_validated_snapshot_ = &snapshot;
+                cached_validated_epoch_ = snapshot.epoch;
+                cached_validated_placement_ = effective_placement;
+                cached_validated_cohorts_.assign(snapshot.placement_plan->routed_tiers.size(), nullptr);
             }
             effective_tiers = &snapshot.placement_plan->routed_tiers;
             effective_owner_map = &snapshot.placementOwnerMap();
@@ -639,7 +656,16 @@ namespace
             return false;
         }
 
-        MoEExpertDispatchOutput result;
+        MoEExpertDispatchOutput &result = scratch_output_;
+        struct ScratchLeaseGuard
+        {
+            MoEExpertDispatchOutput &buf;
+            ~ScratchLeaseGuard()
+            {
+                buf.residency_lease.reset();
+                buf.ticket_lifetime.reset();
+            }
+        } scratch_lease_guard{result};
         result.seq_len = params_.seq_len;
         result.logical_seq_len = logical_seq_len;
         result.top_k = params_.top_k;
@@ -648,25 +674,33 @@ namespace
         result.ticket_lifetime = params_.ticket_storage;
         result.residency_epoch = residency_epoch;
         result.residency_lease = std::move(residency_lease);
-        result.tiers.reserve(routed_tiers.size());
+        if (result.tiers.size() != routed_tiers.size())
+            result.tiers.resize(routed_tiers.size());
         for (size_t tier_index = 0; tier_index < routed_tiers.size(); ++tier_index)
         {
             const auto &tier = routed_tiers[tier_index];
-            MoEExpertTierDispatch tier_dispatch;
+            auto &tier_dispatch = result.tiers[tier_index];
             tier_dispatch.tier_index = static_cast<int>(tier_index);
             tier_dispatch.tier_name = tier.name;
             tier_dispatch.domain = tier.domain;
             tier_dispatch.fallback = tier.fallback;
-            result.tiers.push_back(std::move(tier_dispatch));
+            tier_dispatch.entries.clear();
+            tier_dispatch.token_rows.clear();
+            tier_dispatch.transfer_required = false;
+            tier_dispatch.transfer_mode = MoEExpertTransferMode::None;
+            tier_dispatch.transfer_volume = {};
         }
 
-        std::vector<std::vector<unsigned char>> seen_token_rows(
-            routed_tiers.size(),
-            std::vector<unsigned char>(static_cast<size_t>(logical_seq_len), 0));
+        if (scratch_seen_token_rows_.size() != routed_tiers.size())
+            scratch_seen_token_rows_.resize(routed_tiers.size());
+        for (auto &seen_vec : scratch_seen_token_rows_)
+            seen_vec.assign(static_cast<size_t>(logical_seq_len), 0);
+        auto &seen_token_rows = scratch_seen_token_rows_;
 
         // One immutable cohort per addressed layer/tier is validated once;
         // route entries retain their original lease rather than a scalar owner.
-        std::vector<const MoEExpertShardCohort*> validated_cohorts(routed_tiers.size(), nullptr);
+        scratch_validated_cohorts_.assign(routed_tiers.size(), nullptr);
+        auto &validated_cohorts = scratch_validated_cohorts_;
         for (int token_row = 0; token_row < logical_seq_len; ++token_row)
         {
             for (int route_slot = 0; route_slot < params_.top_k; ++route_slot)
@@ -758,22 +792,38 @@ namespace
                         }
                         if (!validated)
                         {
-                            const auto ids = effective_owner_map->participantIdsForTier(tier_index);
-                            const auto members = cohort->participants();
-                            bool exact = ids.size() == members.size() && cohort->source().layer_idx == placement.layer;
-                            for (size_t i = 0; exact && i < members.size(); ++i)
+                            const bool cohort_cached =
+                                (result.residency_lease &&
+                                 &(**result.residency_lease) == cached_validated_snapshot_ &&
+                                 residency_epoch == cached_validated_epoch_ &&
+                                 static_cast<size_t>(tier_index) < cached_validated_cohorts_.size() &&
+                                 cached_validated_cohorts_[static_cast<size_t>(tier_index)] == cohort);
+                            if (!cohort_cached)
                             {
-                                const auto* participant = effective_owner_map->participantForId(ids[i]);
-                                exact = participant && participant->participant_id == members[i].participant_id &&
-                                    participant->tier_idx == tier_index && participant->domain_participant_index == static_cast<int>(i) &&
-                                    participant->domain_name == routed_tiers[static_cast<size_t>(tier_index)].domain &&
-                                    participant->world_rank_known && participant->world_rank == members[i].world_rank &&
-                                    participant->address == members[i].address;
-                            }
-                            if (!exact)
-                            {
-                                LOG_ERROR("[MoEExpertDispatchStage] CPU joint dispatch changed original physical cohort membership");
-                                return false;
+                                const auto ids = effective_owner_map->participantIdsForTier(tier_index);
+                                const auto members = cohort->participants();
+                                bool exact = ids.size() == members.size() && cohort->source().layer_idx == placement.layer;
+                                for (size_t i = 0; exact && i < members.size(); ++i)
+                                {
+                                    const auto* participant = effective_owner_map->participantForId(ids[i]);
+                                    exact = participant && participant->participant_id == members[i].participant_id &&
+                                        participant->tier_idx == tier_index && participant->domain_participant_index == static_cast<int>(i) &&
+                                        participant->domain_name == routed_tiers[static_cast<size_t>(tier_index)].domain &&
+                                        participant->world_rank_known && participant->world_rank == members[i].world_rank &&
+                                        participant->address == members[i].address;
+                                }
+                                if (!exact)
+                                {
+                                    LOG_ERROR("[MoEExpertDispatchStage] CPU joint dispatch changed original physical cohort membership");
+                                    return false;
+                                }
+                                if (result.residency_lease &&
+                                    &(**result.residency_lease) == cached_validated_snapshot_ &&
+                                    residency_epoch == cached_validated_epoch_ &&
+                                    static_cast<size_t>(tier_index) < cached_validated_cohorts_.size())
+                                {
+                                    cached_validated_cohorts_[static_cast<size_t>(tier_index)] = cohort;
+                                }
                             }
                             validated = cohort;
                         }
@@ -941,7 +991,10 @@ namespace
                 tags);
         }
 
-        *params_.output = std::move(result);
+        // Release any stale lease retained in the previous scratch swap, then atomically commit.
+        std::swap(*params_.output, result);
+        result.residency_lease.reset();
+        result.ticket_lifetime.reset();
         return true;
     }
 

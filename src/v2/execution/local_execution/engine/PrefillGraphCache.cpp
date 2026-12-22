@@ -4,7 +4,12 @@
  */
 
 #include "PrefillGraphCache.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
+#ifdef HAVE_CUDA
+#include "backends/cuda/CUDAGraphCapture.h"
+#endif
 #include "../../../utils/Logger.h"
+#include <map>
 
 #include <chrono>
 #include <exception>
@@ -379,7 +384,11 @@ namespace llaminar2
         IWorkerGPUContext *gpu_ctx,
         void *stream,
         const std::function<bool()> &record_graph_body,
-        GraphCaptureDependencyLedger *dependency_ledger)
+        GraphCaptureDependencyLedger *dependency_ledger,
+        std::unique_ptr<StageTimeline> captured_stage_timeline,
+        std::size_t expected_cuda_arrival_sites,
+        std::size_t model_layer_count,
+        bool enforce_per_layer_compute_node_budget)
     {
         auto it = entries_.find(key);
         if (it == entries_.end() ||
@@ -443,6 +452,16 @@ namespace llaminar2
         if (config_.trace)
             LOG_INFO("[PrefillGraphCache] Capture started for seq_len=" << key.seq_len);
 
+        const auto reset_entry_on_capture_failure = [&]() noexcept {
+            entry.phase = PrefillGraphPhase::Cold;
+            entry.capture.reset();
+            entry.captured_stage_timeline.reset();
+            entry.submission_state =
+                PrefillGraphExecutableSubmissionState::Empty;
+            entry.node_count = 0;
+            entry.replay_count = 0;
+        };
+
         bool body_succeeded = false;
         try
         {
@@ -450,7 +469,7 @@ namespace llaminar2
         }
         catch (...)
         {
-            entry.phase = PrefillGraphPhase::Cold;
+            reset_entry_on_capture_failure();
             throw;
         }
 
@@ -458,8 +477,20 @@ namespace llaminar2
          * `finish()` is unconditional. Even a graph-body failure must leave
          * native stream capture before ordinary C++ control flow can inspect
          * the result. A failed backend endCapture is fatal inside the owner.
+         * Any exception thrown by `finish()` (compute-node budget violation or
+         * incomplete dependency ledger after a sibling abort) occurs strictly
+         * after native stream capture has closed; reset the entry cleanly out
+         * of Capturing so teardown invalidation does not abort, then rethrow.
          */
-        capture_transaction.finish();
+        try
+        {
+            capture_transaction.finish();
+        }
+        catch (...)
+        {
+            reset_entry_on_capture_failure();
+            throw;
+        }
         if (entry.phase != PrefillGraphPhase::Capturing)
             terminatePrefillGraphLifecycle("capture body changed cache phase", key);
 
@@ -468,24 +499,75 @@ namespace llaminar2
             LOG_ERROR(
                 "[PrefillGraphCache] Graph body failed during mandatory prefill capture"
                 << " seq_len=" << key.seq_len);
-            entry.phase = PrefillGraphPhase::Cold;
-            entry.capture.reset();
-            entry.submission_state =
-                PrefillGraphExecutableSubmissionState::Empty;
-            entry.node_count = 0;
-            entry.replay_count = 0;
+            reset_entry_on_capture_failure();
             return false;
+        }
+
+        if (enforce_per_layer_compute_node_budget)
+        {
+            const std::size_t effective_layer_count =
+                model_layer_count > 0u
+                    ? model_layer_count
+                    : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
+            try
+            {
+                enforceRecordedModelGraphComputeNodeBudget(
+                    pending_capture->computeNodeCount(),
+                    effective_layer_count,
+                    pending_capture->backendName(),
+                    "PrefillGraphCache::captureAndInstantiate");
+            }
+            catch (const GPUGraphComputeNodeBudgetExceededError &)
+            {
+                reset_entry_on_capture_failure();
+                if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+                {
+                    // The native graph is closed but never instantiated or launched.
+                    std::vector<GPUGraphKernelNodeInfo> nodes;
+                    std::string error;
+                    if (pending_capture->inspectKernelNodes(nodes, &error))
+                    {
+                        std::map<std::string, std::size_t> census;
+                        for (const auto &node : nodes) ++census[node.name];
+                        for (const auto &[name, count] : census)
+                            LOG_DEBUG("[RejectedPrefillKernel] device=" << key.device_id.toString() << " count=" << count << " " << name);
+                    }
+                    else LOG_DEBUG("[RejectedPrefillKernel] " << error);
+                }
+                throw;
+            }
+            catch (...)
+            {
+                reset_entry_on_capture_failure();
+                throw;
+            }
         }
 
         if (!pending_capture->instantiate())
         {
             LOG_ERROR("[PrefillGraphCache] instantiate() failed");
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
+            entry.phase = PrefillGraphPhase::Cold;
+            return false;
+        }
+
+        std::size_t lowered = 0u;
+#ifdef HAVE_CUDA
+        if (const auto *cuda = dynamic_cast<const CUDAGraphCapture *>(pending_capture.get()))
+            lowered = cuda->loweredLiveLaunchSiteCount();
+#endif
+        if (lowered != expected_cuda_arrival_sites)
+        {
+            LOG_ERROR("[PrefillGraphCache] CUDA arrival-site declaration differs from native bindings: declared="
+                << expected_cuda_arrival_sites << " lowered=" << lowered);
             entry.phase = PrefillGraphPhase::Cold;
             return false;
         }
 
         entry.node_count = pending_capture->nodeCount();
+        entry.capture.reset();
+        entry.captured_stage_timeline = std::move(captured_stage_timeline);
         entry.capture = std::move(pending_capture);
         entry.phase = PrefillGraphPhase::Ready;
         entry.submission_state =
@@ -499,7 +581,8 @@ namespace llaminar2
 
         LOG_INFO("[PrefillGraphCache] Captured prefill graph: seq_len=" << key.seq_len
                                                                         << ", nodes=" << entry.node_count
-                                                                        << ", device=" << key.device_id.toString());
+                                                                        << ", device=" << key.device_id.toString()
+                                                                        << ", compute_nodes=" << entry.capture->computeNodeCount());
 
         return true;
     }
@@ -540,6 +623,14 @@ namespace llaminar2
         return true;
     }
 
+    StageTimeline *PrefillGraphCache::capturedStageTimeline(const PrefillGraphCacheKey &key)
+    {
+        auto it = entries_.find(key);
+        if (it == entries_.end() || it->second.phase != PrefillGraphPhase::Ready)
+            return nullptr;
+        return it->second.captured_stage_timeline.get();
+    }
+
     void PrefillGraphCache::invalidateAll(PrefillGraphRejectReason reason)
     {
         size_t count = entries_.size();
@@ -550,6 +641,7 @@ namespace llaminar2
 
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.submission_state =
                 PrefillGraphExecutableSubmissionState::Empty;
             entry.node_count = 0;
@@ -600,6 +692,7 @@ namespace llaminar2
 
                 entry.phase = PrefillGraphPhase::Initialized;
                 entry.capture.reset();
+                entry.captured_stage_timeline.reset();
                 entry.submission_state =
                     PrefillGraphExecutableSubmissionState::Empty;
                 entry.node_count = 0;
@@ -616,6 +709,7 @@ namespace llaminar2
                 // graph object and replay counters from the previous prompt.
                 entry.phase = PrefillGraphPhase::Initialized;
                 entry.capture.reset();
+                entry.captured_stage_timeline.reset();
                 entry.submission_state =
                     PrefillGraphExecutableSubmissionState::Empty;
                 entry.node_count = 0;
@@ -627,6 +721,7 @@ namespace llaminar2
 
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.submission_state =
                 PrefillGraphExecutableSubmissionState::Empty;
             entry.node_count = 0;
@@ -666,6 +761,7 @@ namespace llaminar2
 
         it->second.phase = PrefillGraphPhase::Cold;
         it->second.capture.reset();
+        it->second.captured_stage_timeline.reset();
         it->second.submission_state =
             PrefillGraphExecutableSubmissionState::Empty;
         it->second.node_count = 0;

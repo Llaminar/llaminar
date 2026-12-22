@@ -102,6 +102,8 @@
 #include "kernels/rocm/gdn/ROCmGatedNormSingleQ8.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
+#include "collective/PeerPushReduction.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 
 #include <limits>
 #include <memory>
@@ -337,7 +339,7 @@ namespace llaminar2
          * Future: DeviceGemmXdl for gfx908+ (MFMA instructions).
          */
 
-        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer
+        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer, public ILMHeadShadowProvider
         {
         public:
             /**
@@ -388,6 +390,12 @@ namespace llaminar2
              * @param source_identity Exact GGUF arithmetic provenance
              * @param allocation_format Optional reusable-slot capacity; zero
              *        payload identifies an ordinary immutable allocation
+             * @param metadata_layout Packed metadata layout written by the
+             *        producer (nativeQuantisedMetadataLayout); zero is the
+             *        per-block-plane representation. A superblock-coded layout
+             *        stores codes in @p d_native_scales and per-superblock d/dmin
+             *        words in @p d_native_mins; it is immutable source storage and
+             *        cannot be a reusable slot.
              */
             ROCmQuantisedGemmKernel(
                 int N, int K, int rocm_device_id,
@@ -396,7 +404,8 @@ namespace llaminar2
                 uint8_t codebook_id, uint32_t blocks_per_row,
                 std::shared_ptr<void> lifetime_owner,
                 NativeQuantisedSourceIdentity source_identity,
-                NativeQuantisedReusableDeviceAllocationFormat allocation_format = {});
+                NativeQuantisedReusableDeviceAllocationFormat allocation_format = {},
+                uint8_t metadata_layout = 0);
 
             ~ROCmQuantisedGemmKernel() override;
 
@@ -575,6 +584,28 @@ namespace llaminar2
                 int m, int n, int k,
                 float alpha = 1.0f, float beta = 0.0f,
                 DeviceWorkspaceManager *workspace = nullptr) override;
+
+            /**
+             * @brief Fused Q8_0 Gate+Up + SwiGLU-Q8 + NativeQuantised Down for ordinary prefill.
+             *
+             * Evaluates paired Q8_0 Gate and Up projections in one dual-matrix Global Split-K launch,
+             * fuses GSK reduction with SwiGLU and blockwise Q8 quantization directly into `QUANT_A`
+             * / `SCALES_A_BLOCKWISE` (eliminating intermediate FP32 Gate/Up HBM2 round-trips), and
+             * executes this kernel's NativeQuantised Down projection. Returns false without submitting
+             * any work if the static shape/codebook/workspace contract does not admit this path;
+             * sets @p executed to true when admitted (throwing/returning false only on launch error).
+             * A positive @p swiglu_limit applies the DeepSeek-V4 operand clamp inside the fused
+             * reduce/SwiGLU publication; 0 is the plain SwiGLU contract.
+             */
+            bool try_multiply_dual_q8_swiglu_down(
+                const TensorBase *input,
+                ROCmQuantisedGemmKernel *gate_kernel,
+                ROCmQuantisedGemmKernel *up_kernel,
+                TensorBase *output,
+                int m, int d_model, int intermediate,
+                DeviceWorkspaceManager *workspace,
+                bool &executed,
+                float swiglu_limit);
 
             // =========================================================================
             // ITensorKernel interface
@@ -756,6 +787,96 @@ namespace llaminar2
             bool exportNativeQuantisedSourceIdentity(
                 NativeQuantisedSourceIdentity &out) const override;
 
+            /** @brief Result of attempting the single-launch fused wide-N Q8_0 M=1 LM-head + shard-local argmax path. */
+            enum class FusedShardLocalArgmaxStatus
+            {
+                FusedLaunched,   ///< Single-launch fused Q8_0 slab GEMV+argmax executed directly into pairs output.
+                GeneralRequired, ///< Shape, bias, or codebook requires standard all-codebook GEMM + ShardLocalArgmax.
+                Error,           ///< Fatal stream, workspace, or HIP launch failure.
+            };
+
+            /**
+             * @brief Attempt single-launch fused M=1 LM-head GEMV + shard-local argmax into `(val, global_id)` pairs.
+             *
+             * Preserves exact serial-M1 Q8_0 K-partition arithmetic and lowest-global-ID tie-breaking
+             * without writing or rereading the `[1, N]` local logits tensor.
+             */
+            FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
+                const TensorBase *hidden_states,
+                TensorBase *pairs_output,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                float *partial_vals_device,
+                int32_t *partial_idxs_device,
+                int partial_capacity,
+                uint32_t *completion_counter_device,
+                DeviceWorkspaceManager *workspace);
+
+            // =========================================================================
+            // ILMHeadShadowProvider interface (Track 70 Certified Q4_0_L2opt Screen)
+            // =========================================================================
+
+            [[nodiscard]] std::optional<LMHeadShadowSourceDescriptor> queryLMHeadShadowSource() override;
+
+            bool buildLMHeadShadowWeights(
+                const LMHeadShadowMutableDeviceView &dst_view,
+                void *stream) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeed(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefine(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeedFusedAllGather(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefineFusedAllGather(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
+
             /**
              * @brief Prepare weights for efficient execution (ITensorGemm interface)
              *
@@ -831,7 +952,9 @@ namespace llaminar2
                 float alpha, float beta,
                 const char *callsite,
                 void *stream_override = nullptr,
-                int32_t *scratch_int32_override = nullptr);
+                int32_t *scratch_int32_override = nullptr,
+                float *gsk_partials_override = nullptr,
+                size_t gsk_partials_bytes_override = 0);
 
             /**
              * @brief Q8_1 activations → INT8 GEMM → FP32 output
@@ -962,6 +1085,84 @@ namespace llaminar2
 
             // Friend class for WeightPreloader (deprecated, will be removed)
             friend class llaminar2::WeightPreloader;
+        };
+
+        /**
+         * @brief Thread-local RAII witness that the exact primary Q8 activation bank
+         * (`QUANT_A` + `SCALES_A_BLOCKWISE`) was just published on the same stream by
+         * `multiply_q8_residual_corrected` for the identical FP32 input tensor, geometry,
+         * device, and V4 scale/quantize contract.
+         *
+         * Allows immediately following sibling Q8 projections (e.g., GDN Z after TwoTermQ8
+         * GDN QKV) to consume the already-populated primary Q8 bank with 0-ULP identity and
+         * zero redundant quantization launch.
+         */
+        class ROCmPreQuantizedPrimaryQ8Scope
+        {
+        public:
+            struct State
+            {
+                const void *d_input = nullptr;
+                const void *d_quant_a = nullptr;
+                const void *d_scales_a = nullptr;
+                int m = 0;
+                int k = 0;
+                int device_id = -1;
+                void *stream = nullptr;
+            };
+
+            ROCmPreQuantizedPrimaryQ8Scope(
+                const void *d_input,
+                const void *d_quant_a,
+                const void *d_scales_a,
+                int m,
+                int k,
+                int device_id,
+                void *stream) noexcept
+                : previous_(current_())
+            {
+                if (d_input && d_quant_a && d_scales_a && m > 0 && k > 0 && device_id >= 0 && stream)
+                {
+                    current_() = State{d_input, d_quant_a, d_scales_a, m, k, device_id, stream};
+                }
+            }
+
+            ~ROCmPreQuantizedPrimaryQ8Scope() noexcept
+            {
+                current_() = previous_;
+            }
+
+            ROCmPreQuantizedPrimaryQ8Scope(const ROCmPreQuantizedPrimaryQ8Scope &) = delete;
+            ROCmPreQuantizedPrimaryQ8Scope &operator=(const ROCmPreQuantizedPrimaryQ8Scope &) = delete;
+
+            static bool matches(
+                const void *d_input,
+                const void *d_quant_a,
+                const void *d_scales_a,
+                int m,
+                int k,
+                int device_id,
+                void *stream) noexcept
+            {
+                const State &s = current_();
+                return s.d_input != nullptr &&
+                       s.d_input == d_input &&
+                       s.d_quant_a == d_quant_a &&
+                       s.d_scales_a == d_scales_a &&
+                       s.m == m &&
+                       s.k == k &&
+                       s.device_id == device_id &&
+                       s.stream == stream;
+            }
+
+        private:
+            static State &current_() noexcept
+            {
+                thread_local State state{};
+                return state;
+            }
+
+            State previous_;
         };
 
     } // namespace rocm

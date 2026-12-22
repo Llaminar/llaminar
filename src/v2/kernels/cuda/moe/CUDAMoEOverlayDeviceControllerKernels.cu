@@ -52,6 +52,47 @@ extern "C" bool cudaMoEOverlayRunDeviceControllerAction(
     return llaminar2::dispatchMoEOverlayControllerAction(
         launch->action, [&]<llaminar2::MoEOverlayDeviceControllerAction Action>()
         {
+            if constexpr (Action ==
+                llaminar2::MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
+            {
+                llaminar2::moe_overlay_controller_device::
+                    authorDynamicPolicyPrepareHeaderKernel<<<
+                        1u,
+                        llaminar2::moe_overlay_controller_device::
+                            kControllerThreads,
+                        0u,
+                        reinterpret_cast<cudaStream_t>(stream)>>>(*launch);
+                if (cudaGetLastError() != cudaSuccess)
+                    return false;
+                const std::uint32_t layer_grid =
+                    launch->policy_workspace.shape.layers > 0u
+                        ? launch->policy_workspace.shape.layers
+                        : 1u;
+                if (launch->policy_workspace.shape.targets <=
+                    llaminar2::moe_overlay_controller_device::
+                        kDynamicAuthorMaxSmemMatrixTargets)
+                {
+                    llaminar2::moe_overlay_controller_device::
+                        authorDynamicPolicyPrepareLayersKernel<true><<<
+                            layer_grid,
+                            llaminar2::moe_overlay_controller_device::
+                                kControllerThreads,
+                            0u,
+                            reinterpret_cast<cudaStream_t>(stream)>>>(*launch);
+                }
+                else
+                {
+                    llaminar2::moe_overlay_controller_device::
+                        authorDynamicPolicyPrepareLayersKernel<false><<<
+                            layer_grid,
+                            llaminar2::moe_overlay_controller_device::
+                                kControllerThreads,
+                            0u,
+                            reinterpret_cast<cudaStream_t>(stream)>>>(*launch);
+                }
+                if (cudaGetLastError() != cudaSuccess)
+                    return false;
+            }
             llaminar2::moe_overlay_controller_device::controllerActionKernel<Action>
                 <<<1u,
                    llaminar2::moe_overlay_controller_device::kControllerThreads,

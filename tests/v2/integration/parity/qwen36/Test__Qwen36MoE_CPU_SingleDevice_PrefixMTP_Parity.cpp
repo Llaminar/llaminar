@@ -63,6 +63,7 @@ namespace
 #define QWEN36_MOE_PREFIX_MTP_EXPECTS_DIRECT_PUBLICATION 0
 #define QWEN36_MOE_PREFIX_MTP_EXPECTS_SIDECAR_MAIN_STATE_PRESERVED 1
 #include "Qwen36MoESingleDevicePrefixMTPParityTests.inc"
+#include <iostream>
 
 int main(int argc, char **argv)
 {

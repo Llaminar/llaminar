@@ -16,6 +16,7 @@
 
 #include "../../../execution/moe/CanonicalMoERouteRecord.h"
 #include "../primitives/VectorPrimitives.h"
+#include "../../../tensors/SIMDHelpers.h"
 #include "../../../utils/OpenMPUtils.h"
 
 #include <algorithm>
@@ -23,18 +24,22 @@
 #include <cstddef>
 #include <limits>
 #include <omp.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2::cpu::moe
 {
     namespace
     {
         /**
-         * Keep a tiny fold on the caller when its complete arithmetic fits in
-         * roughly one decode-sized hidden-row transaction. Skipping a parallel
-         * region leaves an existing libgomp pool intact; unlike a bounded team,
-         * it cannot force the next full-socket GEMM to recreate workers.
+         * Keep small decode/MTP folds on the caller thread so we never pay a
+         * ~65 us multi-core OpenMP barrier to add a few tens of kilobytes of
+         * FP32 vectors (which finish in ~1-4 us single-threaded with AVX-512).
+         * Skipping a parallel region also leaves an existing libgomp pool
+         * intact; prefill buckets (M >= 64) still use the full OpenMP team.
          */
-        constexpr size_t kCallerThreadFMAThreshold = 16u * 1024u;
+        constexpr size_t kCallerThreadFMAThreshold = 64u * 1024u;
 
         /**
          * Column boundaries are rounded to the widest compiled FP32 vector.
@@ -290,19 +295,21 @@ namespace llaminar2::cpu::moe
         if (args.preweighted_output) {
             const auto &w=*args.preweighted_output;
             const auto count=w.original_slots.size();
+            const bool identity_dest = w.unweighted_exact_sum && w.destination_slots.empty();
             if (slots>static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
-                count!=w.weights.size() || count!=w.destination_slots.size() || count>slots || count>maximum/columns ||
+                count!=w.weights.size() || (!identity_dest && count!=w.destination_slots.size()) ||
+                count>slots || count>maximum/columns ||
                 w.values.size()>maximum/sizeof(float) || w.values.size()%columns ||
                 w.values.size()<count*columns || (count && (!w.values.data() ||
-                !w.original_slots.data() || !w.destination_slots.data() || !w.weights.data()))) return false;
+                !w.original_slots.data() || (!identity_dest && !w.destination_slots.data()) || !w.weights.data()))) return false;
             const auto sinkBytes=w.values.size_bytes();
             if (overlap(w.values.data(),sinkBytes,args.combined_route_rows.data(),bytes) ||
                 overlap(w.values.data(),sinkBytes,args.route_weights,weightBytes) ||
                 overlap(w.values.data(),sinkBytes,w.original_slots.data(),w.original_slots.size_bytes()) ||
                 overlap(w.values.data(),sinkBytes,w.weights.data(),w.weights.size_bytes()) ||
-                overlap(w.values.data(),sinkBytes,w.destination_slots.data(),w.destination_slots.size_bytes()) ||
+                (!identity_dest && overlap(w.values.data(),sinkBytes,w.destination_slots.data(),w.destination_slots.size_bytes())) ||
                 overlap(args.combined_route_rows.data(),bytes,w.original_slots.data(),w.original_slots.size_bytes()) ||
-                overlap(args.combined_route_rows.data(),bytes,w.destination_slots.data(),w.destination_slots.size_bytes()) ||
+                (!identity_dest && overlap(args.combined_route_rows.data(),bytes,w.destination_slots.data(),w.destination_slots.size_bytes())) ||
                 overlap(args.combined_route_rows.data(),bytes,w.weights.data(),w.weights.size_bytes())) return false;
             for (size_t participant=0;participant<population;++participant) {
                 const auto bank=bankAt(participant);
@@ -313,7 +320,8 @@ namespace llaminar2::cpu::moe
             }
             int32_t previous=-1,previous_destination=-1;
             for(size_t entry=0;entry<count;++entry) {
-                const auto slot=w.original_slots[entry],destination=w.destination_slots[entry];
+                const auto slot=w.original_slots[entry];
+                const int32_t destination=identity_dest?static_cast<int32_t>(entry):w.destination_slots[entry];
                 if(slot<=previous || static_cast<size_t>(slot)>=slots ||
                    destination<=previous_destination || static_cast<size_t>(destination)>=w.values.size()/columns ||
                    args.route_weights[slot]==0.0f || !std::isfinite(w.weights[entry]) ||
@@ -332,16 +340,23 @@ namespace llaminar2::cpu::moe
         };
         // The optional sink already names every required original route once
         // in order. Schedule that live list directly instead of rediscovering
-        // each route by binary search in every column tile. Retain the original
-        // column partition so the called addition's arithmetic boundaries do
-        // not change. Unweighted callers retain their existing row/task grid.
-        const size_t task_count=args.preweighted_output?
-            args.preweighted_output->original_slots.size()*static_cast<size_t>(plan.column_tiles_per_row):
-            plan.parallel_tasks;
+        // each route by binary search in every column tile, and size the
+        // CallerThread vs OpenMP threshold to the actual live route count
+        // (never capacity rows*top_k, which falsely forked 28 cores for M=3..7
+        // MTP verifier transactions with only ~12..25 live CPU routes).
+        const bool live_preweighted_caller_thread =
+            args.preweighted_output.has_value() &&
+            !omp_in_parallel() &&
+            (args.preweighted_output->original_slots.size() * columns <= kCallerThreadFMAThreshold * 2u);
+        const int eff_column_tile = live_preweighted_caller_thread ? args.columns : plan.column_tile;
+        const int eff_tiles_per_row = live_preweighted_caller_thread ? 1 : plan.column_tiles_per_row;
+        const size_t task_count = args.preweighted_output
+            ? args.preweighted_output->original_slots.size() * static_cast<size_t>(eff_tiles_per_row)
+            : plan.parallel_tasks;
         const auto combine = [&](size_t task) {
-            const auto row=task/static_cast<size_t>(plan.column_tiles_per_row);
-            const auto first=static_cast<int>(task%static_cast<size_t>(plan.column_tiles_per_row))*plan.column_tile;
-            const auto count=std::min(plan.column_tile,args.columns-first);
+            const auto row = task / static_cast<size_t>(eff_tiles_per_row);
+            const auto first = static_cast<int>(task % static_cast<size_t>(eff_tiles_per_row)) * eff_column_tile;
+            const auto count = std::min(eff_column_tile, args.columns - first);
             const auto first_slot=args.preweighted_output?
                 static_cast<size_t>(args.preweighted_output->original_slots[row]):row*top_k;
             const auto route_count=args.preweighted_output?size_t{1}:top_k;
@@ -379,18 +394,193 @@ namespace llaminar2::cpu::moe
                             primitives::vec_add(destination,destination,
                                 partialRow(participant,slot,static_cast<size_t>(first)),count);
                     }
-                    primitives::vec_add(destination,
-                        last==1?partialRow(0,slot,static_cast<size_t>(first)):destination,
-                        partialRow(last,slot,static_cast<size_t>(first)),count);
-                    float *const weighted=w.values.data()+
-                        static_cast<size_t>(w.destination_slots[entry])*columns+static_cast<size_t>(first);
-                    const float factor=w.weights[entry];
-                    for(int column=0;column<count;++column)
-                        weighted[column]=destination[column]*factor;
+                    const float *const lhs = last == 1
+                        ? partialRow(0, slot, static_cast<size_t>(first))
+                        : destination;
+                    const float *const rhs = partialRow(last, slot, static_cast<size_t>(first));
+                    const size_t dst_slot = w.destination_slots.empty()
+                        ? entry
+                        : static_cast<size_t>(w.destination_slots[entry]);
+                    float *const weighted = w.values.data() +
+                        dst_slot * columns + static_cast<size_t>(first);
+                    const float factor = w.weights[entry];
+                    const bool skip_dest = w.skip_combined_store && (last == 1);
+                    const bool unweighted = w.unweighted_exact_sum;
+                    int column = 0;
+#if defined(__AVX512F__)
+                    if (activeISALevel() >= ISALevel::AVX512)
+                    {
+                        // Pin lhs as the first AVX-512 operand (src1) and rhs as src2
+                        // matching vec_add_avx512's exact compiled instruction so GCC
+                        // cannot commute operands and reverse NaN+NaN payload selection.
+                        const auto ordered_add = [](const float *a, const float *b) noexcept -> __m512 {
+                            const __m512 va = _mm512_loadu_ps(a);
+                            const __m512 vb = _mm512_loadu_ps(b);
+                            __m512 sum;
+                            asm("vaddps %2, %1, %0" : "=v"(sum) : "v"(va), "v"(vb));
+                            return sum;
+                        };
+                        const bool stream_dest = !skip_dest && (last == 1) &&
+                            ((reinterpret_cast<std::uintptr_t>(destination) & 63u) == 0u);
+                        const bool stream_weighted =
+                            (w.store_locality == PreweightedStoreLocality::CrossSocketStreaming) &&
+                            ((reinterpret_cast<std::uintptr_t>(weighted) & 63u) == 0u);
+                        const int count32 = count & ~31;
+                        if (unweighted)
+                        {
+                            if (skip_dest && stream_weighted)
+                            {
+                                for (; column < count32; column += 32)
+                                {
+                                    const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                    const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                    _mm512_stream_ps(weighted + column, sum0);
+                                    _mm512_stream_ps(weighted + column + 16, sum1);
+                                }
+                            }
+                            else if (skip_dest)
+                            {
+                                for (; column < count32; column += 32)
+                                {
+                                    const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                    const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                    _mm512_storeu_ps(weighted + column, sum0);
+                                    _mm512_storeu_ps(weighted + column + 16, sum1);
+                                }
+                            }
+                            else if (stream_weighted)
+                            {
+                                for (; column < count32; column += 32)
+                                {
+                                    const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                    const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                    _mm512_storeu_ps(destination + column, sum0);
+                                    _mm512_storeu_ps(destination + column + 16, sum1);
+                                    _mm512_stream_ps(weighted + column, sum0);
+                                    _mm512_stream_ps(weighted + column + 16, sum1);
+                                }
+                            }
+                            else
+                            {
+                                for (; column < count32; column += 32)
+                                {
+                                    const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                    const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                    _mm512_storeu_ps(destination + column, sum0);
+                                    _mm512_storeu_ps(destination + column + 16, sum1);
+                                    _mm512_storeu_ps(weighted + column, sum0);
+                                    _mm512_storeu_ps(weighted + column + 16, sum1);
+                                }
+                            }
+                        }
+                        else
+                        {
+                        const __m512 vfactor = _mm512_set1_ps(factor);
+                        if (skip_dest && stream_weighted)
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_stream_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_stream_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        else if (skip_dest)
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_storeu_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_storeu_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        else if (stream_dest && stream_weighted)
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_stream_ps(destination + column, sum0);
+                                _mm512_stream_ps(destination + column + 16, sum1);
+                                _mm512_stream_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_stream_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        else if (stream_dest)
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_stream_ps(destination + column, sum0);
+                                _mm512_stream_ps(destination + column + 16, sum1);
+                                _mm512_storeu_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_storeu_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        else if (stream_weighted)
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_storeu_ps(destination + column, sum0);
+                                _mm512_storeu_ps(destination + column + 16, sum1);
+                                _mm512_stream_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_stream_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        else
+                        {
+                            for (; column < count32; column += 32)
+                            {
+                                const __m512 sum0 = ordered_add(lhs + column, rhs + column);
+                                const __m512 sum1 = ordered_add(lhs + column + 16, rhs + column + 16);
+                                _mm512_storeu_ps(destination + column, sum0);
+                                _mm512_storeu_ps(destination + column + 16, sum1);
+                                _mm512_storeu_ps(weighted + column, _mm512_mul_ps(sum0, vfactor));
+                                _mm512_storeu_ps(weighted + column + 16, _mm512_mul_ps(sum1, vfactor));
+                            }
+                        }
+                        }
+                    }
+#endif
+                    if (column < count)
+                    {
+                        // Preserve exact primitives::vec_add compiled NaN operand selection
+                        // and ISA dispatch on scalar tails and non-AVX512 tiers.
+                        const int rem = count - column;
+                        if (unweighted)
+                        {
+                            if (skip_dest)
+                            {
+                                primitives::vec_add(weighted + column, lhs + column, rhs + column, rem);
+                            }
+                            else
+                            {
+                                primitives::vec_add(destination + column, lhs + column, rhs + column, rem);
+                                std::copy_n(destination + column, rem, weighted + column);
+                            }
+                        }
+                        else if (skip_dest)
+                        {
+                            primitives::vec_add(weighted + column, lhs + column, rhs + column, rem);
+                            for (int i = 0; i < rem; ++i)
+                                weighted[column + i] *= factor;
+                        }
+                        else
+                        {
+                            primitives::vec_add(destination + column, lhs + column, rhs + column, rem);
+                            for (int i = 0; i < rem; ++i)
+                                weighted[column + i] = destination[column + i] * factor;
+                        }
+                    }
                 }
             }
         };
-        if (plan.executor==CanonicalRouteFoldExecutor::CallerThread) {
+        if (live_preweighted_caller_thread || plan.executor==CanonicalRouteFoldExecutor::CallerThread) {
             for (size_t task=0;task<task_count;++task) combine(task);
         } else {
             auto work=[&]() {
@@ -400,6 +590,12 @@ namespace llaminar2::cpu::moe
             };
             OMP_WORKSHARE_REGION(work);
         }
+#if defined(__AVX512F__)
+        if (args.preweighted_output &&
+            ((args.preweighted_output->store_locality == PreweightedStoreLocality::CrossSocketStreaming) ||
+             (!args.preweighted_output->skip_combined_store && population == 2u)))
+            _mm_sfence();
+#endif
         return true;
     }
 

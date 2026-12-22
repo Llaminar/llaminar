@@ -29,6 +29,7 @@
 #include "execution/compute_stages/stages/KVCacheAppendStage.h"
 #include "execution/prefix_cache/PrefixCacheStateProbe.h"
 #include "transfer/TransferEngine.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cuda/kvcache/CUDARingKVCache.h"
 #include "backends/BackendManager.h"
 #include "backends/IBackend.h"
@@ -2172,39 +2173,54 @@ TEST(Test__CUDARingKVCache, CapturedPaddedFP32ToQ8AppendAndGatherPreservesLiveRo
         cudaSuccess);
     stream.synchronize();
 
+    const auto hadamard_policy = cache->q81HadamardPolicy();
+    constexpr int blocks_per_head = head_dim / static_cast<int>(Q8_1Block::BLOCK_SIZE);
     auto compare_dequantized = [&](const std::vector<Q8_1Block> &blocks,
                                    const FP32Tensor &reference,
+                                   kv_hadamard::KVHadamardBasis basis,
                                    const char *label)
     {
         double dot = 0.0;
         double actual_norm = 0.0;
         double reference_norm = 0.0;
         float max_error = 0.0f;
+        std::vector<float> decoded_head(head_dim);
+        std::vector<float> scratch_head(head_dim);
+        std::vector<Q8_1Block> expected_blocks(blocks_per_head);
         for (int row = 0; row < live_rows; ++row)
         {
-            for (int col = 0; col < kv_dim; ++col)
+            for (int h = 0; h < n_kv_heads; ++h)
             {
-                const Q8_1Block &block = blocks[
-                    static_cast<size_t>(row) * blocks_per_row +
-                    col / static_cast<int>(Q8_1Block::BLOCK_SIZE)];
-                const float scale = fp16_to_fp32(block.d);
-                const float actual =
-                    scale * static_cast<float>(block.qs[
-                                col % static_cast<int>(Q8_1Block::BLOCK_SIZE)]);
-                const float expected =
-                    reference.data()[static_cast<size_t>(row) * kv_dim + col];
-                dot += static_cast<double>(actual) * expected;
-                actual_norm += static_cast<double>(actual) * actual;
-                reference_norm += static_cast<double>(expected) * expected;
-                max_error = std::max(max_error, std::abs(actual - expected));
+                const float *ref_head =
+                    reference.data() + static_cast<size_t>(row) * kv_dim + h * head_dim;
+                const Q8_1Block *act_blocks =
+                    blocks.data() + static_cast<size_t>(row) * blocks_per_row + h * blocks_per_head;
+                kv_hadamard::quantizeHeadToQ81Host(
+                    ref_head, expected_blocks.data(), scratch_head.data(),
+                    head_dim, basis, hadamard_policy.rotary_dim);
+                EXPECT_EQ(std::memcmp(act_blocks, expected_blocks.data(),
+                                      static_cast<size_t>(blocks_per_head) * sizeof(Q8_1Block)),
+                          0)
+                    << label << " row=" << row << " head=" << h << " GPU vs CPU Q8_1Block bit mismatch";
+                kv_hadamard::dequantizeHeadFromQ81Host(
+                    act_blocks, decoded_head.data(), head_dim, basis, hadamard_policy.rotary_dim);
+                for (int d = 0; d < head_dim; ++d)
+                {
+                    const float actual = decoded_head[static_cast<size_t>(d)];
+                    const float expected = ref_head[d];
+                    dot += static_cast<double>(actual) * expected;
+                    actual_norm += static_cast<double>(actual) * actual;
+                    reference_norm += static_cast<double>(expected) * expected;
+                    max_error = std::max(max_error, std::abs(actual - expected));
+                }
             }
         }
         const double cosine = dot / std::sqrt(actual_norm * reference_norm);
         EXPECT_GT(cosine, 0.9999) << label << " cosine=" << cosine;
         EXPECT_LT(max_error, 0.01f) << label << " max_error=" << max_error;
     };
-    compare_dequantized(actual_k, *K, "K");
-    compare_dequantized(actual_v, *V, "V");
+    compare_dequantized(actual_k, *K, hadamard_policy.k_basis, "K");
+    compare_dequantized(actual_v, *V, hadamard_policy.v_basis, "V");
 
     EXPECT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
     EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);

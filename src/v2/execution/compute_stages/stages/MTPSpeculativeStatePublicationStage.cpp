@@ -16,6 +16,7 @@
 #include "../../../execution/moe/IMoEGroupedVerifierHistogramPublisher.h"
 #include "../../../execution/moe/MoERuntimeTable.h"
 #include "../../../kernels/IKVCache.h"
+#include "../../../kernels/IMoEKernel.h"
 #include "../../../kernels/common/SamplingMath.h"
 #include "../../../memory/BufferId.h"
 #include "../../../utils/Logger.h"
@@ -253,7 +254,9 @@ namespace llaminar2
                 params_.committed_verifier_identity_device || params_.publish_shifted_kv ||
                 !params_.shifted_kv_caches.empty() || params_.shifted_target_cached_tokens_device ||
                 params_.shifted_accepted_state_counts_device || params_.penalty_policy_device ||
-                params_.generated_token_counts_device || params_.vocab_size)
+                params_.generated_token_counts_device || params_.vocab_size ||
+                params_.prompt_suffix_storage_device || params_.prompt_suffix_draft_tokens_device ||
+                params_.prompt_suffix_draft_capacity)
             {
                 LOG_ERROR("[MTPSpeculativeStatePublicationStage] Pipeline follower may not bind outcome, response, sidecar or penalty authority");
                 return false;
@@ -293,6 +296,20 @@ namespace llaminar2
             (params_.authority != Authority::BoundedGeneration || params_.request_count != 1))
         {
             LOG_ERROR("[MTPSpeculativeStatePublicationStage] Depth transaction trace requires its sole scalar response owner");
+            return false;
+        }
+        const bool any_prompt_suffix_binding =
+            params_.prompt_suffix_storage_device != nullptr ||
+            params_.prompt_suffix_draft_tokens_device != nullptr ||
+            params_.prompt_suffix_draft_capacity != 0;
+        if (any_prompt_suffix_binding &&
+            (params_.authority != Authority::BoundedGeneration ||
+             params_.request_count != 1 ||
+             !params_.prompt_suffix_storage_device ||
+             !params_.prompt_suffix_draft_tokens_device ||
+             params_.prompt_suffix_draft_capacity <= 0))
+        {
+            LOG_ERROR("[MTPSpeculativeStatePublicationStage] Prompt-suffix automaton requires complete single-request BoundedGeneration bindings");
             return false;
         }
         if (params_.authority == Authority::BoundedGeneration &&
@@ -383,6 +400,99 @@ namespace llaminar2
     bool MTPSpeculativeStatePublicationStage::publishMoEHistograms(
         void *stream) const
     {
+        if (params_.moe_histogram_publishers.size() > 1u &&
+            stream != nullptr &&
+            params_.accepted_state_counts_device != nullptr &&
+            params_.publication_ok_flags_device != nullptr &&
+            params_.request_count > 0 &&
+            params_.verifier_rows_per_request > 0)
+        {
+            const int expected_seq_len =
+                params_.request_count * params_.verifier_rows_per_request;
+            std::optional<MoEGroupedVerifierHistogramBatchBinding> first;
+            bool batchable = true;
+            for (std::size_t idx = 0u;
+                 idx < params_.moe_histogram_publishers.size();
+                 ++idx)
+            {
+                IMoEGroupedVerifierHistogramPublisher *const publisher =
+                    params_.moe_histogram_publishers[idx];
+                if (!publisher ||
+                    publisher->groupedVerifierHistogramRole() !=
+                        MoEGroupedVerifierHistogramRole::DeferredAcceptedRows ||
+                    publisher->groupedVerifierHistogramPublicationStream() != stream)
+                {
+                    batchable = false;
+                    break;
+                }
+                const auto binding =
+                    publisher->groupedVerifierHistogramBatchBinding();
+                if (!binding ||
+                    !binding->kernel ||
+                    !binding->runtime_table ||
+                    !binding->runtime_layer ||
+                    binding->seq_len != expected_seq_len ||
+                    binding->num_experts <= 0 ||
+                    binding->top_k <= 0)
+                {
+                    batchable = false;
+                    break;
+                }
+                if (idx == 0u)
+                {
+                    first = binding;
+                }
+                else if (binding->runtime_table != first->runtime_table ||
+                         binding->seq_len != first->seq_len ||
+                         binding->num_experts != first->num_experts ||
+                         binding->top_k != first->top_k ||
+                         binding->runtime_layer != first->runtime_layer + idx)
+                {
+                    batchable = false;
+                    break;
+                }
+            }
+            if (batchable && first)
+            {
+                try
+                {
+                    first->runtime_table->recordDecodeHistogramProducerStream(
+                        stream);
+                }
+                catch (const std::exception &error)
+                {
+                    LOG_ERROR(
+                        "[MTPSpeculativeStatePublicationStage] Batched deferred "
+                        "MoE histogram producer was not prepared before enqueue"
+                        << " reason=" << error.what());
+                    return false;
+                }
+                const MoEKernelLaunchContext launch{
+                    .stream = stream,
+                    .workspace = first->workspace};
+                if (!first->kernel->commitGroupedVerifierHistogramsBatch(
+                        launch,
+                        first->runtime_layer,
+                        static_cast<int>(params_.moe_histogram_publishers.size()),
+                        sizeof(DeviceMoELayerRuntime),
+                        params_.accepted_state_counts_device,
+                        params_.publication_ok_flags_device,
+                        params_.request_count,
+                        params_.verifier_rows_per_request,
+                        first->seq_len,
+                        first->num_experts,
+                        first->top_k))
+                {
+                    LOG_ERROR(
+                        "[MTPSpeculativeStatePublicationStage] Backend rejected "
+                        "batched committed MoE verifier history publication"
+                        << " layers=" << params_.moe_histogram_publishers.size());
+                    return false;
+                }
+                return true;
+            }
+        }
+
         for (IMoEGroupedVerifierHistogramPublisher *publisher :
              params_.moe_histogram_publishers)
         {
@@ -677,6 +787,28 @@ namespace llaminar2
         return true;
     }
 
+    bool MTPSpeculativeStatePublicationStage::publishPromptSuffixNextDraft(
+        void *stream) const
+    {
+        if (!params_.prompt_suffix_storage_device)
+            return true;
+        if (!params_.backend->enqueueCommitAndProbePromptSuffix(
+                params_.prompt_suffix_storage_device,
+                params_.generation_response_tokens_device,
+                params_.generation_response_token_stride,
+                params_.generation_control_device,
+                params_.outcome_meta_device,
+                params_.prompt_suffix_draft_tokens_device,
+                params_.prompt_suffix_draft_capacity,
+                params_.device_id.gpu_ordinal(),
+                stream))
+        {
+            LOG_ERROR("[MTPSpeculativeStatePublicationStage] Device H-14 prompt-suffix commit/probe launch failed");
+            return false;
+        }
+        return true;
+    }
+
     bool MTPSpeculativeStatePublicationStage::execute(IDeviceContext *ctx)
     {
         if (!ensureContext(ctx, "MTPSpeculativeStatePublicationStage") || !validate())
@@ -689,7 +821,8 @@ namespace llaminar2
             (params_.authority != Authority::PipelineFollower &&
                 (!publishShiftedKV(stream) || !publishPenaltyHistory(stream))) ||
             !publishVerifierState(stream) ||
-            !publishDynamicMoECommitBoundary(stream))
+            !publishDynamicMoECommitBoundary(stream) ||
+            !publishPromptSuffixNextDraft(stream))
         {
             return false;
         }
@@ -849,6 +982,15 @@ namespace llaminar2
             contract.addPreallocatedOutput(
                 BufferId::MTP_POSITION_IDS,
                 "INT32");
+            if (params_.prompt_suffix_storage_device)
+            {
+                contract.addPreallocatedInOut(
+                    BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                    "INT32");
+                contract.addPreallocatedOutput(
+                    BufferId::STOCHASTIC_DRAFT_SAMPLE_TOKENS,
+                    "INT32");
+            }
         }
         if (params_.request_count == 1)
         {
@@ -933,6 +1075,12 @@ namespace llaminar2
                self.generated_token_counts_device ==
                    other.generated_token_counts_device &&
                self.vocab_size == other.vocab_size &&
+               self.prompt_suffix_storage_device ==
+                   other.prompt_suffix_storage_device &&
+               self.prompt_suffix_draft_tokens_device ==
+                   other.prompt_suffix_draft_tokens_device &&
+               self.prompt_suffix_draft_capacity ==
+                   other.prompt_suffix_draft_capacity &&
                self.verifier_state_stages ==
                    other.verifier_state_stages &&
                self.require_captured_verifier_state ==

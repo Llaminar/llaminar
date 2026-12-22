@@ -50,7 +50,7 @@ namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=n::p;namespace h=q
 /** @brief Actual supported loader format, never a separate backend inventory. */
 std::optional<GGUFTensorType> originalFormat(TensorType type)
 {
-    for(unsigned code=0;code<=unsigned(GGUFTensorType::MXFP4);++code)try {
+    for(unsigned code=0;code<=unsigned(GGUFTensorType::Q2_0);++code)try {
         if(ggufToTensorType(GGUFTensorType(code))==type)return GGUFTensorType(code);
     }catch(const std::invalid_argument&){}
     return std::nullopt;
@@ -98,8 +98,8 @@ auto geometry(const ReplayCase& c,DeviceId device,std::uint32_t slots,std::uint3
         PhysicalMemoryOwner::ActivationArena,DeviceId::cpu());
     return std::tuple{std::move(layout),std::move(physical),std::move(policy),std::move(cpu),std::move(channel),std::move(local),std::move(declarations)};
 }
-/** @brief Bound each process to two formats, each of which retains five General graph slots. */
-constexpr unsigned kLocalHotFormatsPerProcess = 2;
+/** @brief Bound each process to one format (5 General graph slots = 5 GiB host reservation). */
+constexpr unsigned kLocalHotFormatsPerProcess = 1;
 
 /** @return Group count for all original GGUF formats, excluding the internal Q8_1 case. */
 unsigned localHotReplayGroupCount()
@@ -111,15 +111,30 @@ unsigned localHotReplayGroupCount()
 /** @brief Existing inventory, low-key scan pressure, or full-width large-radix correctness. */
 enum class ReplayShape { SmallInventory, LargeRadixScan, LargeRadixWideKey, NextWindowCount, LargeFutureAdoption, SmallProbeBoundary, SmallProbeTiming };
 /**
+ * @brief One original representative format of a narrow-key large trace.
+ *
+ * Each format retains five General graph slots (5 GiB of host reservation).
+ * Both representatives in one process reserved 10 GiB, above the dedicated
+ * preflight host's available RAM, so each runs in its own process.
+ */
+enum class LargeRepresentative { FP32, IQ4_NL };
+/** @return The original GGUF declaration selected by @p representative. */
+constexpr GGUFTensorType representativeFormat(LargeRepresentative representative)
+{
+    return representative == LargeRepresentative::FP32 ? GGUFTensorType::F32 : GGUFTensorType::IQ4_NL;
+}
+/**
  * @brief Run the exact selected native backend; absence is an error, never a skip.
  * @param device Original requested native participant.
  * @param slots Admitted local slots; the small-boundary sweep includes zero capacity.
  * @param wide Select the original sparse high-key-only inventory.
  * @param shape Immutable original query capacity and finite replay workload.
  * @param group Formats sharing one process reservation in an all-format replay.
+ * @param representative Required for every narrow-key large trace except timing.
  */
 void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
-    ReplayShape shape=ReplayShape::SmallInventory, std::optional<PooledFormatReplayGroup> group=std::nullopt)
+    ReplayShape shape=ReplayShape::SmallInventory, std::optional<PooledFormatReplayGroup> group=std::nullopt,
+    std::optional<LargeRepresentative> representative=std::nullopt)
 {
     if(!hasCPUBackend())initCPUBackend(-1);
     const bool nextWindow=shape==ReplayShape::NextWindowCount;
@@ -132,6 +147,8 @@ void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
     requireProvider(!large || ((slots == 4 || (smallBoundary && slots == 0)) &&
         (wide == largeWideKey || (smallBoundary && wide))),
         "Large native trace requires its exact original four-slot format inventory");
+    requireProvider(representative.has_value() == (large && !wide && !timingMode),
+        "Narrow-key large traces run exactly one representative format per process");
     std::vector<ReplayCase> cases;
     std::size_t supported = 0;
     if(wide)cases.push_back({"UInt64_IQ4_NL",std::make_unique<ProviderFile>(),{7,101,102,ProviderFile::High,900},{}});
@@ -141,6 +158,7 @@ void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
         if(!format){requireProvider(native->native_type()==TensorType::Q8_1,"Canonical format has no original GGUF declaration");continue;}
         if (group && !group->includes(supported++)) continue;
         if (large && *format != GGUFTensorType::F32 && *format != GGUFTensorType::IQ4_NL) continue;
+        if (representative && *format != representativeFormat(*representative)) continue;
         std::vector<std::uint64_t> keys{1,2,3,4,5};
         if (large) { keys.resize(64); std::iota(keys.begin(), keys.end(), 1); }
         cases.push_back({entry.label,std::make_unique<ProviderFile>(*native,*format,columns),std::move(keys),{}});
@@ -155,8 +173,8 @@ void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
         for(std::size_t i=0;i<keys.size();++i)keys[i]=7+i*((qfnRows-16)/keys.size());
         cases.push_back({"QFN_IQ4_NL160",std::make_unique<ProviderFile>(qfnRows,keys),std::move(keys),{}});
     }
-    requireProvider(!scanPressure || cases.size()==2,
-        "Large native trace lost its original FP32/IQ4_NL representative formats");
+    requireProvider(!representative || cases.size()==1,
+        "Large native trace lost its original FP32/IQ4_NL representative format");
     requireProvider(!largeWideKey || cases.size()==1,
         "Wide large-radix trace lost its original sparse IQ4_NL source");
     for(auto& c:cases)for(auto key:c.keys){const auto row=c.file->original(key);c.native.insert(c.native.end(),row.begin(),row.end());}
@@ -617,14 +635,19 @@ void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
 /** @brief Exercise each local-hot format in one process with its original arena and graphs. */
 class LocalHotFormatReplay : public ::testing::TestWithParam<unsigned> {};
 INSTANTIATE_TEST_SUITE_P(FormatGroups, LocalHotFormatReplay, ::testing::Range(0u, localHotReplayGroupCount()));
+/** @brief Exercise each narrow-key large-trace representative in its own process. */
+class LocalHotLargeReplay : public ::testing::TestWithParam<LargeRepresentative> {};
+INSTANTIATE_TEST_SUITE_P(Representatives, LocalHotLargeReplay,
+    ::testing::Values(LargeRepresentative::FP32, LargeRepresentative::IQ4_NL),
+    [](const auto &info) { return info.param == LargeRepresentative::FP32 ? std::string("FP32") : std::string("IQ4_NL"); });
 #define LOCAL_HOT_NATIVE_TESTS(BACKEND,DEVICE) \
 TEST_P(LocalHotFormatReplay,BACKEND##_AllFormatsC0){replayLocal(DEVICE,0,false,ReplayShape::SmallInventory,PooledFormatReplayGroup(GetParam(),localHotReplayGroupCount()));} \
 TEST_P(LocalHotFormatReplay,BACKEND##_AllFormatsPositive){replayLocal(DEVICE,4,false,ReplayShape::SmallInventory,PooledFormatReplayGroup(GetParam(),localHotReplayGroupCount()));} \
 TEST(PooledLocalHotNative,BACKEND##_WideKeyPositive){replayLocal(DEVICE,4,true);} \
-TEST(PooledLocalHotNative,BACKEND##_LargeRadixScan){replayLocal(DEVICE,4,false,ReplayShape::LargeRadixScan);} \
-TEST(PooledLocalHotNative,BACKEND##_LargeFutureAdoption){replayLocal(DEVICE,4,false,ReplayShape::LargeFutureAdoption);} \
-TEST(PooledLocalHotNative,BACKEND##_SmallProbeBoundary){replayLocal(DEVICE,4,false,ReplayShape::SmallProbeBoundary);} \
-TEST(PooledLocalHotNative,BACKEND##_SmallProbeBoundaryC0){replayLocal(DEVICE,0,false,ReplayShape::SmallProbeBoundary);} \
+TEST_P(LocalHotLargeReplay,BACKEND##_LargeRadixScan){replayLocal(DEVICE,4,false,ReplayShape::LargeRadixScan,std::nullopt,GetParam());} \
+TEST_P(LocalHotLargeReplay,BACKEND##_LargeFutureAdoption){replayLocal(DEVICE,4,false,ReplayShape::LargeFutureAdoption,std::nullopt,GetParam());} \
+TEST_P(LocalHotLargeReplay,BACKEND##_SmallProbeBoundary){replayLocal(DEVICE,4,false,ReplayShape::SmallProbeBoundary,std::nullopt,GetParam());} \
+TEST_P(LocalHotLargeReplay,BACKEND##_SmallProbeBoundaryC0){replayLocal(DEVICE,0,false,ReplayShape::SmallProbeBoundary,std::nullopt,GetParam());} \
 TEST(PooledLocalHotNative,BACKEND##_SmallProbeBoundaryWideKey){replayLocal(DEVICE,4,true,ReplayShape::SmallProbeBoundary);} \
 TEST(PooledLocalHotNative,BACKEND##_SmallProbeBoundaryWideKeyC0){replayLocal(DEVICE,0,true,ReplayShape::SmallProbeBoundary);} \
 TEST(PooledLocalHotNative,BACKEND##_SmallProbeTiming){replayLocal(DEVICE,4,false,ReplayShape::SmallProbeTiming);} \

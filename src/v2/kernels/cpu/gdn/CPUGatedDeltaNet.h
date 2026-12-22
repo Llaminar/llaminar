@@ -209,6 +209,28 @@ namespace llaminar2
             int n_heads, int d_k, int d_v,
             bool use_qk_l2norm) override;
 
+        /**
+         * @brief Pre-size single-token decode scratch on the owner thread before entering an OpenMP team.
+         * @param n_k_heads Key/query head count.
+         * @param n_heads Local value head count.
+         * @param d_k Key/query dimension per head.
+         */
+        void prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k);
+
+        /**
+         * @brief Execute one-token merged-QKV GDN recurrence inside the caller's active OpenMP team.
+         * @pre @ref prepareMergedDecodeScratch was called on the owner thread before the team started.
+         * @details Preserves exact bitwise arithmetic of @ref chunkForwardMergedQKV for `seq_len=1`
+         *          with zero extra OpenMP forks and zero per-call heap allocations.
+         */
+        bool executeMergedDecodeInTeam(
+            const float *merged_qkv, int qkv_stride,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output, float *state,
+            int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm);
+
     private:
         /// Serving-row states bound for the next request-batched call (not owned).
         const std::vector<float *> *serving_row_states_ = nullptr;
@@ -284,13 +306,13 @@ namespace llaminar2
         /**
          * @brief Admit persistent query/key and scalar-gate tables before execution.
          * @param seq_len Admitted row capacity for the upcoming grouped call.
-         * @param n_heads Local value-head count.
+         * @param qk_heads Number of independent prepared Q/K heads per token.
+         * @param value_heads Local value-head count and scalar-gate stride.
          * @param d_k Key width of each normalized/adjusted query.
-         * @param d_v Value width, unused by query/gate storage admission.
          * Existing capacities are reused; prepared queries, keys and gates share
          * token/head ownership and are published before epoch contraction.
          */
-        void ensureScratch(int seq_len, int n_heads, int d_k, int d_v);
+        void ensureScratch(int seq_len, int qk_heads, int value_heads, int d_k);
 
         /**
          * @brief Canonical CPU recurrence over an explicit Q/K/V source view.

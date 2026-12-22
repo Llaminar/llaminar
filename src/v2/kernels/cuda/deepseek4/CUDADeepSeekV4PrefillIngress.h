@@ -1,0 +1,73 @@
+/**
+ * @file CUDADeepSeekV4PrefillIngress.h
+ * @brief Native pre-attention compute for an original live DeepSeek-V4 prefill prefix.
+ *
+ * Prefill and decode bind the same immutable operator roles and original
+ * prepared representations, but retain distinct arithmetic/launch policies.
+ * Local projections can publish their original completed compact intervals
+ * and surviving carry inside the same grid. These are explicit typed state
+ * roles; CSA selection and sparse attention remain external consumers.
+ */
+#pragma once
+#include "kernels/common/NativeCooperativeKernel.h"
+
+#include "CUDADeepSeekV4DecodeIngress.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/common/DeviceRowRange.h"
+
+namespace llaminar2::deepseek4::cuda
+{
+    /** @brief The original prefix authority and position storage are borrowed for the whole capture. */
+    struct PrefillIngressBinding
+    {
+        DeviceRowRange rows;
+        DecodeIngressBinding operators; ///< Same physical roles; extent is the original prefill prefix, not M1.
+        std::optional<IngressCompactStateBinding> compressedAttention;
+        std::optional<IngressCompactStateBinding> compressedIndexer;
+        std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
+        /// Original projection family selected by the graph owner from the admitted topology.
+        PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
+    };
+
+    /** @brief Cold-prepared complete pre-attention CUDA prefill program. */
+    class PrefillIngressProgram final
+    {
+    public:
+        /** @brief Validate original views, full prefill arena pack banks and exact compiled cooperative occupancy. */
+        /**
+         * @brief Prepare original grouped target projections for one exact-width verifier child.
+         * @param device Original participant.
+         * @param invocation Prepared original projections, fixed row extent and disjoint workspace.
+         * @param workspaceGeneration Identity of the retained workspace.
+         * @return Cooperative program that produces projections only; bank stages own all cache writes.
+         */
+        [[nodiscard]] static PrefillIngressProgram prepareExactProjections(DeviceId device,
+            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration);
+
+        [[nodiscard]] static PrefillIngressProgram prepare(DeviceId device, const PrefillIngressBinding &invocation,
+            std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /**
+         * @brief Admit one full noncausal draft block with its original raw HC mixer.
+         * @param device Exact prepared CUDA owner.
+         * @param invocation Original prepared Q/KV projections, heads and disjoint K32 workspace.
+         * @param mixer Native sidecar HC mixer for these same fixed rows.
+         * @param workspaceGeneration Original serial workspace identity.
+         * @return Immutable draft definition with no counted-prefill or cache-publication work.
+         */
+        [[nodiscard]] static PrefillIngressProgram prepareDraft(DeviceId device, const DecodeIngressBinding &invocation,
+            const GroupedProjectionArgs &mixer, std::uint64_t workspaceGeneration);
+        /** @brief Record one cooperative node at the exact fixed or device-selected live extent. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+    private:
+        friend class DenseTPPrefillGridControl;
+        struct Impl;
+        /** @brief Validate the common operands and admit the selected compiled entry. */
+        [[nodiscard]] static PrefillIngressProgram seal(DeviceId device, const PrefillIngressBinding &invocation,
+            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, const GroupedProjectionArgs *draftMixer);
+        /** @brief Construct from a backend-owned immutable capture image. */
+        explicit PrefillIngressProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+} // namespace llaminar2::deepseek4::cuda

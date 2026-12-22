@@ -435,6 +435,20 @@ namespace llaminar2
         QWEN4EXP_POOLED_SOURCE_PHASE, ///< Actual provider request/acquire/private-copy/original-order consumer.
         QWEN4EXP_QSA_PREPARE_REPLAY,
 
+        // DeepSeek-V4 participant-local primitives (hyper-connections, compressed sparse attention, routing).
+        DEEPSEEK_V4_HC_READ,
+        DEEPSEEK_V4_HC_WRITE,
+        DEEPSEEK_V4_HC_EXPAND,
+        DEEPSEEK_V4_HEAD_NORM_ROPE,
+        DEEPSEEK_V4_COMPRESSOR_STORE,
+        DEEPSEEK_V4_COMPRESSOR_POOL,
+        DEEPSEEK_V4_RAW_STORE,
+        DEEPSEEK_V4_INDEXER_TOPK,
+        DEEPSEEK_V4_SPARSE_ATTENTION,
+        DEEPSEEK_V4_GROUPED_PROJECTION,
+        DEEPSEEK_V4_ROUTE,
+        DEEPSEEK_V4_SEQUENCE_FRONTIER, ///< Terminal-layer publication of the cache sequence frontier
+
         // GDN (Gated Delta Network) stages
         ATTENTION_OUTPUT_GATE, ///< Sigmoid gate on attention output
         GATED_RMS_NORM,        ///< RMSNorm with learned multiplicative gate
@@ -506,6 +520,11 @@ namespace llaminar2
         QWEN4EXP_BRANCH_CONCAT, ///< Token-owned Dense0 four-branch concatenation.
         MTP_DIRECT_TOKEN_HISTORY_PUBLICATION, ///< Append-only diagnostic identity for direct history commit.
         QWEN4EXP_POOLED_DIRECTED_TRANSFER, ///< Exact participant-local endpoint of an explicit original pooled protocol edge.
+        SHARD_LOCAL_ARGMAX, ///< Participant-local vocabulary-shard argmax packing (val, global_id) pairs before compact gather.
+        NEMOCHONK_GDP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Gated DeltaProduct (P=3) megakernel.
+        NEMOCHONK_MQA_DSA_MEGAKERNEL, ///< Persistent cooperative NemoChonk NoPE Sparse MQA + DSA Lightning Indexer megakernel.
+        NEMOCHONK_FFN_MOE_MEGAKERNEL, ///< Persistent cooperative NemoChonk Dense FFN / Latent Shortcut MoE megakernel.
+        NEMOCHONK_HEAD_MTP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Trunk/MTP readout & input-mix megakernel.
     };
 
     /**
@@ -1256,6 +1275,59 @@ namespace llaminar2
         /** @return Shared capture-dependency rule for actual stages and existing named collective declarations. */
         bool requiresCollectiveRuntimeCapture(bool named_collective=false)const {
             return (isCollectiveStage() || named_collective) && !isParticipantLocalCapturedTransfer();
+        }
+
+        /**
+         * @brief Stage-owned mapped activation packet role(s) carried by a stage or megakernel.
+         *
+         * Standalone batch packet stages and persistent megakernels that absorb mapped
+         * activation dispatch/return packets report their packet ownership through this
+         * typed contract so retained-parent protocol verification never relies on fragile
+         * concrete stage downcasts.
+         */
+        enum class StageOwnedActivationPacketRole : uint8_t
+        {
+            None = 0,
+            Dispatch = 1,
+            Return = 2,
+            DispatchAndReturn = 3,
+        };
+
+        /** @return Stage-owned mapped activation packet ownership for retained-parent discovery. */
+        virtual StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept
+        {
+            return StageOwnedActivationPacketRole::None;
+        }
+
+        /**
+         * @brief Execution mode when a pure-CPU fast-decode loop holds a retained OpenMP team.
+         *
+         * - @c None: stage executes outside any executor-owned outer parallel region.
+         * - @c CollectiveTeam: stage's @c execute(ctx) is invoked collectively by every thread
+         *   of the active OpenMP team (reusing it with zero fork/join).
+         * - @c MasterSingle: stage's @c execute(ctx) runs inside @c OMP_SINGLE (one thread while
+         *   workers wait at the implicit team barrier, e.g. small CPU ShmemSpin allreduces).
+         */
+        enum class CPURetainedTeamMode : uint8_t
+        {
+            None = 0,
+            CollectiveTeam,
+            MasterSingle,
+        };
+
+        /** @return Opt-in retained-team execution mode for pure-CPU fast decode. */
+        virtual CPURetainedTeamMode cpuRetainedTeamMode() const noexcept
+        {
+            return CPURetainedTeamMode::None;
+        }
+
+        /**
+         * @brief Master-thread preparation executed once before entering a retained OpenMP team.
+         * @param ctx Active CPU device context.
+         */
+        virtual void prepareForRetainedTeam(IDeviceContext *ctx)
+        {
+            (void)ctx;
         }
 
         /**

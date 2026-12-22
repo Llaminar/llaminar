@@ -196,6 +196,25 @@ namespace llaminar2
             return p;
         }
 
+        /// Concurrent retained-parent ticket service — lightweight host-service replay.
+        /// Skips GPU timeline, stage dumps, validation, and weight coherence for host
+        /// overlay service stages that already carry pre-bound device/mapped handles.
+        static StageRunPolicy concurrentTicketService()
+        {
+            StageRunPolicy p;
+            p.coherence = false;
+            p.weight_coherence = false;
+            p.mark_dirty = false;
+            p.validation = false;
+            p.profiling = debugEnv().profile.enabled;
+            p.collective_intercept = true;
+            p.timeline = false;
+            p.stage_dump = false;
+            p.snapshot_callback = false;
+            p.pointer_validation = false;
+            return p;
+        }
+
         /// Debug — everything on, including timeline.
         static StageRunPolicy debug()
         {
@@ -889,6 +908,33 @@ namespace llaminar2
         StageTimeline &stageTimeline() { return stage_timeline_; }
         const StageTimeline &stageTimeline() const { return stage_timeline_; }
 
+        /**
+         * @brief RAII scope binding an external per-stage captured-graph timeline.
+         *
+         * While active inside a native graph capture, `executeCore()` records
+         * external timestamp nodes around each stage into @p timeline so replay
+         * can attribute exact GPU time per stage without breaking graph capture.
+         */
+        class ScopedCapturedStageTimeline
+        {
+        public:
+            ScopedCapturedStageTimeline(DeviceGraphExecutor &executor, StageTimeline *timeline) noexcept
+                : executor_(executor), previous_(executor.captured_stage_timeline_)
+            {
+                executor_.captured_stage_timeline_ = timeline;
+            }
+            ~ScopedCapturedStageTimeline() noexcept
+            {
+                executor_.captured_stage_timeline_ = previous_;
+            }
+            ScopedCapturedStageTimeline(const ScopedCapturedStageTimeline &) = delete;
+            ScopedCapturedStageTimeline &operator=(const ScopedCapturedStageTimeline &) = delete;
+
+        private:
+            DeviceGraphExecutor &executor_;
+            StageTimeline *previous_ = nullptr;
+        };
+
         bool executeFastDecode(ComputeGraph &graph, IDeviceContext *ctx,
                                const std::unordered_set<std::string> *collective_nodes = nullptr,
                                GraphSnapshotManifest *snapshot_manifest = nullptr);
@@ -1139,6 +1185,14 @@ namespace llaminar2
          *        own live bytes or setup may bind only their stable addresses.
          * @return Frozen ledger, or nullptr after a precise planning diagnostic.
          */
+        /** @brief Non-owning view of cache-owned side-lane stream and events for concurrent capture. */
+        struct ConcurrentSideLanePlan
+        {
+            void *side_stream = nullptr;
+            std::span<void *const> events{};
+            IWorkerGPUContext *event_worker = nullptr;
+        };
+
         std::unique_ptr<GraphCaptureDependencyLedger>
         planGraphCaptureDependencies(
             ComputeGraph &graph,
@@ -1150,7 +1204,8 @@ namespace llaminar2
             GraphCaptureDependencyLedger::ExternalInputAuthority
                 external_input_authority =
                     GraphCaptureDependencyLedger::ExternalInputAuthority::
-                        RequireReadyBytes);
+                        RequireReadyBytes,
+            const ConcurrentSideLanePlan *concurrent_side_lane = nullptr);
 
         /**
          * @brief Record one complete participant-local graph as a retained child.
@@ -1317,6 +1372,20 @@ namespace llaminar2
         using GraphLaunchDependencyHook =
             std::function<bool(GraphExecutableLaunchPhase phase,
                                void *execution_stream)>;
+
+        /**
+         * @brief Optional hook invoked immediately after a retained parent
+         *        executable is launched onto its capture stream, BEFORE awaiting
+         *        any concurrent CPU ticket service thread.
+         *
+         * Allows hosted generation callers to order their transaction stream
+         * after the parent capture stream and enqueue post-forward sampling
+         * kernels immediately after parent launch so the root GPU executes
+         * argmax/sampling in lockstep with peer GPUs rather than waiting for
+         * host-side CPU ticket-service teardown.
+         */
+        using PostParentLaunchHook =
+            std::function<bool(void *parent_capture_stream)>;
 
         /**
          * @brief Topology contract for native graph materialization and replay.
@@ -1515,6 +1584,13 @@ namespace llaminar2
                 std::vector<IComputeStage *> stages; ///< Stable source stages in execution order.
                 std::vector<uint64_t> stage_variant_signatures; ///< Immutable launch variants.
                 std::vector<GraphSegment::ArenaWriteBinding> arena_writes; ///< Complete deduplicated publication set.
+                /** Capturable Replay-policy stage + pre-resolved non-null stream sealed at capture time. */
+                struct ReplayLaunchPrepEntry
+                {
+                    IComputeStage *stage = nullptr;
+                    void *stream = nullptr;
+                };
+                std::vector<ReplayLaunchPrepEntry> replay_launch_prep_entries;
                 /** Manual segments serviced after the sole parent submission. */
                 std::vector<size_t>
                     concurrent_ticket_service_segment_indices;
@@ -1538,6 +1614,7 @@ namespace llaminar2
                     stages.clear();
                     stage_variant_signatures.clear();
                     arena_writes.clear();
+                    replay_launch_prep_entries.clear();
                     concurrent_ticket_service_segment_indices.clear();
                 }
             };
@@ -1833,6 +1910,8 @@ namespace llaminar2
             RetainedComposedParentReplayPlan retained_composed_parent_replay; ///< Frozen identity/publication plan for @ref retained_parent_capture.
             const void *auxiliary_branch_authority = nullptr; ///< Stable owner identity embedded in every captured branch node.
             std::unique_ptr<IGraphCaptureAuxiliaryBranch> auxiliary_branch; ///< Cache-private parallel branch and event lifetime.
+            void *concurrent_side_stream = nullptr; ///< Persistent side stream for declarative concurrent branches.
+            std::vector<void *> concurrent_side_events; ///< Persistent fork/join events (2 per concurrent side branch).
 
             GraphSegmentCache() = default;
             ~GraphSegmentCache()
@@ -1898,6 +1977,8 @@ namespace llaminar2
                   auxiliary_branch_authority(
                       other.auxiliary_branch_authority),
                   auxiliary_branch(std::move(other.auxiliary_branch)),
+                  concurrent_side_stream(std::exchange(other.concurrent_side_stream, nullptr)),
+                  concurrent_side_events(std::move(other.concurrent_side_events)),
                   original_storage_attachment(std::move(other.original_storage_attachment)),
                   recorded_source_definition(std::move(other.recorded_source_definition))
             {
@@ -1999,6 +2080,8 @@ namespace llaminar2
                     auxiliary_branch_authority =
                         other.auxiliary_branch_authority;
                     auxiliary_branch = std::move(other.auxiliary_branch);
+                    concurrent_side_stream = std::exchange(other.concurrent_side_stream, nullptr);
+                    concurrent_side_events = std::move(other.concurrent_side_events);
                     other.capture_stream = nullptr;
                     other.capture_stream_ownership = CaptureStreamOwnership::None;
                     other.sync_event = nullptr;
@@ -2209,11 +2292,13 @@ namespace llaminar2
             /**
              * @brief Retire native graph resources and invalidate their evidence ID.
              * @param stream_policy Whether to destroy or retain the owned stream.
+             * @param wait_policy How to observe the terminal event before destroying resources.
              *
              * This is a cache-lifetime boundary, not a request data reset. Exact
              * terminal events protect resource retirement before ownership clears.
              */
-            void reset(StreamResetPolicy stream_policy = StreamResetPolicy::Destroy)
+            void reset(StreamResetPolicy stream_policy = StreamResetPolicy::Destroy,
+                       HostFenceWaitPolicy wait_policy = HostFenceWaitPolicy::Blocking)
             {
                 if (original_slot_terminals)
                 {
@@ -2221,7 +2306,7 @@ namespace llaminar2
                         waitForPublishedCaptureStreamTerminal(
                             CaptureStreamTerminalTicket{receipt->generation(),terminal_receipt_identity,gpu_ctx_ref,
                                 original_slot_terminals->eventForObservation(*receipt,gpu_ctx_ref,capture_stream),
-                                capture_stream,*receipt});
+                                capture_stream,*receipt}, wait_policy);
                 }
                 if (terminal_fence_published_generation >
                     terminal_fence_observed_generation)
@@ -2229,11 +2314,11 @@ namespace llaminar2
                     waitForPublishedCaptureStreamTerminal(
                         CaptureStreamTerminalTicket{
                             terminal_fence_published_generation,terminal_receipt_identity,
-                            gpu_ctx_ref,terminal_event,capture_stream});
+                            gpu_ctx_ref,terminal_event,capture_stream}, wait_policy);
                 }
                 else
                 {
-                    waitForCaptureStreamFence();
+                    waitForCaptureStreamFence(wait_policy);
                 }
                 // The parent owns clones of every child graph. Destroy it first
                 // so no backend child-node lifetime can outlive its source cache.
@@ -2275,6 +2360,7 @@ namespace llaminar2
                 {
                     snapshot_manifest.clear();
                     snapshot_configuration_epoch = 0;
+                    destroyConcurrentSideLaneResources();
                     destroyTerminalEvent();
                     destroyCaptureStream();
                 }
@@ -2504,6 +2590,12 @@ namespace llaminar2
             /** Destroy both directional handoff events if they exist. */
             void destroySyncEvent();
 
+            /** Materialize persistent side stream and 2*branch_count events for concurrent side-lane capture. */
+            bool ensureConcurrentSideLaneResources(IWorkerGPUContext *ctx, size_t branch_count);
+
+            /** Destroy persistent side stream and fork/join events on cache teardown. */
+            void destroyConcurrentSideLaneResources();
+
             /** Destroy the dedicated exact-terminal event, if prepared. */
             void destroyTerminalEvent();
 
@@ -2658,7 +2750,8 @@ namespace llaminar2
                                                           CaptureInstantiateAndLaunch,
                                               GraphCaptureAuxiliaryBranchFactory
                                                   auxiliary_branch_factory = {},
-                                              CapturedVerifierExtent captured_verifier_extent = {});
+                                              CapturedVerifierExtent captured_verifier_extent = {},
+                                              PostParentLaunchHook post_parent_launch = {});
 
         /**
          * @brief Policy object for decode capture/replay execution mode selection
@@ -2782,7 +2875,8 @@ namespace llaminar2
             IDeviceContext *ctx,
             IWorkerGPUContext *gpu_ctx,
             uint64_t current_step,
-            std::span<const size_t> segment_indices);
+            std::span<const size_t> segment_indices,
+            const PostParentLaunchHook &post_parent_launch = {});
 
         /**
          * @brief Create the ticket worker before a retained transaction can launch.
@@ -2795,6 +2889,7 @@ namespace llaminar2
         ICollectiveContext *collective_ctx_ = nullptr; ///< Optional collective context (not owned)
         BufferArena *arena_ = nullptr;                 ///< Optional arena for contract coherence (not owned)
         StageTimeline stage_timeline_;                 ///< GPU event-based per-stage timeline profiler
+        StageTimeline *captured_stage_timeline_ = nullptr; ///< Optional external timeline recorded into active native capture
         bool stage_timeline_info_populated_ = false;   ///< True after first setStageInfo pass (names never change)
         bool weights_session_cohered_ = false;         ///< True after first forward completes weight coherence for all nodes
         uint64_t snapshot_configuration_epoch_ = 1;   ///< Current semantic snapshot graph-topology identity.

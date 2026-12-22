@@ -303,6 +303,27 @@ namespace llaminar2
             moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens;
         uint64_t minimum_net_benefit_ns = 0;
         uint64_t minimum_residency_generations = 2;
+        /** Minimum single-window hits to admit a cold expert (<=1 disables). */
+        uint32_t admission_min_hits =
+            moe_rebalance_policy::kDefaultAdmissionMinHits;
+        /** Minimum 2-bit saturating seen-window count to admit a cold expert (<=1 disables). */
+        uint32_t admission_min_seen =
+            moe_rebalance_policy::kDefaultAdmissionMinSeen;
+        /** Wave period for 2-bit seen-window right-shift decay (0 disables). */
+        uint32_t admission_decay_wave_period =
+            moe_rebalance_policy::kDefaultAdmissionDecayWavePeriod;
+        /** Minimum promoted/demoted demand ratio per mille for cross-tier cycles (<=1000 disables). */
+        uint32_t score_margin_permille =
+            moe_rebalance_policy::kDefaultDynamicScoreMarginPerMille;
+        /** Per-layer cycle cap during Prefill shadow priming (0 uses layout default). */
+        uint32_t prefill_prime_max_cycles_per_layer =
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxCyclesPerLayer;
+        /** Track 100 asynchronous pricing: old-epoch ns per routed token (0 = legacy blocking cost). */
+        uint64_t token_period_ns = 0;
+        /** Track 100 extra asynchronous delay outside transfer/repack before epoch publication. */
+        uint64_t extra_async_delay_ns = 0;
+        /** Track 100 exposed publication fence latency in ns (0 if already in interference). */
+        uint64_t publish_fence_ns = 0;
 
         /** @return Whether every arithmetic and lifecycle field is usable. */
         [[nodiscard]] bool valid() const noexcept;
@@ -381,6 +402,8 @@ namespace llaminar2
         uint64_t projected_net_benefit_ns = 0;
         uint64_t payoff_rejected_cycles = 0;
         uint64_t residency_rejected_cycles = 0;
+        /** True when Track 100 lag-adjusted asynchronous pricing governed net benefit. */
+        bool async_wall_pricing = false;
 
         /** @return Whether disabled-zero or enabled evidence is coherent. */
         [[nodiscard]] bool valid(bool has_migrations) const noexcept;

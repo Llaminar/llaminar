@@ -12,7 +12,13 @@
 #include "../../fixtures/planning/RecordedHostServicePlanning.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "planning/WorkspaceMemoryEstimator.h"
+#include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "config/OrchestrationConfig.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarFixture.h"
@@ -23,6 +29,7 @@
 #include "fixtures/planning/RecordedNgramOrdering.h"
 #include <gtest/gtest.h>
 #include <limits>
+#include <set>
 
 namespace llaminar2
 {
@@ -71,6 +78,7 @@ namespace llaminar2
             /** @brief Prepare a declared rank namespace and model/retained MTP geometry. */
             explicit MemoryInputsFixture(DeviceType backend, int world_size = 1)
             {
+                model.architecture = "qwen35moe";
                 model.n_layers = 3;
                 model.mtp_layer_count = 1;
                 model.expert_count = 8;
@@ -137,6 +145,145 @@ namespace llaminar2
                     .has_embedding = rank.has_embedding, .has_lm_head = rank.has_lm_head};
             }
         };
+    }
+
+    /** @test A single live row cannot borrow another request family's serial directory. */
+    TEST(MoEOverlayMemoryPlanInputs, HostedDispatchRequiresSealedOrdinaryAuthority)
+    {
+        const MTPRuntimeConfig no_predictor{};
+        const auto admitted_family = deepseek4::OrdinaryResidentRequest::from(1, no_predictor);
+        ASSERT_TRUE(admitted_family);
+        for (const int held : {0, 2, 3, 8})
+            EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(held, no_predictor));
+        auto predictor = no_predictor;
+        predictor.enabled = true;
+        EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(1, predictor));
+        predictor.enabled = false;
+        predictor.graph_capacity_draft_tokens = 1;
+        EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(1, predictor));
+        ForwardInput fwd{};
+        fwd.batch_size = 1;
+        fwd.execution_role = ForwardExecutionRole::MainInference;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::Execute;
+        EXPECT_TRUE(admitted_family->admits(fwd));
+        fwd.batch_size = 2;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+        fwd.batch_size = 1;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
+        EXPECT_TRUE(admitted_family->admits(fwd));
+        fwd.execution_role = ForwardExecutionRole::MTPCondition;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+        fwd.execution_role = ForwardExecutionRole::MainInference;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+
+        auto plan = topology(DeviceType::CUDA);
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        auto &continuation = plan.domains.front();
+        continuation.scope = ExecutionDomainScope::SINGLE;
+        continuation.participants.resize(1);
+        auto host = continuation;
+        host.name = "local-cpu";
+        host.backend = CollectiveBackendType::MPI;
+        host.participants = {GlobalDeviceAddress::cpu()};
+        plan.domains.push_back(host);
+        plan.routed_tiers.front().fallback = false;
+        plan.routed_tiers.push_back({.name = "capacity", .domain = host.name, .priority = 38, .fallback = true});
+        for (const auto authority : {MoEOverlayAuthorityExecutionKind::Unresolved,
+                                     MoEOverlayAuthorityExecutionKind::DeviceResident})
+        {
+            plan.authority_execution = authority;
+            EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
+        }
+        plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::DenseFullSequence));
+        // A multi-rank world with a hosted CPU tier is the unsupported
+        // TP-GPU-cohort + hosted-CPU composite: it must fail fast, not
+        // silently run the CPU tier nowhere.
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+        const auto admitted = admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows);
+        ASSERT_TRUE(admitted.has_value());
+        EXPECT_EQ(admitted->source, DeviceId::cuda(0));
+        EXPECT_EQ(admitted->world_rank, 0);
+        EXPECT_EQ(admitted->cpu_members, (std::vector<std::int32_t>{1}));
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 1, 1, MoEExpertTransferMode::SparseTokenRows));
+        plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::LeastLoadedResident;
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+        plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+        plan.first_model_layer = 0;
+        plan.placements = {{.layer = 0, .routed_expert_tier = {0}}};
+        plan.routed_tiers.back().resolved_live_experts_per_layer = {0};
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
+        plan.placements.front().routed_expert_tier = {1};
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows), std::logic_error);
+    }
+
+    /**
+     * @test A tensor-parallel GPU cohort with hosted CPU experts fails fast.
+     * @details The requested 2xCUDA+2xCPU composite is not admitted: the
+     * hosted dispatch topology is the singleton-CUDA form, and any plan that
+     * names CPU expert members but cannot resolve that form previously fell
+     * through to pure LocalIntermediateShard with the CPU tier silently
+     * ignored. That silent collapse is a fail-fast defect: every CPU-member
+     * rejection below is now a hard invalid_argument naming the composite,
+     * while GPU-only plans keep their original "hosted simply not applicable"
+     * answer.
+     */
+    TEST(MoEOverlayMemoryPlanInputs, HostedTensorParallelCompositeFailsFast)
+    {
+        const MTPRuntimeConfig no_predictor{};
+        const auto admitted_family = deepseek4::OrdinaryResidentRequest::from(1, no_predictor);
+        ASSERT_TRUE(admitted_family);
+        auto plan = topology(DeviceType::CUDA);
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        auto &continuation = plan.domains.front();
+        continuation.scope = ExecutionDomainScope::SINGLE;
+        continuation.participants.resize(1);
+        auto host = continuation;
+        host.name = "local-cpu";
+        host.backend = CollectiveBackendType::MPI;
+        host.participants = {GlobalDeviceAddress::cpu()};
+        plan.domains.push_back(host);
+        plan.routed_tiers.front().fallback = false;
+        plan.routed_tiers.push_back({.name = "capacity", .domain = host.name, .priority = 38, .fallback = true});
+        plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
+
+        // Control: the admitted singleton-CUDA continuation + CPU member form
+        // still resolves (unchanged behavior for admitted topologies).
+        ASSERT_TRUE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
+
+        // Instance (a): both cards on one node, one rank owns a 2-GPU
+        // continuation (TP cohort) plus its socket's CPU experts.
+        auto tp = plan;
+        tp.domains.front().participants.push_back(
+            GlobalDeviceAddress::fromLocalDeviceId(DeviceId(DeviceType::CUDA, 1), "local", 1));
+        EXPECT_THROW((void)admitted_family->hostedTopology(tp, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Instance (b): one card per node, two ranks, a CPU member per rank.
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Tensor-sharded expert ownership with a hosted CPU tier is the same
+        // unimplemented composite and must not degrade to a sharded GPU graph.
+        auto sharded = plan;
+        sharded.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        EXPECT_THROW((void)admitted_family->hostedTopology(sharded, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Controls: GPU-only tiered/resident plans (no CPU expert members) keep
+        // the original "hosted is not applicable" answer for both singleton
+        // and two-participant continuations.
+        auto gpu_only = topology(DeviceType::CUDA);
+        gpu_only.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        gpu_only.domains.front().scope = ExecutionDomainScope::SINGLE;
+        gpu_only.domains.front().routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        EXPECT_FALSE(admitted_family->hostedTopology(gpu_only, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
+        auto gpu_tp = gpu_only;
+        gpu_tp.domains.front().participants.resize(2);
+        EXPECT_FALSE(admitted_family->hostedTopology(gpu_tp, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
     }
 
     /**
@@ -264,6 +411,63 @@ namespace llaminar2
         }
         plan.authority_execution = MoEOverlayAuthorityExecutionKind::Unresolved;
         EXPECT_THROW((void)resolveMoEOverlayCapacityAdmissionPolicy(plan, config, 1, 41, 256), std::invalid_argument);
+    }
+
+    TEST(MoEOverlayMemoryPlanInputs, NativeDeepSeekV4ShardOwnsNoCompactEndpoint)
+    {
+        using Path = GPUIntermediateShardGraphPath;
+        auto plan = topology(DeviceType::CUDA);
+        plan.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false),
+                  Path::NativeShardWithoutCompactEndpoint);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, true), Path::NativeShard);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), false, true, false), Path::GenericEndpoint);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, false, false), Path::NativeShard);
+        auto cpu = topology(DeviceType::CPU).domains.front();
+        cpu.name = "host-endpoint";
+        cpu.scope = ExecutionDomainScope::NODE_LOCAL;
+        cpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        plan.domains.push_back(cpu);
+        plan.routed_tiers.push_back({.name = "host", .domain = cpu.name});
+        EXPECT_NE(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false),
+                  Path::NativeShardWithoutCompactEndpoint);
+    }
+
+    TEST(MoEOverlayMemoryPlanInputs, GenericRoutedProjectionQuoteFollowsGraphPath)
+    {
+        using Path = GPUIntermediateShardGraphPath;
+        ModelMemoryProfile profile;
+        profile.architecture = "deepseek4";
+        profile.n_layers = 1;
+        const TensorSizeInfo routed{.name = "blk.0.ffn_gate_exps.weight", .quant_type = "Q8_0",
+            .elements = 128u * 128u, .K = 128, .layer_index = 0};
+        const TensorSizeInfo ordinary{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "Q8_0",
+            .elements = 128u * 128u, .K = 128, .layer_index = 0};
+        auto plan = topology(DeviceType::CUDA);
+        plan.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        const auto check = [&](Path path, bool generic_routed) {
+            SCOPED_TRACE(static_cast<int>(path));
+            WorkspaceMemoryGeometry geometry{.device = DeviceId::cuda(0), .last_layer = 0,
+                .routed_projection_workspace = routedProjectionWorkspaceOwnership(path)};
+            EXPECT_EQ(WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+                routed, profile, geometry), generic_routed);
+            EXPECT_TRUE(WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+                ordinary, profile, geometry));
+        };
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false), false);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, true), true);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), false, true, false), true);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, false, false), true);
+        auto cpu = topology(DeviceType::CPU).domains.front();
+        cpu.name = "mapped-target";
+        cpu.scope = ExecutionDomainScope::NODE_LOCAL;
+        cpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+        plan.domains.push_back(cpu);
+        plan.routed_tiers.push_back({.name = "host", .domain = cpu.name});
+        const auto mapped = selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false);
+        EXPECT_EQ(mapped, Path::MappedEndpoint);
+        check(mapped, true);
     }
 
     TEST(MoEOverlayMemoryPlanInputs, BackendSymmetryPreservesExactOwnersAndLimits)
@@ -395,6 +599,143 @@ namespace llaminar2
             ASSERT_FALSE(input.host_demand_memory);
             input.host_demand_memory = evidence;
             EXPECT_THROW((void)test::planWithRecordedHostServices(input), std::invalid_argument);
+        }
+    }
+
+    /** @test CUDA admission refuses an installed builder lacking its arrival declaration. */
+    TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalAdmissionRequiresBuilderDeclaration)
+    {
+        MemoryInputsFixture fixture(DeviceType::CUDA);
+        fixture.model.architecture = "overlay-arrival-declaration-negative-control";
+        GraphBuilderRegistry::registerFactory(fixture.model.architecture,
+            [](const GraphConfig &, std::shared_ptr<IMPIContext>) { return std::shared_ptr<IGraphBuilder>{}; });
+        ASSERT_TRUE(GraphBuilderRegistry::isSupported(fixture.model.architecture));
+        try
+        {
+            (void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64);
+            FAIL() << "CUDA ExpertOverlay admission accepted a builder with no arrival declaration";
+        }
+        catch (const std::invalid_argument &error)
+        {
+            EXPECT_STREQ(error.what(), "CUDA ExpertOverlay graph builder 'overlay-arrival-declaration-negative-control' "
+                "has no native arrival-site declaration for physical-memory admission");
+        }
+    }
+
+    /**
+     * @test Every installed routed-MoE builder declares its CUDA arrival sites.
+     *
+     * A builder registered without the declaration admits single-device
+     * placements but rejects every CUDA ExpertOverlay plan at startup. The
+     * classification below names every built-in architecture, so a new
+     * registration must state whether it lowers routed MoE layers.
+     */
+    TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder)
+    {
+        const std::set<std::string> routed_moe{"deepseek4", "qwen35moe", "qwen4exp"};
+        const std::set<std::string> dense{"qwen2", "qwen3", "qwen35"};
+        // Routed MoE fused inside resident persistent per-layer megakernels: no
+        // ExpertOverlay arrival sites exist, so CUDA overlay admission must refuse it.
+        const std::set<std::string> fused_resident_moe{"nemochonk"};
+        for (const auto &architecture : GraphBuilderRegistry::supportedArchitectures())
+        {
+            if (architecture.rfind("overlay-arrival-declaration-", 0) == 0)
+                continue;
+            EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture) ||
+                        fused_resident_moe.count(architecture))
+                << "Unclassified graph builder '" << architecture << "'";
+        }
+        for (const auto &architecture : routed_moe)
+        {
+            SCOPED_TRACE(architecture);
+            EXPECT_EQ(GraphBuilderRegistry::requireArrivalDeclaration(architecture),
+                &DeviceMoEArrivalForwardDeclaration::declare);
+            MemoryInputsFixture fixture(DeviceType::CUDA);
+            fixture.model.architecture = architecture;
+            EXPECT_NO_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64));
+        }
+        for (const auto &architecture : fused_resident_moe)
+        {
+            SCOPED_TRACE(architecture);
+            MemoryInputsFixture fixture(DeviceType::CUDA);
+            fixture.model.architecture = architecture;
+            EXPECT_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64), std::invalid_argument);
+        }
+    }
+
+    /** @test Native arrival increments require an actual base executable slot per owner. */
+    TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalCensusRequiresBaseExecutableSlots)
+    {
+        const auto device = DeviceId::cuda(0);
+        auto inventory = CapturedGraphExecutableInventory::monolithic(2);
+        const auto base = estimateCapturedGraphExecutableBytes(device, inventory);
+        inventory.cuda_arrival_owners.add({CUDAArrivalOwnerRole::PrefixDecode, 1u, 1u});
+        inventory.cuda_arrival_owners.add({CUDAArrivalOwnerRole::RestoredPrefixBridge, 1u, 1u});
+        EXPECT_EQ(estimateCapturedGraphExecutableBytes(device, inventory) - base,
+            2u * quoteCUDALiveLaunchReservationBytes(1u));
+        inventory.cuda_arrival_owners.add({CUDAArrivalOwnerRole::PrefixRehydration, 1u, 1u});
+        EXPECT_THROW((void)estimateCapturedGraphExecutableBytes(device, inventory), std::invalid_argument);
+    }
+
+    /** @test Native DeepSeek work handles count live definitions, not selectors, rows, or CPU cutpoints. */
+    TEST(MoEOverlayMemoryPlanInputs, DeepSeekV4ResidentCUDAWorkHandleGeometry)
+    {
+        using namespace llaminar2::deepseek4;
+        using Phase = CUDAArrivalPhase;
+        using Attention = CUDAArrivalAttention;
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 43u, 21u), 193u);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 43u, 21u), 43u);
+        for (const auto phase : {Phase::CountedPrefill, Phase::FixedDecodePosition})
+        {
+            const auto one = ingressCUDAArrivalSites(phase) + postCUDAArrivalSites(phase);
+            EXPECT_EQ(residentCUDAArrivalSites(phase, 1u, 0u),
+                one + nativeAttentionCUDAArrivalSites(phase, Attention::WindowOrExhaustive));
+            EXPECT_EQ(residentCUDAArrivalSites(phase, 1u, 1u),
+                one + nativeAttentionCUDAArrivalSites(phase, Attention::Selected));
+            EXPECT_THROW((void)residentCUDAArrivalSites(phase, 0u, 0u), std::invalid_argument);
+            EXPECT_THROW((void)residentCUDAArrivalSites(phase, 3u, 4u), std::invalid_argument);
+        }
+        EXPECT_THROW((void)residentCUDAArrivalSites(Phase::CountedPrefill, std::numeric_limits<std::size_t>::max(), 1u),
+            std::overflow_error);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 61u, 61u), 61u);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 257u, 19u), 1047u);
+    }
+
+    /** @test Prefix policy cannot change epoch-owned CUDA arrival or physical executable counts. */
+    TEST(MoEOverlayMemoryPlanInputs, CUDAPrefixEnablementPreservesEpochOwnedArrivalBOM)
+    {
+        MemoryInputsFixture fixture(DeviceType::CUDA);
+        fixture.rank.runtime.moe_routed_prefill.least_loaded_min_routed_rows = 16;
+        auto &domain = fixture.config.moe_routed_expert_plan->domains.front();
+        fixture.rank.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+        using Role = CUDAArrivalOwnerRole;
+        for (const auto assignment : {RoutedExpertAssignmentPolicy::StaticOwner,
+                                      RoutedExpertAssignmentPolicy::LeastLoadedResident})
+        {
+            domain.routed_prefill_assignment_policy = assignment;
+            fixture.execution = resolveMoEExpertOverlayExecutionPlan(fixture.config.moe_routed_expert_plan,
+                {.current_world_rank = 0, .world_size = 1});
+            fixture.rank.runtime.prefix_cache.enabled = false;
+            const auto cold = buildMoEOverlayMemoryPlanInputs(fixture.request(), 64);
+            fixture.rank.runtime.prefix_cache.enabled = true;
+            const auto warm = buildMoEOverlayMemoryPlanInputs(fixture.request(), 64);
+            const auto &inventory = warm.local_capacity.captured_graph_plan.resident_executables;
+            const auto &control = cold.local_capacity.captured_graph_plan.resident_executables;
+            EXPECT_EQ(inventory.residentExecutableCount(), control.residentExecutableCount());
+            EXPECT_EQ(inventory.cuda_arrival_owners.reservationBytes(), control.cuda_arrival_owners.reservationBytes());
+            std::size_t prefill_owners = 0;
+            for (const auto &population : inventory.cuda_arrival_owners.populations())
+            {
+                EXPECT_NE(population.role, Role::PrefixDecode);
+                EXPECT_NE(population.role, Role::PrefixRehydration);
+                EXPECT_NE(population.role, Role::RestoredPrefixBridge);
+                if (population.role == Role::Prefill)
+                {
+                    prefill_owners += population.owners;
+                    EXPECT_EQ(population.sites_per_owner, 2u);
+                }
+            }
+            EXPECT_EQ(prefill_owners, assignment == RoutedExpertAssignmentPolicy::StaticOwner ? 0u : 4u);
         }
     }
 

@@ -26,6 +26,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <chrono>
 
 namespace llaminar2
 {
@@ -212,6 +213,12 @@ namespace llaminar2
             saturatingAtomicAdd(
                 inference_progress_tokens_,
                 progress.completed_logical_tokens);
+            if (progress.phase == MoEOverlayInferenceProgressPhase::Prefill)
+            {
+                saturatingAtomicAdd(
+                    prefill_progress_tokens_,
+                    progress.completed_logical_tokens);
+            }
         }
         notifyMaintenanceProgress();
     }
@@ -578,6 +585,8 @@ namespace llaminar2
             notifications_.load(std::memory_order_acquire);
         const std::uint64_t observed_inference_tokens =
             inference_progress_tokens_.load(std::memory_order_acquire);
+        const std::uint64_t observed_prefill_tokens =
+            prefill_progress_tokens_.load(std::memory_order_acquire);
         const MoEOptimizationDemandWindow demand =
             config_.authority->optimizationDemandWindow();
 
@@ -587,13 +596,18 @@ namespace llaminar2
                 ? observed_inference_tokens -
                       reconciled_inference_progress_tokens_
                 : std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t unprobed_prefill_tokens =
+            observed_prefill_tokens >= reconciled_prefill_progress_tokens_
+                ? observed_prefill_tokens - reconciled_prefill_progress_tokens_
+                : std::numeric_limits<std::uint64_t>::max();
         const std::uint64_t remaining_rows =
             demand.remainingRoutedRows();
         const bool host_window_full =
             demand.valid() && remaining_rows == 0u;
         const bool cadence_requests_probe =
             demand.valid() && remaining_rows > 0u &&
-            unprobed_tokens >= remaining_rows;
+            (unprobed_tokens >= remaining_rows ||
+             unprobed_prefill_tokens > 0u);
         const bool reconcile_runtime_sources =
             histogram_runtime_probe_active_ || host_window_full ||
             cadence_requests_probe;
@@ -606,6 +620,7 @@ namespace llaminar2
              * is pending; that later progress must remain visible afterward. */
             histogram_runtime_probe_active_ = true;
             active_histogram_probe_tokens_ = observed_inference_tokens;
+            active_histogram_probe_prefill_tokens_ = observed_prefill_tokens;
             active_histogram_probe_notification_ = observed_notification;
             histogram_runtime_probes_.fetch_add(
                 1u, std::memory_order_relaxed);
@@ -627,10 +642,13 @@ namespace llaminar2
         {
             reconciled_inference_progress_tokens_ =
                 active_histogram_probe_tokens_;
+            reconciled_prefill_progress_tokens_ =
+                active_histogram_probe_prefill_tokens_;
             reconciled_notification =
                 active_histogram_probe_notification_;
             histogram_runtime_probe_active_ = false;
             active_histogram_probe_tokens_ = 0u;
+            active_histogram_probe_prefill_tokens_ = 0u;
             active_histogram_probe_notification_ = 0u;
         }
         else if (result.progress ==
@@ -641,6 +659,8 @@ namespace llaminar2
              * avoids an unnecessary empty runtime-source probe afterward. */
             reconciled_inference_progress_tokens_ =
                 observed_inference_tokens;
+            reconciled_prefill_progress_tokens_ =
+                observed_prefill_tokens;
         }
 
         if (result.progress ==
@@ -733,10 +753,20 @@ namespace llaminar2
                 return;
             }
 
+            const auto poll_state = state_.load(std::memory_order_acquire);
+            const bool active_protocol =
+                poll_state != MoEOverlayMaintenanceState::Waiting &&
+                poll_state != MoEOverlayMaintenanceState::AwaitingDemandActivation &&
+                poll_state != MoEOverlayMaintenanceState::Deferred &&
+                poll_state != MoEOverlayMaintenanceState::Stopped &&
+                poll_state != MoEOverlayMaintenanceState::Failed;
+            const auto poll_wait = active_protocol
+                ? std::min(config_.idle_poll_interval, std::chrono::microseconds(100))
+                : config_.idle_poll_interval;
             std::unique_lock<std::mutex> wake_lock(wake_mutex_);
             wake_cv_.wait_for(
                 wake_lock,
-                config_.idle_poll_interval,
+                poll_wait,
                 [this, &stop_token]
                 {
                     return wake_requested_ || stop_token.stop_requested() ||

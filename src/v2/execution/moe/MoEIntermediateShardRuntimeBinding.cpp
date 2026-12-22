@@ -57,9 +57,12 @@ MoEIntermediateShardDescriptorDeclaration MoEIntermediateShardDescriptorDeclarat
             throw std::invalid_argument("Fragment descriptor declaration requires one original floating precision");
     }
     if(native) {
-        if(!areNativeQuantisedGateUpCodebooksCompatible(
-            canonicalDeviceVnniCodebookId(result.sources_[0].native_quantised),
-            canonicalDeviceVnniCodebookId(result.sources_[1].native_quantised)))
+        const auto gate_cb = canonicalDeviceVnniCodebookId(result.sources_[0].native_quantised);
+        const auto up_cb = canonicalDeviceVnniCodebookId(result.sources_[1].native_quantised);
+        const bool compatible = result.device_.is_cuda()
+            ? areNativeQuantisedIndependentGateUpCodebooksCompatible(gate_cb, up_cb)
+            : areNativeQuantisedGateUpCodebooksCompatible(gate_cb, up_cb);
+        if(!compatible)
             throw std::invalid_argument("Fragment descriptor declaration has incompatible original gate/up policies");
     } else {
         // The closed fragment source/arrival contract retains exact IEEE

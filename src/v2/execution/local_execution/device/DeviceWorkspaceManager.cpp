@@ -76,10 +76,13 @@ namespace llaminar2
              * A failed native allocation leaves a null owner whose destruction
              * rolls back the claim. No second live ledger is maintained here. */
             WorkspaceAllocation(DeviceId device, IBackend *backend, size_t bytes,
-                size_t buffer_count, PhysicalMemoryAllocationLease claim)
+                size_t buffer_count, PhysicalMemoryAllocationLease claim,
+                bool peer_coherent = false)
                 : claim(std::move(claim)), device(device), backend(backend),
                   bytes(bytes), buffer_count(buffer_count),
-                  base(backend->allocate(bytes, device.is_cpu() ? 0 : device.ordinal)) {}
+                  base(peer_coherent
+                           ? backend->allocatePeerCoherent(bytes, device.is_cpu() ? 0 : device.ordinal)
+                           : backend->allocate(bytes, device.is_cpu() ? 0 : device.ordinal)) {}
             WorkspaceAllocation(const WorkspaceAllocation &) = delete;
             WorkspaceAllocation &operator=(const WorkspaceAllocation &) = delete;
 
@@ -164,6 +167,16 @@ namespace llaminar2
             return;
         }
         domain_it->second[slot_] = false;
+    }
+
+    void DeviceWorkspaceManager::setMemoryCoherence(MemoryCoherence coherence)
+    {
+        if (block_ != nullptr || !extension_blocks_.empty())
+        {
+            throw std::logic_error(
+                "DeviceWorkspaceManager::setMemoryCoherence must be called before allocation");
+        }
+        memory_coherence_ = coherence;
     }
 
     DeviceWorkspaceManager::DeviceWorkspaceManager(
@@ -283,6 +296,15 @@ namespace llaminar2
             LOG_WARN("[DeviceWorkspaceManager] Already allocated, call release() first");
             return false;
         }
+
+        // Typed alias regions are placed by the serial-family planner only; the
+        // exclusive single-participant path has no interval-conflict view and
+        // must not silently under-price an alias component.
+        for (const WorkspaceDescriptor &descriptor : requirements.buffers)
+            if (!descriptor.alias_with.empty() || !descriptor.simultaneous_with.empty())
+                throw std::logic_error(
+                    "Workspace alias regions require serial-family planning: '" +
+                    descriptor.name + "'");
 
         if (minimum_primary_block_bytes > budget_bytes_)
         {
@@ -487,12 +509,46 @@ namespace llaminar2
         }
 
         /*
+         * A typed simultaneity declaration is part of the workspace ABI:
+         * both sides must name one another. Alias targets may be absent when
+         * the family genuinely lacks the referenced plane (a different
+         * architecture/policy selected only part of the region); the accounting
+         * treats a missing target as a no-op edge.
+         */
+        for (const WorkspaceDescriptor &descriptor : descriptors)
+        {
+            for (const std::string &other : descriptor.simultaneous_with)
+            {
+                const auto found = index_by_name.find(other);
+                if (found == index_by_name.end())
+                {
+                    plan.error =
+                        "Serial workspace simultaneous target '" + other +
+                        "' of '" + descriptor.name + "' is not a family member";
+                    return plan;
+                }
+                if (!descriptors[found->second].simultaneousWith(descriptor.name))
+                {
+                    plan.error =
+                        "Serial workspace simultaneity must be symmetric for '" +
+                        descriptor.name + "'/'" + other + "'";
+                    return plan;
+                }
+            }
+        }
+
+        /*
          * Each participant is a clique in the interval-conflict graph, but a
          * shared name may expose a larger family capacity than one participant
          * actually touches. Record directional live extents for each co-resident
          * pair: [A][B] is the largest prefix of A used by any participant that
          * also contains B. This lets a compact-only arena reuse the unused tail
          * of a large prefill buffer without lying about A's published capacity.
+         *
+         * A typed alias pair that is not simultaneous is treated like two
+         * event-separated participants: the pair's extents are NOT recorded, so
+         * the planner may share bytes between the two names (rule 15, proven
+         * non-concurrency).
          *
          * A dense size matrix is intentional: production families have
          * hundreds, not millions, of names, and the representation remains
@@ -504,30 +560,52 @@ namespace llaminar2
             std::vector<size_t>(count, size_t{0}));
         for (const WorkspaceRequirements &participant : participants)
         {
-            std::unordered_map<size_t, size_t> live_extent_by_index;
-            live_extent_by_index.reserve(participant.buffers.size());
+            std::unordered_map<size_t, WorkspaceDescriptor> live_by_index;
+            live_by_index.reserve(participant.buffers.size());
             for (const WorkspaceDescriptor &descriptor : participant.buffers)
             {
                 const size_t index = index_by_name.at(descriptor.name);
-                live_extent_by_index[index] =
-                    std::max(
-                        live_extent_by_index[index],
-                        descriptor.size_bytes);
+                auto [it, inserted] = live_by_index.emplace(index, descriptor);
+                if (!inserted)
+                {
+                    // A duplicate declaration cannot add alias permission to an
+                    // existing live interval. It may add a conflict or extend it.
+                    auto &live = it->second;
+                    live.size_bytes = std::max(live.size_bytes, descriptor.size_bytes);
+                    std::erase_if(live.alias_with, [&](const std::string &name) { return !descriptor.mayAlias(name); });
+                    live.simultaneous_with.insert(live.simultaneous_with.end(),
+                        descriptor.simultaneous_with.begin(), descriptor.simultaneous_with.end());
+                }
             }
 
-            std::vector<std::pair<size_t, size_t>> participant_buffers(
-                live_extent_by_index.begin(),
-                live_extent_by_index.end());
+            std::vector<std::pair<size_t, WorkspaceDescriptor>> participant_buffers(live_by_index.begin(), live_by_index.end());
             for (size_t left = 0; left < participant_buffers.size(); ++left)
             {
                 for (size_t right = left + 1;
                      right < participant_buffers.size();
                      ++right)
                 {
-                    const auto [lhs, lhs_extent] =
-                        participant_buffers[left];
-                    const auto [rhs, rhs_extent] =
-                        participant_buffers[right];
+                    const auto &[lhs, lhs_live] = participant_buffers[left];
+                    const auto &[rhs, rhs_live] = participant_buffers[right];
+                    const size_t lhs_extent = lhs_live.size_bytes, rhs_extent = rhs_live.size_bytes;
+                    const bool simultaneous = lhs_live.simultaneousWith(rhs_live.name) ||
+                        rhs_live.simultaneousWith(lhs_live.name);
+                    if (simultaneous)
+                    {
+                        coexistent_live_extents[lhs][rhs] =
+                            std::max(
+                                coexistent_live_extents[lhs][rhs],
+                                lhs_extent);
+                        coexistent_live_extents[rhs][lhs] =
+                            std::max(
+                                coexistent_live_extents[rhs][lhs],
+                                rhs_extent);
+                        continue;
+                    }
+                    const bool aliased =
+                        lhs_live.mayAlias(rhs_live.name) || rhs_live.mayAlias(lhs_live.name);
+                    if (aliased)
+                        continue; // Proven disjoint intervals: bytes may overlap.
                     coexistent_live_extents[lhs][rhs] =
                         std::max(
                             coexistent_live_extents[lhs][rhs],
@@ -1126,6 +1204,25 @@ namespace llaminar2
         occupied.reserve(requirements.buffers.size());
         missing.reserve(requirements.buffers.size());
 
+        // Typed launch-scratch alias region: overlapping published intervals are
+        // legal only for a declared non-simultaneous alias pair (same rule as
+        // planSerialFamily). Any other overlap remains a declaration defect.
+        std::unordered_map<std::string, const WorkspaceDescriptor *>
+            descriptors_by_name;
+        for (const WorkspaceDescriptor &descriptor : requirements.buffers)
+            descriptors_by_name.emplace(descriptor.name, &descriptor);
+        const auto mayOverlap = [&](const std::string &lhs, const std::string &rhs) {
+            const auto lhs_it = descriptors_by_name.find(lhs);
+            const auto rhs_it = descriptors_by_name.find(rhs);
+            if (lhs_it == descriptors_by_name.end() || rhs_it == descriptors_by_name.end())
+                return false;
+            const auto *left = lhs_it->second;
+            const auto *right = rhs_it->second;
+            if (left->simultaneousWith(right->name) || right->simultaneousWith(left->name))
+                return false;
+            return left->mayAlias(right->name) || right->mayAlias(left->name);
+        };
+
         for (const WorkspaceDescriptor &descriptor : requirements.buffers)
         {
             const auto existing = buffers_.find(descriptor.name);
@@ -1171,16 +1268,16 @@ namespace llaminar2
             return lhs.name < rhs.name;
         };
         std::sort(occupied.begin(), occupied.end(), intervalOrder);
-        for (size_t i = 1; i < occupied.size(); ++i)
-        {
-            if (occupied[i].begin < occupied[i - 1].end)
+        for (size_t i = 0; i < occupied.size(); ++i)
+            for (size_t j = i + 1; j < occupied.size() && occupied[j].begin < occupied[i].end; ++j)
             {
+                if (mayOverlap(occupied[i].name, occupied[j].name))
+                    continue; // Declared launch-scratch alias region (rule 15).
                 LOG_ERROR("[DeviceWorkspaceManager] Serial graph participant requests previously published aliases '"
-                          << occupied[i - 1].name << "' and '" << occupied[i].name
+                          << occupied[i].name << "' and '" << occupied[j].name
                           << "' whose primary-block lifetimes overlap; the graph-family declaration is invalid");
                 return false;
             }
-        }
 
         /*
          * Largest-first placement reduces fragmentation for model-sized state
@@ -1403,7 +1500,8 @@ namespace llaminar2
         // Allocate single contiguous block
         int device_ordinal = device_.is_cpu() ? 0 : device_.ordinal;
         auto allocation = std::make_shared<detail::WorkspaceAllocation>(
-            device_, backend, total_size, placements.size(), std::move(allocation_lease));
+            device_, backend, total_size, placements.size(), std::move(allocation_lease),
+            memory_coherence_ == MemoryCoherence::PeerCoherent);
         block_ = allocation->base;
         if (!block_)
         {
@@ -1570,7 +1668,8 @@ namespace llaminar2
         }
 
         auto allocation = std::make_shared<detail::WorkspaceAllocation>(
-            device_, backend, total_size, buffers.size(), std::move(allocation_lease));
+            device_, backend, total_size, buffers.size(), std::move(allocation_lease),
+            memory_coherence_ == MemoryCoherence::PeerCoherent);
         void *extension_base = allocation->base;
         if (!extension_base)
         {

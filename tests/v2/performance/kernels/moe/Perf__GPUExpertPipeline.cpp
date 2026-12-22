@@ -341,7 +341,8 @@ namespace
                 const std::string_view symbol(name);
                 if (symbol.find("moe_prefill_hidden_quantize_rows_kernel") != std::string_view::npos)
                     throw std::runtime_error("Expert duplicated the router Q8 producer");
-                if (symbol.find("rocm_moe_router_hidden_quantize_q8_rows_kernel") != std::string_view::npos)
+                if (symbol.find("rocm_moe_router_hidden_quantize_q8_rows_kernel") != std::string_view::npos ||
+                    symbol.find("rocm_moe_router_hidden_quantize_q8_rows_vec4_kernel") != std::string_view::npos)
                 {
                     if (argument<const float *>(params,0) != publication.source_rows ||
                         argument<int8_t *>(params,1) != publication.quantized_rows ||

@@ -1,6 +1,6 @@
 /**
  * @file BoundedGPUExpertSource.h
- * @brief Immutable native source coordinates read directly into the admitted GPU load ring.
+ * @brief Immutable native dense/expert coordinates read into the admitted GPU load ring.
  *
  * Graph bindings need stable matrix identities before preparation, not CPU copies
  * of selected experts or shared column covers. This metadata-only tensor retains the original sealed
@@ -16,6 +16,9 @@
 #include "tensors/TensorClasses.h"
 #include "tensors/TensorSlice.h"
 #include "loaders/gpu_pipeline/NativeQuantisedRepackColumns.h"
+#include "loaders/gpu_pipeline/WeightVRAMPool.h"
+#include "loaders/GPUPreparedWeightPoolLayout.h"
+#include <optional>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -46,6 +49,8 @@ class BoundedGPUExpertSource final : public TensorBase {
             for (size_t i = 0; i < matrices.size(); ++i) {
                 const auto &matrix = matrices[i];
                 if (matrix.matrix_count != 1 || matrix.assembly || matrix.original != first.original ||
+                    matrix.columns != first.columns ||
+                    (matrix.columns && size_t(matrix.columns->sourceColumns()) != matrix.range.columns) ||
                     matrix.range.rows != first.range.rows || matrix.range.columns != first.range.columns ||
                     matrix.range.first_row != first.range.first_row || matrix.range.first_column != first.range.first_column ||
                     matrix.range.native_row_bytes != first.range.native_row_bytes ||
@@ -145,13 +150,14 @@ public:
     /** @brief Project exactly one original expert identity without materializing its bytes. */
     std::shared_ptr<TensorBase> create_view(const std::vector<size_t> &shape, size_t elements = 0) override
     {
-        const auto &range = reader_->matrices().front().range;
-        const size_t matrix_elements = range.rows * range.columns;
-        if (shape_.size() != 3 || shape != std::vector<size_t>{range.rows, range.columns} ||
+        const auto &first = reader_->matrices().front();
+        const size_t logical_columns = first.finalColumns();
+        const size_t matrix_elements = first.range.rows * logical_columns;
+        if (shape_.size() != 3 || shape != std::vector<size_t>{first.range.rows, logical_columns} ||
             elements % matrix_elements || elements / matrix_elements >= reader_->matrices().size())
             throw std::invalid_argument("Bounded GPU view must name one complete original expert matrix");
         return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(reader_, shape, device_,
-            elements / matrix_elements * range.nativeBytes()));
+            elements / matrix_elements * first.range.nativeBytes(), columns_));
     }
     /** @brief All conversions must consume bounded source windows instead. */
     void to_fp32(float *) const override { reject(); }
@@ -211,15 +217,32 @@ private:
             {original.original_shape[1], count}, device, 0,
             cover.selected));
     }
+    /**
+     * @brief Declare an already authenticated, source-block-aligned dense matrix.
+     * @param loader Original sealed reader, retained by the model.
+     * @param name Exact original GGUF tensor name.
+     * @param matrix Complete source and compact original N/K selection, with no secondary cover.
+     * @param device Actual GPU target allocation identity.
+     * @return Source-only descriptor; preparing it never materializes a host matrix.
+     */
+    static std::shared_ptr<TensorBase> declareDense(IModelLoader &loader, const std::string &name,
+        NativeWeightSourceProjection matrix, DeviceId device)
+    {
+        if (!device.is_gpu() || matrix.original.original_shape.size() != 2 || matrix.range.original_expert != 0)
+            throw std::invalid_argument("Bounded GPU dense source requires an original unbatched matrix");
+        const std::vector<size_t> shape{matrix.range.rows, matrix.range.columns};
+        auto reader = std::make_shared<const Reader>(loader, name, std::vector{std::move(matrix)});
+        return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(std::move(reader), shape, device, 0));
+    }
     /** @brief Construct the original parent's passive metadata from the canonical native projection resolver. */
     static std::shared_ptr<TensorBase> declare(IModelLoader &loader, const std::string &name,
         std::vector<NativeWeightSourceProjection> matrices, DeviceId device)
     {
         if (!device.is_gpu()) throw std::invalid_argument("Bounded GPU source requires its original GPU target");
         auto reader = std::make_shared<const Reader>(loader, name, std::move(matrices));
-        const auto &range = reader->matrices().front().range;
+        const auto &first = reader->matrices().front();
         return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(reader,
-            {range.columns, range.rows, reader->matrices().size()}, device, 0));
+            {first.finalColumns(), first.range.rows, reader->matrices().size()}, device, 0, first.columns));
     }
     /** @brief Retain metadata and an original reader, never physical source storage. */
     BoundedGPUExpertSource(std::shared_ptr<const Reader> reader, std::vector<size_t> shape, DeviceId device, size_t offset,
@@ -258,11 +281,50 @@ inline const BoundedGPUExpertSource *boundedGPUWeightSource(const TensorBase &te
     return bounded;
 }
 
+/**
+ * @brief Source-superblock phase of a GPU weight operand's first prepared K block.
+ * @return firstBlock() % 8 of a bounded column selection; zero for whole-K sources.
+ */
+inline std::uint32_t gpuWeightSourceSuperblockPhase(const TensorBase &tensor)
+{
+    const auto *bounded = boundedGPUWeightSource(tensor);
+    return bounded && bounded->columns() ? static_cast<std::uint32_t>(bounded->columns()->firstBlock() % 8) : 0u;
+}
+
 /** @return Canonical source format from either real raw storage or bounded metadata, without advertising unpacking. */
 inline const NativeQuantisedFormatInfo *gpuWeightSourceFormat(const TensorBase &tensor)
 {
     if (const auto *source = boundedGPUWeightSource(tensor)) return source->format();
     const auto *unpackable = dynamic_cast<const IINT8Unpackable *>(&tensor);
     return unpackable ? unpackable->vnniFormatInfo() : nullptr;
+}
+
+/**
+ * @brief The pool metadata declaration for one prepared GPU weight operand.
+ *
+ * The single producer-side decision shared by model loading and every test
+ * harness that plans a matrix: immutable source-native superblock weights on a
+ * codable device are superblock-coded (phase of the operand's first prepared
+ * K block); every other matrix keeps per-block planes. KernelFactory binding
+ * applies the same predicate and rejects a slot declared otherwise.
+ */
+inline std::optional<WeightVRAMPool::SuperblockCodedMetadata> gpuPreparedWeightCodedDeclaration(
+    const NativeQuantisedFormatInfo &source, GPUPreparedWeightPoolLayout layout, DeviceId device,
+    std::uint32_t superblock_phase = 0)
+{
+    if (!gpuPreparedSuperblockCoded(source, layout, device))
+        return std::nullopt;
+    return WeightVRAMPool::SuperblockCodedMetadata{canonicalDeviceVnniCodebookId(source), superblock_phase};
+}
+
+/** @brief Tensor form: source format and superblock phase come from the operand itself. */
+inline std::optional<WeightVRAMPool::SuperblockCodedMetadata> gpuPreparedWeightCodedDeclaration(
+    const TensorBase &tensor, GPUPreparedWeightPoolLayout layout, DeviceId device)
+{
+    const auto *source = gpuWeightSourceFormat(tensor);
+    if (!source || !gpuPreparedSuperblockCoded(*source, layout, device))
+        return std::nullopt;
+    return WeightVRAMPool::SuperblockCodedMetadata{canonicalDeviceVnniCodebookId(*source),
+                                                   gpuWeightSourceSuperblockPhase(tensor)};
 }
 } // namespace llaminar2

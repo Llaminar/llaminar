@@ -441,7 +441,8 @@ void prove(const Geometry &geometry, Observation observation, int profile_m=0)
                         ASSERT_EQ(launch.blockDim.x,256u);
                         ASSERT_EQ(launch.gridDim.x,unsigned(std::min(1024,(m*k+255)/256)));
                     }
-                    if (name.find("quantizeActivationsQ8_blockwise_v4_with_sums_kernel") != std::string_view::npos) {
+                    const bool is_f4_quant = name.find("quantizeActivationsQ8_blockwise_f4_with_sums_kernel") != std::string_view::npos;
+                    if (is_f4_quant || name.find("quantizeActivationsQ8_blockwise_v4_with_sums_kernel") != std::string_view::npos) {
                         families[path][1].push_back(node);
                         ASSERT_NE(name.find("ILb0E"),std::string_view::npos);
                         ASSERT_EQ(*static_cast<const float **>(launch.kernelParams[0]),compact[path]->gpu_data_ptr());
@@ -451,8 +452,15 @@ void prove(const Geometry &geometry, Observation observation, int profile_m=0)
                         ASSERT_EQ(*static_cast<int *>(launch.kernelParams[4]),m);
                         ASSERT_EQ(*static_cast<int *>(launch.kernelParams[5]),k);
                         ASSERT_EQ(*static_cast<int *>(launch.kernelParams[6]),k/32);
-                        ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[7])->captureIdentity(),rows.captureIdentity());
-                        ASSERT_EQ(launch.gridDim.x,unsigned(m*(k/32))); ASSERT_EQ(launch.blockDim.x,32u);
+                        const int total_blocks = m * (k / 32);
+                        if (is_f4_quant) {
+                            ASSERT_EQ(*static_cast<int *>(launch.kernelParams[7]),total_blocks);
+                            ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[8])->captureIdentity(),rows.captureIdentity());
+                            ASSERT_EQ(launch.gridDim.x,unsigned((total_blocks+31)/32)); ASSERT_EQ(launch.blockDim.x,256u);
+                        } else {
+                            ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[7])->captureIdentity(),rows.captureIdentity());
+                            ASSERT_EQ(launch.gridDim.x,unsigned(total_blocks)); ASSERT_EQ(launch.blockDim.x,32u);
+                        }
                     }
                     if (name.find("gemv_native_quantised_reduce_small_m_kernel_t") != std::string_view::npos) {
                         ASSERT_EQ(*static_cast<float **>(launch.kernelParams[1]),outputs[path]->gpu_data_ptr());
@@ -464,6 +472,7 @@ void prove(const Geometry &geometry, Observation observation, int profile_m=0)
                         reduced.emplace_back(reinterpret_cast<uintptr_t>(*static_cast<const float **>(launch.kernelParams[0])),serial_partitions);
                     }
                     if (name.find("gemv_native_quantised_small_m_batched_shared_kernel_t") != std::string_view::npos ||
+                        name.find("gemv_native_quantised_small_m_fused_kb_kernel_t") != std::string_view::npos ||
                         name.find("gemv_native_quantised_small_m_kernel_t") != std::string_view::npos) {
                         ASSERT_FALSE(expected_native);
                         families[path][2].push_back(node);

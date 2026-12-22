@@ -14,7 +14,12 @@
 #include "planning/PlanningObservedResource.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
+#include "execution/local_execution/graph/GraphBuilderRegistry.h"
+#include "utils/DebugEnv.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -27,6 +32,7 @@
 #include <stdexcept>
 #include <set>
 #include "execution/moe/MoEExpertOwnerMap.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEOverlayNoPeerResidency.h"
 
 namespace llaminar2
@@ -267,6 +273,174 @@ std::vector<PhysicalMemoryResource> originalMoEOverlayNativePreparationResources
 
 namespace
 {
+/** @brief Project the CUDA continuation's physical arrival owners from its original source roster. */
+CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
+    const MoEOverlayMemoryPlanInputRequest &request,
+    const MoEOverlayActivationBatchInventory &sources,
+    const MTPGraphOwnerPlan &generation_owners,
+    DeviceGenerationExecutionDomain execution_domain,
+    MTPGenerationParentRole parent_role)
+{
+    CapturedCUDAArrivalOwnerInventory result;
+    const auto &plan = *request.config.moe_routed_expert_plan;
+    const auto &domains = request.execution.domains;
+    const auto continuation = std::find_if(domains.begin(), domains.end(),
+        [&](const auto &domain) { return domain.name == request.execution.base_model_domain; });
+    if (!request.execution.ownsContinuationGraph() || continuation == domains.end() ||
+        !std::any_of(continuation->participants.begin(), continuation->participants.end(),
+            [](const auto &member) { return member.owned_by_current_rank && member.local_device.is_cuda(); }))
+        return result;
+
+    using Source = MoEOverlayActivationBatchInventory::SourceKind;
+    const auto &runtime = request.rank_plan.runtime;
+    const bool deepseek_dense_tp = request.model.deepseek_v4 && runtime.retained_local_tp_assignment;
+    // Retained ordinary DeepSeek-V4 ingress always borrows its original chunk
+    // count, even when that chunk can contain only one row. Other arrival
+    // operators add sites to this same native owner, not another pool.
+    const auto ingressSitesPerLayer = [&](const auto &source) -> std::size_t {
+        return request.model.deepseek_v4 && runtime.batch_size == 1 &&
+            (source.kind == Source::PrefillBucket || source.kind == Source::RequestPrefill ||
+             source.kind == Source::PrefixRehydration)
+                ? deepseek4::ingressCUDAArrivalSites(deepseek4::CUDAArrivalPhase::CountedPrefill) : 0u;
+    };
+    const auto addOwner = [&](const auto &source, std::size_t sites) {
+        result.add({source.kind == Source::PrefixRehydration ? CUDAArrivalOwnerRole::PrefixRehydration
+                                                            : CUDAArrivalOwnerRole::Prefill,
+            request.model_graph_topology_variant_count, sites});
+    };
+    const auto addSource = [&](const auto &source, std::size_t overlay_sites_per_layer) {
+        namespace bytes = captured_graph_memory_detail;
+        auto count = bytes::checkedMultiply(overlay_sites_per_layer, source.model_layers.size(),
+            "CUDA counted prefill sites overflow the original parent");
+        const auto ingress = ingressSitesPerLayer(source);
+        if (deepseek_dense_tp && (ingress || source.kind == Source::Decode))
+        {
+            using Phase = deepseek4::CUDAArrivalPhase;
+            const auto &model = *request.model.deepseek_v4;
+            if (source.model_layers.size() != model.layers || source.model_layers.front() != 0 ||
+                source.model_layers.back() != static_cast<int>(model.layers) - 1)
+                throw std::invalid_argument("DeepSeek-V4 dense TP native handles require the complete original layer roster");
+            if (source.kind == Source::Decode)
+            {
+                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false, false);
+                result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::GenerationParent, request.model_graph_topology_variant_count, sites});
+                return;
+            }
+            // The retained full-depth prefill family can own both entry and
+            // terminal publication (including terminal-request graph shapes).
+            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, true);
+            if (sites > std::numeric_limits<std::size_t>::max() - count)
+                throw std::overflow_error("DeepSeek-V4 total prefill arrival sites overflow size_t");
+            count += sites;
+        }
+        else
+        {
+            const auto sites = bytes::checkedMultiply(ingress, source.model_layers.size(), "CUDA prefill ingress sites overflow");
+            if (sites > std::numeric_limits<std::size_t>::max() - count)
+                throw std::overflow_error("CUDA total prefill arrival sites overflow size_t");
+            count += sites;
+        }
+        addOwner(source, count);
+    };
+    // Host ticket units are compilation fragments of the same original
+    // parent executable, not another native pool per layer. Its one live
+    // post-attention handle replaces the standalone counted payload sites:
+    // release, CPU acquire and canonical materialization are in-grid roles.
+    const auto ordinary_deepseek = request.model.deepseek_v4
+        ? deepseek4::OrdinaryResidentRequest::from(request.graph_family.max_request_count, request.retained_mtp) : std::nullopt;
+    const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
+        ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
+    if (ordinary_deepseek && ordinary_deepseek->hostedTopology(plan, request.rank_plan.rank, request.inventory.world_size, transfer))
+    {
+        if (request.model.expert_used_count <= 0)
+            throw std::invalid_argument("Hosted capture inventory requires a positive top-k");
+        for (const auto &source : sources.sources())
+        {
+            const auto ingress = ingressSitesPerLayer(source);
+            if (!ingress && source.kind != Source::Decode) continue;
+            const auto &geometry = *request.model.deepseek_v4;
+            if (source.model_layers.size() != geometry.layers || source.model_layers.empty() ||
+                source.model_layers.front() != 0 || source.model_layers.back() != static_cast<int>(geometry.layers) - 1 ||
+                geometry.csa_layers > geometry.layers)
+                throw std::invalid_argument("DeepSeek-V4 hosted CUDA attention needs the admitted complete model layer roster");
+            if (source.kind == Source::Decode)
+            {
+                // Both ordinary serving forwards own their own submitted
+                // graph, with distinct host-token vs resident-token input.
+                // Only compact split and CSA shortlist are mutable in decode.
+                const auto sites = deepseek4::residentCUDAArrivalSites(deepseek4::CUDAArrivalPhase::FixedDecodePosition,
+                    source.model_layers.size(), geometry.csa_layers);
+                result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
+                continue;
+            }
+            addOwner(source, deepseek4::residentCUDAArrivalSites(deepseek4::CUDAArrivalPhase::CountedPrefill,
+                source.model_layers.size(), geometry.csa_layers));
+        }
+        return result; // Native TP peer-arrival is a different transport and never shares these owners.
+    }
+
+    const auto declare = GraphBuilderRegistry::requireArrivalDeclaration(request.model.architecture);
+    const auto &env = debugEnv().moe_rebalance;
+    const bool native_transport = env.device_rebalance_maintenance_graph &&
+        continuation->scope == ExecutionDomainScope::RANK_LOCAL &&
+        continuation->participants.size() > 1u && continuation->participants.size() <= kDeviceMoEMaxParticipants &&
+        (continuation->backend == CollectiveBackendType::AUTO || continuation->backend == CollectiveBackendType::NCCL) &&
+        std::all_of(continuation->participants.begin(), continuation->participants.end(),
+            [](const auto &member) { return member.owned_by_current_rank && member.local_device.is_cuda(); });
+    if (!native_transport)
+    {
+        for (const auto &source : sources.sources()) addSource(source, 0u);
+        return result;
+    }
+
+    const auto &policy = request.capacity_policy;
+    const bool maintenance = policy.usesDeviceTransferDirectory() &&
+        policy.device_rebalance_workspace_capacity->usesCollectivePayloadLane();
+    using Arrival = DeviceMoEArrivalForwardDeclaration;
+    if (plan.routed_tiers.empty())
+        throw std::invalid_argument("CUDA arrival-site admission has no original routed tier");
+    const auto tier = std::find_if(plan.domains.begin(), plan.domains.end(),
+        [&](const auto &domain) { return domain.name == plan.routed_tiers.front().domain; });
+    if (tier == plan.domains.end())
+        throw std::invalid_argument("CUDA arrival-site admission has no original routed domain");
+    const auto row_execution = tier->usesParticipantAssignedPrefill()
+        ? RoutedExpertRowExecutionPolicy::ParticipantAssigned : RoutedExpertRowExecutionPolicy::FullyReplicatedLocal;
+    for (const auto &source : sources.sources())
+    {
+        // The overlay builder only declares sites in original ordinary prefill
+        // owners. Its epoch-owned archive role never emits an attached owner.
+        if (source.kind != Source::PrefillBucket && source.kind != Source::RequestPrefill)
+        {
+            addSource(source, 0u);
+            continue;
+        }
+        const auto declaration = declare({
+            .phase = Arrival::Phase::OrdinaryPrefill,
+            .prefix_payload = Arrival::PrefixPayload::OverlayEpochOwned,
+            .row_execution = row_execution,
+            .prefill_assignment = tier->routed_prefill_assignment_policy,
+            .row_count = static_cast<std::uint64_t>(source.maximum_rows),
+            .top_k = static_cast<std::uint64_t>(request.model.expert_used_count),
+            .minimum_routed_rows = runtime.moe_routed_prefill.least_loaded_min_routed_rows,
+        }, Arrival::Transport::NativeLocalTP);
+        addSource(source, declaration.sites());
+    }
+    if (maintenance)
+    {
+        result.add({CUDAArrivalOwnerRole::MaintenanceCopy, 1u, 1u});
+        result.add({CUDAArrivalOwnerRole::StandaloneCadence, 1u, 1u});
+        if (execution_domain == DeviceGenerationExecutionDomain::NativeDomain)
+            result.add({parent_role == MTPGenerationParentRole::PipelineFollower
+                    ? CUDAArrivalOwnerRole::PipelineFollower : CUDAArrivalOwnerRole::GenerationParent,
+                generation_owners.retainsGraphCapacity() ? generation_owners.generationParentGraphSlots()
+                    : request.model.sparseQueryProgramCount(), 1u});
+    }
+    return result;
+}
+
 MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
     const MoEOverlayMemoryPlanInputRequest &request, int resident_prefill_rows,
     const MoEOverlayPipelineStageContribution &contribution)
@@ -324,7 +498,7 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
             participation.domain_name!=domain.name || plan.global_tp_domain_id!=std::optional{participation.domain_id} ||
             participation.devices!=domain.participants || participation.weights!=domain.weights ||
             participation.backend!=domain.backend || participation.my_index_in_domain!=index ||
-            program.backend()!=BackendSelector::resolve(domain.backend,std::vector<DeviceId>(members.size(),DeviceId::cpu())))
+            program.backend()!=NativeCPUCollectiveProgram::resolveBoundExpertShardBackend(domain.backend,members))
             throw std::invalid_argument("CPU pipeline memory changed its original stage/domain/collective scope");
         for(size_t member=0;member<members.size();++member)
             if(members[member].world_rank!=domain.world_ranks[member] ||
@@ -446,11 +620,99 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
     auto graph_owners = serving.mtp_graph_owners;
     if (request.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
         graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
-    const auto captured = resolveMoEOverlayCapturedGraphPlan(
+    auto captured = resolveMoEOverlayCapturedGraphPlan(
         family.main_layer_count, overlay->authority_execution, graph_identities,
         request.model_graph_topology_variant_count,
         family_count + graph_owners.generalAuxiliaryExecutableSlotCount(),
         graph_owners.boundedHelperExecutableSlotCount());
+    // Rank-local CUDA QFN models execute every main forward via persistent
+    // megakernels strictly bounded to <= 448 native nodes (enforced at capture
+    // time by validateExecutableMemoryClass on both Stationary TensorShard and
+    // DeviceResident TieredOverlay topologies).
+    const bool stationary_tensor_shard = hasStationaryTensorShardTopology(*overlay);
+    const bool cuda_mapped_device_resident_overlay =
+        !stationary_tensor_shard &&
+        overlay->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident &&
+        hasCUDAMappedRetainedM1OverlayTopology(*overlay);
+    const bool mapped_gpu_cpu_overlay =
+        !stationary_tensor_shard &&
+        hasMappedGPUCPUIntermediateShardTopology(*overlay);
+    if (request.model.flash_next &&
+        (stationary_tensor_shard || cuda_mapped_device_resident_overlay || mapped_gpu_cpu_overlay) &&
+        request.execution.ownsContinuationGraph())
+    {
+        const auto continuation = std::find_if(
+            request.execution.domains.begin(), request.execution.domains.end(),
+            [&](const auto &domain) { return domain.name == request.execution.base_model_domain; });
+        const bool all_cuda_continuation =
+            continuation != request.execution.domains.end() &&
+            !continuation->participants.empty() &&
+            std::all_of(continuation->participants.begin(), continuation->participants.end(),
+                [](const auto &member) { return member.local_device.is_cuda(); });
+        const bool all_rocm_continuation =
+            continuation != request.execution.domains.end() &&
+            !continuation->participants.empty() &&
+            std::all_of(continuation->participants.begin(), continuation->participants.end(),
+                [](const auto &member) { return member.local_device.is_rocm(); });
+        if (all_cuda_continuation && (stationary_tensor_shard || cuda_mapped_device_resident_overlay))
+        {
+            const std::size_t model_execs =
+                graph_identities * request.model_graph_topology_variant_count;
+            const std::size_t micro_helper_slots =
+                captured.resident_executables.bounded_helper_executable_count;
+            if (stationary_tensor_shard)
+            {
+                // Stationary TensorSharded CUDA QFN executes all routed layers
+                // locally in persistent megakernels and never instantiates overlay
+                // activation-channel transport graphs (`family_count`).
+                // 1L QFN MTP sidecars (Full/Chained/KVOnly) capture <= 40 flat kernel/copy
+                // nodes with zero control/child nodes (measured 0.29 MiB/graph on sm_86)
+                // and are capture-enforced as BoundedFlatHelper (2 MiB/slot, 7x margin).
+                const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
+                captured.resident_executables.auxiliary_executable_count -=
+                    (family_count + sidecar_slots);
+                captured.resident_executables.bounded_helper_executable_count += sidecar_slots;
+            }
+            else
+            {
+                // DeviceResident TieredOverlay CUDA QFN continuation executes all
+                // main forwards (prefill 325-377 nodes, verifier 275-307 nodes,
+                // decode/condition 267-314 nodes, all <= 448) as capture-enforced
+                // BoundedMegakernel graphs, and never instantiates follower
+                // activation-channel graphs (`family_count`). Keep sidecar_slots
+                // in General to match kv_cache_only capture class conservatively.
+                captured.resident_executables.auxiliary_executable_count -= family_count;
+            }
+            captured.resident_executables.bounded_micro_helper_executable_count =
+                micro_helper_slots;
+            // Conditional generation parents import only persistent megakernel
+            // children (measured <= 377 nodes <= 448 on sm_86), so all remaining
+            // auxiliary controller graphs belong in BoundedMegakernel.
+            const std::size_t bounded_aux =
+                graph_owners.samplerHelperGraphSlots() +
+                graph_owners.speculativePublicationGraphSlots() +
+                graph_owners.generationParentGraphSlots();
+            captured.resident_executables.bounded_megakernel_executable_count =
+                model_execs + bounded_aux;
+        }
+        else if (all_rocm_continuation && (stationary_tensor_shard || mapped_gpu_cpu_overlay))
+        {
+            // ROCm QFN continuation GPUs execute persistent megakernels (<= 448 nodes)
+            // and never instantiate follower activation-channel graphs (`family_count`)
+            // on the GPU continuation domain. Tiny 1-to-6-node flat MTP helpers belong in
+            // `bounded_micro_helper_executable_count` (256 KiB/slot), while complete
+            // 300-node megakernel graphs retain the certified 2 MiB HIP kernarg slab unit.
+            const std::size_t micro_helper_slots =
+                captured.resident_executables.bounded_helper_executable_count;
+            if (captured.resident_executables.auxiliary_executable_count >= family_count)
+                captured.resident_executables.auxiliary_executable_count -= family_count;
+            captured.resident_executables.bounded_micro_helper_executable_count =
+                micro_helper_slots;
+        }
+    }
+
+    captured.resident_executables.cuda_arrival_owners = cudaContinuationArrivalOwners(
+        request, *batch_inventory, graph_owners, generation.domain(), parent_role);
 
     std::optional<MoEOverlayHostDemandMemoryPlan> host_demand;
     if (overlay->authority_execution == MoEOverlayAuthorityExecutionKind::HostResident &&
@@ -481,11 +743,14 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
             .rank_inventory = &request.inventory.ranks[plan.rank],
             .cluster_inventory = &request.inventory,
             .rank_execution_kind = request.execution.currentRankPlan().execution_kind,
-            .require_host_memory_authority = request.capacity_policy.usesPhysicalResidencyFabric(),
+            // The --mmproj vision tower always owns a host line on this rank.
+            .require_host_memory_authority = request.capacity_policy.usesPhysicalResidencyFabric() ||
+                request.vision_tower.has_value(),
             .native_pipeline_maintenance_budget = request.native_pipeline_maintenance_budget,
             .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
             .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
             .resident_graph_rows = resolveRetainedGraphRowCapacity(resident_prefill_rows, mtp),
+            .requested_routed_prefill_arithmetic = deepseek4::startupCountedRoutedArithmetic(),
             .activation_channel_row_capacity = std::max(decode_rows, segment_rows),
             .activation_graph_family_count = family_count,
             .activation_prefill_graph_rows = retained_buckets,
@@ -514,7 +779,8 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
             .gpu_weight_load = request.gpu_weight_load,
             .graph_family = family, .original_expert_manifest=request.original_expert_manifest,
             .weight_precision=request.weight_precision,.native_source_placement=request.native_source_placement,
-            .original_cpu_stage_program=request.original_cpu_stage_program},
+            .original_cpu_stage_program=request.original_cpu_stage_program,
+            .vision_tower=request.vision_tower},
         .prefill_segment_rows = segment_rows,
         .model_graph_identity_count = graph_identities};
 }

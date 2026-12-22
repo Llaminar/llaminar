@@ -49,6 +49,62 @@ namespace llaminar2
         ROCmLegacyPrecisionQueries legacy_precision;
     };
     /**
+     * @brief Parse the major GFX architecture generation from an admitted `isa_target`
+     *        (e.g. `"gfx906"` or `"gfx906:sramecc+:xnack-"` -> `9`, `"gfx1100"` -> `11`).
+     * @return Positive major generation, or `0` if unrecognized.
+     */
+    [[nodiscard]] inline int rocmHardwareArchMajor(const ROCmDeviceHardware &hardware) noexcept
+    {
+        const std::string &isa = hardware.isa_target;
+        if (isa.rfind("gfx", 0) != 0)
+            return 0;
+        const std::size_t colon = isa.find(':');
+        const std::size_t core_len = (colon == std::string::npos ? isa.size() : colon) - 3u;
+        if (core_len < 3u)
+            return 0;
+        const std::size_t major_digits = core_len - 2u;
+        int major = 0;
+        for (std::size_t i = 0u; i < major_digits; ++i)
+        {
+            const char ch = isa[3u + i];
+            if (ch < '0' || ch > '9')
+                return 0;
+            major = major * 10 + (ch - '0');
+        }
+        return major;
+    }
+    /**
+     * @brief Safe 1-WG/CU persistent cooperative grid ceiling on 60-CU GFX906 (MI50).
+     *
+     * Vega20 has 4 Shader Engines x 15 active CUs (1 harvested CU per SE). Under
+     * Linux KFD CWSR (`UNMAP_QUEUES` -> `MAP_QUEUES`), the SPI/MEC restore engine
+     * rotates restored workgroups across SEs; if a 1-WG/CU cooperative kernel
+     * launches >= 58 CTAs (`ceil((N-1)/4) >= 15`), restoring N-1 saved WGs can
+     * saturate the pending N-th WG's assigned SE to 15/15 and deadlock its grid
+     * barrier permanently. Reserving 1 CU per SE (4 CUs -> 56 CTAs = 4 x 14)
+     * guarantees `ceil((N-1)/4) <= 14 < 15` so every SE always retains a free CU.
+     */
+    inline constexpr int kROCmMI50Safe1WGPerCUPersistentGrid = 56;
+    inline constexpr unsigned kROCmMI50Safe1WGPerCUReservedCUs = 4u;
+    [[nodiscard]] inline bool isROCmGFX906MI50(const ROCmDeviceHardware &hardware) noexcept
+    {
+        return hardware.compute_units == 60 && hardware.native_wave_width == 64 &&
+               rocmHardwareArchMajor(hardware) == 9;
+    }
+    [[nodiscard]] inline int rocmSafe1WGPerCUPersistentCUs(
+        int arch_major, int warp_size, int cu_count) noexcept
+    {
+        return (arch_major == 9 && warp_size == 64 && cu_count == 60)
+            ? kROCmMI50Safe1WGPerCUPersistentGrid
+            : cu_count;
+    }
+    [[nodiscard]] inline int rocmSafe1WGPerCUPersistentCUs(const ROCmDeviceHardware &hardware) noexcept
+    {
+        return isROCmGFX906MI50(hardware)
+            ? kROCmMI50Safe1WGPerCUPersistentGrid
+            : hardware.compute_units;
+    }
+    /**
      * @brief Observe the exact native stream-wait capability at the once-only discovery boundary.
      * @param ordinal Exact visible native participant.
      * @param query Native hipDeviceGetAttribute adapter or a recorded source returning native status.

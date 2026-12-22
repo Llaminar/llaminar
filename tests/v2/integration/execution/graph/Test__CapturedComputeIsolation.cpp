@@ -133,7 +133,29 @@ void prove(DeviceId device,int serial_width=0)
                 .use_prefill_replay_row_offset=false,.input_buffer_id=BufferId::NORMALIZED,.output_buffer_id=BufferId::GATE_PROJ,
                 .prepared_ref=fixture.ref,.prepared_store=store.get()});
             head->setGPUStream(stream);head->bindWorkspace(workspace.get());
-            EXPECT_EQ(head->getWorkspaceRequirements(M,N,K).total_bytes_with_alignment(),bytes);
+            // LMHeadStage retains all GEMMStage scratch descriptors (plus
+            // concurrent-prefill headroom on CUDA and its own SerialGraphFamily
+            // argmax-completion / shadow-screen declarations).
+            const auto head_reqs = head->getWorkspaceRequirements(M,N,K);
+            EXPECT_GE(head_reqs.total_bytes_with_alignment(), bytes);
+            for (const auto &buf : requirements.buffers)
+            {
+                const auto *found = head_reqs.find(buf.name);
+                ASSERT_NE(found, nullptr) << "LMHeadStage missing GEMM scratch buffer " << buf.name;
+                EXPECT_GE(found->size_bytes, buf.size_bytes);
+                EXPECT_EQ(found->alignment, buf.alignment);
+            }
+            for (const auto &buf : head_reqs.buffers)
+            {
+                if (!requirements.find(buf.name))
+                {
+                    const bool allowed_extra =
+                        buf.content_lifetime == WorkspaceContentLifetime::SerialGraphFamily ||
+                        buf.name == GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32;
+                    EXPECT_TRUE(allowed_extra)
+                        << "Unexpected LMHeadStage scratch buffer " << buf.name;
+                }
+            }
             head_graph.addNode("original_lm_head_partition_oracle",std::move(head),device);
             auto captured_head=worker.createGraphCapture(stream);
             ASSERT_NE(captured_head,nullptr);

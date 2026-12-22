@@ -27,6 +27,7 @@
  */
 
 #include "SnapshotCapture.h"
+#include "../tensors/SIMDHelpers.h"
 
 #include <algorithm>
 #include <charconv>
@@ -36,6 +37,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

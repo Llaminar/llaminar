@@ -30,6 +30,7 @@
 #include "backends/DeviceId.h"
 #include "backends/IBackend.h"
 #include "tensors/CoherenceState.h"
+#include "tensors/TensorType.h"
 #include "transfer/TransferMethod.h"
 
 // Forward declarations
@@ -50,6 +51,41 @@ namespace llaminar2
     class ExplicitGPUStream;
     class ImmutableNativeDeviceRegion;
     class ImmutableNativeDeviceRead;
+
+    /**
+     * @brief Stable storage binding for a device-to-mapped-host copy in a native graph.
+     *
+     * The enclosing graph retains the original owners and orders the producer,
+     * live-work condition, and completion. This value describes only the bytes
+     * in the positive branch and grants no authority to read them eagerly.
+     */
+    class DeviceToMappedHostCopy final
+    {
+    public:
+        /** @return Exact device owning the source and mapped registration. */
+        [[nodiscard]] DeviceId device() const noexcept { return device_; }
+        /** @return Original GPU address of the first transferred byte. */
+        [[nodiscard]] const void* source() const noexcept { return source_; }
+        /** @return Original pinned host address of the first transferred byte. */
+        [[nodiscard]] void* destination() const noexcept { return destination_; }
+        /** @return Exact device alias of the same registered destination. */
+        [[nodiscard]] const void* mappedAlias() const noexcept { return mapped_alias_; }
+        /** @return Exact positive copy size in the active branch. */
+        [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+
+    private:
+        friend class TransferEngine;
+        /** @brief Bind both views of the original mapped destination and the exact source extent. */
+        DeviceToMappedHostCopy(DeviceId device, const void* source, void* destination,
+            const void* mapped_alias, std::size_t bytes)
+            : device_(device), source_(source), destination_(destination), mapped_alias_(mapped_alias), bytes_(bytes) {}
+
+        DeviceId device_;
+        const void* source_;
+        void* destination_;
+        const void* mapped_alias_;
+        std::size_t bytes_;
+    };
 
     class CapturedTransferChannel;
     class CapturedTransferRankPlan;
@@ -550,10 +586,12 @@ namespace llaminar2
 
         /**
          * @brief Allocate this identity once through its resolved backend.
+         * @param backend Exact backend owning @ref device_.
+         * @param peer_coherent Request peer-coherent (uncached-on-ROCm) VRAM when true.
          * @throws std::logic_error if a second backend attempts to rebind it.
          * @throws std::runtime_error when allocation fails.
          */
-        void bind(IBackend *backend);
+        void bind(IBackend *backend, bool peer_coherent = false);
 
         void *allocation_ = nullptr; ///< Stable address embedded by graph capture.
         size_t bytes_ = 0u; ///< Immutable byte capacity.
@@ -1302,6 +1340,16 @@ namespace llaminar2
             const TensorBase& tensor, DeviceId device, size_t bytes) const;
         TransferEngine() = default;
 
+        /** @return Whether the admitted participant has a native batch submission API. */
+        [[nodiscard]] static bool supportsPrefixArchiveCopyBatch(DeviceId device) noexcept;
+        /** @brief Submit independent live slices from immutable pools into archive leases.
+         * @details Destinations must be disjoint across the batch. The caller retains the
+         * source and both destination tiers through its existing publication event.
+         * The descriptor arrays are consumed during submission. Never called in capture.
+         */
+        static void submitPrefixArchiveCopyBatch(DeviceId device, std::span<void *const> destinations,
+            std::span<const void *const> sources, std::span<const size_t> bytes, void *stream);
+
         /**
          * @brief Initialize exact immutable metadata in an already admitted workspace region.
          * @param destination Lease on the original PMA-owned physical region.
@@ -1565,7 +1613,8 @@ namespace llaminar2
          * @return Shared RAII owner suitable for graph-family retention.
          */
         [[nodiscard]] std::shared_ptr<DeviceTransferBuffer>
-        allocateDeviceTransferBuffer(size_t bytes, DeviceId device) const;
+        allocateDeviceTransferBuffer(
+            size_t bytes, DeviceId device, bool peer_coherent = false) const;
 
         /**
          * @brief Allocate two shared slabs and partition them into exclusive slots.
@@ -1944,6 +1993,19 @@ namespace llaminar2
             size_t slice_offset, size_t source_span_bytes, std::uint64_t source_offset_origin = 0) const;
 
         /**
+         * @brief Guard a small fixed single-block producer transfer on a device-owned INT32 word.
+         * @param fixed_producer_binding Original fixed-extent producer binding fitting in one CTA.
+         * @param skip_word_tensor Canonical INT32 tensor retaining the device predicate storage.
+         * @param skip_word_offset Four-byte-aligned physical offset of the skip predicate word.
+         * @return Producer binding that skips channel acquire/copy/publish whenever `*skip_word != 0`.
+         * @throws std::exception For non-producer, counted/large/sliced bindings, capture-time calls,
+         *         foreign device/backend ownership, out-of-bounds offset, or payload overlap.
+         */
+        [[nodiscard]] CapturedTransferBinding bindConditionalCapturedTransfer(
+            CapturedTransferBinding fixed_producer_binding, std::shared_ptr<ITensor> skip_word_tensor,
+            size_t skip_word_offset) const;
+
+        /**
          * @brief Record one complete acquire/copy/release DAG on an exact stream.
          * @param binding Immutable endpoint, storage owner and message geometry.
          * @param stream Exact non-null execution/capture stream for that GPU.
@@ -1968,6 +2030,17 @@ namespace llaminar2
          */
         void enqueueCapturedTransferBatch(std::span<const CapturedTransferBinding> bindings,
             void *stream) const;
+
+        /**
+         * @brief Pack multiple small same-channel fields into one single-RTT transfer message.
+         * @param bindings Frozen bindings on the same channel, device, and endpoint role (1..8 fields).
+         * @param packed_message Exact schema-qualified message identity covering sum(field bytes).
+         * @param stream Exact non-null execution/capture stream.
+         * @throws std::exception Before submission if any binding/owner/capacity is invalid;
+         *         native submission failure is fatal.
+         */
+        void enqueueCapturedTransferPacked(std::span<const CapturedTransferBinding> bindings,
+            CapturedTransferMessage packed_message, void *stream) const;
 
         /**
          * @brief Submit a complete captured exchange using frozen endpoint scheduling.
@@ -2269,6 +2342,33 @@ namespace llaminar2
             void *stream) const;
 
         /**
+         * @brief Bind exact pre-existing source and mapped destination storage before capture.
+         * @param source Original graph tensor whose producer remains a graph dependency.
+         * @param region Original registered packet owner.
+         * @param destination_offset Offset of the payload within the registered owner.
+         * @param bytes Exact positive size of one admitted live copy.
+         * @param device GPU owning the original source and registration.
+         * @return Storage binding for the native graph copy node.
+         * @throws std::exception When ownership, registration, or the transfer extent is invalid.
+         */
+        [[nodiscard]] DeviceToMappedHostCopy prepareDeviceToMappedHostCopy(
+            ITensor& source, const MappedHostTransferRegion& region,
+            std::size_t destination_offset, std::size_t bytes, DeviceId device) const;
+
+        /**
+         * @brief Bind the same exact copy contract for pre-existing transport scratch.
+         * @param source Original device transfer storage and backend owner.
+         * @param region Original registered packet owner.
+         * @param destination_offset Offset of the payload within the registered owner.
+         * @param bytes Exact positive size of one admitted live copy.
+         * @return Storage binding for the native graph copy node.
+         * @throws std::exception When ownership, registration, or the transfer extent is invalid.
+         */
+        [[nodiscard]] DeviceToMappedHostCopy prepareDeviceToMappedHostCopy(
+            const DeviceTransferBuffer& source, const MappedHostTransferRegion& region,
+            std::size_t destination_offset, std::size_t bytes) const;
+
+        /**
          * @brief Enqueue graph-private device scratch into mapped shared pages.
          *
          * The caller publishes a mapped timeline word only after this operation
@@ -2342,6 +2442,31 @@ namespace llaminar2
          * @param device Exact source GPU and mapped alias address space.
          * @param stream Exact non-null latency-critical compute stream.
          */
+        /** @brief One bounded persistent-device to mapped-host copy segment. */
+        struct MappedHostCopyBatchItem
+        {
+            const void *source = nullptr;
+            size_t source_capacity = 0u;
+            size_t source_offset = 0u;
+            size_t destination_offset = 0u;
+            size_t bytes = 0u;
+        };
+
+        /**
+         * @brief Copy up to six bounded persistent device subregions into one
+         *        mapped host region and release-publish one 64-bit timeline
+         *        word in a single kernel launch.
+         */
+        void enqueuePersistentDeviceRegionsToMappedHostAndPublishByKernel(
+            const MappedHostCopyBatchItem *items,
+            size_t item_count,
+            const MappedHostTransferRegion &destination,
+            const MappedHostTransferRegion &publication_region,
+            size_t publication_offset,
+            uint64_t publication_value,
+            DeviceId device,
+            void *stream) const;
+
         void enqueuePersistentDeviceRegionToMappedHostByKernel(
             const void *source,
             size_t source_capacity,
@@ -2624,6 +2749,45 @@ namespace llaminar2
         /// Upload tensor data from host to target device.
         /// Updates TensorCoherenceState appropriately.
         TransferResult upload(TensorBase *tensor, DeviceId target_device);
+
+        /**
+         * @brief Publish one original raw GPU weight with its persistent allocation claim.
+         * @param tensor Original host-backed owner, not a view or preallocated GPU root.
+         * @param original Borrow of the original rank worker and its admitted PMA.
+         * @param owner Persistent primary or additional model weight declaration.
+         * @param exactStream That worker's exact non-null setup stream, outside capture.
+         * @details The canonical tensor retains the exact lease until native free.
+         * This setup operation rejects migration, rewrites and foreign claims.
+         */
+        void admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
+            PhysicalMemoryOwner owner, void *exactStream);
+
+        /**
+         * @brief Allocate one exact device-only activation root, zero and event-publish it on its original setup stream.
+         * @param shape Complete native root shape; positive dimensions with representable byte extent.
+         * @param type Original FP32 activation or INT32 packed/control storage type.
+         * @param original Native context permit with the admitted ActivationArena bill.
+         * @param exactStream Original worker setup stream. Must be called on that worker before capture.
+         * @return Immutable storage placement with mutable device contents and no host backing.
+         */
+        [[nodiscard]] std::shared_ptr<TensorBase> admitGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream);
+
+        /** @brief Declare a device-only arena root, without allocation or contents publication.
+         * @details The first physical allocation claims the declared PMA, and native free precedes release.
+         * The producer must initialize any readable extent and publish on its exact stream.
+         */
+        [[nodiscard]] static std::shared_ptr<TensorBase> declareGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, DeviceId device,
+            const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+
+        /**
+         * @brief Authenticate a borrowed live activation against its original PMA and exact device.
+         * @param tensor Already admitted native root, not a logical view.
+         * @param memory Original physical authority, never a parallel receipt.
+         * @param device Exact device that owns the activation.
+         */
+        void requireGPUActivationRoot(const TensorBase &tensor, const PhysicalMemoryAuthority &memory, DeviceId device) const;
 
         /// Download tensor data from device to host.
         /// Updates TensorCoherenceState appropriately.

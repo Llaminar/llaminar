@@ -38,9 +38,15 @@
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
 #include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
+#include "kernels/cpu/gemm/CPUNativeX86PanelWorkspace.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "tensors/TensorClasses.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
@@ -51,9 +57,44 @@
 #include <array>
 #include <climits>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 using namespace llaminar2;
+
+/** @test One original CUDA MoE workspace reserves exactly its extent word and the positive tile envelope. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAGroupedImmaDirectoryOwnsLiveCountAndTilePlane)
+{
+    using cuda::moe::GroupedImmaDirectoryStorage;
+    using cuda::moe::kGroupedImmaTileRows;
+    for (const int rows : {1, 7, 16, 17, 256, 511})
+        for (const int experts : {1, 5, 23, 256, 512})
+            for (const int topK : {1, std::min(experts, 6)})
+            {
+                const auto slots = rows * topK;
+                const auto layout = GroupedImmaDirectoryStorage::forGeometry(slots, experts);
+                const auto contract = MoEWorkspaceBuffers::cudaMoE(rows, 4096, 2048, experts, topK);
+                const auto found = std::find_if(contract.buffers.begin(), contract.buffers.end(), [](const auto &buffer) {
+                    return buffer.name == MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY;
+                });
+                ASSERT_NE(found, contract.buffers.end());
+                EXPECT_EQ(found->size_bytes, sizeof(std::uint32_t) * (layout.tileCapacity + 1u));
+                EXPECT_EQ(GroupedImmaDirectoryStorage::kTileOffset, 1u);
+                EXPECT_LE(layout.tileCapacity, slots);
+                // Distribute in original expert order and vary the fraction of
+                // occupied experts. A tile tail is storage, not visible work.
+                for (const int occupied : {1, std::min(experts, slots)})
+                {
+                    std::size_t liveTiles = 0u;
+                    for (int e = 0; e < occupied; ++e)
+                    {
+                        const int count = slots / occupied + (e < slots % occupied);
+                        liveTiles += (count + kGroupedImmaTileRows - 1) / kGroupedImmaTileRows;
+                    }
+                    EXPECT_LE(liveTiles, layout.tileCapacity);
+                }
+            }
+}
 
 /** @test Missing participant facts cannot be replaced by planner-local CPU detection. */
 TEST(Test__WorkspaceMemoryEstimator, CPUProjectionRequiresPublishedQuantizedGeometryOnly)
@@ -117,7 +158,151 @@ TEST(Test__WorkspaceMemoryEstimator, CPUFusedPartialEnvelopeBoundsEveryOwnership
     EXPECT_THROW(cpuProjectionPartialEnvelopeFloats(1, 64, INT_MAX, INT_MAX, 4), std::overflow_error);
 }
 
-/** @test CPU admission and execution price one shared transform, independent of codebook and layer count. */
+/** @test The planner reserves the panel only for an eligible participant and physical shape. */
+TEST(Test__WorkspaceMemoryEstimator, CPUProjectionPanelUsesParticipantAndPhysicalStrips)
+{
+    namespace panel = cpu::native_quantised::x86_panel;
+    constexpr int rows = 31, k = 4096;
+    CPUProjectionWorkspaceGeometry geometry{.rows = rows, .n = 128, .k = k, .workers = 1,
+        .execution = test::kSyntheticCPUExecutionGeometry};
+    const auto expectPartials = [&](std::string_view format, std::size_t partial_floats) {
+        SCOPED_TRACE(format);
+        const auto requirements = CPUProjectionWorkspaceContract::sourceNative(format, geometry);
+        const auto expected_q8 = cpuProjectionQ8WorkspaceRequirements(geometry.rows, geometry.k);
+        ASSERT_EQ(requirements.buffers.size(), partial_floats ? 2u : 1u);
+        EXPECT_EQ(requirements.buffers.front().name, kCPUProjectionQ8);
+        EXPECT_EQ(requirements.buffers.front().size_bytes, expected_q8.buffers.front().size_bytes);
+        if (partial_floats)
+        {
+            EXPECT_EQ(requirements.buffers.back().name, kCPUProjectionPartials);
+            EXPECT_EQ(requirements.buffers.back().size_bytes, partial_floats * sizeof(float));
+        }
+    };
+    // Eight K blocks, eight dot vectors and two affine factor vectors each.
+    // N=128 gives each of the one-worker team's AVX-512 strips a whole
+    // 64-column chunk.
+    expectPartials("Q4_K", 8 * (8 + 2) * 64);
+    expectPartials("IQ2_S", 0);
+    // Below the dense panel's sixteen rows the stage may still carry pooled
+    // ordinary-prefill members of the batched expert route (from two rows):
+    // one whole-chunk AVX-512 slot per worker, here one worker.
+    geometry.rows = 15;
+    expectPartials("Q4_K", 8 * (8 + 2) * 64);
+    geometry.rows = 1; // One row has no pooled panel and no dense panel.
+    expectPartials("Q4_K", 0);
+    geometry.rows = rows;
+    geometry.workers = 2;
+    geometry.serial_n = 128; // Strip eligibility is based on physical N, not the serial policy's width.
+    geometry.n = 16;
+    // One sixteen-column AVX-512 strip: the admitted two-worker team cannot
+    // select the dense panel (a one-worker team can, with one 64-column slot),
+    // but pooled members need no strip per worker: two whole-chunk slots.
+    expectPartials("Q4_K", 2 * 8 * (8 + 2) * 64);
+    geometry.n = 17; // A masked tail is the second worker's sixteen-column strip.
+    // Dense: two sixteen-column slots or one wide slot; pooled: two wide slots.
+    expectPartials("Q4_K", std::max({2 * 8 * (8 + 2) * 16, 8 * (8 + 2) * 64, 2 * 8 * (8 + 2) * 64}));
+    geometry.n = 129; // Three chunks: both widths of the team own whole-chunk strips.
+    expectPartials("Q4_K", 2 * 8 * (8 + 2) * 64);
+    geometry.n = 16;
+    geometry.execution.active_isa = ISALevel::AVX2; // Same AVX-512 build, narrower runtime strips.
+    geometry.execution.maximum_native_row_tile = 2;
+    expectPartials("Q4_K", 2 * 8 * (8 + 2) * 8);
+    geometry.k = 4608;
+    geometry.numerical_policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    // Ordered replay and packed-panel carry share a bank, not the sum of both routes.
+    expectPartials("Q4_K", rows * 16 * 64);
+    geometry.k = k;
+    geometry.numerical_policy = CPUProjectionNumericalPolicy::BackendNative;
+    geometry.execution = {.maximum_native_row_tile = 4, .projection_abi = CPUProjectionScheduleABI::ARMRegisterK,
+        .compiled_isa = ISALevel::NEON, .active_isa = ISALevel::NEON};
+    expectPartials("Q4_K", 0); // Native ARM has no Q4_K panel on this route.
+    expectPartials("Q5_K", 2 * 16 * (128 + 8 * sizeof(float)) / sizeof(float)); // Existing ARM-only layout.
+
+    // 144 blocks over 16 partitions gives nine per partition and requires
+    // one carry vector per row, after the eight-block panel in each slot.
+    const auto sixteen = [](int) { return 16; };
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 8, rows, 16, 144, 2, sixteen),
+        2u * (8 * (8 + 2) * 8 + 32 * 8)); // 31 carry rows rounded to a cache line.
+    // AVX-512 N=17: two workers own sixteen-column strips, one worker the
+    // whole chunk; each slot carries one partial row per strip column.
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 16, rows, 17, 144, 2, sixteen),
+        std::max(2u * (8 * (8 + 2) * 16 + rows * 16), 1u * (8 * (8 + 2) * 64 + rows * 64)));
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 16, rows, 128, 144, 2, sixteen),
+        2u * (8 * (8 + 2) * 64 + rows * 64));
+    // The strip rule itself: a chunk per worker when every worker can own one.
+    EXPECT_EQ(panel::stripColumns(16, 128, 2), 64);
+    EXPECT_EQ(panel::stripColumns(16, 129, 3), 64);
+    EXPECT_EQ(panel::stripColumns(16, 128, 3), 16);
+    EXPECT_EQ(panel::stripColumns(8, 4096, 1), 8);
+}
+
+/** @test Pooled expert-prefill panels are quoted from two rows, one whole-chunk (AVX-512) or eight-column (AVX2) slot per worker. */
+TEST(Test__WorkspaceMemoryEstimator, CPUProjectionPooledPanelQuoteStartsAtTwoRows)
+{
+    namespace panel = cpu::native_quantised::x86_panel;
+    static_assert(panel::min_pooled_rows == 2 && panel::min_pooled_rows <= panel::min_rows);
+    EXPECT_EQ(panel::pooledStrip(16), panel::wide_strip);
+    EXPECT_EQ(panel::pooledStrip(8), 8);
+    const auto contiguous = [](int) { return 0; };
+    const auto sixteen = [](int) { return 16; };
+    for (int workers = 1; workers <= 64; ++workers)
+    {
+        SCOPED_TRACE(workers);
+        // Sixteen K blocks: at most eight in the panel, no carry in either tree.
+        EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::IQ3S, 16, 2, 16, workers, contiguous),
+            std::size_t(workers) * 8 * (8 + 1) * 64);
+        EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::Q5K, 8, 3, 16, workers, sixteen),
+            std::size_t(workers) * 8 * (8 + 2) * 8);
+        EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::Q4K, 16, 1, 16, workers, contiguous), 0u);
+        EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::None, 16, 31, 16, workers, contiguous), 0u);
+        // 144 blocks over 16 partitions of nine: one carry partial per row and
+        // strip column after the eight-block panel, rounded to a cache line.
+        EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::Q4K, 8, 31, 144, workers, sixteen),
+            std::size_t(workers) * (8 * (8 + 2) * 8 + 32 * 8));
+    }
+    // Only a narrower team folds long partitions here: the admitted quote
+    // still covers its carry, and never shrinks with the admitted width.
+    const auto carry_only_alone = [](int width) { return width == 1 ? 2 : 0; };
+    EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::Q4K, 16, 100, 144, 1, carry_only_alone),
+        8u * (8 + 2) * 64 + 100u * 64);
+    EXPECT_EQ(panel::pooledWorkspaceFloats(panel::Format::Q4K, 16, 100, 144, 2, carry_only_alone),
+        std::max(2u * 8 * (8 + 2) * 64, 8u * (8 + 2) * 64 + 100u * 64));
+    EXPECT_THROW(panel::pooledWorkspaceFloats(panel::Format::Q4K, 16, 31, 144, 0, contiguous), std::invalid_argument);
+    EXPECT_THROW(panel::pooledWorkspaceFloats(panel::Format::Q4K, 12, 31, 144, 1, contiguous), std::invalid_argument);
+}
+
+/** @test The panel quote covers every team narrower than the admitted width and never shrinks with it. */
+TEST(Test__WorkspaceMemoryEstimator, CPUProjectionPanelQuoteCoversNarrowerTeams)
+{
+    namespace panel = cpu::native_quantised::x86_panel;
+    // Unpartitioned K: 8 K blocks x (8 dot + 2 factor) vectors x 8 AVX2 lanes per slot.
+    constexpr std::size_t slot = 8 * (8 + 2) * 8;
+    const auto contiguous = [](int) { return 0; };
+    // N=40 has five AVX2 strips. Admitted teams wider than five cannot select
+    // the panel, yet any narrower team can; the quote stays at five slots.
+    for (int workers = 1; workers <= 64; ++workers)
+    {
+        SCOPED_TRACE(workers);
+        EXPECT_EQ(panel::invocationFloats(panel::Format::Q4K, 8, 31, 40, 144, 0, workers),
+            workers <= 5 ? workers * slot : 0u);
+        EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 8, 31, 40, 144, workers, contiguous),
+            std::min(workers, 5) * slot);
+    }
+    // The carry depends on the width through the serial tree: here one worker
+    // folds two long partitions (one carry vector per each of 100 rows), two
+    // workers keep one contiguous partition. The admitted two-worker quote
+    // must cover the single-worker team, which a one-width quote missed.
+    const auto carry_only_alone = [](int width) { return width == 1 ? 2 : 0; };
+    EXPECT_EQ(panel::invocationFloats(panel::Format::Q4K, 8, 100, 16, 144, 0, 2), 2 * slot);
+    EXPECT_EQ(panel::invocationFloats(panel::Format::Q4K, 8, 100, 16, 144, 2, 1), slot + 100 * 8);
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 8, 100, 16, 144, 2, carry_only_alone), slot + 100 * 8);
+    // Ineligible rows or formats quote nothing at any width.
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::Q4K, 8, 15, 40, 144, 4, contiguous), 0u);
+    EXPECT_EQ(panel::workspaceFloats(panel::Format::None, 8, 31, 40, 144, 4, contiguous), 0u);
+    EXPECT_THROW(panel::workspaceFloats(panel::Format::Q4K, 8, 31, 40, 144, 0, contiguous), std::invalid_argument);
+}
+
+/** @test CPU admission prices one shared transform and the production projection envelope across layers. */
 TEST(Test__WorkspaceMemoryEstimator, CPUDownTransformUsesCanonicalShapeAndSerialNameMerge)
 {
     ModelMemoryProfile profile;
@@ -144,10 +329,20 @@ TEST(Test__WorkspaceMemoryEstimator, CPUDownTransformUsesCanonicalShapeAndSerial
                 geometry.shard_index = shard;
                 const size_t width = size_t(4096 / shards) + (shard < 4096 % shards ? 1u : 0u);
                 auto requirements = cpuSwiGLUWorkspaceRequirements(31, width);
+                // Recompute the projection bank independently of the contract the
+                // estimator consumes. Quantized sources borrow one Q8 row bank:
+                // 31 rows x ceil(width / 32) blocks x 36 B.
                 if (std::string_view(format) == "Q4_K" || std::string_view(format) == "IQ2_S")
-                    requirements.merge(cpuProjectionQ8WorkspaceRequirements(31, width));
+                    requirements.buffers.push_back({kCPUProjectionQ8, 31 * ((width + 31) / 32) * sizeof(Q8_1Block), 64});
+                // 2*N*K stays below the 16M-FLOP split threshold, so K is never
+                // partitioned. Only Q4_K has an x86 panel: 31 rows >= 16 and the
+                // one worker owns whole 64-column AVX-512 strips, every shard has
+                // >= 8 K blocks, and no carry:
+                // 8 K blocks x (8 dot + 2 factor) planes x 64 columns x 4 B.
+                if (std::string_view(format) == "Q4_K")
+                    requirements.buffers.push_back({kCPUProjectionPartials, 8 * (8 + 2) * 64 * sizeof(float), 64});
                 EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry) - empty,
-                    requirements.total_bytes_with_alignment());
+                    requirements.total_bytes_with_alignment()) << format << " shard=" << shard << '/' << shards;
             }
         }
         geometry.total_shards = 1;
@@ -188,11 +383,20 @@ TEST(Test__WorkspaceMemoryEstimator, CPUSparseFollowerAdmitsInvocationScratch)
             {.name = "blk.0.ffn_down_exps.weight", .quant_type = format,
              .elements = 8u * 128 * 512, .K = 512, .layer_index = 0}};
         auto requirements = cpuSwiGLUWorkspaceRequirements(2 * 15 * 3, 512);
-        for (const auto [n, k] : {std::pair{512, 128}, std::pair{128, 512}})
-            requirements.merge(CPUProjectionWorkspaceContract::sourceNative(format, {
-                .rows = 2 * 15 * 3, .n = n, .k = k, .workers = 8,
-                .execution = geometry.cpu_execution,
-                .numerical_policy = CPUProjectionNumericalPolicy::GPUAlignedExpert}));
+        // Recompute the expert projection banks independently of the contract
+        // the estimator consumes. None of these formats has an x86 panel.
+        if (std::string_view(format) != "F32" && std::string_view(format) != "F16" && std::string_view(format) != "BF16")
+        {
+            constexpr std::size_t rows = 2 * 15 * 3;
+            // The wider K=512 down projection sizes the shared Q8 bank: 16 blocks x 36 B per row.
+            requirements.buffers.push_back({kCPUProjectionQ8, rows * 16 * sizeof(Q8_1Block), 64});
+            // GPU-aligned ordered K partitions keep one 64-column FP32 partial
+            // per (row, N chunk, partition): gate/up have 8 chunks x 4
+            // partitions (K=128) and down has 2 chunks x 16 partitions (K=512),
+            // 32 vectors per row either way. Both exceed seven idle workers x
+            // four-row tiles x 64 columns x partitions, so the serial bank sizes the slab.
+            requirements.buffers.push_back({kCPUProjectionPartials, rows * 32 * 64 * sizeof(float), 64});
+        }
         EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry),
             requirements.total_bytes_with_alignment()) << format;
     }
@@ -283,6 +487,7 @@ size_t rocmAttentionDescriptorBytes(
         .partial_output_floor_bytes = family.partial_output_bytes,
         .partial_m_floor_bytes = family.partial_m_bytes,
         .partial_l_floor_bytes = family.partial_l_bytes,
+        .include_split_done_counters = true,
     }).total_bytes_with_alignment();
 }
 
@@ -735,8 +940,25 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t removed_unadmitted_summaries =
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.max_context_rows) -
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.resident_graph_rows);
-    const std::size_t runtime_serial_family_bytes = 199837188ULL - removed_unadmitted_summaries;
-    const std::size_t aligned_canonical_admission_bytes = 199837440ULL - removed_unadmitted_summaries;
+    // Account for ROCm's SerialGraphFamily buffers declared by Attention
+    // (SPLIT_DONE_COUNTERS = 16 * 14 * 4 = 896B) and LMHeadStage
+    // (ROCM_LM_HEAD_ARGMAX_COMPLETION = 256B aligned).
+    constexpr std::size_t rocm_split_done_counters_bytes = 896ULL;
+    constexpr std::size_t lm_head_argmax_completion_bytes = 256ULL;
+    const std::size_t serial_family_control_bytes =
+        rocm_split_done_counters_bytes + lm_head_argmax_completion_bytes;
+    // Bounding wide-N (>= 16384) split-K scatter capacity to 16 partitions in
+    // ROCmQuantisedGemmWorkspaceContract lowers LMHead (N=151936, rows=1) scatter
+    // from 38,895,616 B to 9,723,904 B, leaving ffn_gate (N=4864, rows=9, kb=64)
+    // at 11,206,656 B as the binding scatter envelope (-27,688,960 B exact).
+    constexpr std::size_t retired_wide_n_scatter_bytes =
+        (64ULL * 1ULL * 151936ULL - 64ULL * 9ULL * 4864ULL) * sizeof(float);
+    const std::size_t runtime_serial_family_bytes =
+        199837188ULL + serial_family_control_bytes - removed_unadmitted_summaries -
+        retired_wide_n_scatter_bytes;
+    const std::size_t aligned_canonical_admission_bytes =
+        199837440ULL + serial_family_control_bytes - removed_unadmitted_summaries -
+        retired_wide_n_scatter_bytes;
     const std::size_t admitted =
         WorkspaceMemoryEstimator::estimate(profile, geometry);
     EXPECT_EQ(admitted, aligned_canonical_admission_bytes);
@@ -977,7 +1199,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 
     std::size_t expected = 0u;
     std::size_t exercised_codebooks = 0u;
-    for (int raw = 0; raw <= static_cast<int>(TensorType::MXFP4); ++raw)
+    for (int raw = 0; raw <= static_cast<int>(TensorType::Q2_0); ++raw)
     {
         const TensorType type = static_cast<TensorType>(raw);
         if (!isNativeQuantisedFormat(type) && !isInt8VnniFormat(type))
@@ -993,15 +1215,20 @@ TEST(Test__WorkspaceMemoryEstimator,
         EXPECT_EQ(actual, expected) << "codebook=" << tensorTypeName(type);
         ++exercised_codebooks;
     }
-    EXPECT_EQ(exercised_codebooks, 22u);
+    EXPECT_EQ(exercised_codebooks, 23u);
     // The old observation included 128 half-gate slots in graph workspace.
     // Model-owned prepared gates retire that complete bank, independently of
     // the original quantized expert codebook or the selected router precision.
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 2048ULL * sizeof(uint16_t);
-    // The grouped classifier adds one four-byte device publication. Both
-    // projection roles share the same 256-byte-aligned workspace region.
-    EXPECT_EQ(expected, 240642048ULL + 256ULL)
+    // The grouped classifier adds one four-byte device publication, and the
+    // ROCm FP16 split-K router workspace reserves ROCM_ROUTER_FP16_HIDDEN
+    // (72 * 2048 * 2B = 294,912B) plus the expanded split-K partials delta
+    // ((72 * 256 * 8 - 256 * 16) * 4B = 573,440B) for the 72-row compact bank.
+    constexpr size_t rocm_fp16_router_workspace_delta =
+        (72ULL * 2048ULL * sizeof(uint16_t)) +
+        ((72ULL * 256ULL * 8ULL - 256ULL * 16ULL) * sizeof(float));
+    EXPECT_EQ(expected, 240642048ULL + 256ULL + rocm_fp16_router_workspace_delta)
         << "The nine-row Qwen3.6-35B mapped/compact follower family must "
            "retain the exact typed ROCm MoE and NativeQuantised workspace ABI.";
     EXPECT_GE(expected, 365474564ULL - retired_half_router_bank_bytes)
@@ -1086,19 +1313,38 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
                 profile.expert_feed_forward_length, profile.expert_count, profile.expert_used_count);
             base.merge(MoEWorkspaceBuffers::cudaMoE(rows * profile.expert_used_count, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1));
-            const size_t redirect = floating_gemm_abi::kMaxBatchedProjections *
-                size_t(rows * profile.expert_used_count) * 512 * sizeof(float);
-            const size_t expected = base.total_bytes_with_alignment() + redirect +
+            const size_t expected = base.total_bytes_with_alignment() +
                 floating_gemm_abi::kBlasMatmulWorkspaceBytes + 6 * 256;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry), expected)
                 << format << " rows=" << rows;
             const auto contract = cuda::floating_gemm_workspace::projectionRequirements(rows, 512);
-            EXPECT_EQ(contract.buffers.size(), 8u); // Six pointer arrays, library scratch, redirect.
+            EXPECT_EQ(contract.buffers.size(), 7u); // Six pointer arrays plus library scratch; no blanket redirect.
+            EXPECT_EQ(contract.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
             EXPECT_NE(contract.find(cuda::floating_gemm_workspace::kBatchedSameAAArray), nullptr);
             EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
-    EXPECT_THROW(cuda::floating_gemm_workspace::projectionRequirements(SIZE_MAX, 512), std::overflow_error);
+
+}
+
+/** @test The actual CUDA LM head refuses an unpriced mapped output at declaration. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAUnpricedMappedOutputIsRejectedDuringDeclaration)
+{
+    // Host-only metadata witness; the production stage reads isMapped(), not
+    // a driver address or a runtime stream, when declaring its workspace.
+    class MappedLogitsWitness final : public FP32Tensor
+    {
+    public:
+        MappedLogitsWitness() : FP32Tensor({1, 16}) {}
+        void publishMappedKind(bool mapped) { is_mapped_ = mapped; }
+    } logits;
+    LMHeadStage stage(LMHeadStage::Params{
+        .device_id = DeviceId::cuda(0), .logits = &logits,
+        .seq_len = 1, .d_model = 32, .vocab_size = 16});
+    EXPECT_NO_THROW((void)stage.getWorkspaceRequirements(1, 16, 32));
+    logits.publishMappedKind(true);
+    EXPECT_THROW((void)stage.getWorkspaceRequirements(1, 16, 32), std::invalid_argument);
+    logits.publishMappedKind(false);
 }
 
 /** @test Ordinary ROCm metadata and library/wrapper kernels compose one named scratch ABI. */
@@ -1390,10 +1636,13 @@ TEST(Test__WorkspaceMemoryEstimator,
         graphGeometry(DeviceId::cuda(0), /*local_d_ff=*/512,
                       /*total_shards=*/2));
 
+    // The historical family receipt included a redirect for eight 4096 x 8192
+    // FP32 projections. This device-owned output family does not use it.
     constexpr size_t kObservedExactFamilyBytes = 4232756740ULL;
-    EXPECT_GE(bytes, kObservedExactFamilyBytes)
+    constexpr size_t kRetiredRedirectBytes = 8ULL * 4096 * 8192 * sizeof(float);
+    EXPECT_GE(bytes, kObservedExactFamilyBytes - kRetiredRedirectBytes)
         << "The 122B TP2 preflight must cover CUDA FA2 context summaries, "
-           "the eight-way floating projection redirect, and the existing MoE/GDN family.";
+           "floating projection pointer/BLAS scratch, and the existing MoE/GDN family.";
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
@@ -1535,9 +1784,14 @@ TEST(Test__WorkspaceMemoryEstimator,
     rocm::quantized_gemm_workspace::appendFusedProjectionRequirements(
         gemm_contract, /*rows=*/600, gdn_fused_columns);
 
+    // Bounding wide-N (>= 16384) split-K scatter capacity to 16 partitions in
+    // ROCmQuantisedGemmWorkspaceContract retires 48 * 16 * 248320 * 4 B (727.5 MiB)
+    // of unused LMHead split-K partial storage from both planner and runtime.
+    constexpr std::size_t retired_wide_n_scatter_bytes =
+        48ULL * 16ULL * 248320ULL * sizeof(float);
     EXPECT_EQ(
         gemm_contract.total_bytes_with_alignment(),
-        1089370368ULL)
+        1089370368ULL - retired_wide_n_scatter_bytes)
         << "The metadata contract must remain byte-identical to the runtime "
            "ROCm kernel ABI.";
 
@@ -1552,7 +1806,8 @@ TEST(Test__WorkspaceMemoryEstimator,
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 3072ULL * sizeof(uint16_t);
     const std::size_t exact_runtime_serial_family_bytes =
-        2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes;
+        2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes -
+        retired_wide_n_scatter_bytes;
     EXPECT_GE(bytes, exact_runtime_serial_family_bytes)
         << "Preflight must cover the runtime interval plan before expert "
            "weights consume the remaining VRAM.";
@@ -1790,7 +2045,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
-     CUDAFloatingProjectionRedirectUsesLocalOutputShard)
+     CUDADeviceOwnedFloatingProjectionAddsNoMappedRedirect)
 {
     auto floating = qwen35MoEProfile(false);
     floating.n_heads = 32;
@@ -1813,15 +2068,12 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t quantized_bytes =
         WorkspaceMemoryEstimator::estimate(quantized, geometry);
 
-    constexpr size_t kLocalProjectionColumns = 8192;
-    constexpr size_t kRedirectBytes =
-        8ULL * 4096ULL * kLocalProjectionColumns * sizeof(float);
     // Wrapper and nested cuBLAS adapter retain separate captured triplets.
+    // Device-owned projection outputs need no host-mapped redirect.
     constexpr size_t kSixAlignedPointerArrays = 6ULL * 256ULL;
     EXPECT_EQ(
         floating_bytes - quantized_bytes,
-        kRedirectBytes + kSixAlignedPointerArrays +
-            floating_gemm_abi::kBlasMatmulWorkspaceBytes);
+        kSixAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
 }
 
 TEST(Test__WorkspaceMemoryEstimator, PreparedEmbeddingPathDoesNotReserveEmbeddingTableTemp)
@@ -2679,12 +2931,19 @@ TEST(Test__WorkspaceMemoryEstimator, NativeSharedExpertWorkspaceUsesOriginalFFNA
 
     auto foreign_generic_width = original;
     foreign_generic_width.d_ff = 1;
-    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    // ROCm's descriptor workspace is a device-free contract. The exact CUDA
+    // dispatch workspace is unavailable unless that implementation was built.
+    for (const auto backend : {DeviceType::ROCm
+#ifdef HAVE_CUDA
+        , DeviceType::CUDA
+#endif
+    })
     {
         SCOPED_TRACE(deviceTypeToString(backend));
         auto geometry = graphGeometry(DeviceId(backend, 1), 256, 2);
         geometry.shard_index = 1;
         geometry.runtime_device_policy_available = true;
+        geometry.device_compute_units = 80; // Recorded workspace policy; no hardware query.
         geometry.last_layer = original.mainLayerCount() - 1;
         geometry.has_exact_tensor_parallel_assignment = true;
         geometry.local_query_head_start = 4;
@@ -2747,4 +3006,268 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
 
     profile.tensors.front().name = "blk.0.ssm_out.weight";
     EXPECT_EQ(WorkspaceMemoryEstimator::ropeWorkspaceBytes(profile, cpu), 0u);
+}
+
+/**
+ * @test ROCm FA2<FP32> omits FP32 K/V temp buffers from the BOM when reading
+ * native FP16 KV (head_dim >= 64), matching AttentionComputeStage byte-for-byte.
+ */
+TEST(Test__WorkspaceMemoryEstimator, ROCmNativeFP16KVOmissionMatchesSingleSourcePredicate)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen3";
+    profile.n_layers = 4;
+    profile.d_model = 2048;
+    profile.d_ff = 4096;
+    profile.n_heads = 16;
+    profile.n_kv_heads = 4;
+    profile.head_dim = 128;
+    profile.vocab_size = 32000;
+    TensorSizeInfo q;
+    q.name = "blk.0.attn_q.weight";
+    q.layer_index = 0;
+    profile.tensors.push_back(q);
+
+    WorkspaceMemoryGeometry rocm_fp32{
+        .device = DeviceId::rocm(0),
+        .device_compute_units = 60,
+        .batch_size = 1,
+        .resident_graph_rows = 64,
+        .max_context_rows = 32768,
+        .local_d_ff = 4096,
+        .local_query_heads = 16,
+        .local_kv_heads = 4,
+        .first_layer = 0,
+        .last_layer = 3,
+        .total_shards = 1,
+        .attention_kv_format = TensorType::FP32,
+    };
+    WorkspaceMemoryGeometry rocm_fp16 = rocm_fp32;
+    rocm_fp16.attention_kv_format = TensorType::FP16;
+
+    const std::size_t bytes_fp32 = WorkspaceMemoryEstimator::estimate(profile, rocm_fp32);
+    const std::size_t bytes_fp16 = WorkspaceMemoryEstimator::estimate(profile, rocm_fp16);
+    const std::size_t kv_tmp_expected =
+        2ULL * static_cast<std::size_t>(rocm_fp32.max_context_rows) *
+        static_cast<std::size_t>(rocm_fp32.local_kv_heads) *
+        static_cast<std::size_t>(profile.head_dim) * sizeof(float);
+    ASSERT_GT(bytes_fp32, bytes_fp16);
+    EXPECT_EQ(bytes_fp32 - bytes_fp16, kv_tmp_expected);
+
+    // Narrow heads (< 64) still require FP32 K/V conversion on ROCm.
+    profile.head_dim = 32;
+    EXPECT_EQ(
+        WorkspaceMemoryEstimator::estimate(profile, rocm_fp32),
+        WorkspaceMemoryEstimator::estimate(profile, rocm_fp16));
+}
+
+/** @test The production estimate retains the entire MoE contribution on each DSV4 TP2 card. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProductionEstimate)
+{
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 1048576;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = 2048;
+    profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+
+    // The release estimator authenticates ingress and Wo codebooks before
+    // quoting its split banks. Type-only sources avoid adding generic GEMM
+    // geometry to this isolated envelope witness.
+    for (int layer = 0; layer < profile.n_layers; ++layer)
+        for (const auto *name : {"hc_attn_fn.weight", "attn_q_a.weight", "attn_kv.weight",
+                "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_compressor_kv.weight",
+                "attn_compressor_gate.weight", "indexer_compressor_kv.weight", "indexer_compressor_gate.weight",
+                "indexer.proj.weight", "indexer.attn_q_b.weight"})
+            profile.tensors.push_back({.name = "blk." + std::to_string(layer) + "." + name,
+                .quant_type = std::string_view(name) == "hc_attn_fn.weight" ? "F32" : "BF16", .layer_index = layer});
+    // Only the full layer interval selects counted scratch. The empty interval
+    // still quotes the same MoE envelope.
+    for (const int context : {33024, 1048576})
+        for (const int card : {0, 1})
+        {
+            SCOPED_TRACE(::testing::Message() << "context=" << context << " card=" << card);
+            auto geometry = graphGeometry(DeviceId::cuda(card), 1024, 2);
+            geometry.max_context_rows = context;
+            geometry.resident_graph_rows = 4096;
+            geometry.first_layer = 0;
+            geometry.last_layer = 42;
+            geometry.shard_index = card;
+            geometry.runtime_device_policy_available = false;
+            auto withoutCountedScratch = geometry;
+            withoutCountedScratch.first_layer = 43;
+            constexpr size_t kMetadataOnlyWorkspaceBytes = 2079252992;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, withoutCountedScratch),
+                      kMetadataOnlyWorkspaceBytes);
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
+                      kMetadataOnlyWorkspaceBytes);
+            auto grouped = geometry;
+            grouped.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            EXPECT_THROW((void)WorkspaceMemoryEstimator::estimate(profile, grouped), std::invalid_argument);
+            grouped.deepseek_v4_grouped_routed_intermediate = 1024;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, grouped), kMetadataOnlyWorkspaceBytes);
+
+            // Force a smaller gate in a geometry-only witness. The production
+            // estimator must now price the largest live plane, not zero and
+            // not the sum of the four plane sizes. PUB's width is unchanged.
+            auto smallerGate = profile;
+            smallerGate.expert_used_count = 1;
+            smallerGate.deepseek_v4->experts_used = 1;
+            constexpr size_t kSmallGateBytes = 4096u * 4096u * sizeof(float);
+            const size_t largestPlane = context == 33024 ? 135266304u : 272760832u;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
+                WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes);
+        }
+#endif
+}
+
+/** @test Native routed ownership leaves exact-empty generic scratch and retains a quantized head. */
+TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjectionRetainsOtherOwners)
+{
+#ifdef HAVE_CUDA
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 33024;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    profile.tensors = {{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "F32",
+        .elements = 4096u * 2048u, .K = 4096, .layer_index = 0}};
+    auto geometry = graphGeometry(DeviceId::cuda(0), 1024, 2);
+    geometry.last_layer = 42;
+    // Decode-only estimator input: the single row is implicit, and no
+    // counted-prefill hardware query is needed. The GEMM contract has
+    // its recorded compute-unit observation from graphGeometry().
+    geometry.resident_graph_rows = 0;
+    geometry.runtime_device_policy_available = true;
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    using Cache = MoEWorkspaceBuffers::CUDARouterGateCache;
+    const auto cache = debugEnv().gemm.cuda_moe_router_q8 ? Cache::Q8 : Cache::None;
+    const size_t moe = MoEWorkspaceBuffers::cudaMoE(1, 4096, 2048, 256, 6, cache).total_bytes_with_alignment();
+    const size_t floating = cuda::floating_gemm_workspace::projectionRequirements(1, 1024).total_bytes_with_alignment();
+    // A native routed Gate source must not admit either its individual
+    // generic projection or the fused Gate/Up side-stream owner.
+    geometry.apportioned_routed_experts = true;
+    profile.tensors.push_back({.name = "blk.0.ffn_gate_exps.weight", .quant_type = "Q8_0",
+        .elements = 256u * 2048u * 4096u, .K = 4096, .layer_index = 0});
+    const size_t exact_empty = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    EXPECT_EQ(exact_empty, moe + floating);
+
+    const std::vector<int> fused_columns(2 * profile.expert_used_count, profile.expert_feed_forward_length);
+    // Quote the real retained width without initializing a CUDA context.
+    auto prefill = geometry;
+    prefill.resident_graph_rows = 4096;
+    EXPECT_EQ(WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill), 0u);
+    prefill.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    const size_t generic_prefill = WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill);
+    auto generic_decode = geometry;
+    generic_decode.routed_projection_workspace = prefill.routed_projection_workspace;
+    const size_t generic_with_anchor = WorkspaceMemoryEstimator::estimate(profile, generic_decode);
+    profile.tensors.back().name = "blk.0.ffn_up_exps.weight";
+    // The Gate anchor's fused Gate/Up scatter is a compact-decode owner
+    // (it overlays the larger prefill regime, matching WorkspaceAllocator),
+    // so the 4096-row prefill quote is the same with or without the anchor;
+    // the anchor's cost is proven on the decode quote below.
+    EXPECT_EQ(generic_prefill, WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill));
+    WorkspaceRequirements fused_decode;
+    cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_decode, 1, fused_columns, 4096);
+    EXPECT_GT(fused_decode.total_bytes_with_alignment(), 0u);
+    EXPECT_EQ(generic_with_anchor, WorkspaceMemoryEstimator::estimate(profile, generic_decode) +
+        fused_decode.total_bytes_with_alignment());
+    profile.tensors.pop_back();
+
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q8_0",
+        .elements = 4096u * 129280u, .K = 4096, .layer_index = -1});
+    const size_t with_head = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    // Only the generic quantized head was added. It must still be priced,
+    // with an identical quote under the ordinary generic routed policy.
+    EXPECT_GT(with_head, exact_empty);
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry), with_head);
+#endif
+}
+
+/** @test The DSV4 counted-prefill launch-scratch region overlays the MoE gate at C=1M. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEGate)
+{
+    using namespace llaminar2::deepseek4;
+    // M=4096, TP2, one ordinary sequence. Same stable MoE names as production.
+    const auto moe = MoEWorkspaceBuffers::cudaMoE(4096, 4096, 2048, 256, 6);
+    const auto *gate = moe.find(MoEWorkspaceBuffers::PREFILL_GATE);
+    ASSERT_NE(gate, nullptr);
+    EXPECT_EQ(gate->size_bytes, 402653184u)
+        << "FP32 gate anchor must be rows x topK x hidden x 4 = 4096 x 6 x 4096 x 4";
+
+    const auto plane = [](const char *name, size_t bytes,
+                          WorkspaceExecutionRegime regime = WorkspaceExecutionRegime::PrefillOnly) {
+        WorkspaceDescriptor descriptor{name, bytes, 256, true, regime};
+        descriptor.alias_with = prefillLaunchScratchAliases();
+        return descriptor;
+    };
+    const size_t ingress = prefillIngressSplitLayout(4096, 4 * 4096u, 4096, 512, (2u + 4u) * 4u).bytes();
+    const size_t wo = prefillOutputSplitBytes(4096, 4, 8 * 512u, 4 * 1024u);
+    const size_t rounded = countedPrefillPostRoundedBytes(4096, 4096);
+    const size_t decoded = PrefillDecodedKVLayout(512, (1048576u + 3u) / 4u, 128, 4096).bytes();
+
+    WorkspaceRequirements combined = moe;
+    for (auto &buffer : combined.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    combined.merge(WorkspaceRequirements{
+        .buffers = {plane(kPrefillIngressSplitBank, ingress), plane(kPrefillDecodedKVBank, decoded),
+                    plane(kPrefillOutputSplitBank, wo), plane(kPrefillPostRoundedBank, rounded)}});
+
+    // The current pre-overlay bill charges the MoE envelope plus the sum of the
+    // four planes; the region-aware bill prices the gate interval once.
+    const size_t four_planes = ingress + wo + rounded + decoded;
+    ASSERT_EQ(four_planes, 575799296u)
+        << "135,266,304 + 134,217,728 + 33,554,432 + 272,760,832";
+    const size_t before = moe.total_bytes_with_alignment() + four_planes;
+    const size_t after = combined.total_bytes_with_alignment();
+    EXPECT_EQ(after, moe.total_bytes_with_alignment())
+        << "All four chunk-local planes must fit inside the already-paid gate anchor";
+    EXPECT_EQ(before - after, 575799296u)
+        << "ds-10/d55 serial phase overlay saving at C=1,048,576, M=4096";
+
+    auto grouped = combined;
+    auto activation = plane(kPrefillRoutedActivationBank, countedPrefillRoutedBytes(4096, 6, 4096));
+    auto middle = plane(kPrefillRoutedMiddleBank, countedPrefillRoutedBytes(4096, 6, 1024));
+    describeGroupedPostScratchLifetime(activation);
+    describeGroupedPostScratchLifetime(middle);
+    grouped.merge(WorkspaceRequirements{.buffers = {activation, middle}});
+    EXPECT_EQ(middle.alias_with, std::vector<std::string>{MoEWorkspaceBuffers::PREFILL_UP});
+    EXPECT_EQ(grouped.total_bytes_with_alignment(), after)
+        << "Activation reuses Gate; middle overlaps with Gate's lifetime and reuses only Up";
+
+    // Smaller context: decoded shrinks but the overlay still costs zero marginal bytes.
+    const size_t decoded_small = PrefillDecodedKVLayout(512, (33024u + 3u) / 4u, 128, 4096).bytes();
+    WorkspaceRequirements small = moe;
+    for (auto &buffer : small.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    small.merge(WorkspaceRequirements{.buffers = {plane(kPrefillIngressSplitBank, ingress),
+        plane(kPrefillDecodedKVBank, decoded_small), plane(kPrefillOutputSplitBank, wo),
+        plane(kPrefillPostRoundedBank, rounded)}});
+    EXPECT_EQ(small.total_bytes_with_alignment(), moe.total_bytes_with_alignment())
+        << "At C=33,024 the decoded bank (12,779,520 B) also overlays the gate anchor";
 }

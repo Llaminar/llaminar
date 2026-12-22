@@ -42,6 +42,7 @@ DECLARE_REPLAY_OWNERS
 namespace original {
 DECLARE_REPLAY_OWNERS
 #include "fixtures/OriginalNativeEventDestructionBodies.inc"
+#include "utils/Logger.h"
 }
 #undef DECLARE_REPLAY_OWNERS
 /** @brief Actual method selection changes only fixture owner kind, never its body. */

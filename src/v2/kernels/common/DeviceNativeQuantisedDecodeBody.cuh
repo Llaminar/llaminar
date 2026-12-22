@@ -28,8 +28,7 @@
         static constexpr bool is_iq1_grid = (CODEBOOK_ID == 16 || CODEBOOK_ID == 17);
         static constexpr bool is_iq_grid = is_iq3_grid || is_iq2_grid || is_iq1_grid;
         static constexpr bool is_asymmetric =
-            CODEBOOK_ID == 5 || CODEBOOK_ID == 7 || CODEBOOK_ID == 16 ||
-            CODEBOOK_ID == kNativeQuantisedExpandedInt8MinCodebook;
+            CODEBOOK_ID == 5 || CODEBOOK_ID == 7 || CODEBOOK_ID == 16;
         static constexpr bool is_dual_scale = (CODEBOOK_ID == 8 || CODEBOOK_ID == 9 || CODEBOOK_ID == 10 ||
                                                CODEBOOK_ID == 13 || CODEBOOK_ID == 14 || CODEBOOK_ID == 17);
         // Storage presence is independent of additive/dual arithmetic.
@@ -38,9 +37,7 @@
         static constexpr bool is_dual_scale_asym = (CODEBOOK_ID == 10);
         static constexpr bool is_iq1_m = (CODEBOOK_ID == 17);
         static constexpr int payload_bytes =
-            (CODEBOOK_ID == 19 ||
-             CODEBOOK_ID == kNativeQuantisedExpandedInt8MinCodebook)
-                                                        ? 32
+            (CODEBOOK_ID == 19)                      ? 32
             : (CODEBOOK_ID == 6 || CODEBOOK_ID == 7)   ? 20
             : (CODEBOOK_ID == 8)                       ? 24
             : (CODEBOOK_ID == 9)                       ? 12
@@ -48,7 +45,8 @@
             : (CODEBOOK_ID == 11)                      ? 13
             : (CODEBOOK_ID == 12)                      ? 12
             : (CODEBOOK_ID == 13 || CODEBOOK_ID == 14) ? 9
-            : (CODEBOOK_ID == 15)                      ? 8
+            : (CODEBOOK_ID == 15 ||
+               CODEBOOK_ID == kNativeQuantisedQ2_0Codebook) ? 8
             : (CODEBOOK_ID == 16 || CODEBOOK_ID == 17) ? 6
                                                        : 16;
     };
@@ -370,19 +368,37 @@
     }
 
     /**
-     * @brief Expand eight IQ4_NL codes with register-only byte permutations.
+     * @brief Expand eight IQ4 codes in their existing adjacent nibble order.
      * @param w Four packed bytes, each containing a low and high nibble code.
-     * @param out_lo Four signed lookup bytes for the low nibble of each input byte.
-     * @param out_hi Four signed lookup bytes for the high nibble of each input byte.
+     * @param first Signed lookup bytes for the first four nibbles.
+     * @param last Signed lookup bytes for the last four nibbles.
      *
-     * IQ4_NL and IQ4_XS share this physical lookup after weight preparation.
-     * Decode adjacent nibbles before separating their destinations: this avoids
-     * building two packed selectors and two byte-wise blend masks. No scale,
-     * integer dot product, or FP32 reduction arithmetic changes at any caller.
+     * IQ4_NL and IQ4_XS share the register-only lookup after weight preparation.
+     * A dot product can consume this layout directly after arranging its
+     * activations in the same order.
      */
-    __device__ __forceinline__ void iq4nl_decode_word(
-        uint32_t w, uint32_t &out_lo, uint32_t &out_hi)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /** @brief Track 35: Ampere generic sign-gated prmt.b32 decode of 4 low-16-bit IQ4 nibbles. */
+    __device__ __forceinline__ uint32_t iq4nl_decode_4_nibbles(uint32_t s)
     {
+        constexpr uint32_t kAbsL0 = 0x4153687Fu; // {127, 104, 83, 65}
+        constexpr uint32_t kAbsL1 = 0x0A162331u; // { 49,  35, 22, 10}
+        constexpr uint32_t kAbsH0 = 0x26190D01u; // {  1,  13, 25, 38}
+        constexpr uint32_t kAbsH1 = 0x71594535u; // { 53,  69, 89, 113}
+        uint32_t u, v;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(u) : "r"(kAbsL0), "r"(kAbsL1), "r"(s));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v) : "r"(kAbsH0), "r"(kAbsH1), "r"(s ^ 0x8888u));
+        return (0x80808080u + v - u) ^ 0x80808080u;
+    }
+#endif
+
+    __device__ __forceinline__ void iq4nl_decode_adjacent_nibbles(
+        uint32_t w, uint32_t &first, uint32_t &last)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        first = iq4nl_decode_4_nibbles(w);
+        last = iq4nl_decode_4_nibbles(w >> 16);
+#else
         constexpr uint32_t kLut0 = 0xbfad9881u; // vals[0..3]
         constexpr uint32_t kLut1 = 0xf6eaddcfu; // vals[4..7]
         constexpr uint32_t kLut2 = 0x26190d01u; // vals[8..11]
@@ -393,16 +409,27 @@
         // use each code's bit 3 to choose the corresponding result byte.
         // 0x3210 preserves positions; OR-ing 4 selects the upper table half.
         const uint32_t halves = 0x32103210u | ((w >> 1) & 0x44444444u);
-        const uint32_t first = __byte_perm(
+        first = __byte_perm(
             __byte_perm(kLut0, kLut1, w),
             __byte_perm(kLut2, kLut3, w), halves);
-        const uint32_t last = __byte_perm(
+        last = __byte_perm(
             __byte_perm(kLut0, kLut1, w >> 16),
             __byte_perm(kLut2, kLut3, w >> 16), halves >> 16);
+#endif
+    }
 
-        // The two intermediate words hold codes [0..3] and [4..7] in nibble
-        // order. Gather even codes into low bytes and odd codes into high
-        // bytes, retaining the packed dp4a operand layout used by all callers.
+    /**
+     * @brief Expand four low and four high IQ4 nibbles into separate words.
+     * @param w Four packed bytes.
+     * @param out_lo Signed lookup bytes from the four low nibbles.
+     * @param out_hi Signed lookup bytes from the four high nibbles.
+     */
+    __device__ __forceinline__ void iq4nl_decode_word(
+        uint32_t w, uint32_t &out_lo, uint32_t &out_hi)
+    {
+        uint32_t first;
+        uint32_t last;
+        iq4nl_decode_adjacent_nibbles(w, first, last);
         out_lo = __byte_perm(first, last, 0x6420);
         out_hi = __byte_perm(first, last, 0x7531);
     }
@@ -420,6 +447,21 @@
     {
         if constexpr (CodebookTraits<CODEBOOK_ID>::is_mxfp4_lut)
         {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            // Track 35: 2-word symmetric Ampere sign-gated prmt.b32 for MXFP4 (78 vs 83 SASS, 18 regs).
+            constexpr uint32_t kAbs0 = 0x03020100u; // {0, 1, 2, 3}
+            constexpr uint32_t kAbs1 = 0x0c080604u; // {4, 6, 8, 12}
+            const auto decode4 = [&](uint32_t s) __attribute__((always_inline)) -> uint32_t {
+                uint32_t u, v;
+                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(u) : "r"(kAbs0), "r"(kAbs1), "r"(s));
+                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v) : "r"(kAbs0), "r"(kAbs1), "r"(s ^ 0x8888u));
+                return (0x80808080u + u - v) ^ 0x80808080u;
+            };
+            const uint32_t first = decode4(w);
+            const uint32_t last = decode4(w >> 16);
+            out_lo = __byte_perm(first, last, 0x6420);
+            out_hi = __byte_perm(first, last, 0x7531);
+#else
             constexpr uint32_t kLut0 = 0x03020100u; // {0, 1, 2, 3}
             constexpr uint32_t kLut1 = 0x0c080604u; // {4, 6, 8, 12}
             constexpr uint32_t kLut2 = 0xfdfeff00u; // {0, -1, -2, -3}
@@ -433,6 +475,7 @@
                 __byte_perm(kLut2, kLut3, w >> 16), halves >> 16);
             out_lo = __byte_perm(first, last, 0x6420);
             out_hi = __byte_perm(first, last, 0x7531);
+#endif
         }
         else
         {
@@ -443,27 +486,53 @@
 
     __device__ __forceinline__ uint32_t centered_sub_16(uint32_t value)
     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Track 34: 2-op bias centering exact for unsigned codes < 128 (Q5_0 in [0..31]).
+        return (value + 0x70707070u) ^ 0x80808080u;
+#else
         value ^= 0x80808080u;
         value -= 0x10101010u;
         value ^= 0x80808080u;
         return value;
+#endif
     }
 
     __device__ __forceinline__ uint32_t centered_sub_4(uint32_t value)
     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Track 34: 2-op bias centering exact for unsigned codes < 128 (Q3_K in [0..7]).
+        return (value + 0x7C7C7C7Cu) ^ 0x80808080u;
+#else
         value ^= 0x80808080u;
         value -= 0x04040404u;
         value ^= 0x80808080u;
         return value;
+#endif
     }
 
     __device__ __forceinline__ uint32_t q3k_highbit_pack(uint32_t hb4)
     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Track 34: carry-free 2-op direct scatter to byte bit 2 (offsets 2, 9, 16, 23).
+        return (hb4 * 0x00810204u) & 0x04040404u;
+#else
         return ((hb4 & 0x1u) << 2) |
                ((hb4 & 0x2u) << 9) |
                ((hb4 & 0x4u) << 16) |
                ((hb4 & 0x8u) << 23);
+#endif
     }
+
+#if defined(__CUDACC__)
+    /** @brief Track 34: 3-op IMAD+PRMT+LOP3 Q6_K high-plane scatter + 2-op bias centering (16,777,216/16,777,216 exact). */
+    __device__ __forceinline__ uint32_t q6k_decode_4_signed(uint32_t low4, uint32_t qh_byte)
+    {
+        const uint32_t t = qh_byte * 0x00401004u;
+        const uint32_t r = __byte_perm(t, qh_byte, 0x3401u);
+        const uint32_t u = (r & 0x30303030u) | low4;
+        return (u + 0x60606060u) ^ 0x80808080u;
+    }
+#endif
 
     /**
      * @brief Apply four IQ sign bits with exact packed-byte arithmetic.
@@ -497,8 +566,17 @@
         const uint32_t sign_bits =
             (static_cast<uint32_t>(sign_lo4 & 0x0Fu) * 0x00204081u) &
             0x01010101u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Track 36: all five IQ2/IQ3 grids contain strictly positive bytes in [1..127], so
+        // 0x01010100u - grid4 yields exact two's-complement negation of every byte in 1 IADD3,
+        // and masked bit-select folds into 1 LOP3.LUT (471,040/471,040 exact).
+        const uint32_t sign_mask = sign_bits * 0xFFu;
+        const uint32_t neg = 0x01010100u - grid4;
+        return (neg & sign_mask) | (grid4 & ~sign_mask);
+#else
         const uint32_t sign_mask = __vsub4(0u, sign_bits);
         return __vsub4(grid4 ^ sign_mask, sign_mask);
+#endif
     }
 
     template <uint8_t CODEBOOK_ID>
@@ -541,11 +619,50 @@
 
     __device__ __forceinline__ uint64_t iq1_grid_lookup(int idx)
     {
-#if __CUDA_ARCH__ >= 350
+#if defined(LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Track 36: 4 KiB compact ternary mirror (2048 x uint16_t, 4x smaller than 16 KiB d_iq1s_grid).
+        const uint32_t tern = __ldg(&d_iq1s_ternary_grid[idx]);
+        const auto expand_iq1_4 = [](uint32_t packed) __attribute__((always_inline)) -> uint32_t {
+            const uint32_t byte = packed & 0xffu;
+            const uint32_t pairs = (byte | (byte << 4)) & 0x0f0fu;
+            const uint32_t sel = (pairs | (pairs << 2)) & 0x3333u;
+            return __byte_perm(0xff000100u, 0u, sel);
+        };
+        const uint32_t lo = expand_iq1_4(tern);
+        const uint32_t hi = expand_iq1_4(tern >> 8);
+        return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+#elif __CUDA_ARCH__ >= 350
         return __ldg(&d_iq1s_grid[idx]);
 #else
         return d_iq1s_grid[idx];
 #endif
+    }
+
+    // No extra source means the enclosing decoder's original grid owner.
+    // The body is also included as the member functions of the paired Q8
+    // residual adapters, where the original owner is `this`, not a symbol.
+    template <uint8_t Codebook, class... IQGrids>
+    __device__ __forceinline__ uint32_t iq3_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq3_grid_lookup<Codebook>(idx);
+        else return (iq.template iq3<Codebook>(idx), ...);
+    }
+
+    template <uint8_t Codebook, class... IQGrids>
+    __device__ __forceinline__ uint64_t iq2_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq2_grid_lookup<Codebook>(idx);
+        else return (iq.template iq2<Codebook>(idx), ...);
+    }
+
+    template <class... IQGrids>
+    __device__ __forceinline__ uint64_t iq1_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq1_grid_lookup(idx);
+        else return (iq.iq1(idx), ...);
     }
 
     template <uint8_t CODEBOOK_ID>
@@ -564,8 +681,9 @@
      * contribution arithmetic remain in the shared FP32 contract, so every
      * ordinary, grouped, and tensor-core caller observes the same values.
      */
-    template <uint8_t CODEBOOK_ID>
-    __device__ __forceinline__ void decode_groups(const uint8_t *payload, int32_t (&packed_groups)[8])
+    template <uint8_t CODEBOOK_ID, class... IQGrids>
+    __device__ __forceinline__ void decode_groups(const uint8_t *payload, int32_t (&packed_groups)[8],
+                                                   const IQGrids &...iq)
     {
         if constexpr (CODEBOOK_ID == 0)
         {
@@ -574,8 +692,13 @@
                 const uint32_t raw = *reinterpret_cast<const uint32_t *>(payload + g * 4);
                 const uint32_t lo = raw & 0x0F0F0F0Fu;
                 const uint32_t hi = (raw >> 4) & 0x0F0F0F0Fu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                packed_groups[g] = static_cast<int32_t>((lo + 0x78787878u) ^ 0x80808080u);
+                packed_groups[g + 4] = static_cast<int32_t>((hi + 0x78787878u) ^ 0x80808080u);
+#else
                 packed_groups[g] = static_cast<int32_t>(__vsub4(lo, 0x08080808u));
                 packed_groups[g + 4] = static_cast<int32_t>(__vsub4(hi, 0x08080808u));
+#endif
             }
         }
         else if constexpr (CodebookTraits<CODEBOOK_ID>::is_nibble_lut)
@@ -630,6 +753,10 @@
             for (int g = 0; g < 4; ++g)
             {
                 const uint32_t raw = *reinterpret_cast<const uint32_t *>(payload + g * 4);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                packed_groups[g] = static_cast<int32_t>(q6k_decode_4_signed(raw & 0x0F0F0F0Fu, qh[g]));
+                packed_groups[g + 4] = static_cast<int32_t>(q6k_decode_4_signed((raw >> 4) & 0x0F0F0F0Fu, qh[g + 4]));
+#else
                 packed_groups[g] = pack_i8x4(
                     static_cast<int8_t>(((raw & 0x0F) | ((qh[g] & 0x03) << 4)) - 32),
                     static_cast<int8_t>((((raw >> 8) & 0x0F) | (((qh[g] >> 2) & 0x03) << 4)) - 32),
@@ -640,6 +767,7 @@
                     static_cast<int8_t>((((raw >> 12) & 0x0F) | (((qh[g + 4] >> 2) & 0x03) << 4)) - 32),
                     static_cast<int8_t>((((raw >> 20) & 0x0F) | (((qh[g + 4] >> 4) & 0x03) << 4)) - 32),
                     static_cast<int8_t>((((raw >> 28) & 0x0F) | (((qh[g + 4] >> 6) & 0x03) << 4)) - 32));
+#endif
             }
         }
         else if constexpr (CODEBOOK_ID == 9)
@@ -663,11 +791,15 @@
                 const uint32_t raw = *reinterpret_cast<const uint32_t *>(payload + half * 4);
                 for (int g = 0; g < 4; ++g)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    packed_groups[half * 4 + g] = static_cast<int32_t>((raw >> (g * 2)) & 0x03030303u);
+#else
                     packed_groups[half * 4 + g] = pack_i8x4(
                         static_cast<int8_t>((raw >> (g * 2 + 0)) & 0x03),
                         static_cast<int8_t>((raw >> (g * 2 + 8)) & 0x03),
                         static_cast<int8_t>((raw >> (g * 2 + 16)) & 0x03),
                         static_cast<int8_t>((raw >> (g * 2 + 24)) & 0x03));
+#endif
                 }
             }
         }
@@ -680,8 +812,13 @@
                 int idx = payload[g];
                 if constexpr (CODEBOOK_ID == 11)
                     idx |= static_cast<int>((qh_byte >> g) & 1u) << 8;
-                const uint32_t grid4 = iq3_grid_lookup<CODEBOOK_ID>(idx);
-                const uint8_t signs = payload[sign_base + g / 2];
+                const uint32_t grid4 = iq3_from<CODEBOOK_ID>(idx, iq...);
+                uint8_t signs = payload[sign_base + g / 2];
+                // IQ3_XXS sign masks carry even parity in bit 7; a superblock-coded
+                // payload stores its scale code there, so recompute it (idempotent
+                // for per-block payloads). IQ3_S signs are explicit.
+                if constexpr (CODEBOOK_ID == 12)
+                    signs = static_cast<uint8_t>((signs & 0x7Fu) | ((__popc(signs & 0x7Fu) & 1u) << 7));
                 const uint8_t nibble = (g & 1) ? static_cast<uint8_t>(signs >> 4) : static_cast<uint8_t>(signs & 0x0F);
                 packed_groups[g] = static_cast<int32_t>(iq_apply_signs_4(grid4, nibble));
             }
@@ -697,10 +834,14 @@
                     idx |= static_cast<int>((qh_byte >> (2 * l)) & 0x3u) << 8;
                 else if constexpr (CODEBOOK_ID == 14)
                     idx |= static_cast<int>((qh_byte >> l) & 0x1u) << 8;
-                const uint64_t grid8 = iq2_grid_lookup<CODEBOOK_ID>(idx);
+                const uint64_t grid8 = iq2_from<CODEBOOK_ID>(idx, iq...);
                 const uint32_t lo = static_cast<uint32_t>(grid8);
                 const uint32_t hi = static_cast<uint32_t>(grid8 >> 32);
-                const uint8_t signs = payload[sign_base + l];
+                uint8_t signs = payload[sign_base + l];
+                // IQ2_XS/IQ2_XXS parity-coded sign masks (see the IQ3_XXS case);
+                // IQ2_S signs are explicit eight-bit masks.
+                if constexpr (CODEBOOK_ID == 14 || CODEBOOK_ID == 15)
+                    signs = static_cast<uint8_t>((signs & 0x7Fu) | ((__popc(signs & 0x7Fu) & 1u) << 7));
                 packed_groups[l * 2] = static_cast<int32_t>(iq_apply_signs_4(lo, signs & 0x0F));
                 packed_groups[l * 2 + 1] = static_cast<int32_t>(iq_apply_signs_4(hi, signs >> 4));
             }
@@ -711,7 +852,7 @@
             for (int l = 0; l < 4; ++l)
             {
                 const int idx = payload[l] | (static_cast<int>((qh_word >> (3 * l)) & 0x7u) << 8);
-                const uint64_t grid8 = iq1_grid_lookup(idx);
+                const uint64_t grid8 = iq1_from(idx, iq...);
                 packed_groups[l * 2] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
                 packed_groups[l * 2 + 1] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
             }
@@ -724,25 +865,35 @@
             const int idx1 = payload[1] | (static_cast<int>((qh0 >> 4) & 0x07u) << 8);
             const int idx2 = payload[2] | (static_cast<int>(qh1 & 0x07u) << 8);
             const int idx3 = payload[3] | (static_cast<int>((qh1 >> 4) & 0x07u) << 8);
-            uint64_t grid8 = iq1_grid_lookup(idx0);
+            uint64_t grid8 = iq1_from(idx0, iq...);
             packed_groups[0] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[1] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx1);
+            grid8 = iq1_from(idx1, iq...);
             packed_groups[2] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[3] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx2);
+            grid8 = iq1_from(idx2, iq...);
             packed_groups[4] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[5] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx3);
+            grid8 = iq1_from(idx3, iq...);
             packed_groups[6] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[7] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
         }
-        else if constexpr (
-            CODEBOOK_ID == 19 ||
-            CODEBOOK_ID == kNativeQuantisedExpandedInt8MinCodebook)
+        else if constexpr (CODEBOOK_ID == kNativeQuantisedQ2_0Codebook)
         {
-            // Both normalized INT8 formats store 32 signed bytes directly;
-            // codebook 23 adds its minimum only in the contribution helper.
+            // Q2_0: 8-byte payload, 4 2-bit values per byte, value = (q & 3) - 1 in {-1, 0, +1, +2}.
+            // Exact zero-carry bit scatter into disjoint bytes before -1 centering.
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint32_t bv = static_cast<uint32_t>(payload[g]);
+                const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                packed_groups[g] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+            }
+        }
+        else if constexpr (
+            CODEBOOK_ID == 19)
+        {
+            // Q8 stores 32 signed bytes directly.
 #pragma unroll
             for (int g = 0; g < 8; ++g)
             {
@@ -757,8 +908,9 @@
     // Use for compute-bound kernels (kpar); prefer scalar decode_groups for
     // memory-bound kernels (wide) where load-compute overlap matters.
     // =====================================================================
-    template <uint8_t CODEBOOK_ID>
-    __device__ __forceinline__ void decode_groups_vec(const uint8_t *payload, int32_t (&packed_groups)[8])
+    template <uint8_t CODEBOOK_ID, class... IQGrids>
+    __device__ __forceinline__ void decode_groups_vec(const uint8_t *payload, int32_t (&packed_groups)[8],
+                                                       const IQGrids &...iq)
     {
         if constexpr (CodebookTraits<CODEBOOK_ID>::payload_bytes == 16)
         {
@@ -775,8 +927,13 @@
                     const uint32_t raw = raws[g];
                     const uint32_t lo = raw & 0x0F0F0F0Fu;
                     const uint32_t hi = (raw >> 4) & 0x0F0F0F0Fu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    packed_groups[g] = static_cast<int32_t>((lo + 0x78787878u) ^ 0x80808080u);
+                    packed_groups[g + 4] = static_cast<int32_t>((hi + 0x78787878u) ^ 0x80808080u);
+#else
                     packed_groups[g] = static_cast<int32_t>(__vsub4(lo, 0x08080808u));
                     packed_groups[g + 4] = static_cast<int32_t>(__vsub4(hi, 0x08080808u));
+#endif
                 }
             }
             else if constexpr (CodebookTraits<CODEBOOK_ID>::is_nibble_lut)
@@ -803,15 +960,83 @@
             }
             else
             {
-                decode_groups<CODEBOOK_ID>(payload, packed_groups);
+                decode_groups<CODEBOOK_ID>(payload, packed_groups, iq...);
+            }
+        }
+        else if constexpr (CODEBOOK_ID == 8)
+        {
+            // Q6_K: 24-byte payload (8-byte aligned) -> 3x 64-bit loads instead of 12 loads.
+            const uint2 ql01 = *reinterpret_cast<const uint2 *>(payload);
+            const uint2 ql23 = *reinterpret_cast<const uint2 *>(payload + 8);
+            const uint2 qh01 = *reinterpret_cast<const uint2 *>(payload + 16);
+            const uint32_t raws[4] = {ql01.x, ql01.y, ql23.x, ql23.y};
+            const uint32_t qh_lo = qh01.x;
+            const uint32_t qh_hi = qh01.y;
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const uint32_t raw = raws[g];
+                const uint8_t qhl = static_cast<uint8_t>((qh_lo >> (g * 8)) & 0xFFu);
+                const uint8_t qhh = static_cast<uint8_t>((qh_hi >> (g * 8)) & 0xFFu);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                packed_groups[g] = static_cast<int32_t>(q6k_decode_4_signed(raw & 0x0F0F0F0Fu, qhl));
+                packed_groups[g + 4] = static_cast<int32_t>(q6k_decode_4_signed((raw >> 4) & 0x0F0F0F0Fu, qhh));
+#else
+                packed_groups[g] = pack_i8x4(
+                    static_cast<int8_t>(((raw & 0x0F) | ((qhl & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 8) & 0x0F) | (((qhl >> 2) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 16) & 0x0F) | (((qhl >> 4) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 24) & 0x0F) | (((qhl >> 6) & 0x03) << 4)) - 32));
+                packed_groups[g + 4] = pack_i8x4(
+                    static_cast<int8_t>((((raw >> 4) & 0x0F) | ((qhh & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 12) & 0x0F) | (((qhh >> 2) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 20) & 0x0F) | (((qhh >> 4) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 28) & 0x0F) | (((qhh >> 6) & 0x03) << 4)) - 32));
+#endif
+            }
+        }
+        else if constexpr (CODEBOOK_ID == 12)
+        {
+            // IQ3_XXS: 12-byte payload (4-byte aligned) -> 3x 32-bit loads instead of 12 byte loads.
+            // Recompute even parity in bit 7 of each sign byte (idempotent for per-block payloads;
+            // restores the parity bit when superblock-coded payloads carry the 4-bit scale code there).
+            const uint32_t idx_lo = *reinterpret_cast<const uint32_t *>(payload);
+            const uint32_t idx_hi = *reinterpret_cast<const uint32_t *>(payload + 4);
+            const uint32_t raw_signs32 = *reinterpret_cast<const uint32_t *>(payload + 8);
+            const uint32_t low = raw_signs32 & 0x7F7F7F7Fu;
+            uint32_t parity = low ^ (low >> 4);
+            parity ^= parity >> 2;
+            parity ^= parity >> 1;
+            const uint32_t signs32 = low | ((parity & 0x01010101u) << 7);
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint32_t word = (g < 4) ? idx_lo : idx_hi;
+                const int idx = static_cast<int>((word >> ((g & 3) * 8)) & 0xFFu);
+                const uint32_t grid4 = iq3_from<12>(idx, iq...);
+                const uint8_t nibble = static_cast<uint8_t>((signs32 >> (g * 4)) & 0x0Fu);
+                packed_groups[g] = static_cast<int32_t>(iq_apply_signs_4(grid4, nibble));
+            }
+        }
+        else if constexpr (CODEBOOK_ID == kNativeQuantisedQ2_0Codebook)
+        {
+            const uint2 raw2 = *reinterpret_cast<const uint2 *>(payload);
+            const uint32_t words[2] = {raw2.x, raw2.y};
+#pragma unroll
+            for (int w = 0; w < 2; ++w)
+            {
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                {
+                    const uint32_t bv = (words[w] >> (b * 8)) & 0xFFu;
+                    const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                    packed_groups[w * 4 + b] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+                }
             }
         }
         else if constexpr (
-            CODEBOOK_ID == 19 ||
-            CODEBOOK_ID == kNativeQuantisedExpandedInt8MinCodebook)
+            CODEBOOK_ID == 19)
         {
-            // Payload layout is identical; asymmetric correction consumes the
-            // separate minimum plane after these vectorized loads.
             const int4 v0 = *reinterpret_cast<const int4 *>(payload);
             const int4 v1 = *reinterpret_cast<const int4 *>(payload + 16);
             packed_groups[0] = v0.x;
@@ -825,7 +1050,7 @@
         }
         else
         {
-            // Non-16-byte codebooks: fall back to scalar decode
-            decode_groups<CODEBOOK_ID>(payload, packed_groups);
+            // Non-16-byte codebooks: use their scalar decode
+            decode_groups<CODEBOOK_ID>(payload, packed_groups, iq...);
         }
     }

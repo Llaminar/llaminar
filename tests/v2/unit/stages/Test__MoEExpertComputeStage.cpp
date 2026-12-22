@@ -1594,9 +1594,13 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
             params.prepared_store = prepared.store.get();
             params.force_decode_equivalent_verifier_prefill = run_seq > 1;
 
-            CPUProjectionTestWorkspace workspace(run_seq, inter);
+            // Size the arena from the stage's own production declaration: the
+            // grouped verifier route may borrow buffers (e.g. the NEON packed
+            // prefill partial bank) beyond the SwiGLU tile and Q8 bank, and a
+            // missing declaration must fail here rather than hide behind a
+            // hand-built fixture arena.
             SharedExpertFFNStage stage(params);
-            stage.bindWorkspace(workspace.get());
+            test::CPUStageTestWorkspace workspace(stage, run_seq);
             if (run_seq > 1)
                 EXPECT_TRUE(stage.usesCPUDecodeEquivalentVerifierPrefillForTesting());
             return stage.execute(cpu_ctx_.get());
@@ -1668,6 +1672,105 @@ TEST_F(MoEExpertComputeStageTest, SharedExpert_RuntimeMVerifierAllNativeFormatsM
     PerfStatsCollector::reset();
 }
 
+/** @test Floating Down scatters live expert rows into the original dense or packed slots. */
+TEST_F(MoEExpertComputeStageTest, GroupedFloatingDownPublishesSparseCanonicalRows)
+{
+    ScopedOpenMPThreadCount omp_threads(/*threads=*/1);
+    constexpr int rows = 3, width = 32, experts = 3, top_k = 2;
+    constexpr int slots = rows * top_k;
+    constexpr float guard = -313.0f;
+    constexpr std::array<int, slots> routing{2, 0, 1, 2, 0, -1};
+    constexpr std::array<float, slots> weights{0.5f, 0.25f, 0.5f, 0.5f, 0.25f, 0.0f};
+    const std::vector<bool> owned{true, false, true};
+    FP32Tensor input({rows, width}), indices({rows, top_k}), route_weights({rows, top_k});
+    FP32Tensor output({rows, width});
+    std::transform(routing.begin(), routing.end(), indices.mutable_data(),
+        [](int expert) { return static_cast<float>(expert); });
+    std::copy(weights.begin(), weights.end(), route_weights.mutable_data());
+    for (int row = 0; row < rows; ++row)
+        for (int column = 0; column < width; ++column)
+            input.mutable_data()[row * width + column] = (row + 1) * (column - 17) / 64.0f;
+
+    const auto diagonal = [](float value) {
+        auto matrix = TestTensorFactory::createFP32({width, width});
+        std::fill_n(matrix->mutable_data(), width * width, 0.0f);
+        for (int column = 0; column < width; ++column)
+            matrix->mutable_data()[column * width + column] = value;
+        return matrix;
+    };
+    MoEExpertComputeStage::Params common;
+    common.device_id = DeviceId::cpu();
+    common.input = &input;
+    common.routing_indices = &indices;
+    common.routing_weights = &route_weights;
+    common.output = &output;
+    common.seq_len = rows;
+    common.d_model = width;
+    common.num_experts = experts;
+    common.top_k = top_k;
+    common.expert_intermediate = width;
+    common.expert_mask = owned;
+    common.canonical_route_arithmetic = MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA;
+    for (int expert = 0; expert < experts; ++expert)
+    {
+        common.expert_gate_views.push_back(diagonal(static_cast<float>(expert + 1)));
+        common.expert_up_views.push_back(diagonal(1.0f));
+        common.expert_down_views.push_back(diagonal(0.5f * (expert + 1)));
+    }
+
+    for (const auto layout : {MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots,
+             MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows})
+    {
+        const bool packed = layout == MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows;
+        const size_t elements = packed ? slots * canonical_moe_route_record::recordWidth(width) +
+            canonical_moe_route_record::kTrailerElements : slots * width;
+        FP32Tensor publication({elements});
+        std::fill_n(publication.mutable_data(), elements, guard);
+        auto params = common;
+        params.canonical_route_layout = layout;
+        params.canonical_route_contributions = &publication;
+        const auto admission = test::admitCPUExpertStageForTest(params, PhysicalMemoryOwner::PrimaryModelWeights);
+        ASSERT_TRUE(MoEExpertComputeStage::prepareExpertGemmEngines(params));
+        ExpertGemmRegistry registry;
+        publishCPUExpertStageRegistryForTest(params, registry);
+        MoEExpertComputeStage stage(params);
+        auto workspace = bindExpertWorkspace(stage, params);
+        ASSERT_TRUE(stage.execute(cpu_ctx_.get()));
+
+        size_t live = 0;
+        for (int slot = 0; slot < slots; ++slot)
+        {
+            const int expert = routing[slot];
+            if (expert < 0 || !owned[expert])
+            {
+                if (!packed)
+                    EXPECT_TRUE(std::all_of(publication.data() + slot * width,
+                        publication.data() + (slot + 1) * width, [](float value) { return value == 0.0f; }));
+                continue;
+            }
+            const float *result = packed ? canonical_moe_route_record::record(publication.data(), live, width)
+                : publication.data() + slot * width;
+            if (packed)
+                EXPECT_EQ(canonical_moe_route_record::readFlatRouteSlot(result, width), static_cast<uint32_t>(slot));
+            const float factor = static_cast<float>(expert + 1);
+            for (int column = 0; column < width; ++column)
+            {
+                const float value = input.data()[(slot / top_k) * width + column];
+                const float gate = value * factor;
+                EXPECT_NEAR(result[column], (gate / (1.0f + std::exp(-gate))) * value * (0.5f * factor), 1e-6f);
+            }
+            ++live;
+        }
+        if (packed)
+        {
+            EXPECT_EQ(canonical_moe_route_record::readRecordCount(publication.data(), elements), live);
+            EXPECT_TRUE(std::all_of(canonical_moe_route_record::record(publication.data(), live, width),
+                publication.data() + elements - canonical_moe_route_record::kTrailerElements,
+                [](float value) { return value == guard; }));
+        }
+    }
+}
+
 TEST_F(MoEExpertComputeStageTest, MoEFFN_RuntimeMVerifierMatchesSerialDecode_AllNativeFormatsRouterQ8Reuse)
 {
     ScopedEnv perf_env("LLAMINAR_PERF_STATS_SUMMARY", "1");
@@ -1719,7 +1822,9 @@ TEST_F(MoEExpertComputeStageTest, MoEFFN_RuntimeMVerifierMatchesSerialDecode_All
                            TensorBase *run_canonical_routes = nullptr,
                            CPURouterQ8InputPublicationPolicy input_policy =
                                CPURouterQ8InputPublicationPolicy::RequireRouterStage,
-                           int replays = 1)
+                           int replays = 1,
+                           MoECanonicalRoutePublicationLayout canonical_layout =
+                               MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows)
         {
             MoEExpertComputeStage::Params params;
             params.device_id = DeviceId::cpu();
@@ -1739,9 +1844,7 @@ TEST_F(MoEExpertComputeStageTest, MoEFFN_RuntimeMVerifierMatchesSerialDecode_All
                 ? MoECanonicalRouteArithmeticPolicy::
                       UnweightedExpertRowThenOrderedFMA
                 : MoECanonicalRouteArithmeticPolicy::Unspecified;
-            params.canonical_route_layout = run_canonical_routes
-                ? MoECanonicalRoutePublicationLayout::
-                      PackedIndexedRouteRows
+            params.canonical_route_layout = run_canonical_routes ? canonical_layout
                 : MoECanonicalRoutePublicationLayout::Unspecified;
             params.seq_len = run_seq;
             params.d_model = d;
@@ -1873,6 +1976,40 @@ TEST_F(MoEExpertComputeStageTest, MoEFFN_RuntimeMVerifierMatchesSerialDecode_All
                              [static_cast<size_t>(participant)],
                         participant_routes[static_cast<size_t>(participant)]
                             .get()));
+
+                    if (run_seq == 1 && !verifier_rows)
+                    {
+                        // The packed path names the original slots independently
+                        // of the dense producer's physical destination pitch.
+                        auto dense = TestTensorFactory::createFP32({route_slot_count * d});
+                        const auto published_dense_rows = [] {
+                            double rows = 0;
+                            for (const auto &record : PerfStatsCollector::snapshot({"kernel.cpu_moe_single_row_down_direct_publication"}))
+                                if (record.tags.contains("layout") && record.tags.at("layout") == "dense")
+                                    rows += record.value;
+                            return rows;
+                        };
+                        const auto before = published_dense_rows();
+                        ASSERT_TRUE(run_moe(run_input, run_indices, run_weights, kernel_owner,
+                            unused_compact_output.get(), run_seq, verifier_rows,
+                            &ownership_maps[ownership_index][static_cast<size_t>(participant)], dense.get(),
+                            CPURouterQ8InputPublicationPolicy::RequireRouterStage, 1,
+                            MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots));
+                        const auto &packed = *participant_routes[static_cast<size_t>(participant)];
+                        const auto count = canonical_moe_route_record::readRecordCount(packed.data(), packed.numel());
+                        ASSERT_LE(count, route_slot_count);
+                        EXPECT_EQ(published_dense_rows() - before, static_cast<double>(count));
+                        auto expected_dense = TestTensorFactory::createFP32({route_slot_count * d});
+                        std::fill_n(expected_dense->mutable_data(), expected_dense->numel(), 0.0f);
+                        for (size_t record = 0; record < count; ++record)
+                        {
+                            const auto *values = canonical_moe_route_record::record(packed.data(), record, d);
+                            const auto slot = canonical_moe_route_record::readFlatRouteSlot(values, d);
+                            ASSERT_LT(slot, route_slot_count);
+                            std::copy_n(values, d, expected_dense->mutable_data() + static_cast<size_t>(slot) * d);
+                        }
+                        EXPECT_EQ(std::memcmp(dense->data(), expected_dense->data(), dense->numel() * sizeof(float)), 0);
+                    }
                 }
 
                 /*

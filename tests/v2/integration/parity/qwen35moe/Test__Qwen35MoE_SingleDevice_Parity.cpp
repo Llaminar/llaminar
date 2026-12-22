@@ -43,6 +43,7 @@
 #include <array>
 #include <iterator>
 #include <vector>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity;

@@ -73,7 +73,7 @@ namespace llaminar2
         std::vector<DeviceId> participants_;
         std::optional<CollectiveBackendType> native_backend_;
         std::vector<std::size_t> native_byte_endpoints_; ///< Exact per-member incidence of original native domain edges.
-        std::vector<PipelineBoundarySide> captured_boundaries_;
+        std::vector<CapturedPipelineBoundary> captured_boundaries_;
         bool hosted_activation_bank_owner_ = false; ///< First actual local stage quotes the one original parent CPU bank.
         bool native_activation_fanout_ = false; ///< Actual receiving TP domain, quoted once on each member.
     };
@@ -137,6 +137,17 @@ namespace llaminar2
          *  (the planner admits the ServingResponsePool owner line once per
          *  rank); absent when not serving. */
         std::optional<std::uint64_t> serving_pool_demand_bytes;
+        /**
+         * True only when the caller is the rank's runtime admission, after its
+         * local backend contexts and physical hardware metadata exist. GPU
+         * workspace admission then prices the exact codebook-aware kernel
+         * contract (the same requirement factory the workspace allocator
+         * materializes) instead of the device-free legacy envelope, which
+         * under-admits large-K/N NativeQuantised prefill (split-K partials)
+         * and makes the exact runtime serial family exceed its budget.
+         * Candidate/metadata-only planning keeps it false.
+         */
+        bool local_runtime_device_policy = false;
     };
 
     /**

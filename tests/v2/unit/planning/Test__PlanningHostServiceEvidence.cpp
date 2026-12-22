@@ -7,6 +7,13 @@
  * recorded class sizes make rank substitution observable in the physical BOM.
  */
 #include "planning/PlanningHostServiceEvidence.h"
+#include "collective/backends/CollectiveProviderPreload.h"
+#ifdef HAVE_RCCL
+#include "collective/backends/RCCLDynamicLoader.h"
+#endif
+#ifdef HAVE_NCCL
+#include "collective/backends/NCCLDynamicLoader.h"
+#endif
 #include "planning/ExecutionRankMembership.h"
 #include "planning/MemoryPlanner.h"
 #include "../../utils/PlanningHostServiceFixture.h"
@@ -116,4 +123,162 @@ TEST(PlanningHostServiceEvidence, MissingAndUnusedClassesRemainDistinct) {
     // Unknown evidence may travel as metadata. Actual use still selects the
     // installed source-owned class and cannot materialize this invented value.
     EXPECT_THROW(unused.program(RetainedHostServiceRole::ExecutorParentTicket), std::invalid_argument);
+}
+
+/** @test Collective provider preload policy stays exact per backend, rank cardinality, and startup gates. */
+TEST(PlanningHostServiceCollectivePreload, ClassifiesRankLocalGPUCollectivesAndStartupGates) {
+    BackendStartupConfig enabled{};
+    enabled.force_cpu_only = false;
+    enabled.skip_cuda = false;
+    enabled.skip_rocm = false;
+
+    const std::vector<DeviceId> cpu_only{DeviceId::cpu()};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(cpu_only, true, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, false}));
+
+    const std::vector<DeviceId> single_rocm{DeviceId::rocm(0)};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(single_rocm, false, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, false}));
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(single_rocm, true, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, true}));
+
+    const std::vector<DeviceId> quad_rocm{DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2), DeviceId::rocm(3)};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(quad_rocm, false, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, true}));
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(quad_rocm, true, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, true}));
+
+    // Duplicate device ordinals do not inflate single-GPU single-rank into a collective
+    const std::vector<DeviceId> dup_cuda{DeviceId::cuda(0), DeviceId::cuda(0)};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(dup_cuda, false, enabled),
+              (LocalCollectiveProviderPreloadPlan{false, false}));
+
+    const std::vector<DeviceId> dual_cuda{DeviceId::cuda(0), DeviceId::cuda(1)};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(dual_cuda, false, enabled),
+              (LocalCollectiveProviderPreloadPlan{true, false}));
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(dual_cuda, true, enabled),
+              (LocalCollectiveProviderPreloadPlan{true, false}));
+
+    const std::vector<DeviceId> mixed{DeviceId::cuda(0), DeviceId::cuda(1), DeviceId::rocm(0), DeviceId::rocm(1)};
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(mixed, false, enabled),
+              (LocalCollectiveProviderPreloadPlan{true, true}));
+
+    // Startup gates strictly suppress skipped backends without touching foreign loaders
+    BackendStartupConfig cpu_forced = enabled;
+    cpu_forced.force_cpu_only = true;
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(mixed, true, cpu_forced),
+              (LocalCollectiveProviderPreloadPlan{false, false}));
+
+    BackendStartupConfig skip_rocm = enabled;
+    skip_rocm.skip_rocm = true;
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(mixed, true, skip_rocm),
+              (LocalCollectiveProviderPreloadPlan{true, false}));
+
+    BackendStartupConfig skip_cuda = enabled;
+    skip_cuda.skip_cuda = true;
+    EXPECT_EQ(classifyLocalCollectiveProviderPreload(mixed, true, skip_cuda),
+              (LocalCollectiveProviderPreloadPlan{false, true}));
+}
+
+/**
+ * @test Preloading configured RCCL/NCCL DSOs before `RetainedHostServiceProgram::originalEvidence()`
+ *       prevents post-declaration `PT_TLS` loader drift when stage-local coordinators initialize later,
+ *       while preserving strict rejection when a TLS-bearing collective DSO loads after evidence capture.
+ */
+TEST(PlanningHostServiceCollectivePreload, PreloadedCollectiveProvidersKeepOriginalHostServiceEvidenceCurrent) {
+    // Explicit startup policy exercises the DSO loader contract cleanly inside
+    // device-free CTest processes without opening any GPU device or overriding process env.
+    BackendStartupConfig enabled{};
+    enabled.force_cpu_only = false;
+    enabled.skip_cuda = false;
+    enabled.skip_rocm = false;
+    {
+        const std::vector<DeviceId> cpu_only{DeviceId::cpu()};
+        EXPECT_EQ(preloadLocalGPUCollectiveProviders(cpu_only, /*multi_rank=*/true, enabled),
+                  (LocalCollectiveProviderPreloadPlan{false, false}));
+        const auto cpu_evidence = RetainedHostServiceProgram::originalEvidence();
+        EXPECT_NO_THROW((void)RetainedHostServiceProgram::original(
+            RetainedHostServiceRole::ExecutorParentTicket, cpu_evidence));
+    }
+#ifdef HAVE_RCCL
+    {
+        const bool was_loaded = rccl_dynamic::isLoaded();
+        const auto pre_load_evidence = was_loaded ? nullptr : RetainedHostServiceProgram::originalEvidence();
+
+        const std::vector<DeviceId> rocm_stage{DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2), DeviceId::rocm(3)};
+        const auto loaded = preloadLocalGPUCollectiveProviders(rocm_stage, /*multi_rank=*/true, enabled);
+        EXPECT_TRUE(loaded.load_rocm_rccl);
+        EXPECT_FALSE(loaded.load_cuda_nccl);
+        EXPECT_TRUE(rccl_dynamic::isLoaded());
+
+        // Integrity check: if librccl.so was not yet loaded when evidence was
+        // captured, deriving a program from pre-load evidence MUST still reject
+        // post-declaration PT_TLS growth (never weaken RetainedHostServiceProgram!).
+        if (pre_load_evidence) {
+            EXPECT_THROW(
+                (void)RetainedHostServiceProgram::original(
+                    RetainedHostServiceRole::ExecutorParentTicket, pre_load_evidence),
+                std::logic_error);
+        }
+
+        const auto post_load_evidence = RetainedHostServiceProgram::originalEvidence();
+        const auto ticket = RetainedHostServiceProgram::original(
+            RetainedHostServiceRole::ExecutorParentTicket, post_load_evidence);
+        const auto lookup = RetainedHostServiceProgram::original(
+            RetainedHostServiceRole::ImmutableLookupIO, post_load_evidence);
+        // Simulate deferred stage-local RCCLCoordinator::initialize() after evidence capture.
+        ASSERT_TRUE(rccl_dynamic::load());
+        EXPECT_NO_THROW({
+            const auto ticket_rechecked = RetainedHostServiceProgram::original(
+                RetainedHostServiceRole::ExecutorParentTicket, post_load_evidence);
+            const auto lookup_rechecked = RetainedHostServiceProgram::original(
+                RetainedHostServiceRole::ImmutableLookupIO, post_load_evidence);
+            EXPECT_EQ(ticket_rechecked.identity(), ticket.identity());
+            EXPECT_EQ(lookup_rechecked.identity(), lookup.identity());
+        });
+
+        const auto fresh_projection = RetainedHostServiceBudgetProjection::original();
+        EXPECT_EQ(fresh_projection.program(RetainedHostServiceRole::ExecutorParentTicket).identity(), ticket.identity());
+        EXPECT_EQ(fresh_projection.program(RetainedHostServiceRole::ImmutableLookupIO).identity(), lookup.identity());
+    }
+#endif
+#ifdef HAVE_NCCL
+    {
+        const bool was_loaded = nccl_dynamic::isLoaded();
+        const auto pre_load_evidence = was_loaded ? nullptr : RetainedHostServiceProgram::originalEvidence();
+
+        const std::vector<DeviceId> cuda_stage{DeviceId::cuda(0), DeviceId::cuda(1)};
+        const auto loaded = preloadLocalGPUCollectiveProviders(cuda_stage, /*multi_rank=*/true, enabled);
+        EXPECT_TRUE(loaded.load_cuda_nccl);
+        EXPECT_FALSE(loaded.load_rocm_rccl);
+        EXPECT_TRUE(nccl_dynamic::isLoaded());
+
+        if (pre_load_evidence) {
+            EXPECT_THROW(
+                (void)RetainedHostServiceProgram::original(
+                    RetainedHostServiceRole::ExecutorParentTicket, pre_load_evidence),
+                std::logic_error);
+        }
+
+        const auto post_load_evidence = RetainedHostServiceProgram::originalEvidence();
+        const auto ticket = RetainedHostServiceProgram::original(
+            RetainedHostServiceRole::ExecutorParentTicket, post_load_evidence);
+        const auto lookup = RetainedHostServiceProgram::original(
+            RetainedHostServiceRole::ImmutableLookupIO, post_load_evidence);
+        // Simulate deferred stage-local NCCLCoordinator::initialize() after evidence capture.
+        ASSERT_TRUE(nccl_dynamic::load());
+        EXPECT_NO_THROW({
+            const auto ticket_rechecked = RetainedHostServiceProgram::original(
+                RetainedHostServiceRole::ExecutorParentTicket, post_load_evidence);
+            const auto lookup_rechecked = RetainedHostServiceProgram::original(
+                RetainedHostServiceRole::ImmutableLookupIO, post_load_evidence);
+            EXPECT_EQ(ticket_rechecked.identity(), ticket.identity());
+            EXPECT_EQ(lookup_rechecked.identity(), lookup.identity());
+        });
+
+        const auto fresh_projection = RetainedHostServiceBudgetProjection::original();
+        EXPECT_EQ(fresh_projection.program(RetainedHostServiceRole::ExecutorParentTicket).identity(), ticket.identity());
+        EXPECT_EQ(fresh_projection.program(RetainedHostServiceRole::ImmutableLookupIO).identity(), lookup.identity());
+    }
+#endif
 }

@@ -23,6 +23,8 @@ struct GatedNormSingleQ8Input
     GatedRMSNormProjectionParameters parameters;
     std::int8_t* quant;
     float* scales;
+    int rows = 1;
+    const int* live_rows = nullptr;
 };
 /**
  * @brief Submit the admitted original scalar normalization+SingleQ8 producer.

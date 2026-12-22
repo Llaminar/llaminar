@@ -16,6 +16,7 @@
 #include <limits>
 #include <vector>
 #include <unistd.h>
+#include <filesystem>
 
 namespace llaminar2::accuracy
 {
@@ -602,6 +603,31 @@ TEST(ModelKLDQFNContract, DistributedCPUJointDynamicUsesOriginalHostAuthority)
             EXPECT_THROW(qfnDistributedCPUJointIntent(config), std::invalid_argument);
         }
     }
+
+    // Multi-GPU TP continuation (e.g., 4xMI50 + 2xCPU / 2xCUDA + 2xCPU) with full-world
+    // NUMA rank permutation and explicit Track 72B startup prior seeding is admitted.
+    {
+        auto config = distributedCPUJointConfig(2);
+        config.execution_rank_selection = ExecutionRankSelection({1, 0});
+        config.moe_startup_seeding = MoERoutedExpertStartupSeedingConfig{
+            .prior_path = "/tmp/example-routing-prior.json",
+        };
+        auto &plan = *config.moe_routed_expert_plan;
+        plan.base_model_domain.clear();
+        plan.residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan.domains[0].participants = {
+            GlobalDeviceAddress::rocm(0, 1),
+            GlobalDeviceAddress::rocm(1, 1),
+            GlobalDeviceAddress::rocm(2, 1),
+            GlobalDeviceAddress::rocm(3, 1),
+        };
+        plan.domains[0].scope = ExecutionDomainScope::RANK_LOCAL;
+        plan.domains[1].backend = CollectiveBackendType::AUTO;
+        EXPECT_TRUE(qfnDistributedCPUJointIntent(config));
+        // Partial rank selection (dropping a socket rank) remains rejected.
+        config.execution_rank_selection = ExecutionRankSelection({1});
+        EXPECT_THROW(qfnDistributedCPUJointIntent(config), std::invalid_argument);
+    }
 }
 /** @test Exact distributed intent keeps the same full-history request contract for two through eight members. */
 TEST(ModelKLDQFNContract, DistributedCPUJointUsesOriginalRanksAndFrozenHistory) {
@@ -1019,5 +1045,411 @@ TEST(ModelKLDQFNContract, DiscoveryArtifactOwnershipAndTerminalOutcome)
         EXPECT_EQ(calls,1);
         EXPECT_EQ(complete,local&&peers);
     }
+}
+/** @test The DeepSeek-V4 observer must prove reset evidence for every history. */
+TEST(ModelKLDQFNContract, DeepSeekV4ResetEvidenceRequiresEveryHistory)
+{
+    const auto row = [](const std::string &id) {
+        return json{{"history_id", id}, {"row_id", id + ":prefill"}, {"phase", "prefill"},
+            {"decode_offset", nullptr}, {"consumed_tokens", 3}, {"input_token", nullptr},
+            {"vocabulary", 8}};
+    };
+    const auto evidence = [&] {
+        json cases = json::array();
+        json resets = json::array();
+        for (const std::string &id : {"a", "b"})
+        {
+            cases.push_back({{"history_id", id}, {"logits_file", id + ".f32"},
+                {"rows", json::array({row(id)})}});
+            resets.push_back({{"history_id", id}, {"logits_file", "reset/" + id + ".f32"},
+                {"rows", json::array({row(id)})}, {"byte_equal", true}});
+        }
+        return std::pair(cases, resets);
+    }();
+    const auto &cases = evidence.first;
+    const auto &resets = evidence.second;
+    // Complete per-history evidence is the only accepted shape.
+    EXPECT_NO_THROW(requireDeepSeekV4ResetEvidence(cases, resets));
+    // The legacy observer replayed only its first history; that evidence is incomplete.
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json::array({resets[0]})),
+                 std::invalid_argument);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json()), std::invalid_argument);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json::array({resets[1], resets[0]})),
+                 std::invalid_argument);
+    auto changed_rows = resets;
+    changed_rows[0]["rows"][0]["consumed_tokens"] = 99;
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, changed_rows), std::invalid_argument);
+    auto not_equal = resets;
+    not_equal[0]["byte_equal"] = false;
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, not_equal), std::invalid_argument);
+    auto missing_flag = resets;
+    missing_flag[0].erase("byte_equal");
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, missing_flag), std::invalid_argument);
+    auto extra = resets;
+    extra.push_back(resets[0]);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, extra), std::invalid_argument);
+}
+
+/** @test Automatic GPU-only multi-rank pipeline intent admits heterogeneous GPU stages and rejects CPU/mixed overrides. */
+TEST(ModelKLDQFNContract, AutoGPUPipelineIntentAndSurfaceContract)
+{
+    auto arguments = std::vector<std::string>{
+        "qfn-auto-pp-contract",
+        "-m", "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+        "--only-backends", "cuda,rocm",
+        "--auto-device-counts", "cuda=2,rocm=4",
+        "--only-strategies", "pp",
+        "--context-length", "4096",
+        "--kv-cache-precision", "fp16",
+        "--no-prefix-cache",
+        "--no-mtp",
+    };
+    std::vector<char *> argv;
+    for (auto &arg : arguments) argv.push_back(arg.data());
+    OrchestrationConfigParser parser;
+    const auto inferred = parser.parseArgs(static_cast<int>(argv.size()), argv.data());
+    EXPECT_TRUE(qfnAutoGPUPipelineIntent(inferred));
+    EXPECT_FALSE(qfnDistributedCPUJointIntent(inferred));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(inferred), inferred));
+
+    // Explicit --plan-mode auto with GPU-only PP filter is equally admitted,
+    // and multi-quant shard counts (e.g., 3-shard UD-IQ1_S, 6-shard Q8_0) are valid.
+    auto explicit_auto = inferred;
+    explicit_auto.planning_mode = OrchestrationPlanningMode::Automatic;
+    EXPECT_TRUE(qfnAutoGPUPipelineIntent(explicit_auto));
+    for (int shard_count : {3, 4, 6})
+    {
+        auto req = descriptor(explicit_auto);
+        req["corpus"]["source"]["shards"] = json::array();
+        for (int s = 0; s < shard_count; ++s)
+        {
+            req["corpus"]["source"]["shards"].push_back({
+                {"name", "part" + std::to_string(s)},
+                {"path", "/synthetic/part" + std::to_string(s)},
+                {"bytes", 1},
+                {"object_identity", "synthetic-not-original-source"}});
+        }
+        EXPECT_NO_THROW((void)QFNObserverRequest::parse(req, explicit_auto));
+    }
+
+    // Negative intent rejections: unconstrained auto, CPU backend, non-PP strategy, invalid counts, manual overrides.
+    for (int mutation = 0; mutation < 9; ++mutation)
+    {
+        SCOPED_TRACE(mutation);
+        auto bad = explicit_auto;
+        switch (mutation)
+        {
+        case 0: bad.automatic_planning.only_strategies.reset(); break;
+        case 1: bad.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::TensorParallel}; break;
+        case 2: bad.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{OrchestrationStrategy::PipelineParallel, OrchestrationStrategy::ExpertOverlay}; break;
+        case 3: bad.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::CPU}; break;
+        case 4: bad.automatic_planning.only_backends->clear(); break;
+        case 5: bad.automatic_planning.device_counts = std::vector<AutomaticBackendDeviceCount>{{DeviceType::CUDA, 0}}; break;
+        case 6: bad.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA}; break; // device_counts still mentions ROCm
+        case 7: bad.device_for_this_rank = GlobalDeviceAddress::cuda(0); break;
+        case 8: bad.hostfile = "/synthetic/hostfile"; break;
+        }
+        EXPECT_FALSE(qfnAutoGPUPipelineIntent(bad));
+        EXPECT_THROW((void)QFNObserverRequest::parse(descriptor(bad), bad), std::invalid_argument);
+    }
+
+    // Surface classification across arbitrary GPU stage widths (TP2 CUDA, TP4 ROCm, singleton, odd TP3).
+    {
+        RankExecutionPlan cuda_stage;
+        cuda_stage.rank = 0;
+        cuda_stage.next_rank = 1;
+        cuda_stage.hostname = "topo2-node";
+        for (int i = 0; i < 2; ++i)
+        {
+            auto addr = GlobalDeviceAddress::cuda(i);
+            addr.hostname = cuda_stage.hostname;
+            cuda_stage.local_tp_devices.push_back(addr);
+        }
+        cuda_stage.primary_device = cuda_stage.local_tp_devices.front();
+        EXPECT_EQ(qfnObservationSurface(cuda_stage, &inferred), QFNObservationSurface::AutoGPUPipeline);
+        // Without the authenticated auto-PP request config, cross-rank plans remain rejected.
+        EXPECT_THROW((void)qfnObservationSurface(cuda_stage), std::invalid_argument);
+
+        RankExecutionPlan rocm_stage;
+        rocm_stage.rank = 1;
+        rocm_stage.prev_rank = 0;
+        rocm_stage.hostname = "topo2-node";
+        for (int i = 0; i < 4; ++i)
+        {
+            auto addr = GlobalDeviceAddress::rocm(i);
+            addr.hostname = rocm_stage.hostname;
+            rocm_stage.local_tp_devices.push_back(addr);
+        }
+        rocm_stage.primary_device = rocm_stage.local_tp_devices.front();
+        EXPECT_EQ(qfnObservationSurface(rocm_stage, &inferred), QFNObservationSurface::AutoGPUPipeline);
+
+        RankExecutionPlan singleton_stage;
+        singleton_stage.rank = 0;
+        singleton_stage.next_rank = 1;
+        singleton_stage.hostname = "topo2-node";
+        singleton_stage.primary_device = GlobalDeviceAddress::rocm(0);
+        singleton_stage.primary_device.hostname = singleton_stage.hostname;
+        EXPECT_EQ(qfnObservationSurface(singleton_stage, &inferred), QFNObservationSurface::AutoGPUPipeline);
+
+        // Reject mixed backends, duplicate devices, non-pipeline plan, and CPU primary inside AutoGPUPipeline.
+        auto bad_stage = cuda_stage;
+        bad_stage.local_tp_devices[1] = GlobalDeviceAddress::rocm(0);
+        bad_stage.local_tp_devices[1].hostname = bad_stage.hostname;
+        EXPECT_THROW((void)qfnObservationSurface(bad_stage, &inferred), std::invalid_argument);
+        bad_stage = cuda_stage;
+        bad_stage.local_tp_devices[1] = bad_stage.local_tp_devices[0];
+        EXPECT_THROW((void)qfnObservationSurface(bad_stage, &inferred), std::invalid_argument);
+        bad_stage = cuda_stage;
+        bad_stage.next_rank.reset();
+        EXPECT_THROW((void)qfnObservationSurface(bad_stage, &inferred), std::invalid_argument);
+        bad_stage = cuda_stage;
+        bad_stage.next_rank = -1;
+        EXPECT_THROW((void)qfnObservationSurface(bad_stage, &inferred), std::invalid_argument);
+        bad_stage = singleton_stage;
+        bad_stage.primary_device = GlobalDeviceAddress::cpu(0);
+        EXPECT_THROW((void)qfnObservationSurface(bad_stage, &inferred), std::invalid_argument);
+    }
+
+    // Graph-path proof enforces strict unsegmented homogeneous GPU capture/replay on every participant.
+    std::vector<PerfStatRecord> records;
+    const auto add = [&](const char *name, const char *device, const char *phase, PerfStatsCollector::Tags tags = {}) {
+        PerfStatRecord record;
+        record.domain = "forward_graph";
+        record.name = name;
+        record.device = device;
+        record.phase = phase;
+        record.tags = std::move(tags);
+        record.count = 1;
+        record.value = 1;
+        records.push_back(std::move(record));
+    };
+    for (const char *dev : {"CUDA:0", "CUDA:1"})
+    {
+        add("full_graph_capture_executable_nodes", dev, "decode");
+        add("full_graph_replay_calls", dev, "decode");
+        add("decode_graph_phase", dev, "decode", {{"phase", "replay"}});
+        add("prefill_graph_phase", dev, "prefill", {{"capture_phase", "capture"}});
+    }
+    EXPECT_NO_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::AutoGPUPipeline, {"CUDA:0", "CUDA:1"}));
+    // Missing one participant or segmented execution must fail.
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::AutoGPUPipeline, {"CUDA:0", "CUDA:1", "CUDA:2"}), std::invalid_argument);
+    add("segmented_plan_segments", "CUDA:0", "decode");
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::AutoGPUPipeline, {"CUDA:0", "CUDA:1"}), std::invalid_argument);
+}
+
+/** @test Multi-shard QFN quants (e.g. 3-shard UD-IQ1_M) are admitted while 0 or >16 shards reject. */
+TEST(ModelKLDQFNContract, MultiShardSourceInventoryAcceptsOneThroughSixteenShards)
+{
+    auto config = OrchestrationConfig::defaults();
+    config.model_path = "/synthetic/qfn-iq1m-00001-of-00003.gguf";
+    config.device_for_this_rank = GlobalDeviceAddress::cpu(0);
+    config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+    config.mtp.enabled = false;
+    config.prefix_cache.enabled = false;
+    config.activation_precision = "fp32";
+    config.kv_cache_precision = "fp16";
+    config.prefill_max_bucket_size = 512;
+    config.max_seq_len = 4096;
+    const auto document = nlohmann::json::parse(serializeOrchestrationConfig(config));
+    auto makeWorkload = [&](int shardCount) {
+        nlohmann::json shards = nlohmann::json::array();
+        for (int i = 0; i < shardCount; ++i)
+        {
+            shards.push_back({{"name", "part" + std::to_string(i)},
+                              {"path", "/synthetic/part" + std::to_string(i)},
+                              {"bytes", 1},
+                              {"object_identity", "synthetic-not-original-source"}});
+        }
+        return nlohmann::json{
+            {"schema", "llaminar.model-kld-workload.v2"},
+            {"topology_id", "cpu"},
+            {"corpus", {
+                {"schema", "llaminar.model-kld-corpus.v2"},
+                {"metric", "full_vocabulary_fp32_kl_reference_candidate_temperature1_v1"},
+                {"temperature", 1.0},
+                {"vocabulary", 248320},
+                {"source", {
+                    {"architecture", "qwen4exp"},
+                    {"main_layers", 48},
+                    {"expert_count", 512},
+                    {"vocabulary", 248320},
+                    {"reference_arithmetic", "cpu_fp32"},
+                    {"reference_execution", "incremental_cached"},
+                    {"tokenizer_revision", "synthetic-tokenizer-metadata"},
+                    {"shards", shards},
+                }},
+                {"histories", nlohmann::json::array({{
+                    {"id", "first"}, {"context_group", "short"}, {"prompt", "synthetic"},
+                    {"prompt_ids", {1, 2}}, {"continuation_ids", {3, 4, 5}}, {"decode_rows", 2},
+                    {"reference_directory", "/synthetic/reference"}, {"reference_scope", "full_stages"},
+                }})},
+                {"topologies", nlohmann::json::array({{
+                    {"id", "cpu"}, {"backend", "CPU"}, {"canonical_cell", "synthetic"},
+                    {"expected_config", document}, {"runtime_config_digest", qfnMetadataDigest(document)},
+                    {"arithmetic", {
+                        {"gdn_projection", "fp16_moe_alpha_beta"}, {"moe_router", "fp16"},
+                        {"hc_up", "single_q8"}, {"gdn_output", "single_q8"},
+                        {"fa_output", "single_q8"}, {"gdn_qkv", "single_q8"},
+                    }},
+                }})},
+                {"reference", {{"report", "reference.json"}, {"report_digest", std::string(64, 'a')}, {"format", "float32_le_row_major"}}},
+                {"reset_control", {{"history_id", "first"}, {"replay_id", "reset"}}},
+            }},
+        };
+    };
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(1), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(3), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(4), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(16), config));
+    EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(0), config), std::invalid_argument);
+    EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(17), config), std::invalid_argument);
+}
+
+/** @test Materialized rank-local homogeneous GPU PP (e.g. PP(4xMI50, 4xMI50)) is strictly authenticated. */
+TEST(ModelKLDQFNContract, HomogeneousLocalGPUPipelineIntentAndSurfaceContract)
+{
+    auto makeLocalPP = [](DeviceType backend, const std::vector<std::vector<int>> &stage_ordinals) {
+        auto cfg = OrchestrationConfig::defaults();
+        cfg.planning_mode = OrchestrationPlanningMode::Apply;
+        cfg.model_path = "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf";
+        cfg.mpi_procs = 1;
+        cfg.execution_rank_selection = ExecutionRankSelection::all(1);
+        cfg.mtp_activation_policy = MTPActivationPolicy::Disabled;
+        cfg.mtp.enabled = false;
+        cfg.prefix_cache.enabled = false;
+        cfg.activation_precision = "fp32";
+        cfg.kv_cache_precision = "fp16";
+        cfg.ngram_table_policy.storage = ImmutableRowStoragePreference::RAM;
+        cfg.prefill_max_bucket_size = 512;
+        cfg.max_seq_len = 4096;
+        const int stages = static_cast<int>(stage_ordinals.size());
+        const int base = 48 / stages;
+        int first = 0;
+        for (int s = 0; s < stages; ++s)
+        {
+            DomainDefinition dom;
+            dom.name = "stage_" + std::to_string(s);
+            dom.scope = TPScope::RANK_LOCAL;
+            dom.owner_rank = 0;
+            dom.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+            for (int ord : stage_ordinals[static_cast<std::size_t>(s)])
+            {
+                dom.devices.push_back(backend == DeviceType::ROCm
+                    ? GlobalDeviceAddress::rocm(ord)
+                    : GlobalDeviceAddress::cuda(ord));
+            }
+            cfg.domain_definitions.push_back(std::move(dom));
+            PPStageDefinition st;
+            st.stage_id = s;
+            st.domain_name = "stage_" + std::to_string(s);
+            st.first_layer = first;
+            st.last_layer = (s + 1 == stages) ? 47 : (first + base - 1);
+            first = st.last_layer + 1;
+            cfg.pp_stage_definitions.push_back(std::move(st));
+        }
+        return cfg;
+    };
+
+    // Valid PP(4xMI50, 4xMI50) with execution_rank_selection={0} as emitted by llaminar2 plan, plus without it.
+    const auto rocm_pp44 = makeLocalPP(DeviceType::ROCm, {{4, 5, 6, 7}, {0, 1, 2, 3}});
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(rocm_pp44));
+    EXPECT_FALSE(isObservedFixedNativePipeline(rocm_pp44));
+    EXPECT_FALSE(qfnAutoGPUPipelineIntent(rocm_pp44));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(rocm_pp44), rocm_pp44));
+
+    auto rocm_pp44_no_sel = rocm_pp44;
+    rocm_pp44_no_sel.execution_rank_selection.reset();
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(rocm_pp44_no_sel));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(rocm_pp44_no_sel), rocm_pp44_no_sel));
+
+    // Arbitrary valid stage counts and unequal widths (Topology Flexibility): 3-stage CUDA PP(2,3,1).
+    const auto cuda_pp231 = makeLocalPP(DeviceType::CUDA, {{0, 1}, {2, 3, 4}, {5}});
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(cuda_pp231));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(cuda_pp231), cuda_pp231));
+
+    // Negative intent rejections.
+    for (int mutation = 0; mutation < 9; ++mutation)
+    {
+        SCOPED_TRACE(mutation);
+        auto bad = rocm_pp44;
+        switch (mutation)
+        {
+        case 0: bad.planning_mode = OrchestrationPlanningMode::Automatic; break;
+        case 1: bad.mpi_procs = 2; break;
+        case 2: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::cuda(0); break; // mixed vendor
+        case 3: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::cpu(0); break;  // CPU device
+        case 4: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::rocm(4); break; // duplicate GPU across stages
+        case 5: bad.pp_stage_definitions[0].last_layer = 22; break;                         // layer gap
+        case 6: bad.pp_stage_definitions[1].last_layer = 46; break;                         // missing layer 47
+        case 7: bad.domain_definitions[0].owner_rank = 1; break;                            // foreign rank owner
+        case 8: bad.domain_definitions.pop_back(); bad.pp_stage_definitions.pop_back(); bad.pp_stage_definitions[0].last_layer = 47; break; // <2 stages
+        }
+        EXPECT_FALSE(qfnHomogeneousLocalGPUPipelineIntent(bad));
+        if (mutation != 3)
+            EXPECT_THROW((void)QFNObserverRequest::parse(descriptor(bad), bad), std::invalid_argument);
+    }
+
+    // Surface classification requires original_config and validates all stage TP rosters.
+    RankExecutionPlan plan;
+    plan.rank = 0;
+    plan.hostname = "xeon-numa1";
+    plan.primary_device = GlobalDeviceAddress::rocm(4);
+    plan.primary_device.hostname = plan.hostname;
+    plan.local_pp_devices = {GlobalDeviceAddress::rocm(4), GlobalDeviceAddress::rocm(0)};
+    for (auto &d : plan.local_pp_devices) d.hostname = plan.hostname;
+    RankExecutionPlan::LocalPPStageTPInfo s0;
+    s0.domain_name = "stage_0";
+    for (int i : {4, 5, 6, 7}) { auto a = GlobalDeviceAddress::rocm(i); a.hostname = plan.hostname; s0.devices.push_back(a); }
+    RankExecutionPlan::LocalPPStageTPInfo s1;
+    s1.domain_name = "stage_1";
+    for (int i : {0, 1, 2, 3}) { auto a = GlobalDeviceAddress::rocm(i); a.hostname = plan.hostname; s1.devices.push_back(a); }
+    plan.local_pp_stage_tp_info = {s0, s1};
+
+    EXPECT_EQ(qfnObservationSurface(plan, &rocm_pp44), QFNObservationSurface::HomogeneousLocalPP);
+    // Without original_config, GPU-only LocalPP remains strictly rejected.
+    EXPECT_THROW((void)qfnObservationSurface(plan), std::invalid_argument);
+
+    // Reject duplicate device across stages, mixed vendor, or primary mismatch.
+    auto bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[1].devices[3] = bad_plan.local_pp_stage_tp_info[0].devices[0];
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+    bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[1].devices[2] = GlobalDeviceAddress::cuda(2);
+    bad_plan.local_pp_stage_tp_info[1].devices[2].hostname = plan.hostname;
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+    bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[0].devices[0] = GlobalDeviceAddress::rocm(5);
+    bad_plan.local_pp_stage_tp_info[0].devices[0].hostname = plan.hostname;
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+
+    // Graph-path proof certifies strict unsegmented captured execution on all 8 GPUs.
+    std::vector<PerfStatRecord> records;
+    const auto add = [&](const char *name, const std::string &device, const char *phase, PerfStatsCollector::Tags tags = {}) {
+        PerfStatRecord record;
+        record.domain = "forward_graph";
+        record.name = name;
+        record.device = device;
+        record.phase = phase;
+        record.tags = std::move(tags);
+        record.count = 1;
+        record.value = 1;
+        records.push_back(std::move(record));
+    };
+    std::set<std::string> all8;
+    for (int i = 0; i < 8; ++i)
+    {
+        const std::string dev = "ROCm:" + std::to_string(i);
+        all8.insert(dev);
+        add("full_graph_capture_executable_nodes", dev, "decode");
+        add("full_graph_replay_calls", dev, "decode");
+        add("decode_graph_phase", dev, "decode", {{"phase", "replay"}});
+        add("prefill_graph_phase", dev, "prefill", {{"capture_phase", "capture"}});
+    }
+    EXPECT_NO_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, all8));
+    auto with_extra = all8;
+    with_extra.insert("ROCm:8");
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, with_extra), std::invalid_argument);
+    add("segmented_plan_segments", "ROCm:7", "decode");
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, all8), std::invalid_argument);
 }
 } // namespace llaminar2::accuracy

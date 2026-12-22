@@ -22,7 +22,7 @@ runnerGroup: default
 # `llaminar-bench` scale set may remain registered after a control-plane loss;
 # retaining that shared label would let GitHub dispatch work to its dead
 # identities instead of this repository-scoped listener.
-runnerScaleSetName: llaminar-xeon-host
+runnerScaleSetName: llaminar-xeon
 scaleSetLabels: []
 minRunners: 1
 maxRunners: 1

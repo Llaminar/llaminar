@@ -16,7 +16,7 @@
     Apply(NATIVE_QUANTISED_IQ3_S) Apply(NATIVE_QUANTISED_IQ3_XXS) \
     Apply(NATIVE_QUANTISED_IQ2_S) Apply(NATIVE_QUANTISED_IQ2_XS) Apply(NATIVE_QUANTISED_IQ2_XXS) \
     Apply(NATIVE_QUANTISED_IQ1_S) Apply(NATIVE_QUANTISED_IQ1_M) \
-    Apply(NATIVE_QUANTISED_Q8_0) Apply(NATIVE_QUANTISED_EXPANDED_INT8_MIN)
+    Apply(NATIVE_QUANTISED_Q8_0) Apply(NATIVE_QUANTISED_Q2_0)
 #define LLAMINAR_ORDINARY_FFN_BIT(Format) | (1u<<unsigned(Format))
 static_assert((0u LLAMINAR_ORDINARY_FFN_DECODERS(LLAMINAR_ORDINARY_FFN_BIT))==
     llaminar2::rocm::ResidentMoEFFNDecoderProgram::all_decoders,
@@ -170,7 +170,7 @@ __global__ __launch_bounds__(256,1) void rocmOrdinaryMoEFFNGateUpKernel(const ll
         const float g=persistentMoEFFNFold(partials.gate,column,columns,binding.gate_parts);
         const float u=persistentMoEFFNFold(partials.up,column,columns,binding.up_parts);
         if(is_shared){a.shared_gate_output[n]=g;a.shared_up_output[n]=u;}
-        a.gate_partials[offset+n]=llaminar2::rocm::decode_equivalent::swigluValue(g,u);
+        a.gate_partials[offset+n]=llaminar2::rocm::decode_equivalent::swigluValue(g,u,is_shared?a.shared_swiglu_limit:a.routed_swiglu_limit);
     }
 }
 

@@ -14,6 +14,7 @@
 #include <cstring>
 #include "loaders/ModelLoader.h"
 #include <fstream>
+#include <iostream>
 
 using namespace llaminar2;
 

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <omp.h>
+#include "utils/NUMATopology.h"
 #include <numa.h>
 #include <sched.h>
 
@@ -52,7 +53,8 @@ protected:
     {
         const int cpu = sched_getcpu();
         ASSERT_GE(cpu, 0);
-        const int node = numa_node_of_cpu(cpu);
+        // A kernel without NUMA exposes exactly one implicit CPU endpoint.
+        const int node = nonNUMAKernelSingleNode(0) ? 0 : numa_node_of_cpu(cpu);
         ASSERT_GE(node, 0);
         initCPUBackend(node);
     }

@@ -13,12 +13,15 @@
  */
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include <gtest/gtest.h>
+#include "kernels/common/NativeQuantisedScaleLoad.h"
 #include <cuda_runtime.h>
 
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/cuda/gemm/CUDACanonicalKpartFold.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedPrefillHostPolicy.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedWorkspaceHardware.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <array>
@@ -37,15 +40,55 @@ extern "C"
     void cudaNativeQuantisedGemvSweep_setGroupedRows(int);
     void cudaNativeQuantisedGemvTuned_setDecodeEquivalentM1Config(int);
     bool cudaNativeQuantisedGemvTuned_small_m_fp32(
-        const int8_t *, const uint8_t *, const uint16_t *, const uint16_t *,
-        const uint32_t *, float *, const float *, int, int, int, float, float,
+        const int8_t *, const uint8_t *, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes,
+         float *, const float *, int, int, int, float, float,
         const float *, const float *, uint8_t, int, void *, CUDAGemvContext *,
         CUDARowMajorWeights **);
     bool cudaNativeQuantisedGemvTuned_fp32(
-        const int8_t *, const uint8_t *, const uint16_t *, const uint16_t *,
-        const uint32_t *, float *, const float *, int, int, float, float,
+        const int8_t *, const uint8_t *, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes,
+         float *, const float *, int, int, float, float,
         const float *, const float *, uint8_t, int, void *, CUDAGemvContext *,
         CUDARowMajorWeights **);
+}
+
+/** @test Serial dispatch and prefill workspace admit the same source policies without another physical decoder. */
+TEST(CUDACanonicalArithmeticPolicy, NormalizedQ8SourcesKeepTheOriginalSchedule)
+{
+    using namespace llaminar2::native_quantised_formats;
+    struct Shape { int n, k, sms; };
+    for (const auto shape : {Shape{137, 256, 48}, Shape{4096, 4096, 48}, Shape{512, 2048, 84}, Shape{129280, 4096, 128}})
+    {
+        SCOPED_TRACE(shape.n);
+        int originalOrdered = -1, originalPartitions = 0;
+        ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(Q8_0.codebook_id, shape.n, shape.k,
+            shape.sms, &originalOrdered, &originalPartitions));
+        ASSERT_GT(originalPartitions, 0);
+        const auto hw = llaminar2::cuda::NativeQuantisedWorkspaceHardware::checked(0, shape.sms);
+        std::size_t originalBytes = 0;
+        int originalPlan = 0, originalRows = 0;
+        ASSERT_TRUE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(Q8_0.codebook_id,
+            Q8_0.codebook_id, 53, shape.n, shape.k, hw, &originalBytes, &originalPlan, &originalRows));
+        for (const auto source : {Q8_1.codebook_id, Q8_K.codebook_id})
+        {
+            SCOPED_TRACE(static_cast<int>(source));
+            int ordered = -1, partitions = 0;
+            ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(source, shape.n, shape.k,
+                shape.sms, &ordered, &partitions));
+            EXPECT_EQ(ordered, originalOrdered);
+            EXPECT_EQ(partitions, originalPartitions);
+            std::size_t bytes = 0;
+            int plan = 0, rows = 0;
+            ASSERT_TRUE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(Q8_0.codebook_id,
+                source, 53, shape.n, shape.k, hw, &bytes, &plan, &rows));
+            EXPECT_EQ(bytes, originalBytes);
+            EXPECT_EQ(plan, originalPlan);
+            EXPECT_EQ(rows, originalRows);
+            EXPECT_FALSE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(source,
+                source, 53, shape.n, shape.k, hw, &bytes, &plan, &rows));
+        }
+        EXPECT_FALSE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(255, shape.n, shape.k,
+            shape.sms, &originalOrdered, &originalPartitions));
+    }
 }
 
 namespace
@@ -245,7 +288,7 @@ void verify(int codebook, int payload_bytes, int m, int n, int k,
             // One real grouped launch inherits the fused serial schedule; it
             // must not become a row-replay implementation under this policy.
             ASSERT_TRUE(cudaNativeQuantisedGemvTuned_small_m_fp32(
-                a.data, p.data, s.data, secondary_s.data, em.data, output.data,
+                a.data, p.data, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{s.data, secondary_s.data, em.data, 0}, output.data,
                 sa.data, m, n, k, alpha, beta,
                 affine ? (in_place ? output.data : old.data) : nullptr,
                 affine ? b.data : nullptr, codebook, 0, stream,
@@ -259,12 +302,12 @@ void verify(int codebook, int payload_bytes, int m, int n, int k,
             const auto *row_scales = sa.data + static_cast<size_t>(row) * (k / 32);
             if (path == 0 || path >= 3)
                 ASSERT_TRUE(cudaNativeQuantisedGemvTuned_fp32(
-                    activation, p.data, s.data, secondary_s.data, em.data, output.data + offset,
+                    activation, p.data, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{s.data, secondary_s.data, em.data, 0}, output.data + offset,
                     row_scales, n, k, alpha, beta, existing, affine ? b.data : nullptr,
                     codebook, 0, stream, execution.context.get(), nullptr));
             else
                 ASSERT_TRUE(cudaNativeQuantisedGemvTuned_fusedKpar_fp32(
-                    activation, p.data, s.data, secondary_s.data, em.data, output.data + offset,
+                    activation, p.data, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{s.data, secondary_s.data, em.data, 0}, output.data + offset,
                     row_scales, n, alpha, beta, existing, affine ? b.data : nullptr,
                     codebook, 0, stream, *plan));
         }
@@ -293,8 +336,6 @@ std::map<int, int> formats()
     {
         const auto &f = *source.metadata;
         result.emplace(llaminar2::canonicalDeviceVnniCodebookId(f), f.payload_bytes);
-        const auto promoted = llaminar2::migrationStableDeviceVnniFormat(f);
-        result.emplace(promoted.codebook_id, promoted.payload_bytes_per_block);
     }
     return result;
 }
@@ -355,8 +396,7 @@ TEST(CUDACanonicalKpartFold, RejectsInvalidBindingsBeforeSubmission)
     const auto plan = *CUDACanonicalKpartFoldPlan::create(CUDACanonicalKpartColumns::Sixteen, 1, 32);
     const auto submit = [&](uint8_t cb, void *stream, int device, const int8_t *activation,
                             float beta, const uint16_t *primary) {
-        return cudaNativeQuantisedGemvTuned_fusedKpar_fp32(activation, p.data, primary, nullptr,
-            nullptr, out.data, scales.data, 1, 1.0f, beta, nullptr, nullptr, cb, device, stream, plan);
+        return cudaNativeQuantisedGemvTuned_fusedKpar_fp32(activation, p.data, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{primary, nullptr, nullptr, 0}, out.data, scales.data, 1, 1.0f, beta, nullptr, nullptr, cb, device, stream, plan);
     };
     // Admission failures must leave a live recording usable. In particular,
     // stream ownership queries may not invalidate capture as a side effect.
@@ -371,8 +411,9 @@ TEST(CUDACanonicalKpartFold, RejectsInvalidBindingsBeforeSubmission)
     EXPECT_FALSE(submit(0, execution.stream, 0, a.data + 1, 0, s.data));
     EXPECT_FALSE(submit(0, execution.stream, 0, a.data, 1, s.data));
     EXPECT_FALSE(submit(0, execution.stream, 0, a.data, 0, nullptr));
+    EXPECT_FALSE(submit(23, execution.stream, 0, a.data, 0, s.data));
     EXPECT_FALSE(submit(255, execution.stream, 0, a.data, 0, s.data));
-    for (uint8_t cb : {5, 7, 8, 9, 10, 13, 14, 16, 17, 23})
+    for (uint8_t cb : {5, 7, 8, 9, 10, 13, 14, 16, 17})
         EXPECT_FALSE(submit(cb, execution.stream, 0, a.data, 0, s.data));
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;

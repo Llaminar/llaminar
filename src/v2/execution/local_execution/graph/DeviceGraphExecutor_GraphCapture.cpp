@@ -21,6 +21,7 @@
 #include "DeviceGraphExecutor.h"
 #include "../../compute_stages/stages/MoECPUExpertShardRouteStage.h"
 #include <array>
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "backends/NativeOrderingEventGroup.h"
 #include "../../../backends/ReadAheadNativeResourceFamily.h"
 #include "../../../backends/NativeContextPreparation.h"
@@ -52,6 +53,7 @@
 
 #include "PreparedFollowerCaptureTerminals.h"
 #include "memory/CPUStorageRoot.h"
+#include "utils/DebugEnv.h"
 namespace llaminar2
 {
     namespace {
@@ -409,7 +411,8 @@ namespace llaminar2
         IDeviceContext *ctx,
         IWorkerGPUContext *gpu_ctx,
         uint64_t current_step,
-        std::span<const size_t> segment_indices)
+        std::span<const size_t> segment_indices,
+        const PostParentLaunchHook &post_parent_launch)
     {
         if (!ctx || !gpu_ctx || !segment_cache.capture_stream ||
             segment_indices.empty() ||
@@ -475,11 +478,14 @@ namespace llaminar2
                             job.segments,
                             [&](ComputeNode &node)
                             {
+                                const StageRunPolicy ticket_policy = StageRunPolicy::concurrentTicketService();
+                                const bool stage_is_collective =
+                                    node.stage && node.stage->isCollectiveStage();
                                 auto* root=job.collect_timing
                                     ?dynamic_cast<MoECPUExpertShardRouteStage*>(node.stage.get()):nullptr;
-                                if(!root)return job.executor->executeNode(node,job.context);
+                                if(!root)return job.executor->runStage(node,job.context,ticket_policy,stage_is_collective);
                                 auto observation=root->observeRootTiming(true);
-                                const bool ok=job.executor->executeNode(node,job.context);
+                                const bool ok=job.executor->runStage(node,job.context,ticket_policy,stage_is_collective);
                                 if(const auto sample=observation.completed();ok && sample) {
                                     const auto phase=expertHistogramProductionSourceIndex(sample->source);
                                     if(phase==kExpertHistogramProductionSourceCount)
@@ -528,6 +534,9 @@ namespace llaminar2
          * this thread remains inside the backend submission routine.
          */
         const bool launch_ok = parent.launch();
+        bool post_launch_ok = true;
+        if (launch_ok && post_parent_launch)
+            post_launch_ok = post_parent_launch(segment_cache.capture_stream);
         const auto parent_launch_end = collect_transaction_timing
                                            ? Clock::now()
                                            : Clock::time_point{};
@@ -612,11 +621,12 @@ namespace llaminar2
             }
         }
 
-        if (!launch_ok || !service_ok)
+        if (!launch_ok || !post_launch_ok || !service_ok)
         {
             LOG_ERROR(
                 "[DeviceGraphExecutor] Retained-parent concurrent transaction failed"
                 << " launch_ok=" << launch_ok
+                << " post_launch_ok=" << post_launch_ok
                 << " service_ok=" << service_ok);
             /*
              * The CPU ticket worker has retired, so this thread may inspect the
@@ -1815,6 +1825,59 @@ namespace llaminar2
         return true;
     }
 
+    bool DeviceGraphExecutor::GraphSegmentCache::ensureConcurrentSideLaneResources(
+        IWorkerGPUContext *ctx,
+        size_t branch_count)
+    {
+        if (!ctx || branch_count == 0)
+            return false;
+        if (!concurrent_side_stream)
+        {
+            concurrent_side_stream = ctx->createStream();
+            if (!concurrent_side_stream)
+                return false;
+        }
+        const size_t needed_events = branch_count * 2u;
+        while (concurrent_side_events.size() < needed_events)
+        {
+            void *ev = ctx->createEvent();
+            if (!ev)
+                return false;
+            concurrent_side_events.push_back(ev);
+        }
+        return true;
+    }
+
+    void DeviceGraphExecutor::GraphSegmentCache::destroyConcurrentSideLaneResources()
+    {
+        if (!concurrent_side_stream && concurrent_side_events.empty())
+            return;
+        IWorkerGPUContext *ctx =
+            requireLifecycleContext("concurrent side-lane resource destruction");
+        try
+        {
+            for (void *ev : concurrent_side_events)
+            {
+                if (ev)
+                    ctx->destroyEvent(ev);
+            }
+            if (concurrent_side_stream)
+                ctx->destroyStream(concurrent_side_stream);
+        }
+        catch (const std::exception &e)
+        {
+            terminateGraphSegmentCacheLifecycle(
+                std::string("concurrent side-lane resource destruction threw: ") + e.what());
+        }
+        catch (...)
+        {
+            terminateGraphSegmentCacheLifecycle(
+                "concurrent side-lane resource destruction threw an unknown exception");
+        }
+        concurrent_side_events.clear();
+        concurrent_side_stream = nullptr;
+    }
+
     void DeviceGraphExecutor::GraphSegmentCache::destroySyncEvent()
     {
         if (!sync_event && !capture_input_event)
@@ -1940,7 +2003,8 @@ namespace llaminar2
         const char *context,
         std::span<const BufferId> retained_parent_input_ids,
         GraphCaptureDependencyLedger::ExternalInputAuthority
-            external_input_authority)
+            external_input_authority,
+        const ConcurrentSideLanePlan *concurrent_side_lane)
     {
         if (!capture_device.is_gpu() || !capture_stream)
         {
@@ -2113,6 +2177,57 @@ namespace llaminar2
             // parent input. Their existing native child edge follows this joined
             // unit; no second gather, host readback or fabricated authority exists.
         }
+        else if (concurrent_side_lane && concurrent_side_lane->side_stream &&
+                 concurrent_side_lane->event_worker && !graph.concurrentSideBranches().empty())
+        {
+            const auto &branches = graph.concurrentSideBranches();
+            if (concurrent_side_lane->events.size() < branches.size() * 2u)
+                throw std::logic_error("Concurrent side-lane capture has insufficient persistent events");
+            std::unordered_map<std::string, size_t> stage_index_by_name;
+            stage_index_by_name.reserve(stage_names.size());
+            for (size_t i = 0; i < stage_names.size(); ++i)
+                stage_index_by_name.emplace(stage_names[i], i);
+            for (size_t b = 0; b < branches.size(); ++b)
+            {
+                const auto &branch = branches[b];
+                const auto it_fork = stage_index_by_name.find(branch.fork_node);
+                const auto it_prod = stage_index_by_name.find(branch.producer_node);
+                const auto it_join = stage_index_by_name.find(branch.join_node);
+                if (it_fork == stage_index_by_name.end() &&
+                    it_prod == stage_index_by_name.end() &&
+                    it_join == stage_index_by_name.end())
+                {
+                    continue;
+                }
+                if (it_fork == stage_index_by_name.end() ||
+                    it_prod == stage_index_by_name.end() ||
+                    it_join == stage_index_by_name.end())
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch crosses a capture segment boundary: " + branch.producer_node);
+                }
+                const size_t fork = it_fork->second;
+                const size_t prod = it_prod->second;
+                const size_t join = it_join->second;
+                if (stage_plans[prod].recording_stream != concurrent_side_lane->side_stream ||
+                    stage_plans[fork].recording_stream != capture_stream ||
+                    stage_plans[join].recording_stream != capture_stream)
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch stream binding mismatch for " + branch.producer_node);
+                }
+                if (stage_plans[fork].completion_event || stage_plans[join].wait_for_stage)
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch collides on fork/join event slot for " + branch.producer_node);
+                }
+                stage_plans[fork].completion_event = concurrent_side_lane->events[b * 2u];
+                stage_plans[prod].wait_for_stage = fork;
+                stage_plans[prod].completion_event = concurrent_side_lane->events[b * 2u + 1u];
+                stage_plans[join].wait_for_stage = prod;
+                event_worker = concurrent_side_lane->event_worker;
+            }
+        }
 
         try
         {
@@ -2123,11 +2238,17 @@ namespace llaminar2
                 capture_context,
                 external_input_authority,
                 nullptr,event_worker);
-            if(event_worker)
+            if(event_worker && graph.readAheadBranch())
                 PerfStatsCollector::addCounter("forward_graph","read_ahead_dag_materializations",1.0,
                     "graph_setup",capture_device.toString(),
                     {{"side_lanes","1"},{"event_operations","4"},
                      {"capture_identity",std::to_string(graph.readAheadCaptureIdentity())}});
+            else if(event_worker && !graph.concurrentSideBranches().empty())
+                PerfStatsCollector::addCounter("forward_graph","concurrent_side_lane_materializations",1.0,
+                    "graph_setup",capture_device.toString(),
+                    {{"side_lanes","1"},
+                     {"branch_count",std::to_string(graph.concurrentSideBranches().size())},
+                     {"event_operations",std::to_string(graph.concurrentSideBranches().size() * 4u)}});
             return ledger;
         }
         catch (const std::exception &e)
@@ -2864,7 +2985,8 @@ namespace llaminar2
                                                                    initial_submission,
                                                                GraphCaptureAuxiliaryBranchFactory
                                                                    auxiliary_branch_factory,
-                                                               CapturedVerifierExtent captured_verifier_extent)
+                                                               CapturedVerifierExtent captured_verifier_extent,
+                                                               PostParentLaunchHook post_parent_launch)
     {
         graph.requireExecutable();
         if (!ctx || !gpu_stream || !gpu_ctx)
@@ -2935,6 +3057,24 @@ namespace llaminar2
                 (plan_policy!=GraphReplayPlanPolicy::RequireFullGraph && !isRetainedParentPlanPolicy(plan_policy)) || force_recapture)
                 throw std::logic_error("Resident read-ahead requires one unchanged participant-local retained native parent; unsupported segmentation/TP/PP/MTP/recapture is fatal");
         }
+        else if (!graph.concurrentSideBranches().empty() &&
+                 plan_policy == GraphReplayPlanPolicy::RequireFullGraph &&
+                 segment_cache.capture_stream && gpu_ctx)
+        {
+            if (!segment_cache.ensureConcurrentSideLaneResources(
+                    gpu_ctx, graph.concurrentSideBranches().size()))
+            {
+                LOG_ERROR("[DeviceGraphExecutor] Failed to allocate persistent concurrent side-lane stream/events");
+                return false;
+            }
+            graph.bindConcurrentSideLaneStream(
+                segment_cache.capture_stream,
+                segment_cache.concurrent_side_stream);
+        }
+        else
+        {
+            graph.clearConcurrentSideLaneStream();
+        }
 
         if(const auto &storage=graph.retainedStorageBoundary())
         {
@@ -2975,6 +3115,8 @@ namespace llaminar2
                 << " plan_policy=" << static_cast<int>(plan_policy));
             return false;
         }
+
+        graph.bindCoResidentProcessors(auxiliary_branch_factory.co_residency);
 
         const bool cache_state_consistent =
             (!segment_cache.initialized &&
@@ -3290,6 +3432,32 @@ namespace llaminar2
                     if (!duplicate)
                         plan.arena_writes.push_back(write);
                 }
+                if (retained_parent_concurrent_ticket_service)
+                {
+                    for (const std::string &stage_name : segment.stage_names)
+                    {
+                        const ComputeNode *const node = graph.getNode(stage_name);
+                        if (!node || !node->stage ||
+                            !requiresGraphLaunchPreparation(
+                                node->stage->graphLaunchPreparationPolicy(),
+                                GraphLaunchPreparationPhase::Replay))
+                        {
+                            continue;
+                        }
+                        void *const stage_stream = graph.executionStreamForNode(
+                            stage_name, segment_cache.capture_stream);
+                        if (!stage_stream)
+                        {
+                            LOG_ERROR(
+                                "[DeviceGraphExecutor] Retained parent replay launch-prep stage has null stream: "
+                                << stage_name);
+                            plan.clear();
+                            return false;
+                        }
+                        plan.replay_launch_prep_entries.push_back(
+                            {node->stage.get(), stage_stream});
+                    }
+                }
             }
             if (!plan.valid())
             {
@@ -3375,6 +3543,7 @@ namespace llaminar2
             if (stage_variant_changed || diagnostic_recapture ||
                 snapshot_topology_changed)
             {
+                graph.reset();
                 segment_cache.reset(
                     GraphSegmentCache::StreamResetPolicy::Preserve);
                 if (stage_variant_changed)
@@ -3427,17 +3596,14 @@ namespace llaminar2
                 }
                 if (retained_parent_concurrent_ticket_service)
                 {
-                    for (const auto &segment : segment_cache.segments)
+                    // Walk the sealed compact list of capturable Replay-policy stages with
+                    // their exact streams pre-resolved at seal time (zero hash lookups,
+                    // explicitly binds setGPUStream before prepareGraphLaunch so stages
+                    // whose gpu_stream_ was cleared after materialize_without_launch never throw).
+                    for (const auto &entry : retained_parent_plan.replay_launch_prep_entries)
                     {
-                        if (!segment.capturable)
-                            continue;
-                        if (!DeviceGraphCaptureController::
-                                prepareGraphLaunchMetadata(
-                                    graph,
-                                    segment,
-                                    ctx,
-                                    segment_cache.capture_stream,
-                                    GraphLaunchPreparationPhase::Replay))
+                        entry.stage->setGPUStream(entry.stream);
+                        if (!entry.stage->prepareGraphLaunch(ctx, entry.stream))
                         {
                             LOG_ERROR(
                                 "[DeviceGraphExecutor] Retained parent replay metadata preparation failed");
@@ -3477,7 +3643,9 @@ namespace llaminar2
                 if(segment_cache.original_storage_attachment)segment_cache.original_storage_attachment->requireCurrent();
                 const bool parent_submission_ok =
                     service_segments.empty()
-                        ? segment_cache.retained_parent_capture->launch()
+                        ? (segment_cache.retained_parent_capture->launch() &&
+                           (!post_parent_launch ||
+                            post_parent_launch(segment_cache.capture_stream)))
                         : submitRetainedParentWithConcurrentTicketService(
                               *segment_cache.retained_parent_capture,
                               graph,
@@ -3485,7 +3653,8 @@ namespace llaminar2
                               ctx,
                               gpu_ctx,
                               transition.decode_step,
-                              service_segments);
+                              service_segments,
+                              post_parent_launch);
                 if (!parent_submission_ok)
                 {
                     LOG_ERROR(
@@ -3852,7 +4021,7 @@ namespace llaminar2
         // One source-derived boundary selects both policy and callback owner.
         const auto snapshot_boundary_for_node = [&](const ComputeNode& node)
         {
-            return graph.readAheadBranch() && node.name==graph.readAheadBranch()->producer_node
+            return graph.isSideLaneProducer(node.name)
                 ? SnapshotPublicationBoundary::NativeEventClosedProducer
                 : SnapshotPublicationBoundary::ControllerStage;
         };
@@ -4153,6 +4322,17 @@ namespace llaminar2
         auto plan_capture_dependencies = [&](const GraphSegment &seg)
             -> std::unique_ptr<GraphCaptureDependencyLedger>
         {
+            ConcurrentSideLanePlan side_lane_plan{};
+            const ConcurrentSideLanePlan *side_lane_ptr = nullptr;
+            if (!graph.readAheadBranch() &&
+                !graph.concurrentSideBranches().empty() &&
+                segment_cache.concurrent_side_stream && gpu_ctx)
+            {
+                side_lane_plan.side_stream = segment_cache.concurrent_side_stream;
+                side_lane_plan.events = segment_cache.concurrent_side_events;
+                side_lane_plan.event_worker = gpu_ctx;
+                side_lane_ptr = &side_lane_plan;
+            }
             return planGraphCaptureDependencies(
                 graph,
                 std::span<const std::string>(
@@ -4167,7 +4347,8 @@ namespace llaminar2
                     ? GraphCaptureDependencyLedger::ExternalInputAuthority::
                           BindDeclaredAddressesOnly
                     : GraphCaptureDependencyLedger::ExternalInputAuthority::
-                          RequireReadyBytes);
+                          RequireReadyBytes,
+                side_lane_ptr);
         };
 
         // The finite body retains the same declared nodes, roots and setup
@@ -4605,6 +4786,10 @@ namespace llaminar2
                     capture_hooks.auxiliary_branch =
                         segment_cache.auxiliary_branch.get();
                 }
+                catch (const GPUGraphComputeNodeBudgetExceededError &)
+                {
+                    throw;
+                }
                 catch (const std::exception &exception)
                 {
                     LOG_ERROR(
@@ -4644,6 +4829,20 @@ namespace llaminar2
             }
             segment_cache.initialized = true;
             segment_cache.needs_capture = false;
+            if (!segment_cache.participant_preparation_stream &&
+                !segment_cache.participant_auxiliary_preparation &&
+                !segment_cache.original_storage_attachment)
+            {
+                // Stages with CaptureOnly launch preparation (e.g., retained GDN/QSA/HCFFN
+                // megakernels) populate their prepared admission bindings and arena GPU
+                // addresses inside executeCapturePhase(). Seal the post-preparation
+                // capture variant signature before sealing the replay plans so transaction
+                // zero after MaterializeWithoutLaunch validates against the exact captured
+                // identity rather than forcing a spurious recapture that changes
+                // capture_generation behind a hosted retained owner.
+                segment_cache.capture_variant_signature =
+                    DeviceGraphCaptureController::computeCaptureVariantSignature(graph);
+            }
             segment_cache.executable_submission_state =
                 materialize_without_launch
                     ? GraphSegmentCache::ExecutableSubmissionState::

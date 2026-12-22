@@ -48,14 +48,20 @@
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
-#ifdef HAVE_ROCM
-#include "kernels/rocm/gemm/retained_hc_ffn/ROCmRetainedM1HCFFNWorkspace.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #include "planning/PlanningModelMetadata.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
 #include "utils/DebugEnv.h"
+#endif
+#ifdef HAVE_ROCM
+#include "execution/moe/MoEWorkspaceRequirements.h"
+#include "kernels/common/FullNativeHCFFNBarrierLayout.h"
 #endif
 #include "planning/PlanningMemoryQuoteReuse.h"
 #include "execution/compute_stages/stages/GDNLiveStateWorkspaceContract.h"
@@ -65,6 +71,11 @@
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "execution/moe/MoEIntermediateShardArenaGeometry.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
 
 #include "fort.hpp"
@@ -390,6 +401,8 @@ size_t routedParticipantActivationBytes(
         profile, config, first_layer, last_layer);
     switch (config.routed_expert_compact_buffer_lifetime)
     {
+    case RoutedExpertCompactBufferLifetime::NoCompactEndpoint:
+        return 0;
     case RoutedExpertCompactBufferLifetime::PerLayerGraphOwned:
         if (participating_layers == 0)
             return 0;
@@ -810,6 +823,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .shared_tp_assignment = cfg.tensor_parallel_assignment,
             .routed_compute_policy = cfg.routed_compute_policy,
             .gpu_expert_intermediate_tiling = cfg.gpu_expert_intermediate_tiling,
+            .routed_projection_workspace = cfg.routed_projection_workspace,
             .mtp_target_query_rows = cfg.mtp_target_query_rows,
             .retained_mtp_candidate_rows = cfg.mtp_enabled ? cfg.mtp_target_query_rows : 0,
             .mtp_terminal_logits_layout =
@@ -1365,6 +1379,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (cfg.concurrent_workspace_owners == 0u)
             throw std::invalid_argument(
                 "Memory planning requires a positive workspace-owner count");
+        if (cfg.dspark_cpu)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one original rank-local compute owner");
+            cfg.dspark_cpu->requireOriginal(profile, cfg);
+        }
+        if (cfg.dspark_cuda)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires one original rank-local compute owner");
+            cfg.dspark_cuda->requireOriginal(profile, cfg);
+        }
         // CPU source windows have only host backing and were authenticated
         // above against the original common source declaration. GPU upload rings
         // retain their paired device/pinned-host contract.
@@ -1506,19 +1532,21 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.mtp_enabled ? std::max(1, cfg.mtp_target_query_rows) : 1);
             for (size_t index = 0; index < cfg.captured_pipeline_boundaries.size(); ++index)
             {
-                const auto side = cfg.captured_pipeline_boundaries[index];
+                const auto &boundary = cfg.captured_pipeline_boundaries[index];
+                const auto side = boundary.side;
+                const bool peer_gpu = boundary.peer_type == DeviceType::CUDA || boundary.peer_type == DeviceType::ROCm;
                 if ((side != PipelineBoundarySide::EarlierDomain && side != PipelineBoundarySide::LaterDomain) ||
-                    std::find(cfg.captured_pipeline_boundaries.begin(),
-                        cfg.captured_pipeline_boundaries.begin() + index, side) !=
-                        cfg.captured_pipeline_boundaries.begin() + index)
+                    !peer_gpu ||
+                    std::any_of(cfg.captured_pipeline_boundaries.begin(),
+                        cfg.captured_pipeline_boundaries.begin() + index,
+                        [side](const CapturedPipelineBoundary &prior) { return prior.side == side; }))
                     throw std::invalid_argument("Captured pipeline BOM repeats or invents an adjacent boundary");
                 pipeline_device_bytes = checkedAdd(pipeline_device_bytes,
                     geometry.device_bytes_per_boundary, "pipeline channel device cursors");
-                // Both directional slots are charged once by the earlier
-                // layer domain. The later endpoint owns only its GPU cursors.
-                if (side == PipelineBoundarySide::EarlierDomain)
+                const std::size_t boundary_host = geometry.hostBytesForBoundary(boundary, cfg.device.type);
+                if (boundary_host > 0u)
                     pipeline_host_bytes = checkedAdd(pipeline_host_bytes,
-                        geometry.host_bytes_per_boundary, "pipeline channel host mappings");
+                        boundary_host, "pipeline channel host mapping");
             }
         }
         if (cfg.pipeline_native_activation_fanout)
@@ -1608,6 +1636,24 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             auto graph_owners = cfg.captured_serving_graphs.mtp_graph_owners;
             if (cfg.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
                 graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
+            CapturedCUDAArrivalOwnerInventory arrival;
+            if (const auto &dsv4 = cfg.captured_serving_graphs.resident_deepseek_cuda)
+            {
+                if (!cfg.device.is_cuda() || graph_owners.retainsGraphCapacity() || !cfg.captured_serving_graphs.ordinary_generation ||
+                    generation_execution != DeviceGenerationExecutionPolicy::NativeConditionalGraph || cfg.total_shards != 1 ||
+                    cfg.captured_serving_graphs.generation_parent_role != MTPGenerationParentRole::Controller)
+                    throw std::invalid_argument("DeepSeek-V4 resident CUDA handles require the original native singleton graph family");
+                using Phase = deepseek4::CUDAArrivalPhase;
+                const auto prefill_sites = deepseek4::residentCUDAArrivalSites(Phase::CountedPrefill, dsv4->layers, dsv4->selected_layers);
+                const auto decode_sites = deepseek4::residentCUDAArrivalSites(Phase::FixedDecodePosition, dsv4->layers, dsv4->selected_layers);
+                const auto programs = cfg.captured_serving_graphs.sparse_query_program_count;
+                arrival.add({CUDAArrivalOwnerRole::Prefill, prefill_executable_count, prefill_sites});
+                arrival.add({CUDAArrivalOwnerRole::SerialDecode, programs, decode_sites});
+                arrival.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, programs, decode_sites});
+                // The WHILE body imports its own physical mutable slots from
+                // the resident-input definition, not the source executable.
+                arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
+            }
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
@@ -1629,6 +1675,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                             graph_owners.generalAuxiliaryExecutableSlotCount(),
                         .bounded_helper_executable_count =
                             graph_owners.boundedHelperExecutableSlotCount(),
+                        .cuda_arrival_owners = std::move(arrival),
                     });
         }
 
@@ -1886,8 +1933,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.device,
                         /*shard_index=*/0,
                         /*total_shards=*/1,
-                        cfg.first_layer,
-                        weight_last_layer,
+                        // This quote contributes only global embedding/head components.
+                        // An empty layer interval avoids pricing an unowned dense replica.
+                        /*first_layer=*/1,
+                        /*last_layer=*/0,
                         mirrored_residency,
                         std::nullopt,
                         weight_components, cfg.native_source_placement, weight_source_policy);
@@ -2006,7 +2055,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     cfg.first_layer,
                     last_layer,
                     cfg.kv_precision,
-                    mtp_state_role);
+                    mtp_state_role,
+                    replicated_dense_decode);
             kv_cache_bytes =
                 persistent_state.kv_cache_bytes;
             live_recurrent_state_bytes =
@@ -2063,10 +2113,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
              * An all-GDN pipeline slice archives a complete recurrent image,
              * even though it has no attention block to stage. Do not confuse
              * zero K/V layers with absence of restorable main-model state.
+             * Model-owned attention banks (DeepSeek-V4) are restorable state
+             * too: the runtime archives them, so admission must price the
+             * same tiers rather than admit zero bytes for them.
              */
             const bool has_prefix_main_state =
                 persistent_state.main_full_attention_layers > 0 ||
-                persistent_state.main_gdn_layers > 0;
+                persistent_state.main_gdn_layers > 0 ||
+                persistent_state.main_model_owned_layers > 0;
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
                 cfg.prefix_cache.enabled &&
@@ -2091,7 +2145,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     "prefix logical K/V layer");
                 const auto shifted_logical_block =
                     KVCacheMemoryEstimator::estimateGPULogicalBlock(
-                        KVCacheFamily::AttentionOnly,
+                        persistent_state.main_kv_family,
                         prefix_block_tokens,
                         mtp_local_kv_heads,
                         profile.head_dim,
@@ -2203,6 +2257,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                          .ple_channels = owns_ple ? profile.flash_next->residual_width : 0u},
                         {.sparse_layers = static_cast<size_t>(persistent_state.mtp_sparse_attention_layers)}, max_seq);
                 }
+                if (profile.deepseek_v4)
+                {
+                    // Same authority as the live owner's prefixPayloadCapacityLayout().
+                    prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
+                    prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
+                        deepSeekV4ArchiveGeometry(*profile.deepseek_v4, max_seq));
+                }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 
                 if (cfg.prefix_cache.storage_mode ==
@@ -2277,16 +2338,20 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 }
                 collective_bytes =
                     CollectiveMemoryEstimator::localTP(
-                        max_seq,
+                        activation_seq,
                         profile.d_model,
-                        *cfg.local_tp_backend)
+                        *cfg.local_tp_backend,
+                        profile.deepseek_v4 && cfg.device.is_cuda()
+                            ? LocalTPWireContract::NativeFP32Only
+                            : LocalTPWireContract::IncludesFP16Conversion)
                         .perDeviceBytes();
             }
             if (cfg.rank_ordered_resources)
             {
-                if (cfg.local_tp_backend != CollectiveBackendType::RCCL ||
-                    cfg.rank_ordered_resources->device != cfg.device || !cfg.device.is_rocm())
-                    throw std::invalid_argument("Native peer reduction BOM lost its original RCCL participant");
+                const bool rocm_match = (cfg.local_tp_backend == CollectiveBackendType::RCCL && cfg.device.is_rocm());
+                const bool cuda_match = (cfg.local_tp_backend == CollectiveBackendType::NCCL && cfg.device.is_cuda());
+                if ((!rocm_match && !cuda_match) || cfg.rank_ordered_resources->device != cfg.device)
+                    throw std::invalid_argument("Native peer reduction BOM lost its original GPU collective participant");
                 collective_bytes = checkedAdd(collective_bytes, cfg.rank_ordered_resources->device_bytes,
                     "native rank-ordered connector backing");
             }
@@ -2333,6 +2398,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 profile,
                 continuationActivationGeometry(profile,cfg,ngram_lookup),
                 cfg.device);
+            if (const auto &paired = cfg.dspark_cpu)
+            {
+                if (paired->workspace()->targetWidth() > activation_seq)
+                    throw std::invalid_argument("DeepSeek-V4 DSpark CPU target width exceeds its original activation arena");
+                activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
+                    "DeepSeek-V4 DSpark CPU canonical activation roots");
+            }
+            if (const auto &paired = cfg.dspark_cuda)
+                activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
+                    "DeepSeek-V4 DSpark CUDA canonical activation roots");
 
             /*
              * A continuation endpoint may also own routed experts. Its compact
@@ -2461,6 +2536,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .gdn_live_state_handoff = gdn_handoff,
                     .apportioned_routed_experts =
                         cfg.weight_residency.selectsRoutedExperts(),
+                    .cuda_qfn_persistent_megakernels =
+                        cfg.cuda_qfn_persistent_megakernels,
+                    .rocm_qfn_persistent_megakernels =
+                        cfg.rocm_qfn_persistent_megakernels,
                     .runtime_device_policy_available =
                         cfg.runtime_device_policy_available,
                     .mtp_target_query_rows =
@@ -2478,6 +2557,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .mtp_terminal_logits_collective =
                         terminal_logits_collective,
                     .compact_routed_expert_token_rows = compact_routed_expert_token_rows,
+                    .deepseek_v4_resolved_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic,
+                    .deepseek_v4_grouped_routed_intermediate = deepseek4::requiresGroupedRoutedPrefillWorkspace(
+                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic)
+                        ? MoEIntermediateShardArenaGeometry::resolve(profile, cfg.total_shards, cfg.shard_index,
+                            cfg.tensor_parallel_assignment, cfg.first_layer, std::min(last_layer, profile.mainLayerCount() - 1),
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate()
+                        : 0,
+                    .routed_projection_workspace = cfg.routed_projection_workspace,
                     .attention_kv_format = KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision),
                     .attention_visibility = cfg.device.is_gpu() &&
                             KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision) == TensorType::FP16
@@ -2488,6 +2575,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .qfn_fa_output_activation = cfg.qfn_fa_output_activation,
                     .qfn_gdn_qkv_activation = cfg.qfn_gdn_qkv_activation,
                     .weight_components = weight_components,
+                    .dspark_cpu_workspace = cfg.dspark_cpu ? cfg.dspark_cpu->workspace() : nullptr,
                 });
         }
         else
@@ -2553,19 +2641,50 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 : WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile,invocation_geometry);
         }
 
-        bool ordinary_cpu_grouped_roots_charged = false;
+        // A paired serial plan already coalesces these typed roots with the
+        // draft. Ordinary continuations and routed endpoints still price theirs here.
+        bool ordinary_cpu_grouped_roots_charged = static_cast<bool>(cfg.dspark_cpu);
         if(cfg.device.is_cpu() && cfg.cpu_serial_expert_storage)
         {
             const auto &declaration=*cfg.cpu_serial_expert_storage;
             if(cfg.concurrent_workspace_owners!=declaration.controller_devices.size())
                 throw std::invalid_argument("CPU serial workspace concurrency differs from its admitted controller identities");
-            const auto grouped=declaration.envelope->admitted()->workspaceBytes();
-            workspace_bytes=checkedAdd(workspace_bytes,
-                checkedMultiply(grouped,declaration.participant_ids.size(),"CPU serial grouped endpoint roots"),
-                "CPU serial grouped endpoint roots");
+            const auto &joint = declaration.envelope->admitted()->jointRoutes();
+            const bool direct_cpu_tensor_sharded_continuation =
+                cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+                cfg.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+                joint.has_value() &&
+                declaration.participant_ids.size() == 1u &&
+                std::all_of(declaration.controller_devices.begin(), declaration.controller_devices.end(),
+                            [](DeviceId controller) { return controller.is_cpu(); });
+            if (direct_cpu_tensor_sharded_continuation)
+            {
+                // Homogeneous stationary multi-socket CPU TensorSharded TP lowers directly
+                // into participant-local MoEExpertComputeStage (sharing one grouped workspace
+                // across all layers for the full activation row envelope with local F/P width).
+                size_t grouped_rows = checkedMultiply(size_t(std::max(1, cfg.batch_size)),
+                    size_t(activation_seq), "CPU F-shard grouped flattened rows");
+                if (cfg.mtp_enabled)
+                    grouped_rows = std::max(grouped_rows, size_t(std::max(1, cfg.mtp_target_query_rows)));
+                grouped_rows = std::max(grouped_rows, declaration.envelope->admitted()->maximumRows());
+                const auto grouped = CPUGroupedMoEStorageLayout::declare(grouped_rows,
+                    profile.d_model, joint->intermediate(),
+                    profile.expert_count, profile.expert_used_count, cfg.device);
+                workspace_bytes = checkedAdd(workspace_bytes,
+                    std::max(declaration.envelope->admitted()->workspaceBytes(), grouped.physicalBytes()),
+                    "CPU F-shard direct grouped expert roots");
+                ordinary_cpu_grouped_roots_charged = true;
+            }
+            else
+            {
+                const auto grouped=declaration.envelope->admitted()->workspaceBytes();
+                workspace_bytes=checkedAdd(workspace_bytes,
+                    checkedMultiply(grouped,declaration.participant_ids.size(),"CPU serial grouped endpoint roots"),
+                    "CPU serial grouped endpoint roots");
+            }
         }
 
-        else if (cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
+        else if (!ordinary_cpu_grouped_roots_charged && cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
                      RoutedExpertCompactBufferLifetime::PerLayerGraphOwned)
         {
             // Serial overlay topology is wholly authored by its endpoint
@@ -2579,7 +2698,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const bool owns_grouped_stage = std::any_of(
                 profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor)
                 {
-                    if (!tensor.name.ends_with(".ffn_gate_exps.weight"))
+                    if (!tensor.name.ends_with(".ffn_gate_exps.weight") &&
+                        !(profile.architecture == "nemochonk" && tensor.name.ends_with(".ffn_up_exps.weight")))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount() &&
@@ -2624,7 +2744,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (!cfg.weight_residency.selectsRoutedExperts() &&
                         !std::any_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &parent)
                         { return parent.layer_index == tensor.layer_index &&
-                                 parent.name.ends_with(".ffn_gate_exps.weight"); }))
+                                 (parent.name.ends_with(".ffn_gate_exps.weight") ||
+                                  (profile.architecture == "nemochonk" && parent.name.ends_with(".ffn_up_exps.weight"))); }))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount();
@@ -2645,7 +2766,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
         }
 
-#ifdef HAVE_ROCM
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
         const auto matches_source = [&](const std::string &name, GGUFTensorType format) {
             const std::string_view expected = tensorTypeName(ggufToTensorType(format));
             const auto matches_format = [&](std::string_view actual) {
@@ -2661,27 +2782,33 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             });
         };
         const int last_main = std::min(last_layer, profile.mainLayerCount() - 1);
+#endif
+#ifdef HAVE_ROCM
         if (cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             cfg.device.is_rocm() && profile.flash_next && cfg.first_layer <= last_main &&
             cfg.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
-            useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(cfg.usesQFNMI50TP4()), ForwardExecutionPhase::Decode,
+            useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(cfg.usesGFX906MI50Kernels()), ForwardExecutionPhase::Decode,
                 ForwardExecutionRole::MainInference, 1, cfg.batch_size))
         {
             // All serial layers share one slot. Only the owned layers with a
             // matching original source tuple participate in the automatic program.
             for (int layer = cfg.first_layer; layer <= last_main; ++layer)
             {
-                if (!qfnRetainedM1HCFFNEnabled(cfg.usesQFNMI50TP4() &&
+                if (!qfnRetainedM1HCFFNEnabled(cfg.usesGFX906MI50Kernels() &&
                         hasQwen4ExpRetainedM1HCFFNSources(layer, matches_source)))
                     continue;
+                WorkspaceRequirements canonical_barrier;
+                MoEWorkspaceBuffers::add(canonical_barrier, MoEWorkspaceBuffers::NATIVE_LAYOUT_BARRIER,
+                    FullNativeHCFFNBarrierLayout::bytes * MoEWorkspaceBuffers::kGroupedDescriptorTableSlots,
+                    WorkspaceContentLifetime::SerialGraphFamily);
                 workspace_bytes = checkedAdd(workspace_bytes,
-                    rocm::retainedM1HCFFNWorkspace().total_bytes_with_alignment(),
-                    "QFN retained M1 serial-family workspace");
+                    canonical_barrier.total_bytes_with_alignment(),
+                    "QFN canonical full HC/FFN serial-family workspace");
                 break;
             }
         }
         if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-            usesRetainedGDNPreAttention(qfnRetainedGDNPreAttentionEnabled(cfg.usesQFNMI50TP4()),
+            usesRetainedGDNPreAttention(qfnRetainedGDNPreAttentionEnabled(cfg.usesGFX906MI50Kernels()),
                 cfg.device, cfg.routed_compute_policy, ForwardExecutionPhase::Decode,
                 ForwardExecutionRole::MainInference, 1, cfg.batch_size))
         {
@@ -2691,7 +2818,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             for (int layer = cfg.first_layer; layer <= last_main; ++layer)
             {
                 if (profile.flashNextSparseLayerCount(layer, layer) ||
-                    !qfnRetainedGDNPreAttentionEnabled(cfg.usesQFNMI50TP4() &&
+                    !qfnRetainedGDNPreAttentionEnabled(cfg.usesGFX906MI50Kernels() &&
                         qwen4ExpRetainedGDNSources(layer, matches_source).supports(
                             weight_source_policy.gdn_projection_arithmetic)))
                     continue;
@@ -2699,6 +2826,48 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     retainedGDNPreAttentionWorkspace().total_bytes_with_alignment(),
                     "QFN retained GDN serial-family workspace");
                 break;
+            }
+        }
+        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+            usesRetainedROCmQSAAttention(qfnRetainedROCmQSAAttentionEnabled(cfg.usesGFX906MI50Kernels()),
+                cfg.device, ForwardExecutionPhase::Decode,
+                ForwardExecutionRole::MainInference, 1, cfg.batch_size))
+        {
+            if (profile.flashNextSparseLayerCount(cfg.first_layer, last_main) > 0)
+            {
+                workspace_bytes = checkedAdd(workspace_bytes,
+                    retainedROCmQSAAttentionWorkspace().total_bytes_with_alignment(),
+                    "QFN retained ROCm QSA serial-family workspace");
+            }
+        }
+#endif
+#ifdef HAVE_CUDA
+        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+            usesRetainedCUDAGDN(qfnRetainedCUDAGDNEnabled(true), cfg.device,
+                ForwardExecutionPhase::Decode, ForwardExecutionRole::MainInference, 1, cfg.batch_size))
+        {
+            for (int layer = cfg.first_layer; layer <= last_main; ++layer)
+            {
+                if (profile.flashNextSparseLayerCount(layer, layer) ||
+                    !qfnRetainedCUDAGDNEnabled(
+                        qwen4ExpRetainedGDNSources(layer, matches_source).supports(
+                            weight_source_policy.gdn_projection_arithmetic)))
+                    continue;
+                workspace_bytes = checkedAdd(workspace_bytes,
+                    retainedCUDAGDNWorkspace().total_bytes_with_alignment(),
+                    "QFN retained CUDA GDN serial-family workspace");
+                break;
+            }
+        }
+        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+            usesRetainedCUDAQSAAttention(qfnRetainedCUDAQSAAttentionEnabled(true), cfg.device,
+                ForwardExecutionPhase::Decode, ForwardExecutionRole::MainInference, 1, cfg.batch_size))
+        {
+            if (profile.flashNextSparseLayerCount(cfg.first_layer, last_main) > 0)
+            {
+                workspace_bytes = checkedAdd(workspace_bytes,
+                    retainedCUDAQSAAttentionWorkspace().total_bytes_with_alignment(),
+                    "QFN retained CUDA QSA serial-family workspace");
             }
         }
 #endif
@@ -2778,10 +2947,37 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (cfg.device.is_cpu() && cfg.serving_pool_demand_bytes)
             bom_builder.add(PhysicalMemoryOwner::ServingResponsePool,
                             *cfg.serving_pool_demand_bytes);
-        DeviceMemoryPlan dev_plan(
-            bom_builder.build(), max_seq, activation_seq);
-
-        appendPhysicalPlan(result, std::move(dev_plan));
+        auto owned_bom = bom_builder.build();
+        if (const auto &paired = cfg.dspark_cpu)
+        {
+            // Price the entire original pair before any fit decision. Only
+            // loader staging is serial; both prepared sets remain live.
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+        }
+        std::optional<PhysicalMemoryBOM> dspark_cuda_host_bom;
+        if (const auto &paired = cfg.dspark_cuda)
+        {
+            // The draft loads through rank-local host staging; that serial peak
+            // belongs to the original CPU allocator beside the CUDA participant.
+            if (!cfg.associated_host_memory || !cfg.associated_host_memory->valid() ||
+                !cfg.associated_host_memory->device.is_cpu() || cfg.associated_host_memory->world_rank != cfg.world_rank)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA quote requires its original rank-local host observation");
+            const auto host = cfg.native_context_preparation
+                ? cfg.native_context_preparation->originalResource(DeviceId::cpu()) : *cfg.associated_host_memory;
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            graph_bom.add(host, PhysicalMemoryOwner::WeightLoadStaging, 0u);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+            if (const auto *staging = admitted.find(PhysicalMemoryAllocatorIdentity{cfg.world_rank, DeviceId::cpu()}))
+                dspark_cuda_host_bom = *staging;
+        }
+        appendPhysicalPlan(result, DeviceMemoryPlan(owned_bom, max_seq, activation_seq));
+        if (dspark_cuda_host_bom)
+            appendPhysicalPlan(result, DeviceMemoryPlan(*dspark_cuda_host_bom, max_seq, activation_seq));
         // Fold the complete source-certified host/device contribution through
         // the existing physical merger before any optional capacity is sized.
         // ParentTerminal is test infrastructure and is deliberately absent.
@@ -2840,7 +3036,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 prefix_cache_host_staging_bytes);
             host_builder.add(
                 PhysicalMemoryOwner::WeightLoadStaging,
-                cfg.weight_load_staging.host_bytes);
+                checkedAdd(cfg.weight_load_staging.host_bytes,
+                    deepseek4::resolveSharedArithmetic(cfg.device, profile.architecture) ==
+                        deepseek4::SharedArithmetic::HopperFP8K128V2
+                        ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
+                            deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))
+                        : 0u,
+                    "shared FP8 cold host scratch"));
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());

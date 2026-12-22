@@ -20,6 +20,7 @@
 #include "backends/NativeOrderingEventBudgetProjection.h"
 #include "backends/CPUExecutionGeometry.h"
 #include "planning/MemoryPlan.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
@@ -53,6 +54,7 @@
 namespace llaminar2
 {
 class PlanningTensorIndex;
+namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DeepSeekV4DSparkCUDAColdRequirements; }
 class IMPIContext;
 struct MoERoutedExpertPlacementPlan;
 
@@ -113,6 +115,8 @@ resolveAdditionalPersistentWeightSets(
 {
     const bool mirrored_mtp_head =
         mtpTerminalHeadIsMirrored(mtp.terminal_head_policy);
+    const bool replicated_mtp_sidecar =
+        mtpSidecarDenseIsReplicated(mtp.sidecar_dense_policy);
     if (tensor_parallel_degree <= 1)
         return {};
     if (denseParallelPolicyReplicatesDecode(policy))
@@ -129,9 +133,7 @@ resolveAdditionalPersistentWeightSets(
         sets.push_back(
             AdditionalPersistentWeightSet::MirroredMTPTerminalHead);
     }
-    if (retainsMTPGraphCapacity(mtp) &&
-        mtp.sidecar_dense_policy ==
-            MTPSidecarDensePolicy::ReplicatedPerParticipant)
+    if (retainsMTPGraphCapacity(mtp) && replicated_mtp_sidecar)
     {
         sets.push_back(
             AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense);
@@ -154,6 +156,8 @@ enum class RoutedExpertCompactBufferLifetime
     PerLayerGraphOwned,
     /** One graph-stable packet is shared by each serial local participant. */
     SerialFamilyPerParticipant,
+    /** Native intermediate-shard graph has no separate compact endpoint packet. */
+    NoCompactEndpoint,
 };
 
 /**
@@ -182,6 +186,14 @@ struct CapturedServingGraphMemoryInventory
     MTPGraphOwnerPlan mtp_graph_owners{MTPRuntimeConfig{}, MTPVerifierGraphFamily::BoundedBuckets, MTPGenerationParentRole::Controller};
     /** Present only when the complete ordinary request program is retained. */
     std::optional<OrdinaryGenerationGraphPlan> ordinary_generation;
+
+    /** @brief Original singleton CUDA layer roster naming the resident mutable-work family. */
+    struct ResidentDeepSeekCUDA
+    {
+        std::size_t layers; ///< Complete admitted main model, not carried MTP layers.
+        std::size_t selected_layers; ///< CSA subset with its independently sized shortlist.
+    };
+    std::optional<ResidentDeepSeekCUDA> resident_deepseek_cuda;
 
     /** @return true when this declaration names at least one executable. */
     [[nodiscard]] bool enabled() const noexcept
@@ -267,6 +279,10 @@ struct DevicePlanConfig
 
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
+    /** One original CPU paired source, activation and serial workspace declaration. */
+    std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+    /** One original CUDA paired source, activation and serial workspace declaration. */
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
     /** Immutable event-program certificate source; production selects installed rows lazily.
      * Recorded bounds can only originate from the named closed replay fixture.
      * This is a BOM input, never a mutable catalog, allocation balance or mode flag.
@@ -429,6 +445,10 @@ struct DevicePlanConfig
     bool usesQFNMI50TP4() const noexcept
     { return local_gpu_expert_kernel_policy == LocalGPUExpertKernelPolicy::QFNMI50TP4; }
 
+    /** @return Whether this arena belongs to any qualified gfx906 MI50 continuation cohort. */
+    bool usesGFX906MI50Kernels() const noexcept
+    { return llaminar2::usesGFX906MI50Kernels(local_gpu_expert_kernel_policy); }
+
 
     /// Immutable original per-edge routes; their canonical quote is the only projection transport BOM.
     std::shared_ptr<const DeviceCountedAllGatherTopology> projection_exchange_topology;
@@ -454,8 +474,8 @@ struct DevicePlanConfig
     /** Native local PP lifecycle resources, independent of TP weight sharding. */
     std::optional<CollectiveBackendType> local_pipeline_backend;
 
-    /** Adjacent heterogeneous edges owned by this domain leader, never by TP nonleaders. */
-    std::vector<PipelineBoundarySide> captured_pipeline_boundaries;
+    /** Adjacent heterogeneous/cross-rank edges owned by this domain leader, never by TP nonleaders. */
+    std::vector<CapturedPipelineBoundary> captured_pipeline_boundaries;
     /** Actual receiving TP member's original live-prefix fanout bank, independent of channel leadership. */
     bool pipeline_native_activation_fanout = false;
     bool native_pipeline_maintenance_budget = false; ///< Original all-stage MTP cadence demand; separate derived scalar storage only.
@@ -579,6 +599,12 @@ struct DevicePlanConfig
     RoutedExpertCompactBufferLifetime routed_expert_compact_buffer_lifetime =
         RoutedExpertCompactBufferLifetime::PerLayerGraphOwned;
 
+    /** Routed projection arithmetic selected by the original graph decision. */
+    deepseek4::CountedRoutedArithmetic deepseek_v4_resolved_routed_prefill_arithmetic =
+        deepseek4::CountedRoutedArithmetic::ExactQ8;
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+
     /** Native graph family whose opaque driver storage must be admitted. */
     CapturedServingGraphMemoryInventory captured_serving_graphs;
     /** Metadata-only original birth; never present alongside a live source. */
@@ -639,6 +665,10 @@ struct DevicePlanConfig
 
     /** Exact model-weight authority installed on this device. */
     DeviceWeightResidency weight_residency;
+    /// Stationary TensorSharded CUDA QFN lowers all routed/GDN/QSA stages into persistent megakernels.
+    bool cuda_qfn_persistent_megakernels = false;
+    /// TensorSharded ROCm QFN lowers all routed/GDN/QSA stages into persistent megakernels.
+    bool rocm_qfn_persistent_megakernels = false;
 
     /** Alternate physical weight views retained concurrently with the primary set. */
     std::vector<AdditionalPersistentWeightSet> additional_weight_sets;

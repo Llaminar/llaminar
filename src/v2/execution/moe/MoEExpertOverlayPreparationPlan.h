@@ -354,10 +354,14 @@ namespace llaminar2
             const std::map<int, MoEExpertProjectionOwnership::Geometry> &projection_geometries,
             std::shared_ptr<const MoEExpertOwnerMap> joint_sources = {});
 
+        struct QueryIndex;
+        void rebuildQueryIndex();
+
         std::shared_ptr<const MoERoutedExpertPlacementPlan> original_source_plan_; ///< Immutable authored source definition retained through graph/rank filters.
         std::shared_ptr<const MoEExpertOwnerMap> joint_owners_; ///< Original immutable source placement, never rebuilt by a graph filter.
         std::vector<MoEExpertOverlayPreparationRequest> requests_;
         MoEExpertOverlayPreparationDiagnostics diagnostics_;
+        std::shared_ptr<const QueryIndex> query_index_; ///< Immutable O(1) lookup tables over requests_ (stores indices, never raw pointers).
     };
 
 } // namespace llaminar2

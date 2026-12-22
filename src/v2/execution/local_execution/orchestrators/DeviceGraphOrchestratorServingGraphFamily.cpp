@@ -9,6 +9,7 @@
  * identity and the ordered reset before sealing the family for request reuse.
  */
 #include "DeviceGraphOrchestrator.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "MTPGraphPolicyScopes.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
@@ -1040,6 +1041,9 @@ namespace llaminar2
                 << " background_copy_submissions="
                 << progress_stats.copy_submissions);
         }
+        // A CUDA DSpark pair shares the sealed serial workspace; capture its
+        // device-controlled parent now, still without launching anything.
+        captureDSparkCUDAProgram();
         serving_graph_family_lifecycle_ =
             ServingGraphFamilyLifecycle::Sealed;
         materialized_serving_snapshot_identities_.insert(snapshot_identity);

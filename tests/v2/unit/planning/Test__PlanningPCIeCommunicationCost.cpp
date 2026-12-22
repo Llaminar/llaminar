@@ -6,6 +6,8 @@
  * treats these capacities as measured peer service or collective throughput.
  */
 #include "planning/PlanningPCIeCommunicationCost.h"
+#include "planning/ObservedPeerGrouping.h"
+#include "backends/PCIeEnumeration.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <algorithm>
@@ -174,4 +176,149 @@ TEST(PlanningPCIeCommunicationCost, RejectsMalformedForeignOrMixedTraffic)
         PlanningPCIeDirectedTransfer{DeviceId::rocm(0),DeviceId::rocm(99),1}}){
         EXPECT_THROW(cost.transfers(std::span(&edge,1)),std::invalid_argument);
     }
+}
+
+/** @test Track 84 & 88: Equal-speed shared switch uplink (4x), dual-switch bisection (2x),
+ *        mixed CUDA+ROCm host staging, collective schedules, ACS-off 4x amplification, and local relay. */
+TEST(PlanningPCIeCommunicationCost, Track84And88RootedFabricCutsAndSwitchRouting)
+{
+    constexpr size_t k64MiB = 64ull << 20;
+    const double gen4_x16_bps = 16.0e9 * 16.0 * (128.0 / 130.0) / 8.0; // 31.507692 GB/s
+    const double gen3_x8_bps = 8.0e9 * 8.0 * (128.0 / 130.0) / 8.0;    // 7.876923 GB/s
+
+    // 1. Four Gen4 x16 GPUs sharing ONE equal-speed Gen4 x16 uplink ("0000:10:00.0").
+    //    Retaining equal-speed bridges proves 4x uplink oversubscription (8.519680 ms vs 2.129920 ms),
+    //    while same-switch direct P2P uses zero bytes on that uplink!
+    RankInventory rank;
+    rank.rank = 0; rank.node_id = 0; rank.local_rank = 0; rank.hostname = "track84-rig";
+    rank.cpu.type = DeviceType::CPU; rank.cpu.numa_node = 0;
+    std::vector<PlanningPCIeLinkSegment> segs;
+    segs.push_back({"0000:10:00.0", 16, 16.0});
+    segs.push_back({"0000:11:00.0", 16, 16.0});
+    for (int i = 0; i < 4; ++i)
+    {
+        DeviceInfo g;
+        g.type = DeviceType::ROCm; g.local_device_id = i;
+        g.uuid = "sw0-gpu-" + std::to_string(i); g.numa_node = 0;
+        g.pci_bus_address = endpointBDF(static_cast<size_t>(i));
+        g.pcie_bottleneck_bdf = g.pci_bus_address; // Endpoint reports Gen4 x16 (equal to uplink!).
+        g.pcie_upstream_bdfs = {"0000:10:00.0"};
+        g.pcie_width = 16; g.pcie_speed_gts = 16.0; g.pcie_gen = 4;
+        segs.push_back({g.pci_bus_address, 16, 16.0});
+        rank.gpus.push_back(std::move(g));
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        DeviceInfo g;
+        g.type = DeviceType::CUDA; g.local_device_id = i;
+        g.uuid = "sw0-cuda-" + std::to_string(i); g.numa_node = 0;
+        g.pci_bus_address = endpointBDF(static_cast<size_t>(10 + i));
+        g.pcie_bottleneck_bdf = g.pci_bus_address;
+        g.pcie_upstream_bdfs = {"0000:10:00.0"};
+        g.pcie_width = 16; g.pcie_speed_gts = 16.0; g.pcie_gen = 4;
+        segs.push_back({g.pci_bus_address, 16, 16.0});
+        rank.gpus.push_back(std::move(g));
+    }
+    // Second switch with 2 ROCm GPUs (ordinals 4, 5) for dual-switch bisection check.
+    for (int i = 4; i < 6; ++i)
+    {
+        DeviceInfo g;
+        g.type = DeviceType::ROCm; g.local_device_id = i;
+        g.uuid = "sw1-gpu-" + std::to_string(i); g.numa_node = 0;
+        g.pci_bus_address = endpointBDF(static_cast<size_t>(i));
+        g.pcie_bottleneck_bdf = g.pci_bus_address;
+        g.pcie_upstream_bdfs = {"0000:11:00.0"};
+        g.pcie_width = 16; g.pcie_speed_gts = 16.0; g.pcie_gen = 4;
+        segs.push_back({g.pci_bus_address, 16, 16.0});
+        rank.gpus.push_back(std::move(g));
+    }
+
+    const PlanningPCIeCommunicationCost fabric(rank, segs);
+
+    // 1a. Four concurrent 64 MiB GPU->Host uploads => 4 * 64 MiB on "0000:10:00.0" = 8.519680 ms.
+    const std::array four_uploads{
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(0), DeviceId::cpu(), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(1), DeviceId::cpu(), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(2), DeviceId::cpu(), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(3), DeviceId::cpu(), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+    };
+    const auto sled_bound = fabric.fabricTransfers(four_uploads);
+    EXPECT_NEAR(sled_bound.seconds * 1e3, 4.0 * static_cast<double>(k64MiB) / gen4_x16_bps * 1e3, 1e-6);
+    EXPECT_NEAR(sled_bound.seconds * 1e3, 8.519680, 1e-4);
+
+    // 1b. Four-GPU ring on same switch with direct P2P => ZERO bytes on shared uplink "0000:10:00.0"!
+    const std::array local_ring{
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(0), DeviceId::rocm(1), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(1), DeviceId::rocm(2), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(2), DeviceId::rocm(3), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(3), DeviceId::rocm(0), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+    };
+    const auto direct_ring = fabric.fabricTransfers(local_ring);
+    EXPECT_NEAR(direct_ring.seconds * 1e3, static_cast<double>(k64MiB) / gen4_x16_bps * 1e3, 1e-6);
+    for (const auto &c : direct_ring.cuts) EXPECT_NE(c.bdf, "0000:10:00.0");
+
+    // 1c. Track 88: Same 4-GPU ring when ACS blocks P2P (HostStaged) => 4x uplink amplification + 8B DDR!
+    std::array<PlanningPCIeRoutedTransfer, 4> staged_ring = local_ring;
+    for (auto &e : staged_ring) e.route = PlanningPCIeRouteMode::HostStaged;
+    const auto acs_off_ring = fabric.fabricTransfers(staged_ring, 80.0e9);
+    EXPECT_NEAR(acs_off_ring.seconds, 4.0 * direct_ring.seconds, 1e-9);
+    EXPECT_EQ(acs_off_ring.host_ddr_bytes, 8u * k64MiB);
+
+    // 2. Dual-switch bisection: two simultaneous A->B pairs double the single-pair floor (4.259840 ms).
+    const std::array dual_pairs{
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(0), DeviceId::rocm(4), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(1), DeviceId::rocm(5), k64MiB, PlanningPCIeRouteMode::DirectPeer},
+    };
+    const auto dual_bound = fabric.fabricTransfers(dual_pairs);
+    EXPECT_NEAR(dual_bound.seconds * 1e3, 4.259840, 1e-4);
+
+    // 3. Mixed CUDA + ROCm reciprocal host staging on shared switch => (2 + 2) * B / C = 8.519680 ms!
+    const std::array mixed_staging{
+        PlanningPCIeRoutedTransfer{DeviceId::cuda(0), DeviceId::rocm(0), k64MiB, PlanningPCIeRouteMode::HostStaged},
+        PlanningPCIeRoutedTransfer{DeviceId::cuda(1), DeviceId::rocm(1), k64MiB, PlanningPCIeRouteMode::HostStaged},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(0), DeviceId::cuda(0), k64MiB, PlanningPCIeRouteMode::HostStaged},
+        PlanningPCIeRoutedTransfer{DeviceId::rocm(1), DeviceId::cuda(1), k64MiB, PlanningPCIeRouteMode::HostStaged},
+    };
+    const auto mixed_bound = fabric.fabricTransfers(mixed_staging);
+    EXPECT_NEAR(mixed_bound.seconds * 1e3, 8.519680, 1e-4);
+
+    // 4. Track 84 collective schedules across 2+2 split (rocm 0,1 vs rocm 4,5):
+    //    Generic=1.0x, Ring=1.5x, AllToAll=1.0x, PeerPush RS+AG=2.0x.
+    const std::array split4{DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(4), DeviceId::rocm(5)};
+    const double base_t = fabric.allreduceScheduled(split4, k64MiB, PlanningPCIeCollectiveSchedule::GenericLowerBound).seconds;
+    const double ring_t = fabric.allreduceScheduled(split4, k64MiB, PlanningPCIeCollectiveSchedule::ContiguousRing).seconds;
+    const double a2a_t = fabric.allreduceScheduled(split4, k64MiB, PlanningPCIeCollectiveSchedule::AllToAllSweep).seconds;
+    const double pp_t = fabric.allreduceScheduled(split4, k64MiB, PlanningPCIeCollectiveSchedule::PeerPushReduceScatterAllGather).seconds;
+    EXPECT_NEAR(ring_t / base_t, 1.5, 1e-6);
+    EXPECT_NEAR(a2a_t / base_t, 1.0, 1e-6);
+    EXPECT_NEAR(pp_t / base_t, 2.0, 1e-6);
+
+    // 5. Deduplication marks conflicting segment observations invalid (width=0, speed=0).
+    const std::vector<pcie_enumeration::PCIeLinkSegmentObservation> raw_segs{
+        {"0000:10:00.0", "", 16.0, 16},
+        {"0000:10:00.0", "", 16.0, 16},
+        {"0000:20:00.0", "0000:10:00.0", 8.0, 16},
+        {"0000:20:00.0", "0000:10:00.0", 8.0, 8}, // conflict!
+    };
+    const auto dedup = pcie_enumeration::deduplicate_pcie_link_segments(raw_segs);
+    ASSERT_EQ(dedup.size(), 2u);
+    EXPECT_EQ(dedup[0].width, 16);
+    EXPECT_EQ(dedup[1].width, 0);
+    EXPECT_DOUBLE_EQ(dedup[1].speed_gts, 0.0);
+
+    // 6. Track 88: ObservedPeerGrouping directedAccessible, 1-hop same-switch relay, and phase-cost ranked selection.
+    rank.p2p_rocm_count = 6;
+    rank.p2p_rocm.assign(36, true);
+    // Block 0 -> 2 directly while keeping 0 -> 1 -> 2 open on switch 0000:10:00.0!
+    rank.p2p_rocm[0 * 6 + 2] = false;
+    const ObservedPeerGrouping grouping(rank);
+    EXPECT_FALSE(grouping.directedAccessible(DeviceId::rocm(0), DeviceId::rocm(2)));
+    EXPECT_TRUE(grouping.directedAccessible(DeviceId::rocm(2), DeviceId::rocm(0)));
+    const std::array sw0_group{DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2), DeviceId::rocm(3)};
+    const auto relay = grouping.findLocalRelay(DeviceId::rocm(0), DeviceId::rocm(2), sw0_group);
+    ASSERT_TRUE(relay.has_value());
+    EXPECT_EQ(*relay, DeviceId::rocm(1));
+
+    // Confirm MI50 Gen3 x8 ancestor cut matches exact 8.519680 ms for 64 MiB upload.
+    EXPECT_NEAR(static_cast<double>(k64MiB) / gen3_x8_bps * 1e3, 8.519680, 1e-4);
 }

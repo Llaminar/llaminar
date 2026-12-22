@@ -48,6 +48,7 @@ namespace llaminar2
         int local_recurrence_state_floats = 0; ///< Local recurrent matrix bank.
         GDNRecurrenceStateLayout recurrence_layout =
             GDNRecurrenceStateLayout::KeyMajorValueContiguous; ///< Fixed persistent bank format.
+        bool retain_distinct_full_bank = true; ///< False when both prefill and decode stay TP-local (single bank).
 
         /** Stable byte alignment used by HybridGDNDeviceStateArena. */
         static constexpr std::size_t kDeviceBankAlignment = 256u;
@@ -66,6 +67,10 @@ namespace llaminar2
          *        `value_heads * state_size`.
          * @param conv_kernel_size Causal convolution kernel width.
          * @param recurrence_layout Immutable persistent matrix format; no conversion is performed.
+         * @param retain_distinct_full_bank Whether a second full-width bank is
+         *        required alongside the TP-local bank (true only for phase-split
+         *        replicated dense decode; false collapses both to local geometry
+         *        so standard TP>1 never allocates or checkpoints dead full banks).
          * @throws std::invalid_argument for incomplete or non-integral geometry.
          * @throws std::overflow_error when the kernel ABI cannot represent it.
          */
@@ -79,7 +84,8 @@ namespace llaminar2
                 int inner_size,
                 int conv_kernel_size,
                 GDNRecurrenceStateLayout recurrence_layout =
-                    GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                    GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+                bool retain_distinct_full_bank = true)
         {
             if (!validGDNRecurrenceStateLayout(recurrence_layout))
                 throw std::invalid_argument("Unknown persistent GDN recurrence layout");
@@ -97,6 +103,7 @@ namespace llaminar2
 
             HybridGDNStateGeometry result;
             result.recurrence_layout = recurrence_layout;
+            result.retain_distinct_full_bank = retain_distinct_full_bank;
             result.full_key_heads =
                 group_count > 0 ? group_count : attention_heads;
             result.full_value_heads =
@@ -181,7 +188,7 @@ namespace llaminar2
 
             const std::size_t history =
                 static_cast<std::size_t>(conv_kernel_size - 1);
-            result.full_conv_state_floats = checkedKernelInt(
+            const int full_conv_floats = checkedKernelInt(
                 checkedProduct(
                     static_cast<std::size_t>(result.full_qkv_dim),
                     history,
@@ -193,7 +200,7 @@ namespace llaminar2
                     history,
                     "local convolution state"),
                 "local convolution state");
-            result.full_recurrence_state_floats = checkedKernelInt(
+            const int full_rec_floats = checkedKernelInt(
                 checkedProduct(
                     checkedProduct(
                         static_cast<std::size_t>(result.full_value_heads),
@@ -211,6 +218,12 @@ namespace llaminar2
                     static_cast<std::size_t>(state_size),
                     "local recurrence state"),
                 "local recurrence state");
+            result.full_conv_state_floats = retain_distinct_full_bank
+                                                ? full_conv_floats
+                                                : result.local_conv_state_floats;
+            result.full_recurrence_state_floats = retain_distinct_full_bank
+                                                      ? full_rec_floats
+                                                      : result.local_recurrence_state_floats;
             return result;
         }
 
@@ -231,7 +244,9 @@ namespace llaminar2
         /** @return Complete global CPU checkpoint/history bank. */
         [[nodiscard]] int cpuFullRecurrenceStateFloats() const
         {
-            return CPUGDNStateLayout(full_value_heads, d_k, d_v).floats();
+            return retain_distinct_full_bank
+                       ? CPUGDNStateLayout(full_value_heads, d_k, d_v).floats()
+                       : cpuLocalRecurrenceStateFloats();
         }
 
         /**

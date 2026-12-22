@@ -22,6 +22,8 @@
 #include <gtest/gtest.h>
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationConfigDocument.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
+#include "tensors/MXFP4Format.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "utils/DebugEnv.h"
 #include "planning/ActivationBufferSizing.h"
@@ -102,6 +104,27 @@ private:
     std::vector<std::string> strings_;
     std::vector<char *> argv_;
 };
+
+/** @test The diagnostic accepts only authored routed arithmetic families. */
+TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillArithmeticValues)
+{
+    using namespace deepseek4;
+    EXPECT_EQ(parseCountedRoutedArithmetic("exact-q8"), CountedRoutedArithmetic::ExactQ8);
+    EXPECT_EQ(parseCountedRoutedArithmetic("grouped-bf16"), CountedRoutedArithmetic::GroupedBF16);
+    EXPECT_TRUE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::GroupedBF16));
+    EXPECT_FALSE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::ExactQ8));
+    EXPECT_THROW((void)parseCountedRoutedArithmetic("grouped-fp8"), std::invalid_argument);
+    EXPECT_THROW((void)parseCountedRoutedArithmetic("approximate"), std::invalid_argument);
+}
+
+TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillCaptureIdentity)
+{
+    using namespace deepseek4;
+    constexpr std::uint64_t prior = 0xcbf29ce484222325ull;
+    EXPECT_EQ(mixCountedRoutedPrefillArithmetic(prior, CountedRoutedArithmetic::ExactQ8), prior);
+    const auto bf16 = mixCountedRoutedPrefillArithmetic(prior, CountedRoutedArithmetic::GroupedBF16);
+    EXPECT_NE(bf16, prior);
+}
 
 /** @test Compact tier CLI and saved config preserve expert policies without selecting a topology implementation. */
 TEST(Test__OrchestrationConfigParser, ExpertDomainKeysRoundTripPublicTierDeclaration)
@@ -274,11 +297,17 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
             256, /*dynamic_rebalance_enabled=*/true),
         0);
     EXPECT_EQ(config.moe_rebalance.mode, MoERebalanceRuntimeMode::Dynamic);
-    EXPECT_EQ(config.moe_rebalance.window_size, 256);
+    EXPECT_EQ(
+        config.moe_rebalance.window_size,
+        static_cast<int>(moe_rebalance_policy::kDefaultMaintenanceWindowTokens));
+    EXPECT_EQ(
+        config.moe_rebalance.max_window_size,
+        static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens));
     EXPECT_EQ(
         config.moe_rebalance.migration_payoff_horizon_tokens,
         moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens);
-    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 65'536u);
+    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 256u);
     EXPECT_EQ(
         config.moe_rebalance.migration_transfer_slots,
         moe_rebalance_policy::kDefaultMigrationTransferSlots);

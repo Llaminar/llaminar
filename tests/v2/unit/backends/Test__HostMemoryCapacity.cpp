@@ -13,9 +13,14 @@
 
 #include "backends/HostMemoryCapacity.h"
 #include "backends/HardwareInventory.h"
+#include "utils/NUMATopology.h"
 
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
+#include <vector>
 
 namespace llaminar2::test
 {
@@ -130,5 +135,270 @@ namespace llaminar2::test
         EXPECT_THROW(assignNonNUMAHostMemory(partial, system), std::runtime_error);
         std::vector<CPUSocketInfo> unobservable(1);
         EXPECT_THROW(assignNonNUMAHostMemory(unobservable, HostMemoryCapacityObservation{}), std::runtime_error);
+    }
+    /**
+     * Regression (DGX Spark/GB10): an integrated GPU's driver free figure
+     * tracks MemFree and omitted 39 GiB of reclaimable page cache, so a model
+     * that fit the shared pool was rejected ("only 78.1 GB available") until
+     * the cache was dropped by hand. The accelerator member of a shared pool
+     * must admit the same canonical host observation as the CPU member,
+     * bounded by its own addressable total, and must never invent capacity
+     * for an unobservable pool.
+     */
+    TEST(HostMemoryCapacity, IntegratedAcceleratorAdmitsItsReclaimableHostPool)
+    {
+        // The Spark observation: 121 GiB total, 78 GiB MemFree, 39 GiB cold cache.
+        const auto pool = parseLinuxHostMemoryInfo(
+            "MemTotal:       127535104 kB\n"
+            "MemFree:         81788928 kB\n"
+            "MemAvailable:   121905332 kB\n"
+            "Inactive(file):  38797312 kB\n"
+            "Shmem:              80324 kB\n");
+        ASSERT_TRUE(pool.valid());
+        const std::size_t driver_total = 125000000000ull;
+        const auto available = integratedAcceleratorPoolAvailableBytes(pool, driver_total);
+        EXPECT_EQ(available, (81788928ull + 38797312ull) * kKiB);
+        EXPECT_GT(available, pool.free_bytes) << "reclaimable cache must be admitted";
+
+        // The accelerator can never address more than its own total.
+        EXPECT_EQ(integratedAcceleratorPoolAvailableBytes(pool, 64ull << 30), 64ull << 30);
+
+        EXPECT_THROW((void)integratedAcceleratorPoolAvailableBytes(HostMemoryCapacityObservation{}, driver_total),
+                     std::runtime_error);
+        EXPECT_THROW((void)integratedAcceleratorPoolAvailableBytes(pool, 0u), std::runtime_error);
+    }
+
+    /** Dedicated devices keep their driver figure; pooled ones adopt the pool. */
+    TEST(HostMemoryCapacity, OnlyRankHostPoolDevicesAdoptThePoolObservation)
+    {
+        ComputeDevice dedicated{};
+        dedicated.total_memory_bytes = 24ull << 30;
+        dedicated.free_memory_bytes = 3ull << 30;
+        dedicated.numa_node = -1;
+        dedicated.memory_backing = PhysicalMemoryBacking::Dedicated;
+        adoptIntegratedAcceleratorPoolCapacity(dedicated);
+        EXPECT_EQ(dedicated.free_memory_bytes, 3ull << 30);
+
+        const int valid_pool_node = NUMATopology::observedNodeCount() > 1 ? 0 : -1;
+        ComputeDevice pooled = dedicated;
+        pooled.memory_backing = PhysicalMemoryBacking::RankHostPool;
+        pooled.numa_node = valid_pool_node;
+        pooled.total_memory_bytes = std::size_t{1} << 50; // bound by the live pool, not the device
+        pooled.free_memory_bytes = 1u;
+        adoptIntegratedAcceleratorPoolCapacity(pooled);
+        const auto live = observeIntegratedAcceleratorPool(valid_pool_node);
+        ASSERT_TRUE(live.valid());
+        // A live observation moves between samples; it must be the pool's
+        // order of magnitude, never the 1-byte driver figure.
+        EXPECT_GT(pooled.free_memory_bytes, 1u);
+        EXPECT_LE(pooled.free_memory_bytes, live.total_bytes);
+
+        if (NUMATopology::observedNodeCount() > 1)
+        {
+            ComputeDevice nodeless = dedicated;
+            nodeless.memory_backing = PhysicalMemoryBacking::RankHostPool;
+            nodeless.numa_node = -1;
+            EXPECT_THROW(adoptIntegratedAcceleratorPoolCapacity(nodeless), std::runtime_error);
+        }
+    }
+    /**
+     * @brief The allowed-memory-node parser keeps three distinct outcomes.
+     *
+     * Regression for the M4 production defect: a placement on a memory node
+     * outside the process allowed set (for example a cpuset) died late in
+     * MmapRegion/TensorFactory with a misleading Docker/seccomp hint. The
+     * parser below and the decision function lock the three outcomes
+     * (parsed set, parsed EMPTY set, unknown) and the rejection text.
+     */
+    TEST(AllowedMemoryNodes, ParsesSingleAllowedNodeFromStatusText)
+    {
+        const auto observation = parseProcessAllowedMemoryNodes(
+            "Name:\tllaminar2\n"
+            "Mems_allowed:\t1\n"
+            "Mems_allowed_list:\t0\n");
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Parsed);
+        EXPECT_EQ(observation.nodes, std::vector<int>({0}));
+    }
+
+    TEST(AllowedMemoryNodes, ParsesRangedList)
+    {
+        const auto observation = parseProcessAllowedMemoryNodes(
+            "Mems_allowed_list:\t0-1\n");
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Parsed);
+        EXPECT_EQ(observation.nodes, std::vector<int>({0, 1}));
+    }
+
+    TEST(AllowedMemoryNodes, ParsesSparseAndRangedListWithoutDuplicates)
+    {
+        const auto observation = parseProcessAllowedMemoryNodes(
+            "Mems_allowed_list:\t0,2-3,0\n");
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Parsed);
+        EXPECT_EQ(observation.nodes, std::vector<int>({0, 2, 3}));
+    }
+
+    TEST(AllowedMemoryNodes, ParsedEmptySetIsDistinctFromUnknown)
+    {
+        const auto empty = parseProcessAllowedMemoryNodes(
+            "Mems_allowed_list:\t\n");
+        ASSERT_EQ(empty.outcome, AllowedMemoryNodesOutcome::Empty);
+        EXPECT_TRUE(empty.nodes.empty());
+        const auto unknown = parseProcessAllowedMemoryNodes(
+            "Name:\tllaminar2\n");
+        ASSERT_EQ(unknown.outcome, AllowedMemoryNodesOutcome::Unknown);
+    }
+
+    TEST(AllowedMemoryNodes, MalformedListIsUnknown)
+    {
+        for (const char *text : {
+                 "Mems_allowed_list:\t0-1,x\n",
+                 "Mems_allowed_list:\t2-1\n",
+                 "Mems_allowed_list:\t0-\n",
+                 "Mems_allowed_list:\t-1\n"})
+        {
+            const auto observation = parseProcessAllowedMemoryNodes(text);
+            ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Unknown)
+                << text;
+        }
+    }
+
+    TEST(AllowedMemoryNodes, MissingFieldIsUnknown)
+    {
+        const auto observation = parseProcessAllowedMemoryNodes(
+            "Name:\tllaminar2\nState:\tR (running)\n"
+            "Cpus_allowed_list:\t0-31\n");
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Unknown);
+    }
+
+    TEST(AllowedMemoryNodes, CompleteProcStatusTextParsesTheRestriction)
+    {
+        const auto observation = parseProcessAllowedMemoryNodes(
+            "Name:\tllaminar2\n"
+            "Umask:\t0022\n"
+            "State:\tS (sleeping)\n"
+            "Tgid:\t123\n"
+            "Pid:\t123\n"
+            "Cpus_allowed:\tffff\n"
+            "Cpus_allowed_list:\t0-15\n"
+            "Mems_allowed:\t1\n"
+            "Mems_allowed_list:\t0\n");
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Parsed);
+        EXPECT_EQ(observation.nodes, std::vector<int>({0}));
+    }
+
+    TEST(AllowedMemoryNodes, ObserveMissingFileIsUnknownAndAuthoredFileIsParsed)
+    {
+        EXPECT_EQ(
+            observeProcessAllowedMemoryNodes("/nonexistent/llaminar-mems-status")
+                .outcome,
+            AllowedMemoryNodesOutcome::Unknown);
+        const auto path = std::filesystem::temp_directory_path() /
+            ("llaminar-test-mems-" + std::to_string(::getpid()) + ".status");
+        {
+            std::ofstream out(path);
+            out << "Mems_allowed_list:\t0,2-3\n";
+        }
+        const auto observation = observeProcessAllowedMemoryNodes(path.string());
+        std::filesystem::remove(path);
+        ASSERT_EQ(observation.outcome, AllowedMemoryNodesOutcome::Parsed);
+        EXPECT_EQ(observation.nodes, std::vector<int>({0, 2, 3}));
+    }
+
+    TEST(AllowedMemoryNodes, AllowedEndpointIsAdmitted)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Parsed;
+        allowed.nodes = {0, 1};
+        EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, 1));
+        EXPECT_TRUE(memoryNodeRestrictionReason(allowed, 1).empty());
+    }
+
+    TEST(AllowedMemoryNodes, DisallowedEndpointIsRejectedWithPreciseReason)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Parsed;
+        allowed.nodes = {0};
+        EXPECT_FALSE(isProcessMemoryNodeAllowed(allowed, 1));
+        const std::string reason = memoryNodeRestrictionReason(allowed, 1);
+        EXPECT_NE(reason.find("memory node 1"), std::string::npos);
+        EXPECT_NE(reason.find("memory node(s) 0"), std::string::npos);
+        EXPECT_NE(reason.find("cpuset"), std::string::npos);
+        // The restriction reason must never blame Docker or seccomp.
+        EXPECT_EQ(reason.find("Docker"), std::string::npos);
+        EXPECT_EQ(reason.find("seccomp"), std::string::npos);
+    }
+
+    TEST(AllowedMemoryNodes, VisibleDisallowedNodeDoesNotRejectAllowedTopology)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Parsed;
+        allowed.nodes = {0};
+        EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, 0));
+        EXPECT_TRUE(memoryNodeRestrictionReason(allowed, 0).empty());
+    }
+
+    TEST(AllowedMemoryNodes, EmptySetDisallowsEveryNUMABoundEndpoint)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Empty;
+        EXPECT_FALSE(isProcessMemoryNodeAllowed(allowed, 0));
+        EXPECT_FALSE(isProcessMemoryNodeAllowed(allowed, 7));
+        EXPECT_NE(memoryNodeRestrictionReason(allowed, 0).find("no memory node"),
+                  std::string::npos);
+        EXPECT_EQ(memoryNodeRestrictionReason(allowed, 0).find("memory node(s) none"),
+                  std::string::npos);
+    }
+
+    TEST(AllowedMemoryNodes, UnknownSetKeepsTodayBehaviour)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Unknown;
+        EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, 0));
+        EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, 7));
+        EXPECT_TRUE(memoryNodeRestrictionReason(allowed, 7).empty());
+    }
+
+    /**
+     * @brief The aggregate CPU backend (node -1) binds nothing and is never
+     * restricted, whatever the observation.
+     *
+     * Regression for the M4 review finding: resolveCPUBackendNUMANode returns
+     * -1 for every single-rank run without an explicit CPU NUMA declaration
+     * (and for every one-rank GPU run); TensorFactory binds only for
+     * numa_node_ >= 0, so a parsed set must never disallow the aggregate node.
+     */
+    TEST(AllowedMemoryNodes, AggregateNodeIsNeverRestricted)
+    {
+        for (const AllowedMemoryNodesOutcome outcome : {
+                 AllowedMemoryNodesOutcome::Parsed,
+                 AllowedMemoryNodesOutcome::Empty,
+                 AllowedMemoryNodesOutcome::Unknown})
+        {
+            AllowedMemoryNodesObservation allowed;
+            allowed.outcome = outcome;
+            allowed.nodes = outcome == AllowedMemoryNodesOutcome::Parsed
+                ? std::vector<int>({0, 1})
+                : std::vector<int>{};
+            EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, -1))
+                << static_cast<int>(outcome);
+            EXPECT_TRUE(memoryNodeRestrictionReason(allowed, -1).empty())
+                << static_cast<int>(outcome);
+        }
+    }
+
+    TEST(AllowedMemoryNodes, LiveProcessAggregateNodePassesTheProductionWiring)
+    {
+        // The exact production call in initializeDiscoveryRuntime: observe
+        // this process's own set, then decide the resolved backend node.
+        const auto allowed = observeProcessAllowedMemoryNodes();
+        EXPECT_TRUE(isProcessMemoryNodeAllowed(allowed, -1));
+        EXPECT_TRUE(memoryNodeRestrictionReason(allowed, -1).empty());
+    }
+
+    TEST(AllowedMemoryNodes, DescribeCompactsRanges)
+    {
+        AllowedMemoryNodesObservation allowed;
+        allowed.outcome = AllowedMemoryNodesOutcome::Parsed;
+        allowed.nodes = {0, 1, 3, 5, 6, 7};
+        EXPECT_EQ(describeAllowedMemoryNodes(allowed), "0-1,3,5-7");
     }
 } // namespace llaminar2::test

@@ -29,6 +29,7 @@
 #include "ck/tensor_operation/gpu/device/gemm_specialization.hpp"
 #include "ck/tensor_operation/gpu/device/impl/device_gemm_dl.hpp"
 #include "ck/tensor_operation/gpu/element/element_wise_operation.hpp"
+#include <iostream>
 
 // CK type aliases for template instantiation
 namespace ck_types {

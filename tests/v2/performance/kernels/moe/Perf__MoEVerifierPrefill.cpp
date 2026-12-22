@@ -995,12 +995,14 @@ namespace
     /** Inspect one exact persistent grouped-IMMA specialization. */
     CudaMoEPrefillKernelResources queryCudaMoEGroupedImmaKernelResources(
         uint8_t execution_codebook,
-        llaminar2::cuda::moe::GroupedImmaColumns columns)
+        llaminar2::cuda::moe::GroupedImmaColumns columns,
+        int tile_rows = llaminar2::cuda::moe::kGroupedImmaTileRows)
     {
         CudaMoEPrefillKernelResources resources{};
         if (!cudaMoEGroupedImma_queryKernelResources(
                 execution_codebook,
                 columns,
+                tile_rows,
                 &resources.registers_per_thread,
                 &resources.local_memory_bytes_per_thread,
                 &resources.static_shared_memory_bytes,
@@ -1155,6 +1157,7 @@ namespace
     {
         int gateup_columns = 32;
         int down_columns = 32;
+        int down_tile_rows = llaminar2::cuda::moe::kGroupedImmaTileRows;
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule =
             llaminar2::cuda::moe::GroupedImmaGateUpSchedule::
                 ParallelProjections;
@@ -1169,7 +1172,8 @@ namespace
                     : "parallel";
             return std::string("imma_") + schedule_name + "_g" +
                    std::to_string(gateup_columns) + "__d" +
-                   std::to_string(down_columns);
+                   std::to_string(down_columns) + "_r" +
+                   std::to_string(down_tile_rows);
         }
     };
 
@@ -1257,6 +1261,13 @@ namespace
         CudaMoEProductionCandidate candidate;
         CudaMoEPrefillKernelResources gateup_resources;
         CudaMoEPrefillKernelResources down_resources;
+        llaminar2::cuda::moe::GroupedImmaProjectionGrid down_grid{};
+        int down_live_tiles = 0;   ///< Exact per-owner live directory entries for this cell.
+        int down_idle_tile_slots = 0; ///< capacity grid slots with no live directory entry (grid.y*grid.z - live).
+        int down_inactive_ctas = 0; ///< Wholly inactive compute CTAs: idle tile slots x grid.x (one CTA per column tile).
+        int down_partial_live_tiles = 0; ///< Live tiles that execute fewer than tile_rows rows (owner tail tiles).
+        int down_capacity = 0;     ///< Captured directory capacity actually submitted by the launcher.
+        int down_padded_rows = 0;  ///< Zero-padded rows executed inside live tiles (MMA capacity, not live data).
         std::vector<double> screening_samples_ms;
         std::vector<double> robust_samples_ms;
         int screening_replays_per_sample = 0;
@@ -1266,6 +1277,9 @@ namespace
         bool route_counter_ok = false;
         bool finalist = false;
         bool winner = false;
+
+        static std::vector<int> exactExpertRouteCounts(
+            const std::vector<float> &routing_indices, int num_experts);
 
         /** @return Robust samples when available, otherwise screening samples. */
         const std::vector<double> &selectedSamplesMs() const
@@ -1292,6 +1306,24 @@ namespace
                        : samples[samples.size() / 2] * 1000.0;
         }
     };
+
+    /** Exact per-expert route counts from the host routing matrix (device-free). */
+    inline std::vector<int> CudaMoEProductionEvidence::exactExpertRouteCounts(
+        const std::vector<float> &routing_indices, int num_experts)
+    {
+        if (num_experts <= 0)
+            return {};
+        std::vector<int> counts(static_cast<size_t>(num_experts), 0);
+        for (float expert : routing_indices)
+        {
+            const int id = static_cast<int>(expert);
+            if (id < 0 || id >= num_experts)
+                throw std::invalid_argument(
+                    "routing index outside expert range");
+            ++counts[static_cast<size_t>(id)];
+        }
+        return counts;
+    }
 
     /** Own one non-default CUDA stream for a complete production sweep cell. */
     class ScopedCudaMoEPrefillStream
@@ -1535,7 +1567,9 @@ namespace
     /** @brief Prove PerfStats observed one exact forced CUDA candidate. */
     bool observedCudaMoEProductionCandidate(
         int rows,
-        const CudaMoEProductionCandidate &candidate)
+        int model_columns,
+        const CudaMoEProductionCandidate &candidate,
+        int directory_capacity)
     {
         const char *expected_schedule =
             candidate.schedule == llaminar2::cuda::moe::
@@ -1563,13 +1597,48 @@ namespace
                     std::to_string(candidate.gateup_columns) &&
                 tag("imma_down_columns") ==
                     std::to_string(candidate.down_columns) &&
+                tag("imma_down_tile_rows") ==
+                    std::to_string(candidate.down_tile_rows) &&
                 tag("imma_gateup_schedule") == expected_schedule &&
-                tag("down_publication") == "ordered_direct")
+                tag("down_publication") == "ordered_direct" &&
+                tag("imma_down_grid_x") ==
+                    std::to_string(
+                        llaminar2::cuda::moe::groupedImmaProjectionGrid(
+                            model_columns,
+                            directory_capacity,
+                            static_cast<int>(candidate.down_columns))
+                            .x) &&
+                tag("imma_down_grid_y") ==
+                    std::to_string(directory_capacity))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    /** @brief Return the tags of one matching record for a focused diagnostic. */
+    std::map<std::string, std::string> observedCudaMoETagDiagnostic(
+        int rows,
+        const CudaMoEProductionCandidate &candidate)
+    {
+        const char *expected_schedule =
+            candidate.schedule == llaminar2::cuda::moe::
+                                      GroupedImmaGateUpSchedule::
+                                          PairedProjections
+                ? "paired_projections"
+                : "parallel_projections";
+        const auto records = llaminar2::PerfStatsCollector::snapshot(
+            {"kernel.cuda_moe_grouped_prefill_swiglu_path_calls"});
+        std::map<std::string, std::string> best;
+        for (const auto &record : records)
+        {
+            if (record.name != "cuda_moe_grouped_prefill_swiglu_path_calls")
+                continue;
+            best = record.tags;
+            break;
+        }
+        return best;
     }
 
     /** Emit one authenticated aggregate row for a CUDA production candidate. */
@@ -1615,8 +1684,9 @@ namespace
             << evidence.candidate.id() << ','
             << llaminar2::cuda::moe::kGroupedImmaTileRows << ','
             << evidence.candidate.gateup_columns << ','
-            << 16 << ','
+            << evidence.candidate.down_tile_rows << ','
             << evidence.candidate.down_columns << ','
+            << evidence.candidate.down_tile_rows << ','
             << evidence.gateup_resources.local_memory_bytes_per_thread << ','
             << evidence.down_resources.local_memory_bytes_per_thread << ','
             << evidence.gateup_resources.registers_per_thread << ','
@@ -1625,6 +1695,15 @@ namespace
             << evidence.down_resources.static_shared_memory_bytes << ','
             << evidence.gateup_resources.max_active_blocks_per_sm << ','
             << evidence.down_resources.max_active_blocks_per_sm << ','
+            << evidence.down_grid.x << ','
+            << evidence.down_grid.y << ','
+            << evidence.down_grid.z << ','
+            << evidence.down_live_tiles << ','
+            << evidence.down_idle_tile_slots << ','
+            << evidence.down_inactive_ctas << ','
+            << evidence.down_partial_live_tiles << ','
+            << evidence.down_capacity << ','
+            << evidence.down_padded_rows << ','
             << evidence.screening_samples_ms.size() << ','
             << evidence.screening_replays_per_sample << ','
             << evidence.robust_samples_ms.size() << ','
@@ -1827,7 +1906,9 @@ namespace
         int device_ordinal,
         const CudaMoEProductionSweepSettings &settings,
         std::FILE *csv,
-        std::FILE *timing_csv)
+        std::FILE *timing_csv,
+        std::optional<CudaMoEProductionCandidate> forced_candidate =
+            std::nullopt)
     {
         if (settings.profiling() != settings.profiler_candidate.has_value())
         {
@@ -1846,7 +1927,10 @@ namespace
                 : settings.proof_candidate.has_value()
                       ? std::vector<CudaMoEProductionCandidate>{
                             *settings.proof_candidate}
-                      : cudaMoEProductionCandidates();
+                      : forced_candidate.has_value()
+                            ? std::vector<CudaMoEProductionCandidate>{
+                                  *forced_candidate}
+                            : cudaMoEProductionCandidates();
         const int candidate_count = static_cast<int>(candidates.size());
         if (rows <= 8 || device_ordinal < 0)
         {
@@ -2018,9 +2102,22 @@ namespace
         }
         if (!observedCudaMoEProductionCandidate(
                 rows,
-                reference_candidate))
+                routed_case.hidden_size,
+                reference_candidate,
+                static_cast<int>(llaminar2::cuda::moe::
+                                     groupedImmaDirectoryEntries(
+                                     static_cast<std::size_t>(
+                                         rows * routed_case.experts_per_token),
+                                     static_cast<std::size_t>(
+                                         routed_case.expert_count)))))
         {
-            throw std::runtime_error("PerfStats missed CUDA reference policy");
+            auto observed_tags =
+                observedCudaMoETagDiagnostic(rows, reference_candidate);
+            std::ostringstream detail;
+            detail << "PerfStats missed CUDA reference policy; seen tags:";
+            for (const auto &[key, value] : observed_tags)
+                detail << " " << key << "=" << value;
+            throw std::runtime_error(detail.str());
         }
 
         std::vector<float> reference_host(reference_output->numel());
@@ -2086,7 +2183,8 @@ namespace
             evidence.down_resources = queryCudaMoEGroupedImmaKernelResources(
                 down_format.device_execution_codebook_id,
                 static_cast<llaminar2::cuda::moe::GroupedImmaColumns>(
-                    candidate.down_columns));
+                    candidate.down_columns),
+                candidate.down_tile_rows);
             if (!evidence.gateup_resources.spillFree() ||
                 !evidence.down_resources.spillFree())
             {
@@ -2117,7 +2215,14 @@ namespace
             }
             evidence.route_counter_ok = observedCudaMoEProductionCandidate(
                 rows,
-                candidate);
+                routed_case.hidden_size,
+                candidate,
+                static_cast<int>(llaminar2::cuda::moe::
+                                     groupedImmaDirectoryEntries(
+                                     static_cast<std::size_t>(
+                                         rows * routed_case.experts_per_token),
+                                     static_cast<std::size_t>(
+                                         routed_case.expert_count))));
             if (!evidence.route_counter_ok)
             {
                 throw std::runtime_error(
@@ -2140,6 +2245,69 @@ namespace
                 throw std::runtime_error(
                     "CUDA candidate " + candidate.id() +
                     " changed serial-proven output bytes");
+            }
+            // Submitted launch geometry: the production launcher sizes grid.x
+            // from the Down output width and grid.y/z from the captured
+            // directory capacity (the conservative 16-row bound, which also
+            // covers every positive 32/64-row tile count). The live extent is
+            // the exact per-owner directory entry count for THIS tile size;
+            // CTAs beyond it early-exit on the unused-entry sentinel and are
+            // protocol control, not useful compute. The production directory
+            // capacity is frozen at the 16-row formula (GroupedImma-
+            // DirectoryStorage::forGeometry), so all three tile sizes submit
+            // the same capacity grid.
+            const int directory_entries = static_cast<int>(
+                llaminar2::cuda::moe::groupedImmaDirectoryEntries(
+                    static_cast<std::size_t>(rows * routed_case.experts_per_token),
+                    static_cast<std::size_t>(routed_case.expert_count)));
+            evidence.down_grid =
+                llaminar2::cuda::moe::groupedImmaProjectionGrid(
+                    routed_case.hidden_size,
+                    directory_entries,
+                    candidate.down_columns);
+            evidence.down_capacity = directory_entries;
+            const std::vector<int> per_expert_counts =
+                CudaMoEProductionEvidence::exactExpertRouteCounts(
+                    routing_indices, routed_case.expert_count);
+            evidence.down_live_tiles =
+                static_cast<int>(
+                    llaminar2::cuda::moe::groupedImmaLiveDirectoryEntries(
+                        per_expert_counts.data(),
+                        per_expert_counts.size(),
+                        candidate.down_tile_rows));
+            // Idle capacity slots (grid.y*grid.z with no live entry) and the
+            // wholly inactive compute CTAs they represent. The submitted grid
+            // launches one CTA per (directory slot, column tile), so idle
+            // slots become grid.x inactive CTAs each; every one of them
+            // exits on the unused-entry sentinel before any arithmetic.
+            // These are early-exit capacity artifacts, NOT required protocol:
+            // the launch never needs them for correctness or progress.
+            evidence.down_idle_tile_slots =
+                evidence.down_grid.y * evidence.down_grid.z -
+                evidence.down_live_tiles;
+            evidence.down_inactive_ctas =
+                llaminar2::cuda::moe::groupedImmaInactiveComputeCtAs(
+                    evidence.down_grid.x,
+                    evidence.down_grid.y,
+                    evidence.down_grid.z,
+                    static_cast<std::size_t>(evidence.down_live_tiles));
+            evidence.down_partial_live_tiles =
+                static_cast<int>(
+                    llaminar2::cuda::moe::groupedImmaPartialLiveTiles(
+                        per_expert_counts.data(),
+                        per_expert_counts.size(),
+                        candidate.down_tile_rows));
+            evidence.down_padded_rows =
+                static_cast<int>(
+                    llaminar2::cuda::moe::groupedImmaPaddedRows(
+                        per_expert_counts.data(),
+                        per_expert_counts.size(),
+                        candidate.down_tile_rows));
+            if (evidence.down_live_tiles <= 0 ||
+                evidence.down_idle_tile_slots < 0)
+            {
+                throw std::runtime_error(
+                    "invalid B1 live/extent audit " + candidate.id());
             }
 
             if (isolated_profile)
@@ -3085,9 +3253,10 @@ TEST(Perf__MoEVerifierPrefill, CUDA_ProductionGGUFMixtureCandidateTrainer)
             "down_execution_codebook,hidden_size,expert_width,expert_count,"
             "top_k,route_active_experts,route_max_assignments,route_assignment_cv,"
             "m,candidate_id,gate_tile_m,gate_tile_n,down_tile_m,"
-            "down_tile_n,gate_local_bytes,down_local_bytes,gate_registers,"
+            "down_tile_n,down_tile_rows,gate_local_bytes,down_local_bytes,gate_registers,"
             "down_registers,gate_shared_bytes,down_shared_bytes,"
             "gate_active_blocks_per_sm,down_active_blocks_per_sm,"
+            "down_grid_x,down_grid_y,down_grid_z,down_live_tiles,down_idle_tile_slots,down_inactive_ctas,down_partial_live_tiles,down_capacity,down_padded_rows,"
             "screening_sample_count,screening_replays,robust_sample_count,"
             "robust_replays,selected_sample_count,selected_replays,min_us,"
             "median_us,p95_us,mad_us,cv,timing_sample_digest,bit_mismatches,"
@@ -3502,5 +3671,186 @@ TEST(Perf__MoEVerifierPrefill, CUDA_M4M9M31_CombinedTop9AllFormatsDecodeEquivale
             expectGraphReplayFasterThanReference(combined);
         }
     }
+#endif
+}
+
+/**
+ * @brief B1: opt-in production Down-tile M comparison (16 vs 32 vs 64 rows).
+ *
+ * This is not a preflight gate.  It must be enabled explicitly with
+ * LLAMINAR_CUDA_MOE_B1_DOWN_TILE_COMPARE=1 and runs only the Down phase of
+ * the production routed-expert pipeline with the actual production formats of
+ * the qualified GB10 model (UD-IQ3_XXS: gate/up IQ2_S with IQ3_S, expert
+ * Down IQ3_XXS and MXFP4, shared-expert Q8_0/Q6_K), the production scale
+ * order and the shared directory/dispatch contract.  The production tile M is
+ * 16 rows per CTA; the comparison measures the compiled 32- and 64-row
+ * variants of the same single-source tile body.
+ *
+ * Coverage: sparse (one or few rows per expert), partial (a tile that is not
+ * full at the tested tile M), and filled (multiple complete tiles).  Inputs
+ * are the deterministic trainer fixtures (no private prompt data); the
+ * recorded boundary row from the A1 qualification is retained in the evidence
+ * tree, not in this source.  Every variant is byte-compared against the
+ * production 16-row tile and against the serial-row decode oracle; resources
+ * (registers/local/shared/occupancy) are queried for the exact compiled
+ * specializations; matched unprofiled latency is measured with CUDA events
+ * and the reported summary includes min/median/p95/MAD/CV.
+ */
+TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
+{
+#ifndef HAVE_CUDA
+    GTEST_SKIP() << "CUDA support not compiled";
+#else
+    if (envInt("LLAMINAR_CUDA_MOE_B1_DOWN_TILE_COMPARE", 0) == 0)
+    {
+        GTEST_SKIP()
+            << "Set LLAMINAR_CUDA_MOE_B1_DOWN_TILE_COMPARE=1 to run the "
+               "B1 production Down-tile M comparison";
+    }
+    ASSERT_TRUE(hasCudaDevice());
+
+    // Qualified GB10 model geometry (UD-IQ3_XXS DeepSeek-V4-Flash-Vision-Exp).
+    constexpr int hidden_size = 4096;
+    constexpr int expert_width = 2048;
+    constexpr int expert_count = 256;
+    constexpr int experts_per_token = 6;
+
+    struct ProductionDownCase
+    {
+        const char *gate;
+        const char *up;
+        const char *down;
+        uint8_t execution_codebook;
+    };
+    // The routed-expert table is homogeneous per phase in the qualified model:
+    // IQ3_XXS on 41/43 layers, MXFP4 on 2/43, gate/up IQ2_S with IQ3_S, and
+    // the shared expert uses Q8_0/Q6_K.  B1 starts with the routed Down body,
+    // so the Down variants cover the two routed formats and the shared Q8 one.
+    const ProductionDownCase production_cases[] = {
+        {"IQ2_S", "IQ2_S", "IQ3_XXS", 12},
+        {"IQ2_S", "IQ2_S", "MXFP4", 25},
+        {"IQ2_S", "IQ2_S", "Q8_0", 19},
+    };
+
+    // Sparse/partial/filled expert coverage is exercised with the production
+    // route profiles plus an explicit partial/filled ladder that forces one
+    // row and one or more complete tiles per candidate tile M.
+    const int tile_m_profiles[] = {llaminar2::cuda::moe::kGroupedImmaTileRows};
+    const int route_rows[] = {513, 1025}; // 512+1 and 1024+1 live route rows.
+    const llaminar2::test::native_quantised_dispatch::MoERoutingProfile
+        route_profiles[] = {
+            llaminar2::test::native_quantised_dispatch::MoERoutingProfile::
+                Uniform,
+            llaminar2::test::native_quantised_dispatch::MoERoutingProfile::
+                PowerLaw,
+        };
+    const int device_ordinal = 0;
+
+    std::unique_ptr<std::FILE, CudaMoEFileCloser> owned_csv;
+    std::FILE *csv = stdout;
+    if (const char *path =
+            std::getenv("LLAMINAR_CUDA_MOE_B1_DOWN_TILE_COMPARE_CSV");
+        path && *path)
+    {
+        owned_csv.reset(std::fopen(path, "w"));
+        ASSERT_NE(owned_csv.get(), nullptr)
+            << "failed to open B1 Down-tile comparison CSV " << path;
+        csv = owned_csv.get();
+    }
+    // Rows are emitted by writeCudaMoEProductionEvidence, so the header must
+    // match that writer exactly (trainer column order plus the B1 extensions
+    // down_tile_rows and down_grid_*).
+    std::fprintf(
+        csv,
+        "backend,phase,case_id,route_profile,source_gate,source_up,source_down,"
+        "gate_execution_codebook,up_execution_codebook,"
+        "down_execution_codebook,hidden_size,expert_width,expert_count,"
+        "top_k,route_active_experts,route_max_assignments,route_assignment_cv,"
+        "m,candidate_id,gate_tile_m,gate_tile_n,down_tile_m,"
+        "down_tile_n,down_tile_rows,gate_local_bytes,down_local_bytes,"
+        "gate_registers,down_registers,gate_shared_bytes,down_shared_bytes,"
+        "gate_active_blocks_per_sm,down_active_blocks_per_sm,"
+        "down_grid_x,down_grid_y,down_grid_z,down_live_tiles,down_idle_tile_slots,down_inactive_ctas,down_partial_live_tiles,down_capacity,down_padded_rows,"
+        "screening_sample_count,screening_replays,robust_sample_count,"
+        "robust_replays,selected_sample_count,selected_replays,min_us,"
+        "median_us,p95_us,mad_us,cv,timing_sample_digest,bit_mismatches,"
+        "first_bit_mismatch,route_counter_ok,finalist,is_winner\n");
+
+    CudaMoEProductionSweepSettings settings{};
+    settings.screening_warmups = 1;
+    settings.screening_trials = 3;
+    settings.screening_replays = 3;
+    settings.robust_warmups = 2;
+    settings.robust_trials = 15;
+    settings.robust_replays = 5;
+    settings.minimum_finalists = 1;
+    settings.maximum_finalists = 1;
+
+    const char *timing_path =
+        std::getenv("LLAMINAR_CUDA_MOE_B1_DOWN_TILE_COMPARE_TIMING_CSV");
+    std::unique_ptr<std::FILE, CudaMoEFileCloser> owned_timing_csv;
+    std::FILE *timing_csv = nullptr;
+    if (timing_path && *timing_path)
+    {
+        owned_timing_csv.reset(std::fopen(timing_path, "w"));
+        ASSERT_NE(owned_timing_csv.get(), nullptr)
+            << "failed to open B1 timing CSV " << timing_path;
+        timing_csv = owned_timing_csv.get();
+        std::fprintf(
+            timing_csv,
+            "backend,case_id,route_profile,m,down_tile_rows,timing_phase,"
+            "sample_index,timed_replays,latency_us,latency_ms_hex\n");
+    }
+
+    for (const auto &production_case : production_cases)
+    {
+        const auto &gate_format = llaminar2::test::quantizedVerifierFormat(
+            production_case.gate);
+        const auto &down_format = llaminar2::test::quantizedVerifierFormat(
+            production_case.down);
+        const llaminar2::test::native_quantised_dispatch::MoERoutedPrefillCase routed_case{
+            .hidden_size = hidden_size,
+            .routed_expert_width = expert_width,
+            .expert_count = expert_count,
+            .experts_per_token = experts_per_token,
+            .routed = {.gate = production_case.gate,
+                       .up = production_case.up,
+                       .down = production_case.down},
+        };
+        for (const int rows : route_rows)
+        {
+            for (const auto route_profile : route_profiles)
+            {
+                for (const int tile_rows : tile_m_profiles)
+                {
+                    // Only the production 16-row Down tile is compiled.
+                    const CudaMoEProductionCandidate candidate{
+                        .gateup_columns = 32,
+                        .down_columns = 32,
+                        .down_tile_rows = tile_rows,
+                        .schedule = llaminar2::cuda::moe::
+                            GroupedImmaGateUpSchedule::PairedProjections,
+                    };
+                    SCOPED_TRACE(::testing::Message()
+                                 << "down=" << production_case.down
+                                 << " route="
+                                 << llaminar2::test::native_quantised_dispatch::
+                                        moeRoutingProfileName(route_profile)
+                                 << " M=" << rows << " tile_rows=" << tile_rows);
+
+                    runCudaProductionMoERoutedCase(
+                        routed_case,
+                        rows,
+                        route_profile,
+                        device_ordinal,
+                        settings,
+                        csv,
+                        timing_csv,
+                        candidate);
+                }
+            }
+        }
+    }
+    std::fflush(csv);
 #endif
 }

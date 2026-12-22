@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include "../../tensors/TensorType.h"
+#include "../common/KVHadamardQ81Contract.h"
 
 namespace llaminar2::attention
 {
@@ -112,6 +113,7 @@ namespace llaminar2::attention
         AttentionPrefillParallelAxis prefill_parallel_axis =
             AttentionPrefillParallelAxis::QuerySequence;
         AttentionKeyCachePolicy key_cache{};
+        kv_hadamard::KVHadamardQ81Policy q81_hadamard{}; ///< Explicit typed Q8_1 KV Hadamard basis stamped by the cache authority.
     };
 
     /**

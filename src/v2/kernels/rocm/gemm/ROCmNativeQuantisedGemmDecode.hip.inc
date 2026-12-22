@@ -14,6 +14,7 @@
 #include "../../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../../backends/rocm/HipDeviceGuard.h"
 #include "ROCmNativeQuantisedNibbleLUT.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 
 // ============================================================================
 // Format tags — full set matching ROCmGemvKernel_native_quantised.hip
@@ -41,8 +42,7 @@ enum NativeQuantisedGemmFormat : uint8_t {
     NATIVE_QUANTISED_GEMM_IQ1_S   = 16,  // IQ1 grid, 11-bit index, asymmetric, embedded scales
     NATIVE_QUANTISED_GEMM_IQ1_M   = 17,  // IQ1 grid, 11-bit index, dual-scale + embedded mins
     NATIVE_QUANTISED_GEMM_Q8_0    = 19,  // 8-bit symmetric, direct INT8 payload (32 bytes)
-    NATIVE_QUANTISED_GEMM_EXPANDED_INT8_MIN =
-        llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
+    NATIVE_QUANTISED_GEMM_Q2_0    = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
 // ============================================================================
@@ -54,7 +54,7 @@ template <NativeQuantisedGemmFormat FMT>
 struct NATIVE_QUANTISEDGemmTraits {
     static constexpr bool is_asymmetric =
         FMT == NATIVE_QUANTISED_GEMM_Q4_1 || FMT == NATIVE_QUANTISED_GEMM_Q5_1 ||
-        FMT == NATIVE_QUANTISED_GEMM_IQ1_S || FMT == NATIVE_QUANTISED_GEMM_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_GEMM_IQ1_S;
     static constexpr bool is_iq3_grid = (FMT == NATIVE_QUANTISED_GEMM_IQ3_S || FMT == NATIVE_QUANTISED_GEMM_IQ3_XXS);
     static constexpr bool is_iq2_grid = (FMT == NATIVE_QUANTISED_GEMM_IQ2_S || FMT == NATIVE_QUANTISED_GEMM_IQ2_XS || FMT == NATIVE_QUANTISED_GEMM_IQ2_XXS);
     static constexpr bool is_iq1_grid = (FMT == NATIVE_QUANTISED_GEMM_IQ1_S || FMT == NATIVE_QUANTISED_GEMM_IQ1_M);
@@ -77,8 +77,9 @@ struct NATIVE_QUANTISEDGemmTraits {
     static constexpr bool is_6bit   = (FMT == NATIVE_QUANTISED_GEMM_Q6_K);
     static constexpr bool is_3bit   = (FMT == NATIVE_QUANTISED_GEMM_Q3_K);
     static constexpr bool is_2bit   = (FMT == NATIVE_QUANTISED_GEMM_Q2_K);
+    static constexpr bool is_q2_0   = (FMT == NATIVE_QUANTISED_GEMM_Q2_0);
     static constexpr bool is_8bit =
-        FMT == NATIVE_QUANTISED_GEMM_Q8_0 || FMT == NATIVE_QUANTISED_GEMM_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_GEMM_Q8_0;
     static constexpr bool uses_lut  = (FMT == NATIVE_QUANTISED_GEMM_IQ4_NL || FMT == NATIVE_QUANTISED_GEMM_IQ4_XS_SOURCE ||
                                        FMT == NATIVE_QUANTISED_GEMM_MXFP4);
     static constexpr int  payload_bytes =
@@ -86,7 +87,7 @@ struct NATIVE_QUANTISEDGemmTraits {
         is_iq1_grid ? 6 :                          // IQ1_S/IQ1_M: qs[4]+qh[2], native size
         is_iq3_grid ? (has_qh ? 13 : 12) :
         is_iq2_grid ? (has_qh ? 9 : 8) :
-        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : is_2bit ? 8 : 16;
+        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : (is_2bit || is_q2_0) ? 8 : 16;
     static constexpr int center_4bit = (FMT == NATIVE_QUANTISED_GEMM_Q4_0) ? 8 : 0;
     static constexpr int center_5bit = (FMT == NATIVE_QUANTISED_GEMM_Q5_0) ? 16 : 0;
     // Does the compute phase need an auxiliary scale/min?
@@ -214,9 +215,22 @@ __device__ __forceinline__ void load_payload(const uint8_t* __restrict__ src,
     constexpr int FULL_DW = PB / 4;
     constexpr int TAIL = PB % 4;
 
-    if constexpr (PB >= 16) {
+    if constexpr (PB >= 32) {
+        // Full 32 bytes as two 128-bit vector loads (Q8_0 / EXPANDED_INT8_MIN).
+        const uint4 p0 = *reinterpret_cast<const uint4*>(src);
+        const uint4 p1 = *reinterpret_cast<const uint4*>(src + 16);
+        out[0] = p0.x; out[1] = p0.y; out[2] = p0.z; out[3] = p0.w;
+        out[4] = p1.x; out[5] = p1.y; out[6] = p1.z; out[7] = p1.w;
+    } else if constexpr (PB >= 24) {
+        // 24 bytes as uint4 + uint2 (Q6_K).
+        const uint4 p0 = *reinterpret_cast<const uint4*>(src);
+        const uint2 p1 = *reinterpret_cast<const uint2*>(src + 16);
+        out[0] = p0.x; out[1] = p0.y; out[2] = p0.z; out[3] = p0.w;
+        out[4] = p1.x; out[5] = p1.y;
+        if constexpr (FULL_DW >= 7) out[6] = *reinterpret_cast<const uint32_t*>(src + 24);
+    } else if constexpr (PB >= 16) {
         // First 16 bytes as uint4
-        uint4 p = *reinterpret_cast<const uint4*>(src);
+        const uint4 p = *reinterpret_cast<const uint4*>(src);
         out[0] = p.x; out[1] = p.y; out[2] = p.z; out[3] = p.w;
         if constexpr (FULL_DW >= 5) out[4] = *reinterpret_cast<const uint32_t*>(src + 16);
         if constexpr (FULL_DW >= 6) out[5] = *reinterpret_cast<const uint32_t*>(src + 20);
@@ -313,6 +327,21 @@ __device__ __forceinline__ void decode_block(
         {
             packed_groups[g]     = static_cast<int32_t>(raw[g] & 0x0F0F0F0Fu);
             packed_groups[g + 4] = static_cast<int32_t>((raw[g] >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    else if constexpr (Traits::is_q2_0)
+    {
+        #pragma unroll
+        for (int w = 0; w < 2; ++w)
+        {
+            const uint32_t word = raw[w];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b)
+            {
+                const uint32_t bv = (word >> (b * 8)) & 0xFFu;
+                const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                packed_groups[w * 4 + b] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+            }
         }
     }
     else if constexpr (Traits::is_8bit)
@@ -458,8 +487,10 @@ __device__ __forceinline__ void decode_block(
         // IQ3_S (13B) / IQ3_XXS (12B): grid lookup + sign application
         if constexpr (!Traits::has_qh)
         {
-            // IQ3_XXS: 3 dwords [qs0-7][signs0-3]
-            const uint32_t w0 = raw[0], w1 = raw[1], w2 = raw[2];
+            // IQ3_XXS: 3 dwords [qs0-7][signs0-3]; coded payloads keep their
+            // scale code in the sign parity bits, restored here (idempotent).
+            const uint32_t w0 = raw[0], w1 = raw[1];
+            const uint32_t w2 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(raw[2]);
             #pragma unroll
             for (int g = 0; g < 8; ++g)
             {
@@ -495,8 +526,9 @@ __device__ __forceinline__ void decode_block(
     {
         if constexpr (!Traits::has_qh)
         {
-            // IQ2_XXS (8B): 2 dwords [qs0-3][signs0-3]
-            const uint32_t w_qs = raw[0], w_signs = raw[1];
+            // IQ2_XXS (8B): 2 dwords [qs0-3][signs0-3]; sign parity restored (coded payloads).
+            const uint32_t w_qs = raw[0];
+            const uint32_t w_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(raw[1]);
             #pragma unroll
             for (int l = 0; l < 4; ++l)
             {
@@ -512,8 +544,10 @@ __device__ __forceinline__ void decode_block(
         else
         {
             // IQ2_S (9B) / IQ2_XS (9B): [qs0-3][qh+signs0-2] + signs3
-            const uint32_t w_qs = raw[0], w_qh_signs = raw[1];
-            const uint8_t signs3 = reinterpret_cast<const uint8_t*>(raw)[8];
+            // IQ2_XS sign parity restored (coded payloads); qh lane and IQ2_S untouched.
+            const uint32_t w_qs = raw[0];
+            const uint32_t w_qh_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT), 0xFFFFFF00u>(raw[1]);
+            const uint8_t signs3 = ::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(reinterpret_cast<const uint8_t*>(raw)[8]);
             #pragma unroll
             for (int l = 0; l < 4; ++l)
             {

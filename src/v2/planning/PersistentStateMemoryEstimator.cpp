@@ -26,13 +26,6 @@ namespace llaminar2
 {
     namespace
     {
-        /** @brief Persistent state family inferred from canonical layer metadata. */
-        enum class LayerStorageKind
-        {
-            FullAttention,
-            GDN,
-        };
-
         /** @brief Reject byte-count overflow before producing an admission contribution. */
         [[nodiscard]] std::size_t checkedAdd(
             std::size_t left,
@@ -76,28 +69,32 @@ namespace llaminar2
         }
 
         /** @brief Prefer concrete tensor geometry to the model's periodic layer map. */
-        LayerStorageKind classifyLayer(
+        LayerStateKind classifyLayer(
             const ModelMemoryProfile &profile,
             int layer)
         {
+            // DeepSeek-V4: raw window, compressor state and compressed/indexer
+            // pools are model arena banks; the cache keeps only the frontier.
+            if (profile.deepseek_v4)
+                return LayerStateKind::ModelOwned;
             if (profile.flash_next)
                 return profile.flashNextLayerKind(layer) == Qwen4ExpLayerKind::GDN
-                    ? LayerStorageKind::GDN : LayerStorageKind::FullAttention;
+                    ? LayerStateKind::GDN : LayerStateKind::FullAttention;
             if (layerHasTensor(profile, layer, ".attn_qkv.weight"))
-                return LayerStorageKind::GDN;
+                return LayerStateKind::GDN;
             if (layerHasTensor(profile, layer, ".attn_q.weight") ||
                 layerHasTensor(profile, layer, ".attn_k.weight") ||
                 layerHasTensor(profile, layer, ".attn_v.weight") ||
                 layerHasTensor(profile, layer, ".attn_output.weight"))
             {
-                return LayerStorageKind::FullAttention;
+                return LayerStateKind::FullAttention;
             }
             if (profile.full_attention_interval > 0 &&
                 (layer + 1) % profile.full_attention_interval != 0)
             {
-                return LayerStorageKind::GDN;
+                return LayerStateKind::GDN;
             }
-            return LayerStorageKind::FullAttention;
+            return LayerStateKind::FullAttention;
         }
 
     } // namespace
@@ -107,7 +104,15 @@ namespace llaminar2
     {
         if (layer < 0 || layer >= profile.totalLayerCount())
             throw std::invalid_argument("KV layer classification index is outside the model");
-        return classifyLayer(profile, layer) == LayerStorageKind::FullAttention;
+        return layerStateKind(profile, layer) == LayerStateKind::FullAttention;
+    }
+
+    LayerStateKind PersistentStateMemoryEstimator::layerStateKind(
+        const ModelMemoryProfile &profile, int layer)
+    {
+        if (layer < 0 || layer >= profile.totalLayerCount())
+            throw std::invalid_argument("Layer state classification index is outside the model");
+        return classifyLayer(profile, layer);
     }
 
     PersistentStateEstimate PersistentStateMemoryEstimator::estimate(
@@ -122,7 +127,8 @@ namespace llaminar2
         int first_layer,
         int last_layer,
         const std::string &kv_precision,
-        MTPStateRole mtp_role)
+        MTPStateRole mtp_role,
+        bool retain_distinct_full_gdn_bank)
     {
         if (mtp_role != MTPStateRole::Disabled &&
             mtp_role != MTPStateRole::MainModelFollower &&
@@ -132,9 +138,10 @@ namespace llaminar2
         // A main-model PP slice still uses the hybrid factory when its model
         // has a GDN layer map, even when this particular slice contains only
         // FA layers. The shifted predictor is a separate attention-only cache.
+        // Model-owned attention state uses the frontier-only hybrid cache.
         result.main_kv_family =
-            profile.gdn_conv_kernel_size > 0 && profile.gdn_state_size > 0 &&
-                    profile.full_attention_interval > 0
+            (profile.gdn_conv_kernel_size > 0 && profile.gdn_state_size > 0 &&
+             profile.full_attention_interval > 0) || profile.deepseek_v4
                 ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly;
         const int main_layer_count =
             profile.mainLayerCount();
@@ -149,13 +156,11 @@ namespace llaminar2
              layer <= last_main_layer;
              ++layer)
         {
-            if (!isFullAttentionLayer(profile, layer))
+            switch (layerStateKind(profile, layer))
             {
-                ++result.main_gdn_layers;
-            }
-            else
-            {
-                ++result.main_full_attention_layers;
+            case LayerStateKind::FullAttention: ++result.main_full_attention_layers; break;
+            case LayerStateKind::GDN: ++result.main_gdn_layers; break;
+            case LayerStateKind::ModelOwned: ++result.main_model_owned_layers; break;
             }
         }
 
@@ -165,13 +170,12 @@ namespace llaminar2
                  layer < profile.totalLayerCount();
                  ++layer)
             {
-                if (!isFullAttentionLayer(profile, layer))
+                switch (layerStateKind(profile, layer))
                 {
-                    ++result.mtp_gdn_layers;
-                }
-                else
-                {
-                    ++result.mtp_full_attention_layers;
+                case LayerStateKind::FullAttention: ++result.mtp_full_attention_layers; break;
+                case LayerStateKind::GDN: ++result.mtp_gdn_layers; break;
+                case LayerStateKind::ModelOwned:
+                    throw std::invalid_argument("Model-owned attention state has no shifted MTP predictor cache");
                 }
             }
         }
@@ -200,7 +204,9 @@ namespace llaminar2
             kv_precision,
             device);
         result.mtp_kv_cache_bytes = KVCacheMemoryEstimator::estimate(
-            KVCacheFamily::AttentionOnly,
+            result.mtp_full_attention_layers > 0
+                ? result.main_kv_family
+                : KVCacheFamily::AttentionOnly,
             result.mtp_full_attention_layers,
             batch_size,
             max_seq_len,
@@ -226,7 +232,9 @@ namespace llaminar2
                 profile.gdn_time_step_rank,
                 profile.gdn_state_size,
                 profile.gdn_inner_size,
-                profile.gdn_conv_kernel_size);
+                profile.gdn_conv_kernel_size,
+                GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+                retain_distinct_full_gdn_bank);
             if (device.is_gpu())
             {
                 result.live_recurrent_state_bytes =

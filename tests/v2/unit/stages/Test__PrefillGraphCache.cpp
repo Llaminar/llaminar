@@ -18,6 +18,7 @@
 #include "execution/local_execution/engine/PrefillGraphCache.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "backends/DeviceId.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "mocks/MockComputeStage.h"
@@ -829,6 +830,83 @@ TEST(Test__PrefillGraphCache, DeviceResidentBucketEntryRequiresPreviousForwardCo
                             << " input_hint=" << input_hint.toString()
                             << " resident_chunk=" << resident_chunk << " setup=" << setup_only;
                     }
+}
+
+/** @test A chunk never ends inside an atomic span (image block); it ends before it instead. */
+TEST(Test__PrefillGraphCache, ChunkScheduleKeepsAtomicSpansWhole)
+{
+    auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, 0, 700);
+    policy.atomic_spans = {{200, 300}, {500, 520}, {520, 640}};
+    const auto schedule = planPrefillChunkSchedule(policy);
+    ASSERT_TRUE(schedule) << schedule.error;
+    int next = 0;
+    for (const auto &chunk : schedule.chunks)
+    {
+        EXPECT_EQ(chunk.token_offset, next);
+        const int end = chunk.token_offset + chunk.real_count;
+        for (const auto &[begin, span_end] : policy.atomic_spans)
+            EXPECT_FALSE(begin < end && end < span_end) << "chunk ends at " << end << " inside a span";
+        EXPECT_GE(chunk.bucket_seq_len, chunk.real_count);
+        next = end;
+    }
+    EXPECT_EQ(next, 700);
+    ASSERT_GE(schedule.chunks.size(), 2u);
+    EXPECT_EQ(schedule.chunks[0].real_count, 200) << "the first chunk stops before [200, 300)";
+    EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 256);
+
+    // A span longer than the largest chunk cannot be scheduled.
+    policy.atomic_spans = {{10, 300}};
+    const auto rejected = planPrefillChunkSchedule(policy);
+    EXPECT_FALSE(rejected);
+    EXPECT_NE(rejected.error.find("atomic prefill span"), std::string::npos);
+
+    // Spans only constrain boundaries: one chunk holding everything is unchanged.
+    auto single = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, 0, 100);
+    single.atomic_spans = {{10, 90}};
+    const auto whole = planPrefillChunkSchedule(single);
+    ASSERT_TRUE(whole);
+    ASSERT_EQ(whole.chunks.size(), 1u);
+    EXPECT_EQ(whole.chunks[0].real_count, 100);
+}
+
+/**
+ * @test The GPU device-resident chunk cursor takes min(bucket, remaining) rows.
+ * A host chunk that an atomic span shortened inside a larger bucket cannot be
+ * reproduced on device and must be named for early rejection; ordinary
+ * schedules (including economical tails and single spans) always agree.
+ */
+TEST(Test__PrefillGraphCache, DeviceCursorRejectsSpanShortenedChunks)
+{
+    auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, 0, 700);
+    policy.atomic_spans = {{200, 300}, {500, 520}, {520, 640}};
+    const auto split = planPrefillChunkSchedule(policy);
+    ASSERT_TRUE(split) << split.error;
+    const auto mismatch = devicePrefillCursorScheduleMismatch(split, policy);
+    ASSERT_TRUE(mismatch.has_value());
+    EXPECT_NE(mismatch->find("chunk 0 plans 200 live rows"), std::string::npos) << *mismatch;
+    EXPECT_NE(mismatch->find("would take 256 rows"), std::string::npos) << *mismatch;
+
+    // A span the plan never had to shorten around is representable.
+    for (const int start : {0, 64, 8192})
+    {
+        auto whole = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, start, 700);
+        whole.atomic_spans = {{start + 10, start + 200}, {start + 600, start + 690}};
+        const auto schedule = planPrefillChunkSchedule(whole);
+        ASSERT_TRUE(schedule) << schedule.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(schedule, whole)) << start;
+        // Spans ending exactly on a chunk edge, and tails smaller than one bucket.
+        whole.atomic_spans = {{start + 200, start + 256}, {start + 512, start + 700}};
+        const auto edge = planPrefillChunkSchedule(whole);
+        ASSERT_TRUE(edge) << edge.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(edge, whole)) << start;
+    }
+    for (const int count : {1, 63, 64, 65, 448, 1000})
+    {
+        const auto text = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({384, 64, 256, 128}, 17, count);
+        const auto schedule = planPrefillChunkSchedule(text);
+        ASSERT_TRUE(schedule) << schedule.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(schedule, text)) << count;
+    }
 }
 
 /** @test Production family selection never expands an exact admitted tail. */
@@ -2042,6 +2120,33 @@ TEST(Test__PrefillGraphCache, CaptureBodyFailureClosesTransactionAndStaysCold)
         << "A failed graph body may not publish an executable.";
 }
 
+/** @test A peer's cancellation closes this partial record and allows ordinary owner retirement. */
+TEST(Test__PrefillGraphCache, IncompleteDependencyCaptureRetiresBeforeInvalidation)
+{
+    PrefillGraphCache cache(PrefillGraphConfig{});
+    PrefillMockGPUContext gpu_ctx;
+    const auto key = makeGPUKey(512);
+    cache.markWarmedUp(key);
+    auto *stream = gpu_ctx.createStream();
+    const int first = 1, missing = 2;
+    GraphCaptureDependencyLedger ledger(key.device_id, stream,
+        {{.stage_identity = &first, .stage_name = "first participant-local stage"},
+         {.stage_identity = &missing, .stage_name = "stage canceled by peer"}}, "prefill peer cancellation");
+    EXPECT_THROW(cache.captureAndInstantiate(key, &gpu_ctx, stream, [&] {
+        ScopedGraphCaptureStage recorded(&first, stream);
+        recorded.complete();
+        return false;
+    }, &ledger), std::logic_error);
+    EXPECT_FALSE(isGraphCaptureActive());
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+    cache.invalidateAll();
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+}
+
 TEST(Test__PrefillGraphCache, FailedBackendCaptureClosureIsFatal)
 {
     EXPECT_DEATH(
@@ -2547,4 +2652,156 @@ TEST(Test__PrefillGraphCache, ExactFixedPipelineWidthScheduleReplay)
     ASSERT_TRUE(ordinary);
     ASSERT_EQ(ordinary.chunks.size(), 1u);
     EXPECT_EQ(ordinary.chunks.front().bucket_seq_len, 4);
+}
+
+/** @test Balanced-PP adaptive prefill chunking cuts pipeline bubble without extra weight passes or regressions. */
+TEST(Test__PrefillGraphCache, BalancedPPAdaptiveChunkingPreservesChunkCountAndExcludesSkewedAndLong)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    // Truly balanced pipelines (C24/R24=1.00, 16/16/16=1.00, 22/26=0.85) at p595:
+    // K=2 preserved with exact retained bucket 384 on chunk 0 (0 padding, exact GPU materializer parity)
+    // and smallest retained bucket 256 on tail chunk 1 (384+211 -> buckets 384+256 = 640 physical rows).
+    for (const std::vector<int> &stages : std::vector<std::vector<int>>{{24, 24}, {16, 16, 16}, {22, 26}})
+    {
+        const int adaptive = resolveBalancedPPPrefillChunkRealTokens(stages, buckets, 595);
+        EXPECT_EQ(adaptive, 384);
+
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        policy.adaptive_max_chunk_real_tokens = adaptive;
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].token_offset, 0);
+        EXPECT_EQ(schedule.chunks[0].real_count, 384);
+        EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 384);
+        EXPECT_EQ(schedule.chunks[1].token_offset, 384);
+        EXPECT_EQ(schedule.chunks[1].real_count, 211);
+        EXPECT_EQ(schedule.chunks[1].bucket_seq_len, 256);
+    }
+
+    // Longer 2-chunk prompt (N=800): picks exact retained bucket 448 + tail 352 in 384.
+    {
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 64, 800);
+        policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 800);
+        EXPECT_EQ(policy.adaptive_max_chunk_real_tokens, 448);
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].token_offset, 64);
+        EXPECT_EQ(schedule.chunks[0].real_count, 448);
+        EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 448);
+        EXPECT_EQ(schedule.chunks[1].token_offset, 512);
+        EXPECT_EQ(schedule.chunks[1].real_count, 352);
+        EXPECT_EQ(schedule.chunks[1].bucket_seq_len, 384);
+    }
+
+    // Asymmetric C16/R32 (0.50 < 0.75, Q8_0), skewed C42/R6 (0.14 < 0.75), PP=1, single-chunk (<=512),
+    // near-full (950), exact multiples (1024), long 64K, and ExactRetained stay untouched (0).
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({16, 32}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({42, 6}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({48}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 512), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 950), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 1024), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 65449), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens(
+        {24, 24}, exactPrefillGraphWidths(512), 595, PrefillChunkWidthPolicy::ExactRetained), 0);
+
+    // Invalid policy combinations (including non-bucket adaptive ceilings) are rejected cleanly.
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.fixed_chunk_real_tokens = 256;
+        bad.adaptive_max_chunk_real_tokens = 384;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = 320;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = -1;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = 640;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+}
+
+/** @test Incomplete dependency ledger on finish() or throwing capture body resets phase cleanly so teardown invalidateAll() never aborts. */
+TEST(Test__PrefillGraphCache, CaptureFinishIncompleteDependencyPlanResetsPhaseForTeardownInvalidation)
+{
+    PrefillGraphConfig config;
+    PrefillGraphCache cache(config);
+    PrefillMockGPUContext gpu_ctx;
+    void *explicit_stream = gpu_ctx.createStream();
+
+    const auto key = makeGPUKey(512);
+    cache.markWarmedUp(key);
+
+    int stage0_token = 0;
+    int stage1_token = 0;
+    GraphCaptureDependencyLedger ledger(
+        key.device_id,
+        explicit_stream,
+        {
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage0_token,
+                .stage_name = "stage_0",
+                .recording_stream = explicit_stream,
+            },
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage1_token,
+                .stage_name = "stage_1",
+                .recording_stream = explicit_stream,
+            },
+        },
+        "incomplete_sibling_abort_replay");
+
+    // Simulate a sibling rank aborting mid-capture: stage_0 records, stage_1 is
+    // skipped before body returns false, so ScopedBackendGraphCapture::finish()
+    // exits native capture and throws std::logic_error for the incomplete plan.
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            [&]() {
+                ledger.beginStage(&stage0_token);
+                ledger.completeStage(&stage0_token);
+                return false;
+            },
+            &ledger),
+        std::logic_error);
+
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+
+    // Teardown invalidation must succeed cleanly instead of calling std::terminate().
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+
+    // A throwing capture body must also leave the entry Cold and safe for teardown invalidation.
+    cache.markWarmedUp(key);
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            []() -> bool {
+                throw std::runtime_error("injected capture body exception");
+            }),
+        std::runtime_error);
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 2);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 2);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
 }

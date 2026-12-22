@@ -3528,8 +3528,6 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M2InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m2_kernel(0);
     HipGDNStateOwner m2_kernel_state_owner(m2_kernel, state_floats);
-    m2_kernel_state_owner.bindScratch(
-        m2_kernel, static_cast<int>(output_elems));
     m2_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m2_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m2_kernel.forward(
@@ -3614,8 +3612,6 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M3InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m3_kernel(0);
     HipGDNStateOwner m3_kernel_state_owner(m3_kernel, state_floats);
-    m3_kernel_state_owner.bindScratch(
-        m3_kernel, static_cast<int>(output_elems));
     m3_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m3_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m3_kernel.forward(
@@ -3695,18 +3691,23 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m4_kernel(0);
     HipGDNStateOwner m4_kernel_state_owner(m4_kernel, state_floats);
-    m4_kernel_state_owner.bindScratch(
-        m4_kernel, static_cast<int>(output_elems));
     m4_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
-    ASSERT_TRUE(m4_kernel.forward(
-        d_m4_inout.ptr,
-        d_weight.ptr,
-        d_bias.ptr,
-        d_m4_inout.ptr,
-        nullptr,
-        verifier_len, channels, kernel_size,
-        /*apply_silu=*/true));
+    HipIntBuffer d_live(verifier_len);
+    HipCapturedGraph captured(stream.stream, [&] {
+        return m4_kernel.forwardWithEffectiveSeqLen(
+            d_m4_inout.ptr, d_weight.ptr, d_bias.ptr, d_m4_inout.ptr, nullptr,
+            verifier_len, channels, kernel_size, d_live.ptr, /*apply_silu=*/true);
+    });
+    std::size_t nodes = 0u;
+    checkHip(hipGraphGetNodes(captured.graph, nullptr, &nodes), "inspect short convolution capture");
+    ASSERT_EQ(nodes, 1u);
+    hipGraphNode_t node{};
+    checkHip(hipGraphGetNodes(captured.graph, &node, &nodes), "inspect short convolution node");
+    hipGraphNodeType kind{};
+    checkHip(hipGraphNodeGetType(node, &kind), "inspect short convolution node type");
+    EXPECT_EQ(kind, hipGraphNodeTypeKernel);
+    captured.launch(stream.stream);
     checkHip(hipStreamSynchronize(stream.stream), "hipStreamSynchronize(Qwen36 M4 in-place short-conv)");
     std::vector<float> m4_state(static_cast<size_t>(state_floats));
     ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, nullptr));
@@ -3745,6 +3746,34 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwise
         step_state,
         0,
         m4_state.size());
+
+    for (const int live : {2, 1, verifier_len})
+    {
+        SCOPED_TRACE(live);
+        d_m4_inout.copyFrom(input);
+        ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
+        checkHip(hipMemcpyAsync(d_live.ptr, &live, sizeof(live),
+            hipMemcpyHostToDevice, stream.stream), "publish short convolution live rows");
+        captured.launch(stream.stream);
+        checkHip(hipStreamSynchronize(stream.stream), "retire short convolution replay");
+        const auto output = d_m4_inout.toHost();
+        auto expected = step_out;
+        std::fill(expected.begin() + static_cast<std::size_t>(live) * channels, expected.end(), 0.0f);
+        expectByteExactEquivalent("counted in-place short convolution", output, expected, 0, output_elems);
+
+        ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, nullptr));
+        for (int channel = 0; channel < channels; ++channel)
+            for (int offset = 0; offset < kernel_size - 1; ++offset)
+            {
+                const int source_row = live - (kernel_size - 1) + offset;
+                const auto index = static_cast<std::size_t>(channel) * (kernel_size - 1) + offset;
+                const float original = source_row >= 0
+                    ? input[static_cast<std::size_t>(source_row) * channels + channel]
+                    : initial_state[static_cast<std::size_t>(channel) * (kernel_size - 1) +
+                                    static_cast<std::size_t>(source_row + kernel_size - 1)];
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(m4_state[index]), std::bit_cast<std::uint32_t>(original));
+            }
+    }
 }
 
 TEST(Test__ROCmGDNPaddedRealLength, ShortConvVerifierRowRestoreMatchesMultiStepReplay)
@@ -4133,6 +4162,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
     HipFloatBuffer d_oracle_verifier(verifier_input);
     HipFloatBuffer d_replay_continuation(continuation_input);
     HipFloatBuffer d_oracle_continuation(continuation_input);
+    HipFloatBuffer d_oracle_continuation_output(channels, -77.0f);
     HipFloatBuffer d_weight(weight);
     HipFloatBuffer d_bias(bias);
     HipFloatBuffer d_snapshots(
@@ -4142,8 +4172,6 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
 
     ROCmShortConvolution live_kernel(0);
     HipGDNStateOwner live_kernel_state_owner(live_kernel, state_floats);
-    live_kernel_state_owner.bindScratch(
-        live_kernel, max_verifier_rows * channels);
     live_kernel.setGPUStream(stream.stream);
     live_kernel.bindVerifierStateCaptureWorkspace(nullptr, 0, state_floats);
     live_kernel.bindSpeculativeStateWorkspace(nullptr, state_floats);
@@ -4163,6 +4191,18 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 kernel_size,
                 /*apply_silu=*/true);
         });
+
+    const auto expectOneKernel = [](const HipCapturedGraph &captured) {
+        std::size_t count = 0;
+        checkHip(hipGraphGetNodes(captured.graph, nullptr, &count), "inspect direct convolution");
+        ASSERT_EQ(count, 1u);
+        hipGraphNode_t node{};
+        checkHip(hipGraphGetNodes(captured.graph, &node, &count), "inspect convolution entry");
+        hipGraphNodeType kind{};
+        checkHip(hipGraphNodeGetType(node, &kind), "inspect convolution node kind");
+        ASSERT_EQ(kind, hipGraphNodeTypeKernel);
+    };
+    ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_decode));
 
     ROCmShortConvolution oracle_kernel(0);
     HipGDNStateOwner oracle_kernel_state_owner(oracle_kernel, state_floats);
@@ -4191,6 +4231,8 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                     kernel_size,
                     /*apply_silu=*/true);
             });
+
+        ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_verifier));
 
         for (int accepted_row = 0; accepted_row < verifier_rows; ++accepted_row)
         {
@@ -4255,7 +4297,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 d_oracle_continuation.ptr,
                 d_weight.ptr,
                 d_bias.ptr,
-                d_oracle_continuation.ptr,
+                d_oracle_continuation_output.ptr,
                 nullptr,
                 1,
                 channels,
@@ -4286,7 +4328,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 grouped_row.size());
 
             const auto replay_output = d_replay_continuation.toHost();
-            const auto oracle_output = d_oracle_continuation.toHost();
+            const auto oracle_output = d_oracle_continuation_output.toHost();
             expectByteExactEquivalent(
                 "ROCm captured short-conv continuation output",
                 replay_output,

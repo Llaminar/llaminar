@@ -122,6 +122,12 @@ extern "C"
         llaminar2::DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
         int d_k, int d_v, int global_v_offset,
         int device_idx, void *stream);
+    // Fused QKV deinterleave + 0-ULP Q/K L2-norm + rsqrt(128) scaling for d_k=d_v=128
+    bool rocmGDN_deinterleave_qkv_prenorm128(
+        const float *merged, float *out_q, float *out_k, float *out_v,
+        llaminar2::DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
+        int global_v_offset,
+        int device_idx, void *stream);
 }
 
 namespace llaminar2
@@ -156,6 +162,18 @@ namespace llaminar2
         GDNRecurrenceStateLayout recurrenceStateLayout() const noexcept override { return recurrence_layout_; }
 
         bool resetGPUState(void *stream) override { return resetState(stream); }
+        /** @brief Borrow the immutable cache-owned device recurrence state pointer for retained megakernel execution. */
+        float *borrowedLiveDeviceState(int required_state_size) const noexcept
+        {
+            return stateForSize(required_state_size);
+        }
+        /** @brief Extract validated accepted-prefix publication descriptor for cross-layer ROCm batching. */
+        static bool extractPreparedAcceptedPrefixInput(
+            const gdn::IGDNPreparedRetainedInvocation *invocation,
+            const gdn::GDNDenseAcceptedSelection &selection,
+            std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+            bool &qualified_default,
+            int &device_ordinal) noexcept;
         void bindVerifierStateCaptureWorkspace(float *workspace, int rows, int state_size) override
         {
             verifier_state_capture_ = workspace;
@@ -996,6 +1014,87 @@ namespace llaminar2
                 device_ordinal_, stream_);
         }
 
+        bool supportsPreNormMergedPrefill(
+            int requests, int per_request, int heads, int d_k, int d_v, bool use_qk_l2norm) const noexcept override
+        {
+            return recurrence_layout_ == GDNRecurrenceStateLayout::ValueMajorKeyContiguous &&
+                   verifier_state_capture_ == nullptr &&
+                   use_qk_l2norm &&
+                   d_k == 128 && d_v == 128 &&
+                   per_request > 8 &&
+                   requests > 0 && heads > 0 &&
+                   requests * heads <= 24;
+        }
+
+        bool forwardPreNormMergedPrefill(
+            const float *d_merged_qkv,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output,
+            DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
+            int d_k, int d_v, int global_v_head_offset) override
+        {
+            if (!stream_ || !d_merged_qkv || d_k != 128 || d_v != 128 ||
+                !supportsPreNormMergedPrefill(rows.requests(), rows.rowsPerRequest(), n_v_heads, d_k, d_v, true) ||
+                gdnDeinterleaveElementsPerRequest(rows, n_k_heads, n_v_heads, d_k, d_v) <= 0)
+                return false;
+            rocmGDN_gpu_set_device(device_ordinal_);
+            const int seq_len = rows.physicalRows();
+            const size_t q_elems = static_cast<size_t>(seq_len) * n_v_heads * 128u;
+            const size_t total = 3u * q_elems;
+            if (!bound_deinterleave_scratch_ || total > bound_deinterleave_scratch_size_)
+                return false;
+            float *buf_q = bound_deinterleave_scratch_;
+            float *buf_k = buf_q + q_elems;
+            float *buf_v = buf_k + q_elems;
+            if (!rocmGDN_deinterleave_qkv_prenorm128(
+                    d_merged_qkv, buf_q, buf_k, buf_v,
+                    rows, n_k_heads, n_v_heads, global_v_head_offset,
+                    device_ordinal_, stream_))
+                return false;
+
+            const int required_state_size = n_v_heads * 128 * 128;
+            const float *initial_state = nullptr;
+            float *updated_state = nullptr;
+            if (rows.requests() > 1)
+            {
+                if (!ensureRequestStateBank(rows.requests(), required_state_size))
+                    return false;
+                initial_state = request_state_bank_;
+                updated_state = request_state_bank_;
+            }
+            else
+            {
+                float *live_state = requireState(
+                    required_state_size, "ROCmGatedDeltaNet::forwardPreNormMergedPrefill");
+                if (!live_state)
+                    return false;
+                float *effective_state = resolveVerifierStateDestination(required_state_size, stream_);
+                if (!effective_state)
+                    return false;
+                initial_state = live_state;
+                updated_state = effective_state;
+            }
+            float *wy_workspace = nullptr;
+            size_t wy_floats = 0;
+            if (rows.requests() == 1)
+            {
+                const size_t needed_wy = gdn::gdnWYPrefillWorkspaceFloats(
+                    rows.rowsPerRequest(), n_v_heads, 128, 128);
+                if (needed_wy > 0 && bound_deinterleave_scratch_size_ >= total + needed_wy)
+                {
+                    wy_workspace = bound_deinterleave_scratch_ + total;
+                    wy_floats = needed_wy;
+                }
+            }
+            return gdn::launchROCmPlanarRecurrence({
+                rows, n_v_heads, 128, 128, /*normalize_qk=*/false,
+                buf_q, buf_k, buf_v, alpha, beta_raw, A_log, dt_bias, output,
+                initial_state, updated_state, nullptr, 0, 0,
+                recurrence_layout_, /*qk_prenormalized_scaled=*/true,
+                wy_workspace, wy_floats}, stream_);
+        }
+
     private:
         // Written once by bindDeviceState before any snapshot binding/capture.
         GDNRecurrenceStateLayout recurrence_layout_=GDNRecurrenceStateLayout::KeyMajorValueContiguous;
@@ -1316,6 +1415,32 @@ namespace llaminar2
              * @param stream Explicit same-device publication stream with producer-event ordering
              * established.
              * @return Publication and the one necessary scalar/request-zero visibility edge succeeded. */
+            bool extractAcceptedPrefixInput(
+                const gdn::GDNDenseAcceptedSelection &selection,
+                std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+                bool &qualified_default,
+                int &device_ordinal) const noexcept
+            {
+                if (!stateBindingCurrent() ||
+                    !selection.matchesGeometry(binding_.geometry) ||
+                    !gdn::retainedSelectionDisjointFromState(
+                        selection, {owner_.gpu_state_, static_cast<std::size_t>(owner_.state_size_)}) ||
+                    !gdn::retainedSelectionDisjointFromState(
+                        selection, {owner_.secondary_gpu_state_,
+                                    static_cast<std::size_t>(owner_.secondary_state_size_)}) ||
+                    !gdn::retainedSelectionDisjointFromState(selection,
+                                                             {packed_, owner_.request_state_bank_floats_}))
+                    return false;
+                const auto mirror = scalar_ == packed_ ? gdn::GDNDenseCompactRequestZeroMirror::none() :
+                    gdn::GDNDenseCompactRequestZeroMirror::borrow(binding_.geometry,
+                        binding_.geometry.requests() == 1 ? packed_ : scalar_,
+                        static_cast<std::size_t>(state_size_));
+                out.emplace(gdn::GDNDenseCompactAcceptedPrefixInput{
+                    input_.transaction, selection, publicationDestination(), mirror});
+                qualified_default = usesGFX906MI50Kernels(binding_.verifier_kernel_policy);
+                device_ordinal = owner_.device_ordinal_;
+                return true;
+            }
             bool publish(const gdn::GDNDenseAcceptedSelection &selection, void *stream) const override
             {
                 if (reinterpret_cast<std::uintptr_t>(stream) <= 2 || !stateBindingCurrent() ||
@@ -1336,7 +1461,7 @@ namespace llaminar2
                     publicationDestination(), mirror};
                 rocmGDN_gpu_set_device(owner_.device_ordinal_);
                 if (!gdn::launchROCmDenseCompactAcceptedPrefixWithPolicy(publication,stream,
-                        binding_.verifier_kernel_policy==LocalGPUExpertKernelPolicy::QFNMI50TP4))
+                        usesGFX906MI50Kernels(binding_.verifier_kernel_policy)))
                     return false;
                 return true;
             }
@@ -1379,6 +1504,18 @@ namespace llaminar2
                                         "existing canonical device state");
         return std::make_unique<PreparedRetainedInvocation>(*this, sources, binding,
                                                             static_cast<int>(state_size));
+    }
+
+    inline bool ROCmGatedDeltaNet::extractPreparedAcceptedPrefixInput(
+        const gdn::IGDNPreparedRetainedInvocation *invocation,
+        const gdn::GDNDenseAcceptedSelection &selection,
+        std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+        bool &qualified_default,
+        int &device_ordinal) noexcept
+    {
+        const auto *prepared = dynamic_cast<const PreparedRetainedInvocation *>(invocation);
+        return prepared && prepared->extractAcceptedPrefixInput(
+            selection, out, qualified_default, device_ordinal);
     }
 
 } // namespace llaminar2

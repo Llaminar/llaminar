@@ -12,6 +12,7 @@
  */
 #pragma once
 #include "ROCmPersistentHCRead.h"
+#include "ROCmResidentGridBarrier.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/common/GPUHCShortKBlockBody.cuh"
@@ -57,12 +58,24 @@ __device__ __forceinline__ void persistentHCDownTask(const PersistentHCReadArgs&
   for(int offset=static_cast<int>(group);offset<count;offset+=Contributors)if(n<N) {
    const int b=begin+offset;
    const auto linear=static_cast<std::size_t>(b)*N+n;
-   const auto* weight=reinterpret_cast<const int32_t*>(a.down_weights.payload+linear*32);
    const auto* input=reinterpret_cast<const int32_t*>(a.input_codes+b*32);
    int32_t dot=0;
+   if(a.down_weights.codebook_id==4u) {
+    const int4 raw=*reinterpret_cast<const int4*>(a.down_weights.payload+linear*16);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[0],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.x),0u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[1],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.y),0u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[2],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.z),0u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[3],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.w),0u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[4],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.x),1u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[5],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.y),1u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[6],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.z),1u),dot);
+    dot=::llaminar2::rocm_integer_contract::signedDot4(input[7],hc_short_k_native::decodeIQ4NLHalfWord(unsigned(raw.w),1u),dot);
+   } else {
+    const auto* weight=reinterpret_cast<const int32_t*>(a.down_weights.payload+linear*32);
 #pragma unroll
-   for(int word=0;word<8;++word)
-    dot=::llaminar2::rocm_integer_contract::signedDot4(input[word],weight[word],dot);
+    for(int word=0;word<8;++word)
+     dot=::llaminar2::rocm_integer_contract::signedDot4(input[word],weight[word],dot);
+   }
    const float scale=rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(
     static_cast<const uint16_t*>(a.down_weights.scales)[linear],uint16_t{0});
    shared.down[offset][column]=::llaminar2::device_native_quantised_contract::singleScaleBlock(
@@ -200,10 +213,11 @@ __device__ __forceinline__ void persistentHCReadPhase(const PersistentHCReadArgs
  if constexpr(PublishNextPhase)grid.sync();
 }
 /** @brief Standalone complete HC operation; all public outputs remain in their original owners. */
-__global__ __launch_bounds__(256) void persistentHCReadKernel(PersistentHCReadArgs args) {
- auto grid=cooperative_groups::this_grid();
- if(!grid.is_valid())__builtin_trap();
+#if defined(LLAMINAR_DEFINE_PERSISTENT_HC_READ_KERNEL)
+__global__ __launch_bounds__(256) void persistentHCReadKernel(PersistentHCReadArgs args,std::uint32_t* barrier_state) {
+ ResidentGridBarrierFor<4> grid{barrier_state};
  __shared__ PersistentHCReadShared shared;
  persistentHCReadPhase<false>(args,shared,grid);
 }
+#endif
 } // namespace llaminar2::rocm

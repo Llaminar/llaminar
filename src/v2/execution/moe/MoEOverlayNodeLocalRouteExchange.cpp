@@ -14,6 +14,8 @@
 
 #include "transfer/TransferEngine.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/moe/GPUExpertTransfer.h"
+#include "backends/ComputeBackend.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/NativeContextPreparation.h"
 #include "planning/RankHardwareOwnership.h"
@@ -224,6 +226,8 @@ namespace llaminar2
         root_lease_.reset();
         root_workspace_.reset();
         root_staging_.reset();
+        direct_p2p_peer_mailbox_bufs_.clear();
+        direct_p2p_root_mailbox_buf_.reset();
         // MappedHostTransferRegion owns the backend mapping lifetime.  Reset it
         // only after retained graph owners and root DMA scratch have gone away;
         // this keeps every captured alias valid until the graph teardown edge.
@@ -254,6 +258,12 @@ namespace llaminar2
             "payload elements");
         const std::size_t payload_bytes = checkedMultiply(
             route_elements, sizeof(float), "payload bytes");
+        const std::size_t shared_elements = checkedMultiply(
+            static_cast<std::size_t>(max_rows),
+            static_cast<std::size_t>(d_model),
+            "shared payload elements");
+        const std::size_t shared_payload_bytes = checkedMultiply(
+            shared_elements, sizeof(float), "shared payload bytes");
 
         for (std::size_t lane_index = 0; lane_index + 1 < participants; ++lane_index)
         {
@@ -270,6 +280,9 @@ namespace llaminar2
             cursor = checkedAlignUp(cursor, hostPageBytes());
             layout.payload_offset = cursor;
             cursor = checkedAdd(cursor, payload_bytes, "payload layout");
+            cursor = checkedAlignUp(cursor, hostPageBytes());
+            layout.shared_payload_offset = cursor;
+            cursor = checkedAdd(cursor, shared_payload_bytes, "shared payload layout");
             layout.root_staging_offset = checkedMultiply(
                 layouts.size(), payload_bytes, "root staging offset");
             layouts.push_back(layout);
@@ -311,9 +324,17 @@ namespace llaminar2
             cursor, dense_payload_bytes, "dense publication payload layout");
         const std::size_t mapping_bytes = checkedAlignUp(cursor, hostPageBytes());
 
-        const auto root_bytes = checkedMultiply(payload_bytes, layouts.size(), "root staging bytes");
-        return {std::move(layouts), route_capacity, mapping_bytes, root_bytes, dense_control_offset,
-            dense_peers_offset, dense_payload_offset, dense_element_capacity, dense_payload_bytes};
+        std::size_t root_cursor = checkedMultiply(payload_bytes, layouts.size(), "root staging bytes");
+        for (auto &layout : layouts)
+        {
+            root_cursor = checkedAlignUp(root_cursor, kCacheLineBytes);
+            layout.root_shared_staging_offset = root_cursor;
+            root_cursor = checkedAdd(root_cursor, shared_payload_bytes, "root shared staging bytes");
+        }
+        const auto root_bytes = root_cursor;
+        return {std::move(layouts), route_capacity, mapping_bytes, root_bytes,
+            dense_control_offset, dense_peers_offset, dense_payload_offset, dense_element_capacity,
+            dense_payload_bytes};
     }
 
     void MoEOverlayNodeLocalRouteExchange::materialize(
@@ -425,6 +446,42 @@ namespace llaminar2
          * the explicit external-registration contract inside TransferEngine;
          * this owner must not recreate either policy with a private mmap.
          */
+        // Determine direct GPU-to-GPU P2P eligibility BEFORE allocating Root
+        // VRAM so ROCm allocates L2-uncached peer-coherent VRAM when any peer
+        // writes directly over PCIe BAR (on gfx906 PCIe peer writes do not
+        // invalidate Root's L2 cache, mirroring ROCmPeerPushResources).
+        std::size_t direct_p2p_lane_count = 0u;
+        std::size_t direct_p2p_from_root_count = 0u;
+        for (auto &layout : layouts)
+        {
+            if (layout.producer_device.type == config_.root_device.type &&
+                DeviceManager::instance()
+                    .peerAccessAvailable(layout.producer_device, config_.root_device)
+                    .value_or(false) &&
+                GPUExpertTransfer::prepareDirectPeerAccess(
+                    /*source=*/config_.root_device,
+                    /*destination=*/layout.producer_device))
+            {
+                layout.direct_p2p_to_root = true;
+                ++direct_p2p_lane_count;
+            }
+            if (layout.producer_device.type == config_.root_device.type &&
+                DeviceManager::instance()
+                    .peerAccessAvailable(config_.root_device, layout.producer_device)
+                    .value_or(false) &&
+                GPUExpertTransfer::prepareDirectPeerAccess(
+                    /*source=*/layout.producer_device,
+                    /*destination=*/config_.root_device))
+            {
+                ++direct_p2p_from_root_count;
+            }
+        }
+        const bool any_peer_direct_p2p = direct_p2p_lane_count > 0u;
+        const bool all_peers_direct_p2p =
+            !layouts.empty() && direct_p2p_lane_count == layouts.size();
+        const bool all_peers_direct_p2p_from_root =
+            !layouts.empty() && direct_p2p_from_root_count == layouts.size();
+
         TransferEngine transfer_engine;
         std::shared_ptr<MappedHostTransferRegion> region;
         std::shared_ptr<DeviceTransferBuffer> root_staging;
@@ -443,16 +500,61 @@ namespace llaminar2
             const auto schema = routeRootWorkspace(root_staging_bytes);
             workspace = std::make_unique<DeviceWorkspaceManager>(config_.root_device,
                 schema.total_bytes_with_alignment(), memory_, PhysicalMemoryOwner::ActivationTransportStaging);
+            if (any_peer_direct_p2p)
+                workspace->setMemoryCoherence(DeviceWorkspaceManager::MemoryCoherence::PeerCoherent);
             if (!workspace->allocate(schema))
                 throw std::runtime_error("Node-local route could not materialize its admitted original root workspace");
             lease = workspace->retainBuffer("node_local_route_root", 0, root_staging_bytes);
         } else {
             // This private constructor is reachable only from the explicit test friend.
             region = transfer_engine.allocateMappedHostRegion(mapping_bytes, config_.devices);
-            root_staging = transfer_engine.allocateDeviceTransferBuffer(root_staging_bytes, config_.root_device);
+            root_staging = transfer_engine.allocateDeviceTransferBuffer(
+                root_staging_bytes, config_.root_device, /*peer_coherent=*/any_peer_direct_p2p);
         }
         if (!region || !region->isBound() || (!lease && (!root_staging || !root_staging->isBound())))
             throw std::runtime_error("Node-local route exchange failed to bind its declared storage");
+
+        std::shared_ptr<DeviceTransferBuffer> root_p2p_mailbox_buf;
+        std::size_t root_p2p_peer_ptrs_offset = 0u;
+        std::size_t root_p2p_scratch_offset = 0u;
+        std::vector<std::shared_ptr<DeviceTransferBuffer>> peer_p2p_mailbox_bufs;
+        if (all_peers_direct_p2p && all_peers_direct_p2p_from_root && !layouts.empty())
+        {
+            const std::size_t peer_count = layouts.size();
+            const std::size_t root_slots_bytes =
+                peer_count * sizeof(MoENodeLocalDirectP2PRootMailboxSlot);
+            root_p2p_peer_ptrs_offset = checkedAlignUp(root_slots_bytes, 64u);
+            const std::size_t root_peer_ptrs_bytes =
+                peer_count * sizeof(MoENodeLocalDirectP2PPeerMailbox *);
+            root_p2p_scratch_offset =
+                checkedAlignUp(root_p2p_peer_ptrs_offset + root_peer_ptrs_bytes, 64u);
+            const std::size_t root_scratch_bytes =
+                (1u + 2u * peer_count) * sizeof(std::uint64_t);
+            const std::size_t total_root_mailbox_bytes =
+                checkedAlignUp(root_p2p_scratch_offset + root_scratch_bytes, 64u);
+            root_p2p_mailbox_buf = transfer_engine.allocateDeviceTransferBuffer(
+                total_root_mailbox_bytes, config_.root_device, /*peer_coherent=*/true);
+            peer_p2p_mailbox_bufs.reserve(peer_count);
+            for (const auto &layout : layouts)
+            {
+                auto peer_buf = transfer_engine.allocateDeviceTransferBuffer(
+                    sizeof(MoENodeLocalDirectP2PPeerMailbox),
+                    layout.producer_device,
+                    /*peer_coherent=*/true);
+                if (!peer_buf || !peer_buf->isBound())
+                {
+                    throw std::runtime_error(
+                        "Node-local route exchange failed to bind peer direct-P2P VRAM mailbox for " +
+                        layout.producer_device.toString());
+                }
+                peer_p2p_mailbox_bufs.push_back(std::move(peer_buf));
+            }
+            if (!root_p2p_mailbox_buf || !root_p2p_mailbox_buf->isBound())
+            {
+                throw std::runtime_error(
+                    "Node-local route exchange failed to bind root direct-P2P VRAM mailbox");
+            }
+        }
 
         for (const auto &layout : layouts)
         {
@@ -504,6 +606,14 @@ namespace llaminar2
         root_staging_ = std::move(root_staging);
         root_workspace_ = std::move(workspace);
         root_lease_ = std::move(lease);
+        direct_p2p_root_mailbox_buf_ = std::move(root_p2p_mailbox_buf);
+        direct_p2p_root_peer_ptrs_offset_ = root_p2p_peer_ptrs_offset;
+        direct_p2p_root_scratch_offset_ = root_p2p_scratch_offset;
+        direct_p2p_root_mailbox_initialized_ = false;
+        direct_p2p_peer_mailbox_bufs_ = std::move(peer_p2p_mailbox_bufs);
+        direct_p2p_peer_mailbox_initialized_.assign(direct_p2p_peer_mailbox_bufs_.size(), false);
+        all_peers_direct_p2p_ = all_peers_direct_p2p;
+        all_peers_direct_p2p_from_root_ = all_peers_direct_p2p_from_root;
         materialized_ = true;
 
         PerfStatsCollector::addCounter(
@@ -515,6 +625,7 @@ namespace llaminar2
             {{"identity", config_.identity},
              {"participants", std::to_string(endpoints_.size())},
              {"peer_lanes", std::to_string(lanes_.size())},
+             {"direct_p2p_lanes", std::to_string(direct_p2p_lane_count)},
              {"route_capacity", std::to_string(route_capacity_)},
              {"d_model", std::to_string(d_model_)},
              {"root_staging_bytes",
@@ -527,6 +638,64 @@ namespace llaminar2
     {
         std::lock_guard lock(mutex_);
         return materialized_;
+    }
+
+    bool MoEOverlayNodeLocalRouteExchange::allPeersDirectP2P() const noexcept
+    {
+        std::lock_guard lock(mutex_);
+        return materialized_ && all_peers_direct_p2p_;
+    }
+
+    bool MoEOverlayNodeLocalRouteExchange::allPeersDirectP2PFromRoot() const noexcept
+    {
+        std::lock_guard lock(mutex_);
+        return materialized_ && all_peers_direct_p2p_from_root_;
+    }
+
+    void MoEOverlayNodeLocalRouteExchange::ensureDirectP2PMailboxInitialized(
+        DeviceId device, void *stream)
+    {
+        std::lock_guard lock(mutex_);
+        if (!materialized_ || !direct_p2p_root_mailbox_buf_ ||
+            direct_p2p_peer_mailbox_bufs_.size() != lanes_.size())
+        {
+            throw std::logic_error(
+                "Direct-P2P VRAM mailbox requested without materialized bidirectional P2P exchange");
+        }
+        if (device == config_.root_device)
+        {
+            if (direct_p2p_root_mailbox_initialized_)
+                return;
+            std::vector<std::byte> init_bytes(
+                direct_p2p_root_mailbox_buf_->sizeBytes(), std::byte{0});
+            auto *const ptr_table = reinterpret_cast<MoENodeLocalDirectP2PPeerMailbox **>(
+                init_bytes.data() + direct_p2p_root_peer_ptrs_offset_);
+            for (std::size_t p = 0u; p < direct_p2p_peer_mailbox_bufs_.size(); ++p)
+            {
+                ptr_table[p] = static_cast<MoENodeLocalDirectP2PPeerMailbox *>(
+                    direct_p2p_peer_mailbox_bufs_[p]->mutableDeviceData(0u));
+            }
+            TransferEngine::instance().initializeDeviceMetadata(
+                *direct_p2p_root_mailbox_buf_, 0u, init_bytes, stream);
+            direct_p2p_root_mailbox_initialized_ = true;
+            return;
+        }
+        for (std::size_t p = 0u; p < lanes_.size(); ++p)
+        {
+            if (lanes_[p].producer_device == device)
+            {
+                if (direct_p2p_peer_mailbox_initialized_[p])
+                    return;
+                std::array<std::byte, sizeof(MoENodeLocalDirectP2PPeerMailbox)> zeros{};
+                TransferEngine::instance().initializeDeviceMetadata(
+                    *direct_p2p_peer_mailbox_bufs_[p], 0u, zeros, stream);
+                direct_p2p_peer_mailbox_initialized_[p] = true;
+                return;
+            }
+        }
+        throw std::logic_error(
+            "Direct-P2P VRAM mailbox initialization requested for unknown endpoint " +
+            device.toString());
     }
 
     int MoEOverlayNodeLocalRouteExchange::rootParticipant() const noexcept
@@ -567,17 +736,46 @@ namespace llaminar2
         auto *const mapped_route_payload = static_cast<float *>(
             mapped_region_->deviceAlias(
                 alias_device, lane.payload_offset));
-        float *route_payload = nullptr;
-        if (alias_device == config_.root_device)
+        auto *const mapped_shared_payload = static_cast<float *>(
+            mapped_region_->deviceAlias(
+                alias_device, lane.shared_payload_offset));
+        float *root_vram_payload = nullptr;
+        float *root_vram_shared_payload = nullptr;
+        if (alias_device == config_.root_device || lane.direct_p2p_to_root)
         {
             if (!root_lease_ && (!root_staging_ || !root_staging_->isBound()))
             {
                 throw std::logic_error(
                     "node-local route exchange root scratch is unavailable");
             }
-            route_payload = static_cast<float *>(
+            root_vram_payload = static_cast<float *>(
                 root_lease_ ? root_lease_->data(lane.root_staging_offset) :
                     root_staging_->mutableDeviceData(lane.root_staging_offset));
+            root_vram_shared_payload = static_cast<float *>(
+                root_lease_ ? root_lease_->data(lane.root_shared_staging_offset) :
+                    root_staging_->mutableDeviceData(lane.root_shared_staging_offset));
+        }
+        float *route_payload = nullptr;
+        const float *effective_mapped_payload = mapped_route_payload;
+        float *shared_payload = mapped_shared_payload;
+        const float *effective_mapped_shared_payload = mapped_shared_payload;
+        if (lane.direct_p2p_to_root)
+        {
+            // Peer writes sparse live rows and shared-expert partials directly into
+            // Root's admitted peer-coherent VRAM slices over direct GPU P2P, avoiding
+            // any Host RAM bounce. On Root, mapped_* aliases the local VRAM slices so
+            // staging skips the lane and fold/shared-reduce read local VRAM via L1-bypassing loads.
+            route_payload = root_vram_payload;
+            shared_payload = root_vram_shared_payload;
+            if (alias_device == config_.root_device)
+            {
+                effective_mapped_payload = root_vram_payload;
+                effective_mapped_shared_payload = root_vram_shared_payload;
+            }
+        }
+        else if (alias_device == config_.root_device)
+        {
+            route_payload = root_vram_payload;
         }
         else
         {
@@ -591,10 +789,12 @@ namespace llaminar2
                 mapped_region_->deviceAlias(
                     alias_device, lane.slot_epochs_offset)),
             .route_payload = route_payload,
-            .mapped_route_payload = mapped_route_payload,
+            .mapped_route_payload = effective_mapped_payload,
             .producer_participant = lane.producer_participant,
             .route_capacity = route_capacity_,
             .d_model = d_model_,
+            .shared_payload = shared_payload,
+            .mapped_shared_payload = effective_mapped_shared_payload,
         };
     }
 
@@ -673,6 +873,7 @@ namespace llaminar2
                 mapped_region_->deviceAlias(
                     device, dense_publication_peers_offset_));
         MoENodeLocalDensePublicationPeer *local_peer = nullptr;
+        std::size_t peer_index = 0u;
         const bool is_root = device == config_.root_device;
         if (!is_root)
         {
@@ -687,9 +888,38 @@ namespace llaminar2
                 throw std::logic_error(
                     "dense continuation publication peer has no acknowledgement lane");
             }
-            const std::size_t peer_index = static_cast<std::size_t>(
+            peer_index = static_cast<std::size_t>(
                 std::distance(lanes_.begin(), lane));
             local_peer = peers + peer_index;
+        }
+
+        MoENodeLocalDirectP2PRootMailboxSlot *p2p_root_mb = nullptr;
+        MoENodeLocalDirectP2PPeerMailbox *p2p_peer_mb = nullptr;
+        MoENodeLocalDirectP2PPeerMailbox *const *p2p_peer_mbs = nullptr;
+        std::uint64_t *p2p_root_scratch = nullptr;
+        if (direct_p2p_root_mailbox_buf_ &&
+            direct_p2p_peer_mailbox_bufs_.size() == lanes_.size())
+        {
+            auto *const all_root_slots =
+                static_cast<MoENodeLocalDirectP2PRootMailboxSlot *>(
+                    direct_p2p_root_mailbox_buf_->mutableDeviceData(0u));
+            if (is_root)
+            {
+                p2p_root_mb = all_root_slots;
+                p2p_peer_mbs =
+                    static_cast<MoENodeLocalDirectP2PPeerMailbox *const *>(
+                        direct_p2p_root_mailbox_buf_->deviceData(
+                            direct_p2p_root_peer_ptrs_offset_));
+                p2p_root_scratch = static_cast<std::uint64_t *>(
+                    direct_p2p_root_mailbox_buf_->mutableDeviceData(
+                        direct_p2p_root_scratch_offset_));
+            }
+            else
+            {
+                p2p_root_mb = all_root_slots + peer_index;
+                p2p_peer_mb = static_cast<MoENodeLocalDirectP2PPeerMailbox *>(
+                    direct_p2p_peer_mailbox_bufs_[peer_index]->mutableDeviceData(0u));
+            }
         }
 
         MoENodeLocalDensePublicationDeviceBinding binding{
@@ -709,6 +939,10 @@ namespace llaminar2
             .role = is_root
                         ? MoENodeLocalDensePublicationRole::RootProducer
                         : MoENodeLocalDensePublicationRole::PeerConsumer,
+            .direct_p2p_root_mailbox = p2p_root_mb,
+            .direct_p2p_peer_mailbox = p2p_peer_mb,
+            .direct_p2p_peer_mailboxes = p2p_peer_mbs,
+            .direct_p2p_root_scratch = p2p_root_scratch,
         };
         if (!binding.valid())
         {
@@ -764,6 +998,7 @@ namespace llaminar2
             << " root_device=" << config_.root_device.toString()
             << " root_participant=" << root_participant_
             << " materialized=" << (materialized_ ? "true" : "false")
+            << " direct_p2p=" << (all_peers_direct_p2p_ ? "true" : "false")
             << " route_capacity=" << route_capacity_
             << " max_rows=" << max_rows_
             << " d_model=" << d_model_
@@ -849,6 +1084,12 @@ namespace llaminar2
                         MoENodeLocalDensePublicationState::Aborted),
                     std::memory_order_release);
                 std::atomic_ref<std::uint64_t>(peer->consumed_epoch).store(
+                    kMoENodeLocalRouteExchangeAbortEpoch,
+                    std::memory_order_release);
+                std::atomic_ref<std::uint64_t>(peer->direct_p2p_ready_epoch).store(
+                    kMoENodeLocalRouteExchangeAbortEpoch,
+                    std::memory_order_release);
+                std::atomic_ref<std::uint64_t>(peer->direct_p2p_done_epoch).store(
                     kMoENodeLocalRouteExchangeAbortEpoch,
                     std::memory_order_release);
             }

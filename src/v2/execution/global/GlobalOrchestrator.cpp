@@ -440,6 +440,26 @@ namespace llaminar2
         return true;
     }
 
+    bool StageRunnerRegistry::waitForLastInferenceCompletionForBenchmarkAll()
+    {
+        if (entries_.empty())
+        {
+            LOG_ERROR("[StageRunnerRegistry] Benchmark completion boundary has no stage runners");
+            return false;
+        }
+        for (auto &entry : entries_)
+        {
+            if (!entry.runner ||
+                !entry.runner->waitForLastInferenceCompletionForBenchmark())
+            {
+                LOG_ERROR("[StageRunnerRegistry] Benchmark terminal-event wait failed for stage "
+                          << entry.stage_id << " (domain='" << entry.domain_name << "')");
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool StageRunnerRegistry::configureMTPRequestStopTokensAll(
         const std::vector<int32_t> &stop_tokens)
     {
@@ -560,6 +580,64 @@ namespace llaminar2
             {
                 return false;
             }
+        }
+        return saw_runner;
+    }
+
+    bool StageRunnerRegistry::supportsMTPSidecarPreservesMainStateAll() const
+    {
+        bool saw_runner = false;
+        for (const auto &entry : entries_)
+        {
+            saw_runner = true;
+            if (!entry.runner || !entry.runner->supportsMTPSidecarPreservesMainState())
+                return false;
+        }
+        return saw_runner;
+    }
+
+    bool StageRunnerRegistry::supportsLogicalMTPVerifierBaseCheckpointAll() const
+    {
+        bool saw_runner = false;
+        for (const auto &entry : entries_)
+        {
+            saw_runner = true;
+            if (!entry.runner || !entry.runner->supportsLogicalMTPVerifierBaseCheckpoint())
+                return false;
+        }
+        return saw_runner;
+    }
+
+    bool StageRunnerRegistry::supportsMTPShiftedRowReuseFromSidecarAll() const
+    {
+        bool saw_runner = false;
+        for (const auto &entry : entries_)
+        {
+            saw_runner = true;
+            if (!entry.runner || !entry.runner->supportsMTPShiftedRowReuseFromSidecar())
+                return false;
+        }
+        return saw_runner;
+    }
+
+    bool StageRunnerRegistry::requiresMTPDecodeEquivalentVerifierReplayAny() const
+    {
+        for (const auto &entry : entries_)
+        {
+            if (entry.runner && entry.runner->requiresMTPDecodeEquivalentVerifierReplay())
+                return true;
+        }
+        return false;
+    }
+
+    bool StageRunnerRegistry::supportsMTPSpecStatePublicationAll() const
+    {
+        bool saw_runner = false;
+        for (const auto &entry : entries_)
+        {
+            saw_runner = true;
+            if (!entry.runner || !entry.runner->supportsMTPSpecStatePublication())
+                return false;
         }
         return saw_runner;
     }
@@ -2139,12 +2217,16 @@ namespace llaminar2
                     {
                         const auto &producer = reverse ? target : source;
                         const auto &consumer = reverse ? source : target;
+                        const auto producer_device = producer.devices.front().toLocalDeviceId();
+                        const auto consumer_device = consumer.devices.front().toLocalDeviceId();
+                        // Hardware-grounded cross-NUMA bounce affinity: CUDA-side NUMA on
+                        // heterogeneous CUDA<->ROCm boundaries, Consumer-NUMA on homogeneous edges.
                         declarations[boundary][reverse] = CapturedTransferRankPlan::fromInventory(*inventory,
                             {rank_transfer_session_->originalGeneration(), 2 * boundary + (reverse ? 2 : 1)},
-                            {producer.owning_rank, producer.devices.front().toLocalDeviceId()},
-                            {consumer.owning_rank, consumer.devices.front().toLocalDeviceId()},
+                            {producer.owning_rank, producer_device},
+                            {consumer.owning_rank, consumer_device},
                             reverse ? geometries.back().metadata_capacity_bytes : geometries.back().activation_capacity_bytes,
-                            reverse ? CapturedTransferEndpoint::Consumer : CapturedTransferEndpoint::Producer);
+                            preferredPipelineHostEndpoint(producer_device.type, consumer_device.type));
                     }
             }
             return std::vector<std::uint8_t>{1};
@@ -2265,8 +2347,17 @@ namespace llaminar2
                 throw std::logic_error("GPU pipeline prefill lost its original retained serving family");
             return forwardHosted(tokens, seq_len, ForwardExecutionPhase::Prefill);
         }
-        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
             family->prefill_bucket_rows, get_position(), seq_len);
+        if (requiresOriginalRankGPUTransport())
+        {
+            std::vector<int> stage_layers;
+            stage_layers.reserve(config_.topology.stages.size());
+            for (const auto &stage : config_.topology.stages)
+                stage_layers.push_back(stage.layerCount());
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+        }
         return forwardPrefillChunkSchedule(tokens, seq_len, policy, family->prefill_pad_token_id, true);
     }
 
@@ -2285,8 +2376,14 @@ namespace llaminar2
                         {"state_transition", "main_only"}, {"world_rank", std::to_string(config_.rank)}});
                 return true;
             }
-            const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
                 rank_port_family_->prefill_bucket_rows, get_position(), seq_len);
+            std::vector<int> stage_layers;
+            stage_layers.reserve(config_.topology.stages.size());
+            for (const auto &stage : config_.topology.stages)
+                stage_layers.push_back(stage.layerCount());
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
             return rank_generation_->prefill(tokens, seq_len, policy, rank_port_family_->prefill_pad_token_id, true);
         }
 
@@ -2445,6 +2542,11 @@ namespace llaminar2
             return false;
         }
         return local_success;
+    }
+
+    bool GlobalOrchestrator::waitForLastInferenceCompletionForBenchmark()
+    {
+        return stage_runners_.waitForLastInferenceCompletionForBenchmarkAll();
     }
 
     bool StageRunnerRegistry::admitSparseQueryExecutionProgramAll(const DeviceGenerationAdmissionRequest &request)
@@ -3884,23 +3986,63 @@ namespace llaminar2
     }
     bool GlobalOrchestrator::supportsMTPSidecarPreservesMainState() const
     {
-        return rank_service_ready_ && rank_tail_capabilities_[3] != 0;
+        if (rank_service_ready_)
+            return rank_tail_capabilities_[3] != 0;
+        if (!requiresOriginalRankGPUTransport() &&
+            config_.topology.numStages() == 1 &&
+            !stage_runners_.empty())
+        {
+            return stage_runners_.supportsMTPSidecarPreservesMainStateAll();
+        }
+        return false;
     }
     bool GlobalOrchestrator::supportsLogicalMTPVerifierBaseCheckpoint() const
     {
-        return rank_service_ready_ && rank_tail_capabilities_[4] != 0;
+        if (rank_service_ready_)
+            return rank_tail_capabilities_[4] != 0;
+        if (!requiresOriginalRankGPUTransport() &&
+            config_.topology.numStages() == 1 &&
+            !stage_runners_.empty())
+        {
+            return stage_runners_.supportsLogicalMTPVerifierBaseCheckpointAll();
+        }
+        return false;
     }
     bool GlobalOrchestrator::supportsMTPShiftedRowReuseFromSidecar() const
     {
-        return rank_service_ready_ && rank_tail_capabilities_[5] != 0;
+        if (rank_service_ready_)
+            return rank_tail_capabilities_[5] != 0;
+        if (!requiresOriginalRankGPUTransport() &&
+            config_.topology.numStages() == 1 &&
+            !stage_runners_.empty())
+        {
+            return stage_runners_.supportsMTPShiftedRowReuseFromSidecarAll();
+        }
+        return false;
     }
     bool GlobalOrchestrator::requiresMTPDecodeEquivalentVerifierReplay() const
     {
-        return rank_service_ready_ && rank_tail_capabilities_[6] != 0;
+        if (rank_service_ready_)
+            return rank_tail_capabilities_[6] != 0;
+        if (!requiresOriginalRankGPUTransport() &&
+            config_.topology.numStages() == 1 &&
+            !stage_runners_.empty())
+        {
+            return stage_runners_.requiresMTPDecodeEquivalentVerifierReplayAny();
+        }
+        return false;
     }
     bool GlobalOrchestrator::supportsMTPSpecStatePublication() const
     {
-        return rank_service_ready_ && rank_tail_capabilities_[7] != 0;
+        if (rank_service_ready_)
+            return rank_tail_capabilities_[7] != 0;
+        if (!requiresOriginalRankGPUTransport() &&
+            config_.topology.numStages() == 1 &&
+            !stage_runners_.empty())
+        {
+            return stage_runners_.supportsMTPSpecStatePublicationAll();
+        }
+        return false;
     }
     bool GlobalOrchestrator::supportsDeviceResidentMTPSpecStatePublication() const
     {

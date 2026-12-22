@@ -137,6 +137,22 @@ namespace llaminar2
 
         // Communicator management
         ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank);
+        /**
+         * @brief Initialize one rank with an explicit RCCL CTA channel budget via ncclCommInitRankConfig.
+         * @param comm Output communicator handle for this rank.
+         * @param nranks Total clique size.
+         * @param commId Shared unique clique identity.
+         * @param rank Zero-based rank coordinate within the clique.
+         * @param min_ctas Minimum cooperative channel CTAs (>= 1).
+         * @param max_ctas Maximum cooperative channel CTAs (>= min_ctas).
+         * @return Native RCCL status; missing config ABI fails closed without fallback.
+         */
+        ncclResult_t ncclCommInitRankWithChannelBudget(
+            ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank, int min_ctas, int max_ctas);
+        /**
+         * @brief Check if ncclCommInitRankConfig and ncclGetVersion are available in loaded RCCL.
+         */
+        bool isCommInitRankConfigAvailable();
         ncclResult_t ncclCommInitAll(ncclComm_t *comms, int ndev, const int *devlist);
         ncclResult_t ncclCommDestroy(ncclComm_t comm);
 

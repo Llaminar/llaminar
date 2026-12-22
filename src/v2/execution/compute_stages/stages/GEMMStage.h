@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "PrefillProjectionArithmetic.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include <array>
 #include <vector>
@@ -92,6 +93,8 @@ namespace llaminar2
             BufferId gate_buffer; ///< Exact gate coherence authority.
             GatedRMSNormProjectionParameters parameters; ///< Original norm arithmetic.
         };
+        /// Typed ordinary prefill arithmetic policy (see PrefillProjectionArithmetic.h).
+        using PrefillProjectionArithmetic = ::llaminar2::PrefillProjectionArithmetic;
         struct Params
         {
             STAGE_PARAMS_COMMON_FIELDS;
@@ -186,8 +189,12 @@ namespace llaminar2
              * serial-decode numerical contract.
              */
             bool force_decode_equivalent_verifier_prefill = false;
+            /// Typed ordinary prefill arithmetic policy (default: shape-selected cuBLAS).
+            PrefillProjectionArithmetic prefill_projection_arithmetic = PrefillProjectionArithmetic::Ordinary;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets (never switches to verifier arithmetic).
+            std::optional<DeviceRowRange> prefill_live_rows;
             /// Independent floating request prefixes; requires explicit decode-equivalent arithmetic and excludes verifier_row_range.
             std::optional<DeviceRequestRowRanges> request_rows;
             /// Explicit decode-only causal work; plain projections keep their original arithmetic.
@@ -214,8 +221,11 @@ namespace llaminar2
         };
 
         explicit GEMMStage(Params params);
+        ~GEMMStage() override;
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
         size_t estimatedFlops() const override;
@@ -301,8 +311,10 @@ namespace llaminar2
             std::array<std::shared_ptr<const CapturedDeviceStorageLease>,5> operands; ///< Original mutable activation allocation borrows.
             std::array<std::shared_ptr<const WorkspaceBufferLease>,4> banks; ///< Original PMA-owned allocation leases.
             void* stream=nullptr; ///< Exact recording stream; preparatory reentry cannot replace it.
+            mutable std::uint64_t validated_store_epoch=0; ///< PreparedWeightStore epoch at last binding/engine validation.
         };
         std::optional<DeviceNativeQuantisedMatrixDesc> hc_down_input_source_; ///< Original input-consumer source sealed after ordinary cold preparation.
+        mutable std::uint64_t hc_down_input_source_epoch_=0; ///< PreparedWeightStore epoch at last hc_down_input_source_ validation.
         /** @brief Verify the original prepared source without conversion or allocation. */
         void requireHCDownInputSource() const;
         std::optional<HCNativePublicationBinding> hc_native_binding_; ///< Survives data reset; only stage destruction retires it.
@@ -382,12 +394,15 @@ namespace llaminar2
         void recordGDNOutputResidualSubmission(int columns);
         std::optional<PerfStatsCollector::CounterIdentity> gdn_output_residual_submission_identity_;
 
-        bool executeDecodeEquivalentVerifierPrefill(
+        bool executeGroupedDecodeEquivalentProjection(
             const TensorBase *A_base,
             TensorBase *C_base,
             ITensorGemm *gemm,
             int effective_n);
         void clearCachedGemmStream();
+
+        struct RetainedCPUSingleRowState;
+        std::unique_ptr<RetainedCPUSingleRowState> retained_cpu_state_;
 
     };
 

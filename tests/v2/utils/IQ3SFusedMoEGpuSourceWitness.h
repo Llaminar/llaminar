@@ -176,15 +176,9 @@ inline void runGpu(DeviceId device,std::span<const Role> roles=ordinaryRoles)
                         EXPECT_EQ(actual_middle[g*32+i],expected_middle[g].qs[i]);
                     }
                 }
-                if(device.is_cuda())
-                {
-                    const auto gate=terminal<float>(o,o.workspace->getBuffer(MoEWorkspaceBuffers::PREFILL_GATE),width);
-                    const auto up=terminal<float>(o,o.workspace->getBuffer(MoEWorkspaceBuffers::PREFILL_UP),width);
-                    EXPECT_EQ(std::memcmp(gate.data(),expected_gate.data(),width*sizeof(float)),0);
-                    EXPECT_EQ(std::memcmp(up.data(),expected_up.data(),width*sizeof(float)),0);
-                }
-                // ROCm has no fused raw FP32 gate/up publication. Its actual
-                // middle check above is the observable source-equation boundary.
+                // Neither CUDA nor ROCm fused decode publishes raw FP32 gate/up;
+                // both fuse SwiGLU in registers and publish Q8 SwiGLU directly,
+                // so the middle check above is the observable source-equation boundary.
                 const auto output=terminal<float>(o,o.output->gpu_data_ptr(),width);
                 const float expected=expectedDown(role,*o.weights.down,consumed.data());
                 for(float value:output) EXPECT_EQ(value,expected);

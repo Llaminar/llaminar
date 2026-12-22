@@ -24,6 +24,7 @@
 #include "tensors/TensorKernels.h"
 #include "../../utils/TestTensorFactory.h"
 #include "../../utils/CPUProjectionTestWorkspace.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

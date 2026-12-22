@@ -716,6 +716,8 @@ namespace llaminar2
                 return "IQ1_M";
             case RepackFormat::MXFP4:
                 return "MXFP4";
+            case RepackFormat::Q2_0:
+                return "Q2_0";
             case RepackFormat::RAW_FP:
                 return "RAW_FP";
             default:
@@ -1119,6 +1121,8 @@ namespace llaminar2
                     job.packed_group_rows,
                     static_cast<int>(allocated_payload_bytes_per_block),
                     job.columns.value_or(NativeQuantisedRepackColumns::whole(job.K)),
+                    // The slot's planned layout decides coded vs per-block metadata.
+                    slot->metadata_layout,
                     repack_stream_);
 
                 if (!repack_ok)
