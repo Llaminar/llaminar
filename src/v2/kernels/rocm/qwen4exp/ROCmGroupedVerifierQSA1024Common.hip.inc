@@ -2066,6 +2066,275 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
     }
 
     /**
+     * @brief L1I-compact, 0-spill MI50 canonical TP=4 Scalar-K$ QSA Pre megakernel for Qwen4-35B-A3B
+     *        (`row_capacity in [2..8]`, `H = 2048`, `R = 256`, `LocalQ = 4`, `LocalKV = 1`, `wq_n = 2048`,
+     *        `kv_stride = 256`, `kp = 16`, `BF16` indexer).
+     *
+     * Fits ALL of `Q` (32 CTAs), `K` (4 CTAs), `V` (4 CTAs), and `qsa_key` (16 CTAs x 8 cols -> 2 passes of 4 cols)
+     * into ONE SINGLE 56-CTA Phase-4 pass with ZERO Pass-2 `V` stall!
+     */
+    template <int HcCB, int QkvCB, int LocalQ = 4, int LocalKV = 1>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierQSAPreCompact8_2048Kernel(GroupedVerifierQSAPreInvocation inv)
+    {
+        static_assert(HcCB == 19, "Compact8_2048 QSA Pre requires Q8_0 HC prefix");
+        static_assert(QkvCB == 19 || QkvCB == 8, "Compact8_2048 QSA Pre supports Q8_0 (19) and Q6_K (8)");
+        static_assert((LocalQ == 4 && LocalKV == 1) || (LocalQ == 16 && LocalKV == 2),
+                      "Compact8_2048 QSA Pre supports TP=4 (4,1) and 1xMI50 (16,2)");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2048;
+        constexpr int R = 256;
+        constexpr int kGrid = 56;
+        constexpr int kWqN = LocalQ * 512;
+        constexpr int kKvN = LocalKV * 256;
+        constexpr int kQCtas = kWqN >> 6;  // 32 (TP=4) or 128 (1xMI50)
+        constexpr int kKvCtas = kKvN >> 6; //  4 (TP=4) or   8 (1xMI50)
+        using Inv = GroupedVerifierQSAPreInvocation;
+        __shared__ VerifierQSA1024PreShared<QkvCB> shared;
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        if (__builtin_expect(live > 0, 1))
+        {
+            std::size_t tail_off = 0;
+            unsigned barrier_phase = 0u;
+            constexpr int q_stride = LocalQ * 256;
+            constexpr int kv_stride = kKvN;
+            auto *lds_raw = reinterpret_cast<std::uint8_t *>(shared.prefix);
+            const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 8, H, R, tail_off);
+
+            // Phases 1-3: Native H=2048 R=256 Q8 HC Prefix (handles Absent/FP32/Q8_0 injection) + transposed mixed_q8_T!
+            executeVerifierHCPrefix1024Q8<false, false, true>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+            emitMixedQ8TransposedExact<8, false, 64>(inv.hc.mixed_out, hc_sc, live, barrier_phase);
+
+            // Phase 4: Scalar-K$ Q/K/V + BF16 qsa_key (+ optional qsa_query)
+            auto *s_fold = reinterpret_cast<float *>(lds_raw);                    // 32,768 B
+            auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 54272u); //  1,024 B
+            const auto *mixed_sc_T = reinterpret_cast<const float *>(hc_sc.mixed_meta);
+            float *ret_out = phaseKernargField<Inv, bool, offsetof(Inv, has_retain_candidates)>()
+                ? phaseKernargField<Inv, float *, offsetof(Inv, retained_raw_key_out)>()
+                : nullptr;
+
+            if constexpr (QkvCB == 8)
+            {
+                initQ6KHighBitLut256(s_qh_lut, tid);
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+
+            auto runQkvTile = [&](int tile) __attribute__((always_inline)) {
+                constexpr int kQEnd = kQCtas;
+                constexpr int kKEnd = kQEnd + kKvCtas;
+                const bool p1_is_q = (tile < kQEnd);
+                const bool p1_is_k = (!p1_is_q && tile < kKEnd);
+                const int p1_c0 = __builtin_amdgcn_readfirstlane(
+                    p1_is_q ? (tile << 6) : (p1_is_k ? ((tile - kQEnd) << 6) : ((tile - kKEnd) << 6)));
+                const std::uint32_t p1_n = p1_is_q ? static_cast<std::uint32_t>(kWqN) : static_cast<std::uint32_t>(kKvN);
+                const auto p1_up = fast_cb::hoistUniformPlanes(
+                    p1_is_q ? inv.wq.quantised : (p1_is_k ? inv.wk.quantised : inv.wv.quantised), p1_n);
+                auto storeP1 = [&](int row, int col, float val) __attribute__((always_inline)) {
+                    if (p1_is_q)
+                    {
+                        const int head = col >> 9;
+                        const int local = col & 511;
+                        const std::size_t dst_off =
+                            static_cast<std::size_t>(row) * static_cast<std::size_t>(q_stride) +
+                            static_cast<std::size_t>(head) * 256u +
+                            static_cast<std::size_t>(local & 255);
+                        if (local < 256)
+                            inv.Q_out[dst_off] = val;
+                        else
+                            inv.fa_gate_out[dst_off] = val;
+                    }
+                    else if (p1_is_k)
+                    {
+                        inv.K_out[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                  static_cast<std::size_t>(col)] = val;
+                    }
+                    else
+                    {
+                        inv.V_out[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                  static_cast<std::size_t>(col)] = val;
+                    }
+                };
+                scalarKProj64Exact<QkvCB, 8, 4>(
+                    p1_up, p1_n, p1_c0, 64, live,
+                    hc_sc.mixed_q8, mixed_sc_T, nullptr, s_qh_lut, s_fold, storeP1);
+            };
+
+            if constexpr (LocalQ == 4)
+            {
+                if (bid < 40)
+                {
+                    runQkvTile(bid);
+                }
+                else
+                {
+                    const int kb_id = bid - 40; // 0..15 -> 16 CTAs x 2 passes x 4 cols = 128 exact!
+#pragma unroll 1
+                    for (int kp = 0; kp < 2; ++kp)
+                    {
+                        floatingProj4Cols8RowsBF16Compact8<2048>(
+                            inv.qsa_key.floating_weights, 128, (kb_id + kp * 16) * 4, live,
+                            inv.hc.mixed_out, inv.raw_key_out, shared.prefix, ret_out, 4);
+                        if (kp == 0)
+                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                }
+            }
+            else
+            {
+                constexpr int kVEnd = kQCtas + (kKvCtas << 1); // 144 tiles
+#pragma unroll 1
+                for (int tile = bid; tile < kVEnd; tile += kGrid)
+                {
+                    runQkvTile(tile);
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                }
+                // 32 CTAs x 4 cols = 128 cols of BF16 qsa_key in ONE single pass!
+                if (bid < 32)
+                {
+                    floatingProj4Cols8RowsBF16Compact8<2048>(
+                        inv.qsa_key.floating_weights, 128, bid * 4, live,
+                        inv.hc.mixed_out, inv.raw_key_out, shared.prefix, ret_out, 4);
+                }
+            }
+
+            // Optional 1-pass `1.000x`-HBM2 BF16 `qsa_query` (`56 CTAs x 9..10 cols`, 64 KB LDS)
+            const bool run_query =
+                inv.has_query_proj &&
+                (!inv.query_ranking_only_guard ||
+                 (__builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) + live >
+                  qwen4exp::QwenSparseFirstRankingLogicalRow));
+            if (__builtin_expect(run_query, 0))
+            {
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                const int qc0 = __builtin_amdgcn_readfirstlane((bid * 512) / kGrid);
+                const int qc1 = __builtin_amdgcn_readfirstlane(((bid + 1) * 512) / kGrid);
+                bf16QueryOnePassM8Exact<2048>(
+                    inv.qsa_query.floating_weights, qc0, live,
+                    inv.hc.mixed_out, inv.query_out, shared.prefix, qc1 - qc0);
+            }
+
+            gridBarrier1024<false>(hc_sc.bar, kGrid, barrier_phase, true);
+
+            // Phase 5: Wave64 Q/K RMSNorm + RoPE + FP16/Q8_1 KV Append || Step-0 Replay + SnapshotPrior (CTA 0 waves 12..13)
+            {
+                constexpr int lqh = LocalQ;
+                constexpr int lkvh = LocalKV;
+                constexpr int kQShift = (LocalQ == 4) ? 2 : 4;
+                constexpr int kQMask = LocalQ - 1;
+                constexpr int kKvShift = (LocalKV == 1) ? 0 : 1;
+                constexpr int kKvMask = LocalKV - 1;
+                constexpr int kPhase5MaxWaves = (LocalQ == 4) ? 1 : 3;
+                const int total_q_heads = live * lqh;
+                const int total_kv_heads = live * lkvh;
+                const int total_heads = total_q_heads + total_kv_heads;
+                const int ring_head = __builtin_amdgcn_readfirstlane(
+                    *phaseKernargField<Inv, const std::int32_t *, offsetof(Inv, d_ring_head)>());
+                const int kv_cap = __builtin_amdgcn_readfirstlane(
+                    phaseKernargField<Inv, int, offsetof(Inv, kv_token_capacity)>());
+                if (ring_head < 0 || ring_head >= kv_cap)
+                    __builtin_trap();
+                const int task = wave * kGrid + bid;
+                if (wave < kPhase5MaxWaves && task < total_heads)
+                {
+                    const auto *pos_dev = phaseKernargField<Inv, const std::int32_t *, offsetof(Inv, position_ids_device)>();
+                    const int first_pos = phaseKernargField<Inv, int, offsetof(Inv, first_position)>();
+                    const float qk_eps = phaseKernargField<Inv, float, offsetof(Inv, qk_norm_eps)>();
+                    const int rdim = phaseKernargField<Inv, int, offsetof(Inv, rotary_dim)>();
+                    const float neg_log_theta = phaseKernargField<Inv, float, offsetof(Inv, rope_neg_log_theta)>();
+                    if (task < total_q_heads)
+                    {
+                        const int row = task >> kQShift;
+                        const int h = task & kQMask;
+                        const int pos = pos_dev ? pos_dev[row] : (first_pos + row);
+                        float *q_head = phaseKernargField<Inv, float *, offsetof(Inv, Q_out)>() +
+                                        static_cast<std::size_t>(row) * static_cast<std::size_t>(q_stride) +
+                                        static_cast<std::size_t>(h) * 256u;
+                        qsaNormAndRoPE256Wave64(
+                            q_head, phaseKernargField<Inv, const float *, offsetof(Inv, q_norm_gamma)>(),
+                            qk_eps, true, pos, rdim, neg_log_theta, false, nullptr, lane);
+                    }
+                    else
+                    {
+                        const int kv_task = task - total_q_heads;
+                        const int row = kv_task >> kKvShift;
+                        const int kh = kv_task & kKvMask;
+                        const int pos = pos_dev ? pos_dev[row] : (first_pos + row);
+                        const int slot = (ring_head + row) % kv_cap;
+                        const std::size_t kv_off =
+                            static_cast<std::size_t>(slot) *
+                                phaseKernargField<Inv, std::size_t, offsetof(Inv, kv_token_stride_bytes)>() +
+                            static_cast<std::size_t>(kh) *
+                                phaseKernargField<Inv, std::size_t, offsetof(Inv, kv_head_stride_bytes)>();
+                        float *k_head = phaseKernargField<Inv, float *, offsetof(Inv, K_out)>() +
+                                        static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                        static_cast<std::size_t>(kh) * 256u;
+                        const bool kv_is_q8_1 = phaseKernargField<Inv, bool, offsetof(Inv, kv_is_q8_1)>();
+                        auto *k_dst = static_cast<std::uint8_t *>(
+                                          phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) +
+                                      kv_off;
+                        auto *v_dst = static_cast<std::uint8_t *>(
+                                          phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
+                                      kv_off;
+                        qsaNormAndRoPE256Wave64(
+                            k_head, phaseKernargField<Inv, const float *, offsetof(Inv, k_norm_gamma)>(),
+                            qk_eps, !phaseKernargField<Inv, bool, offsetof(Inv, skip_k_rope)>(),
+                            pos, rdim, neg_log_theta, !kv_is_q8_1, k_dst, lane);
+                        const float *v_head = phaseKernargField<Inv, float *, offsetof(Inv, V_out)>() +
+                                              static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                              static_cast<std::size_t>(kh) * 256u;
+                        if (__builtin_expect(kv_is_q8_1, 0))
+                        {
+                            __threadfence_block();
+                            qsaAppendQ81Head256Wave64(
+                                k_head, k_dst,
+                                phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_k_hadamard_basis)>(),
+                                rdim, lane);
+                            qsaAppendQ81Head256Wave64(
+                                v_head, v_dst,
+                                phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_v_hadamard_basis)>(),
+                                0, lane);
+                        }
+                        else
+                        {
+                            const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                            auto *dst_v2 = reinterpret_cast<uint2 *>(v_dst) + lane;
+                            *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                        }
+                    }
+                }
+            }
+
+            if (bid == 0 && tid == 0 && phaseKernargField<Inv, bool, offsetof(Inv, has_retain_candidates)>())
+            {
+                const std::uint64_t bytes = static_cast<std::uint64_t>(live * 128) * sizeof(float);
+                auto *rcb = phaseKernargField<Inv, std::uint64_t *, offsetof(Inv, retained_copied_bytes)>();
+                if (rcb)
+                    *rcb = bytes;
+                const auto rwc_ctrl = phaseKernargField<
+                    Inv, decltype(qwen4exp::QwenSparseWorkCounterRow::control),
+                    offsetof(Inv, retain_work_counters) + offsetof(qwen4exp::QwenSparseWorkCounterRow, control)>();
+                const auto rwc_words = phaseKernargField<
+                    Inv, decltype(qwen4exp::QwenSparseWorkCounterRow::words),
+                    offsetof(Inv, retain_work_counters) + offsetof(qwen4exp::QwenSparseWorkCounterRow, words)>();
+                addWorkCounterChecked1024(
+                    rwc_ctrl, rwc_words, qwen4exp::QwenSparseWorkCounter::CandidatePayload, bytes);
+            }
+        }
+        if (__builtin_expect(bid == 0 && wave >= 12 && wave < 14, 0))
+            qsaEmitStep0Replay1024(live, tid - 12 * 64);
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
+    /**
      * @brief L1I-compact, 0-spill MI50 canonical TP=4 Scalar-K$ QSA Pre megakernel for `M <= 16` (`f15`/`dyn15`,
      *        `row_capacity == 16`, `H = 2560`, `R = 320`, `wq_n = 3072`, `kv_stride = 512`, `kp = 16`, `BF16` indexer).
      *
@@ -2456,6 +2725,88 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 up_wo, inv.wo.k_partitions, c0, cn, live, F,
                 lds_q8, lds_meta, decoder, lds_fold, st);
         }
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
+    /**
+     * @brief L1I-compact, 0-spill MI50 canonical TP=4 Scalar-K$ QSA Post megakernel for Qwen4-35B-A3B
+     *        (`row_capacity in [2..8]`, `H = 2048`, `F = 1024`, `kp = 16`, `Q8_0`/`Q6_K`, `0B` extra PMA BOM).
+     */
+    template <int WoCB, int F = 1024>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierQSAPostCompact8_2048Kernel(GroupedVerifierQSAPostInvocation inv)
+    {
+        static_assert(WoCB == 19 || WoCB == 8, "Compact8_2048 QSA Post supports Q8_0 (19) and Q6_K (8)");
+        static_assert(F == 1024 || F == 4096, "Compact8_2048 QSA Post supports F=1024 (TP=4) and F=4096 (1xMI50)");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2048;
+        constexpr int kFBlks = F >> 5;       // 32 or 128
+        constexpr int kFShift = (F == 1024) ? 5 : 7;
+        constexpr int kFMask = kFBlks - 1;
+        constexpr int kOutBpw = kFBlks >> 4; // 2 or 8
+        constexpr int kGrid = 56;
+        __shared__ alignas(64) std::uint8_t lds_raw[33792u]; // 32,768 B s_fold + 1,024 B s_qh_lut
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        if (live == 0)
+            return;
+
+        auto *raw = static_cast<std::uint8_t *>(inv.scratch);
+        auto *bar = reinterpret_cast<std::uint32_t *>(raw);
+        auto *attn_q8 = reinterpret_cast<std::int8_t *>(raw + align64(kBarrierBytes));
+        auto *attn_sc_T = reinterpret_cast<float *>(
+            raw + align64(kBarrierBytes) + align64(8u * static_cast<std::size_t>(F) * sizeof(std::int8_t)));
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        unsigned barrier_phase = 0u;
+
+        // Phase 1: Vectorized 8-lane DPP sigmoid(fa_gate) * attn + transposed SingleQ8 (`live = 1..8`)
+        const int total_blocks = live * kFBlks;
+        const int b0 = __builtin_amdgcn_readfirstlane((bid * total_blocks) / kGrid);
+        const int b1 = __builtin_amdgcn_readfirstlane(((bid + 1) * total_blocks) / kGrid);
+        const int b = b0 + (tid >> 3);
+        const int q = tid & 7;
+        auto *s_fold = reinterpret_cast<float *>(lds_raw);
+        auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 32768u);
+        if (b < b1)
+        {
+            const int row = b >> kFShift;
+            const int bk = b & kFMask;
+            const std::size_t el = static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(q << 2);
+            const uint4 fgu = fast_cb::loadG4<false>(fast_cb::uniformPtr(inv.fa_gate) + el);
+            const uint4 atu = fast_cb::loadG4<false>(fast_cb::uniformPtr(inv.attn_in_out) + el);
+            const float4 gated = make_float4(
+                (1.0f / (1.0f + expf(-__uint_as_float(fgu.x)))) * __uint_as_float(atu.x),
+                (1.0f / (1.0f + expf(-__uint_as_float(fgu.y)))) * __uint_as_float(atu.y),
+                (1.0f / (1.0f + expf(-__uint_as_float(fgu.z)))) * __uint_as_float(atu.z),
+                (1.0f / (1.0f + expf(-__uint_as_float(fgu.w)))) * __uint_as_float(atu.w));
+            *reinterpret_cast<float4 *>(inv.attn_in_out + el) = gated;
+            quantizeQuad8LaneTransposedExact<8, false>(gated, attn_q8, attn_sc_T, nullptr, bk, row, q);
+        }
+        else if constexpr (WoCB == 8)
+        {
+            if (wave >= 4 && wave < 8)
+                initQ6KHighBitLut256(s_qh_lut, tid - 256);
+        }
+        const int active_waves = __builtin_amdgcn_readfirstlane((b1 - b0 + 7) >> 3);
+        gridBarrier1024<true, true>(bar, kGrid, barrier_phase, wave < active_waves);
+
+        // Phase 2: Zero-LDS-Act Scalar-K$ Wo [2048, F] (`36..37` cols/CTA, `0` spills!)
+        const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
+        const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
+        const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
+        scalarKProj64Exact<WoCB, 8, kOutBpw>(
+            up_wo, static_cast<std::uint32_t>(H), c0, c1 - c0, live,
+            attn_q8, attn_sc_T, nullptr, s_qh_lut, s_fold,
+            [&](int row, int col, float val) __attribute__((always_inline)) {
+                inv.attn_proj_out[static_cast<std::size_t>(row) * static_cast<std::size_t>(H) +
+                                  static_cast<std::size_t>(col)] = val;
+            });
 #else
         (void)inv;
         __builtin_trap();

@@ -45,6 +45,17 @@ namespace detail
     const void *getGDNVerifierCompact1Q8Fast2048SingleKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact1Q8FastQ8AB2048SingleKernel() noexcept;
     const void *getGDNVerifierCompact1Q6KFast2048Kernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q6KFastQ8AB2048Kernel(int out) noexcept;
+    const void *getGDNVerifierCompact1Q6KFast2048SingleKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q6KFastQ8AB2048SingleKernel(int out) noexcept;
+    const void *getGDNVerifierCompact8Q8Fast2048Kernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q8FastQ8AB2048Kernel() noexcept;
+    const void *getGDNVerifierCompact8Q6KFast2048Kernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q6KFastQ8AB2048Kernel(int out) noexcept;
+    const void *getGDNVerifierCompact8Q8Fast2048SingleKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q8FastQ8AB2048SingleKernel() noexcept;
+    const void *getGDNVerifierCompact8Q6KFast2048SingleKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q6KFastQ8AB2048SingleKernel(int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
@@ -226,12 +237,33 @@ hipError_t prepareROCmGroupedVerifierGDN(
          bound.w_qkv.k_partitions == 16 && bound.w_z.k_partitions == 16 && bound.w_out.k_partitions == 16 &&
          bound.w_a.encoding == bound.w_b.encoding && !bound.inline_out_peer_push_enabled);
     const bool is_compact1_2048 = is_compact1_2048_tp4 || is_compact1_2048_single;
+    const bool is_compact8_2048_tp4 =
+        (bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
+         bound.hc.hidden == 2048 && bound.hc.low_rank == 256 &&
+         bound.n_k_heads == 4 && bound.n_v_heads == 8 &&
+         bound.w_qkv.k_partitions == 16 && bound.w_z.k_partitions == 16 && bound.w_out.k_partitions == 16 &&
+         bound.w_a.encoding == bound.w_b.encoding &&
+         bound.compact_transaction.storage != nullptr && bound.conv_snapshots != nullptr);
+    const bool is_compact8_2048_single =
+        (bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
+         bound.hc.hidden == 2048 && bound.hc.low_rank == 256 &&
+         bound.n_k_heads == 16 && bound.n_v_heads == 32 &&
+         bound.w_qkv.k_partitions == 16 && bound.w_z.k_partitions == 16 && bound.w_out.k_partitions == 16 &&
+         bound.w_a.encoding == bound.w_b.encoding && !bound.inline_out_peer_push_enabled &&
+         bound.compact_transaction.storage != nullptr && bound.conv_snapshots != nullptr);
+    const bool is_compact8_2048 = is_compact8_2048_tp4 || is_compact8_2048_single;
     const bool is_compact_2560 =
         (bound.hc.hidden == 2560 && bound.hc.low_rank == 320);
+    const bool inj_q8_ok =
+        is_compact8_2048 &&
+        bound.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+        bound.hc.injection.quantised.codebook_id == 19 &&
+        bound.hc.injection.n == 4 && bound.hc.injection.k == 8192 &&
+        bound.hc.injection.k_partitions == 16;
 
     if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 1 && bound.row_capacity <= 8 &&
-        (is_compact_2560 || is_compact1_2048) &&
+        (is_compact_2560 || is_compact1_2048 || is_compact8_2048) &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
         bound.hc.hc_up.quantised.codebook_id == 19 &&
         bound.hc.hc_down.k_partitions == 16 &&
@@ -239,7 +271,8 @@ hipError_t prepareROCmGroupedVerifierGDN(
         bound.tree_metadata == nullptr &&
         ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
          (bound.hc.injection.encoding == WeightEncoding::FP32 &&
-          bound.hc.injection.n == 4 && bound.hc.injection.k == bound.hc.hidden * 4)) &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == bound.hc.hidden * 4) ||
+         inj_q8_ok) &&
         compact8AbOk(bound.w_a, bound.hc.hidden) &&
         compact8AbOk(bound.w_b, bound.hc.hidden) &&
         bound.w_qkv.k_partitions >= 1 && bound.w_qkv.k_partitions <= 16 &&
@@ -249,7 +282,8 @@ hipError_t prepareROCmGroupedVerifierGDN(
         const int n_z = bound.n_v_heads * 128;
         const int n_qkv = bound.n_k_heads * 256 + n_z;
         const int n_tot = n_qkv + n_z;
-        if (is_compact1_2048_single || (n_z > 0 && n_z <= 2560 && n_qkv > 0 && n_tot <= 5120))
+        if (is_compact1_2048_single || is_compact8_2048_single ||
+            (n_z > 0 && n_z <= 2560 && n_qkv > 0 && n_tot <= 5120))
         {
             const int qkv_cb = bound.w_qkv.quantised.codebook_id;
             const int z_cb = bound.w_z.quantised.codebook_id;
@@ -265,6 +299,10 @@ hipError_t prepareROCmGroupedVerifierGDN(
                     fast_fn = detail::getGDNVerifierCompact1Q8Fast2048SingleKernel(ab_fp16);
                 else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
                     fast_fn = detail::getGDNVerifierCompact1Q8FastQ8AB2048SingleKernel();
+                else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q6KFast2048SingleKernel(out_cb, ab_fp16);
+                else if (ab_q8 && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q6KFastQ8AB2048SingleKernel(out_cb);
             }
             else if (is_compact1_2048_tp4)
             {
@@ -278,6 +316,38 @@ hipError_t prepareROCmGroupedVerifierGDN(
                     fast_fn = detail::getGDNVerifierCompact1Q8FastQ8AB2048Kernel();
                 else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
                     fast_fn = detail::getGDNVerifierCompact1Q6KFast2048Kernel(out_cb, ab_fp16);
+                else if (ab_q8 && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q6KFastQ8AB2048Kernel(out_cb);
+            }
+            else if (is_compact8_2048_tp4)
+            {
+                const bool ab_float =
+                    (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32);
+                const bool ab_fp16 = (bound.w_a.encoding == WeightEncoding::FP16);
+                const bool ab_q8 = (bound.w_a.encoding == WeightEncoding::NativeQuantised);
+                if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q8Fast2048Kernel(ab_fp16);
+                else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q8FastQ8AB2048Kernel();
+                else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q6KFast2048Kernel(out_cb, ab_fp16);
+                else if (ab_q8 && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q6KFastQ8AB2048Kernel(out_cb);
+            }
+            else if (is_compact8_2048_single)
+            {
+                const bool ab_float =
+                    (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32);
+                const bool ab_fp16 = (bound.w_a.encoding == WeightEncoding::FP16);
+                const bool ab_q8 = (bound.w_a.encoding == WeightEncoding::NativeQuantised);
+                if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q8Fast2048SingleKernel(ab_fp16);
+                else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q8FastQ8AB2048SingleKernel();
+                else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q6KFast2048SingleKernel(out_cb, ab_fp16);
+                else if (ab_q8 && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q6KFastQ8AB2048SingleKernel(out_cb);
             }
             else if (bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
                 bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
@@ -418,6 +488,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
              fn == detail::getGDNVerifierCompact1Q8FastQ8AB2048Kernel() ||
              fn == detail::getGDNVerifierCompact1Q6KFast2048Kernel(19, true) ||
              fn == detail::getGDNVerifierCompact1Q6KFast2048Kernel(19, false) ||
+             fn == detail::getGDNVerifierCompact1Q6KFastQ8AB2048Kernel(19) ||
              fn == detail::getGDNVerifierCompact1Q8FastKernel(true) ||
              fn == detail::getGDNVerifierCompact1Q8FastKernel(false) ||
              fn == detail::getGDNVerifierCompact1Q8FastQ8ABKernel() ||

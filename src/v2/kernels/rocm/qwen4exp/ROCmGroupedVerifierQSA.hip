@@ -25,6 +25,8 @@ namespace detail
     const void *getQSAPostVerifierKernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
+    const void *getQSAPreVerifierCompact8Kernel2048Fast(int qkv, int local_q) noexcept;
+    const void *getQSAPostVerifierCompact8Kernel2048Fast(int wo, int feature_dim) noexcept;
     const void *getQSAPreVerifierCompact16KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact16KernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact1KernelFast(int qkv) noexcept;
@@ -267,6 +269,34 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     }
     else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
+        bound.hc.hidden == 2048 && bound.hc.low_rank == 256 &&
+        ((bound.local_q_heads == 4 && bound.local_kv_heads == 1 && bound.wq.n == 2048) ||
+         (bound.local_q_heads == 16 && bound.local_kv_heads == 2 && bound.wq.n == 8192)) &&
+        bound.hc.hc_down.quantised.codebook_id == 19 &&
+        bound.hc.hc_up.quantised.codebook_id == 19 &&
+        bound.hc.hc_down.k_partitions == 16 &&
+        bound.hc.read_logits_out == nullptr &&
+        bound.has_qsa_indexer &&
+        !bound.has_mtp_input_mix &&
+        bound.qsa_key.encoding == WeightEncoding::BF16 &&
+        (!bound.has_query_proj || bound.qsa_query.encoding == WeightEncoding::BF16) &&
+        ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+         (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 8192) ||
+         (bound.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+          bound.hc.injection.quantised.codebook_id == 19 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 8192 &&
+          bound.hc.injection.k_partitions == 16)) &&
+        bound.wq.quantised.codebook_id == bound.wk.quantised.codebook_id &&
+        bound.wk.quantised.codebook_id == bound.wv.quantised.codebook_id &&
+        bound.wq.k_partitions == 16 && bound.wk.k_partitions == 16 && bound.wv.k_partitions == 16)
+    {
+        if (const void *compact_fn = detail::getQSAPreVerifierCompact8Kernel2048Fast(
+                bound.wq.quantised.codebook_id, bound.local_q_heads))
+            fn = compact_fn;
+    }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+        bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
         bound.hc.hc_up.quantised.codebook_id == 19 &&
@@ -494,6 +524,15 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     {
         if (const void *compact16_fn = detail::getQSAPostVerifierCompact16KernelFast(invocation.wo.quantised.codebook_id))
             fn = compact16_fn;
+    }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+        invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&
+        invocation.hidden == 2048 && (invocation.feature_dim == 1024 || invocation.feature_dim == 4096) &&
+        invocation.wo.k_partitions == 16)
+    {
+        if (const void *compact_fn = detail::getQSAPostVerifierCompact8Kernel2048Fast(
+                invocation.wo.quantised.codebook_id, invocation.feature_dim))
+            fn = compact_fn;
     }
     else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&

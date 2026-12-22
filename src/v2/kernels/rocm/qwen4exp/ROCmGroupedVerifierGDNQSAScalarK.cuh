@@ -148,7 +148,7 @@ namespace llaminar2::rocm::grouped_verifier
      * `executeVerifierHCPrefix1024Q8<false, ...>` (M=16) so Phase 1..3b preserve the proven `2L/col Pipe=4`
      * `HC_Down` + hidden `FP32` injection while Phase 4 reads transposed activations straight via Scalar-K$.
      */
-    template <int kM, bool WriteMixedSum>
+    template <int kM, bool WriteMixedSum, int kBlocksPerRow = 80>
     __device__ __forceinline__ void emitMixedQ8TransposedExact(
         const float *mixed_out,
         const VerifierHCScratch &sc,
@@ -156,21 +156,22 @@ namespace llaminar2::rocm::grouped_verifier
         unsigned &barrier_phase) noexcept
     {
         static_assert(kM == 8 || kM == 16);
+        static_assert(kBlocksPerRow == 80 || kBlocksPerRow == 64);
         constexpr int kGrid = 56;
         const int tid = static_cast<int>(threadIdx.x);
         const int bid = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x));
         const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-        const int tb = live * 80;
+        const int tb = live * kBlocksPerRow;
         const int b0 = __builtin_amdgcn_readfirstlane((bid * tb) / kGrid);
         const int b1 = __builtin_amdgcn_readfirstlane(((bid + 1) * tb) / kGrid);
         const int b = b0 + (tid >> 3);
         const int q = tid & 7;
         auto *sc_T = reinterpret_cast<float *>(sc.mixed_meta);
-        auto *sm_T = sc_T + static_cast<std::size_t>(80 * kM);
+        auto *sm_T = sc_T + static_cast<std::size_t>(kBlocksPerRow * kM);
         if (b < b1)
         {
-            const int row = b / 80;
-            const int bk = b - row * 80;
+            const int row = (kBlocksPerRow == 64) ? (b >> 6) : (b / kBlocksPerRow);
+            const int bk = (kBlocksPerRow == 64) ? (b & 63) : (b - row * kBlocksPerRow);
             const std::size_t el = static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(q << 2);
             const uint4 u = fast_cb::loadG4<false>(fast_cb::uniformPtr(mixed_out) + el);
             quantizeQuad8LaneTransposedExact<kM, WriteMixedSum>(
@@ -222,7 +223,9 @@ namespace llaminar2::rocm::grouped_verifier
     {
         static_assert(CB == 19 || CB == 8 || CB == 7, "scalarKProj64Exact supports Q8_0 (19), Q6_K (8), Q5_K (7)");
         static_assert(kM == 8 || kM == 16, "scalarKProj64Exact supports kM = 8 and kM = 16");
-        static_assert(kBlocksPerWave == 3 || kBlocksPerWave == 5, "scalarKProj64Exact supports 3 or 5 blocks/wave");
+        static_assert(kBlocksPerWave == 2 || kBlocksPerWave == 3 || kBlocksPerWave == 4 ||
+                      kBlocksPerWave == 5 || kBlocksPerWave == 8,
+                      "scalarKProj64Exact supports 2, 3, 4, 5, or 8 blocks/wave");
 
         using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
         using u32x2 = std::uint32_t __attribute__((ext_vector_type(2)));
@@ -628,6 +631,29 @@ namespace llaminar2::rocm::grouped_verifier
                             accPair(p0, ms1[0], ms1[1], sm1v[0], sm1v[1], wcur, s0, s1, acc[4], acc[5]);
                             accPair(p1, ms1[2], ms1[3], sm1v[2], sm1v[3], wcur, s0, s1, acc[6], acc[7]);
                         }
+                    }
+                }
+                else if constexpr (kBlocksPerWave == 8)
+                {
+                    // Compact rolled Scalar-K$ loop for K=4096 (8 blocks/wave): scalar RawW (no dynamic array -> 0B priv, 0B spills!).
+#pragma unroll 1
+                    for (int b = 0; b < 8; ++b)
+                    {
+                        const RawW rw = ldW(b);
+                        std::uint32_t wcur[8];
+                        float s0 = 0.0f, s1 = 0.0f;
+                        unpackW(b, rw, wcur, s0, s1);
+                        const ConstU32x16 *qp = q8_w + b * 4;
+                        const ConstF32x4 *sp = sc_w + b * 2;
+                        const ConstF32x4 *mp = (CB == 7) ? (sm_w + b * 2) : nullptr;
+                        const f32x4 ms0 = sp[0], ms1 = sp[1];
+                        const f32x4 sm0v = (CB == 7) ? mp[0] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+                        const f32x4 sm1v = (CB == 7) ? mp[1] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+                        u32x16 p0 = qp[0], p1 = qp[1];
+                        accPair(p0, ms0[0], ms0[1], sm0v[0], sm0v[1], wcur, s0, s1, acc[0], acc[1]); p0 = qp[2];
+                        accPair(p1, ms0[2], ms0[3], sm0v[2], sm0v[3], wcur, s0, s1, acc[2], acc[3]); p1 = qp[3];
+                        accPair(p0, ms1[0], ms1[1], sm1v[0], sm1v[1], wcur, s0, s1, acc[4], acc[5]);
+                        accPair(p1, ms1[2], ms1[3], sm1v[2], sm1v[3], wcur, s0, s1, acc[6], acc[7]);
                     }
                 }
                 else
@@ -1062,6 +1088,7 @@ namespace llaminar2::rocm::grouped_verifier
      *        using 5-barrier 2-`ks`-per-barrier coalesced 1-`float4`/thread double-buffered LDS `x`
      *        staging (`32 KB` total, `0` spills, halving K-loop workgroup barriers vs 10-bar).
      */
+    template <int H = 2560>
     __device__ __forceinline__ void bf16QueryOnePassM8Exact(
         const void *floating_weights,
         int col_base,
@@ -1071,6 +1098,10 @@ namespace llaminar2::rocm::grouped_verifier
         float *lds_64k,
         int num_cols) noexcept
     {
+        static_assert(H == 2560 || H == 2048, "bf16QueryOnePassM8Exact supports H=2560 or H=2048");
+        constexpr int kPairs = H / 512;
+        constexpr std::uint32_t kRowBytes = static_cast<std::uint32_t>(H) * 4u;
+        constexpr std::uint32_t kColBytes = static_cast<std::uint32_t>(H) * 2u;
         const int tid = static_cast<int>(threadIdx.x);
         const int team4 = __builtin_amdgcn_readfirstlane(tid >> 8);
         const int t256 = tid & 255;
@@ -1088,11 +1119,11 @@ namespace llaminar2::rocm::grouped_verifier
         const int x_k4 = tid & 63;
         const bool x_load_active = (x_row < live_rows);
         const std::uint32_t x_row_b =
-            static_cast<std::uint32_t>(x_row) * 10240u +
+            static_cast<std::uint32_t>(x_row) * kRowBytes +
             static_cast<std::uint32_t>(ks_sub) * 1024u +
             static_cast<std::uint32_t>(x_k4 << 4u);
-        const std::uint32_t c0_b = (static_cast<std::uint32_t>(col_base + team4 * 2) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
-        const std::uint32_t ce_b = (static_cast<std::uint32_t>(col_base + 8) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
+        const std::uint32_t c0_b = (static_cast<std::uint32_t>(col_base + team4 * 2) * static_cast<std::uint32_t>(H) + static_cast<std::uint32_t>(t256)) * 2u;
+        const std::uint32_t ce_b = (static_cast<std::uint32_t>(col_base + 8) * static_cast<std::uint32_t>(H) + static_cast<std::uint32_t>(t256)) * 2u;
         const int er0 = team4 * 2, er1 = er0 + 1;
 
         float a0[8] = {}, a1[8] = {};
@@ -1109,13 +1140,13 @@ namespace llaminar2::rocm::grouped_verifier
                         std::uint32_t &u01b, std::uint32_t &uefb) __attribute__((always_inline)) {
             const std::uint32_t kb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(pair)) * 1024u;
             const std::uint32_t w0a = fast_cb::loadBufSlc16(w_rsrc, c0_b + kb);
-            const std::uint32_t w1a = fast_cb::loadBufSlc16(w_rsrc, c0_b + 5120u + kb);
+            const std::uint32_t w1a = fast_cb::loadBufSlc16(w_rsrc, c0_b + kColBytes + kb);
             const std::uint32_t wea = has9 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + kb)) : 0u;
-            const std::uint32_t wfa = has10 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + 5120u + kb)) : 0u;
+            const std::uint32_t wfa = has10 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + kColBytes + kb)) : 0u;
             const std::uint32_t w0b = fast_cb::loadBufSlc16(w_rsrc, c0_b + kb + 512u);
-            const std::uint32_t w1b = fast_cb::loadBufSlc16(w_rsrc, c0_b + 5120u + kb + 512u);
+            const std::uint32_t w1b = fast_cb::loadBufSlc16(w_rsrc, c0_b + kColBytes + kb + 512u);
             const std::uint32_t web = has9 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + kb + 512u)) : 0u;
-            const std::uint32_t wfb = has10 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + 5120u + kb + 512u)) : 0u;
+            const std::uint32_t wfb = has10 ? static_cast<std::uint32_t>(fast_cb::loadBufL1D16(w_rsrc, ce_b + kColBytes + kb + 512u)) : 0u;
             u01a = w0a | (w1a << 16u);
             uefa = wea | (wfa << 16u);
             u01b = w0b | (w1b << 16u);
@@ -1132,13 +1163,13 @@ namespace llaminar2::rocm::grouped_verifier
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
 #pragma unroll 1
-        for (int pair = 0; pair < 5; ++pair)
+        for (int pair = 0; pair < kPairs; ++pair)
         {
             float *sx_r = (pair & 1) ? s_x1 : s_x0;
             float *sx_w = (pair & 1) ? s_x0 : s_x1;
             uint4 xv_n{};
             std::uint32_t n01a = 0u, nefa = 0u, n01b = 0u, nefb = 0u;
-            if (pair + 1 < 5)
+            if (pair + 1 < kPairs)
             {
                 xv_n = ldX4(pair + 1);
                 ldW2(pair + 1, n01a, nefa, n01b, nefb);
@@ -1170,7 +1201,7 @@ namespace llaminar2::rocm::grouped_verifier
             };
             step(sx_r, u01a, uefa);
             step(sx_r + 8 * 256, u01b, uefb);
-            if (pair + 1 < 5)
+            if (pair + 1 < kPairs)
             {
                 if (x_load_active)
                     reinterpret_cast<uint4 *>(sx_w)[tid] = xv_n;
@@ -2169,18 +2200,13 @@ namespace llaminar2::rocm::grouped_verifier
                 };
                 if constexpr (kBlocksPerWave == 8)
                 {
-                    RawW wA = ldW(0);
-#pragma unroll 1
-                    for (int bi = 0; bi < 6; bi += 2)
-                    {
-                        const RawW wB = ldW(bi + 1);
-                        csW(bi, wA);
-                        wA = ldW(bi + 2);
-                        csW(bi + 1, wB);
-                    }
-                    const RawW wB = ldW(7);
-                    csW(6, wA);
-                    csW(7, wB);
+                    RawW wA = ldW(0), wB = ldW(1), wC = ldW(2);
+                    csW(0, wA); wA = ldW(3);
+                    csW(1, wB); wB = ldW(4);
+                    csW(2, wC); wC = ldW(5);
+                    csW(3, wA); wA = ldW(6);
+                    csW(4, wB); wB = ldW(7);
+                    csW(5, wC); csW(6, wA); csW(7, wB);
                 }
                 else if constexpr (kBlocksPerWave == 5)
                 {

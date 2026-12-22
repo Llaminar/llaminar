@@ -184,4 +184,34 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             : reinterpret_cast<const void *>(
                   groupedVerifierGDNCompact1FastKernel<19, false, 19, 19, GDNFastABMode::FP32, 2048, 256, 32, 16>);
     }
+
+    const void *getGDNVerifierCompact8Q8Fast2048Kernel(bool ab_is_fp16) noexcept
+    {
+        return ab_is_fp16
+            ? reinterpret_cast<const void *>(
+                  groupedVerifierGDNCompact8Fast2048Kernel<19, true, 19, 19, GDNFastABMode::FP16>)
+            : reinterpret_cast<const void *>(
+                  groupedVerifierGDNCompact8Fast2048Kernel<19, false, 19, 19, GDNFastABMode::FP32>);
+    }
+
+    const void *getGDNVerifierCompact8Q8FastQ8AB2048Kernel() noexcept
+    {
+        return reinterpret_cast<const void *>(
+            groupedVerifierGDNCompact8Fast2048Kernel<19, false, 19, 19, GDNFastABMode::Q8_0>);
+    }
+
+    const void *getGDNVerifierCompact8Q8Fast2048SingleKernel(bool ab_is_fp16) noexcept
+    {
+        return ab_is_fp16
+            ? reinterpret_cast<const void *>(
+                  groupedVerifierGDNCompact8Fast2048Kernel<19, true, 19, 19, GDNFastABMode::FP16, 32, 16>)
+            : reinterpret_cast<const void *>(
+                  groupedVerifierGDNCompact8Fast2048Kernel<19, false, 19, 19, GDNFastABMode::FP32, 32, 16>);
+    }
+
+    const void *getGDNVerifierCompact8Q8FastQ8AB2048SingleKernel() noexcept
+    {
+        return reinterpret_cast<const void *>(
+            groupedVerifierGDNCompact8Fast2048Kernel<19, false, 19, 19, GDNFastABMode::Q8_0, 32, 16>);
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail

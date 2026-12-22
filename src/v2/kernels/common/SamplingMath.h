@@ -1472,7 +1472,8 @@ namespace llaminar2::sampling_math
                 depth_policy.learned.verify_mode,
                 depth_policy.learned.scope.verifier_width_policy,
                 depth_policy.learned.scope.tp_width,
-                depth_policy.learned.scope.pp_stages);
+                depth_policy.learned.scope.pp_stages,
+                depth_policy.learned.scope.hidden_dim);
             const float raw_lambda = mtp2::lookupGeneratedMTP2InitialLambda(mtp2_idx);
             const float base_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
             const float t0_us = mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_idx, 0u);
@@ -1502,7 +1503,8 @@ namespace llaminar2::sampling_math
             static_cast<MTPVerifierPhysicalWidthPolicy>(
                 control[kDeviceGenerationControlLearnedScopeWidthPolicy]),
             control[kDeviceGenerationControlLearnedScopeTPWidth],
-            control[kDeviceGenerationControlLearnedScopePPStages]);
+            control[kDeviceGenerationControlLearnedScopePPStages],
+            control[kDeviceGenerationControlLearnedScopeHiddenDim]);
     }
 
     /**

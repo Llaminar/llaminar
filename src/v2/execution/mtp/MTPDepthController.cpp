@@ -233,7 +233,8 @@ namespace llaminar2
             uint8_t{0});
         mtp2_entry_idx_ = mtp2::selectGeneratedMTPDynamicPolicy2Index(
             config_.backend, config_.model_class, verify_mode_,
-            config_.scope.verifier_width_policy, config_.scope.tp_width, config_.scope.pp_stages);
+            config_.scope.verifier_width_policy, config_.scope.tp_width, config_.scope.pp_stages,
+            config_.scope.hidden_dim);
         mtp2_policy_ = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
             config_.backend, config_.model_class, verify_mode_, config_.scope);
         mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());

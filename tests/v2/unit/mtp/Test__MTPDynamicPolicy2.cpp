@@ -731,4 +731,56 @@ namespace llaminar2::test
             EXPECT_GT(host_ctrl.renewalRateTokPerUs(), floor_lam);
         }
     }
+
+    TEST(MTPDynamicPolicy2, Qwen435BROCmHidden2048ProfilesAndQFNPreservation)
+    {
+        // QFN (hidden_dim == 0 or 2560) must keep legacy ROCm indices (0, 1, 6, 7) untouched.
+        EXPECT_EQ(selectGeneratedMTPDynamicPolicy2Index(
+                      MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE,
+                      MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 0), 0);
+        EXPECT_EQ(selectGeneratedMTPDynamicPolicy2Index(
+                      MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE,
+                      MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 2560), 0);
+
+        // Qwen4-35B-A3B (hidden_dim == 2048) selects dedicated strictly monotonic MI50 profiles (10..13).
+        for (const int tp : {4, 1})
+        {
+            for (const auto mode : {MTPVerifyMode::Greedy, MTPVerifyMode::SpeculativeSampling})
+            {
+                MTPDepthPolicyScope scope{};
+                scope.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::ExactLogicalRows;
+                scope.tp_width = tp;
+                scope.pp_stages = 1;
+                scope.hidden_dim = 2048;
+
+                const int idx = selectGeneratedMTPDynamicPolicy2Index(
+                    MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE, mode,
+                    scope.verifier_width_policy, scope.tp_width, scope.pp_stages, scope.hidden_dim);
+                const int expected_idx = (tp == 4)
+                    ? (mode == MTPVerifyMode::Greedy ? 10 : 11)
+                    : (mode == MTPVerifyMode::Greedy ? 12 : 13);
+                EXPECT_EQ(idx, expected_idx);
+
+                const auto entry = resolveGeneratedMTPDynamicPolicy2Entry(
+                    MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE, mode, scope);
+                ASSERT_TRUE(entry.valid);
+                ASSERT_TRUE(entry.ledger.has_exact_rows);
+                const int expected_init = (tp == 4) ? 4 : 3;
+                EXPECT_EQ(entry.initial_depth, expected_init);
+                EXPECT_EQ(lookupGeneratedMTP2InitialDepth(idx), expected_init);
+
+                // Strictly monotonic T(d) across d = 0..15 and exact Track 104 c8/c7 > 9/8 dominance.
+                for (uint32_t d = 1u; d <= 15u; ++d)
+                {
+                    const float prev = entry.ledger.transactionTimeUs(d - 1u);
+                    const float curr = entry.ledger.transactionTimeUs(d);
+                    EXPECT_GT(curr, prev) << "tp=" << tp << " d=" << d;
+                    EXPECT_FLOAT_EQ(lookupGeneratedMTP2TransactionCostUs(idx, d), curr);
+                }
+                const double c7 = static_cast<double>(entry.ledger.transactionTimeUs(7u));
+                const double c8 = static_cast<double>(entry.ledger.transactionTimeUs(8u));
+                EXPECT_GT(c8 / c7, 9.0 / 8.0);
+            }
+        }
+    }
 } // namespace llaminar2::test

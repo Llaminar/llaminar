@@ -1347,7 +1347,7 @@ bool lowerRetainedROCmGroupedVerifierGDN(
             const int ocb = op_out.quantised.codebook_id;
             const bool cb_ok = (pp.k == 2048)
                 ? ((ab_float && ((qcb == 19 && zcb == 19 && ocb == 19) || (qcb == 8 && zcb == 8 && ocb == 19))) ||
-                   (ab_q8 && qcb == 19 && zcb == 19 && ocb == 19))
+                   (ab_q8 && ((qcb == 19 && zcb == 19 && ocb == 19) || (qcb == 8 && zcb == 8 && ocb == 19))))
                 : ((ab_float && ((qcb == 19 && zcb == 19 && (ocb == 19 || ocb == 8)) ||
                                  (qcb == 8 && zcb == 8 && (ocb == 19 || ocb == 8)) ||
                                  (qcb == 19 && zcb == 8 && ocb == 19) ||
