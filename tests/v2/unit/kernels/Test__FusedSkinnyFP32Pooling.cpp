@@ -85,7 +85,7 @@ namespace
 
 /**
  * @test Pooled fused outputs equal each member's own public multiply bytes.
- * @details M=1 admits any N (decode); M>1 admits N<=64. Each case runs the
+ * @details M=1 admits any N (decode); M>1 admits N<=64 at every row count. Each case runs the
  *          pooled multiply_fused_tensor and the member's own multiply_tensor
  *          at the same worker count and compares bytes exactly.
  */
@@ -104,6 +104,7 @@ TEST(FusedSkinnyFP32Pooling, PooledOutputsMatchPerMemberBytes)
         {11, {48, 48, 2, 64}},
         {12, {48, 48}},
         {64, {16, 9}},
+        {71, {32, 32}}, // Wide prefill: full, four-row and three-row tiles.
     };
     constexpr int K = 129; // Not a multiple of any vector width.
     uint32_t seed = 100;
@@ -159,7 +160,7 @@ TEST(FusedSkinnyFP32Pooling, FusedCallForksOneTeam)
     const int saved_threads = omp_get_max_threads();
     omp_set_num_threads(std::max(2, omp_get_num_procs()));
     constexpr int K = 256;
-    for (const int m : {1, 4, 12})
+    for (const int m : {1, 4, 12, 200})
     {
         for (const size_t count : {2u, 3u, 4u})
         {

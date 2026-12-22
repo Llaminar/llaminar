@@ -406,6 +406,61 @@ namespace llaminar2
             }
         }
 
+        /** @brief Row height of the wide tile; the same row order as the four-row tile. */
+        inline constexpr int kSkinnyFP32WideRowTile = 8;
+
+        /**
+         * @brief Eight independent rows against one weight row, each in serial decode order.
+         *
+         * One row's ordered FMA chain is latency-bound. Eight chains keep the
+         * FMA pipes busy without vectorizing or splitting any row's K sum, so
+         * every accumulator equals skinnyFP32TileDot() for the same row.
+         */
+        inline void skinnyFP32WideTileDot(const float *a, const float *b_row, int K,
+                                          float (&accumulators)[kSkinnyFP32WideRowTile])
+        {
+            const float *a0 = a, *a1 = a0 + K, *a2 = a1 + K, *a3 = a2 + K;
+            const float *a4 = a3 + K, *a5 = a4 + K, *a6 = a5 + K, *a7 = a6 + K;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int kk = 0; kk < K; ++kk)
+            {
+                const float b = b_row[kk];
+                s0 = std::fma(a0[kk], b, s0);
+                s1 = std::fma(a1[kk], b, s1);
+                s2 = std::fma(a2[kk], b, s2);
+                s3 = std::fma(a3[kk], b, s3);
+                s4 = std::fma(a4[kk], b, s4);
+                s5 = std::fma(a5[kk], b, s5);
+                s6 = std::fma(a6[kk], b, s6);
+                s7 = std::fma(a7[kk], b, s7);
+            }
+            const float sums[kSkinnyFP32WideRowTile] = {s0, s1, s2, s3, s4, s5, s6, s7};
+            std::copy(std::begin(sums), std::end(sums), accumulators);
+        }
+
+        /** @brief One to eight rows against one weight row, each in serial decode order. */
+        inline void skinnyFP32TileRows(const float *a, const float *b_row, int rows, int K,
+                                       float (&accumulators)[kSkinnyFP32WideRowTile])
+        {
+            if (rows == kSkinnyFP32WideRowTile)
+                return skinnyFP32WideTileDot(a, b_row, K, accumulators);
+            for (int first = 0; first < rows; first += kSkinnyFP32RowTile)
+            {
+                float part[kSkinnyFP32RowTile] = {};
+                const int count = std::min(kSkinnyFP32RowTile, rows - first);
+                skinnyFP32TileDot(a + static_cast<size_t>(first) * K, b_row, count, K, part);
+                std::copy_n(part, count, accumulators + first);
+            }
+        }
+
+        /** @brief Tile height that still gives every worker a task. Only economy depends on it. */
+        inline int skinnyFP32TileHeight(int M, int columns, int workers, bool selected_rows) noexcept
+        {
+            const int64_t wide_tasks = static_cast<int64_t>(M / kSkinnyFP32WideRowTile) * columns;
+            return !selected_rows && wide_tasks > 0 && wide_tasks >= workers ? kSkinnyFP32WideRowTile
+                                                                             : kSkinnyFP32RowTile;
+        }
+
         /**
          * @brief Multiply small FP32 matrices in serial-decode arithmetic order.
          *
@@ -575,13 +630,13 @@ namespace llaminar2
              * every row keeps the scalar kk order of one-row decode (see
              * skinnyFP32TileDot). The ordinary row/column loop below is
              * correct, but it reloads the same B row once per verifier row.
-             * This grouped-column path tiles runtime M in fixed four-row
-             * groups and reuses that B row; the fixed tile bounds register
-             * pressure for deep speculation.
+             * This grouped-column path tiles runtime M in fixed four- or
+             * eight-row groups and reuses that B row; the fixed tiles bound
+             * register pressure.
              */
-            constexpr int kVerifierRowTile = kSkinnyFP32RowTile;
-            const int row_tiles = selection ? selection->hostTiles(kVerifierRowTile) : (M + kVerifierRowTile - 1) / kVerifierRowTile;
             const int workers = omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads();
+            const int tile_height = skinnyFP32TileHeight(M, N, workers, selection != nullptr);
+            const int row_tiles = selection ? selection->hostTiles(tile_height) : (M + tile_height - 1) / tile_height;
             const int64_t scalar_tasks = static_cast<int64_t>(M) * N;
             const int64_t grouped_tasks = static_cast<int64_t>(row_tiles) * N;
             // Reuse is economical only if it does not discard useful worker
@@ -597,15 +652,15 @@ namespace llaminar2
                     {
                         for (int col = 0; col < N; ++col)
                         {
-                            const auto span=selection ? selection->hostTileSpan(row_tile,kVerifierRowTile) :
-                                ProjectionRowSpan{row_tile*kVerifierRowTile,std::min(M,(row_tile+1)*kVerifierRowTile)};
+                            const auto span=selection ? selection->hostTileSpan(row_tile,tile_height) :
+                                ProjectionRowSpan{row_tile*tile_height,std::min(M,(row_tile+1)*tile_height)};
                             const int first_row=span.first;
                             const int tile_rows=span.size();
                             if(tile_rows==0)continue;
-                            float accumulators[kSkinnyFP32RowTile] = {};
-                            skinnyFP32TileDot(A + static_cast<size_t>(first_row) * K,
-                                              B + static_cast<size_t>(col) * K,
-                                              tile_rows, K, accumulators);
+                            float accumulators[kSkinnyFP32WideRowTile] = {};
+                            skinnyFP32TileRows(A + static_cast<size_t>(first_row) * K,
+                                               B + static_cast<size_t>(col) * K,
+                                               tile_rows, K, accumulators);
 
                             for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
                             {
@@ -743,8 +798,10 @@ namespace llaminar2
                     throw std::invalid_argument("Floating projection selection exceeds matrix rows");
                 selection->validateHostPublications();
             }
-            const int row_tiles = selection ? selection->hostTiles(kSkinnyFP32RowTile)
-                                            : (M + kSkinnyFP32RowTile - 1) / kSkinnyFP32RowTile;
+            const int tile_height = skinnyFP32TileHeight(M, total_columns,
+                omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads(), selection.has_value());
+            const int row_tiles = selection ? selection->hostTiles(tile_height)
+                                            : (M + tile_height - 1) / tile_height;
             if (row_tiles == 0 || total_columns == 0)
                 return true;
 
@@ -756,9 +813,9 @@ namespace llaminar2
                     for (int column = 0; column < total_columns; ++column)
                     {
                         const auto span = selection
-                            ? selection->hostTileSpan(row_tile, kSkinnyFP32RowTile)
-                            : ProjectionRowSpan{row_tile * kSkinnyFP32RowTile,
-                                                std::min(M, (row_tile + 1) * kSkinnyFP32RowTile)};
+                            ? selection->hostTileSpan(row_tile, tile_height)
+                            : ProjectionRowSpan{row_tile * tile_height,
+                                                std::min(M, (row_tile + 1) * tile_height)};
                         const int first_row = span.first;
                         const int tile_rows = span.size();
                         if (tile_rows == 0)
@@ -768,10 +825,10 @@ namespace llaminar2
                             ++member;
                         const auto &owner = members[member];
                         const int col = column - offsets[static_cast<size_t>(member)];
-                        float accumulators[kSkinnyFP32RowTile] = {};
-                        skinnyFP32TileDot(A + static_cast<size_t>(first_row) * K,
-                                          owner.B + static_cast<size_t>(col) * K,
-                                          tile_rows, K, accumulators);
+                        float accumulators[kSkinnyFP32WideRowTile] = {};
+                        skinnyFP32TileRows(A + static_cast<size_t>(first_row) * K,
+                                           owner.B + static_cast<size_t>(col) * K,
+                                           tile_rows, K, accumulators);
                         for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
                         {
                             const size_t output_index =
@@ -2801,11 +2858,17 @@ namespace llaminar2
          * @param M Runtime row count.
          * @param N Output columns.
          * @param transpose_B Whether each output column has a contiguous weight row.
-         * @return True for transposed one-row decode and for small M-by-N shapes.
+         * @return True for transposed one-row decode, narrow transposed outputs and small shapes.
+         *
+         * A narrow projection keeps one arithmetic order at every row count.
+         * Prefill may split a prompt anywhere (session chunks, a restored
+         * prefix), so a row-count switch to another reduction order would make
+         * the output depend on that split. GDN alpha/beta (N=16..48) is the
+         * main user.
          */
         inline bool fp32MatmulUsesSkinnyPrimitive(int M, int N, bool transpose_B) noexcept
         {
-            return (transpose_B && M == 1) || (M <= 64 && N <= 64);
+            return transpose_B ? (M == 1 || N <= 64) : (M <= 64 && N <= 64);
         }
 
         /**
@@ -2852,7 +2915,7 @@ namespace llaminar2
              * publication, so transposed-weight decode uses the local skinny
              * primitive. Dedicated grouped-verifier entrypoints below invoke
              * the same row-tiled primitive explicitly for every runtime M.
-             * Ordinary M>1 GEMM remains on oneDNN; inferring verifier semantics
+             * Ordinary M>1 GEMM with wide outputs remains on oneDNN; inferring verifier semantics
              * from a historical `M<=4` size range would conflate execution mode
              * with shape and break as soon as speculative depth grows.
              */

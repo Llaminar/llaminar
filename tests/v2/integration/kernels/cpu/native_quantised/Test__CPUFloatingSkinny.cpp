@@ -38,6 +38,39 @@ namespace
     /** One supported floating weight storage type; activations remain FP32. */
     class CPUFloatingSkinny : public ::testing::TestWithParam<TensorType> {};
 
+    /** Prefill can split a prompt after any row (session chunks, a restored
+     * prefix). The public dispatch of a narrow projection must therefore give
+     * one-row decode bytes at every row count, across the former M=64 switch. */
+    TEST(CPUSkinnyMatmulDispatch, NarrowProjectionBytesDoNotDependOnTheRowSplit)
+    {
+        std::mt19937 random(0x64);
+        std::uniform_real_distribution<float> distribution(-2.0f, 2.0f);
+        constexpr int kRows = 137;
+        for (const int columns : {16, 32, 48, 64})
+        for (const int width : {31, 2560})
+        for (const bool with_bias : {false, true})
+        {
+            std::vector<float> input(kRows * width), weights(columns * width), bias(columns);
+            for (auto *values : {&input, &weights, &bias})
+                for (float &value : *values) value = distribution(random);
+            const float *bias_data = with_bias ? bias.data() : nullptr;
+            std::vector<float> expected(kRows * columns), actual(kRows * columns);
+            for (int row = 0; row < kRows; ++row)
+                ASSERT_TRUE(gemm::run_onednn_fp32_matmul(input.data() + row * width, weights.data(),
+                    expected.data() + row * columns, 1, columns, width, true, 1.0f, 0.0f, bias_data));
+            for (const int threads : {1, 3, 8})
+            for (const int rows : {2, 7, 8, 9, 63, 64, 65, 80, 128, kRows})
+            {
+                ThreadBudget budget(threads);
+                std::fill(actual.begin(), actual.end(), -7.0f);
+                ASSERT_TRUE(gemm::run_onednn_fp32_matmul(input.data(), weights.data(), actual.data(),
+                    rows, columns, width, true, 1.0f, 0.0f, bias_data));
+                EXPECT_EQ(std::memcmp(actual.data(), expected.data(), sizeof(float) * rows * columns), 0)
+                    << "N=" << columns << " K=" << width << " M=" << rows << " threads=" << threads;
+            }
+        }
+    }
+
     /** A scalar rounding oracle detects epilogue defects shared by both row paths. */
     TEST(CPUSkinnyMatmulEpilogue, PreservesSerialRoundingAndDisabledReads)
     {
