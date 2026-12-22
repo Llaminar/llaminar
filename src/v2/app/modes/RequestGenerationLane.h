@@ -36,6 +36,10 @@ namespace llaminar2
         /** @brief Install the tokens that terminate the request. */
         virtual void setStopTokens(const std::vector<int32_t> &tokens) = 0;
 
+        /** @brief Bound a resident row before prefill. Scalar lanes instead
+         * receive the remaining budget with each synchronous decode call. */
+        virtual void setOutputBudget(int) {}
+
         /** @brief Admit the prompt; false with lastError() on failure. */
         virtual bool prefill(const std::vector<int32_t> &tokens) = 0;
 

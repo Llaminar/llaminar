@@ -60,6 +60,16 @@ namespace llaminar2
 {
     namespace
     {
+        /** @brief Admission and both transport loops must agree on the last
+         * output token. Terminal prompt logits can yield one token even
+         * when no more context remains for feeding a generated token. */
+        int outputBudget(int requested, int context, int prompt)
+        {
+            const int remaining = context > 0 ? std::max(1, context - prompt) : 0;
+            if (requested <= 0) return std::max(1, remaining);
+            return remaining > 0 ? std::min(requested, remaining) : requested;
+        }
+
         /**
          * @brief Retain only an incomplete UTF-8 suffix between tokenizer pieces.
          *
@@ -1567,6 +1577,7 @@ namespace llaminar2
 
         const auto prefill_start = SteadyClock::now();
         observation.prefillStarted(prefill_start);
+        lane.setOutputBudget(outputBudget(request.max_tokens, max_context, prompt_tokens));
         if (!lane.prefill(input_ids))
         {
             error_out.http_status = 500;
@@ -1618,19 +1629,7 @@ namespace llaminar2
 
         int max_context = runner_.config().max_seq_len;
 
-        // Resolve effective max_tokens bounded by remaining context capacity
-        // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
-        // the context window so the prefill terminal logits can still emit one
-        // token) so explicit max_tokens == context_length terminates cleanly
-        // with finish_reason="length".
-        const int remaining_context =
-            (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
-        int effective_max_tokens =
-            (request.max_tokens > 0)
-                ? (remaining_context > 0
-                       ? std::min(request.max_tokens, remaining_context)
-                       : request.max_tokens)
-                : std::max(1, remaining_context);
+        const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
         // Decode loop
         std::string content;
@@ -2023,20 +2022,8 @@ namespace llaminar2
             return response;
         }
 
-        // Resolve effective max_tokens bounded by remaining context capacity
-        // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
-        // the context window so the prefill terminal logits can still emit one
-        // token) so explicit max_tokens == context_length terminates cleanly
-        // with finish_reason="length".
-        int max_context = runner_.config().max_seq_len;
-        const int remaining_context =
-            (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
-        int effective_max_tokens =
-            (request.max_tokens > 0)
-                ? (remaining_context > 0
-                       ? std::min(request.max_tokens, remaining_context)
-                       : request.max_tokens)
-                : std::max(1, remaining_context);
+        const int max_context = runner_.config().max_seq_len;
+        const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
         // Generate consistent metadata for all chunks
         std::string request_id = generateRequestId();

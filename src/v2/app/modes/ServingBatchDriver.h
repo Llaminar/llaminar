@@ -319,7 +319,12 @@ namespace llaminar2
 
         void cancel(std::uint64_t id)
         {
-            (void)post([this, id] { runner_.cancelServingRequest(id); });
+            // Transport teardown can arrive after the final event. Only
+            // the driver thread knows whether the runner still owns a row.
+            (void)post([this, id] {
+                if (mailboxes_.contains(id))
+                    runner_.cancelServingRequest(id);
+            });
         }
 
         std::uint64_t nextRequestId() { return next_id_.fetch_add(1) + 1; }
@@ -588,6 +593,7 @@ namespace llaminar2
         }
         void setSamplingParams(const SamplingParams &params) override { sampling_ = params; }
         void setStopTokens(const std::vector<int32_t> &tokens) override { stop_tokens_ = tokens; }
+        void setOutputBudget(int tokens) override { output_budget_ = tokens; }
 
         bool prefill(const std::vector<int32_t> &tokens) override
         {
@@ -601,7 +607,12 @@ namespace llaminar2
             request.prompt = tokens;
             request.sampling = sampling_;
             request.stop_tokens = stop_tokens_;
-            request.max_new_tokens = std::max(1, context_tokens_ - static_cast<int>(tokens.size()));
+            // A grant is only pacing. The session needs the actual HTTP
+            // limit to finish and retain the prompt instead of waiting for
+            // a grant that never comes and being cancelled on lane teardown.
+            const int remaining = std::max(1, context_tokens_ - static_cast<int>(tokens.size()));
+            request.max_new_tokens = output_budget_ > 0 ? std::min(output_budget_, remaining) : remaining;
+            context_bounded_ = request.max_new_tokens == remaining;
             request.paced = true;
             request.prompt_cache_retention = retention_;
             request.prompt_cache_key = cache_key_;
@@ -744,16 +755,18 @@ namespace llaminar2
             outstanding_ = mailbox_->finish != ServingFinishReason::None
                                ? 0
                                : std::max(0, outstanding_ - static_cast<int>(result.tokens.size()));
-            if (mailbox_->finish == ServingFinishReason::Error && result.tokens.empty())
+            if (mailbox_->finish == ServingFinishReason::Error)
                 result.error = mailbox_->error.empty() ? "serving request failed" : mailbox_->error;
             if (mailbox_->finish == ServingFinishReason::Cancelled && result.tokens.empty())
                 result.error = "serving request cancelled";
-            // Stop and Length end like the scalar path: the final returned
-            // token (stop token, or the last token before the boundary) is
-            // terminal.
-            if (mailbox_->tokens.empty() && (mailbox_->finish == ServingFinishReason::Stop ||
-                                             mailbox_->finish == ServingFinishReason::Length))
-                result.is_complete = true;
+            // Only EOS is filtered by the response formatter. The last
+            // length-limited token is content, including for a one-token
+            // request. Authored limits end the handler's own budget loop.
+            if (mailbox_->tokens.empty())
+            {
+                result.is_complete = mailbox_->finish == ServingFinishReason::Stop;
+                result.reached_context_limit = context_bounded_ && mailbox_->finish == ServingFinishReason::Length;
+            }
             return result;
         }
 
@@ -767,6 +780,8 @@ namespace llaminar2
         std::vector<int32_t> stop_tokens_;
         std::uint64_t id_ = 0;
         std::shared_ptr<ServingMailbox> mailbox_;
+        int output_budget_ = 0;
+        bool context_bounded_ = false;
         int outstanding_ = 0;
         std::string error_;
     };

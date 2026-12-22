@@ -267,7 +267,8 @@ namespace llaminar2::test
             ASSERT_TRUE(step.error.empty()) << step.error;
             ASSERT_LE(step.tokens.size(), 2u);
             tokens.insert(tokens.end(), step.tokens.begin(), step.tokens.end());
-            complete = step.is_complete;
+            EXPECT_FALSE(step.is_complete) << "length is not EOS";
+            complete = step.reached_context_limit;
         }
         EXPECT_TRUE(complete);
         EXPECT_EQ(tokens.size(), 4u);
@@ -595,7 +596,7 @@ namespace llaminar2::test
         EXPECT_FALSE(pool.tryAcquire()) << "executing";
         bool complete = false;
         for (int i = 0; i < 4 && !complete; ++i)
-            complete = bounded([&] { return lane->decodeStep(1); }).is_complete;
+            complete = bounded([&] { return lane->decodeStep(1); }).reached_context_limit;
         ASSERT_TRUE(complete);
         auto next = pool.tryAcquire();
         EXPECT_TRUE(next) << "row finished: the execution claim is free while the response publishes";
@@ -633,6 +634,7 @@ namespace llaminar2::test
         nlohmann::json body = {{"messages", {{{"role", "user"}, {"content", "hello"}}}},
                                {"max_tokens", 2}, {"prompt_cache_key", "warm"}, {"prompt_cache_retention", "24h"}};
         auto ordinary = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        body["max_tokens"] = 1;
         body["prompt_cache_key"] = "exact";
         body["stream"] = true;
         body["stream_options"] = {{"include_usage", true}};
@@ -644,7 +646,14 @@ namespace llaminar2::test
         ASSERT_TRUE(stream);
         ASSERT_EQ(ordinary->status, 200) << ordinary->body;
         ASSERT_EQ(stream->status, 200) << stream->body;
-        EXPECT_EQ(nlohmann::json::parse(ordinary->body)["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        EXPECT_TRUE(runner.cancelled().empty()) << "length completion must not cancel a retained prompt";
+        const auto response = nlohmann::json::parse(ordinary->body);
+        EXPECT_EQ(response["choices"][0]["finish_reason"], "length");
+        EXPECT_EQ(response["choices"][0]["message"]["content"], "xx");
+        EXPECT_EQ(response["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        EXPECT_NE(stream->body.find(R"("content":"x")"), std::string::npos) << stream->body;
+        EXPECT_NE(stream->body.find(R"("finish_reason":"length")"), std::string::npos) << stream->body;
+        EXPECT_NE(stream->body.find(R"("completion_tokens":1)"), std::string::npos) << stream->body;
         EXPECT_NE(stream->body.find(R"("cached_tokens":8)"), std::string::npos) << stream->body;
         EXPECT_NE(stream->body.find("data: [DONE]"), std::string::npos);
         const auto stats = handler.runtimeStats();
