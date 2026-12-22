@@ -485,6 +485,51 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 }
 
+/** @test Effective RAM and disk use restart priority from the admitting
+ * request, not from a count of intervening cache operations. After expiry
+ * the same entry remains present until pressure chooses it. */
+TEST(PooledServingSlotOwner, AttachRenewsWallTimePriorityBeforeNextEviction)
+{
+    static thread_local std::uint64_t seconds;
+    for (bool disk : {false, true})
+    {
+        SCOPED_TRACE(disk);
+        SlotFixture fx(1, disk);
+        PooledServingSlotOwner owner(*fx.instance, 1, 42, 2, 2, 4,
+            PooledPrefixReuse::Enabled, nullptr, []() noexcept { return seconds; });
+        std::string error;
+        int restored = -1;
+        const std::vector<int32_t> first(8, 1);
+        const auto prefix = hashPrefixBytes(first.data(), first.size() * sizeof(int32_t));
+        const auto seed = [&](int token, std::string_view ttl) {
+            ASSERT_TRUE(owner.admitSlot(0, token, ttl, "", std::vector<int32_t>(8, token),
+                restored, error)) << error;
+            ASSERT_EQ(restored, 0);
+            ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+                std::array{publishArchive(*fx.instance, 8, token)}, 0, 0));
+            ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+        };
+        seconds = 100;
+        seed(1, "30m");
+        if (disk)
+            ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
+        seconds = 1800;
+        PooledServingObservation seen;
+        ASSERT_TRUE(owner.admitSlot(0, 20, "", "", first, restored, error, &seen)) << error;
+        ASSERT_EQ(restored, 7);
+        EXPECT_EQ(seen.source_tier, disk ? "disk" : "ram");
+        owner.releaseSlot(0);
+        seconds = 1901; // Past original priority, but not its renewal.
+        seed(2, "");
+        seed(3, "");
+        ASSERT_NE(owner.flow().record(0, prefix), nullptr);
+        seconds = 3600; // Exactly 30 minutes after the hit.
+        EXPECT_NE(owner.flow().record(0, prefix), nullptr);
+        seed(4, "");
+        EXPECT_EQ(owner.flow().record(0, prefix), nullptr);
+    }
+}
+
 /** @test A longer retained match beats a live peer whose position extends
  * past the match but whose actual tokens diverge. Both branches remain
  * independently reusable, including after cancellation of an exact hit. */

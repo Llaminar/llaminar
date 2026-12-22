@@ -478,6 +478,13 @@ both FP32 and Q16_1 attention pages in their original encoding. The default
 `tiered` storage works with the default CPU Q16_1 codec; choose `ram` to
 keep all retained prefixes in memory.
 
+For pooled CPU chat requests, `prompt_cache_options.ttl` accepts `30m` or
+`12h`. The older `prompt_cache_retention` accepts `in_memory` (no priority)
+or `24h`. If both are present, the longer duration applies. A successful
+attachment renews the cached prefix's priority, including a RAM hit.
+Expiry removes priority, not data: idle entries yield to running work
+under pressure even before expiry.
+
 See `llaminar2 serve --help` for the exact syntax.
 
 ## Planning and topology

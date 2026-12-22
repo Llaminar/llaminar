@@ -12,7 +12,7 @@
  *
  * THIS ownership unit covers the RETENTION ORDERING authority: typed class
  * map (code-owned, one source), bounded admitted per-entry intent metadata,
- * ordinal expiry (minimum lifetime measured from the request start that wrote
+ * priority expiry (minimum lifetime measured from the request start that wrote
  * or last effectively used the entry), effective-use-only refresh, the
  * three-level victim order (unexpired class longest first, then the §8.2
  * value score, then the stable older-effective-use sequence tie-break),
@@ -67,9 +67,9 @@ struct RetentionValueScore
 struct RetentionIntent
 {
     RetentionClass cls = RetentionClass::Default;
-    /** @brief Minimum lifetime in ordinals from the writing request start;
+    /** @brief Minimum lifetime in seconds from the writing request start;
      * zero = "no strong retention promise" (value-score governed only). */
-    std::uint64_t min_lifetime_ordinals = 0;
+    std::uint64_t priority_seconds = 0;
 };
 
 /** @brief One entry's identity within a retention namespace. */
@@ -106,8 +106,8 @@ public:
  * unbounded key map) priced by the caller in the BOM. Entries are either
  * protected/live (running requests, protected live continuations) or idle;
  * the owner NEVER selects a protected entry as a victim. Expiry uses
- * monotonic ORDINALS (deterministic, no wall clock): an entry expires at
- * write_ordinal + min_lifetime; an expired entry keeps its value score but
+ * caller-supplied wall time in seconds: priority expires at
+ * start_seconds + priority_seconds; an expired entry keeps its value score but
  * loses its class. Refresh happens ONLY on effective use (§8.2 ordered
  * receipt); a provisional peek never refreshes.
  */
@@ -124,27 +124,28 @@ public:
      * @brief Admit one entry's typed retention intent as bounded metadata.
      * @param key Exact namespace/entry identity (no duplicate admission).
      * @param intent Typed class + minimum lifetime.
-     * @param write_ordinal Ordinal at the writing request start.
+     * @param start_seconds Wall time at the writing request start.
      * @param value Value score (kept past expiry).
      * @param live Start-protected (running request writes are live).
      * @return True when admitted; false without mutation when the identity is
      * duplicate or the bounded metadata is full.
      */
     bool admit(RetentionEntryKey key, RetentionIntent intent,
-        std::uint64_t write_ordinal, RetentionValueScore value,
+        std::uint64_t start_seconds, RetentionValueScore value,
         bool live = true);
 
     /** @brief §8.2 effective use: refresh the expiry under the same ordered
-     * receipt (moves write_ordinal to the use ordinal). No-op for a
+     * receipt (moves start_seconds to the use time). No-op for a
      * never-admitted key. @return True when the entry exists and refreshed. */
-    bool refresh(RetentionEntryKey key, std::uint64_t use_ordinal);
+    bool refresh(RetentionEntryKey key, std::uint64_t use_seconds,
+        RetentionIntent requested = {});
 
     /** @brief Provisional inspection: NEVER refreshes; fetches the owner's
      * intent/score state without changing any memory. */
     std::optional<RetentionIntent> peek(RetentionEntryKey key,
         RetentionValueScore *score = nullptr) const;
 
-    /** @brief Whether the entry is expired at the current ordinal (class is
+    /** @brief Whether the entry is expired at the current time (class is
      * lost when expired; the value score is retained). */
     bool expired(RetentionEntryKey key, std::uint64_t now) const;
 
@@ -187,10 +188,17 @@ private:
     {
         RetentionEntryKey key;
         RetentionIntent intent;
-        std::uint64_t write_ordinal = 0;
+        std::uint64_t start_seconds = 0;
         std::uint64_t effective_use_seq = 0;
         RetentionValueScore value;
         bool live = true;
+
+        /** @brief Compare elapsed seconds without overflowing a deadline. */
+        bool expiredAt(std::uint64_t now) const noexcept
+        {
+            return intent.priority_seconds == 0 ||
+                (now >= start_seconds && now - start_seconds >= intent.priority_seconds);
+        }
     };
     std::vector<Entry> entries_; ///< Admitted-membership-sized metadata.
     std::size_t count_ = 0;

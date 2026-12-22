@@ -104,7 +104,8 @@ public:
         std::uint64_t trust_domain,
         std::size_t metadata_capacity, std::size_t retention_capacity,
         std::size_t ram_capacity = 0, PooledPrefixReuse reuse = PooledPrefixReuse::Enabled,
-        PagedKVInstance *shifted = nullptr);
+        PagedKVInstance *shifted = nullptr,
+        PooledKVPrefixFlow::Clock clock = PooledKVPrefixFlow::wallSeconds);
 
     /** @brief Admit one request on @p slot (miss or restored hit); see the
      * file header for the identity policy. @p restored_tokens is the restored

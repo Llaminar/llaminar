@@ -330,6 +330,31 @@ TEST_F(Test__ChatCompletionHandler, RetentionFieldsParseExactly)
         ASSERT_TRUE(request.has_value()) << error.json_body;
         EXPECT_TRUE(request->prompt_cache_retention.empty());
     }
+    for (const auto *ttl : {"30m", "12h"})
+    {
+        for (const auto *legacy : {"in_memory", "24h"})
+        {
+            ChatCompletionResponse error;
+            auto request = ChatCompletionHandler::parseRequest(
+                minimalRequest({{"prompt_cache_options", {{"ttl", ttl}}},
+                                {"prompt_cache_retention", legacy}}), error);
+            ASSERT_TRUE(request) << error.json_body;
+            EXPECT_EQ(request->prompt_cache_retention,
+                std::string_view(legacy) == "24h" ? legacy : ttl);
+        }
+    }
+    for (const auto &bad : nlohmann::json::array({
+        {{"prompt_cache_options", false}},
+        {{"prompt_cache_options", {{"ttl", 42}}}},
+        {{"prompt_cache_options", {{"ttl", "24h"}}}, {"prompt_cache_retention", "24h"}},
+        {{"prompt_cache_options", {{"ttl", "30m"}}}, {"prompt_cache_retention", "12h"}},
+        {{"prompt_cache_retention", ""}}}))
+    {
+        ChatCompletionResponse error;
+        EXPECT_FALSE(ChatCompletionHandler::parseRequest(minimalRequest(bad), error)) << bad.dump();
+        EXPECT_EQ(error.http_status, 400);
+        EXPECT_NE(error.json_body.find("invalid_request_error"), std::string::npos);
+    }
     {
         // Unsupported value: precise failure, never silently mapped.
         ChatCompletionResponse error;

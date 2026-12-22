@@ -26,7 +26,8 @@ std::uint64_t contentHash(const void *data, std::size_t bytes)
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     int slots, std::uint64_t trust_domain,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::size_t ram_capacity, PooledPrefixReuse reuse, PagedKVInstance *shifted)
+    std::size_t ram_capacity, PooledPrefixReuse reuse, PagedKVInstance *shifted,
+    PooledKVPrefixFlow::Clock clock)
     : instance_(instance), shifted_(shifted), slots_(slots),
       page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain),
       reuse_(reuse)
@@ -46,7 +47,7 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     peak_rows_.assign(static_cast<std::size_t>(slots_), 0);
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, trust_domain_,
-        ram_capacity);
+        ram_capacity, clock);
 }
 
 bool PooledServingSlotOwner::reclaimForStep(const std::vector<int> &slots,
@@ -282,6 +283,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = "pooled seat or request identity is invalid";
         return false;
     }
+    const auto start = flow_->now();
     // D1 correction: retention intent resolves BEFORE any mutation — the
     // resolver gate applies to misses, disk hits AND ram stem hits.
     const auto resolution = flow_->resolveIntent(retention, key);
@@ -382,6 +384,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     auto *stem = flow_->findSharedStem(ns, key, prompt, stored_rows);
     auto attach_rows = std::min(stored_rows, need);
     const PooledKVBlockForward *live = nullptr;
+    RetentionEntryKey live_key{};
     for (const auto &entry : flow_->liveStems())
     {
         if (entry.namespace_id != ns || entry.cache_key != key || entry.slot == slot)
@@ -395,6 +398,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         if (matched > 0 && (matched > attach_rows || (!live && matched == attach_rows)))
         {
             live = peer;
+            live_key = {entry.namespace_id, entry.prefix_id};
             attach_rows = matched;
         }
     }
@@ -410,6 +414,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             error = "pooled prefix could not attach its matching rows";
             return false;
         }
+        flow_->recordUse(live ? live_key : stem->owner_key, start, *resolution.intent);
     }
     else if (attach_rows > 0 || (need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
     {
@@ -434,12 +439,16 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             error = "pooled disk restore cannot reserve its matching prefix frames";
             return false;
         }
-        if (!flow_->restore(source_ns, source_prefix, *binding, &error, attach_rows))
+        if (!flow_->restore(source_ns, source_prefix, *binding, &error, attach_rows, nullptr,
+                start, *resolution.intent))
             return false;
         hit = disk = true;
     }
     else if (need == 0 && rec && rec->ram)
+    {
+        flow_->recordUse(rec->owner_key, start, *resolution.intent);
         hit = true;
+    }
     else if (rec && rec->live)
     {
         error = "pooled prefix is in active use by another slot (concurrent identical prompt)";
@@ -451,7 +460,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // identical prompts share a record; each branch owns its own suffix.
     if (!flow_->record(ns, prefix))
     {
-        if (!flow_->admit(ns, prefix, retention, key))
+        if (!flow_->admit(ns, prefix, retention, key, start))
         {
             error = "pooled retention admission refused (unsupported value, duplicate or full metadata)";
             return false;

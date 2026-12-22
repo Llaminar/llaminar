@@ -37,7 +37,6 @@
 #include "utils/PythonJson.h"
 #include "utils/ToolCallParser.h"
 #include "nlohmann/json.hpp"
-#include "execution/prefix_cache/RetentionIntentResolver.h"
 
 #include <algorithm>
 #include <array>
@@ -1048,18 +1047,29 @@ namespace llaminar2
                 body["prompt_cache_retention"].get<std::string>();
         if (body.contains("prompt_cache_key"))
             request.prompt_cache_key = body["prompt_cache_key"].get<std::string>();
-        // The VALUE is validated here against the code-owned class map (the
-        // operator ceiling is applied by the config owner when the retention
-        // owner is admitted; no ceiling at this layer).
+        // Validate the two wire fields independently before combining them.
+        // An invalid shorter value must not disappear behind a valid 24h.
+        const auto invalid_cache_field = [&](const char *message) {
+            error_out.http_status = 400;
+            error_out.json_body = dumpJsonForHttp({{"error", {
+                {"message", message}, {"type", "invalid_request_error"}}}});
+            return std::nullopt;
+        };
+        if (body.contains("prompt_cache_retention") &&
+            request.prompt_cache_retention != "in_memory" && request.prompt_cache_retention != "24h")
+            return invalid_cache_field("prompt_cache_retention must be in_memory or 24h");
+        if (body.contains("prompt_cache_options"))
         {
-            const auto resolution = RetentionIntentResolver{}.resolve(
-                request.prompt_cache_retention, request.prompt_cache_key);
-            if (!resolution.ok())
+            const auto &options = body["prompt_cache_options"];
+            if (!options.is_object())
+                return invalid_cache_field("prompt_cache_options must be an object");
+            if (options.contains("ttl"))
             {
-                error_out.http_status = 400;
-                error_out.json_body = dumpJsonForHttp({{"error", {
-                    {"message", resolution.refusal}, {"type", "invalid_request_error"}}}});
-                return std::nullopt;
+                const auto &ttl = options["ttl"];
+                if (ttl != "30m" && ttl != "12h")
+                    return invalid_cache_field("prompt_cache_options.ttl must be 30m or 12h");
+                if (request.prompt_cache_retention != "24h")
+                    request.prompt_cache_retention = ttl.get<std::string>();
             }
         }
 

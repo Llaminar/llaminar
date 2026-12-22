@@ -134,6 +134,15 @@ struct PooledLiveStem
 class PooledKVPrefixFlow final
 {
 public:
+    /** @brief Wall seconds, injectable for deterministic expiry replay. */
+    using Clock = std::uint64_t (*)() noexcept;
+    static std::uint64_t wallSeconds() noexcept;
+    std::uint64_t now() const noexcept { return clock_(); }
+
+    /** @brief Commit an effective use after attach, never during lookup. */
+    void recordUse(RetentionEntryKey source, std::uint64_t start_seconds,
+        RetentionIntent requested = {});
+
     /**
      * @param instance The composed instance (RAM pool + table + optional
      *        disk route; disk-off keeps RAM-only custody).
@@ -145,7 +154,7 @@ public:
      */
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,
-        std::uint64_t trust_domain, std::size_t ram_capacity);
+        std::uint64_t trust_domain, std::size_t ram_capacity, Clock clock = wallSeconds);
     /** @overload RAM cap defaults to the retention capacity. */
     [[maybe_unused]]
     PooledKVPrefixFlow(PagedKVInstance &instance,
@@ -159,7 +168,7 @@ public:
      */
     std::optional<PooledPrefixRecord> admit(std::uint64_t namespace_id,
         std::uint64_t prefix_id, std::string_view cache_retention,
-        std::string_view cache_key);
+        std::string_view cache_key, std::optional<std::uint64_t> start_seconds = std::nullopt);
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
@@ -240,7 +249,8 @@ public:
     bool restore(std::uint64_t namespace_id, std::uint64_t prefix_id,
         PooledKVBlockForward &binding, std::string *refusal = nullptr,
         std::optional<std::size_t> max_visible_rows = std::nullopt,
-        std::size_t *sections_read = nullptr);
+        std::size_t *sections_read = nullptr,
+        std::optional<std::uint64_t> start_seconds = std::nullopt, RetentionIntent requested = {});
 
     /** @brief Pure retention resolution — no mutation, no record. The
      * serving boundary validates on EVERY path (miss, disk hit, RAM stem hit)
@@ -338,12 +348,9 @@ private:
     bool backingFits(const PooledKVBlockForward &binding, int rows) const;
     /** @param replacement Equal-exact backing already present (strict identity). */
     bool hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept;
-    /** @brief §8.4 ordinal clock: monotonic, caller-owned by the flow (no
-     * wall clock; deterministic replay). */
-    std::uint64_t ordinal() noexcept { return ++ordinal_; }
     PagedKVInstance &instance_;
     RetentionOwner owner_;
-    std::uint64_t ordinal_ = 0;
+    Clock clock_;
     RetentionIntentResolver resolver_;
     std::uint64_t trust_domain_ = 0;
     /** @brief Layer map of this participant: every pool layer is an attention

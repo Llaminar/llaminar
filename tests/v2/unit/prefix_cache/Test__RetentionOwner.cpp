@@ -41,11 +41,25 @@ TEST(RetentionOwner, ClassMapAcceptsOnlyStandardValues)
     auto day = RetentionClassMap::forValue("24h", &refusal);
     ASSERT_TRUE(day.has_value()) << refusal;
     EXPECT_EQ(day->cls, RetentionClass::TieredDay);
-    EXPECT_EQ(day->min_lifetime_ordinals, kDay);
+    EXPECT_EQ(day->priority_seconds, kDay);
+    const auto halfHour = RetentionClassMap::forValue("30m");
+    const auto halfDay = RetentionClassMap::forValue("12h");
+    ASSERT_TRUE(halfHour && halfDay);
+    EXPECT_EQ(halfHour->priority_seconds, 1800u);
+    EXPECT_EQ(halfDay->priority_seconds, 43200u);
+    EXPECT_LT(halfHour->cls, halfDay->cls);
+    EXPECT_LT(halfDay->cls, day->cls);
+
+    RetentionOwner owner(1);
+    ASSERT_TRUE(owner.admit(key(1, 1), *halfHour, 0, value(1), false));
+    ASSERT_TRUE(owner.refresh(key(1, 1), 100, *halfDay));
+    ASSERT_TRUE(owner.refresh(key(1, 1), 200, *halfHour));
+    EXPECT_FALSE(owner.expired(key(1, 1), 200 + 43200 - 1));
+    EXPECT_TRUE(owner.expired(key(1, 1), 200 + 43200));
     auto absent = RetentionClassMap::forValue("", &refusal);
     ASSERT_TRUE(absent.has_value()) << refusal;
     EXPECT_EQ(absent->cls, RetentionClass::Default);
-    EXPECT_EQ(absent->min_lifetime_ordinals, 0u);
+    EXPECT_EQ(absent->priority_seconds, 0u);
     // A recognized field with an unsupported value FAILS precisely.
     EXPECT_FALSE(RetentionClassMap::forValue("48h", &refusal).has_value());
     EXPECT_FALSE(refusal.empty());

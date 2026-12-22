@@ -28,14 +28,15 @@ std::optional<RetentionIntent> RetentionClassMap::forValue(std::string_view valu
     // silently remapped to another class.
     if (value == "in_memory")
         return RetentionIntent{RetentionClass::InMemory, 0};
+    if (value == "30m")
+        return RetentionIntent{RetentionClass::HalfHour, 30 * 60};
+    if (value == "12h")
+        return RetentionIntent{RetentionClass::HalfDay, 12 * 60 * 60};
     if (value == "24h")
-        // 24 h measured in ordinals from the writing request start (where the
-        // caller prices the ordinal horizon; the class carries the contract).
-        return RetentionIntent{RetentionClass::TieredDay,
-            24 * 60 * 60}; // Seconds; the caller owns the ordinal clock.
+        return RetentionIntent{RetentionClass::TieredDay, 24 * 60 * 60};
     if (refusal)
-        *refusal = "unsupported prompt_cache_retention value; accepted values: "
-                   "in_memory, 24h";
+        *refusal = "unsupported prompt_cache_retention or TTL; accepted values: "
+                   "in_memory, 30m, 12h, 24h";
     return std::nullopt;
 }
 
@@ -48,7 +49,7 @@ RetentionOwner::RetentionOwner(std::size_t metadata_capacity)
 }
 
 bool RetentionOwner::admit(RetentionEntryKey key, RetentionIntent intent,
-    std::uint64_t write_ordinal, RetentionValueScore value, bool live)
+    std::uint64_t start_seconds, RetentionValueScore value, bool live)
 {
     for (std::size_t i = 0; i < count_; ++i)
         if (entries_[i].key == key) return false; // Duplicate identity: no mutation.
@@ -56,7 +57,7 @@ bool RetentionOwner::admit(RetentionEntryKey key, RetentionIntent intent,
     Entry entry;
     entry.key = key;
     entry.intent = intent;
-    entry.write_ordinal = write_ordinal;
+    entry.start_seconds = start_seconds;
     entry.effective_use_seq = next_use_seq_++;
     entry.value = value;
     entry.live = live;
@@ -64,15 +65,20 @@ bool RetentionOwner::admit(RetentionEntryKey key, RetentionIntent intent,
     return true;
 }
 
-bool RetentionOwner::refresh(RetentionEntryKey key, std::uint64_t use_ordinal)
+bool RetentionOwner::refresh(RetentionEntryKey key, std::uint64_t use_seconds,
+    RetentionIntent requested)
 {
     for (std::size_t i = 0; i < count_; ++i)
     {
         if (entries_[i].key != key) continue;
         // Effective use (§8.2 ordered receipt): the minimum lifetime restarts
-        // from the use ordinal; the stable tie-break sequence is refreshed by
+        // from the use time; the stable tie-break sequence is refreshed by
         // the SAME receipt so ordering stays deterministic.
-        entries_[i].write_ordinal = use_ordinal;
+        // A stronger request upgrades the entry. An ordinary hit renews
+        // its existing priority rather than erasing a prior commitment.
+        if (requested.priority_seconds > entries_[i].intent.priority_seconds)
+            entries_[i].intent = requested;
+        entries_[i].start_seconds = use_seconds;
         entries_[i].effective_use_seq = next_use_seq_++;
         return true;
     }
@@ -97,13 +103,7 @@ bool RetentionOwner::expired(RetentionEntryKey key, std::uint64_t now) const
     for (std::size_t i = 0; i < count_; ++i)
     {
         if (entries_[i].key != key) continue;
-        // Minimum lifetime is measured from the request start that wrote or
-        // last effectively used the entry; zero = no strong promise (no
-        // ordinal surplus — the value score alone governs once idle).
-        const auto &e = entries_[i];
-        const auto horizon = e.intent.min_lifetime_ordinals;
-        if (horizon == 0) return true; // Value-score governed: no class after write.
-        return now >= e.write_ordinal + horizon;
+        return entries_[i].expiredAt(now);
     }
     return false; // Unknown identity is not expired (absent, not expired).
 }
@@ -158,10 +158,7 @@ std::vector<RetentionEntryKey> RetentionOwner::selectVictims(std::uint64_t now,
         if (e.live) continue;
         Ranked r;
         r.key = e.key;
-        const auto horizon = e.intent.min_lifetime_ordinals;
-        const bool is_expired =
-            horizon == 0 ? true : now >= e.write_ordinal + horizon;
-        r.class_rank = is_expired ? -1 : static_cast<long>(e.intent.cls);
+        r.class_rank = e.expiredAt(now) ? -1 : static_cast<long>(e.intent.cls);
         r.value = e.value;
         r.seq = e.effective_use_seq;
         idle.push_back(r);
@@ -169,7 +166,7 @@ std::vector<RetentionEntryKey> RetentionOwner::selectVictims(std::uint64_t now,
     std::stable_sort(idle.begin(), idle.end(),
         [](const Ranked &a, const Ranked &b) {
             if (a.class_rank != b.class_rank)
-                return a.class_rank < b.class_rank; // Expired first, then InMemory < Default < TieredDay.
+                return a.class_rank < b.class_rank; // Expired first, then shortest active priority.
             if (a.value < b.value)
                 return true; // Lower value = victim first.
             if (b.value < a.value)

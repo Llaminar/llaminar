@@ -6,6 +6,7 @@
 #include "kernels/cpu/attention/PagedKVSection.h"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include "execution/prefix_cache/BlockHash.h"
 #include "utils/PerfStatsCollector.h"
@@ -29,10 +30,25 @@ void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
     const std::vector<PagedKVArchiveExtentKey> &tails);
 } // namespace
 
+std::uint64_t PooledKVPrefixFlow::wallSeconds() noexcept
+{
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(duration_cast<seconds>(system_clock::now().time_since_epoch()).count());
+}
+
+void PooledKVPrefixFlow::recordUse(RetentionEntryKey source, std::uint64_t start_seconds,
+    RetentionIntent requested)
+{
+    if (!owner_.refresh(source, start_seconds, requested))
+        throw std::logic_error("Attached prefix has no retention owner");
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
+        "pooled_prefix", "cpu");
+}
+
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::uint64_t trust_domain, std::size_t ram_capacity)
-    : instance_(instance), owner_(retention_capacity), trust_domain_(trust_domain),
+    std::uint64_t trust_domain, std::size_t ram_capacity, Clock clock)
+    : instance_(instance), owner_(retention_capacity), clock_(clock), trust_domain_(trust_domain),
       ram_capacity_(ram_capacity ? ram_capacity : retention_capacity),
       records_(metadata_capacity)
 {
@@ -40,6 +56,7 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     // as RAM-resident immutable backing, and pressure releases the
     // lowest-ranked idle backing instead of moving it to a store. Every
     // archive/extent operation refuses precisely when no store exists.
+    if (!clock_) throw std::invalid_argument("Prefix retention requires a clock");
     if (metadata_capacity == 0)
         throw std::invalid_argument("prefix flow requires a positive metadata membership");
     // Every layer of an attention-only pool is an attention layer in pool
@@ -71,8 +88,10 @@ PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
 
 std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     std::uint64_t namespace_id, std::uint64_t prefix_id,
-    std::string_view cache_retention, std::string_view cache_key)
+    std::string_view cache_retention, std::string_view cache_key,
+    std::optional<std::uint64_t> start_seconds)
 {
+    const auto start = start_seconds ? *start_seconds : now();
     const auto resolution = resolver_.resolve(cache_retention, cache_key);
     if (!resolution.ok())
         return std::nullopt;
@@ -101,7 +120,7 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     const auto owner_key = RetentionEntryKey{namespace_id, prefix_id};
     RetentionValueScore value;
     value.recency = 0; // Score is owned by the §8.2 observers; fresh = 0.
-    if (!owner_.admit(owner_key, *resolution.intent, /*write_ordinal=*/ordinal(),
+    if (!owner_.admit(owner_key, *resolution.intent, start,
             value, /*live=*/true))
     {
         // The RETENTION-OWNER membership can be smaller than the flow
@@ -111,7 +130,7 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
         // leaves every record intact and refuses precisely.
         if (!evictIdleForAdmission())
             return std::nullopt;
-        if (!owner_.admit(owner_key, *resolution.intent, /*write_ordinal=*/ordinal(),
+        if (!owner_.admit(owner_key, *resolution.intent, start,
                 value, /*live=*/true))
             return std::nullopt;
     }
@@ -127,37 +146,15 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
 
 bool PooledKVPrefixFlow::evictIdleForAdmission()
 {
-    // One lowest-value IDLE candidate; its whole OFFLINE ownership retires
-    // exactly; the record + owner entry are released together (ONE removal
-    // contract). LIVE records are never candidates (the owner's
-    // selectVictims excludes them; the R53a discards encode live/protected
-    // > idle). A RAM-backed or cold record holds no disk bytes, so its
-    // discard needs no quota proof — it simply releases the backing (frames)
-    // and frees the metadata slot. A disk-backed victim keeps the existing
-    // proof-gated retire path.
-    const auto victims = owner_.selectVictims(ordinal(), 4);
-    for (const auto &key : victims)
-    {
-        auto *rec = mutableRecord(key.namespace_id, key.entry_id);
-        if (rec == nullptr) continue;
-        const bool has_disk = !rec->head_extents.empty() ||
-            !rec->tail_extents.empty() || !rec->pending_retire.empty();
-        if (!has_disk)
-        {
-            // RAM backing or cold record: no disk proof required. The frames
-            // are released with the record (ONE removal contract).
-            if (removeRecord(key.namespace_id, key.entry_id))
-                return true;
-            continue;
-        }
-    }
-    // Disk-backed victims exist only on a composed disk route; disk-off
-    // flows never hold extents, so an unproven discard refuses here.
-    auto *store = instance_.diskStore();
-    if (store == nullptr)
-        return false;
-    return discardLowestVictim(*this, owner_, *store, ordinal(),
-        /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
+    // Metadata is shared by both tiers. Skipping disk entries until RAM
+    // is empty would discard a renewed RAM prefix ahead of an expired disk
+    // prefix (and inspecting just four entries can miss a legal victim).
+    const auto time = now();
+    if (auto *store = instance_.diskStore())
+        return discardLowestVictim(*this, owner_, *store, time,
+            /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
+    const auto victims = owner_.selectVictims(time, 1);
+    return !victims.empty() && removeRecord(victims.front().namespace_id, victims.front().entry_id);
 }
 
 PooledFrameReclaim PooledKVPrefixFlow::reclaimIdleFrames(std::size_t needed_frames)
@@ -172,7 +169,7 @@ PooledFrameReclaim PooledKVPrefixFlow::reclaimIdleFrames(std::size_t needed_fram
     // One ranked pass over every idle entry (the owner excludes live ones).
     // Records may relocate during a removal, so each step re-locates by
     // identity.
-    const auto victims = owner_.selectVictims(ordinal(), count_);
+    const auto victims = owner_.selectVictims(now(), count_);
     for (const auto &key : victims)
     {
         if (pool.unprotectedFrames() >= needed_frames)
@@ -347,7 +344,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         auto key = store->put(section, prefix, ns, &refusal, layer, 0);
         if (!key && refusal.find("quota") != std::string::npos)
         {
-            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+            if (discardLowestVictim(*this, owner_, *store, now(),
                     total_needed, ns, prefix))
             {
                 refusal.clear();
@@ -438,7 +435,7 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
         // list pass, unique candidates) until the admitted backing frames
         // plus the candidate fit the cap; only then publish the new backing.
         // A legal victim set that still cannot make room refuses (no write).
-        const auto victims = owner_.selectVictims(ordinal(), count_);
+        const auto victims = owner_.selectVictims(now(), count_);
         std::size_t made = 0;
         for (const auto &key : victims)
         {
@@ -558,7 +555,9 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
             // admission could otherwise persist through the owner channel
             // and keep the prefix permanently unservable).
             (void)owner_.remove(records_[i].owner_key);
-            records_[i] = std::move(records_[--count_]); // Bounded slot freed.
+            --count_;
+            if (i != count_) records_[i] = std::move(records_[count_]);
+            records_[count_] = {}; // Release the last backing even without compaction.
             return true;
         }
     }
@@ -671,10 +670,10 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
     PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
     std::uint64_t skip_ns, std::uint64_t skip_prefix)
 {
-    auto victims = owner.selectVictims(now, 4);
+    const auto victims = owner.selectVictims(now, flow.count());
     for (const auto &key : victims)
     {
-        if (key.namespace_id == skip_ns && key.entry_id == skip_prefix)
+        if (needed_bytes && key.namespace_id == skip_ns && key.entry_id == skip_prefix)
             continue; // (a) the demotion's own record is never its victim.
         auto *rec = flow.mutableRecord(key.namespace_id, key.entry_id);
         if (!rec)
@@ -684,7 +683,11 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         for (const auto &e : rec->head_extents) { victim_bytes += e.bytes; ++victim_count; }
         for (const auto &e : rec->tail_extents) { victim_bytes += e.bytes; ++victim_count; }
         for (const auto &e : rec->pending_retire) { victim_bytes += e.bytes; ++victim_count; }
-        if (!wouldAdmitAfterRetire(store.quota(), needed_bytes,
+        // A free metadata slot needs no new extent. A RAM-only victim can
+        // satisfy that request, but cannot help with a disk byte deficit.
+        if (!needed_bytes && !victim_count)
+            return flow.removeRecord(key.namespace_id, key.entry_id);
+        if (needed_bytes && !wouldAdmitAfterRetire(store.quota(), needed_bytes,
                 victim_bytes, victim_count))
             continue; // A small victim cannot free enough: next candidate.
         // R55 (finding 5): retire EVERY owned extent; a REAL retire failure
@@ -845,7 +848,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         {
             const auto needed = pagedKVArchiveExtentBytes(
                 section.serialize().size());
-            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+            if (discardLowestVictim(*this, owner_, *store, now(),
                     needed, ns, prefix))
             {
                 refusal.clear();
@@ -995,7 +998,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
             static_cast<int>(layer), 0);
         if (!key && put_refusal.find("quota") != std::string::npos)
         {
-            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+            if (discardLowestVictim(*this, owner_, *store, now(),
                     total_needed, ns, prefix))
             {
                 put_refusal.clear();
@@ -1032,8 +1035,10 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
 
 bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     PooledKVBlockForward &binding, std::string *refusal,
-    std::optional<std::size_t> max_visible_rows, std::size_t *sections_read)
+    std::optional<std::size_t> max_visible_rows, std::size_t *sections_read,
+    std::optional<std::uint64_t> start_seconds, RetentionIntent requested)
 {
+    const auto start = start_seconds ? *start_seconds : now();
     if (sections_read) *sections_read = 0;
     if (refusal) refusal->clear();
     auto *rec = findRecord(ns, prefix);
@@ -1225,9 +1230,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     // §8.2/§8.4: the successful restore IS effective use — refresh the
     // lifetime receipt under the same ordered path (an expired entry gains
     // its class back; the value score/sequence advance with it).
-    (void)owner_.refresh(rec->owner_key, ordinal());
-    PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
-        "pooled_prefix", "cpu");
+    recordUse(rec->owner_key, start, requested);
     PerfStatsCollector::addCounter("prefix_kv", "pooled_restore_bytes",
         static_cast<double>(bytes_read), "pooled_prefix", "cpu");
     PerfStatsCollector::addCounter("prefix_kv",

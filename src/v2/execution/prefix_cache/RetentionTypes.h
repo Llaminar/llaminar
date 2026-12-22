@@ -16,6 +16,8 @@ enum class RetentionClass : std::uint32_t
 {
     InMemory = 0, ///< Explicit short-lived scratch (P0 class rank 0).
     Default = 1,  ///< Absent-value class, value-score governed (rank between).
-    TieredDay = 2 ///< 24h minimum lifetime contract (P0 class rank 2).
+    HalfHour = 2, ///< 30 minutes of retention priority.
+    HalfDay = 3,  ///< 12 hours of retention priority.
+    TieredDay = 4 ///< 24 hours of retention priority.
 };
 } // namespace llaminar2
