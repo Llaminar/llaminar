@@ -2133,6 +2133,36 @@ namespace llaminar2
                         slice->reductionColumns()!=k)
                         throw std::invalid_argument("query-local KV arithmetic source differs from canonical original assignment");
             }
+            else if(config_.tp_config && retainsMTPGraphCapacity(config_.mtp) &&
+                config_.flash_next && !predictor && device.is_gpu() &&
+                layer_idx>=0 && layer_idx<int(config_.flash_next->mainLayers()) &&
+                config_.flash_next->mixers().at(std::size_t(layer_idx))==Qwen4ExpMixer::SparseAttention &&
+                prepared_weight_store_)
+            {
+                const auto &assignment=config_.tp_config->forRank(config_.local_rank);
+                const auto *nk=IINT8Unpackable::fromTensor(layer.wk);
+                const auto *nv=IINT8Unpackable::fromTensor(layer.wv);
+                if(assignment.kv_head_count<config_.n_kv_heads &&
+                    nk && nk->vnniFormatInfo() && nv && nv->vnniFormatInfo())
+                {
+                    const auto kr=preparedRefForGraphWeight(wk_binding,device);
+                    const auto vr=preparedRefForGraphWeight(wv_binding,device);
+                    if(kr && vr)
+                    {
+                        const auto sk=prepared_weight_store_->originalOutputSlice(*kr,*layer.wk);
+                        const auto sv=prepared_weight_store_->originalOutputSlice(*vr,*layer.wv);
+                        if(sk.policyColumns()==config_.n_kv_heads*config_.head_dim &&
+                           sv.policyColumns()==config_.n_kv_heads*config_.head_dim &&
+                           sk.physicalColumns()==assignment.kv_head_count*config_.head_dim &&
+                           sv.physicalColumns()==assignment.kv_head_count*config_.head_dim &&
+                           sk.reductionColumns()==k && sv.reductionColumns()==k)
+                        {
+                            original_k=sk;
+                            original_v=sv;
+                        }
+                    }
+                }
+            }
             // Q GEMM writes to fa_q_raw (oversized: n_heads * head_dim * 2)
             graph.addNode(prefix + "qkv_proj",
                           ComputeStageFactory::createFusedQKVGEMM({

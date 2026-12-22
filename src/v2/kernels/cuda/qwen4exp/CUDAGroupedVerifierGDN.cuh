@@ -389,7 +389,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 (!has_previous_write ||
                  (((reinterpret_cast<std::uintptr_t>(prev_residual) & 15u) == 0u) &&
                   ((reinterpret_cast<std::uintptr_t>(prev_block) & 15u) == 0u)));
-            if (hidden != 2560 || !aligned16)
+            if ((hidden != 2048 && hidden != 2560) || !aligned16)
             {
                 grouped_verifier::verifierHCWriteNormQ8(
                     sh.proj, live_rows, hidden, hc_eps,
@@ -400,18 +400,14 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             }
             const unsigned tid = threadIdx.x;
             const int total_tasks = live_rows * 4;
-            constexpr int kHidden = 2560;
-            constexpr int kWidth = kHidden * 4;
-            constexpr int kBlocksPerBranch = kHidden / 32;
-            constexpr int kQuads = kHidden >> 2; // 640 quads -> 3 float4 waves/thread
 
             for (int task = cta_id; task < total_tasks; task += num_ctas)
             {
                 const int row = task >> 2;
                 const int br = task & 3;
-                const std::size_t r1 = static_cast<std::size_t>(row) * kHidden;
-                const std::size_t br_off = static_cast<std::size_t>(br) * kHidden;
-                const std::size_t br_base = static_cast<std::size_t>(row) * kWidth + br_off;
+                const std::size_t r1 = static_cast<std::size_t>(row) * static_cast<unsigned>(hidden);
+                const std::size_t br_off = static_cast<std::size_t>(br) * static_cast<unsigned>(hidden);
+                const std::size_t br_base = static_cast<std::size_t>(row) * (static_cast<unsigned>(hidden) * 4u) + br_off;
                 const float gb = has_previous_write
                     ? qwen4exp::branch_norm_native::residualGate(__ldg(prev_gates + static_cast<std::size_t>(row) * 4u + br))
                     : 0.0f;
@@ -423,16 +419,6 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 {
                     const auto *pr4 = reinterpret_cast<const float4 *>(prev_residual + br_base);
                     const auto *pb4 = reinterpret_cast<const float4 *>(prev_block + r1);
-                    const float4 r0 = __ldg(pr4 + tid);
-                    const float4 b0 = __ldg(pb4 + tid);
-                    const float4 r1v = __ldg(pr4 + tid + 256u);
-                    const float4 b1v = __ldg(pb4 + tid + 256u);
-                    float4 r2{}, b2{};
-                    if (tid < 128u)
-                    {
-                        r2 = __ldg(pr4 + tid + 512u);
-                        b2 = __ldg(pb4 + tid + 512u);
-                    }
                     auto mk = [&](float4 rv, float4 bv) __attribute__((always_inline)) {
                         return make_float4(
                             qwen4exp::branch_norm_native::residualValue(rv.x, gb, bv.x),
@@ -440,50 +426,48 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             qwen4exp::branch_norm_native::residualValue(rv.z, gb, bv.z),
                             qwen4exp::branch_norm_native::residualValue(rv.w, gb, bv.w));
                     };
-                    const float4 v0 = mk(r0, b0);
+                    const float4 v0 = mk(__ldg(pr4 + tid), __ldg(pb4 + tid));
                     stGlobalCsF4(tr4 + tid, v0);
                     post4_w[tid] = v0;
-                    const float4 v1 = mk(r1v, b1v);
+                    const float4 v1 = mk(__ldg(pr4 + tid + 256u), __ldg(pb4 + tid + 256u));
                     stGlobalCsF4(tr4 + tid + 256u, v1);
                     post4_w[tid + 256u] = v1;
-                    if (tid < 128u)
+                    if (hidden == 2560 && tid < 128u)
                     {
-                        const float4 v2 = mk(r2, b2);
+                        const float4 v2 = mk(__ldg(pr4 + tid + 512u), __ldg(pb4 + tid + 512u));
                         stGlobalCsF4(tr4 + tid + 512u, v2);
                         post4_w[tid + 512u] = v2;
                     }
                 }
                 else
                 {
-                    const float4 r0 = __ldg(tr4 + tid);
-                    const float4 r1v = __ldg(tr4 + tid + 256u);
-                    float4 r2{};
-                    if (tid < 128u)
-                        r2 = __ldg(tr4 + tid + 512u);
-                    post4_w[tid] = r0;
-                    post4_w[tid + 256u] = r1v;
-                    if (tid < 128u)
-                        post4_w[tid + 512u] = r2;
+                    post4_w[tid] = __ldg(tr4 + tid);
+                    post4_w[tid + 256u] = __ldg(tr4 + tid + 256u);
+                    if (hidden == 2560 && tid < 128u)
+                        post4_w[tid + 512u] = __ldg(tr4 + tid + 512u);
                 }
                 __syncthreads();
                 // Exact ascending stride-256 fmaf order from conflict-free SMEM post[].
-#pragma unroll
-                for (int k = 0; k < 10; ++k)
+                const int k_strides = hidden >> 8;
+#pragma unroll 1
+                for (int k = 0; k < k_strides; ++k)
                 {
                     const float v = sh.proj.hc_norm.post[static_cast<int>(tid) + k * 256];
                     sq_sum = fmaf(v, v, sq_sum);
                 }
                 const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, sh.proj.hc_norm.norm256);
-                const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, kHidden, hc_eps);
+                const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, hidden, hc_eps);
 
                 const auto *post4 = reinterpret_cast<const float4 *>(sh.proj.hc_norm.post);
                 const auto *gain4 = reinterpret_cast<const float4 *>(norm_gain + br_off);
                 auto *out4 = normalized_out ? reinterpret_cast<float4 *>(normalized_out + br_base) : nullptr;
-                const std::size_t q_blk_base = (static_cast<std::size_t>(row) * 4u + br) * kBlocksPerBranch;
-                const std::size_t br_blk_base = static_cast<std::size_t>(br) * kBlocksPerBranch;
+                const std::size_t k_blocks_br = static_cast<unsigned>(hidden) >> 5;
+                const std::size_t q_blk_base = (static_cast<std::size_t>(row) * 4u + br) * k_blocks_br;
+                const std::size_t br_blk_base = static_cast<std::size_t>(br) * k_blocks_br;
                 const std::size_t rc_s = static_cast<std::size_t>(row_capacity);
-#pragma unroll
-                for (int q = static_cast<int>(tid); q < kQuads; q += 256)
+                const int k_quads = hidden >> 2;
+#pragma unroll 1
+                for (int q = static_cast<int>(tid); q < k_quads; q += 256)
                 {
                     const float4 pv = post4[q];
                     const float4 gv = __ldg(gain4 + q);
@@ -877,10 +861,11 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             unsigned cta_id)
         {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            const bool active = EvenOdd ? ((cta_id & 1u) == 0u && cta_id < 160u) : (cta_id < 80u);
+            const unsigned h_blks0 = static_cast<unsigned>(w.n) >> 7;
+            const bool active = EvenOdd ? ((cta_id & 1u) == 0u && cta_id < (h_blks0 << 1)) : (cta_id < h_blks0);
             if (!active)
                 return;
-            const unsigned blk = EvenOdd ? (cta_id >> 1) : cta_id; // 0..79
+            const unsigned blk = EvenOdd ? (cta_id >> 1) : cta_id;
             const unsigned ch0 = blk * 32u;
             const unsigned tid = detail::readTidFresh();
             // Break cross-phase ptxas CSE of `warp`/`tid` from P2 fastQ8Tile32Pref into P4 fastQ56Tile16Kb16 (0B spills on E8 Q8_Q6).
@@ -889,53 +874,39 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             const unsigned lane = tid & 31u;
             const unsigned br = warp & 3u;
             const unsigned hi16 = warp >> 2;
-            const unsigned col0 = br * 2560u + ch0 + hi16 * 16u;
-            const unsigned wc = lane >> 1;
-            const unsigned wh = lane & 1u;
-            const unsigned lr = lane >> 2;
-            const unsigned kw = lane & 3u;
-            const unsigned rc0 = kw * 2u;
-            const unsigned rc1 = rc0 + 1u;
+            const unsigned col0 = br * (static_cast<unsigned>(w.n) >> 2) + ch0 + hi16 * 16u;
             const bool has_hi = (live_rows > 8);
 
-            // Stage all 10 blocks of prim & res activations once across 256 threads.
-            // Exact reciprocal (rb * 52429u) >> 19 for rb in [0, 159] (caller ensures live_rows <= 16).
-            const unsigned total_act_u4 = static_cast<unsigned>(live_rows) * 20u;
-            for (unsigned idx = tid; idx < total_act_u4; idx += 256u)
+            // Stage all r_blks (8 or 10) blocks of prim & res activations once across 256 threads.
             {
-                const unsigned rb = idx >> 1;
-                const unsigned hh = idx & 1u;
-                const unsigned rr = (rb * 52429u) >> 19;
-                const unsigned bb = rb - rr * 10u;
-                sh.hcup.u.ap[bb][rr][hh ^ (rr & 1u)] = __ldg(
-                    reinterpret_cast<const uint4 *>(prim_codes + static_cast<std::size_t>(rr) * 320u + bb * 32u) + hh);
-                sh.hcup.u.ar[bb][rr][hh ^ (rr & 1u)] = __ldg(
-                    reinterpret_cast<const uint4 *>(res_codes + static_cast<std::size_t>(rr) * 320u + bb * 32u) + hh);
-                if (hh == 0u)
+                const unsigned r_blks_s = static_cast<unsigned>(w.blocks_per_row);
+                const unsigned r_dim_s = r_blks_s << 5;
+                const unsigned total_act_u4 = static_cast<unsigned>(live_rows) * (r_blks_s << 1);
+                for (unsigned idx = tid; idx < total_act_u4; idx += 256u)
                 {
-                    sh.hcup.u.sp[bb][rr] = __ldg(prim_scales + static_cast<std::size_t>(rr) * 10u + bb);
-                    sh.hcup.u.sr[bb][rr] = __ldg(res_scales + static_cast<std::size_t>(rr) * 10u + bb);
+                    const unsigned rb = idx >> 1;
+                    const unsigned hh = idx & 1u;
+                    const unsigned rr = (r_blks_s == 8u) ? (rb >> 3) : ((rb * 52429u) >> 19);
+                    const unsigned bb = rb - rr * r_blks_s;
+                    sh.hcup.u.ap[bb][rr][hh ^ (rr & 1u)] = __ldg(
+                        reinterpret_cast<const uint4 *>(prim_codes + static_cast<std::size_t>(rr) * r_dim_s + bb * 32u) + hh);
+                    sh.hcup.u.ar[bb][rr][hh ^ (rr & 1u)] = __ldg(
+                        reinterpret_cast<const uint4 *>(res_codes + static_cast<std::size_t>(rr) * r_dim_s + bb * 32u) + hh);
+                    if (hh == 0u)
+                    {
+                        sh.hcup.u.sp[bb][rr] = __ldg(prim_scales + static_cast<std::size_t>(rr) * r_blks_s + bb);
+                        sh.hcup.u.sr[bb][rr] = __ldg(res_scales + static_cast<std::size_t>(rr) * r_blks_s + bb);
+                    }
                 }
             }
 
-            const uint4 *pw_p = reinterpret_cast<const uint4 *>(w.payload + static_cast<std::size_t>(col0) * 32u) + lane;
-            const uint16_t *ws_p = static_cast<const uint16_t *>(w.scales) + col0 + lane;
-            uint4 w0{}, w1{};
-            uint16_t s0 = 0u, s1 = 0u;
-            w0 = grouped_verifier::ldGlobalCsU4(pw_p);
-            if (lane < 16u) s0 = grouped_verifier::ldGlobalCsU16(ws_p);
-            pw_p += 20480u; ws_p += 10240u;
-            w1 = grouped_verifier::ldGlobalCsU4(pw_p);
-            if (lane < 16u) s1 = grouped_verifier::ldGlobalCsU16(ws_p);
-            pw_p += 20480u; ws_p += 10240u;
+            // 1-ahead streaming load with in-loop offset & lane-coord recomputation (0B spills on Q8Only!).
+            uint4 w0 = grouped_verifier::ldGlobalCsU4(
+                reinterpret_cast<const uint4 *>(w.payload + static_cast<std::size_t>(col0) * 32u) + lane);
+            uint16_t s0 = (lane < 16u)
+                ? grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + col0 + lane)
+                : 0u;
             __syncthreads();
-
-            const uint32_t wA = __cvta_generic_to_shared(
-                &sh.hcup.u.wu[warp][lane & 15u][(lane >> 4) ^ (lane & 1u)]);
-            const uint32_t apBase = __cvta_generic_to_shared(
-                &sh.hcup.u.ap[0][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]);
-            const uint32_t arBase = __cvta_generic_to_shared(
-                &sh.hcup.u.ar[0][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]);
 
             float pl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float ph[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -943,27 +914,34 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             float rhA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 #pragma unroll 1
-            for (unsigned b = 0u; b < 10u; ++b)
+            for (unsigned b = 0u; b < static_cast<unsigned>(w.blocks_per_row); ++b)
             {
-                uint4 w2{};
-                uint16_t s2 = 0u;
-                if (b + 2u < 10u)
-                {
-                    w2 = grouped_verifier::ldGlobalCsU4(pw_p);
-                    if (lane < 16u) s2 = grouped_verifier::ldGlobalCsU16(ws_p);
-                    pw_p += 20480u; ws_p += 10240u;
-                }
+                const unsigned wc = lane >> 1;
+                const unsigned wh = lane & 1u;
+                const unsigned lr = lane >> 2;
+                const unsigned rc0 = (lane & 3u) * 2u;
+                const unsigned rc1 = rc0 + 1u;
                 sh.hcup.u.wu[warp][wc][wh ^ (wc & 1u)] = w0;
                 const float mw = (lane < 16u) ? __half2float(__ushort_as_half(s0)) : 0.0f;
                 const float ws0 = __shfl_sync(0xffffffffu, mw, lr);
                 const float ws1 = __shfl_sync(0xffffffffu, mw, lr + 8u);
+                if (b + 1u < static_cast<unsigned>(w.blocks_per_row))
+                {
+                    const std::size_t nxt_e = static_cast<std::size_t>(b + 1u) * static_cast<unsigned>(w.n) + col0;
+                    w0 = grouped_verifier::ldGlobalCsU4(
+                        reinterpret_cast<const uint4 *>(w.payload + nxt_e * 32u) + lane);
+                    if (lane < 16u)
+                        s0 = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + nxt_e + lane);
+                }
                 __syncwarp(0xffffffffu);
 
                 uint32_t wa[4], xb[2];
-                grouped_verifier::verifierLdmatrixX4(wa, wA);
-                const uint32_t bo = b * 512u;
+                grouped_verifier::verifierLdmatrixX4(wa, static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh.hcup.u.wu[warp][lane & 15u][(lane >> 4) ^ (lane & 1u)])));
                 {
-                    grouped_verifier::verifierLdmatrixX2(xb, apBase + bo);
+                    const uint32_t ap_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        &sh.hcup.u.ap[b][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]));
+                    grouped_verifier::verifierLdmatrixX2(xb, ap_addr);
                     int32_t d[4] = {0, 0, 0, 0};
                     grouped_verifier::mmaM16N8K32(d, wa, xb);
                     float a0 = sh.hcup.u.sp[b][rc0], a1 = sh.hcup.u.sp[b][rc1];
@@ -973,7 +951,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     pl[3] = __fadd_rn(pl[3], device_native_quantised_contract::singleScaleBlock(d[3], ws1, a1));
                     if (has_hi)
                     {
-                        grouped_verifier::verifierLdmatrixX2(xb, apBase + bo + 256u);
+                        grouped_verifier::verifierLdmatrixX2(xb, ap_addr + 256u);
                         int32_t dh[4] = {0, 0, 0, 0};
                         grouped_verifier::mmaM16N8K32(dh, wa, xb);
                         a0 = sh.hcup.u.sp[b][8u + rc0];
@@ -985,7 +963,9 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     }
                 }
                 {
-                    grouped_verifier::verifierLdmatrixX2(xb, arBase + bo);
+                    const uint32_t ar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        &sh.hcup.u.ar[b][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]));
+                    grouped_verifier::verifierLdmatrixX2(xb, ar_addr);
                     int32_t d[4] = {0, 0, 0, 0};
                     grouped_verifier::mmaM16N8K32(d, wa, xb);
                     float a0 = sh.hcup.u.sr[b][rc0], a1 = sh.hcup.u.sr[b][rc1];
@@ -995,7 +975,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     rlA[3] = __fadd_rn(rlA[3], device_native_quantised_contract::singleScaleBlock(d[3], ws1, a1));
                     if (has_hi)
                     {
-                        grouped_verifier::verifierLdmatrixX2(xb, arBase + bo + 256u);
+                        grouped_verifier::verifierLdmatrixX2(xb, ar_addr + 256u);
                         int32_t dh[4] = {0, 0, 0, 0};
                         grouped_verifier::mmaM16N8K32(dh, wa, xb);
                         a0 = sh.hcup.u.sr[b][8u + rc0];
@@ -1007,16 +987,22 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     }
                 }
                 __syncwarp(0xffffffffu);
-                w0 = w1; s0 = s1; w1 = w2; s1 = s2;
             }
             __syncthreads();
 
+            const unsigned lr = lane >> 2;
+            const unsigned rc0 = (lane & 3u) * 2u;
+            const unsigned rc1 = rc0 + 1u;
+
+            const unsigned n_up = static_cast<unsigned>(w.n);
+            const unsigned H = n_up >> 2;
+            const unsigned h_blks = H >> 5;
             auto st_r = [&](unsigned r, float v0, float v1) __attribute__((always_inline)) {
                 if (static_cast<int>(r) < live_rows)
                 {
                     sh.hcup.rl[br][r][hi16 * 16u + lr] = v0;
                     sh.hcup.rl[br][r][hi16 * 16u + lr + 8u] = v1;
-                    const std::size_t o = static_cast<std::size_t>(r) * 10240u + col0 + lr;
+                    const std::size_t o = static_cast<std::size_t>(r) * n_up + col0 + lr;
                     stGlobalCsF32(read_logits_out + o, v0);
                     stGlobalCsF32(read_logits_out + o + 8u, v1);
                 }
@@ -1032,21 +1018,21 @@ namespace llaminar2::cuda::grouped_verifier_gdn
 
             for (int r = static_cast<int>(warp); r < live_rows; r += 8)
             {
-                const std::size_t r4 = static_cast<std::size_t>(r) * 10240u + ch0 + lane;
+                const std::size_t r4 = static_cast<std::size_t>(r) * n_up + ch0 + lane;
                 float sum = 0.0f;
 #pragma unroll
                 for (int b = 0; b < 4; ++b)
                     sum = qwen4exp::branch_norm_native::appendReadBranch(
-                        sum, sh.hcup.rl[b][r][lane], __ldg(normalized_branches + r4 + static_cast<std::size_t>(b) * 2560u));
+                        sum, sh.hcup.rl[b][r][lane], __ldg(normalized_branches + r4 + static_cast<std::size_t>(b) * H));
                 sum = __fmul_rn(sum, 0.25f);
-                const std::size_t r1 = static_cast<std::size_t>(r) * 2560u + ch0 + lane;
+                const std::size_t r1 = static_cast<std::size_t>(r) * H + ch0 + lane;
                 if (mixed_out != nullptr)
                     mixed_out[r1] = sum;
                 if (mixed_fp16 != nullptr)
                     mixed_fp16[r1] = __float2half_rn(sum);
                 const std::size_t qb = block_major
                     ? (static_cast<std::size_t>(blk) * static_cast<unsigned>(row_capacity) + static_cast<unsigned>(r))
-                    : (static_cast<std::size_t>(r) * 80u + blk);
+                    : (static_cast<std::size_t>(r) * h_blks + blk);
                 quantizeBlock32WithSum<WriteActSums>(
                     sum, q8_codes_out + qb * 32u, q8_scales_out + qb,
                     (WriteActSums && q8_sums_out != nullptr) ? (q8_sums_out + qb) : nullptr, lane);
@@ -2264,6 +2250,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
     void cudaGroupedVerifierGDNKernel(const __grid_constant__ GroupedVerifierGDNInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierGDNCodebookMode::GeneralCompat);
+        constexpr uint8_t kHcUpCb = (Mode == VerifierGDNCodebookMode::Q5_Q5_HC6) ? 8u : 19u;
         constexpr uint8_t kQkvCb =
             (Mode == VerifierGDNCodebookMode::Q8Only || Mode == VerifierGDNCodebookMode::Q8_Q6 ||
              Mode == VerifierGDNCodebookMode::Q8_Q6_Q8) ? 19u :
@@ -2274,7 +2261,8 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         constexpr uint8_t kOutCb =
             (Mode == VerifierGDNCodebookMode::Q6_Q6 || Mode == VerifierGDNCodebookMode::Q8_Q6 ||
              Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u :
-            (Mode == VerifierGDNCodebookMode::Q5_Q5 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
+            (Mode == VerifierGDNCodebookMode::Q5_Q5 || Mode == VerifierGDNCodebookMode::Q5_Q5_HC6 ||
+             Mode == VerifierGDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
         if (live_rows <= 0 || live_rows > kMaxVerifierRows)
@@ -2296,7 +2284,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 (inv.hc_injection.encoding == WeightEncoding::NativeQuantised);
             const bool bm_p1 =
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                (live_rows >= 2) && (inv.hidden == 2560) && !has_quant_inj_p1 &&
+                (live_rows >= 2) && (inv.hidden == 2048 || inv.hidden == 2560) && !has_quant_inj_p1 &&
                 ((reinterpret_cast<std::uintptr_t>(inv.trunk_out) & 15u) == 0u) &&
                 (!inv.has_previous_write ||
                  (((reinterpret_cast<std::uintptr_t>(inv.prev_write_residual) & 15u) == 0u) &&
@@ -2472,32 +2460,58 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                         detail::q56FastEligible<kZCb, 32u>(inv.z.weights);
                 }
 #endif
-                const bool use_fused_hcup_80 =
-                    (live_rows >= 1) && (live_rows <= 16) && (inv.low_rank == 320) && (inv.hidden == 2560) &&
-                    (inv.hc_up_weights.n == 10240) && (inv.hc_up_weights.blocks_per_row == 10) &&
-                    (num_ctas >= 80) &&
-                    ((reinterpret_cast<std::uintptr_t>(inv.hc_up_weights.payload) & 15u) == 0u);
-                if (use_fused_hcup_80)
+                if constexpr (kHcUpCb == 19u)
                 {
-                    auto *sb_u = static_cast<unsigned char *>(inv.scratch);
-                    auto *mixed_fp16 = (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)
-                        ? reinterpret_cast<__half *>(sb_u + inv.scratch_off[8])
-                        : nullptr;
-                    detail::fastHCUpReadQ8Fused80<kNeedP2Sums, false>(
-                        sh, inv.hc_up_weights, live_rows, inv.row_capacity, bm_p2_w,
-                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.normalized_out, inv.read_logits_out, inv.mixed_out, mixed_fp16,
-                        reinterpret_cast<int8_t *>(sb_u + inv.scratch_off[6]),
-                        reinterpret_cast<float *>(sb_u + inv.scratch_off[7]),
-                        p1_sums, static_cast<unsigned>(cta_id));
-                    grid.sync();
+                    const bool use_fused_hcup_80 =
+                        (live_rows >= 1) && (live_rows <= 16) &&
+                        (inv.low_rank == 256 || inv.low_rank == 320) &&
+                        (inv.hidden == 2048 || inv.hidden == 2560) &&
+                        (inv.hc_up_weights.n == inv.hidden * 4) &&
+                        (inv.hc_up_weights.blocks_per_row == (inv.low_rank >> 5)) &&
+                        (num_ctas >= (inv.hidden >> 5)) &&
+                        ((reinterpret_cast<std::uintptr_t>(inv.hc_up_weights.payload) & 15u) == 0u);
+                    if (use_fused_hcup_80)
+                    {
+                        auto *sb_u = static_cast<unsigned char *>(inv.scratch);
+                        auto *mixed_fp16 = (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)
+                            ? reinterpret_cast<__half *>(sb_u + inv.scratch_off[8])
+                            : nullptr;
+                        detail::fastHCUpReadQ8Fused80<kNeedP2Sums, false>(
+                            sh, inv.hc_up_weights, live_rows, inv.row_capacity, bm_p2_w,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.normalized_out, inv.read_logits_out, inv.mixed_out, mixed_fp16,
+                            reinterpret_cast<int8_t *>(sb_u + inv.scratch_off[6]),
+                            reinterpret_cast<float *>(sb_u + inv.scratch_off[7]),
+                            p1_sums, static_cast<unsigned>(cta_id));
+                        grid.sync();
+                    }
+                    else
+                    {
+                        grouped_verifier::verifierTwoTermUpQ8Fast(
+                            inv.hc_up_weights, live_rows,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.read_logits_out, sh.proj, cta_id, num_ctas);
+                        grid.sync();
+                        auto *sb_r = static_cast<unsigned char *>(inv.scratch);
+                        auto *mixed_fp16 = (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)
+                            ? reinterpret_cast<__half *>(sb_r + inv.scratch_off[8])
+                            : nullptr;
+                        detail::fastHCReadNormQ8Exact<kNeedP2Sums>(
+                            live_rows, inv.row_capacity, bm_p2_w, inv.hidden, inv.normalized_out, inv.read_logits_out,
+                            inv.mixed_out, mixed_fp16,
+                            reinterpret_cast<int8_t *>(sb_r + inv.scratch_off[6]),
+                            reinterpret_cast<float *>(sb_r + inv.scratch_off[7]),
+                            p1_sums, cta_id, num_ctas);
+                        grid.sync();
+                    }
                 }
                 else
                 {
-                    grouped_verifier::verifierTwoTermUpQ8Fast(
-                        inv.hc_up_weights, live_rows,
-                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.read_logits_out, sh.proj, cta_id, num_ctas);
+                    const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
+                    for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
+                        grouped_verifier::verifierTwoTermUpTile256<kHcUpCb>(
+                            inv.hc_up_weights, tile << 8, live_rows,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
                     grid.sync();
                     auto *sb_r = static_cast<unsigned char *>(inv.scratch);
                     auto *mixed_fp16 = (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)

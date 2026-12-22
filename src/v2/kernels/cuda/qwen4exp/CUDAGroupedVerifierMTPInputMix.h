@@ -30,6 +30,9 @@ namespace llaminar2::cuda::grouped_verifier_mtp_input_mix
     {
         M1Q8Fast = 0,
         MultiRowQ8Fast,
+        MultiRowQ6Fast,
+        MultiRowQ5Fast,
+        MultiRowQ4Fast,
         GeneralCompat,
     };
 

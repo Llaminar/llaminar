@@ -365,34 +365,44 @@ namespace llaminar2::cuda::retained_prefill_gdn
             const int chunk_len = gdnShortConvChunkLen(live_rows, n_qkv, num_ctas);
             const int n_tchunks = (live_rows + chunk_len - 1) / chunk_len;
             // Load-balanced QK/V wave split reusing the single compact loop body (0 .text bloat, 0-ULP!):
-            // - num_ctas >= 164 (RTX 3090 2 CTAs/SM): exact 80 QK (10*8) + 84 V (7*12) = 164 CTAs (-5.54 us/L vs 112/48!)
-            // - 160 <= num_ctas < 164: 112 QK (14*8) + 48 V (4*12) = 160 CTAs.
+            // - n_qkv=5120, key_span=1024 (QFN): 80 QK (10*8) + 84 V (7*12) = 164 CTAs (or 112+48=160)
+            // - n_qkv=4096, key_span=1024 (Qwen4-35B TP=2): 96 QK (12*8) + 64 V (8*8) = 160 CTAs
+            // - n_qkv=8192, key_span=2048 (Qwen4-35B TP=1): 96 QK (6*16) + 64 V (4*16) = 160 CTAs
             const bool split_80_84 = fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
                 (n_qkv == 5120) && (key_span == 1024) && (num_ctas >= 164);
             const bool split_112_48 = !split_80_84 && fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
                 (n_qkv == 5120) && (key_span == 1024) && (num_ctas >= 160);
-            const int total_tasks = split_80_84 ? 164 : (split_112_48 ? 160 : (n_tchunks * n_ch_blocks));
+            const bool split_q4_96_64 = fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
+                (((n_qkv == 4096) && (key_span == 1024)) || ((n_qkv == 8192) && (key_span == 2048))) &&
+                (num_ctas >= 160);
+            const int total_tasks = split_80_84 ? 164
+                : ((split_112_48 || split_q4_96_64) ? 160 : (n_tchunks * n_ch_blocks));
 
             for (int task = cta_id; task < total_tasks; task += num_ctas)
             {
                 int cb, t0, t1;
-                if (split_80_84 || split_112_48)
+                if (split_80_84 || split_112_48 || split_q4_96_64)
                 {
-                    const int qk_tasks = split_80_84 ? 80 : 112;
+                    const int qk_tasks = split_80_84 ? 80 : (split_112_48 ? 112 : 96);
                     if (task < qk_tasks)
                     {
-                        const int tc = task >> 3;
-                        cb = task & 7;
-                        const int cl = split_80_84 ? ((live_rows + 9) / 10) : ((live_rows + 13) / 14);
+                        const int qk_cbs = qk_end >> 8;
+                        const int tc = task / qk_cbs;
+                        cb = task - tc * qk_cbs;
+                        const int qk_chunks = qk_tasks / qk_cbs;
+                        const int cl = (live_rows + qk_chunks - 1) / qk_chunks;
                         t0 = tc * cl;
                         t1 = min(live_rows, t0 + cl);
                     }
                     else
                     {
+                        const int qk_cbs = qk_end >> 8;
+                        const int v_cbs = n_ch_blocks - qk_cbs;
                         const int vt = task - qk_tasks;
-                        const int tc = vt / 12;
-                        cb = 8 + (vt - tc * 12);
-                        const int cl = split_80_84 ? ((live_rows + 6) / 7) : ((live_rows + 3) >> 2);
+                        const int tc = vt / v_cbs;
+                        cb = qk_cbs + (vt - tc * v_cbs);
+                        const int v_chunks = (total_tasks - qk_tasks) / v_cbs;
+                        const int cl = (live_rows + v_chunks - 1) / v_chunks;
                         t0 = tc * cl;
                         t1 = min(live_rows, t0 + cl);
                     }
@@ -2316,11 +2326,13 @@ namespace llaminar2::cuda::retained_prefill_gdn
     void cudaRetainedPrefillGDNKernel(const __grid_constant__ PrefillGDNInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillGDNCodebookMode::GeneralCompat);
+        constexpr uint8_t kHcUpCb = (Mode == PrefillGDNCodebookMode::Q5_Q5_HC6) ? 8u : 19u;
         constexpr uint8_t kQkvCb =
             (Mode == PrefillGDNCodebookMode::Q8Only || Mode == PrefillGDNCodebookMode::Q8_Q6 ||
              Mode == PrefillGDNCodebookMode::Q8_Q6_Q8) ? 19u :
             (Mode == PrefillGDNCodebookMode::Q6_Q8 || Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q6_Q5) ? 8u :
             (Mode == PrefillGDNCodebookMode::Q5_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q5 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q5_HC6 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q6_Q5 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 7u : 5u;
         constexpr uint8_t kZCb =
@@ -2329,7 +2341,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
         constexpr uint8_t kOutCb =
             (Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q8_Q6 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 8u :
-            (Mode == PrefillGDNCodebookMode::Q5_Q5 || Mode == PrefillGDNCodebookMode::Q6_Q5 ||
+            (Mode == PrefillGDNCodebookMode::Q5_Q5 || Mode == PrefillGDNCodebookMode::Q5_Q5_HC6 ||
+             Mode == PrefillGDNCodebookMode::Q6_Q5 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q5) ? 7u :
             (Mode == PrefillGDNCodebookMode::Q4_Q4) ? 5u : 19u;
 
@@ -2370,14 +2383,14 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 sh.norm_work.red, live_rows, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
                 inv.trunk_out, inv.norm_gain,
-                kCompat ? inv.normalized_out : nullptr,
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? inv.normalized_out : nullptr,
                 reinterpret_cast<int8_t *>(sptr(0)),
                 reinterpret_cast<float *>(sptr(1)),
                 kCompat ? reinterpret_cast<int16_t *>(sptr(2)) : nullptr,
                 inv.injection, inv.injection_out, cta_id, num_ctas,
                 sh.norm_work.row,
                 (inv.low_rank >= 64) ? reinterpret_cast<float *>(sptr(3)) : nullptr,
-                kCompat ? nullptr : reinterpret_cast<float *>(sptr(2)));
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? nullptr : reinterpret_cast<float *>(sptr(2)));
             grid_sync();
             retained_prefill::phasePrefillHCFoldInjection(
                 inv.injection, (inv.low_rank >= 64) ? reinterpret_cast<float *>(sptr(3)) : nullptr,
@@ -2441,9 +2454,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 (!kCompat && s_gdn_ctx[3] > 1) ? inv.read_logits_out : nullptr, s_gdn_ctx[3]);
             grid_sync();
 
-            if constexpr (!kCompat)
+            if constexpr (!kCompat && (kHcUpCb == 19u || kHcUpCb == 8u))
             {
-                retained_prefill::persistentFusedHCUpReadQ8(
+                retained_prefill::persistentFusedHCUpReadQ8<kHcUpCb>(
                     sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_up.quantised, live_rows, inv.hidden,
                     inv.trunk_out, inv.norm_gain, reinterpret_cast<const float *>(sptr(2)),
@@ -2452,6 +2465,21 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     reinterpret_cast<float *>(sptr(8)),
                     nullptr,
                     cta_id, num_ctas);
+                grid_sync();
+            }
+            else if constexpr (!kCompat)
+            {
+                retained_prefill::persistentTwoTermImmaGemm<kHcUpCb>(
+                    sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                    inv.hc_up.quantised, live_rows, inv.read_logits_out, cta_id, num_ctas);
+                grid_sync();
+                retained_prefill::phasePrefillHCReadNormQ8(
+                    sh.norm_256, live_rows, inv.hidden, inv.normalized_out, inv.read_logits_out, inv.mixed_out,
+                    false, nullptr, 0.0f, false, nullptr,
+                    reinterpret_cast<int8_t *>(sptr(7)),
+                    reinterpret_cast<float *>(sptr(8)),
+                    nullptr,
+                    nullptr, nullptr, cta_id, num_ctas);
                 grid_sync();
             }
             else
@@ -2540,7 +2568,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 {
                     const int tm128 = (live_rows + 127) / 128;
                     const int tm64 = (live_rows + 63) / 64;
-                    const int q_t = tm128 * ((inv.w_qkv.quantised.n + 127) / 128);
+                    const int q_t = (kQkvCb == 7u)
+                        ? (tm64 * ((inv.w_qkv.quantised.n + 63) / 64))
+                        : (tm128 * ((inv.w_qkv.quantised.n + 127) / 128));
                     const int z_t = tm64 * ((inv.w_z.quantised.n + 63) / 64);
                     s_gdn_ctx[6] = (cta_id + num_ctas - (q_t % num_ctas)) % num_ctas;
                     const int qz_rem = (q_t + z_t) % num_ctas;
@@ -2556,7 +2586,16 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     }
                 }
                 __syncthreads();
-                if constexpr (kQkvCb == 8u || kQkvCb == 7u)
+                if constexpr (kQkvCb == 7u)
+                {
+                    // Q5_K (CB=7): V2Imma64x64BK64 doubles superblock amortization, halves barriers,
+                    // cuts M=437 row padding 15%->2.5%, and eliminates Wave-2 idle on 160 CTAs!
+                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<7u, retained_prefill::PrefillEpilogueKind::DirectStore>(
+                        sh.v2_imma64, reinterpret_cast<const int8_t *>(sptr(7)), reinterpret_cast<const float *>(sptr(8)),
+                        inv.w_qkv.quantised, live_rows, inv.qkv_out, nullptr, inv.w_qkv.n, cta_id, num_ctas);
+                    asm volatile("" ::: "memory");
+                }
+                else if constexpr (kQkvCb == 8u)
                 {
                     retained_prefill_gdn_qsa::persistentV2Imma128x128BK32<kQkvCb, retained_prefill::PrefillEpilogueKind::DirectStore>(
                         sh.v2_imma128, reinterpret_cast<const int8_t *>(sptr(7)), reinterpret_cast<const float *>(sptr(8)),

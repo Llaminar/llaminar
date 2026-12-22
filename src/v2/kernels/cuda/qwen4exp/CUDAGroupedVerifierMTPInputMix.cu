@@ -473,7 +473,7 @@ namespace
      * all 4 branches; FastQ8=false routes every K32 block through `retainedNativeQuantisedBlockDynamic`
      * covering all 19 supported NativeQuantised codebooks with compact `.text` and 0B spills.
      */
-    template <bool FastQ8>
+    template <std::uint8_t CodebookId>
     __global__ __launch_bounds__(kThreads, 2)
     void cudaGroupedVerifierMTPInputMixGeneralKernel(
         const __grid_constant__ GroupedVerifierMTPInputMixInvocation inv)
@@ -543,12 +543,17 @@ namespace
                         if (b < blocks_h)
                         {
                             float t = 0.0f;
-                            if constexpr (FastQ8)
+                            if constexpr (CodebookId == 19u)
                             {
                                 const std::size_t lin = static_cast<std::size_t>(b) * n + col;
                                 const float ws = __half2float(__ushort_as_half(ldGlobalCsU16(w_scales + lin)));
                                 t = moe::retainedHCQ8Contribution(
                                     w.payload + lin * 32u, q8_emb + b * 32u, ws, sc_emb[b]);
+                            }
+                            else if constexpr (CodebookId != 0u)
+                            {
+                                t = ::llaminar2::cuda::retained_projection::retainedNativeQuantisedBlockContribution<CodebookId>(
+                                    w, b, col, q8_emb + b * 32u, sc_emb[b]);
                             }
                             else
                             {
@@ -563,7 +568,7 @@ namespace
                         else
                         {
                             const unsigned lb = b - blocks_h;
-                            if constexpr (FastQ8)
+                            if constexpr (CodebookId == 19u)
                             {
                                 const std::size_t lin = static_cast<std::size_t>(b) * n + col;
                                 const float ws = __half2float(__ushort_as_half(ldGlobalCsU16(w_scales + lin)));
@@ -572,6 +577,13 @@ namespace
                                 a1 = __fadd_rn(a1, moe::retainedHCQ8Contribution(wp, q8_emb + 2u * H + lb * 32u, ws, sc_emb[2u * blocks_h + lb]));
                                 a2 = __fadd_rn(a2, moe::retainedHCQ8Contribution(wp, q8_emb + 3u * H + lb * 32u, ws, sc_emb[3u * blocks_h + lb]));
                                 a3 = __fadd_rn(a3, moe::retainedHCQ8Contribution(wp, q8_emb + 4u * H + lb * 32u, ws, sc_emb[4u * blocks_h + lb]));
+                            }
+                            else if constexpr (CodebookId != 0u)
+                            {
+                                a0 = __fadd_rn(a0, ::llaminar2::cuda::retained_projection::retainedNativeQuantisedBlockContribution<CodebookId>(w, b, col, q8_emb + 1u * H + lb * 32u, sc_emb[1u * blocks_h + lb]));
+                                a1 = __fadd_rn(a1, ::llaminar2::cuda::retained_projection::retainedNativeQuantisedBlockContribution<CodebookId>(w, b, col, q8_emb + 2u * H + lb * 32u, sc_emb[2u * blocks_h + lb]));
+                                a2 = __fadd_rn(a2, ::llaminar2::cuda::retained_projection::retainedNativeQuantisedBlockContribution<CodebookId>(w, b, col, q8_emb + 3u * H + lb * 32u, sc_emb[3u * blocks_h + lb]));
+                                a3 = __fadd_rn(a3, ::llaminar2::cuda::retained_projection::retainedNativeQuantisedBlockContribution<CodebookId>(w, b, col, q8_emb + 4u * H + lb * 32u, sc_emb[4u * blocks_h + lb]));
                             }
                             else
                             {
@@ -633,7 +645,7 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     const std::uint8_t fc_cb = inv.fc.weights.codebook_id;
     VerifierMTPInputMixMode mode = VerifierMTPInputMixMode::GeneralCompat;
-    const void *entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<false>);
+    const void *entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<0u>);
     const unsigned blocks_h = static_cast<unsigned>(inv.hidden) >> 5;
     const unsigned fc_kb = static_cast<unsigned>(inv.fc.k_partitions);
     const unsigned fc_bps = static_cast<unsigned>(inv.fc.blocks_per_partition);
@@ -651,8 +663,23 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
         else
         {
             mode = VerifierMTPInputMixMode::MultiRowQ8Fast;
-            entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<true>);
+            entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<19u>);
         }
+    }
+    else if (fc_cb == 8u)
+    {
+        mode = VerifierMTPInputMixMode::MultiRowQ6Fast;
+        entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<8u>);
+    }
+    else if (fc_cb == 7u)
+    {
+        mode = VerifierMTPInputMixMode::MultiRowQ5Fast;
+        entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<7u>);
+    }
+    else if (fc_cb == 5u)
+    {
+        mode = VerifierMTPInputMixMode::MultiRowQ4Fast;
+        entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<5u>);
     }
 
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(

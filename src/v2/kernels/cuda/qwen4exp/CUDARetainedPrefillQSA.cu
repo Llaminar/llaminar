@@ -28,6 +28,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
 namespace detail
 {
     const void *lookupPrefillQSAPreShard1Entry(PrefillQSAPreCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillQSAPreShard2Entry(PrefillQSAPreCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillQSAPreShardCompatEntry(bool skip_hc) noexcept;
     const void *lookupPrefillQSAPostShard1Entry(PrefillQSAPostCodebookMode mode) noexcept;
     const void *lookupPrefillQSAPostShardCompatEntry() noexcept;
@@ -130,6 +131,7 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
         key_fast, query_fast, inj_fast);
 
     const void *entry = detail::lookupPrefillQSAPreShard1Entry(mode, inv.skip_hc_prefix);
+    if (!entry) entry = detail::lookupPrefillQSAPreShard2Entry(mode, inv.skip_hc_prefix);
     if (!entry) entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
 
     if (isPrefillQSAPreCompatCodebookMode(mode))

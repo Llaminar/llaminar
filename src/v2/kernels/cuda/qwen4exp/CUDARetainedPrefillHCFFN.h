@@ -52,6 +52,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         ShardHomB1,
         ShardHomB2,
         ShardIQ1,
+        ShardQ3X,
+        ShardIQ3S,
         GeneralCompat,
     };
 
@@ -101,6 +103,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 return PrefillHCFFNCodebookShard::ShardQ45a;
             if ((gu == bit(7) && (dn == bit(7) || dn == bit(19))) || (gu == bit(19) && dn == bit(19)))
                 return PrefillHCFFNCodebookShard::ShardQ45b;
+            if ((gu == bit(11) || gu == bit(24)) && dn == bit(5))
+                return PrefillHCFFNCodebookShard::ShardQ3X;
+        }
+        if (hc_down_cb == 19 && hc_up_cb == 8 && hc_inj_q8_ok && sh_q86)
+        {
+            if ((gu == bit(12) && dn == bit(11)) ||
+                (gu == bit(11) && dn == bit(24)) ||
+                (gu == bit(24) && dn == bit(5)))
+                return PrefillHCFFNCodebookShard::ShardIQ3S;
         }
         if (hc_q8 && sh_gu_q86_dn_q8)
         {

@@ -1322,7 +1322,9 @@ namespace llaminar2::cuda::grouped_verifier
         int hd_ctas,
         float *__restrict__ tmp2 = nullptr,
         unsigned slots2 = 0u,
-        VerifierProjectShared *sh_opt = nullptr)
+        VerifierProjectShared *sh_opt = nullptr,
+        float *__restrict__ tmp3 = nullptr,
+        unsigned slots3 = 0u)
     {
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
@@ -1437,7 +1439,11 @@ namespace llaminar2::cuda::grouped_verifier
                     float *dst_buf = tmp0;
                     unsigned dst_slots = slots0;
                     unsigned dst_slot = p;
-                    if (p >= slots0 + slots1 && tmp2 != nullptr)
+                    if (p >= slots0 + slots1 + slots2 && tmp3 != nullptr)
+                    {
+                        dst_buf = tmp3; dst_slots = slots3; dst_slot = p - (slots0 + slots1 + slots2);
+                    }
+                    else if (p >= slots0 + slots1 && tmp2 != nullptr)
                     {
                         dst_buf = tmp2; dst_slots = slots2; dst_slot = p - (slots0 + slots1);
                     }
@@ -1543,7 +1549,11 @@ namespace llaminar2::cuda::grouped_verifier
                 float *dst_buf = tmp0;
                 unsigned dst_slots = slots0;
                 unsigned dst_slot = p;
-                if (p >= slots0 + slots1 && tmp2 != nullptr)
+                if (p >= slots0 + slots1 + slots2 && tmp3 != nullptr)
+                {
+                    dst_buf = tmp3; dst_slots = slots3; dst_slot = p - (slots0 + slots1 + slots2);
+                }
+                else if (p >= slots0 + slots1 && tmp2 != nullptr)
                 {
                     dst_buf = tmp2; dst_slots = slots2; dst_slot = p - (slots0 + slots1);
                 }
@@ -1621,7 +1631,11 @@ namespace llaminar2::cuda::grouped_verifier
             {
                 float *dst_buf = tmp0;
                 unsigned dst_slot = p;
-                if (p >= slots0 + slots1 && tmp2 != nullptr)
+                if (p >= slots0 + slots1 + slots2 && tmp3 != nullptr)
+                {
+                    dst_buf = tmp3; dst_slot = p - (slots0 + slots1 + slots2);
+                }
+                else if (p >= slots0 + slots1 && tmp2 != nullptr)
                 {
                     dst_buf = tmp2; dst_slot = p - (slots0 + slots1);
                 }
@@ -2137,7 +2151,8 @@ namespace llaminar2::cuda::grouped_verifier
         int shared_intermediate,
         float *__restrict__ dst_out,
         int dst_stride_n,
-        VerifierProjectShared &sh)
+        VerifierProjectShared &sh,
+        unsigned bps = 1u)
     {
         static_assert(ColsPerCta == 128u || ColsPerCta == 64u || ColsPerCta == 32u);
         constexpr unsigned kSubs = (ColsPerCta == 128u) ? 2u : 1u;
@@ -2145,6 +2160,7 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
         const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+        const unsigned bps_eff = max(1u, bps);
         // Odd-multiple-of-16B padded row stride eliminates 8-way SMEM bank conflicts on [row0][kword] reads!
         const unsigned act_row_stride = (blocks <= 31u) ? (blocks * 32u + 16u) : 1024u;
         int8_t *act_base = &sh.shared_act.codes[0][0];
@@ -2190,6 +2206,8 @@ namespace llaminar2::cuda::grouped_verifier
                 const bool valid_src = src_col < n;
                 const bool valid_l8 = (lane < 8u) && ((col_base + lane) < n);
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float pacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                unsigned rem = bps_eff;
                 if (blocks > 0u)
                 {
                     auto load_sh = [&](unsigned b, uint32_t &b0, uint32_t &b1, uint16_t &sc16) __attribute__((always_inline)) {
@@ -2225,13 +2243,24 @@ namespace llaminar2::cuda::grouped_verifier
                         const float w0 = __shfl_sync(0xffffffffu, my_w, c_lo);
                         const float w1 = __shfl_sync(0xffffffffu, my_w, c_hi);
                         const float sc0 = sh.shared_act.scales[row0][b];
-                        acc[0] = __fadd_rn(acc[0], device_native_quantised_contract::singleScaleBlock(dot[0], w0, sc0));
-                        acc[1] = __fadd_rn(acc[1], device_native_quantised_contract::singleScaleBlock(dot[1], w1, sc0));
+                        pacc[0] = __fadd_rn(pacc[0], device_native_quantised_contract::singleScaleBlock(dot[0], w0, sc0));
+                        pacc[1] = __fadd_rn(pacc[1], device_native_quantised_contract::singleScaleBlock(dot[1], w1, sc0));
                         if (has_hi)
                         {
                             const float sc1 = sh.shared_act.scales[row1][b];
-                            acc[2] = __fadd_rn(acc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
-                            acc[3] = __fadd_rn(acc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
+                            pacc[2] = __fadd_rn(pacc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
+                            pacc[3] = __fadd_rn(pacc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
+                        }
+                        if (--rem == 0u || b + 1u == blocks)
+                        {
+                            acc[0] = __fadd_rn(acc[0], pacc[0]); pacc[0] = 0.0f;
+                            acc[1] = __fadd_rn(acc[1], pacc[1]); pacc[1] = 0.0f;
+                            if (has_hi)
+                            {
+                                acc[2] = __fadd_rn(acc[2], pacc[2]); pacc[2] = 0.0f;
+                                acc[3] = __fadd_rn(acc[3], pacc[3]); pacc[3] = 0.0f;
+                            }
+                            rem = bps_eff;
                         }
                         bm0 = p1_0; bm1 = p1_1; sc0_w = sc1_w;
                         p1_0 = p2_0; p1_1 = p2_1; sc1_w = sc2_w;
@@ -2266,6 +2295,8 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned col = col_base_cta + warp * (kSubs * 8u) + half_lane;
         const bool valid_col = (warp < kActiveWarps) && (half_lane < (kSubs * 8u)) && (col < n);
         float s0 = 0.0f;
+        float p0 = 0.0f;
+        unsigned rem1 = bps_eff;
 #pragma unroll 1
         for (unsigned b = 0u; b < blocks; ++b)
         {
@@ -2281,7 +2312,15 @@ namespace llaminar2::cuda::grouped_verifier
             int32_t d = __dp4a(w4.w, a4.w, __dp4a(w4.z, a4.z, __dp4a(w4.y, a4.y, __dp4a(w4.x, a4.x, 0))));
             d += __shfl_xor_sync(0xffffffffu, d, 1);
             if (half_part == 0u)
-                s0 = __fadd_rn(s0, device_native_quantised_contract::singleScaleBlock(d, ws, sh.shared_act.scales[0][b]));
+            {
+                p0 = __fadd_rn(p0, device_native_quantised_contract::singleScaleBlock(d, ws, sh.shared_act.scales[0][b]));
+                if (--rem1 == 0u || b + 1u == blocks)
+                {
+                    s0 = __fadd_rn(s0, p0);
+                    p0 = 0.0f;
+                    rem1 = bps_eff;
+                }
+            }
         }
         if (half_part == 0u && valid_col)
             dst_out[col] = s0;
@@ -2302,7 +2341,8 @@ namespace llaminar2::cuda::grouped_verifier
         int shared_intermediate,
         float *__restrict__ dst_out,
         int dst_stride_n,
-        VerifierProjectShared &sh)
+        VerifierProjectShared &sh,
+        unsigned bps = 1u)
     {
 #if __CUDA_ARCH__ >= 800
         static_assert(ColsPerCta == 16u || ColsPerCta == 32u || ColsPerCta == 64u);
@@ -2311,6 +2351,7 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned lane = threadIdx.x & 31u;
         const unsigned n = static_cast<unsigned>(w.n);
         const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+        const unsigned bps_eff = max(1u, bps);
         if (warp < kActiveWarps)
         {
             const unsigned col_base = col_base_cta + warp * 8u;
@@ -2347,6 +2388,8 @@ namespace llaminar2::cuda::grouped_verifier
                                      : "=h"(sc) : "l"(w_scales + static_cast<std::size_t>(b) * n + col_base + lane));
                 };
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float pacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                unsigned rem = bps_eff;
                 if (blocks > 0u)
                 {
                     uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
@@ -2379,13 +2422,24 @@ namespace llaminar2::cuda::grouped_verifier
                         const float w0 = __shfl_sync(0xffffffffu, my_w, c_lo);
                         const float w1 = __shfl_sync(0xffffffffu, my_w, c_hi);
                         const float sc0 = sh_q8_s[static_cast<unsigned>(row0) * blocks + b];
-                        acc[0] = __fadd_rn(acc[0], device_native_quantised_contract::singleScaleBlock(dot[0], w0, sc0));
-                        acc[1] = __fadd_rn(acc[1], device_native_quantised_contract::singleScaleBlock(dot[1], w1, sc0));
+                        pacc[0] = __fadd_rn(pacc[0], device_native_quantised_contract::singleScaleBlock(dot[0], w0, sc0));
+                        pacc[1] = __fadd_rn(pacc[1], device_native_quantised_contract::singleScaleBlock(dot[1], w1, sc0));
                         if (has_hi)
                         {
                             const float sc1 = sh_q8_s[static_cast<unsigned>(row1) * blocks + b];
-                            acc[2] = __fadd_rn(acc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
-                            acc[3] = __fadd_rn(acc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
+                            pacc[2] = __fadd_rn(pacc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
+                            pacc[3] = __fadd_rn(pacc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
+                        }
+                        if (--rem == 0u || b + 1u == blocks)
+                        {
+                            acc[0] = __fadd_rn(acc[0], pacc[0]); pacc[0] = 0.0f;
+                            acc[1] = __fadd_rn(acc[1], pacc[1]); pacc[1] = 0.0f;
+                            if (has_hi)
+                            {
+                                acc[2] = __fadd_rn(acc[2], pacc[2]); pacc[2] = 0.0f;
+                                acc[3] = __fadd_rn(acc[3], pacc[3]); pacc[3] = 0.0f;
+                            }
+                            rem = bps_eff;
                         }
                         v0 = v1; v1 = vn;
                         s01 = (s01 >> 16) | (static_cast<uint32_t>(sn) << 16);
@@ -2413,7 +2467,7 @@ namespace llaminar2::cuda::grouped_verifier
         __syncthreads();
 #else
         (void)w; (void)col_base_cta; (void)live_rows; (void)sh_q8_c; (void)sh_q8_s;
-        (void)shared_intermediate; (void)dst_out; (void)dst_stride_n; (void)sh;
+        (void)shared_intermediate; (void)dst_out; (void)dst_stride_n; (void)sh; (void)bps;
 #endif
     }
 
@@ -2684,8 +2738,9 @@ namespace llaminar2::cuda::grouped_verifier
             {
                 const uint32_t idx = ((pkt.indices[g >> 2] >> (8 * (g & 3))) & 0xffu) |
                                      (((pkt.high_indices >> g) & 1u) << 8);
+                const uint32_t grid_w = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(d_iq3s_grid + idx);
                 w_words[g] = static_cast<int32_t>(
-                    verifier_iq3_apply_signs(__ldg(d_iq3s_grid + idx), (pkt.signs >> (4 * g)) & 0xfu));
+                    verifier_iq3_apply_signs(grid_w, (pkt.signs >> (4 * g)) & 0xfu));
             }
         }
         else if constexpr (CodebookId == 12)
@@ -2701,8 +2756,9 @@ namespace llaminar2::cuda::grouped_verifier
             for (int g = 0; g < 8; ++g)
             {
                 const uint32_t idx = (((g < 4) ? idx0 : idx1) >> (8 * (g & 3))) & 0xffu;
+                const uint32_t grid_w = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(d_iq3xxs_grid + idx);
                 w_words[g] = static_cast<int32_t>(
-                    verifier_iq3_apply_signs(__ldg(d_iq3xxs_grid + idx), (signs >> (4 * g)) & 0xfu));
+                    verifier_iq3_apply_signs(grid_w, (signs >> (4 * g)) & 0xfu));
             }
         }
 #endif

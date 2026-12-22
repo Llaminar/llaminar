@@ -30,6 +30,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_head
         M1Q8SingleFast = 0,
         M1Q8TwoTermFast,
         GeneralQ8Fast,
+        GeneralQ6Fast,
+        GeneralQ5Fast,
+        GeneralQ4Fast,
+        GeneralQ8Q6Fast,
         GeneralCompat,
     };
 

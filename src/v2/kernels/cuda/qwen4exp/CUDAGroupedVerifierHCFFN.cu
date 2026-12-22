@@ -30,10 +30,12 @@ namespace detail
     const void *lookupVerifierHCFFNShard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNM1Shard1Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNM1Shard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNM1Shard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNM1Shard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNM1Shard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -104,11 +106,15 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
 
     const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
     const bool rt_bps1 = (inv.routed_down_k_partitions == (inv.routed_intermediate / 32));
-    const bool sh_bps1 = (!has_shared) || (inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
+    const bool sh_bps1 = (!has_shared) ||
+        (inv.shared_down.k_partitions == (inv.shared_intermediate / 32)) ||
+        ((inv.shared_down.weights.codebook_id == 19u || inv.shared_down.weights.codebook_id == 8u) &&
+         inv.shared_down.blocks_per_partition >= 1);
     const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
     const bool hc_q8_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u);
+    const bool hc_q8_hc6_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 8u);
     const bool hc_iq4_ok =
         (inv.hc_down.weights.codebook_id == 19u || inv.hc_down.weights.codebook_id == 4u) &&
         (inv.hc_up_weights.codebook_id == 19u || inv.hc_up_weights.codebook_id == 4u);
@@ -131,13 +137,16 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         : PrefillHCFFNCodebookShard::GeneralCompat;
     if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
         shard != PrefillHCFFNCodebookShard::ShardIQd &&
+        !(shard == PrefillHCFFNCodebookShard::ShardIQ3S && hc_q8_hc6_ok && hc_allwarp_shape_ok) &&
         !hc_allwarp_ok)
     {
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
     }
 
     const bool hc_m1_ok = hc_allwarp_shape_ok &&
-        (hc_q8_ok || (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok));
+        (hc_q8_ok ||
+         (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok) ||
+         (shard == PrefillHCFFNCodebookShard::ShardIQ3S && hc_q8_hc6_ok));
     const void *entry = nullptr;
     bool uses_m1_kernel = false;
     if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_m1_ok)
@@ -146,12 +155,14 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard2Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard3Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard4Entry(shard);
+        if (!entry) entry = detail::lookupVerifierHCFFNM1Shard5Entry(shard);
         uses_m1_kernel = (entry != nullptr);
     }
     if (!entry) entry = detail::lookupVerifierHCFFNShard1Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard2Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard3Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard4Entry(shard);
+    if (!entry) entry = detail::lookupVerifierHCFFNShard5Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShardCompatEntry();
 
     // 23,072 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave M1 DN!).

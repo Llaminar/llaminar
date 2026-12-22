@@ -197,6 +197,22 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 else if (w.codebook_id == 8u)  LLAMINAR_RED_SHARD(8);
                 else                           LLAMINAR_RED_SHARD(19);
             }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+            {
+                if (w.codebook_id == 11u)      LLAMINAR_RED_SHARD(11);
+                else if (w.codebook_id == 24u) LLAMINAR_RED_SHARD(24);
+                else if (w.codebook_id == 5u)  LLAMINAR_RED_SHARD(5);
+                else                           LLAMINAR_RED_SHARD(19);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+            {
+                if (w.codebook_id == 12u)      LLAMINAR_RED_SHARD(12);
+                else if (w.codebook_id == 11u) LLAMINAR_RED_SHARD(11);
+                else if (w.codebook_id == 24u) LLAMINAR_RED_SHARD(24);
+                else if (w.codebook_id == 5u)  LLAMINAR_RED_SHARD(5);
+                else if (w.codebook_id == 8u)  LLAMINAR_RED_SHARD(8);
+                else                           LLAMINAR_RED_SHARD(19);
+            }
             else
             {
                 switch (w.codebook_id)
@@ -258,6 +274,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 return need(verifierScaleModeOf<13>()) || need(verifierScaleModeOf<14>()) || need(verifierScaleModeOf<15>()) || need(verifierScaleModeOf<8>()) || need(verifierScaleModeOf<19>());
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
                 return need(verifierScaleModeOf<10>()) || need(verifierScaleModeOf<16>()) || need(verifierScaleModeOf<17>()) || need(verifierScaleModeOf<8>()) || need(verifierScaleModeOf<19>());
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+                return need(verifierScaleModeOf<11>()) || need(verifierScaleModeOf<24>()) || need(verifierScaleModeOf<5>()) || need(verifierScaleModeOf<19>());
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                return need(verifierScaleModeOf<12>()) || need(verifierScaleModeOf<11>()) || need(verifierScaleModeOf<24>()) || need(verifierScaleModeOf<5>()) || need(verifierScaleModeOf<8>()) || need(verifierScaleModeOf<19>());
             else
                 return true;
         }
@@ -427,6 +447,39 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 else if (w.codebook_id == 17u) LLAMINAR_DEC_COL_CB(17);
                 else if (w.codebook_id == 8u)  LLAMINAR_DEC_COL_CB(8);
                 else                           LLAMINAR_DEC_COL_CB(19);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+            {
+                if constexpr (!IsDown)
+                {
+                    if (w.codebook_id == 11u)      LLAMINAR_DEC_COL_CB(11);
+                    else if (w.codebook_id == 24u) LLAMINAR_DEC_COL_CB(24);
+                    else                           LLAMINAR_DEC_COL_CB(19);
+                }
+                else
+                {
+                    if (w.codebook_id == 5u)       LLAMINAR_DEC_COL_CB(5);
+                    else                           LLAMINAR_DEC_COL_CB(19);
+                }
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+            {
+                if constexpr (!IsDown)
+                {
+                    if (w.codebook_id == 12u)      LLAMINAR_DEC_COL_CB(12);
+                    else if (w.codebook_id == 11u) LLAMINAR_DEC_COL_CB(11);
+                    else if (w.codebook_id == 24u) LLAMINAR_DEC_COL_CB(24);
+                    else if (w.codebook_id == 8u)  LLAMINAR_DEC_COL_CB(8);
+                    else                           LLAMINAR_DEC_COL_CB(19);
+                }
+                else
+                {
+                    if (w.codebook_id == 11u)      LLAMINAR_DEC_COL_CB(11);
+                    else if (w.codebook_id == 24u) LLAMINAR_DEC_COL_CB(24);
+                    else if (w.codebook_id == 5u)  LLAMINAR_DEC_COL_CB(5);
+                    else if (w.codebook_id == 8u)  LLAMINAR_DEC_COL_CB(8);
+                    else                           LLAMINAR_DEC_COL_CB(19);
+                }
             }
             else
             {
@@ -1603,7 +1656,25 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
             const int lr_up = kCompat ? live_rows : sh.loop_meta[7];
             const bool apply_ffn_norm_loc = (inv.ffn_norm_gain != nullptr);
-            if constexpr (!kAllowSlowHC && Shard != PrefillHCFFNCodebookShard::ShardIQ1 &&
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+            {
+                const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
+                for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
+                    grouped_verifier::verifierTwoTermUpTile256<8>(
+                        inv.hc_up_weights, tile << 8, lr_up,
+                        down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                grid.sync();
+                grouped_verifier::verifierHCReadNormQ8(
+                    sh.proj, lr_up, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
+                    apply_ffn_norm_loc, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                    reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
+                    reinterpret_cast<float *>(sb + inv.scratch_off[7]),
+                    inv.shared_gate_inp,
+                    reinterpret_cast<float *>(sb + inv.scratch_off[9]),
+                    cta_id, num_ctas, nullptr);
+                grid.sync();
+            }
+            else if constexpr (!kAllowSlowHC && Shard != PrefillHCFFNCodebookShard::ShardIQ1 &&
                               Shard != PrefillHCFFNCodebookShard::ShardHomA1 &&
                               Shard != PrefillHCFFNCodebookShard::ShardHomB1 &&
                               Shard != PrefillHCFFNCodebookShard::ShardHomB2)
@@ -1612,9 +1683,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 if (!apply_ffn_norm_loc &&
                     (inv.hc_up_weights.codebook_id == 19u) &&
                     (lr_up >= 1) && (lr_up <= 16) &&
-                    (inv.low_rank == 320) && (inv.hidden == 2560) &&
-                    (inv.hc_up_weights.n == 10240) && (inv.hc_up_weights.blocks_per_row == 10) &&
-                    (num_ctas >= 80) &&
+                    (inv.low_rank == 256 || inv.low_rank == 320) &&
+                    (inv.hidden == 2048 || inv.hidden == 2560) &&
+                    (inv.hc_up_weights.n == inv.hidden * 4) &&
+                    (inv.hc_up_weights.blocks_per_row == (inv.low_rank >> 5)) &&
+                    (num_ctas >= (inv.hidden >> 5)) &&
                     ((reinterpret_cast<std::uintptr_t>(inv.hc_up_weights.payload) & 15u) == 0u))
                 {
                     roofline_detail::gvFastHCUpReadQ8Fused80(
@@ -2486,7 +2559,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     reinterpret_cast<const int8_t *>(spq + inv.scratch_off[15]),
                                     reinterpret_cast<const float *>(spq + inv.scratch_off[16]),
                                     inv.shared_intermediate,
-                                    inv.shared_output, inv.hidden, sh.proj);
+                                    inv.shared_output, inv.hidden, sh.proj,
+                                    static_cast<unsigned>(inv.shared_down.blocks_per_partition));
                             }
                         }
                         else
@@ -2499,7 +2573,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 grouped_verifier::verifierSharedQ8DownFromF32<64u>(
                                     inv.shared_down.weights, static_cast<unsigned>(task) << 6, lr,
                                     sh_g, sh_u, inv.shared_intermediate,
-                                    inv.shared_output, inv.hidden, sh.proj);
+                                    inv.shared_output, inv.hidden, sh.proj,
+                                    static_cast<unsigned>(inv.shared_down.blocks_per_partition));
                             }
                         }
                     }
@@ -3007,10 +3082,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                                Shard == PrefillHCFFNCodebookShard::ShardIQb ||
                                Shard == PrefillHCFFNCodebookShard::ShardIQd ||
-                               Shard == PrefillHCFFNCodebookShard::ShardHomA1)
+                               Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
+                               Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
+                               Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
             {
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
-                              Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                              Shard == PrefillHCFFNCodebookShard::ShardIQd ||
+                              Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
                 {
                     sh.proj.dp16.iq2_lut[threadIdx.x] =
                         __ldg(::llaminar2::cuda_native_quantised::d_iq3xxs_grid + threadIdx.x);
@@ -3115,6 +3193,24 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     else if (wg->codebook_id == 6u)
                                         kind = (r_cnt_gu <= 4) ? 6 : 106;
                                 }
+                                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ3X)
+                                {
+                                    if (wg->codebook_id == 24u &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<24>(*wg) &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<24>(*wu))
+                                        kind = (r_cnt_gu <= 4) ? 24 : 124;
+                                }
+                                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                                {
+                                    if (wg->codebook_id == 12u &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<12>(*wg) &&
+                                        grouped_verifier::verifierUsesPrimaryMetadataForm<12>(*wu))
+                                        kind = (r_cnt_gu <= 4) ? 12 : 112;
+                                    else if (wg->codebook_id == 24u &&
+                                             grouped_verifier::verifierUsesPrimaryMetadataForm<24>(*wg) &&
+                                             grouped_verifier::verifierUsesPrimaryMetadataForm<24>(*wu))
+                                        kind = (r_cnt_gu <= 4) ? 24 : 124;
+                                }
                                 if (kind != 0)
                                 {
                                     const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sbp + inv.scratch_off[12])[eid];
@@ -3181,9 +3277,17 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             if (kind == 12) roofline_detail::gvLargeQuantDualGateUpDp4a32<12, true>(&sh.proj);
                             else roofline_detail::gvDual32LdmTmmaSwiGLU<12>(&sh.proj);
                         }
-                        else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQb)
+                        else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQb ||
+                                           Shard == PrefillHCFFNCodebookShard::ShardQ3X)
                         {
                             if (kind == 24) roofline_detail::gvLargeQuantDualGateUpDp4a32<24, true>(&sh.proj);
+                            else roofline_detail::gvDual32LdmTmmaSwiGLU<24>(&sh.proj);
+                        }
+                        else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ3S)
+                        {
+                            if (kind == 12) roofline_detail::gvLargeQuantDualGateUpDp4a32<12, true>(&sh.proj);
+                            else if (kind == 112) roofline_detail::gvDual32LdmTmmaSwiGLU<12>(&sh.proj);
+                            else if (kind == 24) roofline_detail::gvLargeQuantDualGateUpDp4a32<24, true>(&sh.proj);
                             else roofline_detail::gvDual32LdmTmmaSwiGLU<24>(&sh.proj);
                         }
                         else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
@@ -3470,7 +3574,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                      Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                      Shard == PrefillHCFFNCodebookShard::ShardIQb ||
                      Shard == PrefillHCFFNCodebookShard::ShardIQd ||
-                     Shard == PrefillHCFFNCodebookShard::ShardHomA1);
+                     Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
+                     Shard == PrefillHCFFNCodebookShard::ShardQ3X ||
+                     Shard == PrefillHCFFNCodebookShard::ShardIQ3S);
 #else
                 constexpr bool kSkippedPreQ8 = false;
 #endif
@@ -3877,10 +3983,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             (Shard != PrefillHCFFNCodebookShard::ShardIQb) &&
                             (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
                             (Shard != PrefillHCFFNCodebookShard::ShardHomA1);
-                        detail::dispatchVerifierDirectDownFromF32<Shard, kDownFallbackMma, false, kAlwaysPreQ8Down>(
+                        constexpr bool kDownPartBps =
+                            (Shard == PrefillHCFFNCodebookShard::ShardIQ3S);
+                        const unsigned down_bps_arg = is_sh_cur
+                            ? static_cast<unsigned>(inv.shared_down.blocks_per_partition)
+                            : 1u;
+                        detail::dispatchVerifierDirectDownFromF32<Shard, kDownFallbackMma, kDownPartBps, kAlwaysPreQ8Down>(
                             *d_ptr, col_b, r_cnt, is_sh_cur ? nullptr : pk_v,
                             act_p0, act_p1, kAlwaysPreQ8Down || (!is_sh_cur), row_base, inter_dim, sh.proj,
-                            out_v, inv.hidden, !is_sh_cur, inv.top_k);
+                            out_v, inv.hidden, !is_sh_cur, inv.top_k, down_bps_arg);
                     }
                 }
                 __syncthreads();

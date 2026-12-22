@@ -32,6 +32,7 @@ namespace detail
     const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard, int iqd_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard, int iq2_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupPrefillHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -135,6 +136,7 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard, iqd_sub_mode);
         if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
         if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
+        if (!entry) entry = detail::lookupPrefillHCFFNShard5Entry(shard);
         if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
     }
 

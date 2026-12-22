@@ -29,6 +29,7 @@ namespace detail
 {
     const void *lookupPrefillGDNShard1Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillGDNShard2Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillGDNShard3Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillGDNShardCompatEntry(bool skip_hc) noexcept;
 } // namespace detail
 
@@ -126,6 +127,8 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
     const void *entry = detail::lookupPrefillGDNShard1Entry(mode, inv.skip_hc_prefix);
     if (!entry)
         entry = detail::lookupPrefillGDNShard2Entry(mode, inv.skip_hc_prefix);
+    if (!entry)
+        entry = detail::lookupPrefillGDNShard3Entry(mode, inv.skip_hc_prefix);
     if (!entry)
         entry = detail::lookupPrefillGDNShardCompatEntry(inv.skip_hc_prefix);
 

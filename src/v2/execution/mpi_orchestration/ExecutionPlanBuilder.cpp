@@ -311,9 +311,12 @@ namespace llaminar2
             const bool measured_verifier = (graph_maximum == 2 || graph_maximum == 15) &&
                 resolveMTPMaximumExecutionDraftDepth(mtp) == graph_maximum;
             const auto profile = mtpProfileForDomain(devices, ranks, inventory);
-            const bool ordinary_qfn = model.name == "qwen4exp" && model.n_layers == 48 &&
-                model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
-                model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
+            const bool ordinary_qfn = model.name == "qwen4exp" &&
+                ((model.n_layers == 48 && model.hidden_size == 2560 && model.intermediate_size == 640 &&
+                  model.n_heads == 24) ||
+                 (model.n_layers == 40 && model.hidden_size == 2048 && model.intermediate_size == 512 &&
+                  model.n_heads == 16)) &&
+                model.vocab_size == 248320 && model.n_kv_heads == 2 && model.head_dim == 256 &&
                 model.terminal_head_source.present;
             const bool ordinary_nemochonk = model.name == "nemochonk" && model.n_layers == 40 &&
                 model.hidden_size == 3072 && model.vocab_size == 262144 &&

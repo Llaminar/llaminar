@@ -28,6 +28,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         Q6Fast,
         Q5Fast,
         Q4Fast,
+        Q6Fast_HC6,
         GeneralCompat,
     };
 
@@ -43,7 +44,11 @@ namespace llaminar2::cuda::retained_prefill_qsa
         bool inj_fast_ok = true) noexcept
     {
         if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
-            hc_down_cb != 19u || hc_up_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+            hc_down_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+            return PrefillQSAPreCodebookMode::GeneralCompat;
+        if (hc_up_cb == 8u)
+            return (wq_cb == 8u) ? PrefillQSAPreCodebookMode::Q6Fast_HC6 : PrefillQSAPreCodebookMode::GeneralCompat;
+        if (hc_up_cb != 19u)
             return PrefillQSAPreCodebookMode::GeneralCompat;
         if (wq_cb == 19u) return PrefillQSAPreCodebookMode::Q8Only;
         if (wq_cb == 8u)  return PrefillQSAPreCodebookMode::Q6Fast;

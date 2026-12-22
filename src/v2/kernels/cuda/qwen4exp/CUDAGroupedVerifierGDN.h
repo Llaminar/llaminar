@@ -11,6 +11,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
 #include "backends/DeviceId.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -35,6 +36,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         Q5_Q6_Q6,
         Q8_Q6,
         Q8_Q6_Q8,
+        Q5_Q5_HC6,
         GeneralCompat,
     };
 
@@ -47,7 +49,15 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         std::uint8_t ssm_out_cb,
         bool common_fast_ok = true) noexcept
     {
-        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u)
+        if (!common_fast_ok || hc_down_cb != 19u)
+            return VerifierGDNCodebookMode::GeneralCompat;
+        if (hc_up_cb == 8u)
+        {
+            if (qkv_cb == 7u && z_cb == 7u && ssm_out_cb == 7u)
+                return VerifierGDNCodebookMode::Q5_Q5_HC6;
+            return VerifierGDNCodebookMode::GeneralCompat;
+        }
+        if (hc_up_cb != 19u)
             return VerifierGDNCodebookMode::GeneralCompat;
         if (qkv_cb == 7u && z_cb == 8u)
         {
@@ -164,7 +174,14 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         alloc(6, M * max_q8 * sizeof(std::int8_t));
         alloc(7, M * (max_q8 / 32u) * sizeof(float));
         alloc(8, M * H * sizeof(std::uint16_t));
-        alloc(9, M * static_cast<std::size_t>(n_v_heads) * sizeof(std::uint32_t));
+        const std::size_t m1_flat_floats = (row_capacity == 1)
+            ? std::max<std::size_t>(
+                  std::max<std::size_t>(
+                      (4u * H / 32u) * R,
+                      std::max<std::size_t>((H / 32u) * (4u * nz), (nz / 32u) * H)),
+                  static_cast<std::size_t>(n_v_heads))
+            : static_cast<std::size_t>(M * static_cast<std::size_t>(n_v_heads));
+        alloc(9, m1_flat_floats * sizeof(std::uint32_t));
         return cur;
     }
 

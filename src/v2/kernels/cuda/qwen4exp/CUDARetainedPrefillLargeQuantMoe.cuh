@@ -46,6 +46,23 @@ namespace llaminar2::cuda::retained_prefill
     }
 
     /**
+     * @brief One-time CTA load of `d_iq3s_grid[512]` (`2,048 B`) into resident `sh.raw + 19,712 B`.
+     *
+     * Strictly disjoint from V3<11> (`<= 18,176 B`), BN64<11> (`<= 13,440 B`), Phase6bCtx (`<= 16,512 B`),
+     * and IQ3_XXS LUT (`21,760..22,784 B`).
+     */
+    static __device__ __forceinline__ void initRoutedGateUpIq3SLut(PrefillMoeShared &sh)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const int t = localTid();
+        auto *dst = reinterpret_cast<uint32_t *>(sh.raw + 19712u);
+        dst[t] = __ldg(::llaminar2::cuda_native_quantised::d_iq3s_grid + t);
+        dst[t + 256] = __ldg(::llaminar2::cuda_native_quantised::d_iq3s_grid + t + 256);
+        __syncthreads();
+#endif
+    }
+
+    /**
      * @brief Exact superblock-phase-aware cached FP32 metadata loader for one `(blk, col)`.
      *
      * Matches `loadBlockMetadata<CB>` + `native_quantised_{single,dual}_scale*_rn<CB>` bit-for-bit
@@ -189,6 +206,20 @@ namespace llaminar2::cuda::retained_prefill
             b_frag[0] = q6k_decode_4_signed(raw & 0x0F0F0F0Fu, qhl);
             b_frag[1] = q6k_decode_4_signed((raw >> 4) & 0x0F0F0F0Fu, qhh);
         }
+        else if constexpr (CB == 11u)
+        {
+            const uint32_t hi = static_cast<uint32_t>(bp[8]);
+            const uint32_t idx_lo = static_cast<uint32_t>(bp[group]) | (((hi >> group) & 1u) << 8);
+            const uint32_t idx_hi = static_cast<uint32_t>(bp[4 + group]) | (((hi >> (4 + group)) & 1u) << 8);
+            const uint32_t g_lo = s_iq3_lut ? s_iq3_lut[idx_lo] : __ldg(d_iq3s_grid + idx_lo);
+            const uint32_t g_hi = s_iq3_lut ? s_iq3_lut[idx_hi] : __ldg(d_iq3s_grid + idx_hi);
+            const uint32_t s_lo = static_cast<uint32_t>(bp[9 + (group >> 1)]);
+            const uint32_t s_hi = static_cast<uint32_t>(bp[11 + (group >> 1)]);
+            const uint8_t nib_lo = static_cast<uint8_t>((group & 1) ? (s_lo >> 4) : (s_lo & 0xFu));
+            const uint8_t nib_hi = static_cast<uint8_t>((group & 1) ? (s_hi >> 4) : (s_hi & 0xFu));
+            b_frag[0] = iq_apply_signs_4(g_lo, nib_lo);
+            b_frag[1] = iq_apply_signs_4(g_hi, nib_hi);
+        }
         else if constexpr (CB == 12u)
         {
             const uint32_t idx_lo = static_cast<uint32_t>(bp[group]);
@@ -226,8 +257,8 @@ namespace llaminar2::cuda::retained_prefill
         bool iq3_lut_ready = false)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 4u,
-            "persistentRoutedGateUpLargeQuantV3 supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ4_NL");
+        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 11u || CB == 4u,
+            "persistentRoutedGateUpLargeQuantV3 supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ4_NL");
         using namespace ::llaminar2::cuda_native_quantised;
         using namespace ::llaminar2::cuda::prefill;
         namespace sb = ::llaminar2::native_quantised_superblock;
@@ -264,6 +295,11 @@ namespace llaminar2::cuda::retained_prefill
             if (!iq3_lut_ready)
                 initRoutedGateUpIq3XxsLut(sh);
         }
+        else if constexpr (CB == 11u)
+        {
+            if (!iq3_lut_ready)
+                initRoutedGateUpIq3SLut(sh);
+        }
 
         auto raw_s     = [&]() -> uint8_t  *                           { return sh.raw; };
         auto get_s_bp  = [&]() -> uint8_t  (*)[kStagesK][2][kRowBytes] { return reinterpret_cast<uint8_t  (*)[kStagesK][2][kRowBytes]>(raw_s() + kOffBp); };
@@ -275,7 +311,7 @@ namespace llaminar2::cuda::retained_prefill
         auto get_s_ws1 = [&]() -> float    (*)[kStagesK][2][64]        { return reinterpret_cast<float    (*)[kStagesK][2][64]>(raw_s() + kOffWs1); };
         auto get_s_m16 = [&]() -> uint16_t (*)[kStagesK][2][64]        { return reinterpret_cast<uint16_t (*)[kStagesK][2][64]>(raw_s() + kOffWs1); };
         auto get_src_r = [&]() -> int32_t  *                           { return reinterpret_cast<int32_t  *>(raw_s() + kOffSrcR); };
-        auto get_iq3_l = [&]() -> const uint32_t *                     { return reinterpret_cast<const uint32_t *>(raw_s() + 21760u); };
+        auto get_iq3_l = [&]() -> const uint32_t *                     { return reinterpret_cast<const uint32_t *>(raw_s() + ((CB == 11u) ? 19712u : 21760u)); };
 
         if (localTid() == 0)
         {
@@ -360,7 +396,8 @@ namespace llaminar2::cuda::retained_prefill
                         const int blk = blk0 + kk;
                         const int bo  = ch * 16;
                         const uint8_t *base = mat ? a.w2_payload : a.w_payload;
-                        const bool al16 = ((l_N & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(base) & 15u) == 0u);
+                        const bool al16 = (((kPB & 3) == 0) ? ((l_N & 3) == 0) : ((l_N & 15) == 0)) &&
+                            ((reinterpret_cast<std::uintptr_t>(base) & 15u) == 0u);
                         const std::size_t row_off = (static_cast<std::size_t>(blk) * l_N + cb) * kPB;
                         if (al16)
                         {
@@ -369,7 +406,7 @@ namespace llaminar2::cuda::retained_prefill
                                 &get_s_bp()[stg][kk][mat][bo],
                                 vb ? (base + row_off + bo) : base, vb ? 16 : 0);
                         }
-                        else
+                        else if constexpr ((kPB & 3) == 0)
                         {
 #pragma unroll 1
                             for (int wi = 0; wi < 4; ++wi)
@@ -379,6 +416,16 @@ namespace llaminar2::cuda::retained_prefill
                                     (blk < l_blocks && wbo < valid_bytes)
                                         ? __ldg(reinterpret_cast<const uint32_t *>(base + row_off + wbo))
                                         : 0u;
+                            }
+                        }
+                        else
+                        {
+#pragma unroll 1
+                            for (int bi = 0; bi < 16; ++bi)
+                            {
+                                const int bbo = bo + bi;
+                                get_s_bp()[stg][kk][mat][bbo] =
+                                    (blk < l_blocks && bbo < valid_bytes) ? __ldg(base + row_off + bbo) : uint8_t{0};
                             }
                         }
                     }
@@ -618,7 +665,7 @@ namespace llaminar2::cuda::retained_prefill
                                 }
                                 else
                                 {
-                                    decodeLargeQuantSmemColB<CB>(bp, group, (CB == 12u) ? get_iq3_l() : nullptr, bf_t[T]);
+                                    decodeLargeQuantSmemColB<CB>(bp, group, (CB == 12u || CB == 11u) ? get_iq3_l() : nullptr, bf_t[T]);
                                 }
                                 if constexpr (kWs0U16)
                                 {
@@ -866,6 +913,26 @@ namespace llaminar2::cuda::retained_prefill
             w8[6] = static_cast<int32_t>(q6k_decode_4_signed((q2 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4442u)));
             w8[7] = static_cast<int32_t>(q6k_decode_4_signed((q3 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4443u)));
         }
+        else if constexpr (CB == 11u)
+        {
+            const uint32_t hi = static_cast<uint32_t>(__ldg(bp + 8));
+            const uint32_t s0 = static_cast<uint32_t>(__ldg(bp + 9));
+            const uint32_t s1 = static_cast<uint32_t>(__ldg(bp + 10));
+            const uint32_t s2 = static_cast<uint32_t>(__ldg(bp + 11));
+            const uint32_t s3 = static_cast<uint32_t>(__ldg(bp + 12));
+            const uint8_t nib[8] = {
+                static_cast<uint8_t>(s0 & 0xFu), static_cast<uint8_t>(s0 >> 4),
+                static_cast<uint8_t>(s1 & 0xFu), static_cast<uint8_t>(s1 >> 4),
+                static_cast<uint8_t>(s2 & 0xFu), static_cast<uint8_t>(s2 >> 4),
+                static_cast<uint8_t>(s3 & 0xFu), static_cast<uint8_t>(s3 >> 4)};
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint32_t idx = static_cast<uint32_t>(__ldg(bp + g)) | (((hi >> g) & 1u) << 8);
+                const uint32_t gw = s_iq3_lut ? s_iq3_lut[idx] : __ldg(d_iq3s_grid + idx);
+                w8[g] = static_cast<int32_t>(iq_apply_signs_4(gw, nib[g]));
+            }
+        }
         else if constexpr (CB == 12u)
         {
             const auto *p32 = reinterpret_cast<const uint32_t *>(bp);
@@ -902,8 +969,8 @@ namespace llaminar2::cuda::retained_prefill
     static __device__ __forceinline__ void warp32RoutedGateUpLargeQuantDp4a(PrefillMoeShared &sh)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 4u,
-            "warp32RoutedGateUpLargeQuantDp4a supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ4_NL");
+        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 11u || CB == 4u,
+            "warp32RoutedGateUpLargeQuantDp4a supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ4_NL");
         static_assert(kMaxR == 4, "warp32RoutedGateUpLargeQuantDp4a assumes kMaxR == 4 (32 lanes = 4 rows x 8 words)");
         using namespace ::llaminar2::cuda_native_quantised;
         using Traits = CodebookTraits<CB>;
@@ -947,7 +1014,9 @@ namespace llaminar2::cuda::retained_prefill
         const auto *A_codes  = reinterpret_cast<const int8_t *>(rdWarpPtr(reinterpret_cast<const void *const volatile &>(wt.A_codes)));
         const auto *A_scales = reinterpret_cast<const float *>(rdWarpPtr(reinterpret_cast<const void *const volatile &>(wt.A_scales)));
         const auto *ep_idx   = reinterpret_cast<const std::int32_t *>(rdWarpPtr(reinterpret_cast<const void *const volatile &>(wt.ep_idx)));
-        const uint32_t *s_iq3 = (CB == 12u) ? reinterpret_cast<const uint32_t *>(sh.raw + 21760u) : nullptr;
+        const uint32_t *s_iq3 = (CB == 12u)
+            ? reinterpret_cast<const uint32_t *>(sh.raw + 21760u)
+            : ((CB == 11u) ? reinterpret_cast<const uint32_t *>(sh.raw + 19712u) : nullptr);
 
         // Warp-private 256 B SMEM [0..2,048 B) strictly disjoint from Warp32TaskArgs[8] (4,864 B) & LUT (21,760 B).
         auto *w_sa = reinterpret_cast<int32_t (*)[8]>(sh.raw + static_cast<std::size_t>(warp) * 256u);
@@ -1060,8 +1129,8 @@ namespace llaminar2::cuda::retained_prefill
         bool iq3_lut_ready = false)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 4u,
-            "persistentRoutedGateUpLargeQuantBN64 supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ4_NL");
+        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 11u || CB == 4u,
+            "persistentRoutedGateUpLargeQuantBN64 supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ4_NL");
         using namespace ::llaminar2::cuda_native_quantised;
         using namespace ::llaminar2::cuda::prefill;
         using Traits = CodebookTraits<CB>;
@@ -1093,6 +1162,11 @@ namespace llaminar2::cuda::retained_prefill
             if (!iq3_lut_ready)
                 initRoutedGateUpIq3XxsLut(sh);
         }
+        else if constexpr (CB == 11u)
+        {
+            if (!iq3_lut_ready)
+                initRoutedGateUpIq3SLut(sh);
+        }
 
         auto raw_s     = [&]() -> uint8_t  *                 { return sh.raw; };
         auto get_s_bp  = [&]() -> uint8_t  (*)[2][2][kRowBytes] { return reinterpret_cast<uint8_t  (*)[2][2][kRowBytes]>(raw_s() + kOffBp); };
@@ -1104,7 +1178,7 @@ namespace llaminar2::cuda::retained_prefill
         auto get_s_w16 = [&]() -> uint16_t (*)[2][2][64]     { return reinterpret_cast<uint16_t (*)[2][2][64]>(raw_s() + kOffWs0); };
         auto get_s_ws1 = [&]() -> float    (*)[2][2][64]     { return reinterpret_cast<float    (*)[2][2][64]>(raw_s() + kOffWs1); };
         auto get_src_r = [&]() -> int32_t  *                 { return reinterpret_cast<int32_t  *>(raw_s() + kOffSrcR); };
-        auto get_iq3_l = [&]() -> const uint32_t *           { return reinterpret_cast<const uint32_t *>(raw_s() + 21760u); };
+        auto get_iq3_l = [&]() -> const uint32_t *           { return reinterpret_cast<const uint32_t *>(raw_s() + ((CB == 11u) ? 19712u : 21760u)); };
 
         if (localTid() == 0)
         {
@@ -1162,14 +1236,15 @@ namespace llaminar2::cuda::retained_prefill
                     const int bo  = ch * 16;
                     const int valid_bytes = rem_cols * kPB;
                     const uint8_t *base = mat ? a.w2_payload : a.w_payload;
-                    const bool al16 = ((l_N & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(base) & 15u) == 0u);
+                    const bool al16 = (((kPB & 3) == 0) ? ((l_N & 3) == 0) : ((l_N & 15) == 0)) &&
+                        ((reinterpret_cast<std::uintptr_t>(base) & 15u) == 0u);
                     const std::size_t row_off = (static_cast<std::size_t>(blk) * l_N + cb) * kPB;
                     if (al16)
                     {
                         const bool vb = (blk < l_blocks) && (bo < valid_bytes);
                         cp_async_cg_16_zfill_128(&get_s_bp()[stg][kk][mat][bo], vb ? (base + row_off + bo) : base, vb ? 16 : 0);
                     }
-                    else
+                    else if constexpr ((kPB & 3) == 0)
                     {
 #pragma unroll 1
                         for (int wi = 0; wi < 4; ++wi)
@@ -1179,6 +1254,16 @@ namespace llaminar2::cuda::retained_prefill
                                 (blk < l_blocks && wbo < valid_bytes)
                                     ? __ldg(reinterpret_cast<const uint32_t *>(base + row_off + wbo))
                                     : 0u;
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int bi = 0; bi < 16; ++bi)
+                        {
+                            const int bbo = bo + bi;
+                            get_s_bp()[stg][kk][mat][bbo] =
+                                (blk < l_blocks && bbo < valid_bytes) ? __ldg(base + row_off + bbo) : uint8_t{0};
                         }
                     }
                 }
@@ -1356,7 +1441,7 @@ namespace llaminar2::cuda::retained_prefill
                         else
                         {
                             const uint8_t *bp = &get_s_bp()[cur][kk][mat][(wc + local_col) * kPB];
-                            decodeLargeQuantSmemColB<CB>(bp, group, (CB == 12u) ? get_iq3_l() : nullptr, bf_t[T]);
+                            decodeLargeQuantSmemColB<CB>(bp, group, (CB == 12u || CB == 11u) ? get_iq3_l() : nullptr, bf_t[T]);
                             ws0_t[T][0] = get_s_ws0()[cur][kk][mat][wc + c0_in];
                             ws0_t[T][1] = get_s_ws0()[cur][kk][mat][wc + c0_in + 1];
                             if constexpr (kDualScale || kAsym)
@@ -1541,8 +1626,8 @@ namespace llaminar2::cuda::retained_prefill
     static __device__ __forceinline__ void persistentRoutedDownLargeQuant(PrefillMoeShared &sh)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 6u || CB == 4u,
-            "persistentRoutedDownLargeQuant supports Q8_0, Q6_K, Q5_1/Q5_K, Q5_0, IQ4_NL");
+        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 6u || CB == 5u || CB == 4u || CB == 11u || CB == 24u,
+            "persistentRoutedDownLargeQuant supports Q8_0, Q6_K, Q5_1/Q5_K, Q5_0, Q4_K, IQ4_NL, IQ3_S, IQ4_XS");
         static_assert(EpKind == PrefillEpilogueKind::RoutedDownScatter || EpKind == PrefillEpilogueKind::DirectStore,
             "persistentRoutedDownLargeQuant supports RoutedDownScatter and DirectStore");
         using namespace ::llaminar2::cuda_native_quantised;
@@ -1662,12 +1747,13 @@ namespace llaminar2::cuda::retained_prefill
                     const int valid_bytes = rem_cols * kPB;
                     const uint8_t *w_pay = sh.args.w_payload;
                     const std::size_t row_off = (static_cast<std::size_t>(blk) * l_N + cb) * kPB;
-                    if (((l_N & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(w_pay) & 15u) == 0u))
+                    if ((((kPB & 3) == 0) ? ((l_N & 3) == 0) : ((l_N & 15) == 0)) &&
+                        ((reinterpret_cast<std::uintptr_t>(w_pay) & 15u) == 0u))
                     {
                         const bool vc = (bo < valid_bytes);
                         cp_async_cg_16_zfill_128(&get_s_bp()[stg][bo], vc ? (w_pay + row_off + bo) : w_pay, vc ? 16 : 0);
                     }
-                    else
+                    else if constexpr ((kPB & 3) == 0)
                     {
 #pragma unroll 1
                         for (int wi = 0; wi < 4; ++wi)
@@ -1675,6 +1761,15 @@ namespace llaminar2::cuda::retained_prefill
                             const int wbo = bo + wi * 4;
                             *reinterpret_cast<uint32_t *>(&get_s_bp()[stg][wbo]) =
                                 (wbo < valid_bytes) ? __ldg(reinterpret_cast<const uint32_t *>(w_pay + row_off + wbo)) : 0u;
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int bi = 0; bi < 16; ++bi)
+                        {
+                            const int bbo = bo + bi;
+                            get_s_bp()[stg][bbo] = (bbo < valid_bytes) ? __ldg(w_pay + row_off + bbo) : uint8_t{0};
                         }
                     }
                 }

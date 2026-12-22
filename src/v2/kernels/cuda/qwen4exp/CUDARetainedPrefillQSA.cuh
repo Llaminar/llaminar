@@ -93,9 +93,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
     void cudaRetainedPrefillQSAPreKernel(const __grid_constant__ PrefillQSAPreInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillQSAPreCodebookMode::GeneralCompat);
+        constexpr uint8_t kHcUpCb = (Mode == PrefillQSAPreCodebookMode::Q6Fast_HC6) ? 8u : 19u;
         constexpr uint8_t kProjCb =
             (Mode == PrefillQSAPreCodebookMode::Q8Only) ? 19u :
-            (Mode == PrefillQSAPreCodebookMode::Q6Fast) ? 8u :
+            (Mode == PrefillQSAPreCodebookMode::Q6Fast || Mode == PrefillQSAPreCodebookMode::Q6Fast_HC6) ? 8u :
             (Mode == PrefillQSAPreCodebookMode::Q5Fast) ? 7u : 5u;
 
         const int live_rows_init = inv.live_rows ? *inv.live_rows : inv.row_capacity;
@@ -163,10 +164,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 sh.norm_work.red, live_rows, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
                 inv.trunk_out, inv.norm_gain,
-                kCompat ? inv.normalized_out : nullptr,
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? inv.normalized_out : nullptr,
                 norm_codes, norm_scales, norm_sums, inv.injection, inv.injection_out, cta_id, num_ctas,
                 sh.norm_work.row, inj_parts,
-                kCompat ? nullptr : reinterpret_cast<float *>(sptr(2)));
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? nullptr : reinterpret_cast<float *>(sptr(2)));
             grid_sync();
             retained_prefill::phasePrefillHCFoldInjection(
                 inv.injection, inj_parts, inv.injection_out, live_rows, cta_id, num_ctas);
@@ -221,9 +222,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
             auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
             auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
 
-            if constexpr (!kCompat)
+            if constexpr (!kCompat && (kHcUpCb == 19u || kHcUpCb == 8u))
             {
-                retained_prefill::persistentFusedHCUpReadQ8(
+                retained_prefill::persistentFusedHCUpReadQ8<kHcUpCb>(
                     sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_up.quantised, live_rows, inv.hidden,
                     inv.trunk_out, inv.norm_gain, reinterpret_cast<const float *>(sptr(2)),
@@ -232,6 +233,21 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     reinterpret_cast<float *>(sptr(8)),
                     nullptr,
                     cta_id, num_ctas);
+                grid_sync();
+            }
+            else if constexpr (!kCompat)
+            {
+                retained_prefill::persistentTwoTermImmaGemm<kHcUpCb>(
+                    sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                    inv.hc_up.quantised, live_rows, inv.read_logits_out, cta_id, num_ctas);
+                grid_sync();
+                retained_prefill::phasePrefillHCReadNormQ8(
+                    sh.norm_256, live_rows, inv.hidden, inv.normalized_out, inv.read_logits_out, inv.mixed_out,
+                    false, nullptr, 0.0f, false, nullptr,
+                    reinterpret_cast<int8_t *>(sptr(7)),
+                    reinterpret_cast<float *>(sptr(8)),
+                    nullptr,
+                    nullptr, nullptr, cta_id, num_ctas);
                 grid_sync();
             }
             else

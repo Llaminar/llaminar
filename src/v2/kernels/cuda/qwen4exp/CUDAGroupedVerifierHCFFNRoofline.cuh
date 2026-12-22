@@ -2625,7 +2625,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             static_assert(sizeof(HCUpOverlay) <= sizeof(grouped_verifier::VerifierProjectShared),
                           "HCUpOverlay must fit inside VerifierProjectShared");
             (void)num_ctas;
-            if (cta_id >= 80u)
+            const unsigned n_up = static_cast<unsigned>(w.n);
+            const unsigned H = n_up >> 2;
+            const unsigned h_blks = H >> 5;
+            const unsigned r_blks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned r_dim = r_blks << 5;
+            if (cta_id >= h_blks)
                 return;
             auto &ov = *reinterpret_cast<HCUpOverlay *>(&sh_proj);
             const unsigned blk = cta_id;
@@ -2636,26 +2641,26 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned lane = tid & 31u;
             const unsigned br = warp & 3u;
             const unsigned hi16 = warp >> 2;
-            const unsigned col0 = br * 2560u + ch0 + hi16 * 16u;
+            const unsigned col0 = br * H + ch0 + hi16 * 16u;
             const bool has_hi = (live_rows > 8);
 
             {
-                const unsigned total_act_u4 = static_cast<unsigned>(live_rows) * 20u;
+                const unsigned total_act_u4 = static_cast<unsigned>(live_rows) * (r_blks << 1);
 #pragma unroll 1
                 for (unsigned idx = tid; idx < total_act_u4; idx += 256u)
                 {
                     const unsigned rb = idx >> 1;
                     const unsigned hh = idx & 1u;
-                    const unsigned rr = (rb * 52429u) >> 19;
-                    const unsigned bb = rb - rr * 10u;
+                    const unsigned rr = (r_blks == 8u) ? (rb >> 3) : ((rb * 52429u) >> 19);
+                    const unsigned bb = rb - rr * r_blks;
                     ov.u.ap[bb][rr][hh ^ (rr & 1u)] = __ldg(
-                        reinterpret_cast<const uint4 *>(prim_codes + static_cast<std::size_t>(rr) * 320u + bb * 32u) + hh);
+                        reinterpret_cast<const uint4 *>(prim_codes + static_cast<std::size_t>(rr) * r_dim + bb * 32u) + hh);
                     ov.u.ar[bb][rr][hh ^ (rr & 1u)] = __ldg(
-                        reinterpret_cast<const uint4 *>(res_codes + static_cast<std::size_t>(rr) * 320u + bb * 32u) + hh);
+                        reinterpret_cast<const uint4 *>(res_codes + static_cast<std::size_t>(rr) * r_dim + bb * 32u) + hh);
                     if (hh == 0u)
                     {
-                        ov.u.sp[bb][rr] = __ldg(prim_scales + static_cast<std::size_t>(rr) * 10u + bb);
-                        ov.u.sr[bb][rr] = __ldg(res_scales + static_cast<std::size_t>(rr) * 10u + bb);
+                        ov.u.sp[bb][rr] = __ldg(prim_scales + static_cast<std::size_t>(rr) * r_blks + bb);
+                        ov.u.sr[bb][rr] = __ldg(res_scales + static_cast<std::size_t>(rr) * r_blks + bb);
                     }
                 }
 
@@ -2673,7 +2678,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 float rhA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 #pragma unroll 1
-                for (unsigned b = 0u; b < 10u; ++b)
+                for (unsigned b = 0u; b < r_blks; ++b)
                 {
                     const unsigned wc = lane >> 1;
                     const unsigned wh = lane & 1u;
@@ -2684,9 +2689,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     const float mw = (lane < 16u) ? __half2float(__ushort_as_half(s0)) : 0.0f;
                     const float ws0 = __shfl_sync(0xffffffffu, mw, lr);
                     const float ws1 = __shfl_sync(0xffffffffu, mw, lr + 8u);
-                    if (b + 1u < 10u)
+                    if (b + 1u < r_blks)
                     {
-                        const std::size_t nxt_e = static_cast<std::size_t>(b + 1u) * 10240u + col0;
+                        const std::size_t nxt_e = static_cast<std::size_t>(b + 1u) * n_up + col0;
                         w0 = grouped_verifier::ldGlobalCsU4(
                             reinterpret_cast<const uint4 *>(w.payload + nxt_e * 32u) + lane);
                         if (lane < 16u)
@@ -2755,7 +2760,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     {
                         ov.rl[br][r][hi16 * 16u + lr] = v0;
                         ov.rl[br][r][hi16 * 16u + lr + 8u] = v1;
-                        const std::size_t o = static_cast<std::size_t>(r) * 10240u + col0 + lr;
+                        const std::size_t o = static_cast<std::size_t>(r) * n_up + col0 + lr;
                         asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(read_logits_out + o), "f"(v0));
                         asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(read_logits_out + o + 8u), "f"(v1));
                     }
@@ -2773,16 +2778,16 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 #pragma unroll 1
             for (int r = static_cast<int>(warp); r < live_rows; r += 8)
             {
-                const std::size_t r4 = static_cast<std::size_t>(r) * 10240u + ch0 + lane;
+                const std::size_t r4 = static_cast<std::size_t>(r) * n_up + ch0 + lane;
                 float sum = 0.0f;
 #pragma unroll 1
                 for (int b = 0; b < 4; ++b)
                     sum = ::llaminar2::qwen4exp::branch_norm_native::appendReadBranch(
-                        sum, ov.rl[b][r][lane], __ldg(normalized_branches + r4 + static_cast<std::size_t>(b) * 2560u));
+                        sum, ov.rl[b][r][lane], __ldg(normalized_branches + r4 + static_cast<std::size_t>(b) * H));
                 sum = __fmul_rn(sum, 0.25f);
                 if (mixed_out != nullptr)
-                    mixed_out[static_cast<std::size_t>(r) * 2560u + ch0 + lane] = sum;
-                const std::size_t qb = static_cast<std::size_t>(r) * 80u + blk;
+                    mixed_out[static_cast<std::size_t>(r) * H + ch0 + lane] = sum;
+                const std::size_t qb = static_cast<std::size_t>(r) * h_blks + blk;
                 grouped_verifier::verifierQuantizeBlock32(
                     sum, q8_codes_out + qb * 32u, q8_scales_out + qb, lane);
             }
