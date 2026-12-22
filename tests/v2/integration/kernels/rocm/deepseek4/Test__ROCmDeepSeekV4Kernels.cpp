@@ -15,6 +15,7 @@
  *    decode vs the CPU bundle within the documented tolerance,
  *  - captured cooperative decode output with byte-exact guarded HC publication,
  *  - image-bank expansion and zeroBank,
+ *  - scored and hash routing through the shared softmax/top-k publisher,
  *  - QAT subnormals survive FTZ.
  * All GPU work runs on the caller's exact non-default HIP stream; the suite
  * executes on gfx906 hardware (wave64) while the same binary is compiled for
@@ -26,6 +27,8 @@
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/rocm/deepseek4/ROCmDeepSeekV4DecodeOutput.h"
+#include "kernels/rocm/moe/ROCmMoEKernelInternal.h"
+#include "kernels/rocm/moe/ROCmMoEScoredRouter.h"
 
 #include <hip/hip_runtime.h>
 
@@ -687,6 +690,88 @@ TEST_F(ROCmDeepSeekV4Kernels, HCExpandReadsMappedImageRowsReplay)
         HIP_OK(hipGraphLaunch(captured.exec, stream_));
         EXPECT_EQ(download(dOut), expected);
         EXPECT_EQ(download(dIn), embeddings) << "expansion must not rewrite the vocabulary embedding";
+    }
+}
+
+/** @test Replay scored and hash routing through the shared softmax/top-k publisher against the CPU route oracle. */
+TEST_F(ROCmDeepSeekV4Kernels, ScoredRouterMatchesCPUSelectionReplay)
+{
+    constexpr int rows = 9, live = 7, experts = 256, topK = 6, vocab = 11;
+    constexpr float scale = 1.5f;
+    auto logits = randomVector(static_cast<std::size_t>(rows) * experts, 71, 4.0f);
+    // Exact ties select the lower expert ID; large logits take the linear softplus branch.
+    logits[3] = logits[200] = 30.0f;
+    auto bias = randomVector(experts, 72, 0.05f);
+    bias[3] = bias[200] = 0.0f;
+    std::vector<std::int32_t> table(vocab * topK), tokens(rows);
+    for (int v = 0; v < vocab; ++v)
+        for (int k = 0; k < topK; ++k) table[v * topK + k] = (37 * v + 41 * k + 5) % experts;
+    for (int r = 0; r < rows; ++r) tokens[r] = (3 * r + 2) % vocab;
+
+    DeviceBuffer<float> dLogits(logits.size()), dBias(experts), dIds(rows * topK), dWeights(rows * topK);
+    DeviceBuffer<std::int32_t> dTable(table.size()), dTokens(rows), dLive(1);
+    upload(dBias, bias); upload(dTable, table); upload(dTokens, tokens); upload(dLive, {live});
+    for (const bool hashed : {false, true})
+    {
+        std::vector<std::int32_t> ids(rows * topK);
+        std::vector<float> weights(ids.size());
+        cpu_->route({{rows, nullptr}, experts, topK, scale, logits.data(), hashed ? nullptr : bias.data(),
+            hashed ? table.data() : nullptr, hashed ? vocab : 0, hashed ? tokens.data() : nullptr,
+            ids.data(), weights.data()}, nullptr);
+        const llaminar2::MoERouterScoredRouting scored{.enabled = true, .bias = hashed ? nullptr : dBias.data,
+            .hash_table = hashed ? dTable.data : nullptr, .hash_vocab = hashed ? vocab : 0,
+            .token_ids = hashed ? dTokens.data : nullptr, .route_scale = scale};
+        HIP_OK(hipStreamSynchronize(stream_));
+        CapturedGraph captured;
+        HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+        ASSERT_TRUE(llaminar2::rocm::transformScoredRouterLogits(dLogits.data, rows, experts, topK, scored,
+            dLive.data, nullptr, stream_));
+        ASSERT_TRUE(hipMoE_softmax_topk_decode_equivalent_rows(dLogits.data, dIds.data, dWeights.data, rows, experts,
+            topK, true, 0, stream_, dLive.data));
+        ASSERT_TRUE(llaminar2::rocm::scaleScoredRouteWeights(dWeights.data, rows, topK, scale, dLive.data, stream_));
+        HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
+        HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
+        // The transform alone rewrites live rows only.
+        upload(dLogits, logits);
+        ASSERT_TRUE(llaminar2::rocm::transformScoredRouterLogits(dLogits.data, rows, experts, topK, scored,
+            dLive.data, nullptr, stream_));
+        const auto transformed = download(dLogits);
+        EXPECT_TRUE(std::equal(logits.begin() + live * experts, logits.end(), transformed.begin() + live * experts));
+        for (int r = 0; r < live; ++r)
+            EXPECT_EQ(topK, std::count_if(&transformed[r * experts], &transformed[r * experts] + experts,
+                                          [](float x) { return x > -1.0e29f; }));
+        std::vector<float> first;
+        for (int replay = 0; replay < 2; ++replay)
+        {
+            upload(dLogits, logits);
+            HIP_OK(hipGraphLaunch(captured.exec, stream_));
+            const auto gotIds = download(dIds), gotWeights = download(dWeights);
+            for (int r = 0; r < live; ++r)
+            {
+                // The publisher orders by weight, the hash oracle by table slot: compare the routed set.
+                std::vector<std::pair<int, float>> want, got;
+                float sum = 0.0f;
+                for (int k = 0; k < topK; ++k)
+                {
+                    want.emplace_back(ids[r * topK + k], weights[r * topK + k]);
+                    got.emplace_back(static_cast<int>(gotIds[r * topK + k]), gotWeights[r * topK + k]);
+                    sum += gotWeights[r * topK + k];
+                }
+                std::ranges::sort(want); std::ranges::sort(got);
+                for (int k = 0; k < topK; ++k)
+                {
+                    ASSERT_EQ(got[k].first, want[k].first) << "hashed " << hashed << " row " << r;
+                    EXPECT_NEAR(got[k].second, want[k].second, 2e-6f) << "hashed " << hashed << " row " << r;
+                }
+                EXPECT_NEAR(sum, scale, 1e-5f);
+            }
+            // The shared publisher clears rows beyond the device live count.
+            const auto after = download(dLogits);
+            EXPECT_TRUE(std::all_of(after.begin() + live * experts, after.end(), [](float x) { return x == 0.0f; }));
+            if (replay == 0) first = gotWeights;
+            else
+                EXPECT_EQ(0, std::memcmp(first.data(), gotWeights.data(), live * topK * sizeof(float)));
+        }
     }
 }
 
