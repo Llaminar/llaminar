@@ -8,22 +8,16 @@ keep them as diagnostic comparisons, not canonical timing or a baseline for clea
 
 ## Two separate runs
 
-1. **Proof, no speed credit.** Freeze the Release executable and loaded core, build
-   configuration, GGUF, placement, sampling, cache policy, request IDs and order.
-   Run both arms with PerfStats. Check admission and actual tiers, committed forwards,
-   captured execution, no non-terminal device readbacks, live communication, reset
-   and prefix behavior. In a separate inventory run reconcile actual work grids
-   with live chunks and committed steps, not graph definitions. Check full logits
-   against the qualified control on both topologies.
-2. **Timing, no counter credit.** Run the same binaries and workload under exclusive
-   CPU and GPU leases on a quiet host. Start from a clean environment: unset
-   `LLAMINAR_PERF_STATS_JSON`, `LLAMINAR_PERF_STATS_CSV`, timing and graph inventory
-   switches. No profiler, debug clocks or injected libraries. Reject unexpected
-   exports. Use passive HTTP request timings and a monotonic wall clock. Match prompt
-   and completion IDs, stop reasons, cache hits and memory admission to the proof.
-   Report all paired deltas, not the fastest service. Keep startup through readiness,
-   first non-streaming TTFT, shutdown and full service lifetime separate. Do not
-   subtract graph setup or migration time to improve the result.
+1. **Proof only.** Pin Release binaries, configuration, GGUF, placement, sampling,
+   cache policy and ordered requests. Verify both arms with PerfStats: admission,
+   actual tiers, capture, terminal-only readbacks, live transfers, reset and reuse.
+   Reconcile grid visits with chunks and committed steps, not graph definitions.
+   Compare full logits to the qualified control on both topologies.
+2. **Timing only.** Repeat under exclusive CPU/GPU leases without PerfStats,
+   graph inventories, profilers, debug clocks or injection. Reject unexpected
+   exports. Match IDs, stops, tiers and admission to proof. Report all paired
+   HTTP and monotonic wall deltas, startup, non-streaming TTFT, shutdown and
+   lifetime. Charge setup and movement.
 
 ## Independent workloads
 
@@ -37,6 +31,14 @@ keep them as diagnostic comparisons, not canonical timing or a baseline for clea
   `ABBA`, `BAAB`, `ABBA` (six adjacent pairs). Require 90% of measured sustainable
   throughput separately in each phase, retaining the stricter burst comparison and
   checking TTFT for all three cold prompts. Keep the 1M capacity check.
+  The six-ID cold response includes five ordinary forwards, so it is **not**
+  a direct prefill measurement. For uncached prefill use fresh matched services
+  with the same cache, prompt and placement but exactly one completion ID.
+  Run `python3 scripts/ci/deepseek4_terminal_pairs.py SERVICE_DIR --cold-32k 0`.
+  Charge all time through terminal sampling. Verify 32,768 uncached tokens,
+  zero restores and no bypass, then check harvest inserts, terminal logits and
+  the archive-ready event in the separate proof. A later full hit verifies
+  reuse. Never subtract a decode estimate or compare a miss to cache-off.
 - **Onboarding.** Set `--no-mtp --no-prefix-cache --prefill-max-bucket-size 512
   --moe-overlay-prefill-segment-rows 512`. Verify 2,048 / 8,192 / 16,384 / 32,768 /
   65,536 actual prompt IDs, no truncation or restored tokens, and 4 / 16 / 32 / 64 /
@@ -96,11 +98,9 @@ response and immediate `/stats` as `bodyN.json`, `resultN.json`, `statsN.json`
 (zero-based); `wallN.json` holds optional client `[start_ns,end_ns]`. Both orderings
 are valid. Keep cache hits out of prefill rates.
 
-Use the interval from prefill start through terminal decode completion (sum of
-both fields). Charge the entire one-ID interval to prefill, including selection
-and publication. Subtract it from the matched 130-ID interval and divide by 129.
-Also difference independent client wall times. No synchronization was added to
-inference. HTTP TTFT is for a non-streaming response, not an earlier device event.
+Sum both phase fields through terminal completion. Charge the one-ID interval
+entirely to prefill, including selection and publication. Difference client
+wall times independently. This adds no synchronization.
 
 Cache279, resident TP2, 1M context. Medians of 12 pairs per length across six
 exclusive Release services, reversing both length and endpoint order. Startup,

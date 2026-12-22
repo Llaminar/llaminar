@@ -183,6 +183,58 @@ the mixer join. Neither pre-sum experiment established a gain over control.
 | Trunk319 | 10.7630 / 10.7441 | 10.7535 | 2096.6 / 3421.8 / 4818.8 | 52.826 |
 | Cache279 | 10.7384 / 10.7721 | 10.7553 | 2090.8 / 3418.6 / 4843.4 | 52.823 |
 
-Wave314 beat both controls on all three first responses this time. The direction
-of the short TTFT delta changed between brackets, so repeat with adjacent
-pairs before deciding. Independent timing recount: `41d00d1631ae96e3`.
+Wave314 beat both controls on all three first responses this time. The short
+TTFT delta changed direction. Independent timing recount: `41d00d1631ae96e3`.
+
+## Six adjacent decode pairs
+
+A = Cache279, B = Wave314. Twelve fresh exclusive Release services, ABBA / BAAB /
+ABBA, same 19 requests and two RAM slopes per service. No PerfStats or inventory
+exports during timing. Each service contributes **one** observation. Negative
+B−A means faster. Columns A and B are separate medians, not paired differences.
+
+| Measure | A | B | B−A in pair order |
+|---|---:|---:|---|
+| Terminal ms/forward | 10.7540 | 10.1314 | −.575, −.696, −.654, −.579, −.623, −.575 |
+| Service ms/forward | 10.7686 | 10.1359 | −.571, −.739, −.694, −.556, −.614, −.590 |
+| Client ms/forward | 10.7672 | 10.1358 | −.570, −.739, −.697, −.554, −.612, −.591 |
+| TTFT 6 IDs, ms | 2091.8 | 2086.9 | −8.6, +2.0, −21.8, −7.8, +3.7, −9.1 |
+| TTFT 130 IDs, ms | 3415.6 | 3337.6 | −76.5, −92.1, −72.5, −83.9, −77.2, −77.8 |
+| TTFT 256 IDs, ms | 4820.2 | 4660.6 | −167.3, −162.1, −152.0, −163.4, −155.5, −161.4 |
+| Lifetime, s | 52.256 | 51.783 | −.486, −.582, −.417, −.581, +.061, −.438 |
+
+**5.60% less decode time** (median paired change). Both slopes improved in
+every pair. Median savings were 0.579 ms/step in AB and 0.654 in BA.
+Startup medians were 33.293 / 33.296 s; shutdown 2.519 / 2.569 s.
+At 2.8085 ms useful per step, B reaches **27.72%**, still 7.011 ms above the
+90% limit. At burst rates: 24.46%, 7.378 ms over. All 43 eligible focused CUDA
+replays passed (`e07d03c9f71fd3b7`). Recount `e307fc120391f8e0`.
+
+Two pre-sum experiments in the same recount did not beat both controls:
+striped ranking 10.7592, asynchronous BF16 panels 10.7893, controls 10.8380
+and 10.7445 ms/forward. Both matched 330 full-vocabulary rows including reset
+at each chunk size (512 and 16K). Neither is included.
+
+## Cold 32K without decode forwards
+
+Separate ABBA / BAAB services used the same three cold prompts in order, now
+with a single output ID. Full restores after prompts 1 and 2 verified reuse;
+no restore contributes to the prefill times. Each proof service separately
+recorded six 16K chunks and two restored forwards, **258 pre-sum and 258 post
+grids for prefill, 86 of each for decode** per GPU. Each GPU inserted 381
+nonterminal and three terminal blocks with three archive-ready event waits.
+The [scorer](../../../../scripts/ci/deepseek4_terminal_pairs.py) and independent
+recount compare full terminal intervals to the original nanoseconds.
+
+| Prompt | Terminal A / B ms | B−A ms, pair order | TTFT A / B ms | TTFT B−A ms |
+|---|---:|---|---:|---|
+| 1 | 1999.88 / 1997.87 | +9.78, −4.11, −0.75, −2.32 | 2027.07 / 2023.69 | +8.84, −7.01, −0.41, −2.43 |
+| 2 | 1996.96 / 1994.33 | +5.56, −0.43, −3.09, −4.82 | 2022.51 / 2022.65 | +6.83, +5.81, −1.42, −5.53 |
+| 3 | 2009.70 / 2005.21 | +5.36, −4.45, −4.54, −5.90 | 2066.37 / 2059.92 | −7.88, −8.63, −4.27, −6.49 |
+
+First prompt: **28.25%** sustained (564.4 ms useful), still 1,370.8 ms over
+target; 21.71% burst. B spent less time serving the requests in all four pairs
+but took longer from process start to exit (+481, +401, +90, +58 ms). Startup
+medians were 33.292 / 33.490 s and shutdown 2.319 / 2.369 s. These results do
+not establish TTFT or lifetime non-regression. **No production change.**
+Recount `041d4766f8f0b85c`.
