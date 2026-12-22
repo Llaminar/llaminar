@@ -58,10 +58,8 @@ both join orders intact. The means below are concurrent, **not additive**.
 | CTA 0 binding after that join | 4.458 | 4.437 |
 | Slowest routed Gate/Up CTA in the next region | 15.410 | 15.510 |
 
-This explains why accelerating shared Gate/Up in isolation is unlikely to move
-the join. Even eliminating the entire concurrent interval would not close the
-decode gap. The next comparison changes how the route owner validates the live
-bank and hands descriptors to consumers, preserving the original arithmetic.
+Even eliminating this interval would not close the decode gap. The following
+screens change placement validation and handoff, not arithmetic.
 
 Evidence SHA-256 prefixes: control trace `cda80c64d44a2bf3`, joined phase ledger
 `2a03878c38b343ea`, all-CTA trace `0b548646b191688c`, owner ledger
@@ -91,10 +89,8 @@ Bound302 inlines the checked route publisher. Stage306 assigns one warp per
 selected slot, loading the 240-byte descriptor cooperatively into retired router
 scratch before checking it. Relay308 instead publishes selected addresses in
 unwritten shared-expert output, retiring them before Down. No arithmetic change.
-Stage306 took **5.83% less decode time** than the faster control. At 2.8085 ms
-of useful work that screen represents **27.74%**, still **7.004 ms/step over**
-the sustained-rate 90% limit. TTFT includes generation; it cannot certify cold
-prefill non-regression. No candidate code or default change in this checkpoint.
+Stage306 saved **5.83%** against the faster control (27.74% sustained,
+7.004 ms/step over target). TTFT includes generation, not just prefill.
 
 Separate same-binary Stage306 and Relay308 proofs each recorded 258 pre-sum and
 258 post grids for six prefill chunks, then 34,701 of each for 807 ordinary
@@ -115,14 +111,11 @@ logit receipts `fb6867198e6e2421`, `645882f2862a1369` / `0984afe81b9000d6`,
 ## Reusing a descriptor warp across slots and placements
 
 The existing [Hopper post replay](../../../../tests/v2/integration/kernels/deepseek4/DeepSeekV4HopperPostReplay.inc)
-now exercises 6, 7, 9 and 16 routes. A nine-slot plan reuses just warp zero;
-a sixteen-slot plan reuses all eight publisher warps. Sixteen distinct MXFP4
-weight triplets prevent a stale descriptor eight slots back from looking like
-the correct source. The two middle launches select the same logical IDs but
-use different physical tables. The last restores the first placement and
-checks the original output bytes. Each launch checks owners, IDs, weight bits,
-both demand histograms, buffer guards and the ordered fold against standalone
-expert projections with independently remapped IDs.
+covers 6, 7, 9 and 16 routes, reusing zero, one or all eight warps. Distinct
+MXFP4 triplets expose stale descriptors. The middle launches change tables
+but not IDs; the last checks reset bytes. Each checks owners, IDs, weight
+bits, both histograms, guards and the fold against independently remapped
+standalone projections.
 
 The registered `V2_Integration_CUDA_DeepSeekV4HopperPostReplay` case passed on
 Cache279, Stage306, Wave314 and Split310: four retained graphs per core, four
@@ -149,11 +142,9 @@ spilled and was rejected before timing.
 | Split310 | 10.4046 / 10.4422 | 10.4234 | 2099.2 / 3381.3 / 4745.0 | 51.768 |
 | Cache279 | 10.8512 / 10.9239 | 10.8875 | 2088.8 / 3417.6 / 4821.4 | 52.731 |
 
-Wave314 used 6.07% less time per forward than the faster control. Its 0.048 ms
-advantage over Stage306 is smaller than the 0.134 ms control spread. Its short
-TTFT was worse than **both** controls. At 2.8085 ms of useful work it reaches
-27.80% and still needs to remove 6.980 ms/step to reach 90%. Do not infer a
-publisher winner or prefill non-regression. No candidate kernel promoted.
+Wave314 saved 6.07% against the faster control (27.80% sustained, 6.980 ms
+above target). Its 0.048 ms lead over Stage306 was below the 0.134 ms control
+spread. Short TTFT lost to **both** controls.
 
 Separate proofs for Split310, Wave314 and Overlap312 recorded 258 pre-sum and
 258 post grids for prefill and 34,701 of each for decode per GPU. Each matched
@@ -238,3 +229,23 @@ but took longer from process start to exit (+481, +401, +90, +58 ms). Startup
 medians were 33.292 / 33.490 s and shutdown 2.319 / 2.369 s. These results do
 not establish TTFT or lifetime non-regression. **No production change.**
 Recount `041d4766f8f0b85c`.
+
+## Overlapping epoch acquisition
+
+Epoch332 validates the active placement bank once in the router CTA while
+other CTAs project the HC trunk. The grid join publishes the checked view;
+no route IDs or weights are read before ranking. No pointer survives replay.
+
+One exclusive TP2 pair, Wave314 then Epoch332, same 19 requests:
+
+| Build | RAM slopes → mean ms/step | Service / client | TTFT ms (6 / 130 / 256) | Lifetime s |
+|---|---:|---:|---:|---:|
+| Wave314 | 10.1285 / 10.1332 → 10.1309 | 10.1349 / 10.1363 | 2082 / 3330 / 4661 | 51.782 |
+| Epoch332 | 9.9354 / 9.9248 → 9.9301 | 9.9564 / 9.9598 | 2080 / 3307 / 4610 | 51.259 |
+
+**28.28% sustained**, 6.810 ms/step over target. Startup explains 398 ms of
+the 523 ms lifetime change. No reverse pair or one-ID prefill check yet.
+Core `52b439cdceb79d74` passed both post replays and matched all 660 Cache279
+rows. Separate proof: 258 of each grid in prefill and 34,701 in decode per GPU.
+Recount `f35cf6fe033822c7`, execution `62963973822ea98c`, frozen 16K / 512
+`fd44e3b69770fe41` / `cf2b2c468a97b599`. Screen only.
