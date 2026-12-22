@@ -43,10 +43,6 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
                                     "instance of the same codec, page size and seats without prefix reuse");
     identities_.resize(static_cast<std::size_t>(slots_));
     prompt_tokens_.resize(static_cast<std::size_t>(slots_));
-    retention_.resize(static_cast<std::size_t>(slots_));
-    key_.resize(static_cast<std::size_t>(slots_));
-    flow_record_.resize(static_cast<std::size_t>(slots_));
-    intent_cls_.resize(static_cast<std::size_t>(slots_));
     peak_rows_.assign(static_cast<std::size_t>(slots_), 0);
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, trust_domain_,
@@ -273,28 +269,6 @@ PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcep
     return seat.requestId() ? &seat : nullptr;
 }
 
-void PooledServingSlotOwner::finishRamAdmission(int slot,
-    std::uint64_t ns, std::uint64_t prefix, std::uint64_t record_ns,
-    std::uint64_t record_prefix, const std::vector<int32_t> &prompt,
-    std::string_view retention, std::string_view key, RetentionClass intent_cls,
-    int restored_rows, PooledServingObservation *observation)
-{
-    identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
-    prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-    flow_record_[static_cast<std::size_t>(slot)] = {record_ns, record_prefix};
-    retention_[static_cast<std::size_t>(slot)] = retention;
-    key_[static_cast<std::size_t>(slot)] = key;
-    intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
-    if (observation)
-    {
-        observation->hit = true;
-        observation->restored_rows = restored_rows;
-        observation->matched_blocks =
-            (restored_rows + page_tokens_ - 1) / page_tokens_;
-        observation->source_tier = "ram";
-    }
-}
-
 bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     std::string_view retention, std::string_view key,
     const std::vector<int32_t> &prompt, int &restored_tokens,
@@ -316,7 +290,6 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = resolution.refusal;
         return false;
     }
-    const auto intent_cls = resolution.intent->cls;
     if (prompt.empty() || prompt.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     {
         error = "pooled slot admission requires a representable nonempty prompt";
@@ -342,8 +315,6 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         // without retention. No record, holder or stem is ever created.
         identities_[static_cast<std::size_t>(slot)] = {0, 0};
         prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-        flow_record_[static_cast<std::size_t>(slot)] = {0, 0};
-        intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
         // Both page classes of the request open together; nothing below can fail.
         if (shifted) shifted->open(request_id);
         pending.binding = nullptr;
@@ -356,12 +327,11 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         observation->lookup_enabled = true;
 
     // Typed identity policy: namespace = the resolver's key namespace (single
-    // authority); prefix = prompt content hash. STEAM/ANCESTRY is proven by
+    // authority); prefix = prompt content hash. Ancestry is proven by
     // exact token bytes, never by these hashes alone.
     const std::uint64_t ns = resolution.namespace_id.value_or(0);
     const auto prefix = contentHash(prompt.data(),
         prompt.size() * sizeof(int32_t));
-    const auto prefix_rows = prompt.size() - 1; // Terminal prompt row stays outstanding.
 
     // Content-less record bookkeeping (LIVE refusal / pending quarantine)
     // runs BEFORE the canonical stem path: a record that owns an unhealed
@@ -397,188 +367,96 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         }
     }
 
-    // D1 canonical longest-compatible stem index (ONE flow authority over
-    // RAM-backed records, disk-backed records and live seats; exact cache-key
-    // bytes AND exact token bytes resolve ancestry — hashes only
-    // partition/accelerate). A request with a LONGER changed suffix shares
-    // the common stem and prefills the remaining rows fresh; a divergent
-    // request never aliases. Live candidates are capped by the seat's
-    // COMMITTED position, so an unavailable longer stem never masks a
-    // compatible shorter one.
-    std::size_t shared_rows = 0;
-    auto *stem = flow_->findSharedStem(ns, key, prompt, shared_rows);
-    int live_slot = -1;
-    std::size_t live_rows = 0;
+    // Never overwrite a different prompt on a hash collision.
+    rec = flow_->record(ns, prefix);
+    if (rec && (rec->record_tokens != prompt || rec->record_key != key))
+    {
+        error = "pooled prefix identity conflicts with its recorded ancestry";
+        return false;
+    }
+
+    // Rank each source by its own matched, committed extent. A live seat
+    // deep into decode can share fewer tokens than a shorter idle record.
+    const auto need = prompt.size() - 1; // Terminal row needs a forward.
+    std::size_t stored_rows = 0;
+    auto *stem = flow_->findSharedStem(ns, key, prompt, stored_rows);
+    auto attach_rows = std::min(stored_rows, need);
+    const PooledKVBlockForward *live = nullptr;
     for (const auto &entry : flow_->liveStems())
     {
-        if (entry.namespace_id != ns || entry.cache_key != key)
+        if (entry.namespace_id != ns || entry.cache_key != key || entry.slot == slot)
             continue;
-        auto *peer = bindingFor(entry.slot);
-        if (peer == nullptr || peer->position() <= 0) continue;
-        const auto n = std::min(entry.tokens.size(), prompt.size());
-        std::size_t k = 0;
-        while (k < n && entry.tokens[k] == prompt[k]) ++k;
-        k = std::min(k, static_cast<std::size_t>(peer->position()));
-        if (k > live_rows)
+        const auto *peer = bindingFor(entry.slot);
+        if (!peer || peer->position() <= 0) continue;
+        const auto limit = std::min({entry.tokens.size(), need,
+            static_cast<std::size_t>(peer->position())});
+        std::size_t matched = 0;
+        while (matched < limit && entry.tokens[matched] == prompt[matched]) ++matched;
+        if (matched > 0 && (matched > attach_rows || (!live && matched == attach_rows)))
         {
-            live_rows = k;
-            live_slot = entry.slot;
+            live = peer;
+            attach_rows = matched;
         }
     }
-    if (live_rows > shared_rows)
-        shared_rows = live_rows;
-    const std::size_t need = prompt.size() - 1; // Terminal prompt row stays outstanding.
-    if (shared_rows > 0)
+
+    bool hit = false;
+    bool disk = false;
+    if (attach_rows > 0 && (live || stem->ram))
     {
-        const std::size_t attach_rows = std::min(shared_rows, need);
-        bool attached = false;
-        std::string tier;
-        std::uint64_t holder_ns = 0, holder_prefix = 0;
-        // Prefer the LIVE source (freshest immutable frames), then the record.
-        if (!attached && live_slot >= 0 && attach_rows > 0 && live_slot != slot)
+        const auto rows = static_cast<int>(attach_rows);
+        hit = live ? binding->attachPrefix(*live, rows) : binding->attachPrefix(*stem->ram, rows);
+        if (!hit)
         {
-            auto *peer = bindingFor(live_slot);
-            if (peer && peer->position() >= static_cast<int>(attach_rows) &&
-                binding->attachPrefix(*peer, static_cast<int>(attach_rows)))
-            {
-                auto peer_rec = flow_record_[static_cast<std::size_t>(live_slot)];
-                if (peer_rec.first == 0 && peer_rec.second == 0)
-                    peer_rec = identities_[static_cast<std::size_t>(live_slot)];
-                if ((peer_rec.first || peer_rec.second) &&
-                    flow_->takeHolder(peer_rec.first, peer_rec.second))
-                {
-                    holder_ns = peer_rec.first;
-                    holder_prefix = peer_rec.second;
-                    attached = true;
-                    tier = "ram";
-                }
-            }
-        }
-        if (!attached && stem != nullptr && attach_rows > 0)
-        {
-            if (stem->ram != nullptr)
-            {
-                if (binding->attachPrefix(*stem->ram,
-                        static_cast<int>(attach_rows)))
-                {
-                    if (flow_->takeHolder(stem->namespace_id, stem->prefix_id))
-                    {
-                        holder_ns = stem->namespace_id;
-                        holder_prefix = stem->prefix_id;
-                        attached = true;
-                        tier = "ram";
-                    }
-                }
-            }
-            else if (!stem->head_extents.empty() &&
-                (stem->stored_rows > 0 || !stem->tail_extents.empty()))
-            {
-                // A disk restore materializes the attached pages: idle
-                // retained prefixes yield their frames first, as for a step.
-                // Releasing a record can relocate the record array, so the
-                // stem is addressed by identity from here on.
-                const auto stem_ns = stem->namespace_id;
-                const auto stem_prefix = stem->prefix_id;
-                stem = nullptr;
-                (void)flow_->reclaimIdleFrames(
-                    (attach_rows + static_cast<std::size_t>(page_tokens_) - 1) /
-                    static_cast<std::size_t>(page_tokens_));
-                if (flow_->restore(stem_ns, stem_prefix,
-                        *binding, &error, attach_rows))
-                {
-                    if (flow_->takeHolder(stem_ns, stem_prefix))
-                    {
-                        holder_ns = stem_ns;
-                        holder_prefix = stem_prefix;
-                        attached = true;
-                        tier = "disk";
-                    }
-                }
-            }
-        }
-        if (attached)
-        {
-            pending.binding = nullptr;
-            restored_tokens = static_cast<int>(attach_rows);
-            identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
-            prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-            retention_[static_cast<std::size_t>(slot)] = retention;
-            key_[static_cast<std::size_t>(slot)] = key;
-            flow_record_[static_cast<std::size_t>(slot)] = {holder_ns, holder_prefix};
-            intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
-            flow_->registerLiveStem(ns, prefix, slot, key, prompt);
-            PerfStatsCollector::addCounter("prefix_kv",
-                tier == "ram" ? "pooled_hits_ram" : "pooled_hits_disk",
-                1.0, "pooled_prefix", "cpu");
-            if (observation)
-            {
-                observation->hit = true;
-                observation->restored_rows = restored_tokens;
-                observation->matched_blocks =
-                    (restored_tokens + page_tokens_ - 1) / page_tokens_;
-                observation->source_tier = tier;
-            }
-            return true;
+            error = "pooled prefix could not attach its matching rows";
+            return false;
         }
     }
-    // A LIVE record whose rows could not be shared (cold seed, no stem
-    // match) refuses precisely: never alias or remove a live peer's record.
-    rec = flow_->record(ns, prefix);
-    if (rec != nullptr && rec->live && rec->head_extents.empty() &&
-        rec->tail_extents.empty() && rec->stored_rows == 0 &&
-        rec->ram == nullptr)
+    else if (attach_rows > 0 || (need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
     {
-        error = "pooled prefix is in active use by another slot "
-                "(concurrent identical prompt)";
+        // Pin the source during reclaim, which can compact the record array
+        // or evict disk records. A one-token hit authenticates zero rows.
+        const auto source_ns = need ? stem->namespace_id : ns;
+        const auto source_prefix = need ? stem->prefix_id : prefix;
+        if (!flow_->takeHolder(source_ns, source_prefix))
+        {
+            error = "pooled disk source disappeared before restore";
+            return false;
+        }
+        struct SourcePin
+        {
+            PooledKVPrefixFlow &flow;
+            std::uint64_t ns, prefix;
+            ~SourcePin() { (void)flow.dropHolder(ns, prefix); }
+        } pin{*flow_, source_ns, source_prefix};
+        const auto page = static_cast<std::size_t>(page_tokens_);
+        if (!flow_->reclaimIdleFrames((attach_rows + page - 1) / page).satisfied)
+        {
+            error = "pooled disk restore cannot reserve its matching prefix frames";
+            return false;
+        }
+        if (!flow_->restore(source_ns, source_prefix, *binding, &error, attach_rows))
+            return false;
+        hit = disk = true;
+    }
+    else if (need == 0 && rec && rec->ram)
+        hit = true;
+    else if (rec && rec->live)
+    {
+        error = "pooled prefix is in active use by another slot (concurrent identical prompt)";
         return false;
     }
-    // One-token exact disk hit, checked only AFTER the canonical stem path
-    // (a multi-token record is never served through the hash-only branch).
-    if (rec && !rec->head_extents.empty() &&
-        (!rec->tail_extents.empty() || rec->stored_rows > 0) && need == 0)
+
+    // Attach first: the snapshot owns references to the shared frames.
+    // Admission may now evict the idle source even at capacity one. Only
+    // identical prompts share a record; each branch owns its own suffix.
+    if (!flow_->record(ns, prefix))
     {
-        if (!std::equal(prompt.begin(), prompt.end(), rec->record_tokens.begin(),
-                rec->record_tokens.end()))
+        if (!flow_->admit(ns, prefix, retention, key))
         {
-            error = "pooled disk record token identity does not match the request";
+            error = "pooled retention admission refused (unsupported value, duplicate or full metadata)";
             return false;
         }
-        (void)flow_->reclaimIdleFrames(
-            (static_cast<std::size_t>(rec->stored_rows) + page_tokens_ - 1) /
-            static_cast<std::size_t>(page_tokens_));
-        if (!flow_->restore(ns, prefix, *binding, &error, 0))
-            return false;
-        restored_tokens = binding->position();
-        if (!flow_->takeHolder(ns, prefix))
-        {
-            error = "pooled restored prefix could not take a holder";
-            return false;
-        }
-        identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
-        prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-        retention_[static_cast<std::size_t>(slot)] = retention;
-        key_[static_cast<std::size_t>(slot)] = key;
-        flow_record_[static_cast<std::size_t>(slot)] = {ns, prefix};
-        intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
-        flow_->registerLiveStem(ns, prefix, slot, key, prompt);
-        pending.binding = nullptr;
-        if (observation)
-        {
-            observation->hit = true;
-            observation->restored_rows = restored_tokens;
-            observation->matched_blocks = 0;
-            observation->source_tier = "disk";
-        }
-        return true;
-    }
-    // MISS: admit the resolved retention intent (typed refusals), take the
-    // first holder.
-    auto admitted = flow_->admit(ns, prefix, retention, key);
-    if (!admitted)
-    {
-        error = "pooled retention admission refused (unsupported value, "
-                "duplicate or full metadata)";
-        return false;
+        (void)flow_->setRecordTokens(ns, prefix, prompt, key);
     }
     if (!flow_->takeHolder(ns, prefix))
     {
@@ -587,19 +465,18 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
     prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-    retention_[static_cast<std::size_t>(slot)] = retention;
-    key_[static_cast<std::size_t>(slot)] = key;
-    flow_record_[static_cast<std::size_t>(slot)] = {ns, prefix};
-    intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
-    (void)flow_->setRecordTokens(ns, prefix, prompt, key);
     flow_->registerLiveStem(ns, prefix, slot, key, prompt);
     pending.binding = nullptr;
+    restored_tokens = static_cast<int>(attach_rows);
+    if (hit)
+        PerfStatsCollector::addCounter("prefix_kv", disk ? "pooled_hits_disk" : "pooled_hits_ram",
+            1.0, "pooled_prefix", "cpu");
     if (observation)
     {
-        observation->hit = false;
-        observation->restored_rows = 0;
-        observation->matched_blocks = 0;
-        observation->source_tier = "-";
+        observation->hit = hit;
+        observation->restored_rows = restored_tokens;
+        observation->matched_blocks = static_cast<int>((attach_rows + page_tokens_ - 1) / page_tokens_);
+        observation->source_tier = hit ? (disk ? "disk" : "ram") : "-";
     }
     return true;
 }
@@ -616,7 +493,6 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
     if (!binding) return true;
     const int rows = binding->position();
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    const auto [record_ns, record_prefix] = flow_record_[static_cast<std::size_t>(slot)];
     // R55 (finding 3): the archive stores the PROMPT boundary ONLY. The
     // binding's publication includes request-private generated suffix rows;
     // truncate to the admitted prompt length BEFORE any store write (the
@@ -635,31 +511,11 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
         error = "pooled demotion cannot truncate to the prompt boundary";
         return false;
     }
-    // D1 custody: ONLY the RECORD OWNER (identity equals the record) may
-    // transfer content — it is the sole holder of the complete prompt
-    // boundary; shared-stem holders carry a prefix and never decide storage.
-    // Every class retains the immutable backing AT the owner retirement
-    // (24h is a minimum lifetime, NOT a mandatory write-through): disk bytes
-    // move only when the backing frame deficit truly overflows (pressure
-    // eviction). A backing that cannot be retained refuses PRECISELY and
-    // preserves the seat + record — there is NO automatic disk fallback.
-    const bool owner_record = (ns == record_ns && prefix == record_prefix);
-    auto *rec = (record_ns || record_prefix) ? flow_->record(record_ns, record_prefix) : nullptr;
-    if (rec != nullptr)
+    if (reuse_ == PooledPrefixReuse::Enabled)
     {
-        if (!owner_record)
-        {
-            // Stem holder: content custody stays with the owner. Its holder
-            // is dropped exactly once here.
-            (void)flow_->dropHolder(record_ns, record_prefix);
-            clearSeat(slot);
-            return true;
-        }
-        // TRANSACTIONAL transfer: retain the backing FIRST while this
-        // request still holds the record, so a refusal leaves the holder
-        // intact (the session's reset then calls releaseSlot exactly once —
-        // never a double release that could strip a peer's protection).
-        if (!flow_->retainRam(record_ns, record_prefix,
+        // Keep this record live until the entire immutable prompt is safe.
+        // On failure the cancellation path still owns exactly one holder.
+        if (!flow_->retainRam(ns, prefix,
                 prompt_tokens_[static_cast<std::size_t>(slot)], *binding, prompt_rows))
         {
             error = "pooled RAM custody could not be established (protected "
@@ -667,13 +523,8 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
                     "not released)";
             return false;
         }
-        (void)flow_->dropHolder(record_ns, record_prefix);
-        clearSeat(slot);
-        return true;
+        (void)flow_->dropHolder(ns, prefix);
     }
-    // No record: a cold identity whose record was already discarded. Nothing
-    // to preserve; drop the seat. (Only the shared-stem case lacks a record,
-    // and its content lives in the stem record's custody.)
     clearSeat(slot);
     return true;
 }
@@ -687,10 +538,6 @@ void PooledServingSlotOwner::clearSeat(int slot) noexcept
     if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_tokens_[static_cast<std::size_t>(slot)].clear();
-    retention_[static_cast<std::size_t>(slot)].clear();
-    key_[static_cast<std::size_t>(slot)].clear();
-    flow_record_[static_cast<std::size_t>(slot)] = {0, 0};
-    intent_cls_[static_cast<std::size_t>(slot)] = RetentionClass::Default;
     peak_rows_[static_cast<std::size_t>(slot)] = 0;
 }
 
@@ -700,7 +547,7 @@ void PooledServingSlotOwner::releaseSlot(int slot)
         return;
     // Cancellation path: drop exactly this slot's holder (the record stays
     // protected while co-holders remain) and close the seat.
-    const auto [record_ns, record_prefix] = flow_record_[static_cast<std::size_t>(slot)];
+    const auto [record_ns, record_prefix] = identities_[static_cast<std::size_t>(slot)];
     if (record_ns || record_prefix)
     {
         auto *rec = flow_->record(record_ns, record_prefix);

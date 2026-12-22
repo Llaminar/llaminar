@@ -478,11 +478,88 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
     ASSERT_TRUE(changed->consumeLayer({0}, [](const auto &view) { return view.rows() == 12; }));
     changed->commit();
     EXPECT_EQ(changed->position(), 12);
-    // The stem holder retires: it never transfers (no write, record intact).
+    // All three boundaries fit: one full shared page and three private tails.
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     ASSERT_TRUE(owner.demoteSlot(2, error)) << error;
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+}
+
+/** @test A longer retained match beats a live peer whose position extends
+ * past the match but whose actual tokens diverge. Both branches remain
+ * independently reusable, including after cancellation of an exact hit. */
+TEST(PooledServingSlotOwner, LongestMatchUsesItsOwnFramesAndKeepsBothBranches)
+{
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 2, 2, /*ram_capacity=*/3);
+    const std::vector<int32_t> parent{1,2,3,4,5,6,7,8,9,10,11,12};
+    const std::vector<int32_t> branch{1,2,3,4,5,6,7,8,20,21,22,23};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", parent, restored, error)) << error;
+    const auto original = publishArchive(*fx.instance, 12);
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{original}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+
+    ASSERT_TRUE(owner.admitSlot(0, 2, "", "", branch, restored, error)) << error;
+    ASSERT_EQ(restored, 8);
+    auto &seat = *owner.bindingFor(0);
+    ASSERT_TRUE(seat.prepare(4));
+    std::array<float, 32> suffix{};
+    suffix.fill(97.0f);
+    seat.writeLayer({0}, suffix, suffix);
+    ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &view) { return view.rows() == 12; }));
+    seat.commit();
+    const auto parent_hit = [&] {
+        auto &view = owner.bindingFor(1)->publication().snapshot;
+        EXPECT_EQ(view.view().key(8, 0)[0], static_cast<float>((8 * 16 + 1) % 13 - 6) * 0.5f);
+    };
+    ASSERT_TRUE(owner.admitSlot(1, 3, "", "", parent, restored, error)) << error;
+    ASSERT_EQ(restored, 11);
+    parent_hit();
+    owner.releaseSlot(1);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(owner.flow().count(), 2u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+
+    ASSERT_TRUE(owner.admitSlot(1, 4, "", "", branch, restored, error)) << error;
+    ASSERT_EQ(restored, 11);
+    EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.view().key(8, 0)[0], 97.0f);
+    owner.releaseSlot(1);
+    ASSERT_TRUE(owner.admitSlot(1, 5, "", "", parent, restored, error)) << error;
+    ASSERT_EQ(restored, 11);
+    parent_hit();
+    owner.releaseSlot(1);
+}
+
+/** @test A single seat can replace an unrelated short stem with a longer
+ * prompt even when the index has exactly one entry. */
+TEST(PooledServingSlotOwner, SingleSeatRetainsCompletedBranchAfterReplacingSource)
+{
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 1, 1, 3);
+    const std::vector<int32_t> seed{1,2,3,4,5,6,7,8};
+    const std::vector<int32_t> branch{1,2,3,10,11,12,13,14};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", seed, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 8)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 2, "", "", branch, restored, error)) << error;
+    ASSERT_EQ(restored, 3);
+    auto &seat = *owner.bindingFor(0);
+    ASSERT_TRUE(seat.prepare(5));
+    std::array<float, 40> suffix{};
+    suffix.fill(42.0f);
+    seat.writeLayer({0}, suffix, suffix);
+    ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &view) { return view.rows() == 8; }));
+    seat.commit();
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(0, 3, "", "", branch, restored, error)) << error;
+    ASSERT_EQ(restored, 7);
+    EXPECT_EQ(owner.bindingFor(0)->publication().snapshot.view().key(6, 0)[0], 42.0f);
+    owner.releaseSlot(0);
+    EXPECT_EQ(owner.flow().count(), 1u);
 }
 
 /** @test D1 relocation custody: when a backing store hits a FULL quota and

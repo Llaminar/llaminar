@@ -15,7 +15,8 @@
  *                  (the unkeyed domain);
  *   prefix_id    = hash(prompt token bytes) — the content identity; a later
  *                  request with the same prompt bytes restores the stored
- *                  prefix (a hit) and a different prompt prefills fresh.
+ *                  prefix. A divergent prompt inherits only matching rows and
+ *                  retains its own completed boundary under its own identity.
  *
  * Lifecycle (all-or-nothing per slot):
  *   admitSlot  — miss: flow.admit (record admitted, live=true, no restore);
@@ -25,10 +26,10 @@
  *                a restored attach is required to be fresh — the previous
  *                request's binding is RELEASED at retirement, so a reused slot
  *                always starts fresh.
- *   demoteSlot — retirement: live -> false, tail-first deficit demotion of
- *                every page except the final resident one (the R49 tail-first
- *                semantics at the serving boundary), then the slot binding is
- *                released (the next request on the slot is fresh).
+ *   demoteSlot — publish only the immutable prompt boundary to the request's
+ *                record, then drop its holder. A live or retained source is
+ *                not the owner of a divergent suffix. Disk writes are driven
+ *                by retention pressure, not request retirement.
  *
  * The owner performs NO page/byte accounting: the instance's pool, table and
  * disk store and the flow's retention owner remain the physical/typed owners
@@ -113,9 +114,7 @@ public:
         const std::vector<int32_t> &prompt, int &restored_tokens,
         std::string &error, PooledServingObservation *observation = nullptr);
 
-    /** @brief Retirement: demote the finished request's prefix to the disk
-     * tier (tail-first, keep one resident page) and RELEASE the slot binding
-     * (the next request on the slot starts fresh). */
+    /** @brief Retain the completed prompt and release the seat on success. */
     bool demoteSlot(int slot, std::string &error);
 
     /** @brief Drop the slot binding without demotion (cancellation path). */
@@ -201,12 +200,6 @@ private:
      * stem matching (a hash is only an accelerator). */
     std::vector<std::vector<int32_t>> prompt_tokens_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> identities_;
-    std::vector<std::string> retention_, key_;
-    std::vector<RetentionClass> intent_cls_;
-    /** @brief D1 identity of the FLOW RECORD this slot holds a reference on
-     * (equals its own identity for miss/disk/ram-owner admissions; names an
-     * older record for a shared-stem attach). */
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> flow_record_;
     /** @brief Peak KV rows of each seat's request (0 when no request is admitted). */
     std::vector<int> peak_rows_;
     /** @brief Plan entries of the running seats and the frames available to them. */
@@ -219,12 +212,6 @@ private:
     PlanState planState() const;
     /** @brief Close a seat without record operations (holder already dropped). */
     void clearSeat(int slot) noexcept;
-    /** @brief Complete a RAM-observation admission on @p slot. */
-    void finishRamAdmission(int slot, std::uint64_t ns, std::uint64_t prefix,
-        std::uint64_t record_ns, std::uint64_t record_prefix,
-        const std::vector<int32_t> &prompt, std::string_view retention,
-        std::string_view key, RetentionClass intent_cls, int restored_rows,
-        PooledServingObservation *observation);
 
     std::unique_ptr<PooledKVPrefixFlow> flow_;
 };

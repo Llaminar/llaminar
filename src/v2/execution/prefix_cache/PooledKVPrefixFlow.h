@@ -334,8 +334,8 @@ private:
      * so ownership transfer always re-locates before mutation. @return False
      * with the backing INTACT (never discarded) when any step fails. */
     bool storeRamBacking(std::uint64_t ns, std::uint64_t prefix);
-    /** @brief Total retained backing FRAMES (typed physical RAM deficit). */
-    std::size_t ramFrames() const noexcept;
+    /** @brief Would the distinct retained frames including this prompt fit? */
+    bool backingFits(const PooledKVBlockForward &binding, int rows) const;
     /** @param replacement Equal-exact backing already present (strict identity). */
     bool hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept;
     /** @brief §8.4 ordinal clock: monotonic, caller-owned by the flow (no

@@ -5,6 +5,7 @@
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
 #include "kernels/cpu/attention/PagedKVSection.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include "execution/prefix_cache/BlockHash.h"
 #include "utils/PerfStatsCollector.h"
@@ -276,13 +277,28 @@ std::size_t PooledKVPrefixFlow::diskOwnedBytes() const
     return bytes;
 }
 
-std::size_t PooledKVPrefixFlow::ramFrames() const noexcept
+bool PooledKVPrefixFlow::backingFits(const PooledKVBlockForward &binding, int rows) const
 {
-    std::size_t frames = 0;
+    // For a whole-pool budget the allocator already enforces the limit.
+    // With a smaller retention budget, count each immutable full frame once
+    // across parent and branches. A clipped tail always needs a new frame.
+    if (ram_capacity_ >= instance_.pool().geometry().frames) return true;
+    const auto page = instance_.table().tableGeometry().page_tokens;
+    std::vector<std::pair<std::size_t, std::uint64_t>> frames;
+    const auto append = [&](const auto &snapshot, std::size_t count) {
+        for (std::size_t p = 0; p < count; ++p)
+        {
+            const auto handle = snapshot.pageAt(p)->frameIdentity();
+            frames.emplace_back(handle.index, handle.generation);
+        }
+    };
+    append(binding.publication().snapshot, static_cast<std::size_t>(rows) / page);
     for (std::size_t i = 0; i < count_; ++i)
-        if (records_[i].ram != nullptr)
-            frames += records_[i].ram->framePages();
-    return frames;
+        if (const auto &ram = records_[i].ram)
+            append(ram->snapshot(), ram->snapshot().pageCount());
+    std::sort(frames.begin(), frames.end());
+    const auto distinct = std::unique(frames.begin(), frames.end()) - frames.begin();
+    return static_cast<std::size_t>(distinct) + (rows % page != 0) <= ram_capacity_;
 }
 
 bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept
@@ -405,11 +421,8 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     const std::vector<int32_t> &tokens, PooledKVBlockForward &binding, int rows)
 {
     auto *rec = findRecord(ns, prefix);
-    // The OWNER's demotion retains the backing even while exact co-holders
-    // remain: the backing is the protected content evidence and takes no
-    // holder, so it must be retained exactly when the owner's binding still
-    // holds the complete boundary (a stem holder never calls this).
-    if (!rec) return false;
+    if (!rec || rows <= 0 || rows > binding.position() || !binding.publication().live())
+        return false;
     if (hasRamFor(*rec, static_cast<std::size_t>(rows)))
     {
         rec->record_tokens = tokens; // Refresh the canonical ancestry.
@@ -418,12 +431,7 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     // TYPED physical deficit: retained backing FRAMES bound the RAM tier.
     // A protected (live) backing is never a victim: pick the victim by the
     // retention owner's order among IDLE ram-backed records.
-    const auto page_tokens = instance_.table().tableGeometry().page_tokens;
-    const auto candidate_frames =
-        (static_cast<std::size_t>(rows) + page_tokens - 1) / page_tokens;
-    const bool over_provision =
-        ramFrames() >= ram_capacity_ || ramFrames() + candidate_frames > ram_capacity_;
-    if (over_provision)
+    if (!backingFits(binding, rows))
     {
         // Prove the ACTUAL frame deficit before any admission: evict
         // lowest-ranked eligible IDLE RAM-backed records (owner order, one
@@ -434,7 +442,7 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
         std::size_t made = 0;
         for (const auto &key : victims)
         {
-            if (ramFrames() + candidate_frames <= ram_capacity_)
+            if (backingFits(binding, rows))
                 break;
             auto *victim = findRecord(key.namespace_id, key.entry_id);
             if (victim == nullptr || victim->ram == nullptr || victim->holders != 0)
@@ -458,7 +466,7 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
                 continue; // Keep it; try the next candidate.
             made += 1;
         }
-        if (ramFrames() + candidate_frames > ram_capacity_)
+        if (!backingFits(binding, rows))
             return false; // Deficit not provable: fail closed, no fallback.
     }
     rec = findRecord(ns, prefix); // Re-locate after any compaction.
