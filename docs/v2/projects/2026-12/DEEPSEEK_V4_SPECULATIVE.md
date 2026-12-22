@@ -96,9 +96,9 @@ value decide whether it is tested, which changes the sampled distribution. Costs
 `DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. **The CPU
 table is provisional.** CUDA has no table yet, so planning asks for `--mtp-depth-policy fixed` there.
 
-A streamed response is published in windows of 16 tokens, and the end of a window can shorten a transaction. With
-sampling and adaptive depth, the same seed can therefore give different text with and without `stream`. Both follow the
-same distribution. Greedy output and fixed depth were identical in every check.
+A streamed response is published in windows of at most 16 tokens. A window that cannot hold another whole transaction
+ends early, so a seeded request gives the same text with and without `stream`. Only the request's own limit shortens a
+transaction.
 
 NextN pairs the residual at position p with the token at p + 1. The last committed residual is therefore carried
 until its token is known, and prefix-cache endpoints store it with the context ring.
@@ -163,9 +163,8 @@ admission and the prepared program charge and retire the drafter exactly. `V2_In
 
 `V2_Integration_DeepSeekV4CPUSpeculation_*_PublicServer` compares complete and streamed HTTP answers with ordinary
 decoding: five output limits, a stop string, a seeded request and a request after a disconnect. `*_PublicServerImages`
-does the same with pictures: another picture of the same size, text after a picture and the first picture again. The server streams in
-16-token windows. A window that cannot hold another whole transaction ends early, so that a seeded answer does not
-depend on streaming; only the request's own limit shortens a transaction.
+does the same with pictures: another picture of the same size, text after a picture and the first picture again. The grouped
+comparison also runs on the BF16 target for both methods, and the picture test for DSpark.
 
 The same public test runs on the GPU placements as `V2_Integration_CUDA_DeepSeekV4RealDrafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`.
 It fails until `ModelCapabilities.h` admits the placement. The mixed cases skip the prefix requests.
@@ -187,5 +186,9 @@ All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has
 - **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width has 606 nodes,
   the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
 - Pinning host memory failed during the two-card runs, so they give no load or first-token times.
+
+Compiled, not yet run on a GPU: `V2_Integration_CUDA_DeepSeekV4DSparkParentReplay` (every loop iteration selects its own
+verifier width), `V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at
+the published two-card shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
 
 Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs, the mixed placement.
