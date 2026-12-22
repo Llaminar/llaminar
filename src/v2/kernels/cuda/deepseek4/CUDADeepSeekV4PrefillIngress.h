@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "CUDADeepSeekV4CountedHC.h"
 #include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -27,6 +28,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
         std::optional<IngressFFN> priorFFN; ///< Original FFN publications at this ingress boundary.
+        std::optional<DSparkHCTape> priorTape; ///< Fixed verifier rows only: DSpark mean of the completed trunk.
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.
@@ -46,10 +48,12 @@ namespace llaminar2::deepseek4::cuda
          * @param device Original participant.
          * @param invocation Prepared original projections, fixed row extent and disjoint workspace.
          * @param workspaceGeneration Identity of the retained workspace.
-         * @return Cooperative program that produces projections only; bank stages own all cache writes.
+         * @param priorTape Optional DSpark mean of the trunk completed by the invocation's preceding FFN.
+         * @return Cooperative program that completes that FFN and produces projections; bank stages own all cache writes.
          */
         [[nodiscard]] static PrefillIngressProgram prepareExactProjections(DeviceId device,
-            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration);
+            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration,
+            const std::optional<DSparkHCTape> &priorTape = {});
 
         [[nodiscard]] static PrefillIngressProgram prepare(DeviceId device, const PrefillIngressBinding &invocation,
             std::uint64_t workspaceGeneration,

@@ -6,6 +6,7 @@
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4GridVisits.cuh"
 #include "CUDADeepSeekV4IngressFFN.cuh"
+#include "CUDADeepSeekV4DSparkHCTape.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "CUDADeepSeekV4PrefillIndexQuery.cuh"
@@ -46,6 +47,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
         IngressFFN priorFFN;
+        DSparkHCTapeView priorTape{}; ///< Bound only for the fixed verifier rows of a sharded target.
         GridVisit visit{}; ///< Filled only when the parent seals the joined pre-sum.
     };
 
@@ -280,7 +282,10 @@ namespace llaminar2::deepseek4::cuda::ingress
             // indexing for the checkpoint's 4096 columns.
             const auto writeColumns = [&](unsigned columns) {
                 visitFFNColumns(a.priorFFN, rows, columns, [&](unsigned i, float value) {
-                    cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), value);
+                    if (a.priorTape.bank)
+                        publishDSparkHCTapeColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), value,
+                            rows, a.priorTape);
+                    else cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), value);
                 });
             };
             if (width == 4096u) writeColumns(4096u);

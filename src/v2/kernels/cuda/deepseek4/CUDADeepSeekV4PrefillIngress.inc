@@ -197,12 +197,13 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
 }
 
 PrefillIngressProgram PrefillIngressProgram::prepareExactProjections(DeviceId device, const DecodeIngressBinding &inv,
-    std::uint64_t workspaceGeneration)
+    std::uint64_t workspaceGeneration, const std::optional<DSparkHCTape> &priorTape)
 {
-    if (inv.read.extent.rows <= 0 || inv.read.extent.liveRows)
+    if (inv.read.extent.rows <= 0 || inv.read.extent.liveRows || (priorTape && !inv.priorFFN))
         throw std::invalid_argument("DeepSeek-V4 verifier projections require a positive exact child extent");
     // Do not bind durable publication operands to a verifier executable.
-    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv},
+    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv,
+        .priorFFN = inv.priorFFN, .priorTape = priorTape},
         workspaceGeneration, NativeCoResidencyReservation::none(), nullptr);
 }
 
@@ -229,7 +230,9 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             (a.headDim <= kMaxHeadDim || (!a.rope.ropeDim && a.quant == ActivationQuant::None));
     };
     if (!device.is_cuda() || !rows || (draftMixer && extent.count) ||
-        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || inv.priorFFN)) ||
+        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || (inv.priorFFN &&
+            (draftMixer || inv.priorFFN->routed || inv.priorFFN->cohort.present())))) ||
+        (inv.priorTape && (extent.count || !inv.priorFFN)) ||
         extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||
         !b.read.output || !b.read.post || !b.read.comb || !b.read.gain || !b.read.scale || !b.read.base ||
@@ -393,6 +396,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
         a.priorFFN = *inv.priorFFN;
+        if (inv.priorTape) a.priorTape = sealDSparkHCTape(h, *inv.priorTape);
     }
     auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
         reinterpret_cast<const void *>(prefillAttentionIngressKernel);

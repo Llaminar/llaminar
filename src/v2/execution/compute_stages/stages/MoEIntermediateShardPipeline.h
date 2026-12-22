@@ -100,6 +100,14 @@ namespace llaminar2
         [[nodiscard]] virtual DeviceMoEWeightFormat weightFormat() const noexcept = 0;
         [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResident(
             DeviceWorkspaceManager &workspace, void *stream) = 0;
+        /**
+         * @brief Bind the same fragment bank for the fixed rows of one grouped-verifier width.
+         * @param workspace Admitted workspace of the enclosing graph.
+         * @param stream Exact cold stream of the enclosing capture.
+         * @details The width is captured, so no live row count may exist.
+         */
+        [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResidentVerifier(
+            DeviceWorkspaceManager &workspace, void *stream) = 0;
         virtual void validatePreparedStorage() const = 0;
         virtual void invalidate() = 0;
     };

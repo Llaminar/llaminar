@@ -104,15 +104,27 @@ namespace llaminar2::deepseek4
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);
 
+    /** @brief One manifested layer's observation in the original PMA-backed target arena. */
+    struct DSparkPrefillHCTapeBinding
+    {
+        FloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
+        int window, layers, ordinal;
+        std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
+    };
+
     /** @brief Consume the preceding FFN at the next ingress. For mapped layers
-     * retain both collective dependencies and fold the local FP32 combine into HC. */
+     * retain both collective dependencies and fold the local FP32 combine into HC.
+     * @param tape Optional DSpark observation of the preceding layer. A sharded layer
+     * has its complete residual only here, after the FFN sum. Exact verifier rows only. */
     void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
-        const GraphNodeRef &mappedCombine);
+        const GraphNodeRef &mappedCombine, std::optional<DSparkPrefillHCTapeBinding> tape = {});
 
     /** @brief Contract the last FFN write, optional row selection, head projection and normalized read.
-     * The vocabulary projection consumes the same retained final node and FP32 output. */
+     * The vocabulary projection consumes the same retained final node and FP32 output.
+     * @param tape Optional DSpark observation of the last layer, for fixed verifier rows only. */
     void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRange rows,
-        const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized);
+        const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized,
+        std::optional<DSparkPrefillHCTapeBinding> tape = {});
 
     /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
     [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(

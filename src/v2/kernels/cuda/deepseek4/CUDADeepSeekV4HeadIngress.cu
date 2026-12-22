@@ -9,6 +9,7 @@
  */
 #include "CUDADeepSeekV4HeadIngress.h"
 #include "CUDADeepSeekV4IngressFFN.cuh"
+#include "CUDADeepSeekV4DSparkHCTape.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
@@ -36,6 +37,7 @@ namespace
         const std::int32_t *selectedLength;
         wave::ResidentProjectionWave<1> mix;
         wave::ResidentDenseK32Bank bank;
+        DSparkHCTapeView tape;
 
         __host__ __device__ unsigned blocks(unsigned live, unsigned resident) const
         {
@@ -64,7 +66,9 @@ namespace
         const auto grid = cooperative_groups::this_grid();
         const unsigned width = work.read.hidden;
         visitFFNColumns(work.prior, live, width, [&](unsigned i, float value) {
-            cuda_detail::publishHCColumn(work.prior.write, i / width, i % width, value);
+            if (work.tape.bank)
+                publishDSparkHCTapeColumn(work.prior.write, i / width, static_cast<int>(i % width), value, live, work.tape);
+            else cuda_detail::publishHCColumn(work.prior.write, i / width, i % width, value);
         });
         grid.sync(); // The selected row may span any subset of the publishing CTAs.
 
@@ -116,7 +120,7 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
     const int capacity = b.rows.physicalRows();
     const int outputs = b.selectedLength ? 1 : capacity;
     const auto extent = b.rows.captureIdentity();
-    if (!device.is_cuda() || capacity <= 0 || (!extent.count && capacity != 1) ||
+    if (!device.is_cuda() || capacity <= 0 || (b.tape && (extent.count || b.prior.routed || b.prior.cohort.present())) ||
         extent.count_capacity != capacity || extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         w.extent.rows != capacity || w.extent.liveRows != b.rows.countOwner() ||
         !b.prior.validSources() || !w.post || !w.comb || !w.trunk || w.output != w.trunk || h.trunk != w.trunk ||
@@ -128,7 +132,8 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
         h.mixes != b.mixer.output || b.mixer.columns != h.hc || h.output == h.trunk || h.output == h.mixes ||
         h.output == w.block || h.output == b.prior.routed || h.mixes == w.block || h.mixes == b.prior.routed)
         throw std::invalid_argument("DeepSeek-V4 terminal head ingress lost its original FFN, trunk or head row authority");
-    HeadWork work{b.rows, b.prior, h, b.selectedLength, {}, {}};
+    HeadWork work{b.rows, b.prior, h, b.selectedLength, {}, {}, {}};
+    if (b.tape) work.tape = sealDSparkHCTape(w, *b.tape);
     work.mix.input = h.trunk;
     work.mix.reduction = static_cast<unsigned>(h.hc * h.hidden);
     wave::bindResidentProjection(work.mix, device, b.mixer.weights, b.mixer.output, h.hc, outputs);
@@ -155,7 +160,7 @@ void HeadIngressProgram::record(void *stream, std::uint64_t generation) const
     void *args[]{&work, &resident};
     if (!work.rows.countOwner())
     {
-        Native::launch(impl_->admission, args, work.blocks(1u, resident), stream, generation);
+        Native::launch(impl_->admission, args, work.blocks(static_cast<unsigned>(work.rows.physicalRows()), resident), stream, generation);
         return;
     }
 #if CUDART_VERSION >= 13000

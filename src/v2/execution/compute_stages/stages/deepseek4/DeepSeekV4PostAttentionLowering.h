@@ -32,14 +32,6 @@ namespace llaminar2::deepseek4
         std::optional<GridVisitBinding> visit{}; ///< Same terminal witness as the joined attention grid.
     };
 
-    /** @brief One manifested layer's observation in the original PMA-backed target arena. */
-    struct DSparkPrefillHCTapeBinding
-    {
-        FloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
-        int window, layers, ordinal;
-        std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
-    };
-
     /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
     struct AttentionProjectionFrontier
     {

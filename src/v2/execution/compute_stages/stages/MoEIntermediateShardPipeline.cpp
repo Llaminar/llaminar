@@ -219,8 +219,8 @@ namespace
             {
                 if (!device_id.is_cuda() || params.route_partials.tensor || !params.ungated_shared_fold ||
                     route_authority != RouteAuthority::OriginalRouter || params.demand != MoEGroupedPlanDemand::None ||
-                    params.phase == MoEOverlayServicePhaseHint::GroupedVerifier)
-                    throw std::invalid_argument("Resident route fold requires the ordinary ungated native CUDA shard");
+                    (params.phase == MoEOverlayServicePhaseHint::GroupedVerifier && params.live_rows))
+                    throw std::invalid_argument("Resident route fold requires the ungated native CUDA shard of one request");
             }
             else requireBuffer(params.route_partials, h_bytes * params.top_k);
             if (local_result != LocalResult::RouteSlots)
@@ -402,11 +402,24 @@ namespace
         /** @brief Borrow the original graph workspace and acquired fragment-bank ABI. */
         ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
         {
+            if (params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows)
+                throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
+            return bindResident(workspace, stream);
+        }
+        ResidentExpertPrefillWorkspace prepareResidentVerifier(DeviceWorkspaceManager &workspace, void *stream) override
+        {
+            if (params.phase != MoEOverlayServicePhaseHint::GroupedVerifier || params.live_rows ||
+                params.row_mode != MoEIntermediateShardRowMode::Grouped || local_result == LocalResult::RouteSlots)
+                throw std::invalid_argument("DeepSeek-V4 resident verifier requires a fixed-width CUDA F-shard source");
+            return bindResident(workspace, stream);
+        }
+        /** @brief Materialize the original fragment descriptors for one resident grouped program. */
+        ResidentExpertPrefillWorkspace bindResident(DeviceWorkspaceManager &workspace, void *stream)
+        {
             if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
                 (local_result == LocalResult::RouteSlots ? !params.route_partials.tensor : !params.ungated_shared_fold) ||
-                params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows ||
                 params.demand != MoEGroupedPlanDemand::None)
-                throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
+                throw std::invalid_argument("DeepSeek-V4 resident F shard requires its original router and local fold");
             prepare(&workspace, stream, local_result == LocalResult::RouteSlots ? stageOutputDemand() :
                 stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
             auto *kernel = dynamic_cast<CUDAMoEKernel *>(params.kernel_owner->kernel.get());

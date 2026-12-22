@@ -23,8 +23,9 @@ namespace
         /** @brief The original typed primitives already prove per-operand shapes.
          * Cross-check the edges and reject any new alias before changing the DAG. */
         RetainedHeadIngress(DeviceId device, DeviceRowRange rows, PriorFFN prior, Projection mixer,
-            Primitive::HCRead head, const std::int32_t *selected)
-            : IComputeStage(device), rows_(rows), prior_(prior), mix_(std::move(mixer)), head_(head), selected_(selected)
+            Primitive::HCRead head, const std::int32_t *selected, std::optional<DSparkPrefillHCTapeBinding> tape = {})
+            : IComputeStage(device), rows_(rows), prior_(prior), mix_(std::move(mixer)), head_(head), selected_(selected),
+              tape_(std::move(tape))
         {
             const auto &w = prior_.write;
             const auto live = mix_.prefill_live_rows;
@@ -61,6 +62,16 @@ namespace
             add(w.comb, Access::Input);
             add(head.mixes, Access::Output);
             add(head.output, Access::Output);
+            if (tape_)
+            {
+                require(!rows.countOwner() && !tape_->rows && !prior_.routed && !prior_.cohort &&
+                    tape_->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
+                    tape_->window >= rows.physicalRows() && tape_->ordinal >= 0 && tape_->ordinal < tape_->layers &&
+                    tape_->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(tape_->window),
+                        static_cast<std::size_t>(tape_->layers) * w.hidden},
+                    "DeepSeek-V4 terminal tape needs the fixed verifier rows and the original capture root");
+                add(tape_->root, Access::Output);
+            }
             for (auto weight : {head.scale, head.base, *head.gain})
                 roots_.push_back({const_cast<TensorBase *>(weight.tensor), BufferId::_COUNT, Access::Weight, {}});
             if (hopperIngressSourceEncoding(mix_.B->native_type()) == HopperIngressWeight::Packed)
@@ -152,6 +163,9 @@ namespace
                     .normEps = h.normEps, .hcEps = h.hcEps, .sinkhornIters = h.sinkhornIters, .trunk = ptr(w.trunk),
                     .mixes = ptr(h.mixes), .scale = weight(h.scale), .base = weight(h.base), .gain = weight(*h.gain),
                     .outputEps = h.outputEps, .output = ptr(h.output)}, .selectedLength = selected_};
+            if (tape_)
+                binding.tape = cuda::DSparkHCTape{{ptr(tape_->root), static_cast<std::size_t>(extent.rows) * tape_->layers * h.hidden},
+                    extent.rows, tape_->layers, tape_->ordinal};
             if (codesCount_)
             {
                 require(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
@@ -190,6 +204,7 @@ namespace
             const auto mix = [&](std::uint64_t v) { value = (value ^ v) * 1099511628211ull; };
             mix(device().ordinal); mix(rows_.physicalRows()); mix(reinterpret_cast<std::uintptr_t>(rows_.countOwner()));
             mix(reinterpret_cast<std::uintptr_t>(selected_)); mix(mix_.prepared_ref->binding_id);
+            if (tape_) { mix(tape_->window); mix(tape_->layers); mix(tape_->ordinal); }
             mix(mix_.m); mix(mix_.k); mix(mix_.n); mix(codesCount_); mix(prior_.routed.has_value());
             prior_.signature(mix, cohort_);
             mix(static_cast<unsigned>(mix_.B->native_type())); mix(static_cast<unsigned>(mix_.prefill_projection_arithmetic));
@@ -225,6 +240,7 @@ namespace
         Projection mix_;
         const Primitive::HCRead head_;
         const std::int32_t *const selected_;
+        const std::optional<DSparkPrefillHCTapeBinding> tape_;
         std::vector<Root> roots_;
         DeviceWorkspaceManager *workspace_ = nullptr;
         ITensorGemm *engine_ = nullptr;
@@ -237,7 +253,8 @@ namespace
 }
 
 void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRange rows,
-    const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized)
+    const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized,
+    std::optional<DSparkPrefillHCTapeBinding> tape)
 {
     const GraphComposer composer(graph);
     composer.requireMember(normalized, "DeepSeek-V4 terminal head");
@@ -283,5 +300,5 @@ void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRan
         "DeepSeek-V4 terminal HC read has a foreign row owner");
     members.insert(members.end(), {mixer, normalized});
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = normalized,
-        .replacement = std::make_unique<RetainedHeadIngress>(device, rows, publication, Projection{gemm->getParams()}, *read, length)});
+        .replacement = std::make_unique<RetainedHeadIngress>(device, rows, publication, Projection{gemm->getParams()}, *read, length, std::move(tape))});
 }

@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4CountedHC.h"
 #include "CUDADeepSeekV4DecodeIngress.h"
 #include "kernels/common/DeviceRowRange.h"
 
@@ -23,6 +24,7 @@ namespace llaminar2::deepseek4::cuda
         const std::int32_t *selectedLength = nullptr; ///< Original request length, only for the compact terminal head.
         std::span<std::int8_t> codes;
         std::span<float> scales;
+        std::optional<DSparkHCTape> tape; ///< Fixed rows only: DSpark mean of the trunk completed here.
     };
 
     /** @brief One exact producer of the original LM head input, with no row-copy launch. */
@@ -32,7 +34,7 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Bind original prepared weights, arena views and the cooperative residency limit once. */
         [[nodiscard]] static HeadIngressProgram prepare(DeviceId device, const HeadIngressBinding &binding,
             std::uint64_t generation, NativeCoResidencyReservation reserve);
-        /** @brief Submit the fixed decode grid or counted prefill selector and its one work node. */
+        /** @brief Submit the grid of the fixed decode or verifier rows, or counted prefill selector and its one work node. */
         void record(void *stream, std::uint64_t generation) const;
     private:
         struct Impl;

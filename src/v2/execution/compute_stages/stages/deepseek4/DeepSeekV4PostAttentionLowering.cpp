@@ -646,8 +646,11 @@ namespace
                     e.rows, shard_->declaration(), router_),
                     "DeepSeek-V4 mapped post requires the original phase, row mode and grouped router publication");
             else
-                requirePost(router_.force_decode_equivalent_verifier_prefill == groupedVerifier &&
-                    router_.force_grouped_verifier_prefill_for_decode == groupedVerifier,
+                // The F-shard service names one-row verification explicitly; the
+                // whole-expert service treats that width as ordinary decode.
+                requirePost(router_.force_decode_equivalent_verifier_prefill == (shard_ ? verifier() != nullptr : groupedVerifier) &&
+                    router_.force_grouped_verifier_prefill_for_decode ==
+                        (shard_ ? verifier() && e.rows == 1 : groupedVerifier),
                     "DeepSeek-V4 local post requires the original verifier router mode");
             requirePost(router_.scoring_function == MoERouterScoringPolicy::Function::SqrtSoftplus && router_.norm_topk_prob &&
                 !router_.device_rebalance_route_apply && !router_.owned_rows,
@@ -674,6 +677,7 @@ namespace
                 const bool originalRows = prefill()
                     ? p.phase == MoEOverlayServicePhaseHint::Prefill && p.live_rows &&
                         p.live_rows->captureIdentity() == prefill()->rows.captureIdentity()
+                    : verifier() ? p.phase == MoEOverlayServicePhaseHint::GroupedVerifier && !p.live_rows && !mapped_
                     : p.phase == MoEOverlayServicePhaseHint::Decode && !p.live_rows && e.rows == 1;
                 requirePost(originalRows && !hosted_ &&
                     p.hidden.tensor == router_.input && p.routing_indices.tensor == router_.output_indices &&
@@ -722,7 +726,7 @@ namespace
                     shared_->input == router_.input && shared_->seq_len == e.rows && shared_->d_model == read_.hidden &&
                     shared_->active_row_count_device == e.liveRows && (shard_ || cut.combine) &&
                     !shared_->force_decode_equivalent_verifier_prefill &&
-                    shared_->force_grouped_verifier_prefill_for_decode == (verifier() && e.rows > 1),
+                    shared_->force_grouped_verifier_prefill_for_decode == (verifier() && (shard_ || e.rows > 1)),
                     "DeepSeek-V4 post requires the original shared expert and publication scope");
                 if (shard_)
                     requirePost(mapped_ ? cut.ffnSum->params().tensor == shared_->output :
@@ -1303,7 +1307,8 @@ namespace
         if (prefill() || verifier())
         {
             const auto *p = prefill();
-            prefillWorkspace_ = verifier() ? preparation_->prepareOriginalResidentVerifierOperands(e.rows, ctx, stream)
+            prefillWorkspace_ = verifier() && shard_ ? shard_->prepareResidentVerifier(*workspace_, stream)
+                : verifier() ? preparation_->prepareOriginalResidentVerifierOperands(e.rows, ctx, stream)
                 : shard_ ? shard_->prepareResident(*workspace_, stream)
                                        : preparation_->prepareOriginalResidentPrefillOperands(p->rows, ctx, stream);
             const auto &w = *prefillWorkspace_;
@@ -1608,8 +1613,9 @@ void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int w
 {
     requirePost(device.is_cuda() && width > 0, "DeepSeek-V4 verifier FFN needs exact positive local CUDA rows");
     const auto cut = originalPostAttentionCut(graph, device, frontiers, true);
-    requirePost(!cut.sum && !cut.shard && !cut.service && !cut.dispatch && !cut.acquire && !cut.fold,
-        "DeepSeek-V4 verifier FFN cannot absorb transport or distributed ownership");
+    requirePost(!cut.service && !cut.dispatch && !cut.acquire && !cut.fold && !cut.mappedReduction &&
+        static_cast<bool>(cut.shard) == (cut.sum && cut.ffnSum) && !(cut.shard && tape),
+        "DeepSeek-V4 verifier FFN needs one local expert owner, or an F shard between its two original sums");
     auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::move(tape));
     (void)lowerLocalMegakernelRegion(graph, {.members = cut.local, .terminal = cut.terminal,
         .replacement = std::move(replacement)});

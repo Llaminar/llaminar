@@ -185,8 +185,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 : (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::AllCodebooks, FloatingRoutes>)
                           : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, FloatingRoutes>));
         };
-        if (exact && (hosted || floating || sharded ||
-            a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated ||
+        // One exact entry serves both owners: without a trunk output its commit
+        // publishes only the local partial, which the enclosing graph sums.
+        if (exact && (hosted || floating || mapped || (sharded && (!reduced || a.dsparkTape.bank)) ||
+            (!sharded && a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated) ||
             a.ownership.demand != MoEGroupedPlanDemand::None || a.commit.shared != a.verifierShared.output))
             throw std::invalid_argument("DeepSeek-V4 exact post requires its complete local native expert owner");
         const auto *kernel = exact && a.dsparkTape.bank ? (reduced

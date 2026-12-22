@@ -138,13 +138,15 @@ namespace llaminar2::deepseek4
         OriginalPostAttentionCut out;
         out.terminal = frontiers.ffnWrite;
         out.ffnWrite = ffn;
-        if (verifier)
+        if (verifier && frontiers.mapped)
+            throw std::invalid_argument("DeepSeek-V4 verifier FFN has no mapped CPU cohort");
+        if (verifier && !frontiers.ffnSum)
         {
             composer.requireMember(frontiers.projection, "DeepSeek-V4 verifier output");
             composer.requireMember(frontiers.attentionWrite, "DeepSeek-V4 verifier attention write");
             const auto *attention = graph.getNode(frontiers.attentionWrite.name());
             out.attentionWrite = dynamic_cast<const Prim *>(attention->stage.get());
-            if (frontiers.ffnSum || frontiers.projectionSum || !out.attentionWrite || attention->device != device ||
+            if (frontiers.projectionSum || !out.attentionWrite || attention->device != device ||
                 !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
                 !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name()))
                 throw std::invalid_argument("DeepSeek-V4 verifier FFN requires one local projected attention frontier");

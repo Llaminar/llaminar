@@ -39,7 +39,7 @@ namespace llaminar2
 {
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
-namespace deepseek4 { class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
+namespace deepseek4 { struct DSparkPrefillHCTapeBinding; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -231,6 +231,8 @@ private:
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cpu_prefill_sidecar_;
     /** @brief Whether the forwards must publish HC means; NextN reads the final residual in place instead. */
     [[nodiscard]] bool capturesCUDATape() const noexcept;
+    /** @return The fixed-row DSpark observation of @p layer, or nullopt if that layer is not a tap. */
+    [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> verifierTape(int layer) const;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };

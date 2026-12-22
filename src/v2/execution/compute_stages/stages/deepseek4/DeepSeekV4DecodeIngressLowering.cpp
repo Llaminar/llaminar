@@ -183,6 +183,7 @@ namespace
         std::optional<Compressor> compressor;
         std::optional<Indexer> indexer;
         std::optional<PriorFFN> priorFFN;
+        std::optional<DSparkPrefillHCTapeBinding> priorTape; ///< DSpark mean of the trunk that priorFFN completes.
     };
 
     /** @brief Describe exact retained role sources before binding prepared addresses. */
@@ -274,6 +275,16 @@ namespace
                 if (const auto &s = decl_.priorFFN->cohort; s && s->slots)
                     addExtent({*s->slots, s->slotBuffer}, std::size_t(s->rows) * s->width * s->topK,
                         "prior_cohort_slot_sums", false);
+                if (const auto &t = decl_.priorTape)
+                {
+                    require(verifier() && !t->rows && !decl_.priorFFN->routed && !decl_.priorFFN->cohort &&
+                        t->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
+                        t->window >= extent().rows && t->ordinal >= 0 && t->ordinal < t->layers &&
+                        t->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(t->window),
+                            static_cast<std::size_t>(t->layers) * h.hidden},
+                        "DeepSeek-V4 ingress tape needs the fixed verifier rows and the original capture root");
+                    add(t->root, t->layers * h.hidden, "prior_hc_tape", true);
+                }
             }
             addWeight(h.scale); addWeight(h.base); addWeight(*h.gain);
             bindHead(decl_.queryA, h.output, h.hidden, decl_.bottleneck, "query_bottleneck");
@@ -314,12 +325,14 @@ namespace
         bool isGraphCapturable() const override { return static_cast<bool>(program_); }
         /** @brief Copy the original cold declaration before attaching a preceding reduction. */
         std::unique_ptr<RetainedAttentionIngress> withPriorFFN(ComputeGraph &graph,
-            const GraphNodeRef &prior, const GraphNodeRef &mappedCombine) const
+            const GraphNodeRef &prior, const GraphNodeRef &mappedCombine,
+            std::optional<DSparkPrefillHCTapeBinding> tape = {}) const
         {
-            require(!verifier() && !program_ && !workspace_ && !decl_.priorFFN,
+            require(!(verifier() && mappedCombine) && !program_ && !workspace_ && !decl_.priorFFN,
                 "DeepSeek-V4 may only attach preceding FFN during cold construction");
             auto decl = decl_;
             decl.priorFFN = PriorFFN::bind(graph, device(), extent(), prior, mappedCombine);
+            decl.priorTape = std::move(tape);
             return std::make_unique<RetainedAttentionIngress>(device(), rows_, std::move(decl));
         }
         /** @brief Preserve the original prepared images and prior FFN graph edge, not any live binding. */
@@ -517,7 +530,12 @@ namespace
             }
             else if (verifier())
             {
-                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_));
+                std::optional<cuda::DSparkHCTape> tape;
+                if (const auto &t = decl_.priorTape)
+                    tape = cuda::DSparkHCTape{{ptr(t->root), static_cast<std::size_t>(row.rows) * t->layers * h.hidden},
+                        row.rows, t->layers, t->ordinal};
+                if (decl_.priorFFN) inv.priorFFN = priorBinding(row);
+                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_, tape));
             }
             else
             {
@@ -577,6 +595,12 @@ namespace
             };
             mix(rows_.index());
             mix(reinterpret_cast<std::uintptr_t>(positions()));
+            if (const auto &t = decl_.priorTape)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(t->root.tensor));
+                mix(reinterpret_cast<std::uintptr_t>(t->root.tensor->gpu_data_ptr()));
+                mix(t->window); mix(t->layers); mix(t->ordinal);
+            }
             if (const auto *p = prefill())
             {
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
@@ -1115,7 +1139,7 @@ std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph,
 }
 
 void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
-    const GraphNodeRef &mappedCombine)
+    const GraphNodeRef &mappedCombine, std::optional<DSparkPrefillHCTapeBinding> tape)
 {
     const GraphComposer composer(graph);
     composer.requireMember(prior, "DeepSeek-V4 preceding FFN write");
@@ -1128,7 +1152,7 @@ void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, co
     PriorFFN::appendCombine(graph, mappedCombine, members);
     members.insert(members.end(), {prior, ingress});
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = ingress,
-        .replacement = run->withPriorFFN(graph, prior, mappedCombine)});
+        .replacement = run->withPriorFFN(graph, prior, mappedCombine, std::move(tape))});
 }
 
 #include "DeepSeekV4HeadIngressLowering.inc"
