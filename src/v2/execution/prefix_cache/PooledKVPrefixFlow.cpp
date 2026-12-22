@@ -116,7 +116,7 @@ std::size_t PooledKVPrefixFlow::residentBytes(const PooledPrefixRecord &record) 
 {
     const auto &geometry = instance_.pool().geometry();
     std::size_t bytes = record.ram ? record.ram->framePages() * geometry.layerBytes() * geometry.layers : 0;
-    if (record.terminal_ready) bytes += vocab_ * sizeof(float);
+    if (record.terminal) bytes += vocab_ * sizeof(float);
     for (const auto &checkpoint : record.checkpoints)
         if (checkpoint.image) bytes += recurrent_->seats().seatFloats() * sizeof(float);
     return bytes;
@@ -131,7 +131,7 @@ void PooledKVPrefixFlow::publishOccupancy()
         std::size_t entries = 0, rows = 0;
         for (std::size_t i = 0; i < count_; ++i)
         {
-            rows += records_[i].terminal_ready;
+            rows += records_[i].terminal != nullptr;
             const auto &ram = records_[i].ram;
             if (!ram) continue;
             ++entries;
@@ -157,15 +157,41 @@ void PooledKVPrefixFlow::publishOccupancy()
     }
 }
 
-void PooledKVPrefixFlow::bindTerminalRows(int vocab, DeviceId device,
+void PooledKVPrefixFlow::bindTerminalRows(int vocab, std::size_t rows, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
-    if (count_ || vocab_ || vocab <= 0 || capacity() > SIZE_MAX / static_cast<std::size_t>(vocab))
-        throw std::invalid_argument("Pooled terminal rows require a fresh flow and positive bounded vocabulary");
-    terminal_rows_ = CPUStorageRoot<float>(capacity() * static_cast<std::size_t>(vocab),
+    if (count_ || vocab_ || vocab <= 0 || !rows || rows > SIZE_MAX / static_cast<std::size_t>(vocab))
+        throw std::invalid_argument("Pooled terminal rows require a fresh flow, positive rows and vocabulary");
+    terminal_rows_ = CPUStorageRoot<float>(rows * static_cast<std::size_t>(vocab),
         PhysicalMemoryOwner::PrefixHostTier, device).allocate(std::move(authority));
     vocab_ = static_cast<std::size_t>(vocab);
-    for (std::size_t i = 0; i < capacity(); ++i) records_[i].terminal_index = i;
+    free_terminal_rows_.reserve(rows);
+    for (std::size_t row = rows; row-- > 0;) free_terminal_rows_.push_back(row);
+}
+
+std::shared_ptr<const std::size_t> PooledKVPrefixFlow::takeTerminalRow()
+{
+    if (free_terminal_rows_.empty())
+        for (const auto &key : owner_.selectVictims(now(), count_))
+            if (auto *rec = findRecord(key.namespace_id, key.entry_id); rec && !rec->holders && rec->terminal)
+            {
+                rec->terminal.reset();
+                PerfStatsCollector::addCounter("prefix_kv", "pooled_terminal_drops", 1.0, "pooled_prefix", "cpu");
+                break;
+            }
+    if (free_terminal_rows_.empty()) return {};
+    auto owned = std::make_unique<const std::size_t>(free_terminal_rows_.back());
+    free_terminal_rows_.pop_back(); // The deleter owns the cell from here; the list is reserved.
+    return {owned.release(), [this](const std::size_t *row) {
+        free_terminal_rows_.push_back(*row);
+        delete row;
+    }};
+}
+
+bool PooledKVPrefixFlow::hasTerminal(const PooledPrefixRecord &record) const noexcept
+{
+    return record.terminal || std::any_of(record.head_extents.begin(), record.head_extents.end(),
+        [](const auto &extent) { return extent.kind == PagedKVSectionKind::TerminalRow; });
 }
 
 void PooledKVPrefixFlow::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images,
@@ -333,17 +359,19 @@ bool PooledKVPrefixFlow::restoreCheckpoint(RetentionEntryKey key, int tokens, in
 bool PooledKVPrefixFlow::publishTerminal(RetentionEntryKey key, std::span<const float> logits)
 {
     auto *rec = findRecord(key.namespace_id, key.entry_id);
-    if (!vocab_ || logits.size() != vocab_ || !rec || !rec->holders || rec->terminal_ready)
+    if (!vocab_ || logits.size() != vocab_ || !rec || !rec->holders || rec->terminal)
         return false;
-    std::copy(logits.begin(), logits.end(), terminal_rows_.data() + rec->terminal_index * vocab_);
-    rec->terminal_ready = true;
+    auto row = takeTerminalRow();
+    if (!row) return false; // One row per seat is admitted, so a running prompt always finds one.
+    std::copy(logits.begin(), logits.end(), terminal_rows_.data() + *row * vocab_);
+    rec->terminal = std::move(row);
     return true;
 }
 
 std::span<const float> PooledKVPrefixFlow::terminalRow(const PooledPrefixRecord &record) const
 {
-    if (!record.terminal_ready || !vocab_) return {};
-    return {terminal_rows_.data() + record.terminal_index * vocab_, vocab_};
+    if (!record.terminal || !vocab_) return {};
+    return {terminal_rows_.data() + *record.terminal * vocab_, vocab_};
 }
 
 PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
@@ -407,7 +435,6 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     rec.namespace_id = namespace_id;
     rec.prefix_id = prefix_id;
     rec.owner_key = owner_key;
-    rec.terminal_index = records_[count_].terminal_index;
     rec.layer_map_identity = layer_map_identity_;
     rec.expected_recurrent_layers = recurrent_ ? recurrent_->seats().gdnLayers() : 0;
     rec.live = true;
@@ -594,7 +621,6 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         return true; // Nothing to write; custody already released.
     if (store == nullptr)
         return false; // Disk-off: pressure releases backing, never writes it.
-    if (vocab_ && !rec->terminal_ready) return false;
     // A clean disk restore still owns its complete immutable backing.
     // Dropping a reattached RAM copy must not write it a second time.
     if (rec->stored_rows == rec->ram_rows && !rec->head_extents.empty() &&
@@ -604,8 +630,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         observeRam(PrefixTierEvent::Eviction, residentBytes(*rec));
         rec->ram.reset();
         rec->ram_rows = 0;
-        rec->ram_tokens.clear();
-        rec->terminal_ready = false;
+        rec->terminal.reset();
         std::erase_if(rec->checkpoints, [](const auto &c) { return !c.stored; });
         for (auto &checkpoint : rec->checkpoints) checkpoint.image.reset();
         return true;
@@ -630,7 +655,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     for (const auto &section : sections)
         total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + section.serialize().size());
     std::optional<PagedKVSection> terminal;
-    if (vocab_)
+    if (rec->terminal)
     {
         terminal = PagedKVSection::terminal(terminalRow(*rec), rec->ram_rows, trust_domain_, prefix);
         total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + terminal->body().size());
@@ -695,9 +720,8 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
     rec->ram.reset();
-    rec->terminal_ready = false;
+    rec->terminal.reset();
     rec->ram_rows = 0;
-    rec->ram_tokens.clear();
     PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_evictions", 1.0,
         "pooled_prefix", "cpu");
     return true;
@@ -793,7 +817,6 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     rec->ram = std::make_shared<const PooledKVBlockForward::ResidentPrefix>(
         std::move(*backing));
     rec->ram_rows = rows;
-    rec->ram_tokens = tokens;
     rec->record_tokens = tokens;
     PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_retains", 1.0,
         "pooled_prefix", "cpu");
@@ -873,11 +896,9 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
             // and keep the prefix permanently unservable).
             (void)owner_.remove(records_[i].owner_key);
             if (records_[i].ram) observeRam(PrefixTierEvent::Eviction, residentBytes(records_[i]));
-            const auto freed = records_[i].terminal_index;
             --count_;
             if (i != count_) records_[i] = std::move(records_[count_]);
             records_[count_] = {}; // Never inherit readiness on reuse.
-            records_[count_].terminal_index = freed;
             return true;
         }
     }
@@ -1498,9 +1519,9 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         static_cast<std::size_t>(rec->resident_head_rows) >= needed;
     std::size_t bytes_read = 0;
     std::optional<PagedKVSection> terminal;
-    if (vocab_ && needed == static_cast<std::size_t>(rec->stored_rows))
+    if (terminal_key && needed == static_cast<std::size_t>(rec->stored_rows))
     {
-        if (terminal_key) terminal = store->getSection(*terminal_key, refusal);
+        terminal = store->getSection(*terminal_key, refusal);
         if (!terminal || terminal->header().boundary != needed ||
             terminal->header().trust_domain != trust_domain_ ||
             terminal->header().ancestry_id != prefix || terminal->body().size() != vocab_ * sizeof(float))
@@ -1582,12 +1603,12 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         return false;
     }
     // Publish only after every layer and the exact terminal row validated.
-    if (terminal)
-    {
-        std::memcpy(terminal_rows_.data() + rec->terminal_index * vocab_,
-                    terminal->body().data(), terminal->body().size());
-        rec->terminal_ready = true;
-    }
+    if (terminal && !rec->terminal)
+        if (auto row = takeTerminalRow())
+        {
+            std::memcpy(terminal_rows_.data() + *row * vocab_, terminal->body().data(), terminal->body().size());
+            rec->terminal = std::move(row);
+        }
     // §8.2/§8.4: the successful restore IS effective use — refresh the
     // lifetime receipt under the same ordered path (an expired entry gains
     // its class back; the value score/sequence advance with it).

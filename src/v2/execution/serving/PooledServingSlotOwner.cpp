@@ -391,7 +391,10 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // Only the exact prompt owns its first-decision logits. A longer
     // matching entry supplies KV, never the shorter prompt's decision.
     const bool exact = rec && flow_->terminalEnabled() &&
-        (rec->terminal_ready || (!rec->head_extents.empty() && rec->stored_rows == static_cast<int>(prompt.size()))) &&
+        // A row dropped under pressure leaves a KV-only hit. A stored row is
+        // read only together with the stored pages of an idle prompt.
+        (rec->terminal || (!rec->live && !rec->ram && flow_->hasTerminal(*rec) &&
+                              rec->stored_rows == static_cast<int>(prompt.size()))) &&
         flow_->reusableRows(*rec, prompt.size()) == prompt.size();
     const auto need = exact ? prompt.size() : prompt.size() - 1;
     std::size_t stored_rows = 0;
@@ -598,9 +601,9 @@ bool PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> lo
     const auto *seat = bindingFor(slot);
     if (!seat || seat->position() != static_cast<int>(prompt_tokens_[slot].size())) return false;
     const auto [ns, prefix] = identities_[slot];
-    // A hybrid prompt whose boundary images were dropped is computed again
-    // under the same record. Its immutable terminal row already exists.
-    if (const auto *record = flow_->record(ns, prefix); recurrent_ && record && record->terminal_ready)
+    // A prompt whose boundary state was dropped is computed again under the
+    // same record. Its immutable terminal row may already exist.
+    if (const auto *record = flow_->record(ns, prefix); record && record->terminal)
         return true;
     return flow_->publishTerminal({ns, prefix}, logits);
 }
@@ -617,12 +620,8 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
     if (!binding) return true;
     const int rows = binding->position();
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    // R55 (finding 3): the archive stores the PROMPT boundary ONLY. The
-    // binding's publication includes request-private generated suffix rows;
-    // truncate to the admitted prompt length BEFORE any store write (the
-    // atomic truncate is all-or-none; a refusal means NOTHING is stored and
-    // the binding keeps its rows — the demotion fails precisely, no partial
-    // prompt content ever lands under a foreign identity).
+    // Only the PROMPT boundary is retained: retainRam() shares its complete
+    // pages and copies a clipped one, so generated rows stay private.
     const int prompt_rows = static_cast<int>(prompt_tokens_[static_cast<std::size_t>(slot)].size());
     if (prompt_rows <= 0 || prompt_rows > rows)
     {
@@ -630,22 +629,19 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
                 std::to_string(prompt_rows) + " of " + std::to_string(rows) + " rows)";
         return false;
     }
-    if (prompt_rows < rows && !binding->truncate(prompt_rows))
-    {
-        error = "pooled demotion cannot truncate to the prompt boundary";
-        return false;
-    }
     if (reuse_ == PooledPrefixReuse::Enabled)
     {
-        // Keep this record live until the entire immutable prompt is safe.
-        // On failure the cancellation path still owns exactly one holder.
+        // A clipped last page needs one frame of its own; an older idle
+        // prompt gives it up before this one is lost.
+        if (prompt_rows % page_tokens_) (void)flow_->reclaimIdleFrames(1);
         if (!flow_->retainRam(ns, prefix,
                 prompt_tokens_[static_cast<std::size_t>(slot)], *binding, prompt_rows))
         {
-            error = "pooled RAM custody could not be established (protected "
-                    "victims or backing deficit; no disk fallback; holder "
-                    "not released)";
-            return false;
+            // The request itself is complete and correct. Retention is
+            // optional: under pressure the prompt is simply not cached.
+            PerfStatsCollector::addCounter("prefix_kv", "pooled_retain_skips", 1.0, "pooled_prefix", "cpu");
+            releaseSlot(slot);
+            return true;
         }
         (void)flow_->dropHolder(ns, prefix);
     }

@@ -2679,14 +2679,18 @@ namespace llaminar2
                         .residual_width = model_ctx_->embeddingLength(),
                     }, runner_->primaryDeviceId(), *physical_memory_authority_);
             }
+            // The index outgrows the seats: idle prompts are bounded by the
+            // planned page-table roots, not by the request count.
+            const auto records = static_cast<std::size_t>(capacity) + packed->idle_prefixes;
             auto slots = std::make_unique<PooledServingSlotOwner>(
-                *admitted, capacity, kLocalCPURouteTrustDomain, capacity, capacity, pool_frames,
+                *admitted, capacity, kLocalCPURouteTrustDomain, records, records, pool_frames,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled,
                 shifted.get());
             const auto &prefix = plan_.runtime.prefix_cache;
             if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
-                slots->flow().bindTerminalRows(vocabSize(), runner_->primaryDeviceId(), physical_memory_authority_);
+                slots->flow().bindTerminalRows(vocabSize(), packed->terminal_rows,
+                    runner_->primaryDeviceId(), physical_memory_authority_);
             if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
                 slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);

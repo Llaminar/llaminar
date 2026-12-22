@@ -492,6 +492,11 @@ attachment renews the cached prefix's priority, including a RAM hit.
 Expiry removes priority, not data: idle entries yield to running work
 under pressure even before expiry.
 
+The shared pool keeps up to 256 idle prompts besides the running ones, fewer in a
+small pool. Within that number the RAM and disk budgets decide what stays. A
+prompt that finds no room when it finishes is not cached; its request is not
+affected.
+
 See `llaminar2 serve --help` for the exact syntax.
 
 ## Planning and topology

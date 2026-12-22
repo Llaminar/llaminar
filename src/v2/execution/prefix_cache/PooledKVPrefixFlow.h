@@ -62,10 +62,10 @@ struct PooledPrefixRecord
     std::uint64_t namespace_id = 0;
     std::uint64_t prefix_id = 0;
     RetentionEntryKey owner_key;
-    /** @brief Stable row in the flow's PMA-owned slab. Record compaction
-     * moves this index, never a live vocabulary row. */
-    std::size_t terminal_index = 0;
-    bool terminal_ready = false;
+    /** @brief The unsampled logits of the prompt's last row, one cell of the
+     * flow's PMA-owned slab. Optional: under pressure an idle prompt gives it
+     * up and its last token is computed again. */
+    std::shared_ptr<const std::size_t> terminal;
     /** @brief Recurrent boundaries in increasing token order (hybrid models only). */
     std::vector<PooledRecurrentCheckpoint> checkpoints;
     /** @brief Rows still resident in the RAM tier (the hybrid head). */
@@ -99,9 +99,6 @@ struct PooledPrefixRecord
     /** @return True while the record holds a cache-owned immutable backing. */
     bool ramResident() const noexcept { return ram != nullptr; }
     int ram_rows = 0;
-    /** @brief EXACT token ancestry the backing was retained from (a hash is
-     * only an accelerator; attachment compares these tokens byte-exactly). */
-    std::vector<int32_t> ram_tokens;
     /** @brief D1 holder count: the record is protected (live) while ANY
      * holder remains, regardless of which slot retired first. */
     int holders = 0;
@@ -188,8 +185,9 @@ public:
         std::uint64_t prefix_id, std::string_view cache_retention,
         std::optional<std::uint64_t> start_seconds = std::nullopt);
 
-    /** @brief Materialize the immutable terminal row bank once before admission. */
-    void bindTerminalRows(int vocab, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
+    /** @brief Materialize the terminal row slab once before admission.
+     * @param rows Admitted rows; at least one per serving seat. */
+    void bindTerminalRows(int vocab, std::size_t rows, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
     bool terminalEnabled() const noexcept { return vocab_ != 0; }
     /** @brief Publish only the final prompt logits. Decode never writes this bank. */
     bool publishTerminal(RetentionEntryKey key, std::span<const float> logits);
@@ -232,6 +230,9 @@ public:
     /** @brief Record one completed tier operation. */
     void observeRam(PrefixTierEvent event, std::size_t bytes) const;
     void observeDisk(PrefixTierEvent event, std::size_t bytes) const;
+
+    /** @return Whether an exact repeat of @p record can start from its terminal logits, in RAM or on disk. */
+    bool hasTerminal(const PooledPrefixRecord &record) const noexcept;
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
@@ -429,7 +430,10 @@ private:
      * layer of the main role, in pool order. */
     std::uint64_t layer_map_identity_ = 0;
     const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
+    /** @brief Take a free terminal row, from the lowest-ranked idle prompt if need be. */
+    std::shared_ptr<const std::size_t> takeTerminalRow();
     AlignedVector<float> terminal_rows_;
+    std::vector<std::size_t> free_terminal_rows_;
     std::size_t vocab_ = 0;
     std::shared_ptr<PrefixCacheTierTelemetry> ram_telemetry_, disk_telemetry_;
     /** @brief Declared before records_: every image reference dies first. */

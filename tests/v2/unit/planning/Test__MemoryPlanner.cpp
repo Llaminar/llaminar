@@ -577,6 +577,18 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     EXPECT_GE(pool.disk_route->admitted_extent_membership, pool.pool_geometry.frames + 4 + 3 * 3 * 48u)
         << "three records of three boundaries and 48 recurrent layers";
 
+    // Idle prompts get roots of their own and share rows from 1/64 of the
+    // budget; a small pool plans a shorter index.
+    cfg.packed_cpu_serving_request->tiers.idle_prefixes = 256;
+    const auto indexed = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(indexed.packedCPUServingKV());
+    EXPECT_EQ(indexed.packedCPUServingKV()->idle_prefixes, 256u);
+    EXPECT_EQ(indexed.packedCPUServingKV()->table_geometry.bank_count, pool.table_geometry.bank_count + 256);
+    EXPECT_EQ(indexed.packedCPUServingKV()->terminal_rows, 258u);
+    EXPECT_GT(indexed.packedCPUServingKV()->recurrent_checkpoint_images, 6u);
+    EXPECT_LE(indexed.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier) +
+        indexed.packedCPUServingKV()->total_bytes, limits.pool_cap_bytes);
+
     // The smallest budget that serves without images must still serve.
     cfg.prefix_cache.enabled = false;
     auto fits = [&](std::size_t bytes) {
@@ -593,6 +605,7 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = high;
     const auto tight = MemoryPlanner::plan(profile, {cfg});
     ASSERT_TRUE(tight.fits());
+    EXPECT_LT(tight.packedCPUServingKV()->idle_prefixes, 256u);
     EXPECT_EQ(tight.packedCPUServingKV()->recurrent_checkpoint_images, 0u);
     EXPECT_EQ(tight.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
 }

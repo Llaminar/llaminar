@@ -279,6 +279,28 @@ namespace llaminar2::test
             }
         }
 
+        /** @test One seat keeps many conversations: the index is bounded by the
+         * planned roots, not by the seat count. */
+        TEST_F(PooledCPUBatching, OneSeatKeepsEveryIdleConversation)
+        {
+            constexpr int kPrompts = 9; // More than twice kCapacity.
+            std::map<int, std::vector<ServingBatchRequest>> entries;
+            for (int i = 0; i < 2 * kPrompts; ++i)
+            {
+                auto request = makeRequest(i + 1, 40, 2, 0.0f, 1, 900 + i % kPrompts);
+                request.record_logit_digests = true;
+                entries[i * 6].push_back(request);
+            }
+            const auto got = run(entries, {}, 1);
+            for (int i = 0; i < kPrompts; ++i)
+            {
+                const auto &cold = got.at(i + 1), &warm = got.at(kPrompts + i + 1);
+                EXPECT_EQ(cold.cached_prompt_tokens, 0) << i;
+                EXPECT_EQ(warm.cached_prompt_tokens, 40) << i;
+                EXPECT_EQ(warm.logit_digests, cold.logit_digests) << i;
+            }
+        }
+
         /** @test Cancelling the producer mid-chunk releases its incomplete
          * record; a queued duplicate starts fresh without sealing the session. */
         TEST_F(PooledCPUBatching, CancelledProducerReleasesColdDuplicate)

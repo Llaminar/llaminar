@@ -202,6 +202,9 @@ namespace llaminar2
         PagedKVTierLimits limits;
         limits.pool_cap_bytes = prefix.ram_budget_bytes;
         limits.pool_cap_exact = prefix.ram_budget_authored;
+        // Bounds the prefix index, not the tiers: their byte budgets decide
+        // what stays. Each entry costs one page-table root and its tokens.
+        limits.idle_prefixes = prefix.enabled ? 256 : 0;
         if (packedCPUServingUsesDisk(prefix))
         {
             limits.disk_cap_bytes = prefix.disk_budget_bytes;

@@ -3535,6 +3535,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                              ? "--prefix-cache-ram-budget-mb"
                              : "adaptive default, set --prefix-cache-ram-budget-mb to fix it")
                      << ")");
+            if (plan_.runtime.prefix_cache.enabled)
+                LOG_INFO("Pooled prefix index: up to " << admitted_packed_serving_kv_->idle_prefixes
+                         << " idle prompts, " << admitted_packed_serving_kv_->terminal_rows << " terminal rows");
             if (const auto images = admitted_packed_serving_kv_->recurrent_checkpoint_images)
                 LOG_INFO("Recurrent prefix checkpoints: " << images << " images in the same RAM budget");
         }

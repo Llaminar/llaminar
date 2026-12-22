@@ -2303,17 +2303,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             else if (cfg.packed_cpu_serving_request)
             {
-                // One immutable FP32 terminal row per admitted prefix record.
-                // The metadata capacity equals the seat count. The live decision
-                // buffers remain separate: a seat can retire before its prefix.
-                if (cfg.prefix_cache.enabled && cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On)
-                {
-                    if (cfg.batch_size <= 0 || profile.vocab_size <= 0 || cfg.mtp_enabled)
-                        throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats without MTP");
-                    prefix_cache_host_tier_bytes = CPUStorageRoot<float>(
-                        checkedMultiply(cfg.batch_size, profile.vocab_size, "pooled terminal logits"),
-                        PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes();
-                }
+                // The packed owner prices its retained rows, images and pages
+                // together below, after every mandatory line is known.
             }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
@@ -3115,19 +3106,31 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // Recurrent checkpoints of a hybrid model are optional cache
             // content. They take at most a quarter of what the pool could
             // use, and none when one full-context request then no longer fits.
-            const auto terminal_bytes = allocator->bom().bytes(PhysicalMemoryOwner::PrefixHostTier);
-            const std::size_t seat_bytes = cfg.prefix_cache.enabled
-                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size)
-                : 0u;
-            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens,
-                cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On};
-            const std::size_t images_per_record = seat_bytes
-                ? checkpoint_policy.imagesPerRecord(allocator->max_seq_len()) : 0u;
             const auto pool_budget = request.tiers.pool_cap_bytes
                 ? std::min(request.tiers.pool_cap_bytes, allocator->bom().remainingBytes())
                 : allocator->bom().remainingBytes();
+            const auto records = static_cast<std::size_t>(cfg.batch_size) + request.tiers.idle_prefixes;
+            // Every running request can publish its terminal row. Idle prompts
+            // share what 1/64 of the budget holds; one without a row computes
+            // its last token again.
+            const bool terminal = cfg.prefix_cache.enabled &&
+                cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
+            if (terminal && (cfg.batch_size <= 0 || profile.vocab_size <= 0))
+                throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats");
+            const std::size_t row_bytes = terminal ? profile.vocab_size * sizeof(float) : 0;
+            const std::size_t terminal_rows = terminal
+                ? std::min(records, cfg.batch_size + pool_budget / 64 / row_bytes) : 0;
+            const std::size_t terminal_bytes = terminal ? CPUStorageRoot<float>(
+                checkedMultiply(terminal_rows, profile.vocab_size, "pooled terminal logits"),
+                PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0;
+            const std::size_t seat_bytes = cfg.prefix_cache.enabled
+                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size)
+                : 0u;
+            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal};
+            const std::size_t images_per_record = seat_bytes
+                ? checkpoint_policy.imagesPerRecord(allocator->max_seq_len()) : 0u;
             std::size_t images = seat_bytes
-                ? std::min(checkedMultiply(static_cast<std::size_t>(cfg.batch_size), images_per_record,
+                ? std::min(checkedMultiply(records, images_per_record,
                                "pooled recurrent checkpoints"), pool_budget / 4 / seat_bytes)
                 : 0u;
             std::optional<PagedKVInstancePlan> packed;
@@ -3137,10 +3140,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 image_bytes = images ? CPUStorageRoot<float>(images * (seat_bytes / sizeof(float)),
                     PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0u;
                 PhysicalMemoryBOMBuilder with_checkpoints(allocator->bom());
-                if (image_bytes)
-                    with_checkpoints.add(PhysicalMemoryOwner::PrefixHostTier, image_bytes);
                 auto limits = request.tiers;
                 const auto retained = terminal_bytes + image_bytes;
+                if (retained)
+                    with_checkpoints.add(PhysicalMemoryOwner::PrefixHostTier, retained);
                 if (limits.pool_cap_bytes && retained)
                 {
                     if (!images && limits.pool_cap_exact && limits.pool_cap_bytes <= retained)
@@ -3159,13 +3162,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw PhysicalMemoryCapacityExhausted(
                     "Packed CPU KV cannot hold one full-context request within "
                     "--prefix-cache-ram-budget-mb and the remaining physical capacity");
-            if (image_bytes) complete.add(PhysicalMemoryOwner::PrefixHostTier, image_bytes);
+            if (terminal_bytes + image_bytes)
+                complete.add(PhysicalMemoryOwner::PrefixHostTier, terminal_bytes + image_bytes);
+            packed->terminal_rows = terminal_rows;
             packed->recurrent_checkpoint_images = images;
             packed->retained_state_bytes = terminal_bytes + image_bytes;
-            // Each stored record adds one extent per recurrent layer and boundary.
-            if (images && packed->disk_route)
-                packed->disk_route->admitted_extent_membership += (static_cast<std::size_t>(cfg.batch_size) + 1) *
-                    images_per_record * static_cast<std::size_t>(profile.mainLayerCount() - attention_layers);
+            // The disk index covers every retained record and one replacement.
+            if (packed->disk_route)
+                packed->disk_route->admitted_extent_membership += (cfg.batch_size + packed->idle_prefixes + 1) *
+                    (attention_layers + 1 + (images ? images_per_record : 0) *
+                        static_cast<std::size_t>(profile.mainLayerCount() - attention_layers));
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
         }

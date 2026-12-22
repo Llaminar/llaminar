@@ -496,7 +496,7 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     const auto cpu = DeviceId::cpu();
     builder.add({.world_rank=0, .device=cpu, .total_bytes=4096, .admission_available_bytes=4096},
         PhysicalMemoryOwner::PrefixHostTier, 4096);
-    owner.flow().bindTerminalRows(4, cpu, std::make_shared<PhysicalMemoryAuthority>(
+    owner.flow().bindTerminalRows(4, 2, cpu, std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0));
     std::string error;
     int restored = -1;
@@ -508,7 +508,9 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
             std::array{publishArchive(*fx.instance, 8, token)}, 0, 0));
         const float logits[] = {static_cast<float>(token), -0.0f, 7.f, 5.f};
         ASSERT_TRUE(owner.publishTerminal(0, logits));
-        EXPECT_FALSE(owner.publishTerminal(0, logits));
+        // A recomputation under the same record keeps the first immutable row.
+        const float other[] = {-9.f, -9.f, -9.f, -9.f};
+        EXPECT_TRUE(owner.publishTerminal(0, other));
         ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     };
     const std::vector<int32_t> first(8, 1), second(8, 2);
@@ -536,16 +538,21 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_EQ(terminal.kind, PagedKVSectionKind::TerminalRow);
     EXPECT_EQ(terminal.bytes, pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + 4 * sizeof(float)));
     const auto charge = quota.bytesAdmitted();
-    rec->head_extents.pop_back();
-    for (int copies : {0, 2})
-    {
-        rec->head_extents.resize(1 + copies, terminal);
-        ASSERT_FALSE(owner.admitSlot(0, 5, "", second, restored, error, &seen));
-        EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
-        EXPECT_EQ(owner.bindingFor(0), nullptr);
-        EXPECT_EQ(quota.bytesAdmitted(), charge);
-        EXPECT_FALSE(rec->terminal_ready);
-    }
+    rec->head_extents.push_back(terminal);
+    ASSERT_FALSE(owner.admitSlot(0, 5, "", second, restored, error, &seen));
+    EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    EXPECT_EQ(quota.bytesAdmitted(), charge);
+    EXPECT_EQ(rec->terminal, nullptr);
+    // A record without a terminal row is a KV-only hit, never a guess.
+    rec->head_extents.resize(1);
+    ASSERT_TRUE(owner.admitSlot(0, 7, "", second, restored, error, &seen)) << error;
+    EXPECT_EQ(restored, 7);
+    EXPECT_TRUE(seen.terminal_logits.empty());
+    owner.releaseSlot(0);
+    rec = owner.flow().mutableRecord(0, identity(second));
+    ASSERT_NE(rec, nullptr);
+    rec->head_extents.push_back(terminal);
     rec->head_extents.resize(2);
     ASSERT_TRUE(owner.admitSlot(0, 6, "", second, restored, error, &seen)) << error;
     ASSERT_EQ(restored, 8);
@@ -556,6 +563,45 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
     EXPECT_EQ(quota.bytesAdmitted(), charge);
     EXPECT_EQ(quota.count(), 4u);
+}
+
+/** @test The index outgrows the seats: one seat keeps several idle prompts.
+ * They share fewer terminal rows; a prompt that lost its row still reuses
+ * its pages and computes one token. */
+TEST(PooledServingSlotOwner, OneSeatRetainsMorePromptsThanSeatsAndRows)
+{
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 5, 5, fx.pool_frames);
+    PhysicalMemoryPlanBuilder builder;
+    const auto cpu = DeviceId::cpu();
+    builder.add({.world_rank=0, .device=cpu, .total_bytes=4096, .admission_available_bytes=4096},
+        PhysicalMemoryOwner::PrefixHostTier, 4096);
+    owner.flow().bindTerminalRows(4, 2, cpu, std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0));
+    std::string error;
+    int restored = -1;
+    for (int token = 1; token <= 4; ++token)
+    {
+        ASSERT_TRUE(owner.admitSlot(0, token, "", std::vector<int32_t>(8, token), restored, error)) << error;
+        ASSERT_EQ(restored, 0);
+        ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+            std::array{publishArchive(*fx.instance, 8, token)}, 0, 0));
+        const float logits[] = {static_cast<float>(token), 0.f, 0.f, 0.f};
+        ASSERT_TRUE(owner.publishTerminal(0, logits));
+        ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    }
+    EXPECT_EQ(owner.flow().count(), 4u);
+    // Read newest first: the two most recent prompts own the two rows.
+    for (int token = 4; token >= 1; --token)
+    {
+        PooledServingObservation seen;
+        ASSERT_TRUE(owner.admitSlot(0, 10 + token, "", std::vector<int32_t>(8, token), restored, error, &seen)) << error;
+        EXPECT_EQ(restored, token >= 3 ? 8 : 7) << token;
+        EXPECT_EQ(seen.source_tier, "ram");
+        if (token >= 3) EXPECT_EQ(seen.terminal_logits.front(), static_cast<float>(token));
+        else EXPECT_TRUE(seen.terminal_logits.empty());
+        owner.releaseSlot(0);
+    }
 }
 
 /** @test Effective RAM and disk use restart priority from the admitting
@@ -689,7 +735,7 @@ struct HybridSlotFixture
         bank = std::make_unique<CPUServingRecurrentStateBank>(config, kSeats, DeviceId::cpu(), *live);
         host = admit(PhysicalMemoryOwner::PrefixHostTier, 1u << 20);
         owner = std::make_unique<PooledServingSlotOwner>(*fx.instance, kSeats, 42, kSeats, kSeats, fx.pool_frames);
-        owner->flow().bindTerminalRows(kVocab, DeviceId::cpu(), host);
+        owner->flow().bindTerminalRows(kVocab, kSeats, DeviceId::cpu(), host);
         owner->bindRecurrent(*bank, images, DeviceId::cpu(), host);
     }
 
@@ -1180,11 +1226,10 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
     EXPECT_EQ(fx.instance->diskStore(), nullptr);
 }
 
-/** @test Disk-off fail-closed custody: a backing larger than the whole RAM
- * frame cap cannot be retained and there is NO disk fallback — demotion
- * refuses precisely, the seat and holder stay intact, the cancellation path
- * then releases exactly once and the same prompt re-admits as a fresh miss. */
-TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
+/** @test A prompt that cannot be retained is not cached, and nothing more: the
+ * finished request retires normally, its seat and frames come back, and the
+ * same prompt later runs as a fresh miss. */
+TEST(PooledServingSlotOwner, UnretainablePromptRetiresWithoutCaching)
 {
     SlotFixture fx(2, /*disk=*/false);
     PooledServingSlotOwner owner(*fx.instance, 2, 42,
@@ -1195,12 +1240,10 @@ TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
     ASSERT_TRUE(owner.admitSlot(0, 541, "", prompt, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
         std::array{publishArchive(*fx.instance, 12, 41)}, 0, 0));
-    EXPECT_FALSE(owner.demoteSlot(0, error));
-    EXPECT_NE(error.find("no disk fallback"), std::string::npos) << error;
-    ASSERT_NE(owner.bindingFor(0), nullptr) << "the seat stays live after refusal";
-    EXPECT_EQ(owner.bindingFor(0)->position(), 12);
-    owner.releaseSlot(0);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_EQ(owner.bindingFor(0), nullptr);
+    EXPECT_EQ(owner.flow().count(), 0u);
+    EXPECT_EQ(fx.instance->pool().unprotectedFrames(), fx.pool_frames);
     PooledServingObservation seen;
     ASSERT_TRUE(owner.admitSlot(1, 542, "", prompt, restored, error, &seen)) << error;
     EXPECT_FALSE(seen.hit);
@@ -2360,11 +2403,9 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     EXPECT_TRUE(owner.flow().record(0, pfx1)->pending_retire.empty());
 }
 
-/** @test R53b F-owner: a content-less record at the SERVING boundary (an
- * admission whose retirement demotion failed before any store write) is
- * retired through the ONE removal contract — the SAME prefix re-admits
- * FRESH, which proves the RetenderOwner entry was released too (flow.admit
- * would otherwise duplicate-refuse) and the bounded metadata returns. */
+/** @test When protected records leave no room, the finished prompt is not
+ * cached and its record is gone from the flow AND the retention owner: the
+ * same prefix re-admits fresh, and the protected records are untouched. */
 TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
 {
     // Prompt-boundary storage: each 8-row prefix = ONE rounded extent.
@@ -2387,33 +2428,20 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 1u * 8192u);
-    // Protect BOTH stored records (live): the third demotion has NO cascade
-    // victim -> precise refusal, its record stays content-less.
+    // Protect BOTH records (live): the third prompt has no victim to displace.
     ASSERT_TRUE(owner.flow().setLive(0, pfx1, true));
     ASSERT_TRUE(owner.flow().setLive(0, pfx2, true));
     const auto count_before = owner.flow().count();
     ASSERT_TRUE(owner.admitSlot(0, 943, "24h", p3, restored, error)) << error;
     EXPECT_EQ(owner.flow().count(), count_before + 1);
     ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 3)}, 0, 0));
-    EXPECT_FALSE(owner.demoteSlot(0, error));
-    EXPECT_NE(error.find("no disk fallback"), std::string::npos) << error;
-    const auto *contentless = owner.flow().record(0, pfx3);
-    ASSERT_TRUE(contentless != nullptr);
-    EXPECT_TRUE(contentless->head_extents.empty());
-    EXPECT_EQ(contentless->stored_rows, 0);
-    EXPECT_EQ(owner.flow().count(), count_before + 1);
-    // The failed retirement keeps the slot binding (the session's failure
-    // path cancels/releases it): release so the re-admission is on a free
-    // slot, exactly like the serving cancellation boundary.
-    owner.releaseSlot(0);
-    // RE-ADMISSION of the SAME prefix: the ONE-removal contract retires the
-    // content-less record (flow slot AND owner entry) and re-admits FRESH.
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(owner.flow().record(0, pfx3), nullptr);
+    EXPECT_EQ(owner.flow().count(), count_before);
     ASSERT_TRUE(owner.admitSlot(0, 944, "24h", p3, restored, error))
-        << "the same prefix must re-admit fresh after the content-less "
-           "retirement: " << error;
+        << "the same prefix must re-admit fresh: " << error;
     EXPECT_EQ(restored, 0);
-    EXPECT_EQ(owner.flow().count(), count_before + 1)
-        << "one content-less record removed, one fresh admitted";
+    EXPECT_EQ(owner.flow().count(), count_before + 1);
 }
 
 /** @test R53a negative: with EVERY record LIVE the cascade has no legal

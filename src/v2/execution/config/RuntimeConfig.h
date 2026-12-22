@@ -567,6 +567,11 @@ struct ServingGeometry
         bool pool_cap_exact = true;
         size_t disk_cap_bytes = 0;        ///< Finite disk quota; > 0 enables the disk tier.
         std::string disk_dir;             ///< Configured directory, required with a quota.
+        /**
+         * Most idle prompts the instance keeps besides one per running seat.
+         * A small pool plans fewer; zero keeps none beyond the seats.
+         */
+        size_t idle_prefixes = 0;
 
         /** @return Whether a disk retention tier is configured. */
         bool diskEnabled() const noexcept { return disk_cap_bytes > 0; }

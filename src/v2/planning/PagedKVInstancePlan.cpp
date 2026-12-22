@@ -201,12 +201,13 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
         throw std::overflow_error("Packed CPU serving seat envelope overflows");
     const auto page_tokens = in.geometry.page_tokens;
-    const auto policy_for = [&](PagedKVPageRole role) {
+    const auto policy_for = [&](PagedKVPageRole role, std::size_t idle) {
         return PagedKVInstancePolicy{
             .page_tokens = page_tokens,
             // Current, preparing and retired-reader roots per seat, plus one
             // retention transition and one reader-qualified replacement root.
-            .bank_count = 3 * count + 2,
+            // Every idle prompt keeps one immutable root of its own.
+            .bank_count = 3 * count + 2 + idle,
             .readers_per_bank = 4,
             .request_records = 2 * count + 2,
             .forward_workspaces = PagedKVForwardWorkspacePlan{
@@ -235,10 +236,16 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             bounded.disk_cap_bytes = 0;
             bounded.disk_dir.clear();
         }
-        const auto policy = policy_for(role);
+        const auto records = policy_for(role, 0).request_records;
         const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
-            static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);
-        return planPagedKVInstance(bounded, budget, policy, device, in.placement);
+            static_cast<std::size_t>(layers), records, context_blocks + 4);
+        // An idle prompt worth keeping spans several pages. Scaling the index
+        // with the pool keeps its metadata negligible in a small one.
+        const auto idle = role == PagedKVPageRole::Main
+            ? std::min(in.config.idle_prefixes, limit / budget.frame_bytes / 8) : 0;
+        auto plan = planPagedKVInstance(bounded, budget, policy_for(role, idle), device, in.placement);
+        if (plan) plan->idle_prefixes = idle;
+        return plan;
     };
     const auto plan_within = [&](std::size_t limit) -> std::optional<PackedCPUServingRolePlans> {
         if (!limit) return std::nullopt;
