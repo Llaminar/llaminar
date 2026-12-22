@@ -93,23 +93,31 @@ void authenticateFixture(const std::filesystem::path &path, DrafterMethod method
     }
 }
 
-/** @brief Compare native target leaves at one recorded history and exact acceptance widths. */
-void compareOriginalForward(const std::filesystem::path &path, DrafterMethod method)
+/** @brief One target with its drafter and the token histories to verify on it. */
+struct ForwardSource
 {
-    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, method));
-    std::ifstream file(path / "context.json");
-    const auto recorded = nlohmann::json::parse(file);
-    ASSERT_EQ(recorded.at("version"), 2);
-    const auto prompt = recorded.at("prompt").get<std::vector<std::int32_t>>();
+    struct History { std::string name; std::vector<std::int32_t> tokens; };
+    std::string target, drafter;
+    std::vector<History> histories; ///< The first one also sizes the prefill graphs; the last three tokens are verified.
+    std::filesystem::path output;   ///< Published weights: directory of the grouped logits. Empty for the tiny fixture.
+};
+
+/** @brief Compare native target leaves at recorded histories and exact acceptance widths. */
+void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
+{
+    const bool published = !source.output.empty();
+    ASSERT_FALSE(source.histories.empty());
+    const auto &prompt = source.histories.front().tokens;
+    const std::int32_t *history = prompt.data();
     constexpr int width = 3, contextLimit = 256;
     ASSERT_GT(prompt.size(), static_cast<std::size_t>(width));
-    const int frontier = static_cast<int>(prompt.size()) - width;
+    int frontier = static_cast<int>(prompt.size()) - width;
     constexpr int suffixRows = 2;
     const int prefillRows = static_cast<int>(prompt.size());
     const int prefixRows = prefillRows - suffixRows;
     const auto device = DeviceId::cpu();
     initCPUBackend(-1);
-    std::vector<std::string> arguments{"dspark-cpu-exact-target", "-m", (path / "target.gguf").string(),
+    std::vector<std::string> arguments{"dspark-cpu-exact-target", "-m", source.target,
         "--mpi-procs", "1", "--context-length", std::to_string(contextLimit), "--device", "cpu:0",
         "--no-mtp", "--no-prefix-cache", "--moe-residency-maintenance", "off"};
     std::vector<char *> argv;
@@ -130,9 +138,9 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
     auto mpi = MPIContextFactory::self();
     ModelContextConfig load;
     load.mpi_ctx = mpi;
-    load.shared_predictor.emplace((path / drafterFile(method)).string());
+    load.shared_predictor.emplace(source.drafter);
     load.predictor_materialization = SharedPredictorMaterialization::Active;
-    auto model = ModelContext::create((path / "target.gguf").string(), load);
+    auto model = ModelContext::create(source.target, load);
     ASSERT_TRUE(model);
     std::shared_ptr<const DeepSeekV4DrafterManifest> manifest(model, model->concreteLoader().drafterManifest());
     ASSERT_TRUE(manifest);
@@ -288,7 +296,7 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
     generation.appendWorkspaceParticipants(graphs);
     for (int rows = 1; rows < width; ++rows) graphs.push_back({.graph = &family.leaf(rows), .role = W::GroupedVerifier});
     WorkspaceAllocator allocator(pma);
-    ASSERT_GT(prefixRows, manifest->window());
+    if (!published) ASSERT_GT(prefixRows, manifest->window()) << "the fixture must wrap the drafter's window";
     std::vector<std::int32_t> prefillPositions(prefillRows);
     std::iota(prefillPositions.begin(), prefillPositions.end(), 0);
     const auto prefillInput = [&](int start, int count) {
@@ -338,7 +346,7 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
         arena.markWritten(id, device, nullptr);
     };
     const auto bind = [&](int position, int live) {
-        std::copy_n(prompt.data() + position, live, tokens);
+        std::copy_n(history + position, live, tokens);
         for (int row = 0; row < live; ++row) positions[row] = position + row;
         arena.markWritten(tokensRole, device, nullptr);
         arena.markWritten(positionsRole, device, nullptr);
@@ -407,6 +415,13 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
     const auto prefilledBanks = snapshot();
     const auto terminalLogitsBytes = rootBytes(B::LOGITS);
     const std::vector firstLogits(terminalLogitsBytes.begin(), terminalLogitsBytes.end());
+    for (const auto &[historyName, historyTokens] : source.histories)
+    {
+    SCOPED_TRACE(historyName);
+    ASSERT_GT(historyTokens.size(), static_cast<std::size_t>(width));
+    ASSERT_LE(historyTokens.size(), prompt.size());
+    history = historyTokens.data();
+    frontier = first = static_cast<int>(historyTokens.size()) - width;
     for (const auto id : durable) writeGuard(id, 0);
     ASSERT_TRUE(cache->importModelStateFrontier(0, 0, nullptr));
     for (int p = 0; p < frontier; ++p)
@@ -419,6 +434,14 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
     const auto initial = snapshot();
     ASSERT_TRUE(std::ranges::any_of(initial.back(), [](std::byte b) { return b != std::byte{}; }));
     const auto rowLogits = static_cast<std::size_t>(target.vocab()) * sizeof(float);
+    std::ofstream bank;
+    if (published)
+    {
+        // The row before the verified ones, then the widest grouped forward: one row per position, complete vocabulary.
+        bank.open(source.output / (historyName + ".f32"), std::ios::binary);
+        bank.write(reinterpret_cast<const char *>(rootBytes(B::LOGITS).data()), static_cast<std::streamsize>(rowLogits));
+        ASSERT_TRUE(bank);
+    }
     for (const auto &[live, accept] : std::array{std::pair{width, width}, std::pair{1, 0}, std::pair{2, 1}, std::pair{width, 2}})
     {
         SCOPED_TRACE("grouped width " + std::to_string(live) + " committed " + std::to_string(accept));
@@ -430,6 +453,12 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
         ASSERT_TRUE(executor.execute(family.leaf(live), context.get()));
         const auto logits = rootBytes(logitsRole), tape = rootBytes(tapeRole);
         const std::vector groupedLogits(logits.begin(), logits.end()), groupedTape(tape.begin(), tape.end());
+        if (published && live == width && accept == width)
+        {
+            bank.write(reinterpret_cast<const char *>(groupedLogits.data()), static_cast<std::streamsize>(width * rowLogits));
+            bank.close();
+            ASSERT_TRUE(bank);
+        }
         EXPECT_EQ(snapshot(), initial);
         EXPECT_EQ(first, frontier); // CPU model-state cache deliberately has no per-layer frontier.
         EXPECT_TRUE(std::ranges::all_of(logits.subspan(live * rowLogits), [](std::byte b) { return b == std::byte{0xa5}; }));
@@ -465,6 +494,11 @@ void compareOriginalForward(const std::filesystem::path &path, DrafterMethod met
         if (accepted > 0) EXPECT_NE(committed.back(), initial.back()) << "actual draft ring must change";
         else EXPECT_EQ(committed, initial);
     }
+    }
+    // What follows needs the fixture's authored drafter; the public real-weight tests cover generation.
+    if (published) return;
+    history = prompt.data();
+    first = frontier;
 
     const auto restart = [&] {
         generation.reset();
@@ -1123,7 +1157,47 @@ protected:
 };
 
 TEST_P(DeepSeekV4CPUSpeculation, GroupedLogitsCaptureAndBanksMatchSerialHistory)
-{ compareOriginalForward(fixtureDirectory(), GetParam()); }
+{
+    const auto path = fixtureDirectory();
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, GetParam()));
+    std::ifstream file(path / "context.json");
+    const auto recorded = nlohmann::json::parse(file);
+    ASSERT_EQ(recorded.at("version"), 2);
+    compareOriginalForward({.target = (path / "target.gguf").string(), .drafter = (path / drafterFile(GetParam())).string(),
+        .histories = {{"fixture", recorded.at("prompt").get<std::vector<std::int32_t>>()}}, .output = {}}, GetParam());
+}
+
+/**
+ * @test Published weights: the same byte comparison over the frozen histories of the accuracy panel.
+ * @details LLAMINAR_DSV4_FROZEN_VERIFIER names a JSON file with method, target, drafter, workload (a
+ * llaminar.deepseek4-frozen-history.v1 descriptor) and output. The logits it leaves there are scored against the
+ * PyTorch reference by scripts/ci/deepseek4_verifier_panel.py.
+ */
+TEST(DeepSeekV4FrozenVerifier, GroupedRowsMatchSerialDecodeOnPublishedWeights)
+{
+    const char *path = std::getenv("LLAMINAR_DSV4_FROZEN_VERIFIER");
+    if (!path || !*path) GTEST_SKIP() << "LLAMINAR_DSV4_FROZEN_VERIFIER is not set";
+    std::ifstream file(path);
+    ASSERT_TRUE(file);
+    const auto inputs = nlohmann::json::parse(file);
+    std::ifstream authored(inputs.at("workload").get<std::string>());
+    ASSERT_TRUE(authored);
+    const auto workload = nlohmann::json::parse(authored);
+    ASSERT_EQ(workload.at("schema"), "llaminar.deepseek4-frozen-history.v1");
+    ForwardSource source{.target = inputs.at("target").get<std::string>(), .drafter = inputs.at("drafter").get<std::string>(),
+        .histories = {}, .output = inputs.at("output").get<std::string>()};
+    for (const auto &entry : workload.at("cases"))
+    {
+        auto tokens = entry.at("prompt_ids").get<std::vector<std::int32_t>>();
+        const auto teachers = entry.at("continuation_ids").get<std::vector<std::int32_t>>();
+        ASSERT_GE(teachers.size(), 3u);
+        tokens.insert(tokens.end(), teachers.begin(), teachers.begin() + 3);
+        source.histories.push_back({entry.at("id").get<std::string>(), std::move(tokens)});
+    }
+    std::ranges::stable_sort(source.histories, std::greater{}, [](const auto &h) { return h.tokens.size(); });
+    std::filesystem::create_directories(source.output);
+    compareOriginalForward(source, inputs.at("method") == "nextn" ? DrafterMethod::LearnedNextN : DrafterMethod::DSparkBlock);
+}
 
 TEST_P(DeepSeekV4CPUSpeculation, FactorySealsAndRetiresThePreparedProgram)
 { checkPairedFactory(fixtureDirectory(), GetParam()); }

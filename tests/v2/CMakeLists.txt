@@ -11456,6 +11456,19 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                 MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 600)
         endif()
     endforeach()
+    # Grouped verifier rows on published weights against serial decode, every logit and every committed byte.
+    if(TARGET v2_test_deepseek4_cpu_speculation)
+        foreach(_method IN ITEMS DSPARK NEXTN)
+            if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY AND EXISTS "${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}/frozen.json")
+                add_v2_test(V2_Integration_DeepSeekV4FrozenVerifier_${_method}
+                    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_speculation>
+                        --gtest_filter=DeepSeekV4FrozenVerifier.GroupedRowsMatchSerialDecodeOnPublishedWeights
+                    LABELS "V2;Integration;CPU;DeepSeekV4;MTP;RealModel;ByteExact;Parity"
+                    ENVIRONMENT "LLAMINAR_DSV4_FROZEN_VERIFIER=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}/frozen.json;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
+                    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 7200)
+            endif()
+        endforeach()
+    endif()
     # The learned NextN checkpoint has no vision tower.
     foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
         string(REPLACE "_" ";" _case ${case})
