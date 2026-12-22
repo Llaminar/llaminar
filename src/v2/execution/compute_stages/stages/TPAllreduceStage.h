@@ -183,6 +183,16 @@ namespace llaminar2
 
         /** @return Immutable declaration for lossless graph-edge lowering. */
         const Params &params() const noexcept { return params_; }
+        /**
+         * @brief Leave the transport of this sum to the two adjacent resident kernels.
+         *
+         * The stage keeps its place in the graph, its ordering and its bill of materials, and launches nothing.
+         * The caller must bind the same communicator endpoint into the producer and the only consumer.
+         * @return False when the sum is not one small fixed FP32 row on a native peer-push communicator.
+         */
+        bool declareInlineTransport();
+        /** @return Whether the adjacent kernels transport this sum. */
+        bool transportsInline() const noexcept { return inline_transport_; }
         /** @brief Seal the physical packed row image independently of the FP32 allocation. */
         std::uint64_t graphCaptureVariantSignature() const override;
 
@@ -389,6 +399,7 @@ namespace llaminar2
         DeviceWorkspaceManager *bound_workspace_ = nullptr;
         float *cached_cpu_allreduce_data_ = nullptr;
         size_t cached_cpu_allreduce_count_ = 0;
+        bool inline_transport_ = false; ///< Set once while the graph is lowered, before any capture.
     };
 
     /**

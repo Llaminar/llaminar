@@ -139,10 +139,11 @@ namespace
     {
         if (args.priorFFN.write.output)
         {
-            visitFFNColumns(args.priorFFN, 1, args.priorFFN.write.hidden, [&](unsigned col, float value) {
+            visitDecodeFFNColumns(args.priorFFN, args.priorFFN.write.hidden, [&](unsigned col, float value) {
                 cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), value);
             });
             grid.sync();
+            retireDecodeFFNSum(args.priorFFN, args.priorFFN.write.hidden);
         }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);
         if (blockIdx.x == 0u)

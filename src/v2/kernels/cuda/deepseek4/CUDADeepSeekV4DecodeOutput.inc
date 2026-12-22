@@ -10,6 +10,7 @@
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.cuh"
+#include "kernels/cuda/ops/CUDAInlineRankSum.cuh"
 
 #include <cooperative_groups.h>
 #include <limits>
@@ -42,6 +43,17 @@ namespace
         unsigned partitions;
         unsigned blocksPerPartition;
         RawStoreArgs raw;
+        PeerPushBinding sum; ///< A pre-sum sends its partial through this; the reduced post receives through it.
+
+        /** @return The epoch tag for the 512-column lane of `column`. Read it before the projection, not after. */
+        __device__ __forceinline__ unsigned openSum(unsigned column) const
+        { return sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::epochOf(sum, column) : 0u; }
+        /** @brief Store one finished column of the local partial and push it when the sum is declared inline. */
+        __device__ __forceinline__ void publish(unsigned column, float value, unsigned epoch) const
+        {
+            projection[column] = value;
+            if (sum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(sum, column, value, epoch);
+        }
     };
 
     /** @brief Reuse CTA backing only after the preceding role's resident phase has joined. */
@@ -205,7 +217,7 @@ namespace
                     args.partitions, args.blocksPerPartition, tile * 32u, args.codes, args.scales, scratch.native);
                 if (warp == 0u && col < columns)
                 {
-                    args.projection[col] = value;
+                    args.publish(col, value, args.openSum(col));
                     if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
             }
@@ -224,7 +236,7 @@ namespace
                     scratch.floating);
                 if (threadIdx.x == 0u)
                 {
-                    args.projection[col] = value;
+                    args.publish(col, value, args.openSum(col));
                     if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
                 // The next column must not replace cross-warp partials under
@@ -292,7 +304,7 @@ namespace
         DecodeOutputArgs args{.a = binding.lowRank, .hc = trunk, .projection = binding.partial.data(),
             .native = {}, .floatingWeights = nullptr, .codes = nullptr, .scales = nullptr, .columns = binding.columns,
             .groupsTiles = groupedTiles(binding.lowRank), .partitions = partitions, .blocksPerPartition = blocksPerPartition,
-            .raw = binding.raw.value_or(RawStoreArgs{})};
+            .raw = binding.raw.value_or(RawStoreArgs{}), .sum = binding.sum};
         if (const auto *const d = std::get_if<NativeDecodeProjection>(&binding.outputWeights))
         {
             args.native = d->weights;

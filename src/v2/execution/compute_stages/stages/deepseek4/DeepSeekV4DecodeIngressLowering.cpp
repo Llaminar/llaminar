@@ -308,6 +308,7 @@ namespace
             }
         }
 
+        // An inline prior sum does not count here: its TPAllreduceStage stays in the graph and keeps the capture wave.
         bool isCollectiveStage() const override { return decl_.priorFFN && decl_.priorFFN->cohort.has_value(); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
@@ -516,6 +517,11 @@ namespace
             }
             workspace_id_ = workspace_->id();
             if (decl_.priorFFN && decl_.priorFFN->cohort) cohort_ = decl_.priorFFN->cohort->bind(device());
+            if (decl_.priorFFN && decl_.priorFFN->sum)
+            {
+                require(!prefill() && !verifier(), "DeepSeek-V4 only one decode row receives its prior sum inline");
+                priorSum_ = decl_.priorFFN->sum->bind(device());
+            }
             if (const auto *p = prefill())
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
@@ -658,7 +664,8 @@ namespace
             mix(decl_.compressor.has_value() ? 1u : 0u);
             mix(decl_.indexer.has_value() ? 1u : 0u);
             if (decl_.indexer) mixHead(decl_.indexer->finish);
-            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : 1u) : 0u);
+            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : decl_.priorFFN->sum ? 4u : 1u) : 0u);
+            mix(reinterpret_cast<std::uintptr_t>(priorSum_.endpoints));
             if (decl_.priorFFN) decl_.priorFFN->signature(mix, cohort_);
             if (decl_.priorFFN)
             {
@@ -873,7 +880,7 @@ namespace
             const auto &prior = decl_.priorFFN.value();
             const auto &h = prior.write;
             return {{row, h.hc, h.hidden, ptr(h.block), ptr(h.post), ptr(h.comb), ptr(h.trunk), ptr(h.output)},
-                prior.routed ? ptr(*prior.routed) : nullptr, cohort_};
+                prior.routed ? ptr(*prior.routed) : nullptr, priorSum_, cohort_};
         }
         /** @return Original mutable pointer, whose lease has already been secured. */
         static float *ptr(FloatBinding x)
@@ -913,7 +920,7 @@ namespace
         {
             require((program_ || cut_) && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
                 "DeepSeek-V4 ingress capture identity changed");
-            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_);
+            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_, priorSum_);
             const auto &transfer = TransferEngine::instance();
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
             for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
@@ -945,6 +952,7 @@ namespace
         const LocalIngressRows rows_;
         const Declaration decl_;
         CohortRouteBroadcast cohort_{};
+        PeerPushBinding priorSum_{}; ///< Resolved with the operands; checked again before every replay.
         std::vector<View> views_;
         std::vector<PoolView> pools_;
         std::vector<Weight> weights_;

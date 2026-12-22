@@ -1860,6 +1860,20 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             }
             prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(recorded.q_norm_rope_node), *prefill);
         }
+        if (decode && !mapped)
+        {
+            // Both one-row sums sit between two resident kernels of this participant. Let those kernels carry them:
+            // the producer pushes each finished column and the consumer adds in rank order. A separate transport
+            // kernel costs two launch boundaries and starts only after the producer's slowest block. The terminal
+            // layer's FFN sum feeds the head, which reads a complete tensor.
+            const auto inlineSum = [&](const std::string &name) {
+                auto *stage = dynamic_cast<TPAllreduceStage *>(graph.getNode(name)->stage.get());
+                if (!stage) throw std::logic_error("DeepSeek-V4 decode lost its collective stage " + name);
+                (void)stage->declareInlineTransport();
+            };
+            inlineSum(recorded.projection_sum_node);
+            if (layer.layer != cfg.pp_layer_offset + cfg.n_layers - 1) inlineSum(recorded.ffn_sum_node);
+        }
         if (layer.layer > core_.config().pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(recorded.q_norm_rope_node),

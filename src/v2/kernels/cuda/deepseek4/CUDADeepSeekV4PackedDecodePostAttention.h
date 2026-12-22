@@ -79,6 +79,7 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs terminal;
         PrefillPostAttentionBoundary boundary; ///< Same physical ticket ABI, no prefill row inference.
         GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
+        PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */

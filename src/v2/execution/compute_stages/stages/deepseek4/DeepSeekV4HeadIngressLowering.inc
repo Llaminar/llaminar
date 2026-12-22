@@ -28,6 +28,7 @@ namespace
               tape_(std::move(tape))
         {
             const auto &w = prior_.write;
+            if (prior_.sum) throw std::invalid_argument("DeepSeek-V4 head ingress reads a complete FFN sum");
             const auto live = mix_.prefill_live_rows;
             require(live.has_value() == (!selected_ && rows.countOwner() != nullptr) &&
                 (!live || live->captureIdentity() == rows.captureIdentity()),
@@ -158,7 +159,7 @@ namespace
             cuda::HeadIngressBinding binding{
                 .rows = rows_,
                 .prior = {{extent, w.hc, w.hidden, ptr(w.block), ptr(w.post), ptr(w.comb), ptr(w.trunk), ptr(w.output)},
-                    prior_.routed ? ptr(*prior_.routed) : nullptr, cohort_},
+                    prior_.routed ? ptr(*prior_.routed) : nullptr, {}, cohort_},
                 .mixer = preparedProjection(mix_, *engine_),
                 .read = {.extent = selected_ ? RowExtent{1, nullptr} : extent, .hc = h.hc, .hidden = h.hidden, .head = true,
                     .normEps = h.normEps, .hcEps = h.hcEps, .sinkhornIters = h.sinkhornIters, .trunk = ptr(w.trunk),
@@ -230,7 +231,7 @@ namespace
         {
             require(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_ &&
                 engine_ && engine_ == mix_.prepared_store->gemmKernel(*mix_.prepared_ref), "DeepSeek-V4 stale head ingress");
-            prior_.verify(device(), cohort_);
+            prior_.verify(device(), cohort_, {});
             for (const auto &r : roots_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*r.lease, *r.tensor, device(), r.tensor->size_bytes());
             if (codesCount_)

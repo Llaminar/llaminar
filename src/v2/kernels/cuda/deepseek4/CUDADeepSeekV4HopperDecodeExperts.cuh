@@ -322,6 +322,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const unsigned tid = threadIdx.x;
             const unsigned part = tid / 16u, lane = tid % 16u;
             const unsigned col = stripe * 16u + lane;
+            const unsigned epoch = openDecodeFFNSum(a.ffnSum, stripe * 16u); // One lane covers the whole stripe.
             float total = 0.f;
             for (int base = 0; base < a.routes.topK; base += static_cast<int>(kPanel))
             {
@@ -399,7 +400,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                     for (unsigned r = 0; r < live; ++r)
                         total = device_fp32_contract::add(total, scratch.first[r / 2u][(r % 2u) * 16u + lane]);
             }
-            if (!part) commitFoldedFFNColumn(commit, 0u, col, col, total);
+            if (!part) commitDecodeFFNColumn(commit, a.ffnSum, col, total, epoch);
         }
     }
 
