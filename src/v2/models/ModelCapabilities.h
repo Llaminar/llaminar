@@ -108,6 +108,11 @@ enum class ModelCUDABuildRequirement : std::uint8_t
 /** @brief Capabilities of one model architecture. */
 struct ModelCapabilities
 {
+    /** @brief The graph wires request-local paged append and attention on CPU.
+     * Standard KV geometry alone is insufficient: dedicated model graph
+     * builders can use identical dimensions without consuming pooled pages.
+     */
+    bool packed_cpu_kv = false;
     /** @brief Owner of per-layer attention state (KV cache or model banks). */
     AttentionStateOwner attention_state = AttentionStateOwner::KVCache;
     /** @brief Source of the chat prompt format. */
@@ -174,6 +179,11 @@ struct ModelCapabilities
  */
 constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) noexcept
 {
+    // These builders implement the pooled QwenGraphBase append/read contract.
+    // Sparse Qwen4exp layers and independent builders have their own storage.
+    if (architecture == "qwen2" || architecture == "qwen3" ||
+        architecture == "qwen35" || architecture == "qwen35moe")
+        return {.packed_cpu_kv = true};
     if (architecture == kDeepSeekV4Architecture)
     {
         ModelCapabilities caps;

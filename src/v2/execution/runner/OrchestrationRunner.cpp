@@ -3076,7 +3076,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // Routed experts (MoE) are admitted: on this single participant
             // every expert is resident and placement is fixed instance state.
             // An ExpertOverlay placement plan is excluded by single_cpu above.
-            const bool attention_model = single_cpu && !profile.flash_next;
             int attention_layers = 0;
             for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
@@ -3086,7 +3085,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
-                .attention_model = attention_model,
+                .architecture = profile.architecture,
                 .routed_experts = profile.expert_count > 0,
                 .mtp = device_configs.front().mtp_enabled,
                 .recurrent_layers = attention_layers != profile.mainLayerCount(),
@@ -3145,8 +3144,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 return setError(refusal);
             }
         }
-
-
 
         if (const auto &block = plan_.dspark_block)
         {

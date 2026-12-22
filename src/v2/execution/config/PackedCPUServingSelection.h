@@ -6,9 +6,9 @@
  * paged pool whose seats are the serving slots. It is a serving-only owner:
  * ordinary single-request execution keeps the ring cache.
  *
- * The route follows from typed topology and codec facts alone: HTTP serving
- * on one original CPU participant running a model without Qwen4exp sparse
- * attention, with a supported pooled KV codec. Routed experts (MoE)
+ * The route requires HTTP serving on one original CPU participant, a graph
+ * that binds serving pages for both append and attention, and a supported
+ * pooled KV codec. Routed experts (MoE)
  * take the pool on that participant: every expert is resident there and its
  * placement is instance state that no seat, page or prefix carries; an
  * ExpertOverlay placement plan is not a single participant. A
@@ -40,6 +40,7 @@
 #pragma once
 
 #include "execution/config/RuntimeConfig.h"
+#include "models/ModelCapabilities.h"
 
 #include <cctype>
 #include <string>
@@ -61,8 +62,8 @@ namespace llaminar2
         bool serving = false;
         /** Exactly one original, non-retained CPU participant on one rank. */
         bool single_cpu_participant = false;
-        /** No Qwen4exp sparse attention (routed experts are allowed). */
-        bool attention_model = false;
+        /** GGUF architecture whose graph owns KV append and attention. */
+        std::string_view architecture;
         /** The model has routed experts (MoE). */
         bool routed_experts = false;
         /** MTP speculative decoding is enabled (the model has an admitted predictor). */
@@ -114,8 +115,9 @@ namespace llaminar2
             ring_reason = "the packed pool serves HTTP continuous batching only";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
-        else if (!facts.attention_model)
-            ring_reason = "the packed pool currently requires a model without Qwen4exp sparse attention";
+        else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)
+            return {PackedCPUServingRoute::Ring,
+                    "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages", {}};
         else if (facts.mtp && facts.routed_experts)
             ring_reason = "the packed pool does not yet serve MTP rounds of a routed-expert model, "
                           "so MTP on a MoE model keeps the ring";

@@ -45,6 +45,7 @@
 #include "planning/PagedKVInstancePlan.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "planning/PersistentStateMemoryEstimator.h"
+#include "models/ModelCapabilities.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
@@ -2081,6 +2082,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                                     persistent_state.mtp_full_attention_layers != 1 ||
                                     mtp_local_kv_heads != profile.n_kv_heads)) ||
                     persistent_state.main_full_attention_layers <= 0 ||
+                    !modelCapabilitiesOf(profile.architecture).packed_cpu_kv ||
                     profile.flash_next || local_kv_heads != profile.n_kv_heads)
                     throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
                 // No ring placeholder: the packed owner is sized once all mandatory

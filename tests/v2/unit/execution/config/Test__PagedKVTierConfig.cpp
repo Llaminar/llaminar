@@ -75,7 +75,7 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16RefusesWithOneRemedy)
     const PrefixCacheRuntimeConfig defaults;
     ASSERT_EQ(defaults.storage_mode, PrefixCacheStorageMode::Tiered);
     PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .attention_model = true, .kv_storage = ActivationPrecision::Q16_1,
+        .architecture = "qwen2", .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = resolvePackedCPUServingLimits(defaults).diskEnabled()};
     const auto refused = resolvePackedCPUServingRoute(facts);
     ASSERT_FALSE(refused.ok());
@@ -177,7 +177,7 @@ PackedCPUServingFacts eligibleServing()
     return PackedCPUServingFacts{
         .serving = true,
         .single_cpu_participant = true,
-        .attention_model = true,
+        .architecture = "qwen2",
         .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = false,
     };
@@ -216,15 +216,36 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts.single_cpu_participant = false;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
-    facts.attention_model = false;
+    facts.architecture = "qwen4exp";
     EXPECT_TRUE(selectsRing(facts));
-    facts = eligibleServing();
-    facts.attention_model = false;
     facts.mtp = true;
     EXPECT_TRUE(selectsRing(facts)) << "Qwen4exp sparse attention keeps the ring with or without MTP";
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
+}
+
+/** @test Disabling prefix reuse and MTP must not admit a model whose graph
+ * never consumes the pool. A disk request must not trigger a pooled-codec
+ * refusal on the model's own storage path. */
+TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
+{
+    auto facts = eligibleServing();
+    for (const auto architecture : {"qwen2", "qwen3", "qwen35", "qwen35moe"})
+    {
+        facts.architecture = architecture;
+        EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << architecture;
+    }
+    for (const auto architecture : {"deepseek4", "nemochonk", "qwen4exp", "unknown"})
+    {
+        facts.architecture = architecture;
+        for (bool disk : {false, true})
+        {
+            facts.disk_enabled = disk;
+            EXPECT_TRUE(selectsRing(facts)) << architecture;
+            EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(architecture), std::string::npos);
+        }
+    }
 }
 
 /** @test A hybrid model (recurrent layers beside attention) takes the pool
@@ -247,7 +268,7 @@ TEST(PagedKVTierConfig, HybridModelTakesThePoolOnlyWithoutPrefixReuse)
 
 /** @test Routed experts are not a model refusal: a hybrid MoE model (qwen35moe)
  * presents the same facts as a hybrid model and follows the same rule, the
- * remaining model refusal names only Qwen4exp sparse attention, and MTP on a
+ * graph refusal identifies the unsupported architecture, and MTP on a
  * routed-expert model keeps the ring with its own reason. */
 TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
 {
@@ -263,10 +284,10 @@ TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
     ASSERT_TRUE(selectsRing(facts));
     EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("MoE"), std::string::npos);
     facts = eligibleServing();
-    facts.attention_model = false;
+    facts.architecture = "qwen4exp";
     const auto reason = resolvePackedCPUServingRoute(facts).ring_reason;
     EXPECT_EQ(reason.find("routed experts"), std::string::npos) << reason;
-    EXPECT_NE(reason.find("Qwen4exp"), std::string::npos) << reason;
+    EXPECT_NE(reason.find("qwen4exp"), std::string::npos) << reason;
 }
 
 /** @test No config value selects the implementation: a configured disk tier
