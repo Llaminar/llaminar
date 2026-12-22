@@ -287,8 +287,12 @@ DrafterCPUWeightMemory quoteDrafterCPUWeightMemory(const DeepSeekV4DrafterManife
 DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(const DeepSeekV4DrafterManifest &m, ModelLoader &loader,
                                                   ModelContextId id, DeviceId device)
 {
-    if (!device.is_valid() || !device.is_cuda() || !loader.isMmapActive())
-        throw std::invalid_argument("DeepSeek-V4 drafter CUDA quote requires the explicit file-backed draft source and CUDA participant");
+    if (!device.is_valid() || !device.is_cuda())
+        throw std::invalid_argument("DeepSeek-V4 drafter CUDA quote requires a CUDA participant");
+    // The staging quote counts on a payload that stays in the file. Planning maps nothing because it reads the directory
+    // only; a loader that was to map the file and could not would keep the payload in memory that nobody quoted.
+    if (loader.usesMmap() && !loader.isMmapActive())
+        throw std::runtime_error("DeepSeek-V4 drafter: the model file could not be mapped, and CUDA loads a drafter only from a mapped file");
     const auto plan = makeDrafterWeightPlan(m, id, device);
     if (plan.size() != m.ownedTensors())
         throw std::invalid_argument("DeepSeek-V4 drafter CUDA quote incomplete original sidecar directory");

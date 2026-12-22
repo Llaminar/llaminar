@@ -527,6 +527,7 @@ namespace llaminar2
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
         if (backend == DeviceType::CUDA && !pair.q8Context)
             return "its dense matrices must be Q8_0 on CUDA; export the drafter with --dense q8_0";
+        if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
         if (sharded && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
             return "its experts must stay in place; add --moe-residency-maintenance off";

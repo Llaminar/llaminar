@@ -57,7 +57,8 @@ struct DrafterCUDAWeightMemory
 /**
  * @brief Quote exact CUDA sidecar storage using the native GPU pool and loader staging policy.
  * @param manifest Same paired operand manifest consumed by weight and graph construction.
- * @param loader Original sidecar directory (file-backed native source; no eager duplicate).
+ * @param loader Original sidecar directory. Only its metadata is read; the quote assumes that the payload stays in the
+ *        mapped file, which speculation resolution requires on CUDA.
  * @param draftModel Original distinct draft model context.
  * @param device Exact CUDA participant.
  * @return Weight-related addition to the topology PMA BOM, excluding target table borrows and graph storage.

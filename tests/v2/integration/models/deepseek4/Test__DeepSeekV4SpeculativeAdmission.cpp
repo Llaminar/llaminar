@@ -14,6 +14,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "planning/OrchestrationCandidateAdmission.h"
+#include "utils/CPUExecutionTestGeometry.h"
 #include "utils/PlanningHostServiceFixture.h"
 
 #include <gtest/gtest.h>
@@ -64,6 +65,7 @@ ClusterInventory recordedInventory(int ranks)
         record.cpu.memory_bytes = 512ull << 30;
         record.cpu.free_memory_bytes = 500ull << 30;
         record.cpu.compute_units = record.cpu_cores = record.cpu_worker_threads = 32;
+        record.cpu_execution = kSyntheticCPUExecutionGeometry;
         for (int card = 0; rank == 0 && card < 2; ++card)
         {
             DeviceInfo gpu;

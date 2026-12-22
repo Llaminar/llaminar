@@ -772,6 +772,8 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             EXPECT_EQ(static_cast<bool>(automatic), adaptive);
             EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
             EXPECT_THROW((void)resolve({"--no-mtp", "--mtp-graph-capacity-draft-tokens", "2"}), std::invalid_argument);
+            // CUDA streams the drafter out of the mapped file; the CPU loads it either way.
+            EXPECT_EQ(static_cast<bool>(resolve({"--no-mmap"}).rankPlan().speculation), adaptive && backend == DeviceType::CPU);
             if (!admitted)
             {
                 EXPECT_THROW((void)resolve({"--mtp"}), std::invalid_argument);
@@ -881,6 +883,9 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             auto moving = demanded;
             moving[1] = "dynamic";
             EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+            auto unmapped = demanded;
+            unmapped.push_back("--no-mmap");
+            EXPECT_THROW((void)resolve(0, unmapped), std::invalid_argument) << "the drafter needs the mapped file";
         }
     }
 }
@@ -987,6 +992,11 @@ TEST(DeepSeekV4DrafterWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLo
     inactive.bindSharedPredictor(source, SharedPredictorMaterialization::Inactive);
     EXPECT_THROW((void)DrafterPairedWeightRequirements::declare(inactive, DeviceId::cpu()), std::logic_error);
     main.bindSharedPredictor(source, SharedPredictorMaterialization::Active);
+    // Planning reads the same directories without mapping a file.
+    ModelLoader planning;
+    planning.setUseMmap(false);
+    ASSERT_TRUE(planning.loadModel(pair.target()));
+    planning.bindSharedPredictor(source, SharedPredictorMaterialization::Active);
 
     constexpr size_t capacity = 1u << 28;
     constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
@@ -1009,6 +1019,10 @@ TEST(DeepSeekV4DrafterWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLo
         EXPECT_EQ(paired.weightPlan().size(), paired.draftLoader().tensorCount());
         EXPECT_GT(paired.retainedBytes(), 0u);
         EXPECT_EQ(paired.deviceStagingBytes() == 0, execution.device.is_cpu());
+        const auto planned = DrafterPairedWeightRequirements::declare(planning, execution.device);
+        EXPECT_EQ(planned.retainedBytes(), paired.retainedBytes());
+        EXPECT_EQ(planned.hostStagingBytes(), paired.hostStagingBytes());
+        EXPECT_EQ(planned.deviceStagingBytes(), paired.deviceStagingBytes());
 
         PhysicalMemoryPlanBuilder baseline;
         baseline.add(execution, primary, 4096);
