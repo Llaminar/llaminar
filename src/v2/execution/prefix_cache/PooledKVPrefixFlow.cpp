@@ -335,7 +335,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     }
     std::size_t total_needed = 0;
     for (const auto &section : sections)
-        total_needed += pagedKVArchiveExtentBytes(section.serialize().size());
+        total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + section.serialize().size());
     std::vector<PagedKVArchiveExtentKey> published;
     auto putSection = [&](const PagedKVArchive &section, int layer)
         -> std::optional<PagedKVArchiveExtentKey>
@@ -847,7 +847,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         if (refusal.find("quota") != std::string::npos)
         {
             const auto needed = pagedKVArchiveExtentBytes(
-                section.serialize().size());
+                PagedKVSectionHeader::kBytes + section.serialize().size());
             if (discardLowestVictim(*this, owner_, *store, now(),
                     needed, ns, prefix))
             {
@@ -989,7 +989,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
     // discard without the multi-layer total admitting.
     std::size_t total_needed = 0;
     for (const auto &section : sections)
-        total_needed += pagedKVArchiveExtentBytes(section.serialize().size());
+        total_needed += pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + section.serialize().size());
     std::vector<PagedKVArchiveExtentKey> published;
     for (std::size_t layer = 0; layer < sections.size(); ++layer)
     {

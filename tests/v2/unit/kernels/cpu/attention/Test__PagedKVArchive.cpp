@@ -394,9 +394,8 @@ TEST(PagedKVSection, MalformedHeadersRefuseBeforeTheBody)
         << "a header whose codec disagrees with its archive refuses";
 }
 
-/** @test Recurrent and terminal kinds are part of the format but have no
- * codec yet: building or parsing one refuses instead of restoring nothing. */
-TEST(PagedKVSection, DeclaredKindsWithoutACodecRefuse)
+/** @test A kind tag alone never authorizes a malformed checkpoint body. */
+TEST(PagedKVSection, UnspecifiedCheckpointEncodingsRefuse)
 {
     PagedKVSectionHeader header;
     header.kind = PagedKVSectionKind::RecurrentState;

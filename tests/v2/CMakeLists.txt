@@ -10218,7 +10218,7 @@ add_v2_test(V2_Integration_PhysicalPagePoolSharingContract
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFP32PagedKVAppendContract)
 add_v2_test(V2_Integration_PagedKVArchiveContract
     COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
-        --gtest_filter=PagedKVArchive.*
+        --gtest_filter=PagedKVArchive.*:PagedKVSection.*
     LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Archive;Provenance;Regression;ProductionTestPreflight"
     NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")

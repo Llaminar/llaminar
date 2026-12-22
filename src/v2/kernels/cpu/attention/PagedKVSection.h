@@ -25,6 +25,7 @@
  * boundary u64, trust_domain u64, ancestry_id u64, body_bytes u64.
  */
 #pragma once
+#include "kernels/CPUGDNStateLayout.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
 #include "kernels/kvcache/PagedKVPageRole.h"
 
@@ -135,7 +136,7 @@ public:
     {
         if (header.layer < -1 || header.body_bytes != body.size() || body.empty())
             throw std::invalid_argument("A section needs a layer and a nonempty body of the declared size");
-        validateKind(header);
+        validateKind(header, body);
         return PagedKVSection(header, std::move(body));
     }
 
@@ -233,7 +234,7 @@ private:
         : header_(header), body_(std::move(body)) {}
 
     /** @brief Refuse kinds this build cannot restore before any body is used. */
-    static void validateKind(const PagedKVSectionHeader &header)
+    static void validateKind(const PagedKVSectionHeader &header, std::span<const std::byte> body)
     {
         switch (header.kind)
         {
@@ -242,9 +243,29 @@ private:
                     throw std::invalid_argument("Attention sections carry no arithmetic identity");
                 return;
             case PagedKVSectionKind::RecurrentState:
+            {
+                // Only the durable packed form is portable across CPU seats.
+                // Never interpret a rollback image as a prefix checkpoint.
+                if (header.layer < 0 || header.role != PagedKVPageRole::Main ||
+                    !header.trust_domain || !header.boundary ||
+                    header.encoding != static_cast<std::uint32_t>(HybridPrefixHostEncoding::CPUFixedEpochPackedV2) ||
+                    header.arithmetic_id != pagedKVArithmeticId(CPUGDNStateLayout::kArithmetic) ||
+                    body.size() < sizeof(CPUGDNPrefixLayerHeader))
+                    throw std::invalid_argument("Incompatible CPU recurrent prefix section");
+                CPUGDNPrefixLayerHeader layer{};
+                std::memcpy(&layer, body.data(), sizeof(layer));
+                body = body.subspan(sizeof(layer));
+                if (layer.global_layer != header.layer || layer.recurrence_bytes > body.size() ||
+                    layer.conv_bytes != body.size() - layer.recurrence_bytes ||
+                    layer.conv_bytes % sizeof(float) != 0)
+                    throw std::invalid_argument("Invalid recurrent layer identity or section extent");
+                const CPUGDNStateLayout layout(layer.heads, layer.key_width, layer.value_width);
+                if (!layout.validPackedPrefix(body.first(layer.recurrence_bytes)))
+                    throw std::invalid_argument("Invalid packed CPU recurrent checkpoint");
+                return;
+            }
             case PagedKVSectionKind::TerminalRow:
-                // Declared so records and extents can name them; their
-                // codecs land with the work that produces them.
+                // Terminal rows require their own codec and geometry.
                 throw std::invalid_argument("Prefix section kind is declared but not implemented: " +
                     std::to_string(static_cast<unsigned>(header.kind)));
         }

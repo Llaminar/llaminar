@@ -100,6 +100,14 @@ public:
         std::uint64_t namespace_id, std::string *refusal = nullptr,
         int layer = -1, int part = 0);
 
+    /** @brief Publish a complete packed GDN layer, never a slice or raw rollback image. */
+    std::optional<PagedKVArchiveExtentKey> putRecurrent(const PagedKVSection &section,
+        std::uint64_t generation, std::uint64_t namespace_id, std::string *refusal = nullptr);
+
+    /** @brief Read a typed section with its identity, exact charge and digest validated. */
+    std::optional<PagedKVSection> getSection(const PagedKVArchiveExtentKey &key,
+        std::string *refusal = nullptr) const;
+
     /**
      * @brief Read one extent back into a verified archive.
      * @param key Exact extent identity (digest and bytes are verified).
@@ -143,6 +151,9 @@ public:
     const std::string &directory() const noexcept { return directory_; }
 
 private:
+    /** @brief Shared quota admission and durable publication transaction. */
+    std::optional<PagedKVArchiveExtentKey> publish(const PagedKVSection &section,
+        std::uint64_t generation, std::uint64_t namespace_id, int part, std::string *refusal);
     /** @brief Encode the exact admitted extent identity as an engine-owned filename. */
     std::string pathFor(const PagedKVArchiveExtentKey &key) const;
     /** @brief Unlink an admitted extent without removing a directory or granting unproven absence. */

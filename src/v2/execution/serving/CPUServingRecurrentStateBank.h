@@ -38,10 +38,21 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace llaminar2
 {
+    class PagedKVSection;
+
+    /** @brief Provenance expected by the participant, not inferred from disk bytes. */
+    struct RecurrentPrefixBoundary
+    {
+        std::uint64_t tokens;
+        std::uint64_t trust_domain;
+        std::uint64_t ancestry_id;
+    };
+
     class CPUServingRecurrentStateBank final : public IGDNLiveStateSource
     {
     public:
@@ -84,6 +95,21 @@ namespace llaminar2
          * @return False for a seat outside the admitted range.
          */
         bool resetSeat(int seat) noexcept;
+
+        /**
+         * @brief Pack a committed seat for the prefix owner in global layer order.
+         * Copies only phase, checkpoint, live raw history and convolution. Kernel
+         * pointers, inactive capacity and another request's state never leave the bank.
+         */
+        std::vector<PagedKVSection> exportPrefix(int seat, RecurrentPrefixBoundary boundary) const;
+
+        /**
+         * @brief Restore one whole participant's GDN state into an exclusive seat.
+         * Refuses mismatched shape, ancestry, boundary or layer order before
+         * changing any byte. The owning session must exclude concurrent forwards.
+         */
+        bool importPrefix(int seat, RecurrentPrefixBoundary boundary,
+                          std::span<const PagedKVSection> sections);
 
         /** @brief Zero every seat (session open). */
         void resetAll() noexcept;

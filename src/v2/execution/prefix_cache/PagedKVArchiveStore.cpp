@@ -44,9 +44,12 @@ std::size_t roundUp(std::size_t value, std::size_t block)
     return rem == 0 ? value : value + (block - rem);
 }
 
-std::uint64_t archiveDigest(const PagedKVArchive &archive)
+/** @brief The attention body already embeds its provenance. Preserve its
+ * existing extent identity; recurrent bodies need the envelope as well. */
+std::uint64_t sectionDigest(const PagedKVSection &section, std::span<const std::byte> serialized)
 {
-    const auto bytes = archive.serialize();
+    const auto bytes = section.header().kind == PagedKVSectionKind::AttentionPages
+        ? section.body() : serialized;
     return hashPrefixBytes(bytes.data(), bytes.size());
 }
 
@@ -159,8 +162,8 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         bool older_name = false; // `.l<layer>.p<part>` without kind and role.
         std::uint16_t kind = static_cast<std::uint16_t>(PagedKVSectionKind::AttentionPages);
         std::uint8_t role = static_cast<std::uint8_t>(PagedKVPageRole::Main);
-        const auto digits = [](std::string_view text) {
-            return !text.empty() && text.size() <= 9 && std::all_of(text.begin(), text.end(),
+        const auto digits = [](std::string_view text, std::size_t limit = 9) {
+            return !text.empty() && text.size() <= limit && std::all_of(text.begin(), text.end(),
                 [](unsigned char c) { return std::isdigit(c) != 0; });
         };
         if (const auto dotp = name.rfind(".p"); dotp != std::string::npos && dotp > 0)
@@ -195,12 +198,16 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         std::uint64_t gen = 0, ns = 0, digest = 0;
         try
         {
-            if (!digits(std::string_view(base).substr(last2 + 1, last1 - last2 - 1)) ||
-                !digits(std::string_view(base).substr(last1 + 1)))
+            // Namespace and generation are full 64-bit hashes, not the small
+            // layer and part ordinals. Ignore non-canonical foreign names.
+            if (last2 != 16 || !digits(std::string_view(base).substr(last2 + 1, last1 - last2 - 1), 20) ||
+                !digits(std::string_view(base).substr(last1 + 1), 20))
                 continue;
             digest = std::stoull(base.substr(0, last2), nullptr, 16);
             ns = std::stoull(base.substr(last2 + 1, last1 - last2 - 1));
             gen = std::stoull(base.substr(last1 + 1));
+            if (base != prefixHashHex(digest) + "." + std::to_string(ns) + "." + std::to_string(gen))
+                continue;
         }
         catch (const std::exception &) { continue; /* Not engine-shaped. */ }
         std::error_code fec;
@@ -251,9 +258,6 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     std::uint64_t namespace_id, std::string *refusal,
     int layer, int part)
 {
-    const auto clear_refusal = [&]() {
-        if (refusal) refusal->clear();
-    };
     // Validate native attention provenance before any quota mutation.
     if (archive.empty() || !PagedKVArchive::supports(archive.meta().format) ||
         archive.meta().family != KVCacheFamily::AttentionOnly)
@@ -265,11 +269,32 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     // global layer and boundary, and get() checks them against the key.
     const auto section = PagedKVSection::attention(archive, layer, PagedKVPageRole::Main,
         archive.meta().terminal_boundary);
+    return publish(section, generation, namespace_id, part, refusal);
+}
+
+std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::putRecurrent(
+    const PagedKVSection &section, std::uint64_t generation,
+    std::uint64_t namespace_id, std::string *refusal)
+{
+    if (section.header().kind != PagedKVSectionKind::RecurrentState ||
+        section.body().size() != section.header().body_bytes)
+    {
+        if (refusal) *refusal = "expected an intact recurrent layer section";
+        return std::nullopt;
+    }
+    return publish(section, generation, namespace_id, 0, refusal);
+}
+
+std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::publish(
+    const PagedKVSection &section, std::uint64_t generation,
+    std::uint64_t namespace_id, int part, std::string *refusal)
+{
+    if (refusal) refusal->clear();
     const auto serialized = section.serialize();
     const std::size_t bytes = pagedKVArchiveExtentBytes(serialized.size());
-    const std::uint64_t digest = archiveDigest(archive);
-    const PagedKVArchiveExtentKey key{generation, namespace_id, digest, bytes,
-        layer, part, PagedKVSectionKind::AttentionPages, PagedKVPageRole::Main};
+    const auto &header = section.header();
+    const PagedKVArchiveExtentKey key{generation, namespace_id, sectionDigest(section, serialized), bytes,
+        header.layer, part, header.kind, header.role};
     // IDEMPOTENT identical put: the exact immutable extent is ALREADY owned by
     // an earlier write in the same generation — a hit/re-demotion reusing it
     // must NOT create a second file or double charge. Refuse only when the
@@ -330,11 +355,10 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
                 std::string(std::strerror(errno));
         return std::nullopt;
     }
-    clear_refusal();
     return key;
 }
 
-std::optional<PagedKVArchive> PagedKVArchiveStore::get(
+std::optional<PagedKVSection> PagedKVArchiveStore::getSection(
     const PagedKVArchiveExtentKey &key, std::string *refusal) const
 {
     if (!quota_.contains(diskKey(key)))
@@ -344,9 +368,9 @@ std::optional<PagedKVArchive> PagedKVArchiveStore::get(
     }
     std::error_code ec;
     const auto size = std::filesystem::file_size(pathFor(key), ec);
-    if (ec || size > (1ull << 32))
+    if (ec || size > (1ull << 32) || pagedKVArchiveExtentBytes(size) != key.bytes)
     {
-        if (refusal) *refusal = "extent file is missing or unreadably large";
+        if (refusal) *refusal = "extent file is missing, too large or outside its admitted charge";
         return std::nullopt;
     }
     std::vector<std::byte> bytes(static_cast<std::size_t>(size));
@@ -381,21 +405,37 @@ std::optional<PagedKVArchive> PagedKVArchiveStore::get(
         // The section header must name exactly the requested extent before
         // its body is used; an attention body then parses with its own
         // provenance checks.
-        const auto section = PagedKVSection::parse(bytes);
+        auto section = PagedKVSection::parse(bytes);
         const auto &header = section.header();
         if (header.kind != key.kind || header.role != key.role || header.layer != key.layer)
         {
             if (refusal) *refusal = "extent section header names another kind, role or layer";
             return std::nullopt;
         }
-        auto archive = section.attentionArchive();
-        // Content is provenance-authenticated AND digest-bound: a tampered or
-        // partially overwritten extent refuses (never a silent byte change).
-        if (archiveDigest(archive) != key.digest)
+        if (sectionDigest(section, bytes) != key.digest)
         {
             if (refusal) *refusal = "extent digest mismatch (corrupt or tampered)";
             return std::nullopt;
         }
+        return section;
+    }
+    catch (const std::exception &e)
+    {
+        if (refusal) *refusal = std::string("extent parse refused: ") + e.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<PagedKVArchive> PagedKVArchiveStore::get(
+    const PagedKVArchiveExtentKey &key, std::string *refusal) const
+{
+    const auto section = getSection(key, refusal);
+    if (!section) return std::nullopt;
+    try
+    {
+        auto archive = section->attentionArchive();
+        if (archive.meta().terminal_boundary != section->header().boundary)
+            throw std::invalid_argument("Attention extent has a mismatched prompt boundary");
         return archive;
     }
     catch (const std::exception &e)
