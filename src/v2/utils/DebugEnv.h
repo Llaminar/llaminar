@@ -594,6 +594,12 @@ namespace llaminar2
         bool fast_decode = true;                                               ///< Use fast decode path skipping coherence/debug overhead (default: ON, env: LLAMINAR_FAST_DECODE)
         bool gpu_graphs = true;                                                ///< Use GPU graph capture/replay for decode (default: ON, env: LLAMINAR_GPU_GRAPHS)
         bool gpu_graph_verify = false;                                         ///< Verify graph replay vs direct execution (default: OFF, env: LLAMINAR_GPU_GRAPH_VERIFY)
+        /**
+         * Keep a homogeneous DeepSeek-V4 CUDA cohort on exact Q8 routed prefill where planning would choose grouped BF16
+         * (default: OFF, env: LLAMINAR_DSV4_EXACT_ROUTED_PREFILL). Speculation always uses the exact family, so a control
+         * without speculation needs it for a byte comparison. It is no performance setting.
+         */
+        bool deepseek_v4_exact_routed_prefill = false;
         bool gpu_graph_recapture = false;                                      ///< Re-capture each decode step instead of replaying cached graph (default: OFF, env: LLAMINAR_GPU_GRAPH_RECAPTURE)
         int gpu_graph_max_stages = 0;                                          ///< Max stages per capturable segment (0=unlimited, env: LLAMINAR_GPU_GRAPH_MAX_STAGES)
         bool gpu_graph_collective_segmented = false;                           ///< Admit segmented replay only after a mixed-device collective topology proof (default: OFF, env: LLAMINAR_GPU_GRAPH_COLLECTIVE_SEGMENTED)

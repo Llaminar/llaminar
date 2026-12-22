@@ -1294,7 +1294,7 @@ namespace llaminar2
                 const auto nativeCount = static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard));
                 // Grouped BF16 prefill writes E4M3 index keys, which the grouped verifier cannot read. A speculative
                 // service keeps one key format and one arithmetic family for prefill, verification and serial decode.
-                const bool admitted = !rank_plan.speculation && nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
+                const bool admitted = !rank_plan.speculation && !debugEnv().execution.deepseek_v4_exact_routed_prefill && nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
                     std::all_of(configs.begin(), configs.end(), [&](const auto &cfg) {
                         if (!nativeShard(cfg)) return true;
                         if (!supportsGrouped(cfg)) return false;
