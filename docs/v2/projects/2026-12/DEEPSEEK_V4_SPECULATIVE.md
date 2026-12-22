@@ -118,7 +118,9 @@ python3 scripts/deepseek4/make_tiny_checkpoint.py --dspark --dspark-markov-chain
 python3 scripts/deepseek4/make_tiny_checkpoint.py --nextn --nextn-chain $CHAIN --ref REF --out hf-nextn --seed 1234
 for m in dspark nextn; do
   python3 scripts/deepseek4/export_drafter_gguf.py --source hf-$m --target target.gguf --external $m.gguf
+  python3 scripts/deepseek4/export_drafter_gguf.py --source hf-$m --target target.gguf --embed packed-$m
 done
+python3 LLAMA_CPP/convert_hf_to_gguf.py hf-dspark --mmproj --outtype f32 --outfile mmproj.gguf
 ```
 
 The CUDA tests read `dspark-q8.gguf` and `nextn-q8.gguf`: the same commands with `--dense q8_0` and the chain that
@@ -150,13 +152,15 @@ after a cache hit. Over its six requests of 24 tokens the target accepted 64 of 
 transactions. The DSpark cases of that test have not finished yet.
 
 Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
-banks equal serial decode bit for bit at the same history, with accepted, partly accepted and corrected
-transactions; public generation equals ordinary decode; RAM and SSD prefixes restore to cold results; planning,
+banks equal serial decode bit for bit at the same history, for every width from one to six rows and every number of
+committed rows, across a wrap of the target and drafter windows; public generation equals ordinary decode; RAM and SSD
+prefixes restore to cold results, and a prefix saved with one drafter is not used with the other or with none; planning,
 admission and the prepared program charge and retire the drafter exactly. `V2_Integration_DeepSeekV4NextNReplay` and
 `V2_Integration_DeepSeekV4DSparkVerificationReplay` are in `ProductionTestPreflight`.
 
 `V2_Integration_DeepSeekV4CPUSpeculation_*_PublicServer` compares complete and streamed HTTP answers with ordinary
-decoding: five output limits, a stop string, a seeded request and a request after a disconnect. The server streams in
+decoding: five output limits, a stop string, a seeded request and a request after a disconnect. `*_PublicServerImages`
+does the same with pictures: another picture of the same size, text after a picture and the first picture again. The server streams in
 16-token windows. A window that cannot hold another whole transaction ends early, so that a seeded answer does not
 depend on streaming; only the request's own limit shortens a transaction.
 

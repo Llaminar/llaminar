@@ -109,7 +109,9 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
     ASSERT_FALSE(source.histories.empty());
     const auto &prompt = source.histories.front().tokens;
     const std::int32_t *history = prompt.data();
-    constexpr int width = 3, contextLimit = 256;
+    // The whole five-token block and its anchor. On the fixture these six rows also cross a wrap of the 16-row window.
+    const int width = published ? 3 : 6;
+    constexpr int contextLimit = 256;
     ASSERT_GT(prompt.size(), static_cast<std::size_t>(width));
     int frontier = static_cast<int>(prompt.size()) - width;
     constexpr int suffixRows = 2;
@@ -442,7 +444,10 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
         bank.write(reinterpret_cast<const char *>(rootBytes(B::LOGITS).data()), static_cast<std::streamsize>(rowLogits));
         ASSERT_TRUE(bank);
     }
-    for (const auto &[live, accept] : std::array{std::pair{width, width}, std::pair{1, 0}, std::pair{2, 1}, std::pair{width, 2}})
+    if (!published) ASSERT_NE(frontier / manifest->window(), (frontier + width - 1) / manifest->window()) << "the verified rows must cross a wrap";
+    // Every width a transaction can have, and every count of rows its decision can commit.
+    for (int live = 1; live <= width; ++live)
+    for (int accept = 0; accept <= live; ++accept)
     {
         SCOPED_TRACE("grouped width " + std::to_string(live) + " committed " + std::to_string(accept));
         restore(initial);
@@ -868,11 +873,11 @@ void checkPublicCPUGeneration(const std::filesystem::path &path, DrafterMethod m
 
 /** @brief Construct the public paired CPU rank with its authored RAM or SSD prefix owner. */
 OrchestrationConfig pairedPrefixConfig(const std::filesystem::path &path, DrafterMethod method,
-    const std::filesystem::path &archive = {}, bool enabled = true)
+    const std::filesystem::path &archive = {}, bool enabled = true, bool speculate = true)
 {
     std::vector<std::string> arguments{"dspark-cpu-prefix", "-m", (path / "target.gguf").string(),
         "--mtp-model", (path / drafterFile(method)).string(), "--mpi-procs", "1", "--context-length", "256",
-        "--device", "cpu:0", "--moe-residency-maintenance", "off", "--top-k", "4", "--mtp",
+        "--device", "cpu:0", "--moe-residency-maintenance", "off", "--top-k", "4", speculate ? "--mtp" : "--no-mtp",
         "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"};
     if (!enabled) arguments.push_back("--no-prefix-cache");
     else
@@ -985,10 +990,13 @@ void checkPublicCPUSSD(const std::filesystem::path &path, DrafterMethod method, 
     if (phase == CPUPairedSSDPhase::Persist)
     {
         EXPECT_EQ(outcome.matched_tokens, 0);
+        runner.clearCache();
+        const auto greedy = runner.generate(prompt, outputs, {.temperature = 0.f, .seed = 42});
+        ASSERT_TRUE(greedy.success()) << greedy.error;
         runner.shutdown();
         EXPECT_GT(disk->snapshot().activity.bytes[writes], 0u);
         std::ofstream reference(archive / "ssd-control.json");
-        reference << nlohmann::json{{"prompt", prompt}, {"response", generated.tokens}}.dump() << '\n';
+        reference << nlohmann::json{{"prompt", prompt}, {"response", generated.tokens}, {"greedy", greedy.tokens}}.dump() << '\n';
         reference.close();
         ASSERT_TRUE(reference);
     }
@@ -1007,6 +1015,39 @@ void checkPublicCPUSSD(const std::filesystem::path &path, DrafterMethod method, 
         const auto expected = nlohmann::json::parse(reference);
         EXPECT_EQ(expected.at("prompt").get<std::vector<std::int32_t>>(), prompt);
         EXPECT_EQ(expected.at("response").get<std::vector<std::int32_t>>(), generated.tokens);
+    }
+}
+
+/**
+ * @brief Open the archive of one drafter with the other drafter and with none, and require a cold start.
+ * @details A restored prefix carries the drafter's own context. Under another drafter that context has another meaning,
+ * and without one it is absent. Greedy output does not depend on the drafter, so all three services must agree on it.
+ */
+void checkPublicCPUChangedSources(const std::filesystem::path &path, DrafterMethod method, const std::filesystem::path &archive)
+{
+    const auto other = method == DrafterMethod::DSparkBlock ? DrafterMethod::LearnedNextN : DrafterMethod::DSparkBlock;
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path, other));
+    initCPUBackend(-1);
+    std::ifstream file(archive / "ssd-control.json");
+    ASSERT_TRUE(file);
+    const auto control = nlohmann::json::parse(file);
+    const auto prompt = control.at("prompt").get<std::vector<std::int32_t>>();
+    const auto expected = control.at("greedy").get<std::vector<std::int32_t>>();
+    for (const bool speculate : {true, false})
+    {
+        SCOPED_TRACE(speculate ? "the other drafter" : "no drafter");
+        OrchestrationRunner runner(pairedPrefixConfig(path, speculate ? other : method, archive, true, speculate), createExecutionPlanBuilder());
+        ASSERT_TRUE(runner.initialize()) << runner.lastError();
+        EXPECT_EQ(static_cast<bool>(runner.executionPlan().speculation), speculate);
+        runner.setStopTokens({});
+        const auto response = runner.generate(prompt, static_cast<int>(expected.size()), {.temperature = 0.f, .seed = 42});
+        ASSERT_TRUE(response.success()) << response.error;
+        const auto outcome = runner.requestRuntimeSummary().prefix_request;
+        EXPECT_TRUE(outcome.enabled && !outcome.bypassed) << outcome.bypass_reason;
+        EXPECT_FALSE(outcome.hit || outcome.partial_hit);
+        EXPECT_EQ(outcome.matched_tokens, 0) << "a prefix of another source was restored";
+        EXPECT_EQ(response.tokens, expected);
+        runner.shutdown();
     }
 }
 
@@ -1217,14 +1258,21 @@ TEST_P(DeepSeekV4CPUSpeculation, RestoredPrefixesMatchColdGeneration)
 TEST_P(DeepSeekV4CPUSpeculation, SSDPrefixPersists)
 {
     const char *archive = std::getenv("LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY");
-    if (!archive || !*archive) GTEST_SKIP() << "driven in two processes by run_dspark_public_ssd_lifecycle.py";
+    if (!archive || !*archive) GTEST_SKIP() << "driven in its own process by run_dspark_public_ssd_lifecycle.py";
     checkPublicCPUSSD(fixtureDirectory(), GetParam(), archive, CPUPairedSSDPhase::Persist);
+}
+
+TEST_P(DeepSeekV4CPUSpeculation, SSDPrefixIgnoresChangedSources)
+{
+    const char *archive = std::getenv("LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY");
+    if (!archive || !*archive) GTEST_SKIP() << "driven in its own process by run_dspark_public_ssd_lifecycle.py";
+    checkPublicCPUChangedSources(fixtureDirectory(), GetParam(), archive);
 }
 
 TEST_P(DeepSeekV4CPUSpeculation, SSDPrefixReopens)
 {
     const char *archive = std::getenv("LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY");
-    if (!archive || !*archive) GTEST_SKIP() << "driven in two processes by run_dspark_public_ssd_lifecycle.py";
+    if (!archive || !*archive) GTEST_SKIP() << "driven in its own process by run_dspark_public_ssd_lifecycle.py";
     checkPublicCPUSSD(fixtureDirectory(), GetParam(), archive, CPUPairedSSDPhase::Reopen);
 }
 

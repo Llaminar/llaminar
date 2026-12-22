@@ -11274,7 +11274,7 @@ add_v2_test(V2_Integration_DeepSeekV4SpeculativeDomainReplay
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeDomainReplay)
 
 set(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY "" CACHE PATH
-    "Generated tiny DeepSeek-V4 fixture: target.gguf, dspark.gguf, nextn.gguf and context.json (DEEPSEEK_V4_SPECULATIVE.md)")
+    "Generated tiny DeepSeek-V4 fixture: target.gguf, dspark.gguf, nextn.gguf, mmproj.gguf and context.json (DEEPSEEK_V4_SPECULATIVE.md)")
 if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
     # Both drafter methods run the same cases: grouped rows against serial decode, public
     # requests against ordinary decode, and prefix restore against cold generation.
@@ -11304,6 +11304,14 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py
                 $<TARGET_FILE:llaminar2> ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/packed-${method}/target.gguf
             LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Streaming;Regression"
+            ENVIRONMENT "${_drafter_env}"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 900)
+        # The same server with pictures: a stale picture, prefix or drafter context would change an answer.
+        add_v2_test(V2_Integration_DeepSeekV4CPUSpeculation_${method}_PublicServerImages
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py
+                $<TARGET_FILE:llaminar2> ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/packed-${method}/target.gguf
+                --mmproj ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/mmproj.gguf
+            LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Vision;Streaming;Regression"
             ENVIRONMENT "${_drafter_env}"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 900)
     endforeach()

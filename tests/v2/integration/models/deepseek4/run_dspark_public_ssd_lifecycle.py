@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a public CPU drafter archive across complete native process retirement."""
+"""Verify a public CPU drafter archive across complete native process retirement and changed sources."""
 
 import argparse
 import os
@@ -17,7 +17,7 @@ def run(binary: Path, method: str) -> None:
     with tempfile.TemporaryDirectory(prefix="llaminar-dspark-ssd-reopen-") as path:
         archive = Path(path)
         env = dict(os.environ, LLAMINAR_DSV4_DRAFTER_ARCHIVE_DIRECTORY=path)
-        for phase in ("SSDPrefixPersists", "SSDPrefixReopens"):
+        for phase in ("SSDPrefixPersists", "SSDPrefixIgnoresChangedSources", "SSDPrefixReopens"):
             junit = archive / f"{phase}.xml"
             # Keep the canonical CTest guardian's inheritable descendants receipt.
             subprocess.run([binary, f"--gtest_filter={SUITE}.{phase}/{method}", f"--gtest_output=xml:{junit}"],
