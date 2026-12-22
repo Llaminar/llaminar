@@ -74,9 +74,11 @@ class Server:
                 if raw.startswith(b"data: "):
                     return
 
-    def drafted(self) -> int:
+    def work(self) -> tuple:
+        """Return the verifier runs and the drafted tokens so far."""
         with urllib.request.urlopen(f"{self.root}/stats", timeout=60) as response:
-            return int(json.load(response).get("mtp", {}).get("draft_tokens", 0))
+            mtp = json.load(response).get("mtp", {})
+        return int(mtp.get("verifier_runs", 0)), int(mtp.get("draft_tokens", 0))
 
 
 @contextmanager
@@ -126,7 +128,7 @@ def run(binary: Path, target: Path) -> None:
     """Record ordinary decoding once, then hold every speculative configuration to it."""
     with serve(binary, target, ["--no-mtp"]) as server:
         control = {(p, n): server.complete(p, n, GREEDY) for p in PROMPTS for n in LIMITS}
-        expect("ordinary decoding must not draft", server.drafted(), 0)
+        expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
     longest = control[PROMPTS[0], LIMITS[-1]]
     text = longest["content"] or longest["reasoning"]
     if len(text) < 8:
@@ -146,10 +148,11 @@ def run(binary: Path, target: Path) -> None:
             expect(f"{name}: seeded request, streamed", server.stream(PROMPTS[1], LIMITS[-1], SAMPLED), sampled)
             server.abandon(PROMPTS[1], 200)
             expect(f"{name}: after a disconnect", server.complete(PROMPTS[0], LIMITS[-1], GREEDY), longest)
-            drafted = server.drafted()
-            if drafted <= 0:
-                raise RuntimeError(f"{name}: the server never drafted")
-            print(f"{name}: {2 * len(control) + 5} requests match; {drafted} tokens drafted")
+            runs, drafted = server.work()
+            # Adaptive depth may decline every proposal of an unsure drafter; a fixed depth may not.
+            if runs <= 0 or (options and drafted <= 0):
+                raise RuntimeError(f"{name}: speculation was not active ({runs} verifier runs, {drafted} tokens drafted)")
+            print(f"{name}: {2 * len(control) + 5} requests match; {runs} verifier runs, {drafted} tokens drafted")
 
 
 def main() -> None:
