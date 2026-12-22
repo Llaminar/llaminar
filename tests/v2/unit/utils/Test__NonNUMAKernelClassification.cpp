@@ -39,6 +39,16 @@ namespace llaminar2::test
         EXPECT_EQ(nonNUMAKernelSingleNode(0), classifyNonNUMAKernel(first));
     }
 
+    TEST(NonNUMAKernelClassification, RankDiscoveryUsesTheSameImplicitOwnerAsAllocation)
+    {
+        ScopedNonNUMAKernelEvidenceForTest none(ScopedNonNUMAKernelEvidenceForTest::nonNUMAKernel());
+        const auto info = NUMATopology::detectLocalNUMANode();
+        ASSERT_TRUE(info.detection_succeeded);
+        EXPECT_EQ(info.local_numa_node, 0);
+        EXPECT_EQ(info.total_numa_nodes, 1);
+        EXPECT_EQ(info.detection_method, "non-NUMA kernel");
+    }
+
     TEST(NonNUMAKernelClassification, TestEvidenceOverridesTheObservationWhileScoped)
     {
         const bool observed = nonNUMAKernelSingleNode(0);

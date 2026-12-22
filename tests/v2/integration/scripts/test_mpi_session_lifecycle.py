@@ -10,6 +10,7 @@ import hashlib
 import array
 import json
 import os
+import re
 from pathlib import Path
 import select
 import pty
@@ -703,7 +704,11 @@ class Replay:
 
                 def require_rejection() -> None:
                     """Do not let an unrelated loader failure or child report satisfy the negative."""
-                    if ((directory / "output.log").read_text().splitlines() != [diagnostic]
+                    # The probe publishes main before ownership. Require that
+                    # exact process and no subsequent owner/rank startup phase.
+                    lines = (directory / "output.log").read_text().splitlines()
+                    if (len(lines) != 2 or lines[1] != diagnostic
+                            or not re.fullmatch(rf"MPI_SINGLETON_STARTUP pid={process.pid} phase=main elapsed_ms=[0-9]+", lines[0])
                             or list(self.root.glob(report.name + "*")) or os.path.lexists(helper)):
                         raise AssertionError("A missing exact sibling did not reject before MPI rank entry")
 

@@ -6,6 +6,7 @@
  * This model-free component replay does not admit a serving topology or claim
  * NUMA placement/throughput; original rank/socket integration remains separate.
  */
+#include "utils/HostPageSize.h"
 #include "kernels/cpu/moe/CPUCanonicalRouteReducer.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "execution/moe/MoEOverlayPreparedWeightSource.h"
@@ -297,63 +298,21 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
         shards[participant][expert]={handles[participant][expert][0],handles[participant][expert][1],handles[participant][expert][2]};
     if(recordedFragmentBytes)
     {
-        // Independent closed-form packed-fragment oracle (review-approved).
-        //
-        // Per-root geometry, from the documented layout authority
-        // (CPUNativeQuantisedPreparedFootprint.h / initializeNativeWindowOutput):
-        // one prepared unit is a 64-column N chunk by one 32-element K block;
-        // chunks = ceil(N/64), blocks = ceil(K/32); the interleaved stride
-        // already encodes all 64 lanes. With H=2560, F=640 and two
-        // participants holding disjoint F source-block intervals of 320
-        // columns each (balancedIntervals over the down format's source
-        // block), the Gate/Up fragments are N=320,K=2560 and the Down
-        // fragment is N=2560,K=320. Strides are closed-form per codebook
-        // (asymmetric metadata adds one 128-byte minimum vector; unsupported
-        // codebooks fail instead of assuming a default):
-        //   Q4_K  (cb5,  NibbleLUT,     asymmetric)   -> 1024+256+128 = 1408
-        //   Q5_1  (cb7,  ExpandedInt8,  asymmetric)   -> 2048+256+128 = 2432
-        //   Q8_0  (cb19, ExpandedInt8,  symmetric)     -> 2048+256     = 2304
-        // No rotation participates (prepareExpertGemmLocal is called without
-        // a rotation plan), so the payload and int8_flat roots are empty and
-        // the fragment is its native_interleaved root alone. Every root is a
-        // Heap AlignedVector: its physical extent rounds the logical bytes up
-        // to the host base page once the logical size reaches one, and to the
-        // 64-byte allocation alignment below it. The recorded 4 KiB totals
-        // stay in this test as independent 4 KiB-page anchors: the same
-        // formula evaluated at page 4096 must reproduce them exactly.
+        // Master retains GGUF file density. Derive bytes from native block
+        // sizes independently of the packer. Codebook 7 denotes both Q5_K
+        // (superblock) and Q5_1 (plain block), with different metadata.
         const auto codebook=[](const ExpertWeightFormat& f)
         { return f.native_quantised.codebook_id; };
-        // Asymmetric metadata is a closed-form registry fact per codebook
-        // (Q4_K and Q5_1 carry one minimum per column; Q8_0 is symmetric).
-        const auto asymmetric=[](const ExpertWeightFormat& f)
-        {
-            switch(f.native_quantised.codebook_id)
-            {
-            case 5: case 7: return true;
-            case 19: return false;
-            default:
-                throw std::invalid_argument(
-                    "QFN fragment oracle has no closed-form asymmetry for codebook " +
-                    std::to_string(f.native_quantised.codebook_id));
-            }
-        };
-        const auto stride=[&](const ExpertWeightFormat& f)
-        {
-            switch(codebook(f))
-            {
-            case 5: return size_t{1024} + 256 + (asymmetric(f) ? 128 : 0);
-            case 7: return size_t{2048} + 256 + (asymmetric(f) ? 128 : 0);
-            case 19: return size_t{2048} + 256;
-            default:
-                throw std::invalid_argument(
-                    "QFN fragment oracle has no closed-form stride for codebook " +
-                    std::to_string(codebook(f)));
-            }
-        };
         const auto logical=[&](const ExpertWeightFormat& f,size_t n,size_t k)
         {
-            const size_t chunks=(n+63)/64,blocks=(k+31)/32;
-            return chunks*blocks*stride(f);
+            const bool super=f.native_quantised.is_superblock;
+            const size_t width=super?256u:32u;
+            if(k%width) throw std::invalid_argument("Unaligned QFN fragment");
+            const size_t blocks=n*(k/width);
+            if(codebook(f)==5 && super) return blocks*144u;
+            if(codebook(f)==7) return blocks*(super?176u:24u);
+            if(codebook(f)==19 && !super) return blocks*34u;
+            throw std::invalid_argument("Unknown QFN fragment encoding");
         };
         const auto root=[&](const ExpertWeightFormat& f,size_t n,size_t k,size_t page)
         {
@@ -395,23 +354,10 @@ void preparedNativeMatrix(const std::array<QuantizedVerifierWeightCreator,3>& cr
         // plus the 16 KiB page-family control: per-root rounding is summed,
         // never the rounding of a summed total.
         EXPECT_EQ(expected_total(4096u),recordedFragmentBytes);
-        // 16 KiB page-family anchor (same closed form, per-root rounding):
-        // Gate/Up 35x16384=573440 each, Down 60x16384=983040 (Q4_K/Q5_1 down
-        // stride 2432) or 57x16384=933888 (Q8_0 down stride 2304).
-        // 16 KiB anchors are keyed on BOTH endpoint codebooks (the gate and
-        // the down format independently determine each root's stride):
-        // Q4_K gate root 5x80x1408=573440 -> 35x16384; Q5_K gate root
-        // 5x80x2432=972800 -> 60x16384; Q5_1 down root 40x10x2432=972800 ->
-        // 60x16384; Q8_0 down root 40x10x2304=921600 -> 57x16384.
-        const auto gate16=codebook(format[0])==5?573440u:983040u;
-        const auto down16=codebook(format[2])==7?983040u:933888u;
-        EXPECT_EQ(expected_total(16384u),2u*gate16+down16);
-        // Independent 64 KiB-page anchors: gate root 9x65536=589824
-        // (Q4_K) or 15x65536=983040 (Q5_K); down root 15x65536=983040
-        // (Q5_1) or 15x65536=983040 (Q8_0 — 921600 rounds to 983040).
-        const auto gate64=codebook(format[0])==5?589824u:983040u;
-        const auto down64=983040u;
-        EXPECT_EQ(expected_total(65536u),2u*gate64+down64);
+        // At 16 and 64 KiB, round each of the three physical roots separately.
+        const bool q4=codebook(format[0])==5, q5down=codebook(format[2])==7;
+        EXPECT_EQ(expected_total(16384u),2u*(q4?475136u:573440u)+(q5down?622592u:884736u));
+        EXPECT_EQ(expected_total(65536u),2u*(q4?524288u:589824u)+(q5down?655360u:917504u));
         for(const auto& participant:observedBytes)
             for(size_t bytes:participant)
                 EXPECT_EQ(bytes,expected_total(llaminar2::hostPageBytes()));
@@ -517,15 +463,15 @@ void qfnOriginalClass(TensorType gateType,TensorType downType,size_t fragmentByt
 }
 /** @test The43-layer original Q4_K/Q5_1 class executes native320+320 fragments. */
 TEST(CPUExpertShardExecution, QFNOriginalMixedFormatsAndNative320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,2105344);
+    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,1540096);
 }
 /** @test The4-layer original Q4_K/Q8_0 class retains its distinct physical representation. */
 TEST(CPUExpertShardExecution, QFNOriginalQ4KQ8_0Native320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,2052096);
+    recordReplayScope();qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,1798144);
 }
 /** @test The1-layer original Q5_K/Q8_0 class prices its own source cuts. */
 TEST(CPUExpertShardExecution, QFNOriginalQ5KQ8_0Native320Cuts) {
-    recordReplayScope();qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2871296);
+    recordReplayScope();qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2002944);
 }
 } // namespace llaminar2::test
 
@@ -552,9 +498,9 @@ TEST(CPUExpertShardExecution, PreparedPackedSourceRecordsAllFormatsAndPhases) {
 }
 TEST(CPUExpertShardExecution, PreparedPackedQFNMixedClasses) {
     recordReplayScope();
-    qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,2105344,true);
-    qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,2052096,true);
-    qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2871296,true);
+    qfnOriginalClass(TensorType::Q4_K,TensorType::Q5_1,1540096,true);
+    qfnOriginalClass(TensorType::Q4_K,TensorType::Q8_0,1798144,true);
+    qfnOriginalClass(TensorType::Q5_K,TensorType::Q8_0,2002944,true);
 }
 } // namespace llaminar2::test
 

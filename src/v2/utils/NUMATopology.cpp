@@ -243,6 +243,17 @@ namespace llaminar2
     NUMAInfo NUMATopology::detectLocalNUMANode()
     {
         NUMAInfo info;
+        // A proven non-NUMA kernel exposes no per-CPU node links. Every
+        // affinity mask belongs to the same implicit allocator used by
+        // NUMAAllocator, including a rank bound to just one core.
+        if (nonNUMAKernelSingleNode(0))
+        {
+            info.total_numa_nodes = 1;
+            info.local_numa_node = 0;
+            info.detection_succeeded = true;
+            info.detection_method = "non-NUMA kernel";
+            return info;
+        }
         info.total_numa_nodes = NUMATopology::getNumNUMANodes();
 
         // Try hwloc first (most reliable)
