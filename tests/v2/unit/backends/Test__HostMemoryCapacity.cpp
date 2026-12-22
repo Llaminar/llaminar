@@ -56,12 +56,75 @@ namespace llaminar2::test
         EXPECT_EQ(observation.admission_available_bytes, 16000 * kKiB);
     }
 
+    /**
+     * Regression (self-hosted 64 GiB CI runner): repeated test launches read
+     * the same container binaries/libraries and promote tens of GiB of clean
+     * filesystem cache from Inactive(file) onto Active(file). Excluding 100%
+     * of Active(file) collapsed admission below 9.17 GB when ~57 GiB was
+     * reclaimable. Admit half of clean Active(file) while keeping Shmem/tmpfs
+     * and Dirty/Writeback excluded.
+     */
+    TEST(Test__HostMemoryCapacity, AdmitsHalfOfCleanActiveFileCacheOnNumaNode)
+    {
+        const auto observation = parseLinuxHostMemoryInfo(
+            "Node 0 MemTotal:       65534816 kB\n"
+            "Node 0 MemFree:         4854732 kB\n"
+            "Node 0 Active(file):   46000000 kB\n"
+            "Node 0 Inactive(file):  4000000 kB\n"
+            "Node 0 Active(anon):    1656996 kB\n"
+            "Node 0 Dirty:                 0 kB\n"
+            "Node 0 Writeback:             0 kB\n"
+            "Node 0 Shmem:            191444 kB\n");
+
+        ASSERT_TRUE(observation.valid());
+        EXPECT_EQ(observation.active_file_bytes, 46000000ull * kKiB);
+        EXPECT_EQ(
+            observation.admission_available_bytes,
+            (4854732ull + 4000000ull + 23000000ull) * kKiB);
+    }
+
+    TEST(Test__HostMemoryCapacity, ExcludesDirtyAndWritebackFromActiveFileCredit)
+    {
+        const auto observation = parseLinuxHostMemoryInfo(
+            "Node 0 MemTotal:       100000 kB\n"
+            "Node 0 MemFree:         10000 kB\n"
+            "Node 0 Inactive(file):   5000 kB\n"
+            "Node 0 Active(file):    40000 kB\n"
+            "Node 0 Dirty:           30000 kB\n"
+            "Node 0 Writeback:        2000 kB\n");
+
+        // Clean Active(file) = 40000 - 32000 = 8000 kB; half = 4000 kB.
+        EXPECT_EQ(observation.admission_available_bytes, 19000 * kKiB);
+
+        const auto all_dirty = parseLinuxHostMemoryInfo(
+            "Node 0 MemTotal:       100000 kB\n"
+            "Node 0 MemFree:         10000 kB\n"
+            "Node 0 Inactive(file):   5000 kB\n"
+            "Node 0 Active(file):    20000 kB\n"
+            "Node 0 Dirty:           25000 kB\n");
+        EXPECT_EQ(all_dirty.admission_available_bytes, 15000 * kKiB);
+    }
+
+    TEST(Test__HostMemoryCapacity, CapsActiveFileCreditAtKernelMemAvailable)
+    {
+        const auto observation = parseLinuxHostMemoryInfo(
+            "MemTotal:       100000 kB\n"
+            "MemFree:         10000 kB\n"
+            "MemAvailable:    25000 kB\n"
+            "Inactive(file):  10000 kB\n"
+            "Active(file):    40000 kB\n");
+
+        // Uncapped would be 10000 + 10000 + 20000 = 40000 kB; MemAvailable caps at 25000 kB.
+        EXPECT_EQ(observation.admission_available_bytes, 25000 * kKiB);
+    }
+
     TEST(Test__HostMemoryCapacity, CapsReclaimableEstimateAtPhysicalTotal)
     {
         const auto observation = parseLinuxHostMemoryInfo(
             "MemTotal:       100000 kB\n"
             "MemFree:         80000 kB\n"
             "Inactive(file):  50000 kB\n"
+            "Active(file):    40000 kB\n"
             "Shmem:               0 kB\n");
 
         EXPECT_EQ(observation.admission_available_bytes, 100000 * kKiB);

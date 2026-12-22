@@ -24,18 +24,24 @@ namespace llaminar2
     /**
      * @brief One immutable host-memory observation from a single kernel view.
      *
-     * `admission_available_bytes` is `MemFree` plus inactive regular-file cache,
-     * capped by physical memory. `Shmem` is retained as diagnostic evidence but
-     * is not subtracted: the kernel has already classified those swap-backed
-     * folios outside the file LRU. Concrete subsystem allocations are charged
-     * after this observation through their typed BOMs; no unnamed reserve is
-     * mixed into the kernel observation.
+     * `admission_available_bytes` starts from `MemFree` plus `Inactive(file)`
+     * and adds half of clean `Active(file)` (`Active(file) - Dirty - Writeback`,
+     * saturating at 0), matching Linux's conservative active file-cache reclaim
+     * margin when repeated reads promote clean filesystem cache onto the active
+     * file LRU. When kernel `MemAvailable` is present, active-file credit never
+     * exceeds `max(MemFree + Inactive(file), MemAvailable)`, and the result is
+     * always capped by physical memory. `Shmem` is retained as diagnostic
+     * evidence but is not subtracted: Linux classifies swap-backed tmpfs folios
+     * on the anonymous LRU, outside both `Active(file)` and `Inactive(file)`.
+     * Concrete subsystem allocations are charged after this observation through
+     * their typed BOMs; no unnamed reserve is mixed into the kernel observation.
      */
     struct HostMemoryCapacityObservation
     {
         std::size_t total_bytes = 0;               ///< Physical bytes in scope.
         std::size_t free_bytes = 0;                ///< Kernel `MemFree` bytes.
         std::size_t inactive_file_bytes = 0;       ///< Cold file-cache pages.
+        std::size_t active_file_bytes = 0;         ///< Active regular-file page-cache pages.
         std::size_t shared_memory_bytes = 0;       ///< tmpfs/ramdisk pages.
         std::size_t kernel_available_bytes = 0;    ///< Optional `MemAvailable` evidence.
         std::size_t admission_available_bytes = 0; ///< Canonical allocatable authority.

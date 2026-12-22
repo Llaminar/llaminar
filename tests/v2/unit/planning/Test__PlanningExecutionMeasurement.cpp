@@ -9,6 +9,7 @@
 #include "planning/PlanningExecutionMeasurement.h"
 #include "collective/OriginalNativeGraphCaptureGroup.h"
 #include "planning/PlanningGPUClockBuffer.h"
+#include "backends/PlanningGPUClockMarker.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "backends/IGPUGraphCapture.h"
 #include "../../mocks/MockBackend.h"
@@ -965,4 +966,42 @@ TEST(PlanningExecutionMeasurement, PreparedGPUPreparationJoinsAllOnFailure)
     catch(...){failure=std::current_exception();}
     joinOriginalNativeWorkerSubmissions(pending,[&](std::exception_ptr error){if(!failure)failure=error;});
     ASSERT_EQ(pending.size(),1u);EXPECT_FALSE(pending[0].valid());EXPECT_EQ(completed,1);ASSERT_TRUE(failure);
+}
+
+/**
+ * @test Triple-read CUDA %globaltimer validation rejects sm_86 upper-word glitches,
+ *       32-bit rollovers, causal reversals, zero ticks, and implausible jumps.
+ */
+TEST(PlanningExecutionMeasurement, CUDAPlanningClockReadConsistencyRejectsGlitchesAndRollovers)
+{
+    // Healthy reads (including equal ticks within the 1024 ns GeForce quantum).
+    constexpr std::uint64_t kStart = 0x18f3868c5b628000ULL;
+    constexpr std::uint64_t kStop  = 0x18f3868c5b629000ULL;
+    EXPECT_TRUE(isConsistentPlanningClockRead(kStart, 0x18f3868cu, kStart, 0u));
+    EXPECT_TRUE(isConsistentPlanningClockRead(kStart, 0x18f3868cu, kStop, kStart));
+
+    // Captured RTX 3080 Laptop (sm_86) upper-word glitches from PR #124 and PR #128.
+    constexpr std::uint64_t kPr124Start = 0x18f35859ad09ac00ULL;
+    constexpr std::uint64_t kPr124Bad   = 0x12492493b509bc00ULL;
+    constexpr std::uint64_t kPr128Bad   = 0x124924924b629000ULL;
+    // Single-read glitch caught by independent %globaltimer_hi cross-check.
+    EXPECT_FALSE(isConsistentPlanningClockRead(kPr124Bad, 0x18f35859u, kPr124Start, 0u));
+    EXPECT_FALSE(isConsistentPlanningClockRead(kStart, 0x18f3868cu, kPr128Bad, 0u));
+    EXPECT_FALSE(isConsistentPlanningClockRead(kStart, 0x12492492u, kStop, 0u));
+    // Multi-read persistent glitch on stop marker caught by causal predecessor bound.
+    EXPECT_FALSE(isConsistentPlanningClockRead(kPr124Bad, 0x12492493u, kPr124Bad, kPr124Start));
+    EXPECT_FALSE(isConsistentPlanningClockRead(kPr128Bad, 0x12492492u, kPr128Bad, kStart));
+
+    // Legitimate 32-bit lower-half rollover between first and second read triggers retry.
+    constexpr std::uint64_t kPreRoll  = 0x18f3868cfffffc00ULL;
+    constexpr std::uint64_t kPostRoll = 0x18f3868d00000400ULL;
+    EXPECT_FALSE(isConsistentPlanningClockRead(kPreRoll, 0x18f3868cu, kPostRoll, 0u));
+    EXPECT_FALSE(isConsistentPlanningClockRead(kPreRoll, 0x18f3868du, kPostRoll, 0u));
+    EXPECT_TRUE(isConsistentPlanningClockRead(kPostRoll, 0x18f3868du, kPostRoll + 0x400u, kPreRoll));
+
+    // Zero ticks, reversed adjacent reads, and implausible jumps (> 10 ms) fail closed.
+    EXPECT_FALSE(isConsistentPlanningClockRead(0u, 0u, 0u, 0u));
+    EXPECT_FALSE(isConsistentPlanningClockRead(kStop, 0x18f3868cu, kStart, 0u));
+    EXPECT_FALSE(isConsistentPlanningClockRead(
+        kStart, 0x18f3868cu, kStart + kPlanningClockMaxAdjacentReadDeltaNs + 1u, 0u));
 }
