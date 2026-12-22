@@ -60,9 +60,10 @@ struct SlotFixture
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
     std::size_t pool_frames = 0;
-    /** @param disk false composes a disk-off instance (RAM-only custody). */
+    /** @param disk false composes a disk-off instance (RAM-only custody).
+     * @param directory Existing store to reopen; empty uses this fixture's own. */
     explicit SlotFixture(std::size_t seats, bool disk = true,
-        std::size_t budget_bytes = 2 * 1024 * 1024)
+        std::size_t budget_bytes = 2 * 1024 * 1024, const std::string &directory = {})
     {
         budget.remaining_budget_bytes = budget_bytes;
         budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float);
@@ -88,7 +89,7 @@ struct SlotFixture
         if (disk)
         {
             tiers.disk_cap_bytes = 1 << 20;
-            tiers.disk_dir = dir.path;
+            tiers.disk_dir = directory.empty() ? dir.path : directory;
         }
         auto outcome = admitConfiguredPagedKVInstance(authority0, tiers, budget,
             policy, device);
@@ -530,11 +531,12 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     const auto &quota = fx.instance->diskStore()->quota();
     EXPECT_EQ(quota.bytesAdmitted(), 0u);
     ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
-    ASSERT_EQ(quota.count(), 4u);
+    ASSERT_EQ(quota.count(), 6u);
     auto *rec = owner.flow().mutableRecord(0, identity(second));
     ASSERT_NE(rec, nullptr);
-    ASSERT_EQ(rec->head_extents.size(), 2u);
-    const auto terminal = rec->head_extents.back();
+    ASSERT_EQ(rec->head_extents.size(), 3u); // Pages, terminal row, manifest.
+    const auto stored = rec->head_extents;
+    const auto terminal = stored[1];
     ASSERT_EQ(terminal.kind, PagedKVSectionKind::TerminalRow);
     EXPECT_EQ(terminal.bytes, pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + 4 * sizeof(float)));
     const auto charge = quota.bytesAdmitted();
@@ -552,8 +554,7 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     owner.releaseSlot(0);
     rec = owner.flow().mutableRecord(0, identity(second));
     ASSERT_NE(rec, nullptr);
-    rec->head_extents.push_back(terminal);
-    rec->head_extents.resize(2);
+    rec->head_extents = stored;
     ASSERT_TRUE(owner.admitSlot(0, 6, "", second, restored, error, &seen)) << error;
     ASSERT_EQ(restored, 8);
     EXPECT_EQ(seen.source_tier, "disk");
@@ -562,7 +563,7 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
     EXPECT_EQ(quota.bytesAdmitted(), charge);
-    EXPECT_EQ(quota.count(), 4u);
+    EXPECT_EQ(quota.count(), 6u);
 }
 
 /** @test The index outgrows the seats: one seat keeps several idle prompts.
@@ -721,7 +722,8 @@ struct HybridSlotFixture
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
     }
 
-    explicit HybridSlotFixture(std::size_t images, bool disk = true) : fx(kSeats, disk)
+    explicit HybridSlotFixture(std::size_t images, bool disk = true, const std::string &directory = {})
+        : fx(kSeats, disk, 2 * 1024 * 1024, directory)
     {
         config.layer_types = {"gdn", "full_attention", "gdn"};
         config.gdn_conv_kernel_size = 4;
@@ -874,10 +876,11 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     check(h.prompt(19, 30, 4), 16, at16, "ram");
     check(h.prompt(15, 30, 5), 0, zero, "-");
 
-    // Disk: one attention layer, the terminal row, two boundaries of two layers.
+    // Disk: one attention layer, the terminal row, two boundaries of two
+    // layers, and the manifest.
     ASSERT_TRUE(owner.flow().reclaimIdleFrames(h.fx.pool_frames).satisfied);
     const auto &quota = h.fx.instance->diskStore()->quota();
-    ASSERT_EQ(quota.count(), 6u);
+    ASSERT_EQ(quota.count(), 7u);
     EXPECT_EQ(quota.bytesAdmitted(), owner.flow().diskOwnedBytes());
     EXPECT_EQ(images->available(), images->capacity());
     const auto bytes_of = [](const auto &tier, PrefixTierEvent event) {
@@ -898,18 +901,88 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     EXPECT_EQ(owner.bindingFor(0), nullptr);
     EXPECT_EQ(h.stateBytes(0), zero);
     record->head_extents = extents;
-    record->head_extents.pop_back();
+    record->head_extents.erase(record->head_extents.end() - 2); // The last recurrent layer.
     ASSERT_FALSE(h.admit(0, 5, prompt));
     EXPECT_EQ(owner.bindingFor(0), nullptr);
     EXPECT_EQ(h.stateBytes(0), zero);
     record->head_extents = extents;
-    EXPECT_EQ(quota.count(), 6u);
+    EXPECT_EQ(quota.count(), 7u);
 
     check(h.prompt(19, 30, 6), 16, at16, "disk");
     check(prompt, 20, at20, "disk");
-    EXPECT_EQ(quota.count(), 6u) << "a hit only reads its durable copy";
+    EXPECT_EQ(quota.count(), 7u) << "a hit only reads its durable copy";
     EXPECT_GT(bytes_of(disk, PrefixTierEvent::Read), 0u);
     EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Eviction), 0u);
+}
+
+/** @test A restarted server finds complete records again: pages, recurrent
+ * state, terminal row and retention priority. Records of another numerical
+ * program, or with a missing extent, are removed instead of being charged
+ * without an owner. */
+TEST(PooledServingSlotOwner, RestartAdoptsCompleteRecordsAndRemovesResidue)
+{
+    TempDir store;
+    const auto prompt = HybridSlotFixture::prompt(20, 20, 0);
+    const auto write = [&] {
+        HybridSlotFixture h(6, true, store.path);
+        EXPECT_EQ(h.owner->flow().adoptStored(7), 0u);
+        ASSERT_TRUE(h.owner->admitSlot(0, 1, "24h", prompt, h.restored, h.error, &h.seen)) << h.error;
+        ASSERT_EQ(h.restored, 0);
+        (void)h.prefill(0, prompt, 1);
+        ASSERT_TRUE(h.owner->demoteSlot(0, h.error)) << h.error;
+        ASSERT_TRUE(h.owner->flow().reclaimIdleFrames(h.fx.pool_frames).satisfied);
+        ASSERT_EQ(h.fx.instance->diskStore()->quota().count(), 7u);
+    };
+    const auto files = [&] {
+        std::vector<std::filesystem::path> found;
+        for (const auto &entry : std::filesystem::directory_iterator(store.path))
+            found.push_back(entry.path());
+        return found;
+    };
+    write();
+    ASSERT_EQ(files().size(), 7u) << "a clean shutdown keeps the stored prefix";
+    {
+        HybridSlotFixture h(6, true, store.path);
+        ASSERT_EQ(h.owner->flow().adoptStored(7), 1u);
+        EXPECT_EQ(h.fx.instance->diskStore()->quota().bytesAdmitted(), h.owner->flow().diskOwnedBytes());
+        const auto id = hashPrefixBytes(prompt.data(), prompt.size() * sizeof(int32_t));
+        ASSERT_NE(h.owner->flow().record(0, id), nullptr);
+        ASSERT_TRUE(h.admit(0, 2, h.prompt(19, 30, 6))) << h.error;
+        EXPECT_EQ(h.restored, 16);
+        EXPECT_EQ(h.seen.source_tier, "disk");
+        EXPECT_EQ(h.stateBytes(0), h.expected(16, 1));
+        h.owner->releaseSlot(0);
+        ASSERT_TRUE(h.admit(0, 3, prompt)) << h.error;
+        EXPECT_EQ(h.restored, 20);
+        EXPECT_EQ(h.stateBytes(0), h.expected(20, 1));
+        ASSERT_EQ(h.seen.terminal_logits.size(), 4u);
+        EXPECT_EQ(h.seen.terminal_logits.front(), 1.f);
+
+        // A second live server with the same identity gets its own directory.
+        HybridSlotFixture other(6, true, store.path);
+        EXPECT_EQ(other.owner->flow().adoptStored(7), 0u);
+        EXPECT_EQ(other.fx.instance->diskStore()->directory(), store.path + ".2");
+        EXPECT_EQ(files().size(), 7u);
+        std::error_code ec;
+        std::filesystem::remove_all(store.path + ".2", ec);
+    }
+    {
+        HybridSlotFixture h(6, true, store.path);
+        EXPECT_EQ(h.owner->flow().adoptStored(8), 0u) << "another numerical program";
+        EXPECT_EQ(h.fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+        EXPECT_TRUE(files().empty());
+    }
+    for (std::size_t missing = 0; missing < 7; ++missing)
+    {
+        write();
+        auto present = files();
+        std::sort(present.begin(), present.end());
+        ASSERT_EQ(present.size(), 7u);
+        ASSERT_TRUE(std::filesystem::remove(present[missing]));
+        HybridSlotFixture h(6, true, store.path);
+        EXPECT_EQ(h.owner->flow().adoptStored(7), 0u) << present[missing];
+        EXPECT_TRUE(files().empty()) << present[missing];
+    }
 }
 
 /** @test Checkpoint images are optional cache content. Without a free one a
@@ -2126,12 +2199,12 @@ TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "disk");
     // Read-only hit custody: the hit did NOT unlink the disk extent.
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 8192u)
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u)
         << "zero unlinks on a no-pressure hit (extents stay the durable copy)";
     EXPECT_EQ(seen.matched_blocks, 0);
     EXPECT_FALSE(owner.bindingFor(0)->publication().live());
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 8192u)
-        << "the hit did not unlink the durable extent";
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u)
+        << "the hit did not unlink the durable pages or their manifest";
 
     occupied.clear();
     auto &seat = *owner.bindingFor(0);
@@ -2302,7 +2375,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
     const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
     const auto *disc = owner.flow().record(0, pfx1);
     ASSERT_TRUE(disc != nullptr);
-    ASSERT_EQ(disc->head_extents.size(), 1u);
+    ASSERT_EQ(disc->head_extents.size(), 2u); // Pages and manifest.
     // Quarantine: move the owned extent into pending_retire and replace its
     // backing file with a NONEMPTY directory (unlink fails EISDIR).
     auto *mutable_rec = owner.flow().mutableRecord(0, pfx1);
@@ -2313,7 +2386,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
             std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
         if (ext.layer >= 0)
             victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
-        mutable_rec->pending_retire.push_back(ext);
+        mutable_rec->pending_retire = mutable_rec->head_extents;
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.
     }
@@ -2366,7 +2439,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
     auto *mutable_rec = owner.flow().mutableRecord(0, pfx1);
     ASSERT_TRUE(mutable_rec != nullptr);
-    ASSERT_EQ(mutable_rec->head_extents.size(), 1u);
+    ASSERT_EQ(mutable_rec->head_extents.size(), 2u); // Pages and manifest.
     std::string victim_path;
     {
         const auto &ext = mutable_rec->head_extents[0];
@@ -2374,7 +2447,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
             std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
         if (ext.layer >= 0)
             victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
-        mutable_rec->pending_retire.push_back(ext);
+        mutable_rec->pending_retire = mutable_rec->head_extents;
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.
     }
@@ -2391,7 +2464,10 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     EXPECT_FALSE(owner.admitSlot(0, 713, "", p1, restored, error));
     EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
     EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_holding)
+    // The manifest could be removed; the blocked pages stay charged and owned.
+    EXPECT_EQ(quota_holding, 2u * 8192u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 8192u);
+    EXPECT_EQ(owner.flow().diskOwnedBytes(), 8192u)
         << "the admitted quota stays owned by the record";
     // Heal -> served again (pending cleared by the retry).
     ASSERT_TRUE(std::filesystem::remove_all(victim_path, ec) > 0);
@@ -2427,7 +2503,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     ASSERT_TRUE(owner.admitSlot(1, 942, "24h", p2, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 1u * 8192u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u);
     // Protect BOTH records (live): the third prompt has no victim to displace.
     ASSERT_TRUE(owner.flow().setLive(0, pfx1, true));
     ASSERT_TRUE(owner.flow().setLive(0, pfx2, true));

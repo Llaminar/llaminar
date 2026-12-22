@@ -497,6 +497,13 @@ small pool. Within that number the RAM and disk budgets decide what stays. A
 prompt that finds no room when it finishes is not cached; its request is not
 affected.
 
+Prompts on disk survive a restart, including a crash. A server adopts only
+complete entries written by the same build on the same CPU instruction set and
+removes the rest, so an upgrade starts with an empty disk cache. If the disk
+budget was lowered, the newest entries stay. Prompts that were only in RAM are
+lost. A second server with the same model and settings works in its own numbered
+subdirectory; the two do not share entries.
+
 See `llaminar2 serve --help` for the exact syntax.
 
 ## Planning and topology

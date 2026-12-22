@@ -31,8 +31,10 @@
 #include "kernels/cpu/attention/PagedKVSection.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace llaminar2
 {
@@ -100,7 +102,7 @@ public:
         std::uint64_t namespace_id, std::string *refusal = nullptr,
         int layer = -1, int part = 0);
 
-    /** @brief Publish an indivisible recurrent checkpoint or terminal row. */
+    /** @brief Publish an indivisible recurrent checkpoint, terminal row or record manifest. */
     std::optional<PagedKVArchiveExtentKey> putCheckpoint(const PagedKVSection &section,
         std::uint64_t generation, std::uint64_t namespace_id, std::string *refusal = nullptr);
 
@@ -144,10 +146,14 @@ public:
      */
     std::size_t cleanOrphanedTemps() const;
 
+    /** @return Every admitted extent identity, for restart adoption. */
+    std::vector<PagedKVArchiveExtentKey> extents() const;
+
     /** @return The admitted finite quota ledger (exact ownership view). */
     const DiskExtentQuota &quota() const noexcept { return quota_; }
 
-    /** @return The configured engine-owned directory (never defaulted). */
+    /** @return The locked engine-owned directory: the configured one, or its
+     * numbered sibling when another live server owns that. */
     const std::string &directory() const noexcept { return directory_; }
 
 private:
@@ -158,6 +164,10 @@ private:
     std::string pathFor(const PagedKVArchiveExtentKey &key) const;
     /** @brief Unlink an admitted extent without removing a directory or granting unproven absence. */
     bool removeExtentFile(const PagedKVArchiveExtentKey &key) const;
+    /** @brief Lock one directory for this store's lifetime; see directory(). */
+    void lockDirectory();
+    struct CloseLock { void operator()(int *fd) const noexcept; };
+    std::unique_ptr<int, CloseLock> lock_;
     DiskExtentQuota quota_;
     std::string directory_;
 };

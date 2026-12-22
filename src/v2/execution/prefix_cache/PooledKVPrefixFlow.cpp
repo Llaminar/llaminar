@@ -10,6 +10,11 @@
 #include <chrono>
 #include <stdexcept>
 #include "execution/prefix_cache/BlockHash.h"
+#include "execution/prefix_cache/PooledPrefixManifest.h"
+#include "utils/Logger.h"
+
+#include <set>
+#include <tuple>
 #include "utils/PerfStatsCollector.h"
 
 namespace llaminar2
@@ -186,6 +191,89 @@ std::shared_ptr<const std::size_t> PooledKVPrefixFlow::takeTerminalRow()
         free_terminal_rows_.push_back(*row);
         delete row;
     }};
+}
+
+std::size_t PooledKVPrefixFlow::adoptStored(std::uint64_t producer)
+{
+    if (count_ || producer_) throw std::logic_error("Stored prefixes are adopted once, before the first admission");
+    producer_ = producer;
+    auto *store = instance_.diskStore();
+    if (!store) return 0;
+    const auto identity = [](const PagedKVArchiveExtentKey &e) {
+        return std::tuple(e.namespace_id, e.generation, e.digest, e.bytes, e.layer, e.part, e.kind, e.role);
+    };
+    const auto extents = store->extents();
+    std::set<decltype(identity(extents.front()))> present, owned;
+    for (const auto &extent : extents) present.insert(identity(extent));
+    struct Candidate
+    {
+        PagedKVArchiveExtentKey key;
+        PooledPrefixManifest manifest;
+    };
+    std::vector<Candidate> candidates;
+    const auto attention = instance_.pool().geometry().layers;
+    const auto recurrent = recurrent_ ? static_cast<std::size_t>(recurrent_->seats().gdnLayers()) : 0;
+    for (const auto &key : extents)
+    {
+        if (!producer || key.kind != PagedKVSectionKind::RecordManifest) continue;
+        const auto section = store->getSection(key);
+        auto manifest = section ? PooledPrefixManifest::parse(*section) : std::nullopt;
+        if (!manifest || manifest->producer != producer || manifest->layer_map_identity != layer_map_identity_ ||
+            section->header().trust_domain != trust_domain_ || section->header().ancestry_id != key.generation ||
+            hashPrefixBytes(manifest->tokens.data(), manifest->tokens.size() * sizeof(std::int32_t)) != key.generation)
+            continue;
+        std::size_t pages = 0, states = 0, rows = 0;
+        const bool complete = std::all_of(manifest->extents.begin(), manifest->extents.end(), [&](const auto &extent) {
+            pages += extent.kind == PagedKVSectionKind::AttentionPages;
+            states += extent.kind == PagedKVSectionKind::RecurrentState;
+            rows += extent.kind == PagedKVSectionKind::TerminalRow;
+            return extent.namespace_id == key.namespace_id && extent.generation == key.generation &&
+                present.contains(identity(extent));
+        });
+        if (complete && pages == attention && rows <= 1 && pages + states + rows == manifest->extents.size() &&
+            states == manifest->checkpoints.size() * recurrent && (!recurrent || states))
+            candidates.push_back({key, std::move(*manifest)});
+    }
+    // Keep the most recently written ones, and admit them oldest first so the
+    // retention order continues where the earlier server left it.
+    std::stable_sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+        return a.manifest.written_seconds > b.manifest.written_seconds; });
+    if (candidates.size() > capacity()) candidates.resize(capacity());
+    std::reverse(candidates.begin(), candidates.end());
+    for (auto &[key, manifest] : candidates)
+    {
+        PooledPrefixRecord rec;
+        rec.namespace_id = key.namespace_id;
+        rec.prefix_id = key.generation;
+        rec.owner_key = {key.namespace_id, key.generation};
+        if (findRecord(rec.namespace_id, rec.prefix_id) ||
+            !owner_.admit(rec.owner_key, manifest.intent, manifest.written_seconds, {}, /*live=*/false))
+            continue;
+        rec.layer_map_identity = layer_map_identity_;
+        rec.expected_recurrent_layers = static_cast<int>(recurrent);
+        rec.trust_domain = trust_domain_;
+        rec.ancestry_id = key.generation;
+        rec.stored_rows = static_cast<int>(manifest.tokens.size());
+        rec.record_tokens = std::move(manifest.tokens);
+        for (const auto tokens : manifest.checkpoints) rec.checkpoints.push_back({tokens, {}, true});
+        rec.head_extents = std::move(manifest.extents);
+        rec.head_extents.push_back(key);
+        for (const auto &extent : rec.head_extents) owned.insert(identity(extent));
+        records_[count_++] = std::move(rec);
+    }
+    std::size_t residue = 0;
+    for (const auto &extent : extents)
+        if (!owned.contains(identity(extent)))
+        {
+            if (!store->retire(extent))
+                throw std::runtime_error("Pooled prefix store cannot remove an incomplete record in " + store->directory());
+            ++residue;
+        }
+    if (count_ || residue)
+        LOG_INFO("Pooled prefix store: adopted " << count_ << " prompts and removed " << residue
+                 << " extents of incomplete or incompatible ones from " << store->directory());
+    publishOccupancy();
+    return count_;
 }
 
 bool PooledKVPrefixFlow::hasTerminal(const PooledPrefixRecord &record) const noexcept
@@ -667,7 +755,16 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
             total_needed += pagedKVArchiveExtentBytes(
                 recurrent_->sectionBytes(checkpoint.image, static_cast<int>(layer)));
     const auto fixed = sections.size() + (terminal ? 1u : 0u);
-    const auto slots = fixed + checkpoints.size() * recurrent_layers;
+    const auto content = fixed + checkpoints.size() * recurrent_layers;
+    // The manifest comes last: without it the extents are only residue.
+    const auto slots = content + 1;
+    total_needed += pagedKVArchiveExtentBytes(PooledPrefixManifest::sectionBytes(
+        rec->record_tokens.size(), checkpoints.size(), content));
+    PooledPrefixManifest manifest{.producer = producer_, .layer_map_identity = layer_map_identity_,
+        .written_seconds = owner_.prioritySince(rec->owner_key).value_or(now()), .intent = owner_.peek(rec->owner_key).value_or(RetentionIntent{}),
+        .tokens = rec->record_tokens, .checkpoints = {}, .extents = {}};
+    for (const auto &checkpoint : checkpoints) manifest.checkpoints.push_back(checkpoint.tokens);
+    if (manifest.tokens.size() != static_cast<std::size_t>(rec->ram_rows)) return false;
     const auto &quota = store->quota();
     if ((total_needed > quota.byteCapacity() - quota.bytesAdmitted() ||
          slots > quota.capacity() - quota.count()) &&
@@ -682,6 +779,11 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
             key = store->put(sections[i], prefix, ns, nullptr, static_cast<int>(i), 0);
         else if (i < fixed)
             key = store->putCheckpoint(*terminal, prefix, ns);
+        else if (i == content)
+        {
+            manifest.extents = published;
+            key = store->putCheckpoint(manifest.section(trust_domain_, prefix), prefix, ns);
+        }
         else
         {
             // One layer is serialized at a time: the staging copy never
@@ -1449,7 +1551,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         {
             if (extent.kind == PagedKVSectionKind::TerminalRow)
             {
-                if (!vocab_ || part || extent.part || terminal_key || extent.layer != 0 ||
+                if (part || extent.part || terminal_key || extent.layer != 0 ||
                     extent.role != PagedKVPageRole::Main || extent.namespace_id != ns ||
                     extent.generation != prefix)
                 {
@@ -1459,6 +1561,9 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
                 terminal_key = &extent;
                 continue;
             }
+            if (extent.kind == PagedKVSectionKind::RecordManifest && !part &&
+                extent.namespace_id == ns && extent.generation == prefix)
+                continue; // Read once, when a restarted server adopts the record.
             if (extent.kind == PagedKVSectionKind::RecurrentState && recurrent_ && !part &&
                 extent.namespace_id == ns && extent.generation == prefix)
                 continue; // restoreCheckpoint() reads and authenticates these.
@@ -1519,7 +1624,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         static_cast<std::size_t>(rec->resident_head_rows) >= needed;
     std::size_t bytes_read = 0;
     std::optional<PagedKVSection> terminal;
-    if (terminal_key && needed == static_cast<std::size_t>(rec->stored_rows))
+    if (vocab_ && terminal_key && needed == static_cast<std::size_t>(rec->stored_rows))
     {
         terminal = store->getSection(*terminal_key, refusal);
         if (!terminal || terminal->header().boundary != needed ||

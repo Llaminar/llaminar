@@ -142,12 +142,9 @@ void PagedKVInstance::retire() noexcept
         --constructed_forward_seats_;
     }
     forward_seat_storage_ = {};
-    // Disk store next: it outlives nothing it does not own, and the instance
-    // is the single retirement unit for the composed route. R55 (finding 5):
-    // teardown retires EVERY admitted extent (file + quota) — a clean exit
-    // leaves no ledger-less physical usage; failures stay admitted (the
-    // ledger dies with the store but never silently drops owned bytes).
-    if (disk_store_) (void)disk_store_->retireAll();
+    // The store closes with its directory lock. Its extents stay on disk:
+    // the next instance with the same identity adopts every complete record
+    // and removes the rest (PooledKVPrefixFlow::adoptStored).
     disk_store_.reset();
     if (table_) { table_.reset(); } // Table roots release their original frame references.
     if (pool_) { pool_.reset(); }

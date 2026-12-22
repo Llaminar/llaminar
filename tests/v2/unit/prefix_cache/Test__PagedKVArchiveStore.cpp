@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <chrono>
+#include <optional>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -368,10 +370,9 @@ TEST(PagedKVArchiveStore, RestartReconcileAdoptsExistingExtents)
     EXPECT_GT(second.quota().bytesAdmitted(), key.bytes);
 }
 
-/** @test R55 (finding 5): a reconcile that cannot fit the configured quota or
- * membership REFUSES construction (fail closed) — a wrong/smaller quota over
- * a nonempty engine directory never silently ignores or steals bytes. */
-TEST(PagedKVArchiveStore, RestartOverQuotaDirectoryRefusesConstruction)
+/** @test A lowered budget keeps the newest whole prefixes and removes the
+ * rest; a foreign file is never touched. */
+TEST(PagedKVArchiveStore, RestartWithSmallerQuotaKeepsTheNewestPrefixes)
 {
     TempDir dir;
     const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 64);
@@ -379,15 +380,26 @@ TEST(PagedKVArchiveStore, RestartOverQuotaDirectoryRefusesConstruction)
     ArchiveFixture fx;
     auto archive = makeArchive(fx, 4);
     std::string refusal;
+    std::optional<PagedKVArchiveExtentKey> older, newer;
     {
         PagedKVArchiveStore first(route);
-        ASSERT_TRUE(first.put(archive, 7, 7, &refusal).has_value()) << refusal;
+        older = first.put(archive, 7, 7, &refusal);
+        newer = first.put(archive, 8, 7, &refusal);
+        ASSERT_TRUE(older && newer) << refusal;
+        for (const auto &entry : std::filesystem::directory_iterator(dir.path))
+            if (entry.path().filename().string().find(".7.7") != std::string::npos)
+                std::filesystem::last_write_time(entry.path(),
+                    std::filesystem::last_write_time(entry.path()) - std::chrono::hours(1));
     }
-    // A store with a quota below the adopted extent refuses construction.
-    PagedKVTierLimits small = tierWithDisk(dir.path, 1);
+    std::ofstream(dir.path + "/notes.txt") << "not ours";
+    PagedKVTierLimits small = tierWithDisk(dir.path, newer->bytes);
     const auto small_route = validatePagedKVDiskRoute(small, 64);
     ASSERT_TRUE(small_route.valid);
-    EXPECT_THROW(PagedKVArchiveStore second(small_route), std::invalid_argument);
+    PagedKVArchiveStore second(small_route);
+    EXPECT_FALSE(second.get(*older));
+    EXPECT_TRUE(second.get(*newer));
+    EXPECT_EQ(second.quota().bytesAdmitted(), newer->bytes);
+    EXPECT_TRUE(std::filesystem::exists(dir.path + "/notes.txt"));
 }
 
 /** @test Construction refuses a wrong directory (engine-only namespace). */

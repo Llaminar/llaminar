@@ -1767,7 +1767,19 @@ namespace llaminar2::test
                 ASSERT_EQ(got.size(), 4u);
                 EXPECT_EQ(got.at(4).pooled_source_tier, "disk");
                 EXPECT_EQ(got.at(4).cached_prompt_tokens, 144);
-                expectCold(got, {a, b, c, question});
+
+                // A new session opens the store as a restarted server does.
+                const auto again = this->run({{0, {question}}});
+                EXPECT_EQ(again.at(4).pooled_source_tier, "disk");
+                EXPECT_GE(again.at(4).cached_prompt_tokens, 144);
+                EXPECT_EQ(again.at(4).logit_digests, got.at(4).logit_digests);
+
+                for (const auto &request : {a, b, c, question})
+                {
+                    // Cold means an empty store too.
+                    std::filesystem::remove_all(this->runner_->config().prefix_cache.disk_dir);
+                    expectCold(got, {request});
+                }
             }
         };
 

@@ -145,6 +145,9 @@ public:
     std::optional<RetentionIntent> peek(RetentionEntryKey key,
         RetentionValueScore *score = nullptr) const;
 
+    /** @return Wall time from which the entry's priority runs, or empty for an unknown key. */
+    std::optional<std::uint64_t> prioritySince(RetentionEntryKey key) const;
+
     /** @brief Whether the entry is expired at the current time (class is
      * lost when expired; the value score is retained). */
     bool expired(RetentionEntryKey key, std::uint64_t now) const;

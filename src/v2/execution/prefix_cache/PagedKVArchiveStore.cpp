@@ -16,7 +16,9 @@
 #include <filesystem>
 #include <signal.h>
 #include <stdexcept>
+#include <map>
 #include <string_view>
+#include <sys/file.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -116,6 +118,44 @@ std::size_t pagedKVArchiveExtentBytes(std::size_t payload_bytes)
     return roundUp(payload_bytes, kExtentOverheadBytes) + kExtentOverheadBytes;
 }
 
+void PagedKVArchiveStore::CloseLock::operator()(int *fd) const noexcept
+{
+    (void)::close(*fd); // Closing the descriptor releases its flock.
+    delete fd;
+}
+
+void PagedKVArchiveStore::lockDirectory()
+{
+    // One live store owns a directory: adoption removes residue, so two
+    // writers would delete each other's extents. A second server with the
+    // same model, codec and geometry works in a numbered sibling.
+    const std::string configured = directory_;
+    for (int instance = 1; instance <= 64; ++instance)
+    {
+        directory_ = instance == 1 ? configured : configured + "." + std::to_string(instance);
+        std::error_code ec;
+        std::filesystem::create_directories(directory_, ec);
+        const auto status = std::filesystem::status(directory_, ec);
+        if (ec || !std::filesystem::is_directory(status))
+            throw std::invalid_argument(
+                "Paged KV archive store directory is not a directory and cannot be created: " + directory_);
+        const int fd = ::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0)
+            throw std::invalid_argument("Paged KV archive store cannot open " + directory_ + ": " +
+                std::strerror(errno));
+        std::unique_ptr<int, CloseLock> held(new int(fd));
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0)
+        {
+            lock_ = std::move(held);
+            return;
+        }
+        if (errno != EWOULDBLOCK)
+            throw std::invalid_argument("Paged KV archive store cannot lock " + directory_ + ": " +
+                std::strerror(errno));
+    }
+    throw std::invalid_argument("Paged KV archive store found no free instance directory beside " + configured);
+}
+
 PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
     : quota_(makePagedKVDiskQuota(route)), directory_(route.directory)
 {
@@ -131,21 +171,23 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
     // The route names an engine-owned per-instance directory; create it on
     // demand (the shared parent, e.g. the default prefix directory, may not
     // exist yet). A path that exists as anything but a directory refuses.
+    lockDirectory();
+    (void)cleanOrphanedTemps();
     std::error_code ec;
-    if (!std::filesystem::exists(directory_, ec) && !ec)
-        std::filesystem::create_directories(directory_, ec);
-    const auto status = std::filesystem::status(directory_, ec);
-    if (ec || !std::filesystem::is_directory(status))
-        throw std::invalid_argument(
-            "Paged KV archive store directory is not a directory and cannot be created: " + directory_);
-    std::vector<std::pair<std::filesystem::path, PagedKVArchiveExtentKey>> renames;
+    struct Found
+    {
+        std::filesystem::path path;
+        PagedKVArchiveExtentKey key;
+        std::filesystem::file_time_type written;
+        bool older_name;
+    };
+    std::vector<Found> found;
     // R55 (finding 5) restart reconcile: the store's ledger is the single
     // quota authority — a NEW store over an EXISTING directory must adopt the
     // engine-shaped extent files (charged size = the same extent rule applied
     // to the file length) so restart NEVER leaves cumulative physical usage
-    // unbounded. Any file that does not fit the configured quota/membership
-    // refuses construction (fail closed; a wrong directory never silently
-    // steals or ignores foreign bytes).
+    // unbounded. When the budget became smaller, the newest prefixes stay
+    // and the rest is removed. Only engine-shaped names are ever touched.
     for (std::filesystem::directory_iterator it(directory_, ec),
              end = std::filesystem::directory_iterator();
          !ec && it != end; it.increment(ec))
@@ -215,14 +257,43 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         if (fec) continue; // Status error: cannot adopt what cannot be sized.
         const auto charged = pagedKVArchiveExtentBytes(
             static_cast<std::size_t>(fsize));
-        if (!quota_.admit({gen, ns, digest, charged, layer, part, kind, role}))
-            throw std::invalid_argument(
-                "paged KV store restart reconcile refused: the directory holds "
-                "engine extents beyond the configured quota or journal membership ("
-                + name + ")");
-        if (older_name)
-            renames.push_back({entry.path(), {gen, ns, digest, charged, layer, part,
-                static_cast<PagedKVSectionKind>(kind), static_cast<PagedKVPageRole>(role)}});
+        const auto written = entry.last_write_time(fec);
+        if (fec) continue;
+        found.push_back({entry.path(), {gen, ns, digest, charged, layer, part,
+            static_cast<PagedKVSectionKind>(kind), static_cast<PagedKVPageRole>(role)}, written, older_name});
+    }
+    // A prefix is useful only as a whole, so it is kept or removed as a whole.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::vector<const Found *>> prefixes;
+    for (const auto &file : found) prefixes[{file.key.namespace_id, file.key.generation}].push_back(&file);
+    std::vector<std::pair<std::filesystem::file_time_type, const std::vector<const Found *> *>> newest;
+    for (const auto &[identity, files] : prefixes)
+    {
+        auto latest = files.front()->written;
+        for (const auto *file : files) latest = std::max(latest, file->written);
+        newest.emplace_back(latest, &files);
+    }
+    std::stable_sort(newest.begin(), newest.end(),
+        [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::vector<std::pair<std::filesystem::path, PagedKVArchiveExtentKey>> renames;
+    for (const auto &[latest, files] : newest)
+    {
+        std::size_t bytes = 0;
+        for (const auto *file : *files) bytes += file->key.bytes;
+        const bool fits = bytes <= quota_.byteCapacity() - quota_.bytesAdmitted() &&
+            files->size() <= quota_.capacity() - quota_.count();
+        for (const auto *file : *files)
+        {
+            if (!fits)
+            {
+                if (::unlink(file->path.c_str()) != 0 && errno != ENOENT)
+                    throw std::invalid_argument("paged KV store cannot remove an extent beyond its quota: " +
+                        file->path.string());
+                continue;
+            }
+            if (!quota_.admit(diskKey(file->key)))
+                throw std::invalid_argument("paged KV store found one extent identity twice: " + file->path.string());
+            if (file->older_name) renames.push_back({file->path, file->key});
+        }
     }
     // Older typed names move to the current name after the scan, so every
     // later operation addresses the file by its full identity.
@@ -277,7 +348,8 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::putCheckpoint(
     std::uint64_t namespace_id, std::string *refusal)
 {
     if ((section.header().kind != PagedKVSectionKind::RecurrentState &&
-         section.header().kind != PagedKVSectionKind::TerminalRow) ||
+         section.header().kind != PagedKVSectionKind::TerminalRow &&
+         section.header().kind != PagedKVSectionKind::RecordManifest) ||
         section.body().size() != section.header().body_bytes)
     {
         if (refusal) *refusal = "expected an intact checkpoint section";
@@ -460,6 +532,16 @@ bool PagedKVArchiveStore::removeExtentFile(const PagedKVArchiveExtentKey &key) c
     // ENOENT is the defined missing-file healing. Unlike fs::remove, unlink
     // cannot mistake a directory substituted at this path for an extent.
     return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+}
+
+std::vector<PagedKVArchiveExtentKey> PagedKVArchiveStore::extents() const
+{
+    std::vector<PagedKVArchiveExtentKey> keys;
+    keys.reserve(quota_.count());
+    for (const auto &key : quota_.admitted())
+        keys.push_back({key.generation, key.namespace_id, key.digest, key.bytes, key.layer, key.part,
+            static_cast<PagedKVSectionKind>(key.kind), static_cast<PagedKVPageRole>(key.role)});
+    return keys;
 }
 
 std::size_t PagedKVArchiveStore::retireAll()

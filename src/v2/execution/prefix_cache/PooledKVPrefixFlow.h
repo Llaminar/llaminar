@@ -231,6 +231,18 @@ public:
     void observeRam(PrefixTierEvent event, std::size_t bytes) const;
     void observeDisk(PrefixTierEvent event, std::size_t bytes) const;
 
+    /**
+     * @brief Rebuild the records an earlier server left on disk.
+     *
+     * Called once, after every bind and before the first admission. A record
+     * is adopted only when its manifest names this producer, layer map and
+     * trust domain and every extent it lists is present. All other extents
+     * are removed, so nothing on disk is charged without an owner.
+     * @param producer Identity of this numerical program; 0 adopts nothing.
+     * @return Adopted records.
+     */
+    std::size_t adoptStored(std::uint64_t producer);
+
     /** @return Whether an exact repeat of @p record can start from its terminal logits, in RAM or on disk. */
     bool hasTerminal(const PooledPrefixRecord &record) const noexcept;
 
@@ -426,6 +438,7 @@ private:
     Clock clock_;
     RetentionIntentResolver resolver_;
     std::uint64_t trust_domain_ = 0;
+    std::uint64_t producer_ = 0; ///< Stamped into every manifest; set by adoptStored().
     /** @brief Layer map of this participant: every pool layer is an attention
      * layer of the main role, in pool order. */
     std::uint64_t layer_map_identity_ = 0;

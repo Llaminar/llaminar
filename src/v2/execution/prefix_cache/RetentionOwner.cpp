@@ -98,6 +98,13 @@ std::optional<RetentionIntent> RetentionOwner::peek(RetentionEntryKey key,
     return std::nullopt;
 }
 
+std::optional<std::uint64_t> RetentionOwner::prioritySince(RetentionEntryKey key) const
+{
+    for (std::size_t i = 0; i < count_; ++i)
+        if (entries_[i].key == key) return entries_[i].start_seconds;
+    return std::nullopt;
+}
+
 bool RetentionOwner::expired(RetentionEntryKey key, std::uint64_t now) const
 {
     for (std::size_t i = 0; i < count_; ++i)

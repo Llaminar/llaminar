@@ -46,6 +46,7 @@ enum class PagedKVSectionKind : std::uint16_t
     AttentionPages = 1, ///< Attention rows of one layer and role (a PagedKVArchive body).
     RecurrentState = 2, ///< One recurrent layer's state at exactly the boundary.
     TerminalRow = 3,    ///< Terminal state of the boundary for first-token sampling.
+    RecordManifest = 4, ///< Tokens and extent list of one complete prefix record.
 };
 
 /** @brief Fixed section header; equal headers describe the same section. */
@@ -146,6 +147,21 @@ public:
             .boundary = boundary, .trust_domain = trust_domain, .ancestry_id = ancestry,
             .body_bytes = bytes.size()};
         return fromParts(header, {bytes.begin(), bytes.end()});
+    }
+
+    /** @brief Description of one complete record; its body codec is PooledPrefixManifest. */
+    static PagedKVSection manifest(std::vector<std::byte> body, std::uint64_t boundary,
+        std::uint64_t trust_domain, std::uint64_t ancestry)
+    {
+        PagedKVSectionHeader header{
+            .kind = PagedKVSectionKind::RecordManifest,
+            .role = PagedKVPageRole::Main,
+            .layer = 0,
+            .encoding = 0,
+            .arithmetic_id = pagedKVArithmeticId("pooled-prefix-record-v1"),
+            .boundary = boundary, .trust_domain = trust_domain, .ancestry_id = ancestry,
+            .body_bytes = body.size()};
+        return fromParts(header, std::move(body));
     }
 
     /** @brief Build a section of any kind from its header and native body (sizes must agree). */
@@ -287,6 +303,12 @@ private:
                     header.encoding != static_cast<std::uint32_t>(KVStorageFormat::FP32) ||
                     header.arithmetic_id != pagedKVArithmeticId("cpu-terminal-logits-fp32-v1"))
                     throw std::invalid_argument("Incompatible CPU terminal logits section");
+                return;
+            case PagedKVSectionKind::RecordManifest:
+                if (header.layer != 0 || header.role != PagedKVPageRole::Main ||
+                    !header.trust_domain || !header.boundary || header.encoding != 0 ||
+                    header.arithmetic_id != pagedKVArithmeticId("pooled-prefix-record-v1"))
+                    throw std::invalid_argument("Incompatible prefix record manifest");
                 return;
         }
         throw std::invalid_argument("Prefix section has an unknown kind");

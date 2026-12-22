@@ -94,6 +94,8 @@ public:
         }
         return retired;
     }
+    /** @return Every admitted extent, in no particular order. */
+    std::span<const DiskExtentKey> admitted() const noexcept { return {entries_.data(), count_}; }
     /** @return Total admitted bytes. */
     std::size_t bytesAdmitted() const noexcept { return reserved_; }
     /** @return The admitted byte bound (capacity accessor; the quota ledger's

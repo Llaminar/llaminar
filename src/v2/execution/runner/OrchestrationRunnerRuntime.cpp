@@ -8,6 +8,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include <chrono>
+#include "execution/prefix_cache/PooledPrefixManifest.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -2694,7 +2695,11 @@ namespace llaminar2
             if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
                 slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);
-            if (prefix.enabled) slots->flow().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
+            if (prefix.enabled)
+            {
+                slots->flow().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
+                (void)slots->flow().adoptStored(prefixProducerIdentity());
+            }
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
                 error = runner_->servingRowError();

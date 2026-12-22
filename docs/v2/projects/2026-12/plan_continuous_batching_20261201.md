@@ -205,6 +205,13 @@ explicitly, and one device-free test covers the interim refusal.
 4. **Disk store (design §7.6).** §6 items D1–D5, one subdirectory per
    compatible combination that is shared under a lock, entries that survive a
    restart, and no disk I/O on the inference thread.
+   State on this branch: item 3 is done (TTL, sharing across keys,
+   `cached_tokens`), and D1–D5 are closed. Entries survive a restart: each
+   record ends with a typed manifest, and startup adopts complete records of
+   the same build and removes the rest. Two parts are open. Servers with one
+   identity do not share a subdirectory: each locks its own numbered one.
+   Disk reads and writes still run on the inference thread, so a demotion or
+   a disk hit delays the other running requests.
 5. **Pressure (design §9).** The completion plan decides admission, and
    pressure ends in a wait or a refusal. At the pin the plan-based admission
    calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from
