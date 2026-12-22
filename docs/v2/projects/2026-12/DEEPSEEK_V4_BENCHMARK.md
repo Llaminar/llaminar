@@ -1,10 +1,8 @@
 # DeepSeek-V4 benchmark contract — Dec 22
 
-**No clean roofline pass yet.** The [onboarding checklist](../../../../.agents/new-model-onboarding/SKILL.md)
-adds a 512-token chunk scaling test and a theoretical silicon target. It does not
-replace the [two-H100 NVL measured targets](DEEPSEEK_V4_ROOFLINE.md). Do not combine
-those percentages. The earlier paired Release experiments exported PerfStats JSON:
-keep them as diagnostic comparisons, not canonical timing or a baseline for clean runs.
+**Neither measured target is met.** Keep the [onboarding](../../../../.agents/new-model-onboarding/SKILL.md)
+512-token scaling test and theoretical target separate from the [two-H100 NVL
+measurements](DEEPSEEK_V4_ROOFLINE.md). PerfStats runs are diagnostic only.
 
 ## Two separate runs
 
@@ -141,13 +139,18 @@ training request. Count a packet served by both CPU shards once. Entries are
 | 32K | 75.66 / 18.61 | 81.30 / 35.49 | 76.50 / 20.16 | 76.57 / 24.39 |
 | 64K | 75.44 / 18.22 | 85.08 / 45.09 | 76.91 / 19.24 | 72.86 / 17.05 |
 
-Both GPUs recorded one pre-sum and one post grid per layer per chunk or forward.
-Peak fragment counts were 830 and 399 compute nodes. The prior helped 64K prefill
-but **reduced** decode locality. No migration occurred; this is not a profit test.
-Both placements matched each other and their resets. Against TP2 the first unequal
-completion IDs were at zero-based offsets 5, 19, 2, 2 and 17 respectively. This
-needs same-topology logit comparisons; it does not establish mixed accuracy.
-Terminal proof `d67988d16c96a96c`, recount `caaedad57b9efefd`.
+Each GPU recorded one pre-sum and one post grid per layer per chunk or forward.
+Peak fragments: 830 and 399 compute nodes. The prior helped 64K prefill but hurt
+decode locality. No migration or profit test. Both placements and resets matched
+(`d67988d16c96a96c`, `caaedad57b9efefd`).
+
+**TP2 is not a placement-only control.** On the same Cache279 core, both GPUs'
+graph inventories retained `GroupedBF16` prefill and E4M3 decode indexing for TP2,
+but `ExactQ8` and MXFP4 in all ten mixed services. This does not isolate a cause.
+First unequal completion IDs occurred at offsets 5, 19, 2, 2 and 17. Compare logits
+through those decisions only: force the shared IDs and leave the next ID pending.
+That gives 45 decode and five prefill rows before reset. History `67ca412d48702aa0`,
+inventory `537d75ebb01f8f3c`. Mixed logit replay is pending.
 
 ## What still dominates the two grids (Dec 21)
 
@@ -208,11 +211,9 @@ requests. For each prepared image, charge one packed read, one expanded write an
 one expanded read per ticket instead of one packed read per ticket. These are not
 HBM counters and do not increase useful-work credit. Screen recount `f61a2e8936101c37`.
 
-**Validation queue.** The 43-case Cache279 replay kept 11 dual-device cases
-exclusive, then assigned 9 and 23 single-device cases to separate GPUs. The two
-lanes overlapped for 61.865 s of test execution. The lease took 111 s versus 201 s
-for the same roster on an earlier build. This measures queue occupancy, not kernel
-speed or hardware utilization. Recount `19e81c35674fcb45`.
+**Validation queue.** Cache279 ran 11 dual-device cases exclusively, then 9 and 23
+single-device cases on separate GPUs (61.865 s overlap). Lease: 111 s vs 201 s on an
+earlier build. Queue time, not inference speed. Recount `19e81c35674fcb45`.
 
 ## Evidence matrix
 
