@@ -642,7 +642,8 @@ namespace
             const bool groupedVerifier = verifier() && e.rows > 1;
             if (mapped_)
                 requirePost(shard_ && matchesMappedPostRouter(
-                    prefill() ? MoEOverlayServicePhaseHint::Prefill : MoEOverlayServicePhaseHint::Decode,
+                    verifier() ? MoEOverlayServicePhaseHint::GroupedVerifier
+                        : prefill() ? MoEOverlayServicePhaseHint::Prefill : MoEOverlayServicePhaseHint::Decode,
                     e.rows, shard_->declaration(), router_),
                     "DeepSeek-V4 mapped post requires the original phase, row mode and grouped router publication");
             else

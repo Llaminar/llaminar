@@ -371,7 +371,8 @@ DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLo
 }
 
 PhysicalMemoryPlanBuilder DrafterPairedWeightRequirements::extendColdPlan(const PhysicalMemoryPlan &target,
-    PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging) const
+    PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging,
+    DrafterVocabularyTables tables) const
 {
     const auto *execution = target.find(participant);
     const auto *host = target.find(hostStaging);
@@ -380,7 +381,8 @@ PhysicalMemoryPlanBuilder DrafterPairedWeightRequirements::extendColdPlan(const 
     if (!execution || !host || participant.world_rank < 0 || participant.world_rank != hostStaging.world_rank ||
         !hostStaging.device.is_cpu() || weights_.strategy().devices != std::vector<DeviceId>{participant.device} ||
         (participant.device.is_cpu() ? participant != hostStaging || device_staging_bytes_ != 0 :
-            !participant.device.is_cuda() || hostStaging == participant) || execution->bytes(additional) != 0)
+            !participant.device.is_cuda() || hostStaging == participant) ||
+        (execution->bytes(additional) != 0) != (tables == DrafterVocabularyTables::MirroredBesideShard))
         throw std::invalid_argument("DeepSeek-V4 drafter cold quote needs original, unpaired execution and host allocators");
 
     PhysicalMemoryPlanBuilder retained, targetWindow, draftWindow;

@@ -370,7 +370,10 @@ namespace llaminar2
          */
         auto forceGroupedSharedMoEVerifierPrefill = [&](DeviceId candidate)
         {
-            return forceGroupedMoEVerifierPrefill(candidate);
+            // A DeepSeek-V4 verifier shard also groups a single row, like its router and routed experts.
+            return forceGroupedMoEVerifierPrefill(candidate) ||
+                   (candidate.is_cuda() && core_.config().deepseek_v4_verifier && mapped_shard_grouped &&
+                    mapped_shard_phase == MoEOverlayServicePhaseHint::GroupedVerifier);
         };
         /*
          * MTP sidecars need their own persistent MoE metadata even when their

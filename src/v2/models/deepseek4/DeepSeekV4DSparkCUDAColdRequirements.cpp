@@ -148,13 +148,18 @@ DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,
     const DevicePlanConfig &input) const
 {
+    // One device owns its compact buffers per layer. A tensor-parallel shard has none, or one serial family beside CPU experts.
+    using Lifetime = RoutedExpertCompactBufferLifetime;
+    const auto lifetime = input.routed_expert_compact_buffer_lifetime;
+    const bool originalLifetime = members_ == 1 ? lifetime == Lifetime::PerLayerGraphOwned
+        : lifetime == Lifetime::NoCompactEndpoint || lifetime == Lifetime::SerialFamilyPerParticipant;
     if (participant_ != PhysicalMemoryAllocatorIdentity{input.world_rank, input.device} ||
         input.execution_role != DeviceExecutionMemoryRole::ContinuationGraph || input.first_layer != 0 ||
         (input.last_layer >= 0 && input.last_layer != profile.mainLayerCount() - 1) ||
         !input.owns_embedding || input.ordinary_terminal_projection.hasExplicitRows() ||
         input.batch_size != 1 || input.total_shards != members_ || input.concurrent_workspace_owners != 1 ||
         input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() != (members_ > 1) ||
-        input.routed_expert_compact_buffer_lifetime != RoutedExpertCompactBufferLifetime::PerLayerGraphOwned ||
+        !originalLifetime ||
         input.mtp_enabled)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original continuation or its tensor-parallel share");
 }
@@ -167,7 +172,8 @@ PhysicalMemoryPlanBuilder DeepSeekV4DSparkCUDAColdRequirements::extendColdPlan(
         owner->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA graph contributions are missing from the rank BOM");
     const auto host = PhysicalMemoryAllocatorIdentity{participant_.world_rank, DeviceId::cpu()};
-    PhysicalMemoryPlanBuilder builder = weights_.extendColdPlan(admittedGraphBOM, participant_, host);
+    PhysicalMemoryPlanBuilder builder = weights_.extendColdPlan(admittedGraphBOM, participant_, host,
+        members_ > 1 ? DrafterVocabularyTables::MirroredBesideShard : DrafterVocabularyTables::TargetOwned);
     // Add the shared serial workspace on top of the ordinary execution workspace.
     builder.add(owner->resource(), PhysicalMemoryOwner::ExecutionWorkspace,
         workspace_.totalPhysicalBytes());

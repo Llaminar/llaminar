@@ -86,7 +86,8 @@ namespace llaminar2
             .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
             .force_decode_equivalent_verifier_prefill =
                 device.is_cuda() && config.deepseek_v4_verifier &&
-                fn == core.weightBindings().deepseek_v4_head.fn && rows > 1,
+                fn == core.weightBindings().deepseek_v4_head.fn && rows > 1 &&
+                prefill_arithmetic == PrefillProjectionArithmetic::Ordinary,
             .prefill_projection_arithmetic = prefill_arithmetic,
             .prefill_live_rows = std::move(live_rows),
             .prepared_ref = core.preparedRefForGraphWeight(fn, device),
@@ -210,7 +211,10 @@ namespace llaminar2
         const auto work = deepSeekV4HCWork(config, device, stage_rows);
         using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
         const auto live = work == Work::NativeCounted ? core.prefillCollectiveRows(device, rows) : std::nullopt;
-        const bool verifier = device.is_cuda() && config.deepseek_v4_verifier && rows > 1;
+        // A sharded head is lowered into one ingress whose row body is the same at every width, one included. A whole
+        // device keeps the standalone projection and needs its decode-equivalent path.
+        const bool sharded = config.tp_config && config.tp_config->worldSize() > 1;
+        const bool verifier = device.is_cuda() && config.deepseek_v4_verifier && rows > 1 && !sharded;
         const auto stage_arithmetic =
             verifier ? PrefillProjectionArithmetic::Ordinary
                      : deepseek4::headMixStageArithmetic(config.deepseek4_head_mix_arithmetic, rows, device);

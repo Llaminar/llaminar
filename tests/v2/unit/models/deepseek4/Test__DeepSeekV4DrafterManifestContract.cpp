@@ -1022,6 +1022,15 @@ TEST(DeepSeekV4DrafterWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLo
         ASSERT_NE(joined.find(otherId), nullptr);
         EXPECT_EQ(joined.find(otherId)->bytes(staging), 2048u);
         EXPECT_THROW((void)paired.extendColdPlan(joined, allocator, hostId), std::invalid_argument);
+        // A tensor-parallel member already keeps whole vocabulary tables under the same owner.
+        using Tables = DrafterVocabularyTables;
+        EXPECT_THROW((void)paired.extendColdPlan(target, allocator, hostId, Tables::MirroredBesideShard), std::invalid_argument);
+        PhysicalMemoryPlanBuilder member;
+        for (const auto &row : target.resources()) member.add(row);
+        member.add(execution, additional, 512);
+        const auto sharded = paired.extendColdPlan(member.build(), allocator, hostId, Tables::MirroredBesideShard).build();
+        EXPECT_EQ(sharded.find(allocator)->bytes(additional), paired.retainedBytes() + 512u);
+        EXPECT_EQ(sharded.find(allocator)->bytes(primary), 4096u);
         EXPECT_THROW((void)paired.extendColdPlan(target, allocator, otherId), std::invalid_argument);
     }
 }

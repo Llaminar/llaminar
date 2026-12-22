@@ -11436,6 +11436,19 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
     add_executable(v2_test_deepseek4_real_drafter_cpu
         integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
     target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
+    # Metadata only: recorded cards, no device and no weight payload.
+    add_executable(v2_test_deepseek4_speculative_admission
+        integration/models/deepseek4/Test__DeepSeekV4SpeculativeAdmission.cpp)
+    target_link_libraries(v2_test_deepseek4_speculative_admission PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    foreach(_method IN ITEMS DSPARK NEXTN)
+        if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY)
+            add_v2_test(V2_Integration_DeepSeekV4SpeculativeAdmission_${_method}
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_admission>
+                LABELS "V2;Integration;DeviceFree;RealModel;DeepSeekV4;MTP;TensorParallel;ExpertOverlay;Admission"
+                ENVIRONMENT "LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 600)
+        endif()
+    endforeach()
     # The learned NextN checkpoint has no vision tower.
     foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
         string(REPLACE "_" ";" _case ${case})

@@ -45,7 +45,8 @@ public:
         {
             auto *node = graph.getNode(name);
             if (!node || !node->stage) continue;
-            require(!node->stage->hasDynamicParams(), "a target forward cannot depend on host scalars");
+            require(!node->stage->hasDynamicParams() || node->stage->supportsDeviceResidentDynamicPositionReplay(),
+                "a target forward cannot depend on host scalars");
             if (node->stage->hasMoEOverlayCollectiveRuntimeParams()) target->sparse.push_back(node->stage.get());
             if (node->stage->isCollectiveStage()) target->collectives.insert(name);
         }

@@ -65,6 +65,13 @@ struct DrafterCUDAWeightMemory
 [[nodiscard]] DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(
     const DeepSeekV4DrafterManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
 
+/** @brief Owner of the whole embedding and output head that a drafter borrows from its target. */
+enum class DrafterVocabularyTables
+{
+    TargetOwned,         ///< The target's own tables are whole; nothing else is resident beside them.
+    MirroredBesideShard, ///< A tensor-parallel member keeps whole tables beside its vocabulary shard.
+};
+
 /**
  * @brief Immutable weight-only inputs to the paired physical-memory plan.
  *
@@ -88,12 +95,14 @@ public:
      * @param target Complete pre-admission target BOM, with no draft charges.
      * @param participant Original physical model allocator, including MPI ownership.
      * @param hostStaging Original observed host allocator for the draft reader/upload, identical to participant on CPU.
+     * @param tables Where the drafter reads the target's vocabulary tables; mirrored ones are already charged in @p target.
      * @return Canonical plan builder; callers add other proven concurrent graph/prefix contributions before admission.
      * @details The corresponding setup must retire ordinary staging before preparing the sidecar.
      * Existing target credits and unrelated physical lines retain their identities.
      */
     [[nodiscard]] PhysicalMemoryPlanBuilder extendColdPlan(const PhysicalMemoryPlan &target,
-        PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging) const;
+        PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging,
+        DrafterVocabularyTables tables = DrafterVocabularyTables::TargetOwned) const;
 
     /** @return Same original manifest used for the quote and program construction. */
     const DeepSeekV4DrafterManifest &manifest() const noexcept { return manifest_; }

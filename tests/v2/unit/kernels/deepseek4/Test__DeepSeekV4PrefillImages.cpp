@@ -293,8 +293,10 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
     for (const bool compact : {false, true})
     for (const auto mixer : {Mixer::Original, Mixer::MissingCount, Mixer::ForeignArithmetic})
     {
-        if ((!counted && rows != 1) || (compact && rows == 1)) continue;
+        // Fixed rows are one decode row or one speculative target width; only counted prefill selects a compact row.
+        if (compact && (rows == 1 || !counted)) continue;
         if (mixer != Mixer::Original && (compact || rows == 1)) continue;
+        if (mixer == Mixer::MissingCount && !counted) continue;
         SCOPED_TRACE(static_cast<int>(mixer));
         SCOPED_TRACE(rows);
         SCOPED_TRACE(counted);
