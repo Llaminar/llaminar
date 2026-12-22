@@ -504,8 +504,33 @@ namespace llaminar2
              pair->origin == DrafterOrigin::External);
     }
 
-    // Speculation currently owns one unsharded continuation. The reasons are the
-    // same for a required and an automatic request; only their effect differs.
+    /** @brief The two continuation shapes that a speculative transaction can own. */
+    enum class SpeculativePlacement { Unsupported, WholeDevice, LocalCUDATensorParallel };
+
+    /** @return The authored continuation shape, before the topology compiler binds it. */
+    static SpeculativePlacement speculativePlacement(const OrchestrationConfig &config, int worldSize)
+    {
+        if (worldSize != 1 || config.cpu_global_tp_all_local || !config.device_map.empty() || config.cpu_layers != 0 ||
+            config.pp_degree != 1 || config.tp_global_degree != 1)
+            return SpeculativePlacement::Unsupported;
+        if (const auto &plan = config.moe_routed_expert_plan)
+        {
+            // One domain owns the dense layers and every expert, on CUDA devices of this rank.
+            if (plan->domains.size() != 1 || plan->routed_tiers.size() != 1) return SpeculativePlacement::Unsupported;
+            const auto &domain = plan->domains.front();
+            const bool local = domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&
+                plan->continuation_domain == domain.name && plan->routed_tiers.front().domain == domain.name &&
+                std::ranges::all_of(domain.participants, [](const auto &device) { return device.device_type == DeviceType::CUDA; });
+            return local ? SpeculativePlacement::LocalCUDATensorParallel : SpeculativePlacement::Unsupported;
+        }
+        if (!config.device_for_this_rank || config.usesNamedDomains() || config.tp_degree != 1 || config.tp_local_degree != 1 ||
+            !config.tp_devices.empty())
+            return SpeculativePlacement::Unsupported;
+        return SpeculativePlacement::WholeDevice;
+    }
+
+    // The reasons are the same for a required and an automatic request; only
+    // their effect differs.
     std::optional<std::string> ResolvedRankOrchestration::speculationUnsupported(
         const OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize)
     {
@@ -514,17 +539,19 @@ namespace llaminar2
         const auto capabilities = modelCapabilitiesOf(model.memoryProfile().architecture);
         if (config.planning_mode == OrchestrationPlanningMode::Automatic)
             return "its placement is not resolved yet";
-        if (worldSize != 1 || !config.device_for_this_rank || config.cpu_global_tp_all_local || !config.device_map.empty() ||
-            config.usesNamedDomains() || config.tp_degree != 1 || config.tp_local_degree != 1 || config.tp_global_degree != 1 ||
-            config.pp_degree != 1 || !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan)
+        const auto placement = speculativePlacement(config, worldSize);
+        const bool sharded = placement == SpeculativePlacement::LocalCUDATensorParallel;
+        if (placement == SpeculativePlacement::Unsupported || (sharded && !capabilities.drafter_cuda_tensor_parallel))
             return "it requires one explicit device or CPU NUMA node without TP, PP or ExpertOverlay";
-        const auto backend = config.device_for_this_rank->device_type;
+        const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
         if (config.prefix_cache.enabled && config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered)
             return "its prefix cache requires RAM or tiered storage";
+        if (backend == DeviceType::CUDA && config.prefix_cache.enabled)
+            return "a CUDA prefix does not store the drafter's context yet; add --no-prefix-cache";
         if (config.mtp.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
             config.mtp.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary)
             return "it verifies with the whole-vocabulary target head";
@@ -852,10 +879,17 @@ namespace llaminar2
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
-        if (speculation && (rank_plan.primary_device.device_type != config.device_for_this_rank->device_type || rank_plan.usesLocalTP() ||
-            rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution ||
-            !rank_plan.has_embedding || !rank_plan.has_lm_head))
-            throw std::logic_error("DeepSeek-V4 speculation lost its original single continuation");
+        if (speculation)
+        {
+            const bool sharded = rank_plan.usesLocalTP();
+            if (rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() ||
+                !rank_plan.has_embedding || !rank_plan.has_lm_head ||
+                (sharded ? !overlay_execution || !rank_plan.runtime.retained_local_tp_assignment ||
+                               rank_plan.primary_device.device_type != DeviceType::CUDA
+                         : overlay_execution || !config.device_for_this_rank ||
+                               rank_plan.primary_device.device_type != config.device_for_this_rank->device_type))
+                throw std::logic_error("DeepSeek-V4 speculation lost its original continuation");
+        }
         rank_plan.speculation = std::move(speculation);
         requireValid(rank_plan.validate(), "Plan validation failed");
         ResolvedRankOrchestration result(std::move(config), std::move(rank_plan),

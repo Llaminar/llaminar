@@ -131,6 +131,8 @@ struct ModelCapabilities
     ModelBackendSupport dspark{false, false, false};
     /** @brief Continuation backends on which a V4 learned NextN drafter is admitted. */
     ModelBackendSupport nextn{false, false, false};
+    /** @brief Whether an admitted CUDA drafter may also run on one local dense tensor-parallel domain. */
+    bool drafter_cuda_tensor_parallel = false;
     /** @brief Admission diagnostic for a drafter on a backend that does not admit its method. */
     std::string_view drafter_message{};
     /** @brief Continuation backends on which a vision projector (`--mmproj`) and image rows are supported. */
