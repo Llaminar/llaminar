@@ -2511,7 +2511,8 @@ namespace llaminar2
             }
             ++conditional_count;
             if (index + 1 != branch_count || !fragment.capture ||
-                !fragment.condition_word_device)
+                !fragment.condition_word_device ||
+                fragment.execution == DeviceControlledLoopFragmentExecution::ExclusiveDeviceWordBranch)
             {
                 LOG_ERROR("[DeviceGraphOrchestrator] Hosted device-generation branch has an ambiguous conditional tail");
                 return false;

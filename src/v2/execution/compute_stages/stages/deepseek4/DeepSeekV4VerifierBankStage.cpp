@@ -80,7 +80,7 @@ void DeepSeekV4VerifierBankStage::add(ImmutableWeightBinding weight, std::size_t
     require(weight.tensor && (device().is_cuda() ? weight.tensor->current_device() == device() : weight.tensor->home_device() == device()) &&
             weight.tensor->native_type() == TensorType::FP32 && elements > 0 &&
             weight.tensor->numel() == elements &&
-            std::ranges::none_of(ports_, [&](const Port &p) { return p.root == weight.tensor; }),
+            std::ranges::none_of(ports_, [&](const Port &p) { return p.root == weight.tensor->transferStorageOwner(); }),
             "immutable FP32 operator operand has foreign geometry or aliases an arena root");
     weights_.push_back(weight.tensor);
 }
