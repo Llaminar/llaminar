@@ -40,6 +40,7 @@
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "DeepSeekV4NextNCPUGraph.h"
+#include "DeepSeekV4NextNCUDAGraph.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include "loaders/ModelContext.h"
@@ -497,6 +498,11 @@ void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::Dee
         core_.config().max_seq_len > sidecar->manifest().contextLimit() ||
         sidecar->manifest().targetLayers().back() >= core_.config().n_layers)
         throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original admitted singleton pair before forward construction");
+    if (sidecar->manifest().method() == DrafterMethod::LearnedNextN)
+    {
+        cuda_prefill_tape_ = std::move(sidecar);
+        return;
+    }
     const auto preparation = core_.modelContext()->nativeContextPreparation();
     const auto decl = declareCUDAPrefillHCTape(sidecar->manifest(), sidecar->device());
     const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(decl.id));
@@ -513,7 +519,13 @@ void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::Dee
 #endif
 }
 
-void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar)
+bool DeepSeekV4Graph::capturesCUDATape() const noexcept
+{
+    return cuda_prefill_tape_ && cuda_prefill_tape_->manifest().method() == DrafterMethod::DSparkBlock;
+}
+
+void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar,
+    const FrozenModelWeightSet *target)
 {
     if (!sidecar || !core_.arena() || !core_.arena()->isAllocated() || !core_.modelContext())
         throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs an original admitted model and arena");
@@ -523,6 +535,9 @@ void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::Dee
     if (!source || !root || root->native_type() != TensorType::INT32 || root->shape() != ring.descriptor.shape)
         throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs its exact original packed ring root");
     TransferEngine::instance().requireGPUActivationRoot(*root, *source->memory(), sidecar->device());
+    if (sidecar->manifest().method() == DrafterMethod::LearnedNextN && !target)
+        throw std::invalid_argument("DeepSeek-V4 NextN prefill needs the target's frozen embedding");
+    cuda_prefill_target_ = target;
     sealCUDAPrefillHCTape(std::move(sidecar));
     cuda_prefill_publication_ = CUDAPrefillPublication::JoinedContext;
 }
@@ -808,7 +823,10 @@ void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const Forward
     if (!edge || edge->device != input.device || !input.kv_cache || !input.kv_cache->auxiliaryState() ||
         input.kv_cache->first_layer_index() != 0 || input.kv_cache->n_layers() != core_.config().n_layers)
         throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill cannot replace its original target/cache authority");
-    auto context = deepseek4::DSparkCUDACommittedContext::makeStage(cuda_prefill_tape_, *core_.arena(), input.seq_len);
+    auto context = capturesCUDATape()
+        ? deepseek4::DSparkCUDACommittedContext::makeStage(cuda_prefill_tape_, *core_.arena(), input.seq_len)
+        : deepseek4::NextNCUDAGraph::makeContextStage(cuda_prefill_tape_, *cuda_prefill_target_, *core_.arena(), input.seq_len,
+              deepseek4::NextNCUDAGraph::Source::CountedPrefill);
     const auto contextName = context->name();
     graph.addNode(contextName, std::move(context), input.device);
     graph.addDependency(contextName, predecessor);
@@ -1663,7 +1681,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         const GraphComposer composer(graph);
         const auto projection = deepseek4::deepSeekV4VerifierProjectionPrefix(layer.layer) + "wo_b";
         std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
-        if (cuda_prefill_tape_)
+        if (capturesCUDATape())
         {
             const auto &manifest = cuda_prefill_tape_->manifest();
             const auto layers = manifest.targetLayers();
@@ -1800,10 +1818,10 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
     const bool resident = declaresResidentLocalWholeExperts(layer.device);
-    if (!hosted && !resident && !cuda_prefill_tape_) return;
+    if (!hosted && !resident && !capturesCUDATape()) return;
     const auto &input = core_.modelForwardInput();
     std::span<const int> tapeLayers;
-    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+    if (capturesCUDATape() && input.execution_phase == ForwardExecutionPhase::Prefill &&
         input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         tapeLayers = cuda_prefill_tape_->manifest().targetLayers();
     const auto tapeLayer = std::ranges::lower_bound(tapeLayers, layer.layer);

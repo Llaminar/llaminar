@@ -6,6 +6,7 @@
 
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4NextNCUDAGraph.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "memory/BufferArena.h"
@@ -58,14 +59,15 @@ DeepSeekV4DSparkCUDAGeneration::DeepSeekV4DSparkCUDAGeneration(
     DSparkDraftHeadPolicy authoredDraft, std::shared_ptr<PhysicalMemoryAuthority> memory)
     : arena_(originalArena(original)), sidecar_(std::move(sidecar)),
       contextLimit_(cold.contextLimit()), draftLimit_(cold.weights().manifest().contextLimit()),
-      blockRows_(cold.weights().manifest().blockSize()), width_(cold.verifierWorkspace().geometry().maxRows),
+      blockRows_(cold.weights().manifest().method() == DrafterMethod::DSparkBlock
+          ? cold.weights().manifest().blockSize() : std::max(1, cold.verifierWorkspace().geometry().maxRows - 1)), width_(cold.verifierWorkspace().geometry().maxRows),
       depth_(cold.depthMode()), device_(original.config().default_device), graph_(original), cache_(cache),
       targetWeights_(&targetWeights),
       verifier_(std::make_shared<const DeepSeekV4VerifierWorkspace>(cold.verifierWorkspace()))
 {
     require(width_ > 0 && width_ - 1 <= blockRows_, "retained target width exceeds the fixed draft block");
     // The original target owns the joined prefill before any draft leaf is built.
-    original.sealCUDAPairedPrefill(sidecar_);
+    original.sealCUDAPairedPrefill(sidecar_, targetWeights_);
     (void)memory; (void)authoredDraft;
 }
 
@@ -80,8 +82,10 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
 {
     require(stream && !stream_ && !greedy_, "members are built once on the original stream before capture");
     stream_ = stream;
-    // Fixed greedy draft over the original target embedding and vocabulary head.
-    draft_ = DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_);
+    // One captured graph proposes all rows from committed state, over the target's own vocabulary tables.
+    const bool nextn = sidecar_->manifest().method() == DrafterMethod::LearnedNextN;
+    draft_ = nextn ? NextNCUDAGraph::buildProposals(sidecar_, *targetWeights_, arena_, cache_, blockRows_)
+                   : DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_);
     // Exact target family: one retained leaf per verifier width, sharing the original arena.
     // The original target already sealed its paired HC tape; the verifier borrows it.
     verifierBuilder_ = graph_.makeCUDAExactVerifier(arena_, verifier_);
@@ -89,13 +93,15 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream)
     require(targets_.size() == static_cast<std::size_t>(width_), "exact target family does not cover every retained width");
     // Accepted pending banks and the accepted draft context publish before the frontier.
     banks_ = verifierBuilder_->buildCUDAAcceptedBankLeaf(cache_);
-    auto commit = DSparkCUDACommittedContext::makeAcceptedStage(sidecar_, arena_, width_);
+    auto commit = nextn ? NextNCUDAGraph::makeContextStage(sidecar_, *targetWeights_, arena_, width_, NextNCUDAGraph::Source::AcceptedVerifier)
+                        : DSparkCUDACommittedContext::makeAcceptedStage(sidecar_, arena_, width_);
     const auto name = commit->name();
     draftCommit_.addNode(name, std::move(commit), device_);
     draftCommit_.setTerminalNode(name);
     // The ordinary prefill appends the counted committed-context stage outside
     // workspace declaration; declare its widest (window-bounded) footprint here.
-    auto counted = DSparkCUDACommittedContext::makeStage(sidecar_, arena_, contextLimit_);
+    auto counted = nextn ? NextNCUDAGraph::makeContextStage(sidecar_, *targetWeights_, arena_, 1, NextNCUDAGraph::Source::CountedPrefill)
+                         : DSparkCUDACommittedContext::makeStage(sidecar_, arena_, contextLimit_);
     const auto countedName = counted->name();
     prefillContext_.addNode(countedName, std::move(counted), device_);
     prefillContext_.setTerminalNode(countedName);

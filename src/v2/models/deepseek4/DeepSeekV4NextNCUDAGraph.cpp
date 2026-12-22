@@ -1,0 +1,644 @@
+/**
+ * @file DeepSeekV4NextNCUDAGraph.cpp
+ * @brief Compose the CUDA NextN append and proposal steps from prepared operands and the target's own stages.
+ */
+#include "DeepSeekV4NextNCUDAGraph.h"
+
+#include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4DSparkCUDABlockAttention.h"
+#include "DeepSeekV4DSparkCUDADraftPost.h"
+#include "DeepSeekV4DSparkCUDAQKVWave.h"
+#include "DeepSeekV4NextNCPUGraph.h"
+#include "DeepSeekV4PreparedDrafter.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "kernels/cuda/ops/CUDANextNInput.h"
+#include "memory/BufferArena.h"
+#ifdef HAVE_CUDA
+#include "backends/BackendManager.h"
+#include "backends/NativeContextPreparation.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/device/WorkspaceBufferLease.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "kernels/IKVCache.h"
+#include "kernels/common/PreparedEmbeddingWeights.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
+#include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
+#include "tensors/TensorKernels.h"
+#include "transfer/TransferEngine.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <stdexcept>
+
+namespace llaminar2::deepseek4
+{
+namespace
+{
+using B = BufferId;
+using G = DrafterGlobalWeight;
+using S = DrafterStageWeight;
+using Ops = DeepSeekV4PrimitiveStage;
+
+/** @brief Report a cold geometry or ownership error. */
+void require(bool valid, const char *why)
+{
+    if (!valid) throw std::invalid_argument(std::string("DeepSeek-V4 NextN CUDA graph: ") + why);
+}
+
+/** @brief One device-only arena declaration. */
+GraphArenaStorageEntry entry(B id, DeviceId device, std::size_t rows, std::size_t columns, BufferTensorType type, BufferRole role)
+{
+    return {id, {.name = std::string(bufferIdName(id)), .role = role, .shape = {rows, columns}, .tensor_type = type, .device = device}};
+}
+
+/** @brief Word layout of NEXTN_ROW_TOKENS on CUDA: tokens, residual indices, then the two counts. */
+struct RowWords
+{
+    int window;
+    [[nodiscard]] std::size_t words() const noexcept { return 2u * static_cast<std::size_t>(window) + 2u; }
+};
+
+/** @return Float words of one proposal: winner, one argmax partial, then the ordered partial masses. */
+std::size_t proposalScratch(int vocab)
+{
+    return 2u + static_cast<std::size_t>(CUDANextNProposal{.vocab = vocab}.partialCount());
+}
+
+#ifdef HAVE_CUDA
+namespace backend = ::llaminar2::cuda;
+using Root = std::shared_ptr<TensorBase>;
+constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
+constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
+constexpr auto kPartials = GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS;
+constexpr char kLatent[] = "nextn.context.kv_rows";
+
+/** @brief Physical scratch of one counted append; the same quote serves admission and capture. */
+struct ContextFootprint
+{
+    int window, streams, processors;
+    std::size_t quantBytes, scaleBytes, partialBytes, latentBytes;
+    backend::DSparkCommittedQ8Geometry joint, kv;
+
+    [[nodiscard]] WorkspaceRequirements requirements() const
+    {
+        WorkspaceRequirements out;
+        for (const auto &[name, bytes] : {std::pair<const char *, std::size_t>{kQuant, quantBytes}, {kScales, scaleBytes},
+                 {kPartials, partialBytes}, {kLatent, latentBytes}})
+            if (bytes) out.buffers.emplace_back(name, bytes);
+        return out;
+    }
+    /** @return Device-resized nodes: join, joint pack and contraction, mixer, read, KV pack, contraction and publication, carry. */
+    [[nodiscard]] std::size_t sites() const noexcept { return 8u + joint.contractionSites(); }
+};
+
+/** @brief Derive the append's scratch from source formats and the observed device. */
+ContextFootprint quoteContext(const DeepSeekV4DrafterManifest &m, DeviceId device)
+{
+    require(device.is_cuda() && device.is_valid() && m.method() == DrafterMethod::LearnedNextN, "append needs a CUDA NextN drafter");
+    const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    require(hardware.sm_major >= 8 && hardware.sm_count > 0, "append requires tensor cores");
+    const int window = m.window(), streams = window * m.block().hc, hidden = m.hidden(), dim = m.kvFormat().headDim;
+    const auto quote = [&](const GGUFTensorInfo &source, int n, int k, int rows) {
+        require(ggufToTensorType(source.type) == TensorType::Q8_0,
+            "the joint and KV projections must be Q8_0; export the drafter with --dense q8_0");
+        require(source.dimensions == std::vector<std::size_t>{static_cast<std::size_t>(n), static_cast<std::size_t>(k)},
+            "append projection has another shape");
+        return backend::DSparkCommittedQ8Schedule::quote(n, k, rows, hardware.sm_count);
+    };
+    const auto joint = quote(m.global(G::JointProjection).tensor, hidden, 2 * hidden, streams);
+    const auto kv = quote(m.stage(0, S::KV).tensor, dim, hidden, window);
+    const auto quant = static_cast<std::size_t>(streams) * 2u * hidden;
+    return {window, streams, hardware.sm_count, quant, quant / 32u * sizeof(float),
+        std::max(joint.partialElements, kv.partialElements) * sizeof(float),
+        static_cast<std::size_t>(window) * dim * sizeof(float), joint, kv};
+}
+
+/** @brief The target's embedding in its original representation. */
+struct EmbeddingImage
+{
+    TensorBase *tensor;
+    std::shared_ptr<const PreparedEmbeddingWeights> packed; ///< Null for a floating table.
+};
+
+EmbeddingImage targetEmbedding(const DeepSeekV4PreparedDrafter &owner, const FrozenModelWeightSet &target)
+{
+    const auto &m = owner.manifest();
+    const auto &binding = borrowedTargetTable(m, target, G::TargetEmbedding, owner.device());
+    if (!m.global(G::TargetEmbedding).tensor.isQuantized())
+    {
+        require(binding.tensor->current_device() == owner.device() && binding.tensor->gpu_data_ptr(), "target embedding is not resident");
+        return {binding.tensor, nullptr};
+    }
+    auto &store = owner.targetStore();
+    const auto ref = store.preparedRefForBinding(binding.binding_id, owner.device(), PreparedWeightKind::PreparedEmbedding);
+    const auto *handle = ref ? store.embeddingHandle(*ref) : nullptr;
+    require(handle && handle->tensor == binding.tensor && handle->device_id == owner.device() && handle->weights &&
+        handle->weights->device_data && handle->weights->vocab_offset == 0 &&
+        handle->weights->vocab_size == static_cast<std::size_t>(m.block().vocab) &&
+        handle->weights->d_model == m.hidden(), "target embedding has no whole prepared vocabulary");
+    return {binding.tensor, handle->weights};
+}
+
+/** @return Raw encoding accepted by the grouped projection kernels. */
+WeightFormat weightFormat(const TensorBase &t)
+{
+    switch (t.native_type())
+    {
+    case TensorType::FP32: return WeightFormat::FP32;
+    case TensorType::BF16: return WeightFormat::BF16;
+    case TensorType::Q8_0: return WeightFormat::Q8_0;
+    default: throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph: unsupported mixer encoding");
+    }
+}
+
+/** @brief Arena access that accepts only accounted roots with the declared geometry. */
+class Arena
+{
+public:
+    Arena(const DeepSeekV4PreparedDrafter &owner, BufferArena &arena, std::shared_ptr<PhysicalMemoryAuthority> memory)
+        : device_(owner.device()), arena_(arena), memory_(std::move(memory))
+    {
+        require(device_.is_cuda() && arena.isAllocated() && memory_ && arena.usesPhysicalMemoryAuthority(*memory_),
+            "roots belong to another device or memory authority");
+    }
+    /** @return A device-resident canonical root of the requested element type. */
+    Root root(B id, TensorType type) const
+    {
+        auto t = arena_.getSharedTensor(id);
+        require(t && !t->is_view() && t->transferStorageOwner() == t.get() && t->native_type() == type && t->gpu_data_ptr(),
+            "missing canonical device root");
+        return t;
+    }
+    /** @return A root this program declared, with its exact admitted shape and claim. */
+    Root declared(const GraphArenaStorageEntry &e) const
+    {
+        auto t = root(e.id, e.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32);
+        require(t->shape() == e.descriptor.shape, "root differs from its admitted declaration");
+        TransferEngine::instance().requireGPUActivationRoot(*t, *memory_, device_);
+        return t;
+    }
+    Root f(B id) const { return root(id, TensorType::FP32); }
+    Root i(B id) const { return root(id, TensorType::INT32); }
+
+private:
+    DeviceId device_;
+    BufferArena &arena_;
+    std::shared_ptr<PhysicalMemoryAuthority> memory_;
+};
+
+template <class T> T *cells(const TensorBase &t) { return static_cast<T *>(const_cast<TensorBase &>(t).gpu_data_ptr()); }
+
+/** @brief Operands sealed by address before capture. */
+struct Sealed
+{
+    std::vector<Root> inputs, outputs;
+    std::vector<TensorBase *> weights; ///< Raw device-resident immutable operands.
+    StageBufferContract contract;
+    std::vector<std::uint64_t> identity; ///< Captured scalars and borrowed addresses.
+};
+
+/** @brief Capture-only stage: seal every address once, then record a fixed kernel sequence. */
+class RecordedStage : public IComputeStage
+{
+public:
+    RecordedStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::string name, Sealed operands,
+        std::function<void(void *)> record)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), name_(std::move(name)), o_(std::move(operands)),
+          record_(std::move(record)), storage_(device(), addresses()) {}
+
+    bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+    {
+        require(ctx && ctx->deviceId() == device() && reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive() &&
+            (!stream_ || stream_ == stream), "capture lost its stream or participant");
+        storage_.seal();
+        prepare();
+        stream_ = stream;
+        return true;
+    }
+    bool execute(IDeviceContext *ctx) override
+    {
+        require(ctx && ctx->deviceId() == device() && stream_ && isGraphCaptureActive(), "stage records only inside its captured graph");
+        const auto exec = gpuExecution();
+        require(exec.nativeStream() == stream_, "stage lost its recording stream");
+        storage_.validate();
+        for (const auto &t : o_.inputs) exec.requirePreparedInput(t.get());
+        for (auto *w : o_.weights) exec.requirePreparedInput(w);
+        for (const auto &t : o_.outputs) exec.requirePreparedOutput(t.get());
+        record_(stream_);
+        for (const auto &t : o_.outputs) exec.publish(t.get());
+        return true;
+    }
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
+    std::string name() const override { return name_; }
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
+    bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+    bool isGraphCapturable() const override { return stream_ != nullptr; }
+    StageBufferContract bufferContract() const override
+    {
+        auto out = o_.contract;
+        for (auto *w : o_.weights) out.addWeight(w);
+        return out;
+    }
+    std::uint64_t graphCaptureVariantSignature() const override
+    {
+        storage_.validateIfSealed();
+        std::uint64_t h = 1469598103934665603ULL;
+        const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+        mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
+        for (auto v : o_.identity) mix(v);
+        for (auto *t : addresses()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
+        return h ? h : 1;
+    }
+
+protected:
+    /** @brief Extra cold sealing of a derived stage. */
+    virtual void prepare() {}
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
+
+private:
+    std::vector<TensorBase *> addresses() const
+    {
+        std::vector<TensorBase *> out;
+        for (const auto *group : {&o_.inputs, &o_.outputs})
+            for (const auto &t : *group) out.push_back(t.get());
+        out.insert(out.end(), o_.weights.begin(), o_.weights.end());
+        return out;
+    }
+    const std::string name_;
+    const Sealed o_;
+    const std::function<void(void *)> record_;
+    PreparedStorage storage_;
+    void *stream_ = nullptr;
+};
+
+/** @brief The counted append: a recorded stage that also owns Q8 projections and their serial scratch. */
+class ContextStage final : public RecordedStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage
+{
+public:
+    /** @brief Scratch and prepared projections resolved before capture. */
+    struct Native
+    {
+        std::shared_ptr<const WorkspaceBufferLease> quant, scales, partials, latent;
+        std::optional<backend::DSparkCommittedQ8Schedule> joint, kv;
+        DeviceNativeQuantisedMatrixDesc jointMatrix{}, kvMatrix{};
+    };
+    ContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, ContextFootprint footprint,
+        std::shared_ptr<Native> native, std::function<void(void *)> record)
+        : RecordedStage(std::move(owner), "nextn_cuda_committed_context", std::move(operands), std::move(record)),
+          footprint_(footprint), native_(std::move(native)) {}
+
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return footprint_.requirements(); }
+    void bindWorkspace(DeviceWorkspaceManager *workspace) override
+    {
+        require(!native_->joint || workspace_ == workspace, "append cannot replace its captured workspace");
+        require(!workspace || workspace->device() == device(), "append workspace belongs to another device");
+        workspace_ = workspace;
+    }
+    DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+    bool hasWorkspace() const override { return workspace_ != nullptr; }
+    std::size_t cudaLiveArrivalSites() const noexcept override { return footprint_.sites(); }
+    bool allowsZeroOutput() const override { return true; }
+    bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+    bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+
+protected:
+    void prepare() override
+    {
+        if (native_->joint) return;
+        require(workspace_ && workspace_->id() && workspace_->isAllocated(), "append has no materialized workspace");
+        native_->quant = workspace_->retainBuffer(kQuant, 0, footprint_.quantBytes);
+        native_->scales = workspace_->retainBuffer(kScales, 0, footprint_.scaleBytes);
+        native_->latent = workspace_->retainBuffer(kLatent, 0, footprint_.latentBytes);
+        if (footprint_.partialBytes) native_->partials = workspace_->retainBuffer(kPartials, 0, footprint_.partialBytes);
+        const auto resolve = [&](ITensorGemm &engine, DeviceNativeQuantisedMatrixDesc &matrix, int rows, const auto &quote) {
+            require(engine.inspectPreparedNativeQuantisedMatrixDesc(matrix), "append projection lost its prepared matrix");
+            auto schedule = backend::DSparkCommittedQ8Schedule::resolve(matrix, rows, footprint_.processors);
+            require(schedule.geometry() == quote, "prepared projection disagrees with its cold quote");
+            return schedule;
+        };
+        native_->kv.emplace(resolve(owner_->stageGemm(0, S::KV), native_->kvMatrix, footprint_.window, footprint_.kv));
+        native_->joint.emplace(resolve(owner_->globalGemm(G::JointProjection), native_->jointMatrix, footprint_.streams, footprint_.joint));
+    }
+
+private:
+    const ContextFootprint footprint_;
+    const std::shared_ptr<Native> native_;
+    DeviceWorkspaceManager *workspace_ = nullptr;
+};
+
+/** @brief Prepared projection with an explicit row count, independent of the parent's phase hints. */
+class ProjectionStage final : public GEMMStage
+{
+public:
+    ProjectionStage(Params p, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner) : GEMMStage(std::move(p)), owner_(std::move(owner)) {}
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+    {
+        const auto &p = getParams();
+        return GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k);
+    }
+private:
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_; ///< Outlives the prepared handle.
+};
+
+/** @brief Fill the operands shared by a committed and a proposed join. */
+CUDANextNJoin joinOperands(const DeepSeekV4PreparedDrafter &owner, const EmbeddingImage &embedding, CUDANextNRows rows, int capacity,
+    bool counted, const float *leading, const float *residuals, float *output)
+{
+    const auto &m = owner.manifest();
+    CUDANextNJoin join{.rows = rows, .capacity = capacity, .counted = counted, .hidden = m.hidden(), .hc = m.block().hc,
+        .vocab = m.block().vocab, .normEps = m.normEps(),
+        .embeddingSource = embedding.packed ? embedding.packed->device_data : embedding.tensor->gpu_data_ptr(),
+        .sourceType = embedding.tensor->native_type(), .packedLayout = {}, .tables = {}, .leading = leading, .residuals = residuals,
+        .embeddingGain = cells<const float>(*owner.global(G::EmbeddingNorm).tensor),
+        .hiddenGain = cells<const float>(*owner.global(G::HiddenNorm).tensor), .output = output};
+    if (embedding.packed)
+    {
+        join.packedLayout = embedding.packed->layout;
+        join.tables = embedding.packed->iq_tables;
+    }
+    return join;
+}
+
+/** @return Row-list views inside the packed root. */
+CUDANextNRows rowViews(const TensorBase &words, std::int32_t *positions, int window)
+{
+    auto *w = cells<std::int32_t>(words);
+    return {.counts = w + 2 * static_cast<std::size_t>(window), .tokens = w, .positions = positions, .residuals = w + window};
+}
+#endif
+} // namespace
+
+std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int proposals)
+{
+    require(device.is_cuda() && device.is_valid() && m.method() == DrafterMethod::LearnedNextN && proposals > 0 &&
+        proposals <= m.proposalLimit() && proposals < m.window(), "proposal capacity is outside the drafter's contract");
+    using T = BufferTensorType;
+    using R = BufferRole;
+    const auto &g = m.block();
+    const std::size_t window = m.window(), hidden = m.hidden(), steps = proposals, vocab = g.vocab;
+    const auto record = static_cast<std::size_t>(m.kvFormat().entryBytes());
+    require(record % sizeof(std::int32_t) == 0, "packed record is not word-aligned");
+    std::vector<GraphArenaStorageEntry> out;
+    const auto include = [&](const auto &part) { out.insert(out.end(), part.begin(), part.end()); };
+    include(DSparkCUDAQKVWave::declareActivations(m, device));
+    include(DSparkCUDABlockAttention::declareActivations(m, device));
+    include(DSparkCUDADraftPost::declareActivations(m, device));
+    include(std::array{entry(B::DSPARK_POSITIONS, device, 1, 1, T::INT32, R::OUTPUT),
+        entry(B::DSPARK_TRUNK, device, 1, g.hcWidth, T::FP32, R::OUTPUT),
+        entry(B::DSPARK_HEAD_MIX, device, 1, g.hc, T::FP32, R::SCRATCH),
+        entry(B::DSPARK_HEAD_RAW, device, 1, hidden, T::FP32, R::SCRATCH),
+        entry(B::DSPARK_LOGITS, device, 1, vocab, T::FP32, R::SCRATCH),
+        entry(B::DSPARK_TOPK_IDS, device, 1, 2, T::INT32, R::SCRATCH),
+        entry(B::DSPARK_TOPK_VALS, device, 1, proposalScratch(g.vocab), T::FP32, R::SCRATCH),
+        entry(B::DSPARK_CONFIDENCE, device, steps, 1, T::FP32, R::OUTPUT),
+        entry(B::DSPARK_SUPPORT, device, steps, 1, T::INT32, R::OUTPUT),
+        entry(B::DSPARK_PROPOSALS, device, steps, 1, T::INT32, R::OUTPUT),
+        entry(B::DSPARK_PROBABILITY, device, steps, 1, T::FP32, R::OUTPUT),
+        entry(B::NEXTN_ROW_TOKENS, device, 1, RowWords{m.window()}.words(), T::INT32, R::SCRATCH),
+        entry(B::NEXTN_ROW_POSITIONS, device, window, 1, T::INT32, R::SCRATCH),
+        entry(B::NEXTN_JOINT, device, window * g.hc, 2 * hidden, T::FP32, R::SCRATCH),
+        entry(B::NEXTN_CONTEXT_TRUNK, device, window, g.hcWidth, T::FP32, R::SCRATCH),
+        entry(B::NEXTN_CONTEXT_MIX, device, window, g.hc, T::FP32, R::SCRATCH),
+        entry(B::NEXTN_CONTEXT_NORM, device, window, hidden, T::FP32, R::SCRATCH),
+        entry(B::NEXTN_PENDING_RAW, device, window, record / sizeof(std::int32_t), T::INT32, R::SCRATCH)});
+    return out;
+}
+
+WorkspaceRequirements NextNCUDAGraph::quoteContextWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device)
+{
+#ifdef HAVE_CUDA
+    return quoteContext(m, device).requirements();
+#else
+    (void)m; (void)device;
+    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
+#endif
+}
+
+std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, int capacity, Source source)
+{
+#ifdef HAVE_CUDA
+    require(owner && capacity > 0, "append needs its prepared drafter and a positive capacity");
+    const auto &m = owner->manifest();
+    const auto &g = m.block();
+    const auto device = owner->device();
+    const auto footprint = quoteContext(m, device);
+    const auto native = owner->target_->nativeContextPreparation();
+    require(native != nullptr, "target has no CUDA memory owner");
+    const Arena roots(*owner, arena, native->memory());
+    const bool verifier = source == Source::AcceptedVerifier;
+    require(!verifier || capacity <= m.window(), "accepted rows exceed the context window");
+    const auto countId = verifier ? B::DSPARK_VERIFY_ACCEPTED_COUNTS : B::PREFILL_CHUNK_GEOMETRY;
+    const auto tokenId = verifier ? B::MTP_VERIFIER_INPUT_TOKENS : B::PREFILL_CHUNK_TOKEN_IDS;
+    const auto positionId = verifier ? B::MTP_VERIFIER_POSITION_IDS : B::PREFILL_CHUNK_POSITION_IDS;
+    const auto count = roots.i(countId), tokens = roots.i(tokenId), positions = roots.i(positionId);
+    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(B::DSPARK_RING);
+    const auto layout = m.contextLayout();
+    require(tokens->size_bytes() >= capacity * sizeof(std::int32_t) && positions->size_bytes() >= capacity * sizeof(std::int32_t) &&
+        trunk->size_bytes() >= static_cast<std::size_t>(capacity) * g.hcWidth * sizeof(float) &&
+        ring->size_bytes() == layout.ringBytes(), "append source does not cover its admitted rows");
+    const auto words = roots.i(B::NEXTN_ROW_TOKENS), rowPositions = roots.i(B::NEXTN_ROW_POSITIONS);
+    const auto joint = roots.f(B::NEXTN_JOINT), input = roots.f(B::NEXTN_CONTEXT_TRUNK), mix = roots.f(B::NEXTN_CONTEXT_MIX),
+        norm = roots.f(B::NEXTN_CONTEXT_NORM);
+    const auto embedding = targetEmbedding(*owner, target);
+    const auto raw = [&](S role) -> TensorBase & { return *owner->stage(0, role).tensor; };
+    auto &mixer = raw(S::HCAttnFn), &scale = raw(S::HCAttnScale), &base = raw(S::HCAttnBase), &gain = raw(S::AttentionNorm),
+         &kvGain = raw(S::KVNorm);
+
+    Sealed sealed{.inputs = {count, tokens, positions, trunk, ring}, .outputs = {words, rowPositions, joint, input, mix, norm, ring},
+        .weights = {&mixer, &scale, &base, &gain, &kvGain, owner->global(G::EmbeddingNorm).tensor, owner->global(G::HiddenNorm).tensor},
+        .contract = StageBufferContract::build().addInput(countId, "INT32").addInput(tokenId, "INT32").addInput(positionId, "INT32")
+            .addInput(B::HIDDEN_STATE, "FP32").addInOut(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_ROW_TOKENS, "INT32")
+            .addOutput(B::NEXTN_ROW_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32").addOutput(B::NEXTN_CONTEXT_TRUNK, "FP32")
+            .addOutput(B::NEXTN_CONTEXT_MIX, "FP32").addOutput(B::NEXTN_CONTEXT_NORM, "FP32"),
+        .identity = {static_cast<std::uint64_t>(capacity), static_cast<std::uint64_t>(source), footprint.sites(),
+            reinterpret_cast<std::uintptr_t>(embedding.tensor), reinterpret_cast<std::uintptr_t>(embedding.packed.get())}};
+    if (!embedding.packed) sealed.weights.push_back(embedding.tensor);
+
+    auto *const ringBytes = cells<std::uint8_t>(*ring);
+    auto *const carry = reinterpret_cast<float *>(ringBytes + layout.carryOffset());
+    const auto rows = rowViews(*words, cells<std::int32_t>(*rowPositions), m.window());
+    const auto *const liveRows = cells<const std::int32_t>(*count) + (verifier ? 1 : 0);
+    const CUDANextNCommittedSource committed{.count = liveRows, .tokens = cells<const std::int32_t>(*tokens),
+        .positions = cells<const std::int32_t>(*positions), .capacity = capacity, .window = m.window(),
+        .contextLimit = m.contextLimit(), .vocab = g.vocab};
+    const auto join = joinOperands(*owner, embedding, rows, m.window(), true, carry, cells<const float>(*trunk), cells<float>(*joint));
+    const RowExtent extent{m.window(), rows.counts};
+    const GroupedProjectionArgs mixing{.extent = extent, .groups = 1, .rank = g.hc, .groupWidth = g.hcWidth,
+        .format = weightFormat(mixer), .weight = mixer.gpu_data_ptr(), .input = cells<const float>(*input), .output = cells<float>(*mix)};
+    const HCReadArgs read{.extent = extent, .hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
+        .sinkhornIters = g.sinkhornIterations, .trunk = cells<const float>(*input), .mixes = cells<const float>(*mix),
+        .scale = cells<const float>(scale), .base = cells<const float>(base), .gain = cells<const float>(gain),
+        .outputEps = m.normEps(), .output = cells<float>(*norm)};
+    const std::span<const float> kvGains{cells<const float>(kvGain), static_cast<std::size_t>(m.kvFormat().headDim)};
+    const std::span<std::uint8_t> records{ringBytes, layout.stageBytes()};
+    auto scratch = std::make_shared<ContextStage::Native>();
+    auto record = [=, format = m.kvFormat(), rope = m.rope(), eps = m.normEps(), hidden = m.hidden(), window = m.window(),
+                   contextLimit = m.contextLimit(), width = static_cast<std::size_t>(g.hcWidth), hc = g.hc, ordinal = device.ordinal,
+                   jointInput = cells<const float>(*joint), jointOutput = cells<float>(*input), kvInput = cells<const float>(*norm)](void *stream) {
+        const auto &n = *scratch;
+        auto *quant = static_cast<std::int8_t *>(n.quant->data());
+        auto *scales = static_cast<float *>(n.scales->data());
+        const auto project = [&](const backend::DSparkCommittedQ8Rows &live, const DeviceNativeQuantisedMatrixDesc &matrix,
+                                 const float *a, float *out) {
+            const auto rowsPhysical = static_cast<std::size_t>(live.physicalRows());
+            backend::recordDSparkCommittedQ8Activation(live, {a, quant, scales, rowsPhysical * matrix.k, footprint.quantBytes,
+                footprint.scaleBytes / sizeof(float), matrix.k}, ordinal, stream);
+            return backend::DSparkCommittedQ8Contraction{matrix, quant, scales, out,
+                n.partials ? static_cast<float *>(n.partials->data()) : nullptr, footprint.quantBytes,
+                footprint.scaleBytes / sizeof(float), rowsPhysical * matrix.n, footprint.partialBytes / sizeof(float)};
+        };
+        recordCUDANextNCommittedRows(committed, rows, hc, stream);
+        recordCUDANextNJoin(join, stream);
+        const backend::DSparkCommittedQ8Rows streams(rows.counts + 1, footprint.streams, footprint.streams);
+        backend::recordDSparkCommittedQ8Contraction(streams, *n.joint, project(streams, n.jointMatrix, jointInput, jointOutput), ordinal, stream);
+        recordCUDADeepSeekV4NextNContextRead(mixing, read, stream);
+        const backend::DSparkCommittedQ8Rows keys(rows.counts, window, window);
+        const auto tiles = backend::recordDSparkCommittedQ8Tiles(keys, *n.kv,
+            project(keys, n.kvMatrix, kvInput, static_cast<float *>(n.latent->data())), ordinal, stream);
+        recordCUDADeepSeekV4DSparkCommittedSuffixKV({{rows.counts, rows.positions, window, window, contextLimit}, format, rope, eps, kvGains,
+            {tiles.data, static_cast<std::size_t>(window) * n.kvMatrix.n * tiles.planes}, tiles.planes, records}, stream);
+        // The join above consumed the previous carry; only now may it be replaced.
+        recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream);
+        (void)hidden;
+    };
+    return std::make_unique<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));
+#else
+    (void)owner; (void)target; (void)arena; (void)capacity; (void)source;
+    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
+#endif
+}
+
+ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals)
+{
+#ifdef HAVE_CUDA
+    require(owner && cache.deviceSequenceCachedTokenCountPtr(), "proposals need their drafter and the device frontier");
+    const auto &m = owner->manifest();
+    const auto &g = m.block();
+    const auto device = owner->device();
+    const auto native = owner->target_->nativeContextPreparation();
+    require(native != nullptr, "target has no CUDA memory owner");
+    const Arena roots(*owner, arena, native->memory());
+    for (const auto &e : declareActivations(m, device, proposals)) (void)roots.declared(e);
+    const auto embedding = targetEmbedding(*owner, target);
+    const auto &head = borrowedTargetTable(m, target, G::TargetOutput, device);
+    auto *const sampler = getBackendFor(device);
+    require(sampler != nullptr, "device has no backend");
+    const auto ring = roots.i(B::DSPARK_RING), pending = roots.i(B::NEXTN_PENDING_RAW), anchor = roots.i(B::MTP_CONDITION_TOKEN);
+    const auto words = roots.i(B::NEXTN_ROW_TOKENS), position = roots.i(B::DSPARK_POSITIONS), chosen = roots.i(B::DSPARK_PROPOSALS);
+    const auto joint = roots.f(B::NEXTN_JOINT), trunk = roots.f(B::DSPARK_TRUNK), logits = roots.f(B::DSPARK_LOGITS);
+    const auto topIds = roots.i(B::DSPARK_TOPK_IDS), support = roots.i(B::DSPARK_SUPPORT);
+    const auto topValues = roots.f(B::DSPARK_TOPK_VALS), mass = roots.f(B::DSPARK_PROBABILITY), confidence = roots.f(B::DSPARK_CONFIDENCE);
+    const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
+    const auto gain = [&](TensorBase *t) { return ImmutableWeightBinding(*t); };
+    const auto global = [&](G role) { return owner->global(role).tensor; };
+    const auto rows = rowViews(*words, cells<std::int32_t>(*position), m.window());
+    const auto *const carry = reinterpret_cast<const float *>(cells<std::uint8_t>(*ring) + m.contextLayout().carryOffset());
+    const std::vector<TensorBase *> joinGains{global(G::EmbeddingNorm), global(G::HiddenNorm)};
+    const std::vector<std::uint64_t> source{reinterpret_cast<std::uintptr_t>(embedding.tensor),
+        reinterpret_cast<std::uintptr_t>(embedding.packed.get()), reinterpret_cast<std::uintptr_t>(&cache)};
+
+    ComputeGraph graph;
+    std::string previous;
+    const auto append = [&](const std::string &name, std::unique_ptr<IComputeStage> stage) {
+        graph.addNode(name, std::move(stage), device);
+        if (!previous.empty()) graph.addDependency(name, previous);
+        previous = name;
+    };
+    const auto primitive = [&](const std::string &name, Ops::Operation op) {
+        append(name, std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {1, std::nullopt}, .operation = std::move(op)}));
+    };
+    const auto project = [&](const std::string &name, const WeightBinding &w, PreparedWeightStore &store, B from, B to, int m_) {
+        require(w.prepared && w.prepared->device == device && w.prepared->binding_id == w.binding_id && store.gemmKernel(*w.prepared),
+            "projection has no prepared matrix");
+        append(name, std::make_unique<ProjectionStage>(GEMMStage::Params{.device_id = device, .A = f(from).tensor, .B = w.tensor,
+            .C = f(to).tensor, .m = m_, .n = static_cast<int>(w.tensor->shape()[0]), .k = static_cast<int>(w.tensor->shape()[1]),
+            .a_buffer_id = from, .c_buffer_id = to, .prepared_ref = w.prepared, .prepared_store = &store}, owner));
+    };
+    append("nextn.ring", std::make_unique<RecordedStage>(owner, "nextn_cuda_private_ring",
+        Sealed{.inputs = {ring}, .outputs = {pending}, .weights = {},
+            .contract = StageBufferContract::build().addInput(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_PENDING_RAW, "INT32"), .identity = {}},
+        [from = ring->gpu_data_ptr(), to = pending->gpu_data_ptr(), bytes = pending->size_bytes()](void *stream) {
+            recordCUDANextNRingCopy(from, to, bytes, stream);
+        }));
+    const auto format = m.kvFormat();
+    const auto positions = [&] { return IntInput(IntBinding(*position, B::DSPARK_POSITIONS)); };
+    const auto pendingRing = [&] { return IntBinding(*pending, B::NEXTN_PENDING_RAW); };
+    for (int step = 0; step < proposals; ++step)
+    {
+        const auto prefix = "nextn.step" + std::to_string(step);
+        Sealed input{.inputs = {anchor, ring}, .outputs = {words, position, joint}, .weights = joinGains,
+            .contract = StageBufferContract::build().addInput(B::MTP_CONDITION_TOKEN, "INT32").addInput(B::DSPARK_RING, "INT32")
+                .addOutput(B::NEXTN_ROW_TOKENS, "INT32").addOutput(B::DSPARK_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32"),
+            .identity = source};
+        input.identity.push_back(static_cast<std::uint64_t>(step));
+        if (!embedding.packed) input.weights.push_back(embedding.tensor);
+        if (step)
+        {
+            input.inputs.insert(input.inputs.end(), {chosen, trunk});
+            input.contract.addInput(B::DSPARK_PROPOSALS, "INT32").addInput(B::DSPARK_TRUNK, "FP32");
+        }
+        const CUDANextNStepSource row{.frontier = cache.deviceSequenceCachedTokenCountPtr(), .anchor = cells<const std::int32_t>(*anchor),
+            .proposals = cells<const std::int32_t>(*chosen), .step = step, .contextLimit = m.contextLimit(), .vocab = g.vocab};
+        const auto join = joinOperands(*owner, embedding, rows, 1, false, carry, cells<const float>(*trunk), cells<float>(*joint));
+        append(prefix + ".input", std::make_unique<RecordedStage>(owner, "nextn_cuda_step_input", std::move(input),
+            [row, rows, join](void *stream) {
+                recordCUDANextNStepRow(row, rows, join.hc, stream);
+                recordCUDANextNJoin(join, stream);
+            }));
+        project(prefix + ".joint_projection", owner->global(G::JointProjection), owner->store(), B::NEXTN_JOINT, B::DSPARK_TRUNK, g.hc);
+        append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, 0));
+        primitive(prefix + ".attention", Ops::SparseAttention{.heads = g.heads, .format = format, .window = m.window(), .ratio = 0,
+            .topK = 0, .poolRows = 0, .access = CompressedAccess::None, .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)),
+            .rope = m.rope(), .positions = positions(), .query = f(B::DSPARK_QUERY), .chunkKV = f(B::DSPARK_KV), .rawRing = pendingRing(),
+            .pool = std::nullopt, .selected = std::nullopt, .sinks = gain(owner->stage(0, S::AttentionSinks).tensor),
+            .output = f(B::DSPARK_ATTN), .splitDecodePartial = std::nullopt, .tokens = std::nullopt});
+        // After its own attention the row becomes context of the next step only.
+        if (step + 1 < proposals)
+            primitive(prefix + ".key", Ops::RawStore{.format = format, .window = m.window(), .positions = positions(),
+                .kv = f(B::DSPARK_KV), .ring = pendingRing()});
+        append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, 0));
+        primitive(prefix + ".head_mix", Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*global(G::HCHeadFn)),
+            f(B::DSPARK_TRUNK), f(B::DSPARK_HEAD_MIX)});
+        primitive(prefix + ".head_norm", Ops::HCRead{.hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(),
+            .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = f(B::DSPARK_TRUNK),
+            .mixes = f(B::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
+            .gain = gain(global(G::OutputNorm)), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED),
+            .post = std::nullopt, .comb = std::nullopt});
+        project(prefix + ".target_lm", head, owner->targetStore(), B::DSPARK_NORMALIZED, B::DSPARK_LOGITS, 1);
+        auto *const ids = cells<std::int32_t>(*topIds);
+        auto *const values = cells<float>(*topValues);
+        const CUDANextNProposal proposal{.step = step, .vocab = g.vocab, .supportStride = 1, .logits = cells<const float>(*logits),
+            .winner = ids, .winnerLogit = values, .partials = values + 2, .support = cells<std::int32_t>(*support),
+            .proposals = cells<std::int32_t>(*chosen), .probability = cells<float>(*mass), .confidence = cells<float>(*confidence)};
+        append(prefix + ".publish", std::make_unique<RecordedStage>(owner, "nextn_cuda_proposal",
+            Sealed{.inputs = {logits}, .outputs = {topIds, topValues, support, chosen, mass, confidence}, .weights = {},
+                .contract = StageBufferContract::build().addInput(B::DSPARK_LOGITS, "FP32").addOutput(B::DSPARK_TOPK_IDS, "INT32")
+                    .addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32").addInOut(B::DSPARK_PROPOSALS, "INT32")
+                    .addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
+                .identity = {static_cast<std::uint64_t>(step)}},
+            [proposal, ids, values, sampler, ordinal = device.ordinal](void *stream) {
+                if (!sampler->enqueueArgmaxF32BatchedRowsDevice(proposal.logits, 1, proposal.vocab, ordinal, stream, values, ids,
+                        values + 1, ids + 1, 1))
+                    throw std::runtime_error("DeepSeek-V4 NextN proposal argmax was not recorded");
+                recordCUDANextNProposal(proposal, stream);
+            }));
+    }
+    graph.setTerminalNode(previous);
+    return graph;
+#else
+    (void)owner; (void)target; (void)arena; (void)cache; (void)proposals;
+    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
+#endif
+}
+} // namespace llaminar2::deepseek4

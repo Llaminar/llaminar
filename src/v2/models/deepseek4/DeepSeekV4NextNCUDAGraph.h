@@ -1,0 +1,69 @@
+/**
+ * @file DeepSeekV4NextNCUDAGraph.h
+ * @brief CUDA context append and proposal graph of the learned DeepSeek-V4 NextN layer.
+ *
+ * The append reads the target's final residual where the last layer left it, so
+ * the target megakernels carry no extra capture. Proposals run on a private copy
+ * of the committed ring: each step is one ordinary decode row of the target's
+ * own windowed attention, and a rejected proposal has nothing to undo.
+ */
+#pragma once
+
+#include "execution/local_execution/graph/ComputeGraph.h"
+#include "interfaces/IWorkspaceConsumer.h"
+#include "memory/GraphArenaStorageLayout.h"
+
+#include <memory>
+#include <vector>
+
+namespace llaminar2
+{
+class BufferArena;
+class FrozenModelWeightSet;
+class IKVCache;
+}
+
+namespace llaminar2::deepseek4
+{
+class DeepSeekV4DrafterManifest;
+class DeepSeekV4PreparedDrafter;
+
+/** @brief Cold declarations and stage builders of the CUDA NextN program. */
+class NextNCUDAGraph final
+{
+public:
+    /** @brief Which device rows completed the newest NextN keys. */
+    enum class Source { CountedPrefill, AcceptedVerifier };
+
+    /**
+     * @brief Declare every NextN root beyond the draft block's own activations.
+     * @param manifest Authenticated NextN drafter.
+     * @param device Exact CUDA participant.
+     * @param proposals Largest retained number of proposals; one captured graph runs all of them.
+     */
+    [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareActivations(const DeepSeekV4DrafterManifest &manifest,
+        DeviceId device, int proposals);
+
+    /** @brief Quote the serial scratch of the counted append for one prefill bucket or verifier width. */
+    [[nodiscard]] static WorkspaceRequirements quoteContextWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+
+    /**
+     * @brief Build the append that joins newly committed tokens with the residuals before them.
+     * @param owner Prepared drafter. Its joint and KV projections must be Q8_0 (`--dense q8_0`).
+     * @param target Frozen target weights owning the token embedding.
+     * @param arena Materialized paired arena.
+     * @param capacity Admitted target rows of the source chunk or transaction.
+     * @param source Prefill chunk or accepted verifier rows.
+     * @return Stage that writes ring records and the carry; the caller moves the frontier afterwards.
+     */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, int capacity, Source source);
+
+    /**
+     * @brief Build the captured graph of `proposals` consecutive steps.
+     * @param cache Target cache whose device frontier positions the first step.
+     */
+    [[nodiscard]] static ComputeGraph buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals);
+};
+} // namespace llaminar2::deepseek4

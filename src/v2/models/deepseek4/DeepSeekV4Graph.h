@@ -37,6 +37,7 @@
 
 namespace llaminar2
 {
+class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
 namespace deepseek4 { class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
@@ -107,7 +108,8 @@ public:
     [[nodiscard]] static GraphArenaStorageEntry declareCUDAPrefillHCTape(
         const deepseek4::DeepSeekV4DrafterManifest &manifest, DeviceId device);
     void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
-    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar);
+    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> sidecar,
+        const FrozenModelWeightSet *target = nullptr);
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -227,7 +229,10 @@ private:
     std::unordered_map<int, LayerFrontiers> layer_frontiers_; ///< Construction-only typed producer handles per layer.
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cpu_prefill_sidecar_;
-    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_;
+    /** @brief Whether the forwards must publish HC means; NextN reads the final residual in place instead. */
+    [[nodiscard]] bool capturesCUDATape() const noexcept;
+    std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
+    const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
     CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
 };

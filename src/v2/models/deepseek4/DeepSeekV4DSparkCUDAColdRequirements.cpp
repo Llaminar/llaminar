@@ -13,6 +13,7 @@
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4NextNCUDAGraph.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "kernels/common/SamplingMath.h"
@@ -48,11 +49,13 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
                     [&](const GraphArenaStorageEntry &other) { return other.id == entry.id; }))
                 activations.push_back(entry);
     };
-    // The original target HC tape and the packed draft ring are dedicated roots.
-    append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
+    const bool nextn = manifest.method() == DrafterMethod::LearnedNextN;
+    // The packed drafter ring is a dedicated root. DSpark also tapes HC means; NextN reads the target's final residual.
+    if (!nextn) append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
     append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
-    // The fixed draft graph owns its ingress, wave, attention, post and Markov roots.
-    append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+    // The proposal graph owns its ingress, wave, attention, post and head roots.
+    if (nextn) append(NextNCUDAGraph::declareActivations(manifest, participant.device, std::max(1, targetRows - 1)));
+    else append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
     // Exact target verification shares the original target geometry and retained width.
     const DeepSeekV4VerifierWorkspace verifier(
         deepSeekV4ArchiveGeometry(model, contextLimit),
@@ -105,8 +108,16 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer));
     }
     participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize(), manifest.block().vocab));
-    participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest));
-    participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
+    if (nextn)
+    {
+        participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.block().hc, manifest.hidden()));
+        participants.push_back(NextNCUDAGraph::quoteContextWorkspace(manifest, participant.device));
+    }
+    else
+    {
+        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest));
+        participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
+    }
     participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize()}));
     const auto workspace = DeviceWorkspaceManager::planSerialFamily(participants);
     if (!workspace.valid())

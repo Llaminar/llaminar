@@ -11098,6 +11098,16 @@ if(HAVE_CUDA)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierPackRawReplay
         V2_Integration_CUDA_DeepSeekV4SpeculativeBankPublicationReplay)
 
+    add_executable(v2_test_cuda_deepseek4_nextn_input
+        integration/kernels/deepseek4/Test__CUDADeepSeekV4NextNInput.cpp)
+    target_link_libraries(v2_test_cuda_deepseek4_nextn_input PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4NextNInputReplay
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_nextn_input>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;GraphCapture;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4NextNInputReplay)
+
     add_executable(v2_test_cuda_deepseek4_dspark_counted_context
         integration/kernels/deepseek4/Test__CUDADeepSeekV4DSparkCountedContext.cpp)
     target_link_libraries(v2_test_cuda_deepseek4_dspark_counted_context PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
@@ -11363,39 +11373,40 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
     endif()
 endif()
 
-set(LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY "/opt/llaminar-models/DeepSeek-V4-DSpark-Tiny" CACHE PATH
-    "Directory with the authenticated tiny native target.gguf and its agreeing DSpark draft.gguf (make_tiny_checkpoint.py --dspark-markov-chain) for native CUDA generation")
-# Real-model lane, like the MTP sidecar admission tests: these load the tiny
-# GGUF pair, so they require V2_Models and their REQUIRED_FILES and are never
-# preflight. A missing pair makes CTest refuse the test (Not Run, exit 8); a
-# wrong pair fails its own SHA-256 check. Model-free CUDA DSpark component
-# replays (GreedyMarkov, HC tape, draft stages, context, compact verifier,
-# bank publication) stay in ProductionTestPreflight. Provenance and the
-# recipe: docs/v2/projects/2026-12/DEEPSEEK_V4.md (DSpark tiny pair).
+# Real-model lane, like the MTP sidecar admission tests: these load generated GGUF
+# files, so they require V2_Models and their REQUIRED_FILES and are never preflight.
+# A missing file makes CTest refuse the test (Not Run, exit 8); a wrong one fails its
+# own SHA-256 check. Model-free CUDA component replays stay in ProductionTestPreflight.
 if(HAVE_CUDA)
-    add_executable(v2_test_cuda_deepseek4_dspark_generation
-        integration/models/deepseek4/Test__CUDADeepSeekV4DSparkGeneration.cpp
+    add_executable(v2_test_cuda_deepseek4_speculation
+        integration/models/deepseek4/Test__CUDADeepSeekV4Speculation.cpp
         e2e/parity/gtest_mpi_main.cpp)
-    target_link_libraries(v2_test_cuda_deepseek4_dspark_generation PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
-    set(_dspark_cuda_env "LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY=${LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    set(_dspark_cuda_pair "${LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY}/target.gguf" "${LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY}/draft.gguf")
-    # One process owns one physical authority: serial and paired runners are separate
-    # tests, both checked against the pinned serial chain.
-    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference
-        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_generation>
-            --gtest_filter=CUDADeepSeekV4DSparkGenerationReplay.SerialGreedyReference
-        LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;DSpark;CUDA;MTP"
-        ENVIRONMENT "${_dspark_cuda_env}"
-        REQUIRED_FILES ${_dspark_cuda_pair}
+    target_link_libraries(v2_test_cuda_deepseek4_speculation PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
+    set(_drafter_cuda_dir "${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}")
+    if(NOT _drafter_cuda_dir)
+        set(_drafter_cuda_dir "/opt/llaminar-models/DeepSeek-V4-Speculative-Tiny")
+    endif()
+    set(_drafter_cuda_env "LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=${_drafter_cuda_dir};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    # One process owns one physical authority: every runner is its own test, checked
+    # against the pinned serial chain.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_SerialGreedyReference
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
+            --gtest_filter=CUDADeepSeekV4SpeculationReplay.SerialGreedyReference
+        LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP"
+        ENVIRONMENT "${_drafter_cuda_env}"
+        REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf"
         MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay
-        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_generation>
-            --gtest_filter=CUDADeepSeekV4DSparkGenerationReplay.GreedyWindowsMatchSerialDecodeAcrossReset
-        LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;DSpark;CUDA;MTP;ByteExact"
-        ENVIRONMENT "${_dspark_cuda_env}"
-        REQUIRED_FILES ${_dspark_cuda_pair}
-        MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-    # Every above registration intentionally requires V2_Models. None is preflight.
+    foreach(method IN ITEMS dspark nextn)
+        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_${case}
+                COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
+                    --gtest_filter=Method/CUDADeepSeekV4Speculation.${case}/${method}
+                LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP;ByteExact"
+                ENVIRONMENT "${_drafter_cuda_env}"
+                REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf" "${_drafter_cuda_dir}/${method}-q8.gguf"
+                MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
+        endforeach()
+    endforeach()
 endif()
 
 set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH

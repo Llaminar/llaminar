@@ -19,7 +19,7 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | Placement | DSpark | NextN |
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
-| One CUDA participant | Implemented, not admitted: no run on a GPU since the changes described here | Not implemented |
+| One CUDA participant | Implemented, not admitted: no GPU run since the changes described here | Implemented, not admitted: compiled, never run on a GPU |
 | CUDA tensor parallelism, ExpertOverlay (including 2 CUDA + 2 CPU) | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
@@ -43,7 +43,8 @@ revision and a digest of sampled embedding and head rows. The exporter and the l
 target, so a drafter from another checkpoint with equal shapes is rejected.
 
 Weights keep their exact values by default (FP4 experts as MXFP4, FP8 matrices as BF16). `--dense q8_0` quantizes
-the FP8 matrices; the CUDA DSpark context projections require it.
+the FP8 matrices. The CUDA programs require that form, because their device-counted context append exists for Q8_0
+only.
 
 ## Transaction
 
@@ -88,7 +89,13 @@ for m in dspark nextn; do
 done
 ```
 
-Configure with `-DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR`. The tests check every file by SHA-256.
+The CUDA tests read `dspark-q8.gguf` and `nextn-q8.gguf`: the same commands with `--dense q8_0` and the chain that
+CUDA serial decode produces for its own prompt, `113805,55517,119894,84708,125925,3764,121113,5061,112733,128900,123286,37046`.
+CPU arithmetic leaves that chain at its eleventh token, a near tie, so the two backends need separate fixtures.
+
+Configure with `-DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR`. The tests check every file by SHA-256. Recipe versions:
+Torch 2.15.0+cpu, llama.cpp `15fcfc7357f8de73671d39e7d8c594e1beb3052d` for `target.gguf` (`convert_hf_to_gguf.py --no-nextn`),
+and `REF` with the DeepSeek-V4-Flash `config.json`, tokenizer files and `generation_config.json`.
 `python/reference/deepseek4_nextn.py` is the independent PyTorch reference of the NextN method.
 
 ## Evidence
