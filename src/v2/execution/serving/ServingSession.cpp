@@ -413,6 +413,24 @@ namespace llaminar2
                     static_cast<std::size_t>(std::max(0, queue_.front().max_new_tokens))));
             if (executor_.pooledConfigured())
             {
+                // A second cold copy cannot attach a producer that has not
+                // finished prefill. Keep it in FIFO (including its grants)
+                // until the producer publishes or retires; do not spend a
+                // second seat computing the same missing chunks. A cancelled
+                // producer releases its record at the end of this step.
+                const auto &head = queue_.front();
+                bool waiting_for_prefix = false;
+                for (const auto &peer : rows_)
+                {
+                    if (!peer.pooled_lookup_enabled ||
+                        peer.request.prompt_cache_key != head.prompt_cache_key ||
+                        peer.request.prompt != head.prompt)
+                        continue;
+                    waiting_for_prefix = peer.prompt_consumed < peer.request.prompt.size();
+                    if (!waiting_for_prefix) break; // One complete producer is enough.
+                }
+                if (waiting_for_prefix) break;
+
                 // Pool completion plan: the head starts only when every
                 // running request plus it can still finish in some order.
                 // FIFO: a head that must wait blocks every later request.
@@ -517,9 +535,6 @@ namespace llaminar2
                 event.error = "Serving prefix restore failed";
                 event.prompt_tokens = static_cast<int>(row.request.prompt.size());
                 events.push_back(std::move(event));
-                if (!executor_.pooledDemote(slot))
-                    return sealAll("Serving slot " + std::to_string(slot) +
-                                   " pooled demotion refused after a failed prefix restore", events);
                 if (!executor_.resetServingRow(slot))
                     return sealAll("Serving slot " + std::to_string(slot) +
                                    " could not be reset after a failed prefix restore", events);
@@ -752,10 +767,12 @@ namespace llaminar2
             event.finish = finish[r];
             if (finish[r] == ServingFinishReason::Error)
                 event.error = finish_error[r];
-            // POOLED retirement (R52): the finished request's tail demotes to
-            // the disk tier BEFORE the ring reset (demotion is lifecycle
-            // ordered at the call boundary; a refusal seals precisely).
-            if (!executor_.pooledDemote(row.slot) && reset_failure.empty())
+            // Only a successful request owns a complete prompt checkpoint.
+            // Reset drops cancelled and failed holders without publication.
+            // Trying to retain an incomplete prefill would seal unrelated rows.
+            const bool completed = finish[r] == ServingFinishReason::Length ||
+                                   finish[r] == ServingFinishReason::Stop;
+            if (completed && !executor_.pooledDemote(row.slot) && reset_failure.empty())
                 reset_failure = "Serving slot " + std::to_string(row.slot) +
                                 " pooled demotion refused";
             if (!executor_.resetServingRow(row.slot) && reset_failure.empty())

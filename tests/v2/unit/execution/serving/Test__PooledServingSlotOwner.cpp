@@ -1608,6 +1608,36 @@ TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
     EXPECT_EQ(rows.pooled_admit_calls, 1);
 }
 
+/** @test With no pre-terminal prefix a second holder still needs its
+ * own terminal row. Cancelling one holder cannot remove the live record. */
+TEST(PooledServingSlotOwner, SingleTokenLivePromptSharesRecordButNotTerminalRow)
+{
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 2, 2);
+    std::string error;
+    int restored = -1;
+    const std::vector<int32_t> prompt{1};
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", "", prompt, restored, error)) << error;
+    auto &first = *owner.bindingFor(0);
+    ASSERT_TRUE(first.prepare(1));
+    std::array<float, 8> kv{};
+    first.writeLayer({0}, kv, kv);
+    ASSERT_TRUE(first.consumeLayer({0}, [](const auto &view) { return view.rows() == 1; }));
+    first.commit();
+    ASSERT_TRUE(owner.admitSlot(1, 2, "", "", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 0);
+    EXPECT_EQ(owner.bindingFor(1)->position(), 0);
+    owner.releaseSlot(1);
+    EXPECT_EQ(owner.flow().count(), 1u);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    PooledServingObservation obs;
+    ASSERT_TRUE(owner.admitSlot(1, 3, "", "", prompt, restored, error, &obs)) << error;
+    EXPECT_TRUE(obs.hit);
+    EXPECT_EQ(obs.source_tier, "ram");
+    EXPECT_EQ(restored, 0);
+    owner.releaseSlot(1);
+}
+
 /** @test A one-token full hit authenticates the disk source without reserving a root. */
 TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
 {

@@ -222,6 +222,49 @@ namespace llaminar2::test
             }
         };
 
+        /** @test Cold duplicates share the producer's completed multi-chunk
+         * prompt while it is still decoding. Decisions stay request-local. */
+        TEST_F(PooledCPUBatching, ColdDuplicatesJoinAfterPrefillAndOverlapDecode)
+        {
+            auto first = makeRequest(1, 143, 8, 0.0f, 42);
+            first.record_logit_digests = true;
+            auto second = first;
+            second.id = 2;
+            const auto batch = run({{0, {first, second}}});
+            ASSERT_EQ(batch.size(), 2u);
+            const auto &a = batch.at(1);
+            const auto &b = batch.at(2);
+            ASSERT_EQ(a.finish, ServingFinishReason::Length);
+            ASSERT_EQ(b.finish, a.finish);
+            EXPECT_EQ(a.cached_prompt_tokens, 0);
+            EXPECT_EQ(b.cached_prompt_tokens, 142);
+            EXPECT_EQ(b.pooled_source_tier, "ram");
+            EXPECT_LT(b.first_token_step, a.finished_at_step);
+            ASSERT_EQ(a.logit_digests.size(), 8u);
+            EXPECT_EQ(b.logit_digests, a.logit_digests);
+            EXPECT_EQ(b.tokens, a.tokens);
+        }
+
+        /** @test Cancelling the producer mid-chunk releases its incomplete
+         * record; a queued duplicate starts fresh without sealing the session. */
+        TEST_F(PooledCPUBatching, CancelledProducerReleasesColdDuplicate)
+        {
+            auto first = makeRequest(1, 143, 4, 0.0f, 42);
+            first.record_logit_digests = true;
+            auto second = first;
+            second.id = 2;
+            const auto expected = solo(second);
+            const auto batch = run({{0, {first, second}}}, {{1, first.id}});
+            ASSERT_EQ(batch.size(), 2u);
+            EXPECT_EQ(batch.at(1).finish, ServingFinishReason::Cancelled);
+            const auto &b = batch.at(2);
+            ASSERT_EQ(b.finish, ServingFinishReason::Length);
+            EXPECT_EQ(b.cached_prompt_tokens, 0);
+            ASSERT_EQ(expected.logit_digests.size(), 4u);
+            EXPECT_EQ(b.logit_digests, expected.logit_digests);
+            EXPECT_EQ(b.tokens, expected.tokens);
+        }
+
         TEST_F(PooledCPUBatching, PooledServingMissThenSamePrefixHitFromRetainedBacking)
         {
             // Request A: prefill 64 rows, 6 decode steps, then retire. Its

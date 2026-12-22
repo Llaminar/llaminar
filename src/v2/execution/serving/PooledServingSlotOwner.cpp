@@ -449,7 +449,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         flow_->recordUse(rec->owner_key, start, *resolution.intent);
         hit = true;
     }
-    else if (rec && rec->live)
+    // One-token prompts have no pre-terminal history to share. Each
+    // holder can compute its own terminal row without aliasing a peer.
+    else if (need > 0 && rec && rec->live)
     {
         error = "pooled prefix is in active use by another slot (concurrent identical prompt)";
         return false;
