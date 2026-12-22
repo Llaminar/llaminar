@@ -33,6 +33,23 @@ error. `--no-mtp` turns speculation off and loads no drafter weight.
 itself and charges its memory; the ranking still compares the target's own speed. With `--mtp`, placements that cannot
 run the drafter are left out of the search. The saved plan keeps the request, so `serve --config` resolves it again.
 
+CUDA loads the drafter from the mapped model file, so `--no-mmap` rules it out there.
+
+### What fits on two H100 NVL cards
+
+Largest prefill chunk in rows that the planner admits, with 95,320 MiB free per card, fixed depth 3 and no prefix cache.
+Each card holds the whole drafter: 10.1 GiB for DSpark, 3.4 GiB for NextN. No GPU run has confirmed these figures.
+
+| Context | Vision-Exp | with DSpark | V4-Flash | with NextN |
+|---|---|---|---|---|
+| 32,768 | 16,384 | 4,096 | 16,384 | 8,192 |
+| 262,144 | 16,384 | 3,072 | 16,384 | 8,192 |
+| 1,048,576 | 8,192 | does not fit | 8,192 | 8,192 |
+
+The chunk is set with `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows`; without them it is 512, and
+DSpark then fits up to a context of 524,288. Smaller chunks make a long prompt slower, which belongs to the price of DSpark
+on two cards.
+
 ## Export
 
 ```bash
