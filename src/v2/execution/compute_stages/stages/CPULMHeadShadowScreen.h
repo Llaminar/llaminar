@@ -1,0 +1,282 @@
+/**
+ * @file CPULMHeadShadowScreen.h
+ * @brief CPU AVX-512/AVX2/NEON/Scalar Q4_0 shadow-screened LMHead & compact verifier argmax.
+ *
+ * Implements Track 70 / Track 77 CPU symmetry inside an already-active OpenMP retained team
+ * (zero hot-path allocations, zero extra OpenMP forks, complete 18-codebook NativeQuantised
+ * coverage, and clean `#if defined(...)` ISA guards for AVX-512 VNNI, AVX2, ARM64 NEON,
+ * and portable Scalar):
+ *   1. `ShortlistQ4Shadow`: scans only `[0, prefix_cols)` + sorted `extra_local_cols`
+ *      (specials + request prompt-active tokens) using a row-major 64B-aligned `Q4_0` slab,
+ *      maintains per-thread Top-K candidates, refines Top-K in exact native arithmetic,
+ *      and exchanges compact `K * 8 B` `(global_id, logit)` pairs via in-team `ShmemSpin`
+ *      `allgatherFloats` (replacing full `496 KB` `mtp0_lm_head_allgather`).
+ *   2. `UnrefinedQ4Shadow`: full-shard `Q4_0` scan + Top-K exact native refinement + compact gather.
+ *   3. `ExactCertified`: exact 0-ULP Track 70 `ScreenAndSeed + CompactAndRefine` using outward-rounded
+ *      FP16 Cauchy-Schwarz + IEEE-754 rounding radii (`ub = z_hat + r * ||a||_2 >= z_exact`),
+ *      guaranteed 0-ULP bit-identical winning `(logit, global_id)` to full native LMHead.
+ *   4. `executeVerifierCompactArgmaxInTeam`: eliminates multi-row main greedy verifier
+ *      `lm_head_allgather` (`M * 496 KB -> M * 8 B`) with exact first-token-tie-preserving
+ *      in-team SIMD shard-local argmax + in-team `ShmemSpin` gather.
+ */
+
+#pragma once
+
+#include "collective/ITPContext.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
+#include "tensors/AlignedVector.h"
+#include "tensors/BlockStructures.h"
+#include "utils/CPUFeatures.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace llaminar2::cpu::lm_head_shadow
+{
+    /** @brief Default CPU MTP0 frequent-token shortlist size (fits L3 cache on 2xCPU). */
+    inline constexpr int kDefaultCPUMTPDraftShortlistSize = 24576;
+
+    /** @brief Workspace buffer name carrying compact CPU shadow sparse-written token IDs. */
+    inline constexpr const char *kLMHeadCPUShadowCompactResultBufferName =
+        "cpu_lm_head_shadow_compact_result";
+
+    /**
+     * @brief Compact sparse-written ID list published by `CPULMHeadShadowEngine::executeInTeam()`.
+     *
+     * Because all unwritten vocabulary columns in `MTP_LOGITS_GATHERED` are `-inf`, greedy
+     * sampling (`sampleGreedyFromMTPLogitsOnDevice`) only needs to inspect `mtp_logits[ids[0..count-1]]`
+     * (~16 floats instead of 248,320 floats), preserving exact first-token tie-breaking, exact
+     * top1/top2 confidence margin, AND full compatibility with in-place logit penalties!
+     */
+    struct CPULMHeadShadowCompactResult
+    {
+        static constexpr std::uint64_t kValidMagic = 0x53484457434D5034ULL;
+        static constexpr int kMaxEntries = 256;
+
+        std::uint64_t magic = 0;
+        std::int32_t local_count = 0;
+        std::int32_t local_vocab_limit = 0;
+        std::int32_t gathered_count = 0;
+        std::int32_t gathered_vocab_limit = 0;
+        std::int32_t global_top1_id = -1;
+        float global_top1_val = -3.402823466e+38f;
+        float global_top2_val = -3.402823466e+38f;
+        std::array<std::int32_t, kMaxEntries> local_ids{};
+        std::array<float, kMaxEntries> local_vals{};
+        std::array<std::int32_t, kMaxEntries> gathered_ids{};
+    };
+
+    /** @brief Execution mode for CPU M=1 shadow-screened LM head. */
+    enum class CPULMHeadShadowMode : std::uint8_t
+    {
+        Disabled = 0,
+        ShortlistQ4Shadow = 1, ///< Track 77 Lever B: prefix + special + prompt-active shortlist + Top-K native refine.
+        UnrefinedQ4Shadow = 2, ///< Track 77 Lever A: full-shard Q4_0 screen + Top-K native refine.
+        ExactCertified = 3,    ///< Track 70 exact 0-ULP certified Q4_0 upper-bound screen + survivor native refine.
+    };
+
+    /**
+     * @brief Immutable 16-row transposed contiguous Q4_0 shadow slab + outward-rounded Track 70 radii.
+     *
+     * Built once per prepared `CPUNativeQuantisedPackedWeights` across all 18 NativeQuantised
+     * codebooks and shared across graphs referencing the same prepared LM-head weight.
+     *
+     * Single-stream tile layout (tile `t = col / 16`, lane `r = col % 16`, block `kb in [0, bpr)`):
+     *   Each `(tile, kb)` record occupies `kTile16BlockBytes = 288` contiguous bytes:
+     *   - Bytes `[0..255]`: 4 k-quads (`j4 in 0..3`), each 64 bytes holding 4 packed nibble bytes
+     *     per lane (`lane r` at offset `j4 * 64 + r * 4 + b`, `b in 0..3`):
+     *       low nibble  (`& 0xF`): weight `j4*4 + b`      (`u = q + 8 in [0..15]`)
+     *       high nibble (`>> 4`):  weight `16 + j4*4 + b` (`u = q + 8 in [0..15]`)
+     *   - Bytes `[256..287]`: 16 IEEE-754 FP16 block scales `ds[0..15]` for lanes `r = 0..15`.
+     *   - `radii[col]`: outward-rounded IEEE-754 FP16 Cauchy-Schwarz + rounding error radius.
+     */
+    struct CPULMHeadShadowSlab
+    {
+        static constexpr std::size_t kTile16BlockBytes = 288u; ///< 256B nibbles + 32B FP16 scales per (tile16, kb).
+
+        int N = 0;
+        int K = 0;
+        int blocks_per_row = 0;
+        int tiles16 = 0;                 ///< `(N + 15) / 16`.
+        std::size_t tile_stride_bytes = 0; ///< `blocks_per_row * kTile16BlockBytes`.
+
+        AlignedVector<std::uint8_t> q4_tiles;
+        AlignedVector<std::uint16_t> radii;
+
+        [[nodiscard]] bool valid() const noexcept
+        {
+            return N > 0 && K > 0 && blocks_per_row > 0 &&
+                   tiles16 == (N + 15) / 16 &&
+                   tile_stride_bytes == static_cast<std::size_t>(blocks_per_row) * kTile16BlockBytes &&
+                   q4_tiles.size() >= static_cast<std::size_t>(tiles16) * tile_stride_bytes &&
+                   radii.size() >= static_cast<std::size_t>(N);
+        }
+    };
+
+    /** @brief Acquire or build (once cold, cached by prepared weight identity) the CPU Q4_0 shadow slab. */
+    [[nodiscard]] std::shared_ptr<const CPULMHeadShadowSlab> getOrBuildCPULMHeadShadowSlab(
+        const native_quantised::CPUNativeQuantisedPackedWeights &packed);
+
+    /** @brief Per-invocation immutable inputs for `CPULMHeadShadowEngine::executeInTeam()`. */
+    struct CPULMHeadShadowRequest
+    {
+        CPULMHeadShadowMode mode = CPULMHeadShadowMode::Disabled;
+        const float *hidden = nullptr;            ///< `[K]` FP32 input hidden vector.
+        float *local_logits = nullptr;            ///< `[N]` FP32 local shard logits (`MTP_LOGITS`).
+        float *gathered_logits = nullptr;         ///< Optional `[full_vocab]` FP32 gathered logits (`MTP_LOGITS_GATHERED`).
+        int vocab_offset = 0;                     ///< Global vocabulary offset of this shard.
+        int full_vocab = 0;                       ///< Full vocabulary width when `gathered_logits != nullptr`.
+        int prefix_cols = 0;                      ///< Contiguous `[0, prefix_cols)` local columns for `ShortlistQ4Shadow`.
+        const std::int32_t *extra_shortlist_buf = nullptr; ///< Optional `[count, col_0, ...]` dynamic shortlist buffer.
+        int extra_shortlist_max = 0;              ///< Maximum capacity of `extra_shortlist_buf` entries after count word.
+        std::span<const std::int32_t> fallback_extra_cols; ///< Static offline special local cols when dynamic buf empty.
+        ITPContext *tp_ctx = nullptr;             ///< Optional TP context for in-team `ShmemSpin` compact gather.
+        int refine_top_k = 64;                    ///< Top-K candidates refined in exact native arithmetic (`<= 64`).
+        int serial_partition_width = 0;           ///< Optional mirrored serial partition width (0 = shard width `N`).
+        CPULMHeadShadowCompactResult *compact_result = nullptr; ///< Optional workspace compact ID list for O(K) greedy sampling.
+        std::optional<ISALevel> isa_override = std::nullopt; ///< Optional ISA override for parity tests (`nullopt` = `activeISALevel()`).
+    };
+
+    /**
+     * @brief Persistent per-stage CPU shadow-screen executor with zero hot-path allocations.
+     *
+     * Must be prepared on the master thread via `prepare()` before entering the retained OpenMP team.
+     * `executeInTeam()` must be called collectively by every thread of an active OpenMP team
+     * (or on 1 thread outside a parallel region) and finishes with all outputs published across threads.
+     */
+    class CPULMHeadShadowEngine final
+    {
+    public:
+        static constexpr int kMaxRefineTopK = 64;
+        static constexpr int kMaxThreads = 256;
+        static constexpr int kMaxTPDegree = 64;
+
+        struct ScoredRow
+        {
+            float score = -3.402823466e+38f;
+            std::int32_t col = -1;
+        };
+
+        /** @brief Cold prepare on master thread: builds/fetches slab and sizes persistent scratch. */
+        bool prepare(const native_quantised::CPUNativeQuantisedPackedWeights &packed,
+                     int max_threads,
+                     bool allocate_ub_buffer);
+
+        /** @brief Invalidate sparse `-inf` initialization markers (called on request session reset). */
+        void resetSparseInitState() noexcept
+        {
+            inited_local_ptr_ = nullptr;
+            inited_gathered_ptr_ = nullptr;
+            prev_local_count_ = 0;
+            prev_gathered_count_ = 0;
+        }
+
+        /** @brief Execute CPU shadow-screened M=1 LMHead inside the caller's active OpenMP team. */
+        bool executeInTeam(const native_quantised::CPUNativeQuantisedPackedWeights &packed,
+                           const CPULMHeadShadowRequest &req);
+
+        /** @brief Return prepared shadow slab (non-null after successful `prepare()`). */
+        [[nodiscard]] const std::shared_ptr<const CPULMHeadShadowSlab> &slab() const noexcept
+        {
+            return slab_;
+        }
+
+        /** @brief Single-row Q4_0 shadow dot product (exposed for focused ISA parity unit tests). */
+        [[nodiscard]] static float dotQ4ShadowRowForTesting(
+            const CPULMHeadShadowSlab &slab,
+            const Q8_1Block *a_q8,
+            int row,
+            ISALevel isa);
+
+    private:
+        struct PreparedAct
+        {
+            AlignedVector<Q8_1Block> q8;
+            AlignedVector<std::int8_t> a_lo;       ///< `[bpr_pad4 * 16]` elements 0..15 per block.
+            AlignedVector<std::int8_t> a_hi;       ///< `[bpr_pad4 * 16]` elements 16..31 per block.
+            AlignedVector<float> da;               ///< `[bpr_pad4]` FP32 block scales.
+            AlignedVector<float> neg8_da_sumqs;    ///< `[bpr_pad4]` `-8.0f * da * sum_qs`.
+            int bpr = 0;
+            int bpr_pad4 = 0;
+            float anorm = 0.0f;
+        };
+
+        std::shared_ptr<const CPULMHeadShadowSlab> slab_;
+        PreparedAct act_{};
+        AlignedVector<float> ub_;
+        std::vector<std::int32_t> survivors_;
+        std::vector<int> survivor_unit_starts_;
+        std::vector<float> refined_vals_;
+
+        // Per-thread top-K and survivor buffers sized once at prepare().
+        std::vector<ScoredRow> thread_topk_;
+        std::vector<int> thread_topk_counts_;
+        std::vector<std::vector<std::int32_t>> thread_survivors_;
+        std::vector<int> thread_survivor_offsets_;
+
+        // Merged candidate/seed/gather buffers (fixed-size, zero hot-path allocs).
+        std::array<ScoredRow, kMaxRefineTopK> merged_topk_{};
+        int merged_topk_count_ = 0;
+        std::array<float, kMaxRefineTopK> merged_exact_vals_{};
+        std::array<float, kMaxRefineTopK * 2> send_pairs_{};
+        std::array<float, kMaxTPDegree * kMaxRefineTopK * 2> recv_pairs_{};
+        std::array<float, 2> seed_send_{};
+        std::array<float, kMaxTPDegree * 2> seed_recv_{};
+        float global_tau_ = -3.402823466e+38f;
+        int total_survivors_ = 0;
+
+        // Sparse `-inf` tracking for O(K) reset of `MTP_LOGITS` & `MTP_LOGITS_GATHERED`.
+        float *inited_local_ptr_ = nullptr;
+        float *inited_gathered_ptr_ = nullptr;
+        std::array<std::int32_t, kMaxRefineTopK> prev_local_cols_{};
+        int prev_local_count_ = 0;
+        std::array<std::int32_t, kMaxTPDegree * kMaxRefineTopK> prev_gathered_cols_{};
+        int prev_gathered_count_ = 0;
+
+        // Scratch for exact chunk evaluation (k_tiles > 1 fallback in small synthetic shapes).
+        std::vector<float> chunk_partials_;
+        int prepared_max_threads_ = 0;
+        int prepared_k_tiles_ = 1;
+        bool prepared_ = false;
+        std::atomic<bool> team_ok_{true};
+    };
+
+    /** @brief Caller-owned persistent zero-allocation scratch for `executeCPUVerifierCompactArgmaxInTeam`. */
+    struct CPUVerifierCompactArgmaxScratch
+    {
+        static constexpr int kMaxRows = 16;
+        static constexpr int kMaxThreads = 256;
+        static constexpr int kMaxTP = 64;
+
+        std::array<float, kMaxThreads * kMaxRows> thread_vals{};
+        std::array<int, kMaxThreads * kMaxRows> thread_idxs{};
+        std::array<float, kMaxRows * 2> send_pairs{};
+        std::array<float, kMaxTP * kMaxRows * 2> recv_pairs{};
+        std::atomic<bool> team_ok{true};
+    };
+
+    /**
+     * @brief Exact first-token-tie-preserving in-team shard-local argmax + compact gather
+     *        for multi-row CPU greedy verifier (`M = 1..16`), eliminating `M * 496 KB` AllGather.
+     *
+     * Computes `(best_val, bit_cast<float>(vocab_offset + best_local_idx))` per row in parallel
+     * across the active OpenMP team while `local_logits` is still warm in L2/L3, exchanges ONLY
+     * `live_rows * 8 B` across ranks via `tp_ctx->allgatherFloats`, and writes the `live_rows`
+     * global `(best_val, bit_cast<float>(best_global_token))` pairs into `pairs_output[0..2*M-1]`.
+     */
+    bool executeCPUVerifierCompactArgmaxInTeam(
+        const float *local_logits,
+        int live_rows,
+        int vocab_local,
+        int vocab_offset,
+        ITPContext *tp_ctx,
+        float *pairs_output,
+        CPUVerifierCompactArgmaxScratch &scratch,
+        std::optional<ISALevel> isa_override = std::nullopt);
+
+} // namespace llaminar2::cpu::lm_head_shadow

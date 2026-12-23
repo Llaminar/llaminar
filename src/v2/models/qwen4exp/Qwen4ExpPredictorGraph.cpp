@@ -9,12 +9,15 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
+#include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0DraftStage.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
@@ -146,6 +149,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             throw std::logic_error("QFN shifted-prefill native K/V fragment is incomplete");
         const auto terminal = append.terminalNode();
         graph.merge(std::move(append), mixed);
+        if (device.is_cpu() && input.seq_len == 1 && qfnRetainedCPUMegakernelsEnabled(true))
+        {
+            (void)lowerRetainedCPUMTP0ShiftedKV(
+                graph, context.prefix, source.prefix(), embedding_ready, terminal, config_.tp_ctx);
+        }
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
@@ -181,11 +189,6 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         throw std::logic_error("QFN predictor native routed FFN fragment is incomplete");
     const auto ffn_ready = ffn.terminalNode();
     graph.merge(std::move(ffn), attention_ready);
-    if (device.is_cpu() && input.seq_len == 1 && !input.kv_cache_only &&
-        qfnRetainedCPUMegakernelsEnabled(true))
-    {
-        lowerRetainedCPUFFN(graph, source.prefix(), attention_ready, config_.tp_ctx);
-    }
 #ifdef HAVE_ROCM
     if (device.is_rocm())
     {
@@ -277,7 +280,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
-    if (device.is_cpu())
+    bool lowered_cpu_mtp0_draft = false;
+    if (device.is_cpu() && input.seq_len == 1 && !input.kv_cache_only &&
+        qfnRetainedCPUMegakernelsEnabled(true))
+    {
+        lowered_cpu_mtp0_draft = lowerRetainedCPUMTP0Draft(
+            graph, context.prefix, source.prefix(), embedding_ready, head_ready, config_.tp_ctx);
+    }
+    if (device.is_cpu() && !lowered_cpu_mtp0_draft)
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
 #ifdef HAVE_ROCM
     if (device.is_rocm())
@@ -460,9 +470,102 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     }
     else
     {
+        std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
+        const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
+        const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
+        if (device.is_cpu() && input.seq_len == 1 && !rows.tokens().countOwner() &&
+            globals.headRows() >= kLMHeadShadowMinVocabShard &&
+            globals.head().prepared.has_value() &&
+            prepared_weight_store_ &&
+            prepared_weight_store_->contains(*globals.head().prepared) &&
+            dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                prepared_weight_store_->gemmKernel(*globals.head().prepared)) != nullptr &&
+            cpu_shadow_enabled)
+        {
+            using ShadowMode = cpu::lm_head_shadow::CPULMHeadShadowMode;
+            ShadowMode smode = ShadowMode::ShortlistQ4Shadow;
+            int shortlist_size = cpu::lm_head_shadow::kDefaultCPUMTPDraftShortlistSize;
+            if (config_.mtp_draft_diet.has_value())
+            {
+                if (draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
+                {
+                    smode = ShadowMode::ShortlistQ4Shadow;
+                    shortlist_size = draft_diet.shortlist_size;
+                }
+                else if (draft_diet.head_mode == MTPDraftHeadMode::UnrefinedQ4Shadow)
+                {
+                    smode = ShadowMode::UnrefinedQ4Shadow;
+                }
+                else
+                {
+                    smode = ShadowMode::ExactCertified;
+                }
+            }
+            const int vocab_offset =
+                (collective != MTPTerminalLogitsCollective::None && config_.tp_ctx && config_.tp_ctx->degree() > 1)
+                    ? (config_.tp_device_idx * config_.vocab_local)
+                    : 0;
+            LMHeadStage::CPUShadowScreenConfig cfg{};
+            cfg.mode = static_cast<std::uint8_t>(smode);
+            cfg.vocab_offset = vocab_offset;
+            cfg.full_vocab = config_.vocab_size;
+            cfg.refine_top_k = (smode == ShadowMode::ExactCertified) ? 64 : 8;
+            if (collective != MTPTerminalLogitsCollective::None && output.gathered_logits &&
+                config_.tp_ctx && config_.tp_ctx->degree() > 1)
+            {
+                cfg.gathered_logits = output.gathered_logits;
+                cfg.gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+                cfg.tp_ctx = config_.tp_ctx;
+                terminal_allgather_fused = true;
+            }
+            if (smode == ShadowMode::ShortlistQ4Shadow)
+            {
+                cfg.prefix_cols = computeMTPDraftShardPrefixCols(vocab_offset, globals.headRows(), shortlist_size);
+                // Populate static offline special tokens so even before dynamic prompt shortlist
+                // publication, EOS/BOS/special tokens are guaranteed screened on every rank.
+                std::vector<std::int32_t> special_tokens;
+                if (model_ctx_)
+                {
+                    const auto &gguf = model_ctx_->concreteLoader().getModel();
+                    if (const auto it = gguf.metadata.find("tokenizer.ggml.token_type"); it != gguf.metadata.end())
+                    {
+                        try
+                        {
+                            const auto types = it->second.asInt64Array();
+                            for (size_t id = 0; id < types.size(); ++id)
+                            {
+                                if (types[id] != 1)
+                                    special_tokens.push_back(static_cast<std::int32_t>(id));
+                            }
+                        }
+                        catch (const std::exception &) {}
+                    }
+                    for (const char *key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id",
+                                            "tokenizer.ggml.padding_token_id"})
+                    {
+                        if (const auto it = gguf.metadata.find(key); it != gguf.metadata.end())
+                        {
+                            try
+                            {
+                                const uint64_t v = it->second.asUInt64Checked();
+                                if (v < static_cast<uint64_t>(std::numeric_limits<std::int32_t>::max()))
+                                    special_tokens.push_back(static_cast<std::int32_t>(v));
+                            }
+                            catch (const std::exception &) {}
+                        }
+                    }
+                }
+                const auto fallback_plan = buildMTPDraftShardShortlist(
+                    vocab_offset, globals.headRows(), shortlist_size,
+                    special_tokens, {}, kLMHeadDraftShortlistMaxExtraCols);
+                cfg.fallback_extra_cols = fallback_plan.extra_local_cols;
+            }
+            cpu_shadow_cfg = std::move(cfg);
+        }
         logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
-            head_ready, std::move(fused_shard_argmax), config_.lm_head_shadow_screen_policy);
+            head_ready, std::move(fused_shard_argmax), config_.lm_head_shadow_screen_policy,
+            {}, std::move(cpu_shadow_cfg));
     }
     std::string terminal_dep = logits_ready;
     if (use_compact_shard_argmax && !use_fused_lm_head_argmax)
