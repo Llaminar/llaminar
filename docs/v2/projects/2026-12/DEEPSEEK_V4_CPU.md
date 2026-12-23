@@ -1,8 +1,9 @@
 # DeepSeek-V4 on CPU: findings and open proposals
 
-CPU-only results for DeepSeek-V4 and the proposals they support. The dense and grouped products are implemented, see
-[below](#dense-products-implemented-without-packed-weights); the other proposals are not. Further CPU optimization is
-deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
+CPU-only results for DeepSeek-V4 and the proposals they support. Implemented: the
+[dense and grouped products](#dense-products-implemented-without-packed-weights) and the
+[attention and index scores](#attention-and-index-scores-implemented-in-tiles). The other proposals are not, and further CPU
+optimization is deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
 
 ## Test model and conditions
 
@@ -25,8 +26,8 @@ exist for this model.
 
 ## Where the time goes
 
-All times in this section predate the dense kernel [below](#dense-products-implemented-without-packed-weights). It speeds
-up the LM head, the dense GEMMs, the shared expert and `wo_a`, which were most of both phases.
+All times in this section predate the kernels below. They speed up the LM head, the dense GEMMs, the shared expert, `wo_a`,
+sparse attention and the indexer, which were most of both phases.
 
 | | Short prompt (882 tokens) | Long prompt (6,467 tokens) |
 |---|---|---|
@@ -105,29 +106,36 @@ compares every format, partial tile and instruction set with the scalar chain. T
 the 16-bit products use a fused step, `wo_a` rounds each product before adding it. Unmeasured: AVX2 speed. NEON still runs
 the scalar chain.
 
-## Proposal: indexer top-k at decode
+## Attention and index scores: implemented in tiles
 
-Test-only benchmark `tests/v2/performance/kernels/cpu/deepseek4/Perf__DSV4IndexerTopKByteExactCandidates.cpp`
-(`v2_perf_dsv4_indexer_topk_candidates`), synthetic QAT data, scores and selected IDs memcmp-equal to
-production. Production: 1.4 ms at 221 visible blocks, 8.7 ms at 1,617, 139 ms at 32,768, 1.13 s at 262,144
-(one row, one working thread).
+`src/v2/kernels/cpu/deepseek4/CPUPackedKeys.h` decodes sixteen packed keys and turns them into channel order. Every vector
+lane runs the ascending-channel chain of one key, and one decoded tile serves several heads. Softmax still folds one key
+after the other; only its value sums use vectors. Index scores work the same way on the FP4 keys. So no bit changes, whatever
+the instruction set, the tiles or the number of threads. Every reader uses it: ordinary rows, verifier rows and both drafters.
 
-| Candidate | Decode, 32 threads | Prefill |
-|---|---|---|
-| T1: share the pool-block loop over the team when rows < threads | 12.3–14.5× (3.6–6.8× at 8 threads, none at 1) | 0.91× |
-| T2: decode each key once per call | 0.89–0.99× | 1.10–1.18× |
-| T3: 16 heads per AVX-512 register, per-lane FMA order kept | 2.6–3.2× | 2.6–2.9× |
+One decode row used one worker for its index scores while the others waited. Its blocks are shared among them now. The
+scores live in the admitted `DSV4_IDX_SCORES` scratch, which the CPU did not bind before, and a prompt chunk is scored in
+passes of that scratch's rows.
 
-T1 at one-row decode is planned (GO, conditional): one scoring body shared by both paths; inside one
-`OMP_WORKSHARE_REGION`, an `omp for` writes `scored[b] = {score, b}` and an `omp single` sorts and republishes
-(total order: score descending, block ascending), with no added fork. An in-team harness proved byte
-equality at team widths 1, 3, 7 and 32 including top-k boundaries and ties. Blocker: the pair buffer
-(visible × 8 B, 2 MiB at 1M context) needs an owner outside the call — a new declared arena scratch or
-`DSV4_IDX_SCORES` on the CPU; a per-call vector is incorrect inside a retained team and is a hot-path
-allocation. The CPU graph passes `scores == nullptr`. Planned regression:
-`V2_Integration_DeepSeekV4CPUIndexerOneRow`; acceptance is a matched engine comparison of the indexer stage and
-whole decode. Estimated effect from leaf ratios: indexer top-k from 18.7% to about 1.4% of decode at 6.5K
-context.
+Release build, published geometry (64 heads of 512 channels, window 128, index of 64 × 128) with synthetic keys, 32 cores of
+one Xeon Gold 6530, AVX-512, exclusive host lock, best of 15, December 23:
+
+| Work of one layer | Rows | Context | Before | Now |
+|---|---:|---:|---:|---:|
+| Index scores and selection | 1 | 884 | 1.4 ms | 19 µs |
+| Index scores and selection | 1 | 6,468 | 10 ms | 50 µs |
+| Index scores and selection | 1 | 131,072 | 142 ms | 481 µs |
+| The same, verifier | 4 | 6,468 | 11 ms | 133 µs |
+| Attention, window | 1 | 6,468 | 247 µs | 55 µs |
+| Attention, window and pool | 1 | 6,468 | 342 µs | 64 µs |
+| Attention, window and 512 blocks | 1 | 6,468 | 1.2 ms | 247 µs |
+| Attention, window and 512 blocks | 4 | 6,468 | 4.7 ms | 504 µs |
+
+Evidence that the bits are unchanged: the outputs of 242 kernel cases (122 MB) equal the previous build's. So do the complete
+logits of a V4-Flash Q8_0 and a Vision-Exp Q8_K_XL slice (six layers) for six histories of 15 to 3,900 tokens, original and
+after a reset; beyond 2,048 tokens the index has to choose. `V2_Unit_DeepSeekV4CPUKernels` compares every instruction set
+with the loop over one key: all FP8 codes at all scales, partial tiles, groups of heads, ties, passes, thread counts and calls
+inside a team. Unmeasured: AVX2 speed. NEON runs the scalar chain.
 
 ## Other byte-exact candidates
 
