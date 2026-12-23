@@ -1089,6 +1089,7 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
         const bool same_placement_late_pair =
             runner.config().moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
             owner.prepared_routed_weight_plan &&
+            owner.prepared_routed_weight_plan->routed_tiers.size() > 1u &&
             MoEExpertOwnerMap::usesCPUJointFragments(*owner.prepared_routed_weight_plan);
         json reset_cases = json::array();
         if (same_placement_late_pair)
