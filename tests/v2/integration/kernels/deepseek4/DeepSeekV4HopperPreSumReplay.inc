@@ -446,6 +446,60 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
         ExactFixture queryA{1024u, 4096u, 2101u}, rawKV{512u, 4096u, 2102u}, queryB{16384u, 1024u, 2103u}, indexQuery{8192u, 1024u, 2104u},
             outputA{4096u, 4096u, 2105u}, outputB{4096u, 4096u, 2106u};
     };
+    /**
+     * The dataflow multiplies the exact FP8 projections on tensor cores, the program with phases in FP32 chains. Their results differ in the last bits of the
+     * input row. A replay names these results; everything else has to be equal, and later replays of the dataflow have to repeat the first one bit for bit.
+     */
+    struct Rounded
+    {
+        enum class Kind { Values, Bytes, Entries }; ///< Relative L2 distance of FP32 values, share of different bytes, share of entries selected by one program only.
+        const char *name;
+        std::size_t begin, end;
+        double limit;
+        Kind kind = Kind::Values;
+    };
+    std::map<std::string, double> distances;
+    const auto compareRounded = [&](const std::vector<std::uint8_t> &expected, const std::vector<std::uint8_t> &observed, const std::vector<Rounded> &rounded) {
+        std::size_t at = 0;
+        for (const auto &r : rounded)
+        {
+            ASSERT_LE(at, r.begin);
+            ASSERT_EQ(std::memcmp(expected.data() + at, observed.data() + at, r.begin - at), 0) << "a result in front of " << r.name << " has the same arithmetic in both programs";
+            at = r.end;
+            double distance = 0, norm = 0;
+            const auto words = [&](const std::vector<std::uint8_t> &image, auto type) {
+                std::vector<decltype(type)> v((r.end - r.begin) / sizeof(type));
+                std::memcpy(v.data(), image.data() + r.begin, r.end - r.begin);
+                return v;
+            };
+            if (r.kind == Rounded::Kind::Values)
+            {
+                const auto x = words(expected, float{}), y = words(observed, float{});
+                for (std::size_t i = 0; i < x.size(); ++i)
+                {
+                    distance += (double(x[i]) - y[i]) * (double(x[i]) - y[i]);
+                    norm += double(x[i]) * x[i];
+                }
+            }
+            else if (r.kind == Rounded::Kind::Bytes)
+                for (std::size_t i = r.begin; i < r.end; ++i, ++norm) distance += expected[i] != observed[i];
+            else
+            {
+                // Entries at the cutoff have almost equal scores, so rounding may exchange a few of them.
+                auto x = words(expected, std::int32_t{}), y = words(observed, std::int32_t{});
+                std::ranges::sort(x);
+                std::ranges::sort(y);
+                std::vector<std::int32_t> common;
+                std::ranges::set_intersection(x, y, std::back_inserter(common));
+                norm = double(x.size());
+                distance = norm - double(common.size());
+            }
+            const double relative = r.kind == Rounded::Kind::Values ? std::sqrt(distance / norm) : distance / norm;
+            distances[r.name] = std::max(distances[r.name], relative);
+            EXPECT_LE(relative, r.limit) << r.name;
+        }
+        ASSERT_EQ(std::memcmp(expected.data() + at, observed.data() + at, expected.size() - at), 0) << "behind the last rounded result";
+    };
     std::optional<ExactWeights> exact;
     if (flow) ASSERT_NO_FATAL_FAILURE(exact.emplace());
     const auto replay = [&](int groups, int guard, IndexerStorage storage) {
@@ -925,6 +979,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         image.insert(image.end(), bytes, bytes + n * sizeof(*p));
                     };
                     const auto vector = [&](const auto &v) { save(v.data(), v.size()); };
+                    std::vector<Rounded> rounded;
+                    // Mark all but @p front and @p back bytes of what has been saved since @p begin.
+                    const auto roundedSince = [&](const char *name, std::size_t begin, std::size_t front, std::size_t back, double limit,
+                                                  Rounded::Kind kind = Rounded::Kind::Values) {
+                        rounded.push_back({name, begin + front, image.size() - back, limit, kind});
+                    };
                     const bool chain = frame && frames[frame - 1] + 1 == pos;
                     if (!chain)
                     {
@@ -985,6 +1045,8 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                             }
                         }
                         vector(v);
+                        if (const char *name = j == QueryA ? "query A" : j == QueryB ? "query B" : j == RawKV ? "raw row" : j == IndexQuery && live ? "index query" : nullptr)
+                            roundedSince(name, image.size() - v.size() * sizeof(float), guard * sizeof(float), guard * sizeof(float), j == RawKV ? 0.03 : 0.002);
                     }
                     const int visible = ratio ? (pos + 1) / ratio : 0;
                     for (int i = 0; i < 2; ++i)
@@ -1012,6 +1074,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     ASSERT_EQ(raw.front(), 0xd5);
                     ASSERT_EQ(raw.back(), 0xd5);
                     vector(raw);
+                    roundedSince("raw ring", image.size() - raw.size(), 0, 0, 0.005, Rounded::Kind::Bytes);
                     if (ratio == 4)
                     {
                         auto sc = download(scores);
@@ -1021,7 +1084,9 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         ASSERT_EQ(sel.front(), marker);
                         ASSERT_EQ(sel.back(), marker);
                         vector(sel);
+                        roundedSince("shortlist", image.size() - sel.size() * sizeof(int), sizeof(int), sizeof(int), 0.02, Rounded::Kind::Entries);
                         save(sc.data() + 1, pitch);
+                        if (visible > topK) roundedSince("scores", image.size() - pitch * sizeof(float), 0, (pitch - visible) * sizeof(float), 0.02);
                         if (visible > topK)
                         {
                             ASSERT_TRUE(std::all_of(sc.begin() + 1, sc.begin() + 1 + visible,
@@ -1044,6 +1109,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         {
                             const auto payload = std::min(16, heads - 16 * g) * dim;
                             save(words.data() + 1 + (g * 4 + split) * 8224, 32 + payload);
+                            roundedSince("partial", image.size() - (32 + payload) * sizeof(float), 0, 0, 0.1);
                         }
                     for (auto *buf : {&attention, &low, &sum})
                     {
@@ -1059,10 +1125,17 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         ASSERT_TRUE(
                             std::any_of(v.begin() + border, v.end() - border, [](float x) { return x != 0.f; }));
                         vector(v);
+                        roundedSince(buf == &attention ? "attention" : buf == &low ? "low rank" : "sum", image.size() - v.size() * sizeof(float),
+                                     border * sizeof(float), border * sizeof(float), 0.05);
                     }
                     if (pass)
                     {
                         ASSERT_EQ(reference[frame].size(), image.size());
+                        if (flow && pass == 1)
+                        {
+                            ASSERT_NO_FATAL_FAILURE(compareRounded(reference[frame], image, rounded));
+                            reference[frame] = image;
+                        }
                         ASSERT_EQ(std::memcmp(reference[frame].data(), image.data(), image.size()), 0);
                     }
                     else
@@ -1092,6 +1165,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
         for (int guard : {4, 1})
             for (const auto storage : {IndexerStorage::HopperE4M3, IndexerStorage::MXFP4})
                 ASSERT_NO_FATAL_FAILURE(replay(int(decode_flow::PreAttentionSchedule::kGroups), guard, storage));
+        for (const auto &[name, distance] : distances) std::cout << "largest distance of " << name << ": " << distance << '\n';
         return;
     }
     // Every local width produced by splitting eight groups across two
