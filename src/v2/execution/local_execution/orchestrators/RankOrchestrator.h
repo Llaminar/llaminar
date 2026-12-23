@@ -1287,6 +1287,7 @@ namespace llaminar2
             DeviceGenerationTerminalResult *out_result) override;
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
 
         /**
          * @brief GPU-side greedy sampling for decode

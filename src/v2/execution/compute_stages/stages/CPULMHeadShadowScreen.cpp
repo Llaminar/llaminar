@@ -1030,7 +1030,8 @@ bool CPULMHeadShadowEngine::executeInTeam(
     const CPUNativeQuantisedPackedWeights &packed,
     const CPULMHeadShadowRequest &req)
 {
-    if (!prepared_ || !slab_ || !slab_->valid() || !req.hidden || !req.local_logits ||
+    if (!prepared_ || !slab_ || !slab_->valid() || !req.hidden ||
+        (!req.local_logits && !req.skip_dense_logits_write) ||
         req.mode == CPULMHeadShadowMode::Disabled)
     {
         return false;
@@ -1048,26 +1049,28 @@ bool CPULMHeadShadowEngine::executeInTeam(
     const int tp_degree = (req.tp_ctx && req.tp_ctx->degree() > 1) ? req.tp_ctx->degree() : 1;
     const bool use_fast_ag = (tp_degree > 1 && req.tp_ctx && req.tp_ctx->hasFastInTeamShmemAllgather());
     const float neg_inf = -std::numeric_limits<float>::infinity();
-    const bool write_gathered = (req.gathered_logits != nullptr && req.full_vocab > 0);
-    // Always populate `local_logits` (`MTP_LOGITS`) too because `2xCPU` GlobalTP reads
-    // `mtpSamplingLogitsBufferId() == BufferId::MTP_LOGITS` on greedy & penalized paths!
-    const bool write_local = true;
+    const bool write_local = !req.skip_dense_logits_write && (req.local_logits != nullptr);
+    const bool write_gathered =
+        !req.skip_dense_logits_write && (req.gathered_logits != nullptr && req.full_vocab > 0);
+    const bool main_lm_sub_tag = req.skip_dense_logits_write;
 
     const bool track_sub = (tid == 0 && PerfStatsCollector::isDomainEnabled("mk_sub"));
     using SteadyClock = std::chrono::steady_clock;
     auto t_mark = track_sub ? SteadyClock::now() : SteadyClock::time_point{};
-    auto record_sub = [&](const char *sub_name) {
+    auto record_sub = [&](const char *mtp_name, const char *main_name) {
         if (!track_sub)
             return;
         const auto now = SteadyClock::now();
         const uint64_t ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_mark).count());
-        PerfStatsCollector::recordTimingNs("mk_sub", sub_name, ns, "decode", "cpu");
+        PerfStatsCollector::recordTimingNs(
+            "mk_sub", main_lm_sub_tag ? main_name : mtp_name, ns, "decode", "cpu");
         t_mark = now;
     };
 
     // 1. Parallel `-inf` init of the active terminal logits buffer (vectorized across all threads)
-    //    overlapped with L1d activation packing on Thread 0.
+    //    overlapped with L1d activation packing on Thread 0. Skipped when `skip_dense_logits_write`
+    //    is true (ordinary greedy M=1 CPU decode reads `compact_result` directly in O(1)).
     const bool need_init_local = write_local && (inited_local_ptr_ != req.local_logits);
     const bool need_init_gathered =
         write_gathered && (req.gathered_logits != req.local_logits) &&
@@ -1129,7 +1132,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         if (write_gathered)
             inited_gathered_ptr_ = req.gathered_logits;
     }
-    record_sub("mtp0_lm_1_init_pack");
+    record_sub("mtp0_lm_1_init_pack", "main_lm_shadow_1_init_pack");
 
     // Stage compact activation arrays into thread-private L1d stack memory when K <= 4096.
     constexpr int kMaxStackBpr = 128; // K <= 4096
@@ -1161,6 +1164,38 @@ bool CPULMHeadShadowEngine::executeInTeam(
     // 2. Pass 1 single-stream 32/16-row Q4_0 shadow scan.
     ScoredRow *my_topk = (tid < nt) ? (thread_topk_.data() + static_cast<std::size_t>(tid) * kMaxRefineTopK) : nullptr;
     int my_topk_cnt = 0;
+
+    // Vectorized Top-K threshold fast-filter: >99% of 32-row tiles fail `score >= my_topk[cap-1].score`
+    // in two vector compares, eliminating almost all scalar insertTopK calls on the hot bandwidth loop.
+    auto filter_insert_topk32 = [&](const float *s, int r0, int cap) {
+        if (!my_topk)
+            return;
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512 && my_topk_cnt == cap)
+        {
+            const __m512 vth = _mm512_set1_ps(my_topk[cap - 1].score);
+            const __m512 sv0 = _mm512_load_ps(s);
+            const __m512 sv1 = _mm512_load_ps(s + 16);
+            unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv0, vth, _CMP_GE_OQ));
+            unsigned m1 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv1, vth, _CMP_GE_OQ));
+            while (m0)
+            {
+                const int k = std::countr_zero(m0);
+                m0 &= m0 - 1u;
+                insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
+            }
+            while (m1)
+            {
+                const int k = std::countr_zero(m1);
+                m1 &= m1 - 1u;
+                insertTopK<false>(my_topk, my_topk_cnt, cap, s[16 + k], r0 + 16 + k);
+            }
+            return;
+        }
+#endif
+        for (int k = 0; k < 32; ++k)
+            insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
+    };
 
     if (req.mode == CPULMHeadShadowMode::ShortlistQ4Shadow)
     {
@@ -1205,11 +1240,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
             }
-            if (my_topk)
-            {
-                for (int k = 0; k < 32; ++k)
-                    insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
-            }
+            filter_insert_topk32(s, r0, refine_k);
         }
         if ((prefix_tiles16 & 1) != 0 && tid == 0)
         {
@@ -1241,7 +1272,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         if (tid < nt)
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
 #pragma omp barrier
-        record_sub("mtp0_lm_2_q4_scan");
+        record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
     }
     else if (req.mode == CPULMHeadShadowMode::UnrefinedQ4Shadow)
     {
@@ -1267,11 +1298,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
             }
-            if (my_topk)
-            {
-                for (int k = 0; k < 32; ++k)
-                    insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
-            }
+            filter_insert_topk32(s, r0, refine_k);
         }
         if ((full_tiles16 & 1) != 0 && tid == 0)
         {
@@ -1295,7 +1322,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         if (tid < nt)
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
 #pragma omp barrier
-        record_sub("mtp0_lm_2_q4_scan");
+        record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
     }
     else // ExactCertified (Track 70 0-ULP certified screen + top-4 seed + chunk-deduped exact refine)
     {
@@ -1306,18 +1333,96 @@ bool CPULMHeadShadowEngine::executeInTeam(
         float *ub_ptr = ub_.data();
         const int full_tiles16 = N / 16;
         const int pairs32 = full_tiles16 / 2;
-        auto push_ub_range = [&](const float *s, int r0, int count) {
-            for (int k = 0; k < count; ++k)
+
+        // Vectorized outward-safe `nextafter(s + r * anorm, +inf)` + fast Top-K seed filter.
+        // Bit-identical to scalar `std::nextafter(s[k] + fp16_to_fp32(rad[col]) * anorm, +inf)`
+        // for all finite values and +inf/NaN (eliminates 124,160 libm calls per rank!).
+        auto push_ub_16 = [&](const float *s, int r0) {
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512)
+            {
+                const __m512 vanorm = _mm512_set1_ps(anorm);
+                const __m512 vzero = _mm512_setzero_ps();
+                const __m512i vexp_mask = _mm512_set1_epi32(0x7f800000);
+                const __m512i vsign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+                const __m512i vone = _mm512_set1_epi32(1);
+                const __m512i vneg_one = _mm512_set1_epi32(-1);
+                const __m512 sv = _mm512_load_ps(s);
+                const __m256i r16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rad_base + r0));
+                const __m512 rv = _mm512_cvtph_ps(r16);
+                __m512 ub = _mm512_add_ps(sv, _mm512_mul_ps(rv, vanorm));
+                ub = _mm512_add_ps(ub, vzero); // Canonicalize -0.0f -> +0.0f (leaves all other values bit-exact).
+                const __m512i bits = _mm512_castps_si512(ub);
+                const __mmask16 is_finite = _mm512_cmpneq_epi32_mask(_mm512_and_si512(bits, vexp_mask), vexp_mask);
+                const __mmask16 is_neg = _mm512_test_epi32_mask(bits, vsign_mask);
+                const __m512i delta = _mm512_mask_mov_epi32(vone, is_neg, vneg_one);
+                const __m512i next_bits = _mm512_mask_add_epi32(bits, is_finite, bits, delta);
+                _mm512_storeu_ps(ub_ptr + r0, _mm512_castsi512_ps(next_bits));
+                if (my_topk)
+                {
+                    if (my_topk_cnt == kExactSeedK)
+                    {
+                        const __m512 vth = _mm512_set1_ps(my_topk[kExactSeedK - 1].score);
+                        unsigned mask = static_cast<unsigned>(_mm512_cmp_ps_mask(sv, vth, _CMP_GE_OQ));
+                        while (mask)
+                        {
+                            const int k = std::countr_zero(mask);
+                            mask &= mask - 1u;
+                            insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                        }
+                    }
+                    else
+                    {
+                        for (int k = 0; k < 16; ++k)
+                            insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                    }
+                }
+                return;
+            }
+#endif
+#if defined(__AVX2__) && defined(__F16C__)
+            if (isa >= ISALevel::AVX2)
+            {
+                const __m256 vanorm = _mm256_set1_ps(anorm);
+                const __m256 vzero = _mm256_setzero_ps();
+                const __m256i vexp_mask = _mm256_set1_epi32(0x7f800000);
+                const __m256i vone = _mm256_set1_epi32(1);
+                const __m256i vneg_one = _mm256_set1_epi32(-1);
+                const __m256i vzero_i = _mm256_setzero_si256();
+                for (int half = 0; half < 16; half += 8)
+                {
+                    const __m256 sv = _mm256_load_ps(s + half);
+                    const __m128i r8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rad_base + r0 + half));
+                    const __m256 rv = _mm256_cvtph_ps(r8);
+                    __m256 ub = _mm256_add_ps(sv, _mm256_mul_ps(rv, vanorm));
+                    ub = _mm256_add_ps(ub, vzero);
+                    const __m256i bits = _mm256_castps_si256(ub);
+                    const __m256i is_inf_nan = _mm256_cmpeq_epi32(_mm256_and_si256(bits, vexp_mask), vexp_mask);
+                    const __m256i is_neg = _mm256_cmpgt_epi32(vzero_i, bits);
+                    const __m256i delta = _mm256_blendv_epi8(vone, vneg_one, is_neg);
+                    const __m256i masked_delta = _mm256_andnot_si256(is_inf_nan, delta);
+                    const __m256i next_bits = _mm256_add_epi32(bits, masked_delta);
+                    _mm256_storeu_ps(ub_ptr + r0 + half, _mm256_castsi256_ps(next_bits));
+                }
+                if (my_topk)
+                {
+                    for (int k = 0; k < 16; ++k)
+                        insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                }
+                return;
+            }
+#endif
+            for (int k = 0; k < 16; ++k)
             {
                 const int col = r0 + k;
                 const float r = fp16_to_fp32(rad_base[col]);
-                // Outward-safe upper bound: z_hat + r * anorm + 1 ULP guard.
                 const float ub_raw = s[k] + r * anorm;
                 ub_ptr[col] = std::nextafter(ub_raw, std::numeric_limits<float>::infinity());
                 if (my_topk)
                     insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], col);
             }
         };
+
 #pragma omp for schedule(static) nowait
         for (int p = 0; p < pairs32; ++p)
         {
@@ -1338,14 +1443,15 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
                 dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
             }
-            push_ub_range(s, r0, 32);
+            push_ub_16(s, r0);
+            push_ub_16(s + 16, r0 + 16);
         }
         if ((full_tiles16 & 1) != 0 && tid == 0)
         {
             const int t_odd = full_tiles16 - 1;
             alignas(64) float s[16];
             dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t_odd, isa, s);
-            push_ub_range(s, t_odd * 16, 16);
+            push_ub_16(s, t_odd * 16);
         }
 #pragma omp for schedule(static) nowait
         for (int col = full_tiles16 * 16; col < N; ++col)
@@ -1359,9 +1465,9 @@ bool CPULMHeadShadowEngine::executeInTeam(
         if (tid < nt)
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
 #pragma omp barrier
-        record_sub("mtp0_lm_2_q4_scan");
+        record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
 
-        // Exact top-4 Seed evaluation on Thread 0 (tighter tau -> far fewer survivors!) + optional 8B TP exchange.
+        // Exact top-4 Seed evaluation (parallel across threads 0..seed_cnt-1!) + optional 8B TP exchange.
         if (tid == 0)
         {
             ScoredRow best_seeds[kExactSeedK];
@@ -1373,16 +1479,42 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 for (int i = 0; i < tc; ++i)
                     insertTopK<false>(best_seeds, seed_cnt, kExactSeedK, src[i].score, src[i].col);
             }
+            exact_seed_cnt_ = seed_cnt;
+            for (int i = 0; i < seed_cnt; ++i)
+                exact_seed_cols_[static_cast<std::size_t>(i)] = best_seeds[i].col;
+        }
+#pragma omp barrier
+        if (nt >= exact_seed_cnt_)
+        {
+            if (tid < exact_seed_cnt_)
+            {
+                exact_seed_vals_[static_cast<std::size_t>(tid)] = evaluateExactNativeCol(
+                    packed, act_.q8.data(), exact_seed_cols_[static_cast<std::size_t>(tid)],
+                    prepared_k_tiles_, isa);
+            }
+        }
+        else if (tid == 0)
+        {
+            for (int i = 0; i < exact_seed_cnt_; ++i)
+            {
+                exact_seed_vals_[static_cast<std::size_t>(i)] = evaluateExactNativeCol(
+                    packed, act_.q8.data(), exact_seed_cols_[static_cast<std::size_t>(i)],
+                    prepared_k_tiles_, isa);
+            }
+        }
+#pragma omp barrier
+        if (tid == 0)
+        {
             float tau_local = neg_inf;
             int best_seed_col = 0;
-            for (int i = 0; i < seed_cnt; ++i)
+            for (int i = 0; i < exact_seed_cnt_; ++i)
             {
-                const float exact_v = evaluateExactNativeCol(
-                    packed, act_.q8.data(), best_seeds[i].col, prepared_k_tiles_, isa);
-                if (exact_v > tau_local || (exact_v == tau_local && best_seeds[i].col < best_seed_col))
+                const float exact_v = exact_seed_vals_[static_cast<std::size_t>(i)];
+                const int scol = exact_seed_cols_[static_cast<std::size_t>(i)];
+                if (exact_v > tau_local || (exact_v == tau_local && scol < best_seed_col))
                 {
                     tau_local = exact_v;
-                    best_seed_col = best_seeds[i].col;
+                    best_seed_col = scol;
                 }
             }
             seed_send_[0] = tau_local;
@@ -1422,7 +1554,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         if (!team_ok_.load(std::memory_order_relaxed))
             return false;
 
-        // Compact survivors `{col : ub[col] >= global_tau_}` in ascending column order across threads.
+        // Compact survivors `{col : !(ub[col] < global_tau_)}` in ascending column order (SIMD vectorized!).
         const float tau = global_tau_;
         if (tid < nt)
         {
@@ -1430,66 +1562,94 @@ bool CPULMHeadShadowEngine::executeInTeam(
             my_surv.clear();
             const int begin = (tid * N) / nt;
             const int end = ((tid + 1) * N) / nt;
-            for (int col = begin; col < end; ++col)
+            int col = begin;
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512 && end - col >= 16)
+            {
+                const __m512 vtau = _mm512_set1_ps(tau);
+                for (; col + 16 <= end; col += 16)
+                {
+                    // _CMP_NLT_UQ matches `!(ub < tau)` bit-for-bit (returns true for >= and NaN).
+                    unsigned mask = static_cast<unsigned>(
+                        _mm512_cmp_ps_mask(_mm512_loadu_ps(ub_ptr + col), vtau, _CMP_NLT_UQ));
+                    while (mask)
+                    {
+                        const int k = std::countr_zero(mask);
+                        mask &= mask - 1u;
+                        my_surv.push_back(col + k);
+                    }
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2 && end - col >= 8)
+            {
+                const __m256 vtau = _mm256_set1_ps(tau);
+                for (; col + 8 <= end; col += 8)
+                {
+                    unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(
+                        _mm256_cmp_ps(_mm256_loadu_ps(ub_ptr + col), vtau, _CMP_NLT_UQ)));
+                    while (mask)
+                    {
+                        const int k = std::countr_zero(mask);
+                        mask &= mask - 1u;
+                        my_surv.push_back(col + k);
+                    }
+                }
+            }
+#endif
+            for (; col < end; ++col)
             {
                 if (!(ub_ptr[col] < tau))
                     my_surv.push_back(col);
             }
         }
 #pragma omp barrier
-        if (tid == 0)
-        {
-            int total = 0;
-            for (int t = 0; t < nt; ++t)
-            {
-                thread_survivor_offsets_[static_cast<std::size_t>(t)] = total;
-                total += static_cast<int>(thread_survivors_[static_cast<std::size_t>(t)].size());
-            }
-            thread_survivor_offsets_[static_cast<std::size_t>(nt)] = total;
-            total_survivors_ = total;
-            if (static_cast<int>(survivors_.size()) < total)
-            {
-                survivors_.resize(static_cast<std::size_t>(total));
-                refined_vals_.resize(static_cast<std::size_t>(total));
-            }
-        }
-#pragma omp barrier
-        if (tid < nt)
-        {
-            const auto &my_surv = thread_survivors_[static_cast<std::size_t>(tid)];
-            const int off = thread_survivor_offsets_[static_cast<std::size_t>(tid)];
-            if (!my_surv.empty())
-                std::memcpy(survivors_.data() + off, my_surv.data(), my_surv.size() * sizeof(std::int32_t));
-        }
-#pragma omp barrier
-
-        // Group sorted survivors by chunk/subchunk so each native 64-col (or 16-col Q8_0) unit
-        // is evaluated ONCE even when many survivors share the same chunk!
+        // Merge thread-local survivors (typically ~10-40 ints total) and group unique chunks on Thread 0
+        // in one single block, eliminating two extra 28-core barriers!
         const bool q8_subchunk =
             packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
             !packed.is_superblock && !packed.is_asymmetric &&
             packed.usesSignedInt8SingleScale() &&
             isa >= ISALevel::AVX2;
         const int unit_shift = q8_subchunk ? 4 : 6;
-        const int S = total_survivors_;
         if (tid == 0)
         {
-            // Reuse thread_survivor_offsets_? No, build compact unit spans in scratch.
-            // `survivors_[0..S)` is ALREADY strictly ascending because threads scanned disjoint ascending ranges!
+            int total = 0;
+            for (int t = 0; t < nt; ++t)
+                total += static_cast<int>(thread_survivors_[static_cast<std::size_t>(t)].size());
+            total_survivors_ = total;
+            if (static_cast<int>(survivors_.size()) < total)
+            {
+                survivors_.resize(static_cast<std::size_t>(total));
+                refined_vals_.resize(static_cast<std::size_t>(total));
+            }
+            int off = 0;
+            for (int t = 0; t < nt; ++t)
+            {
+                const auto &ts = thread_survivors_[static_cast<std::size_t>(t)];
+                if (!ts.empty())
+                {
+                    std::memcpy(survivors_.data() + off, ts.data(), ts.size() * sizeof(std::int32_t));
+                    off += static_cast<int>(ts.size());
+                }
+            }
+            // `survivors_[0..total)` is strictly ascending because threads scanned disjoint ascending ranges!
             survivor_unit_starts_.clear();
             int i = 0;
-            while (i < S)
+            while (i < total)
             {
                 survivor_unit_starts_.push_back(i);
                 const int key = survivors_[static_cast<std::size_t>(i)] >> unit_shift;
                 ++i;
-                while (i < S && (survivors_[static_cast<std::size_t>(i)] >> unit_shift) == key)
+                while (i < total && (survivors_[static_cast<std::size_t>(i)] >> unit_shift) == key)
                     ++i;
             }
-            survivor_unit_starts_.push_back(S);
+            survivor_unit_starts_.push_back(total);
         }
 #pragma omp barrier
 
+        const int S = total_survivors_;
         const int num_units = std::max(0, static_cast<int>(survivor_unit_starts_.size()) - 1);
 #pragma omp for schedule(dynamic, 1)
         for (int u = 0; u < num_units; ++u)
@@ -1506,13 +1666,17 @@ bool CPULMHeadShadowEngine::executeInTeam(
         }
 
         // Write top-K survivors (including guaranteed exact winning argmax) into local_logits
-        // and compactly gather top-K into gathered_logits when requested.
+        // and compactly gather top-K into gathered_logits / compact_result when requested.
         if (tid == 0)
         {
             if (track_sub)
             {
-                PerfStatsCollector::addCounter("mk_sub", "mtp0_lm_exact_survivors", static_cast<double>(S), "decode");
-                PerfStatsCollector::addCounter("mk_sub", "mtp0_lm_exact_units", static_cast<double>(num_units), "decode");
+                PerfStatsCollector::addCounter(
+                    "mk_sub", main_lm_sub_tag ? "main_lm_exact_survivors" : "mtp0_lm_exact_survivors",
+                    static_cast<double>(S), "decode");
+                PerfStatsCollector::addCounter(
+                    "mk_sub", main_lm_sub_tag ? "main_lm_exact_units" : "mtp0_lm_exact_units",
+                    static_cast<double>(num_units), "decode");
             }
             int top_cnt = 0;
             for (int i = 0; i < S; ++i)
@@ -1541,7 +1705,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 send_pairs_[static_cast<std::size_t>(i) * 2u + 1u] = neg_inf;
             }
         }
-        record_sub("mtp0_lm_3_exact_refine");
+        record_sub("mtp0_lm_3_exact_refine", "main_lm_shadow_3_exact_refine");
         goto publish_gathered;
     }
 
@@ -1595,38 +1759,129 @@ bool CPULMHeadShadowEngine::executeInTeam(
             send_pairs_[static_cast<std::size_t>(i) * 2u + 1u] = neg_inf;
         }
     }
-    record_sub("mtp0_lm_3_exact_refine");
+    record_sub("mtp0_lm_3_exact_refine", "main_lm_shadow_3_exact_refine");
 
 publish_gathered:
-    if (write_gathered && tp_degree > 1 && req.tp_ctx)
     {
-        const std::size_t send_floats = static_cast<std::size_t>(refine_k) * 2u;
-        if (use_fast_ag)
+        const bool need_tp_gather =
+            (tp_degree > 1 && req.tp_ctx != nullptr) && (write_gathered || req.compact_result != nullptr);
+        const int vocab_limit_global = req.full_vocab > 0 ? req.full_vocab : (req.vocab_offset + N);
+        if (need_tp_gather)
         {
+            const std::size_t send_floats = static_cast<std::size_t>(refine_k) * 2u;
+            if (use_fast_ag)
+            {
 #pragma omp barrier
-            if (!req.tp_ctx->allgatherFloats(send_pairs_.data(), recv_pairs_.data(), send_floats))
-                team_ok_.store(false, std::memory_order_relaxed);
+                if (!req.tp_ctx->allgatherFloats(send_pairs_.data(), recv_pairs_.data(), send_floats))
+                    team_ok_.store(false, std::memory_order_relaxed);
+            }
+            else if (tid == 0)
+            {
+                if (!req.tp_ctx->allgatherFloats(send_pairs_.data(), recv_pairs_.data(), send_floats))
+                    team_ok_.store(false, std::memory_order_relaxed);
+            }
+            if (tid == 0 && team_ok_.load(std::memory_order_relaxed))
+            {
+                int gcnt = 0;
+                int g_best_id = -1;
+                float g_top1 = neg_inf;
+                float g_top2 = neg_inf;
+                const int total_entries = tp_degree * refine_k;
+                for (int i = 0; i < total_entries; ++i)
+                {
+                    const std::int32_t gid = std::bit_cast<std::int32_t>(recv_pairs_[static_cast<std::size_t>(i) * 2u]);
+                    const float val = recv_pairs_[static_cast<std::size_t>(i) * 2u + 1u];
+                    if (gid >= 0 && gid < vocab_limit_global)
+                    {
+                        if (write_gathered)
+                        {
+                            req.gathered_logits[gid] = val;
+                            prev_gathered_cols_[static_cast<std::size_t>(gcnt++)] = gid;
+                        }
+                        if (g_best_id < 0 || val > g_top1 || (val == g_top1 && gid < g_best_id))
+                        {
+                            if (g_best_id >= 0 && gid != g_best_id && g_top1 > g_top2)
+                                g_top2 = g_top1;
+                            g_top1 = val;
+                            g_best_id = gid;
+                        }
+                        else if (gid != g_best_id && val > g_top2)
+                        {
+                            g_top2 = val;
+                        }
+                    }
+                }
+                // Belt-and-suspenders fallback (unreachable for finite ExactCertified weights):
+                // if all refined survivors were somehow empty across ranks, recover winning exact seed.
+                if (g_best_id < 0 && need_ub)
+                {
+                    for (int r = 0; r < tp_degree; ++r)
+                    {
+                        const float sv = seed_recv_[static_cast<std::size_t>(r) * 2u];
+                        const std::int32_t sid = std::bit_cast<std::int32_t>(seed_recv_[static_cast<std::size_t>(r) * 2u + 1u]);
+                        if (sid >= 0 && sid < vocab_limit_global &&
+                            (g_best_id < 0 || sv > g_top1 || (sv == g_top1 && sid < g_best_id)))
+                        {
+                            g_top1 = sv;
+                            g_best_id = sid;
+                        }
+                    }
+                }
+                prev_gathered_count_ = write_gathered ? gcnt : 0;
+                if (req.compact_result)
+                {
+                    const int lcnt = write_local ? prev_local_count_ : 0;
+                    const bool local_fits = (lcnt <= CPULMHeadShadowCompactResult::kMaxEntries);
+                    const bool gathered_fits = (!write_gathered || gcnt <= CPULMHeadShadowCompactResult::kMaxEntries);
+                    if (g_best_id >= 0 && local_fits && gathered_fits)
+                    {
+                        req.compact_result->producer_tag = req.compact_producer_tag;
+                        req.compact_result->local_count = lcnt;
+                        req.compact_result->local_vocab_limit = write_local ? N : 0;
+                        for (int i = 0; i < lcnt; ++i)
+                        {
+                            const std::int32_t c = prev_local_cols_[static_cast<std::size_t>(i)];
+                            req.compact_result->local_ids[static_cast<std::size_t>(i)] = c;
+                            req.compact_result->local_vals[static_cast<std::size_t>(i)] = req.local_logits[c];
+                        }
+                        req.compact_result->gathered_count = write_gathered ? gcnt : 0;
+                        req.compact_result->gathered_vocab_limit = write_gathered ? req.full_vocab : 0;
+                        req.compact_result->global_top1_id = g_best_id;
+                        req.compact_result->global_top1_val = g_top1;
+                        req.compact_result->global_top2_val = g_top2;
+                        if (write_gathered && gcnt > 0)
+                        {
+                            std::memcpy(req.compact_result->gathered_ids.data(), prev_gathered_cols_.data(),
+                                        static_cast<std::size_t>(gcnt) * sizeof(std::int32_t));
+                        }
+                        req.compact_result->magic = CPULMHeadShadowCompactResult::kValidMagic;
+                    }
+                    else
+                    {
+                        req.compact_result->magic = 0;
+                        req.compact_result->producer_tag = 0;
+                    }
+                }
+            }
         }
         else if (tid == 0)
-        {
-            if (!req.tp_ctx->allgatherFloats(send_pairs_.data(), recv_pairs_.data(), send_floats))
-                team_ok_.store(false, std::memory_order_relaxed);
-        }
-        if (tid == 0 && team_ok_.load(std::memory_order_relaxed))
         {
             int gcnt = 0;
             int g_best_id = -1;
             float g_top1 = neg_inf;
             float g_top2 = neg_inf;
-            const int total_entries = tp_degree * refine_k;
-            for (int i = 0; i < total_entries; ++i)
+            const bool copy_to_gathered = write_gathered && (req.gathered_logits != req.local_logits);
+            for (int i = 0; i < merged_topk_count_; ++i)
             {
-                const std::int32_t gid = std::bit_cast<std::int32_t>(recv_pairs_[static_cast<std::size_t>(i) * 2u]);
-                const float val = recv_pairs_[static_cast<std::size_t>(i) * 2u + 1u];
-                if (gid >= 0 && gid < req.full_vocab)
+                const std::int32_t gid = std::bit_cast<std::int32_t>(send_pairs_[static_cast<std::size_t>(i) * 2u]);
+                const float val = send_pairs_[static_cast<std::size_t>(i) * 2u + 1u];
+                if (gid >= 0 && gid < vocab_limit_global)
                 {
-                    req.gathered_logits[gid] = val;
-                    prev_gathered_cols_[static_cast<std::size_t>(gcnt++)] = gid;
+                    if (copy_to_gathered)
+                    {
+                        req.gathered_logits[gid] = val;
+                        prev_gathered_cols_[static_cast<std::size_t>(gcnt++)] = gid;
+                    }
                     if (g_best_id < 0 || val > g_top1 || (val == g_top1 && gid < g_best_id))
                     {
                         if (g_best_id >= 0 && gid != g_best_id && g_top1 > g_top2)
@@ -1640,101 +1895,53 @@ publish_gathered:
                     }
                 }
             }
-            prev_gathered_count_ = gcnt;
+            if (g_best_id < 0 && need_ub)
+            {
+                const std::int32_t sid = std::bit_cast<std::int32_t>(seed_send_[1]);
+                if (sid >= 0 && sid < vocab_limit_global)
+                {
+                    g_best_id = sid;
+                    g_top1 = seed_send_[0];
+                }
+            }
+            prev_gathered_count_ = copy_to_gathered ? gcnt : 0;
             if (req.compact_result)
             {
-                const int lcnt = prev_local_count_;
-                if (lcnt > 0 && lcnt <= CPULMHeadShadowCompactResult::kMaxEntries &&
-                    gcnt > 0 && gcnt <= CPULMHeadShadowCompactResult::kMaxEntries)
+                const int lcnt = write_local ? prev_local_count_ : 0;
+                const bool local_fits = (lcnt <= CPULMHeadShadowCompactResult::kMaxEntries);
+                const bool gathered_fits = (!copy_to_gathered || gcnt <= CPULMHeadShadowCompactResult::kMaxEntries);
+                if (g_best_id >= 0 && local_fits && gathered_fits)
                 {
+                    req.compact_result->producer_tag = req.compact_producer_tag;
                     req.compact_result->local_count = lcnt;
-                    req.compact_result->local_vocab_limit = N;
+                    req.compact_result->local_vocab_limit = write_local ? N : 0;
                     for (int i = 0; i < lcnt; ++i)
                     {
                         const std::int32_t c = prev_local_cols_[static_cast<std::size_t>(i)];
                         req.compact_result->local_ids[static_cast<std::size_t>(i)] = c;
                         req.compact_result->local_vals[static_cast<std::size_t>(i)] = req.local_logits[c];
                     }
-                    req.compact_result->gathered_count = gcnt;
-                    req.compact_result->gathered_vocab_limit = req.full_vocab;
+                    req.compact_result->gathered_count = copy_to_gathered ? gcnt : 0;
+                    req.compact_result->gathered_vocab_limit = copy_to_gathered ? req.full_vocab : 0;
                     req.compact_result->global_top1_id = g_best_id;
                     req.compact_result->global_top1_val = g_top1;
                     req.compact_result->global_top2_val = g_top2;
-                    std::memcpy(req.compact_result->gathered_ids.data(), prev_gathered_cols_.data(),
-                                static_cast<std::size_t>(gcnt) * sizeof(std::int32_t));
-                    req.compact_result->magic = CPULMHeadShadowCompactResult::kValidMagic;
-                }
-                else
-                {
-                    req.compact_result->magic = 0;
-                }
-            }
-        }
-    }
-    else if (write_gathered && req.gathered_logits != req.local_logits)
-    {
-        if (tid == 0)
-        {
-            int gcnt = 0;
-            for (int i = 0; i < merged_topk_count_; ++i)
-            {
-                const std::int32_t gid = std::bit_cast<std::int32_t>(send_pairs_[static_cast<std::size_t>(i) * 2u]);
-                const float val = send_pairs_[static_cast<std::size_t>(i) * 2u + 1u];
-                if (gid >= 0 && gid < req.full_vocab)
-                {
-                    req.gathered_logits[gid] = val;
-                    prev_gathered_cols_[static_cast<std::size_t>(gcnt++)] = gid;
-                }
-            }
-            prev_gathered_count_ = gcnt;
-            if (req.compact_result)
-            {
-                const int lcnt = prev_local_count_;
-                if (lcnt > 0 && lcnt <= CPULMHeadShadowCompactResult::kMaxEntries &&
-                    gcnt > 0 && gcnt <= CPULMHeadShadowCompactResult::kMaxEntries)
-                {
-                    req.compact_result->local_count = lcnt;
-                    req.compact_result->local_vocab_limit = N;
-                    for (int i = 0; i < lcnt; ++i)
+                    if (copy_to_gathered && gcnt > 0)
                     {
-                        const std::int32_t c = prev_local_cols_[static_cast<std::size_t>(i)];
-                        req.compact_result->local_ids[static_cast<std::size_t>(i)] = c;
-                        req.compact_result->local_vals[static_cast<std::size_t>(i)] = req.local_logits[c];
+                        std::memcpy(req.compact_result->gathered_ids.data(), prev_gathered_cols_.data(),
+                                    static_cast<std::size_t>(gcnt) * sizeof(std::int32_t));
                     }
-                    req.compact_result->gathered_count = gcnt;
-                    req.compact_result->gathered_vocab_limit = req.full_vocab;
-                    req.compact_result->global_top1_id = -1;
-                    std::memcpy(req.compact_result->gathered_ids.data(), prev_gathered_cols_.data(),
-                                static_cast<std::size_t>(gcnt) * sizeof(std::int32_t));
                     req.compact_result->magic = CPULMHeadShadowCompactResult::kValidMagic;
                 }
                 else
                 {
                     req.compact_result->magic = 0;
+                    req.compact_result->producer_tag = 0;
                 }
             }
         }
     }
-    else if (tid == 0 && req.compact_result)
-    {
-        const int lcnt = prev_local_count_;
-        if (lcnt > 0 && lcnt <= CPULMHeadShadowCompactResult::kMaxEntries)
-        {
-            req.compact_result->local_count = lcnt;
-            req.compact_result->local_vocab_limit = N;
-            std::memcpy(req.compact_result->local_ids.data(), prev_local_cols_.data(),
-                        static_cast<std::size_t>(lcnt) * sizeof(std::int32_t));
-            req.compact_result->gathered_count = 0;
-            req.compact_result->gathered_vocab_limit = 0;
-            req.compact_result->global_top1_id = -1;
-            req.compact_result->magic = CPULMHeadShadowCompactResult::kValidMagic;
-        }
-        else
-        {
-            req.compact_result->magic = 0;
-        }
-    }
-    record_sub("mtp0_lm_4_gather_publish");
+    record_sub("mtp0_lm_4_gather_publish", "main_lm_shadow_4_gather_publish");
 
     // CollectiveTeam invariant: publish all writes and return identical status across all threads.
 #pragma omp barrier

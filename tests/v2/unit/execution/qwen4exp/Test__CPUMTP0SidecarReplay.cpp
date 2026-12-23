@@ -76,6 +76,20 @@ namespace
             peer_payloads_[static_cast<size_t>(r)] = std::move(payload);
         }
 
+        void setPeerPayloadForCall(int call_idx, int r, std::vector<float> payload)
+        {
+            if (call_idx == 1)
+            {
+                if (peer_payloads_call1_.empty())
+                    peer_payloads_call1_.resize(static_cast<size_t>(degree_));
+                peer_payloads_call1_[static_cast<size_t>(r)] = std::move(payload);
+            }
+            else
+            {
+                setPeerPayload(r, std::move(payload));
+            }
+        }
+
         TPScope scope() const override { return TPScope::NODE_LOCAL; }
         int degree() const override { return degree_; }
         int myIndex() const override { return rank_; }
@@ -119,7 +133,11 @@ namespace
                 }
                 else
                 {
-                    const auto &p = peer_payloads_[static_cast<size_t>(r)];
+                    const auto &table =
+                        (call_count_ == 2 && !peer_payloads_call1_.empty())
+                            ? peer_payloads_call1_
+                            : peer_payloads_;
+                    const auto &p = table[static_cast<size_t>(r)];
                     const size_t n = std::min(send_count, p.size());
                     if (n > 0)
                         std::memcpy(dst, p.data(), n * sizeof(float));
@@ -133,6 +151,7 @@ namespace
         int rank_ = 0;
         bool fast_shmem_ = false;
         std::vector<std::vector<float>> peer_payloads_;
+        std::vector<std::vector<float>> peer_payloads_call1_;
         int call_count_ = 0;
         size_t last_send_floats_ = 0;
     };
@@ -645,6 +664,171 @@ TEST(CPUMTP0SidecarReplay, LMHeadStageRetainedTeamModeAndCompactVerifierArgmax)
             pairs_out->data()[static_cast<size_t>(r) * 2u + 1u]);
         EXPECT_EQ(std::memcmp(&got_val, &ref_best, sizeof(float)), 0) << "row=" << r;
         EXPECT_EQ(got_gid, 1000 + ref_idx) << "row=" << r;
+    }
+}
+
+/** @test Main greedy M=1 ExactCertified with skip_dense_logits_write=true (tp=1 and tp=2, incl. 0-survivor rank). */
+TEST(CPUMTP0SidecarReplay, MainGreedyExactCertifiedSkipDenseWriteAndCompactResultReplay)
+{
+    using namespace cpu::lm_head_shadow;
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(formats.size(), 2u);
+    constexpr int N = 256;
+    constexpr int K = 256;
+
+    // Test both Q8_0 (formats[0]) and Q6_K/superblock (formats.back()) under tp=1 and tp=2.
+    for (const size_t fi : {size_t{0}, formats.size() - 1u})
+    {
+        const auto &fmt = formats[fi];
+        SCOPED_TRACE(::testing::Message() << "format=" << fmt.label);
+        auto weight = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 8100u + static_cast<uint32_t>(fi));
+        Kernel kernel(weight.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(kernel.isValid());
+        const auto &packed = kernel.packedWeights();
+
+        const auto hidden = makeDeterministicVector(K, 313 + static_cast<int>(fi));
+        std::vector<float> oracle_logits(N, 0.0f);
+        runExactNativeFullVocabOracle(packed, hidden.data(), oracle_logits.data(), 4);
+        float oracle_best = -std::numeric_limits<float>::infinity();
+        int oracle_idx = -1;
+        for (int c = 0; c < N; ++c)
+        {
+            if (oracle_idx < 0 || oracle_logits[c] > oracle_best)
+            {
+                oracle_best = oracle_logits[c];
+                oracle_idx = c;
+            }
+        }
+
+        // Case A: tp_degree == 1, skip_dense_logits_write = true -> dense logits untouched, exact global_top1_id stamped.
+        {
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true));
+            std::vector<float> sentinel_logits(N, 42.25f);
+            CPULMHeadShadowCompactResult cr{};
+            CPULMHeadShadowRequest req{};
+            req.mode = CPULMHeadShadowMode::ExactCertified;
+            req.hidden = hidden.data();
+            req.local_logits = sentinel_logits.data();
+            req.vocab_offset = 0;
+            req.full_vocab = N;
+            req.refine_top_k = 1;
+            req.compact_result = &cr;
+            req.compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+            req.skip_dense_logits_write = true;
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            auto fn = [&]() {
+                if (!engine.executeInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(fn(););
+            ASSERT_TRUE(ok.load());
+
+            EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
+            EXPECT_EQ(cr.producer_tag, CPULMHeadShadowCompactResult::kProducerMain);
+            EXPECT_EQ(cr.global_top1_id, oracle_idx);
+            EXPECT_EQ(std::memcmp(&cr.global_top1_val, &oracle_best, sizeof(float)), 0);
+            EXPECT_EQ(cr.local_count, 0);
+            for (int c = 0; c < N; ++c)
+                EXPECT_FLOAT_EQ(sentinel_logits[c], 42.25f) << "skip_dense_logits_write wrote col=" << c;
+        }
+
+        // Case B: tp_degree == 2 with peer winning by huge margin -> local shard has 0 survivors (S == 0),
+        // yet compact_result MUST STILL stamp kValidMagic + peer's winning global_top1_id!
+        for (const bool fast_shmem : {false, true})
+        {
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true));
+            MockReplayTPContext mock_tp(/*deg=*/2, /*rank=*/1, fast_shmem);
+            // First allgather is seed_send_ (val, gid); second is send_pairs_ (gid, val).
+            // Use custom two-phase mock values via a large positive peer value on rank 0:
+            // Wait: MockReplayTPContext returns the same payload on both calls; test winning-local
+            // (peer = -1e6) AND tie/peer-win cleanly with dedicated peer payload.
+            const std::int32_t peer_gid = 17;
+            // For peer losing (val = -1e6), local rank 1 must win with vocab_offset + oracle_idx!
+            mock_tp.setPeerPayloadForCall(0, 0, {-1e6f, std::bit_cast<float>(peer_gid)});
+            mock_tp.setPeerPayloadForCall(1, 0, {std::bit_cast<float>(peer_gid), -1e6f});
+
+            std::vector<float> sentinel_logits(N, -77.5f);
+            CPULMHeadShadowCompactResult cr{};
+            CPULMHeadShadowRequest req{};
+            req.mode = CPULMHeadShadowMode::ExactCertified;
+            req.hidden = hidden.data();
+            req.local_logits = sentinel_logits.data();
+            req.vocab_offset = N;
+            req.full_vocab = N * 2;
+            req.tp_ctx = &mock_tp;
+            req.refine_top_k = 1;
+            req.compact_result = &cr;
+            req.compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+            req.skip_dense_logits_write = true;
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            auto fn = [&]() {
+                if (!engine.executeInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(fn(););
+            ASSERT_TRUE(ok.load());
+
+            EXPECT_EQ(mock_tp.callCount(), 2); // 8B seed allgather + 8B top-1 allgather
+            EXPECT_EQ(mock_tp.lastSendFloats(), 2u);
+            EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
+            EXPECT_EQ(cr.producer_tag, CPULMHeadShadowCompactResult::kProducerMain);
+            EXPECT_EQ(cr.global_top1_id, N + oracle_idx);
+            EXPECT_EQ(std::memcmp(&cr.global_top1_val, &oracle_best, sizeof(float)), 0);
+            for (int c = 0; c < N; ++c)
+                EXPECT_FLOAT_EQ(sentinel_logits[c], -77.5f);
+        }
+
+        // Case C: tp_degree == 2 where peer rank 0 wins with tau=9999.0f so local rank 1 has
+        // ZERO survivors (S == 0). compact_result MUST STILL stamp kValidMagic + peer gid=17!
+        for (const bool fast_shmem : {false, true})
+        {
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true));
+            MockReplayTPContext mock_tp(/*deg=*/2, /*rank=*/1, fast_shmem);
+            const std::int32_t peer_gid = 17;
+            // Call 0 (seed): (tau, gid); Call 1 (top-1 gather): (gid, val).
+            mock_tp.setPeerPayloadForCall(0, 0, {9999.0f, std::bit_cast<float>(peer_gid)});
+            mock_tp.setPeerPayloadForCall(1, 0, {std::bit_cast<float>(peer_gid), 9999.0f});
+
+            std::vector<float> sentinel_logits(N, -55.25f);
+            CPULMHeadShadowCompactResult cr{};
+            CPULMHeadShadowRequest req{};
+            req.mode = CPULMHeadShadowMode::ExactCertified;
+            req.hidden = hidden.data();
+            req.local_logits = sentinel_logits.data();
+            req.vocab_offset = N;
+            req.full_vocab = N * 2;
+            req.tp_ctx = &mock_tp;
+            req.refine_top_k = 1;
+            req.compact_result = &cr;
+            req.compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+            req.skip_dense_logits_write = true;
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            auto fn = [&]() {
+                if (!engine.executeInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(fn(););
+            ASSERT_TRUE(ok.load());
+
+            EXPECT_EQ(mock_tp.callCount(), 2);
+            EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
+            EXPECT_EQ(cr.producer_tag, CPULMHeadShadowCompactResult::kProducerMain);
+            EXPECT_EQ(cr.global_top1_id, peer_gid);
+            EXPECT_FLOAT_EQ(cr.global_top1_val, 9999.0f);
+            for (int c = 0; c < N; ++c)
+                EXPECT_FLOAT_EQ(sentinel_logits[c], -55.25f);
+        }
     }
 }
 

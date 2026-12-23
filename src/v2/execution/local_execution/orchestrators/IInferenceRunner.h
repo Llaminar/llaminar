@@ -2456,6 +2456,18 @@ namespace llaminar2
         }
 
         /**
+         * @brief Opt in to Track 70 ExactCertified Q4_0 shadow-screened greedy argmax
+         *        for the next ordinary penalty-free CPU M=1 decode forward.
+         *
+         * Scoped strictly to greedy penalty-free decode steps so KLD, stochastic,
+         * penalized, and raw `logits()` callers always materialize full vocabulary logits.
+         */
+        virtual void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+        {
+            (void)enabled;
+        }
+
+        /**
          * @brief Consume a replicated main-logits publication without sampling it.
          *
          * A replicated LocalTP decode graph produces the same full-vocabulary
@@ -3425,6 +3437,9 @@ namespace llaminar2
          *         hard failure so it does not silently copy logits to host.
          */
         virtual int sampleGreedyOnDevice() { return -1; }
+
+        /** @brief Consume one-shot CPU ExactCertified shadow top-1 token if stamped by main LMHead. */
+        virtual std::optional<int> consumeCPUOrdinaryShadowTop1() { return std::nullopt; }
 
         /**
          * @brief Optional world-rank authority imposed by a global model graph.

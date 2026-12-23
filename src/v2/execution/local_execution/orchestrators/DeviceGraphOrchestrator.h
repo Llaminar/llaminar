@@ -2372,6 +2372,10 @@ namespace llaminar2
         bool flushPendingMTPWork() override;
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override
+        {
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = enabled;
+        }
         bool consumeUnusedReplicatedMainLogitsPublication() override;
         bool supportsMTPSpecStatePublication() const override;
         bool supportsDeviceResidentMTPSpecStatePublication() const override;
@@ -2957,6 +2961,7 @@ namespace llaminar2
          * @throws std::logic_error if no current scalar main row is published.
          */
         int sampleGreedyOnDevice() override;
+        std::optional<int> consumeCPUOrdinaryShadowTop1() override;
         int sampleOnDevice(const SamplingParams &params) override;
         int sampleOnDeviceAtLogicalPosition(
             const SamplingParams &params,
@@ -4016,6 +4021,7 @@ namespace llaminar2
             last_pos_offset_ = -1;
             defer_next_mtp_main_decode_sync_ = false;
             defer_all_position_verifier_sync_ = false;
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
             clearAllPendingLogitsStreams(reset_reason);
             clearCurrentMainLogitsPublication(reset_reason);
             std::fill(stochastic_target_distribution_streams_.begin(),
@@ -8098,6 +8104,7 @@ namespace llaminar2
         std::vector<std::shared_ptr<GpuExpertTransferStagingPool>> gpu_direct_transfer_staging_pools_;
         bool defer_next_mtp_main_decode_sync_ = false;
         bool defer_all_position_verifier_sync_ = false;
+        bool cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
 
         struct MTPTerminalHiddenRowSelectGraphCache
         {

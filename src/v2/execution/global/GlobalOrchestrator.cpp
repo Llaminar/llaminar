@@ -4279,6 +4279,13 @@ namespace llaminar2
         else
             stage_runners_.setMTPMainDecodeSyncDeferralAll(enabled);
     }
+    void GlobalOrchestrator::setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+    {
+        if(requiresOriginalRankGPUTransport())
+            generationTail().setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        else
+            stage_runners_.setCPUOrdinaryGreedyShadowArgmaxAll(enabled);
+    }
     void StageRunnerRegistry::setMTPAllPositionVerifierSyncDeferralAll(bool enabled)
     {
         // Hosted CPU ranks enter the same forward command even when their
@@ -4290,6 +4297,11 @@ namespace llaminar2
     {
         for(auto& entry:entries_)
             entry.runner->setMTPMainDecodeSyncDeferralEnabled(enabled);
+    }
+    void StageRunnerRegistry::setCPUOrdinaryGreedyShadowArgmaxAll(bool enabled)
+    {
+        for(auto& entry:entries_)
+            entry.runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
     }
     bool GlobalOrchestrator::commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,

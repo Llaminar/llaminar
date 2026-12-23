@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (51042..55992).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/mtp/MTPDraftDietConfig.h"
 #include "execution/mtp/MTPDraftShortlistBuilder.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
@@ -890,10 +891,39 @@ namespace llaminar2
                !supportsMTPSpecStatePublication();
     }
 
+    std::optional<int> DeviceGraphOrchestrator::consumeCPUOrdinaryShadowTop1()
+    {
+        if (state_.device_id.is_gpu() || !workspace_allocator_)
+            return std::nullopt;
+        DeviceWorkspaceManager *ws = workspace_allocator_->getDeviceWorkspace(state_.device_id);
+        if (!ws ||
+            !ws->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) ||
+            ws->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) <
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+        {
+            return std::nullopt;
+        }
+        auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+            ws->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+        if (!cr ||
+            cr->magic != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic ||
+            cr->producer_tag != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMain ||
+            cr->global_top1_id < 0)
+        {
+            return std::nullopt;
+        }
+        const int token = cr->global_top1_id;
+        cr->magic = 0;
+        cr->producer_tag = 0;
+        return token;
+    }
+
     int DeviceGraphOrchestrator::sampleGreedyOnDevice()
     {
         TensorBase *main_logits = requireCurrentMainLogits(
             DeviceLogitsSource::Main, "sampleGreedyOnDevice");
+        if (auto shadow_token = consumeCPUOrdinaryShadowTop1())
+            return *shadow_token;
 
         // The producer, not the allocated weight/shard geometry, owns the row.
         // CPU GlobalTP forward and prefix restore publish a gathered full row;

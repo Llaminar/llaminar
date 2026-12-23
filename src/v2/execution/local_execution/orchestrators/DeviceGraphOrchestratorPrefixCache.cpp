@@ -1083,14 +1083,17 @@ namespace llaminar2
                     ws->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
                 if (cr &&
                     cr->magic == cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic &&
-                    cr->local_count > 0 &&
+                    cr->producer_tag == cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMTP0 &&
+                    cr->local_count >= 0 &&
                     cr->local_count <= cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kMaxEntries &&
-                    cr->local_vocab_limit > 0)
+                    (cr->global_top1_id >= 0 || (cr->local_count > 0 && cr->local_vocab_limit > 0)))
                 {
                     cr->magic = 0; // consume-once so stale sparse IDs can never be reused
+                    cr->producer_tag = 0;
                     // Check whether in-place penalties mutated `MTP_LOGITS` (~8 float compares = 5 ns).
                     bool local_mutated = false;
-                    if (mtpSidecarLogitsAreColumnParallel() &&
+                    if (cr->local_count > 0 &&
+                        mtpSidecarLogitsAreColumnParallel() &&
                         static_cast<size_t>(cr->local_vocab_limit) <= mtp_logits->numel())
                     {
                         const float *local_ptr = mtp_logits->data();

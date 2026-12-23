@@ -336,7 +336,10 @@ namespace llaminar2
         if (retained_cpu_state_)
         {
             if (retained_cpu_state_->compact_result_ptr)
+            {
                 retained_cpu_state_->compact_result_ptr->magic = 0;
+                retained_cpu_state_->compact_result_ptr->producer_tag = 0;
+            }
             retained_cpu_state_->shadow_engine.resetSparseInitState();
         }
     }
@@ -360,7 +363,10 @@ namespace llaminar2
         if (retained_cpu_state_)
         {
             if (retained_cpu_state_->compact_result_ptr)
+            {
                 retained_cpu_state_->compact_result_ptr->magic = 0;
+                retained_cpu_state_->compact_result_ptr->producer_tag = 0;
+            }
             retained_cpu_state_->shadow_engine.resetSparseInitState();
         }
     }
@@ -431,6 +437,18 @@ namespace llaminar2
         auto *logits_base = dynamic_cast<TensorBase *>(params_.logits);
         if (!hidden_base || !logits_base)
             return;
+        if (bound_workspace_ &&
+            bound_workspace_->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
+            bound_workspace_->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+        {
+            retained_cpu_state_->compact_result_ptr =
+                static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+                    bound_workspace_->getBuffer(
+                        cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+            retained_cpu_state_->compact_result_ptr->magic = 0;
+            retained_cpu_state_->compact_result_ptr->producer_tag = 0;
+        }
         if (params_.seq_len == 1)
         {
             if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
@@ -459,17 +477,6 @@ namespace llaminar2
                                 kLMHeadDraftShortlistMaxExtraCols,
                                 static_cast<int>(ws_sz / sizeof(std::int32_t)) - 1);
                         }
-                    }
-                    if (bound_workspace_ &&
-                        bound_workspace_->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
-                        bound_workspace_->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
-                            sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
-                    {
-                        retained_cpu_state_->compact_result_ptr =
-                            static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
-                                bound_workspace_->getBuffer(
-                                    cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
-                        retained_cpu_state_->compact_result_ptr->magic = 0;
                     }
                     retained_cpu_state_->shadow_ready = true;
                     retained_cpu_state_->ready = true;
@@ -572,8 +579,15 @@ namespace llaminar2
                 sreq.refine_top_k = scfg.refine_top_k;
                 sreq.serial_partition_width = params_.serial_equivalent_partition_width;
                 sreq.compact_result = retained_cpu_state_->compact_result_ptr;
+                sreq.compact_producer_tag = scfg.compact_producer_tag;
+                sreq.skip_dense_logits_write = scfg.skip_dense_logits_write;
                 return retained_cpu_state_->shadow_engine.executeInTeam(
                     retained_cpu_state_->kernel->packedWeights(), sreq);
+            }
+            if (omp_get_thread_num() == 0 && retained_cpu_state_->compact_result_ptr)
+            {
+                retained_cpu_state_->compact_result_ptr->magic = 0;
+                retained_cpu_state_->compact_result_ptr->producer_tag = 0;
             }
             if (!retained_cpu_state_->multi_row_verifier)
             {
@@ -1207,7 +1221,8 @@ namespace llaminar2
             params_.cpu_shadow_screen->mode != 0 &&
             lm_m == 1)
         {
-            prepareForRetainedTeam(ctx);
+            if (!retained_cpu_state_ || !retained_cpu_state_->shadow_ready)
+                prepareForRetainedTeam(ctx);
             if (retained_cpu_state_ && retained_cpu_state_->shadow_ready && retained_cpu_state_->kernel)
             {
                 const auto &scfg = *params_.cpu_shadow_screen;
@@ -1227,6 +1242,9 @@ namespace llaminar2
                 sreq.tp_ctx = scfg.tp_ctx;
                 sreq.refine_top_k = scfg.refine_top_k;
                 sreq.serial_partition_width = params_.serial_equivalent_partition_width;
+                sreq.compact_result = retained_cpu_state_->compact_result_ptr;
+                sreq.compact_producer_tag = scfg.compact_producer_tag;
+                sreq.skip_dense_logits_write = scfg.skip_dense_logits_write;
                 bool ok = true;
                 OMP_LAYER_PARALLEL({
                     const bool res = retained_cpu_state_->shadow_engine.executeInTeam(
@@ -1235,6 +1253,22 @@ namespace llaminar2
                         ok = res;
                 });
                 return ok;
+            }
+        }
+
+        // Clear any previous CPU shadow compact result before non-shadow execution (prefill,
+        // stochastic, penalized, KLD, or verifier) so samplers never observe a stale token.
+        if (!params_.device_id.is_gpu() && bound_workspace_ &&
+            bound_workspace_->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
+            bound_workspace_->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+        {
+            auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+                bound_workspace_->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+            if (cr)
+            {
+                cr->magic = 0;
+                cr->producer_tag = 0;
             }
         }
 
@@ -1609,10 +1643,13 @@ namespace llaminar2
                     WorkspaceContentLifetime::SerialGraphFamily);
             }
         }
-        else if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
+        else if (!params_.device_id.is_gpu())
         {
-            if (params_.cpu_shadow_screen->mode ==
-                static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ShortlistQ4Shadow))
+            const bool has_shadow_cfg =
+                params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0;
+            if (has_shadow_cfg &&
+                params_.cpu_shadow_screen->mode ==
+                    static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ShortlistQ4Shadow))
             {
                 const auto ws_bytes = computeLMHeadShadowWorkspaceBytes(params_.vocab_size);
                 reqs.buffers.emplace_back(
@@ -1623,13 +1660,19 @@ namespace llaminar2
                     WorkspaceExecutionRegime::Any,
                     WorkspaceContentLifetime::SerialGraphFamily);
             }
-            reqs.buffers.emplace_back(
-                cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
-                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
-                64,
-                true,
-                WorkspaceExecutionRegime::Any,
-                WorkspaceContentLifetime::SerialGraphFamily);
+            // Always declare the ~3 KB compact shadow result buffer on CPU shards >= min vocab
+            // (and whenever shadow is configured) so WorkspaceDeclaration preflight and live
+            // greedy ExactCertified M=1 decode share identical SerialGraphFamily schemas.
+            if (has_shadow_cfg || params_.vocab_size >= kLMHeadShadowMinVocabShard)
+            {
+                reqs.buffers.emplace_back(
+                    cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
+                    sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
+                    64,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+            }
         }
 
         return reqs;

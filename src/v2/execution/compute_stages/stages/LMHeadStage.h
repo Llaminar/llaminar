@@ -105,6 +105,8 @@ namespace llaminar2
             int refine_top_k = 64;                   ///< Exact native refinement width (<= 64).
             ITPContext *tp_ctx = nullptr;            ///< Optional TP context for in-team compact gather.
             std::vector<std::int32_t> fallback_extra_cols; ///< Static offline special local cols when dynamic buf empty.
+            bool skip_dense_logits_write = false;    ///< Skip dense `-inf` init/writes when sampling directly from compact_result.
+            std::uint32_t compact_producer_tag = 2u; ///< Matches `CPULMHeadShadowCompactResult::kProducerMain` (1) / `kProducerMTP0` (2).
         };
 
         /** @brief Optional CPU multi-row greedy verifier compact shard-argmax contract (`M = 1..16`). */
