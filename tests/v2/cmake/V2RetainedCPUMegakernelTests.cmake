@@ -56,7 +56,8 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
 endforeach()
 
 add_executable(v2_test_cpu_mtp0_sidecar_replay
-    unit/execution/qwen4exp/Test__CPUMTP0SidecarReplay.cpp)
+    unit/execution/qwen4exp/Test__CPUMTP0SidecarReplay.cpp
+    unit/execution/qwen4exp/Test__CPUMTP0ShiftedKVMultiRowReplay.cpp)
 target_compile_features(v2_test_cpu_mtp0_sidecar_replay PRIVATE cxx_std_20)
 target_include_directories(v2_test_cpu_mtp0_sidecar_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(v2_test_cpu_mtp0_sidecar_replay PRIVATE llaminar2_core v2_core_gtest_main GTest::gtest OpenMP::OpenMP_CXX)

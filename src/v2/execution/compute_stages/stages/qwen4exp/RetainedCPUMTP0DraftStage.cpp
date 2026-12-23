@@ -1124,8 +1124,11 @@ namespace
                     if (pw.ref.binding_id != 0 && seen_prepared_ids.insert(pw.ref.binding_id).second)
                         contract.addPreparedWeight(pw.source_tensor, pw.store, pw.ref);
                 }
-                if (const auto *ws = dynamic_cast<const IWorkspaceConsumer *>(node->stage.get()))
-                    workspace_reqs.merge(ws->getWorkspaceRequirements(1, 0, 0));
+                if (CPUExecutionGeometry::local().isValid())
+                {
+                    if (const auto *ws = dynamic_cast<const IWorkspaceConsumer *>(node->stage.get()))
+                        workspace_reqs.merge(ws->getWorkspaceRequirements(1, 0, 0));
+                }
             }
         }
     };
@@ -5328,7 +5331,8 @@ namespace
     public:
         RetainedCPUMTP0ShiftedKVStage(MTP0ShiftedKVDecl decl,
                                       MTP0ContractedMetadata meta,
-                                      ITPContext *tp_ctx)
+                                      ITPContext *tp_ctx,
+                                      bool replicated_kv_weights)
             : IComputeStage(decl.kv.device_id),
               decl_(std::move(decl)),
               meta_(std::move(meta)),
@@ -5342,7 +5346,7 @@ namespace
                                      decl_.kv.n_k, decl_.kv.k, decl_.kv.original_output_slice_k);
             kv_projs_[1].bindFromRef(decl_.kv.wv, decl_.kv.prepared_store, *decl_.kv.prepared_ref_v,
                                      decl_.kv.n_v, decl_.kv.k, decl_.kv.original_output_slice_v);
-            if (tp_ctx_ && tp_ctx_->hasFastInTeamShmemAllgather())
+            if (replicated_kv_weights && tp_ctx_ && tp_ctx_->hasFastInTeamShmemAllgather())
             {
                 tp_degree_ = tp_ctx_->degree();
                 tp_rank_ = tp_ctx_->myIndex();
@@ -6122,8 +6126,24 @@ bool lowerRetainedCPUMTP0ShiftedKV(ComputeGraph &graph,
                                    const std::string &layerPrefix,
                                    const std::string &embeddingReady,
                                    const std::string &kvAppendTerminal,
-                                   ITPContext *tpCtx)
+                                   ITPContext *tpCtx,
+                                   bool replicatedKvWeights)
 {
+    const std::string kv_proj_name = layerPrefix + "kv_proj";
+    if (const auto *probe_node = graph.getNode(kv_proj_name))
+    {
+        if (const auto *probe_s = dynamic_cast<const FusedQKVGEMMStage *>(probe_node->stage.get()))
+        {
+            const int m = probe_s->getParams().m;
+            if (m >= 2 && m <= 16)
+            {
+                return detail::lowerRetainedCPUMTP0ShiftedKVMultiRow(
+                    graph, mtpPrefix, layerPrefix, embeddingReady, kvAppendTerminal, tpCtx,
+                    replicatedKvWeights);
+            }
+        }
+    }
+
     MTP0ShiftedKVDecl decl{};
     if (!discoverMTP0InputMix(graph, mtpPrefix, embeddingReady, decl.input_mix))
         return false;
@@ -6132,7 +6152,6 @@ bool lowerRetainedCPUMTP0ShiftedKV(ComputeGraph &graph,
     if (!discoverMTP0HCRegion(graph, attn_norm_name, {}, decl.hc_attn))
         return false;
 
-    const std::string kv_proj_name = layerPrefix + "kv_proj";
     const std::string k_norm_name = layerPrefix + "k_norm";
     std::string rope_name = layerPrefix + "k_rope";
     if (!graph.getNode(rope_name) && graph.getNode(layerPrefix + "rope"))
@@ -6194,7 +6213,7 @@ bool lowerRetainedCPUMTP0ShiftedKV(ComputeGraph &graph,
     meta.absorb(graph, member_names);
 
     auto replacement = std::make_unique<RetainedCPUMTP0ShiftedKVStage>(
-        std::move(decl), std::move(meta), tpCtx);
+        std::move(decl), std::move(meta), tpCtx, replicatedKvWeights);
 
     GraphComposer composer(graph);
     std::vector<GraphNodeRef> members;
