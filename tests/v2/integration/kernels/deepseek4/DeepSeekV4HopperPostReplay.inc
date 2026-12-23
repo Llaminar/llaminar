@@ -765,6 +765,7 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
         ASSERT_EQ(params.gridDim.x, flow ? decode_flow::PostAttentionSchedule::kGrid : std::min(258u, unsigned(resident * (hardware.multiProcessorCount - 1))));
         ASSERT_TRUE(graph.instantiate());
         std::vector<float> first;
+        std::uint32_t replays = 0; // launches of this captured graph, counted where they happen
         // Low and Tie select the same IDs on different placement banks. The
         // last High restores the original router and must reproduce every byte.
         enum class Ranking { High, Low, Tie, AllUnderflow, OneSurvivor };
@@ -774,6 +775,7 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
             const bool masked = mode == Ranking::AllUnderflow || mode == Ranking::OneSurvivor;
             if (masked && topK != 6) continue;
             SCOPED_TRACE(static_cast<int>(mode));
+            ++replays;
             r.active_bank = mode == Ranking::Low || mode == Ranking::OneSurvivor ? 1u : 0u;
             r.banks[r.active_bank].epoch = ++r.active_epoch;
             std::vector<float> scores(experts);
@@ -877,7 +879,7 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
         {
             std::uint32_t launches = 0;
             std::memcpy(&launches, download(bank).data() + offsetof(decode_flow::PostAttentionBank, signals) + offsetof(decode_flow::Signals, launches), 4u);
-            ASSERT_EQ(launches, 4u) << "every launch must close its own number";
+            ASSERT_EQ(launches, replays) << "every launch must close its own number";
         }
     }
 }
