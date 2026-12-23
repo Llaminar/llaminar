@@ -52,6 +52,31 @@ struct TempDir
     TempDir &operator=(const TempDir &) = delete;
 };
 
+/** @brief The store's file of one extent. */
+std::string extentPath(const std::string &directory, const PagedKVArchiveExtentKey &key)
+{
+    auto path = directory + "/" + prefixHashHex(key.digest) + "." + std::to_string(key.namespace_id) + "." +
+        std::to_string(key.generation);
+    if (key.layer >= 0)
+        path += ".k" + std::to_string(static_cast<unsigned>(key.kind)) + ".r" +
+            std::to_string(static_cast<unsigned>(key.role)) + ".l" + std::to_string(key.layer) +
+            ".p" + std::to_string(key.part);
+    return path;
+}
+
+/** @brief Silent media damage: one payload bit changes, the size does not. */
+void flipLastByte(const std::string &path)
+{
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(file.good()) << path;
+    file.seekg(-1, std::ios::end);
+    const char last = static_cast<char>(file.get());
+    file.seekp(-1, std::ios::end);
+    file.put(static_cast<char>(last ^ 1));
+    file.flush();
+    ASSERT_TRUE(file.good()) << path;
+}
+
 struct SlotFixture
 {
     TempDir dir;
@@ -540,14 +565,8 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_EQ(terminal.kind, PagedKVSectionKind::TerminalRow);
     EXPECT_EQ(terminal.bytes, pagedKVArchiveExtentBytes(PagedKVSectionHeader::kBytes + 4 * sizeof(float)));
     const auto charge = quota.bytesAdmitted();
-    rec->head_extents.push_back(terminal);
-    ASSERT_FALSE(owner.admitSlot(0, 5, "", second, restored, error, &seen));
-    EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
-    EXPECT_EQ(owner.bindingFor(0), nullptr);
-    EXPECT_EQ(quota.bytesAdmitted(), charge);
-    EXPECT_EQ(rec->terminal, nullptr);
     // A record without a terminal row is a KV-only hit, never a guess.
-    rec->head_extents.resize(1);
+    rec->head_extents = {stored.front(), stored.back()};
     ASSERT_TRUE(owner.admitSlot(0, 7, "", second, restored, error, &seen)) << error;
     EXPECT_EQ(restored, 7);
     EXPECT_TRUE(seen.terminal_logits.empty());
@@ -564,6 +583,15 @@ TEST(PooledServingSlotOwner, TerminalRowsFollowCompactedRecordsAndTypedDiskCusto
     ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
     EXPECT_EQ(quota.bytesAdmitted(), charge);
     EXPECT_EQ(quota.count(), 6u);
+    // Two rows name no single first decision: the request fails, precisely,
+    // and the content is never offered again.
+    rec = owner.flow().mutableRecord(0, identity(second));
+    ASSERT_NE(rec, nullptr);
+    rec->head_extents.push_back(terminal);
+    ASSERT_FALSE(owner.admitSlot(0, 5, "", second, restored, error, &seen));
+    EXPECT_NE(error.find("terminal logits"), std::string::npos) << error;
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    EXPECT_TRUE(owner.flow().record(0, identity(second))->head_extents.empty());
 }
 
 /** @test The index outgrows the seats: one seat keeps several idle prompts.
@@ -892,27 +920,39 @@ TEST(PooledServingSlotOwner, HybridHitsRestorePagesAndRecurrentStateAtOneBoundar
     EXPECT_EQ(disk->snapshot().used_bytes, quota.bytesAdmitted());
     EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Read), 0u);
     const auto id = hashPrefixBytes(prompt.data(), prompt.size() * sizeof(int32_t));
-    auto *record = owner.flow().mutableRecord(0, id);
-    ASSERT_NE(record, nullptr);
-    const auto extents = record->head_extents;
-    std::swap(record->head_extents[4], record->head_extents[5]); // Layer order of the prompt end.
-    ASSERT_FALSE(h.admit(0, 4, prompt));
-    EXPECT_NE(h.error.find("recurrent checkpoint"), std::string::npos) << h.error;
-    EXPECT_EQ(owner.bindingFor(0), nullptr);
-    EXPECT_EQ(h.stateBytes(0), zero);
-    record->head_extents = extents;
-    record->head_extents.erase(record->head_extents.end() - 2); // The last recurrent layer.
-    ASSERT_FALSE(h.admit(0, 5, prompt));
-    EXPECT_EQ(owner.bindingFor(0), nullptr);
-    EXPECT_EQ(h.stateBytes(0), zero);
-    record->head_extents = extents;
-    EXPECT_EQ(quota.count(), 7u);
-
     check(h.prompt(19, 30, 6), 16, at16, "disk");
     check(prompt, 20, at20, "disk");
     EXPECT_EQ(quota.count(), 7u) << "a hit only reads its durable copy";
     EXPECT_GT(bytes_of(disk, PrefixTierEvent::Read), 0u);
     EXPECT_EQ(bytes_of(disk, PrefixTierEvent::Eviction), 0u);
+
+    // Damage to any part fails one request and leaves neither half in the
+    // seat. The whole record goes, and the next request computes the prompt.
+    // Extents: pages, terminal row, two layers per boundary, manifest.
+    for (const auto &[extent, remove] : {std::pair{0, false}, std::pair{1, true}, std::pair{4, true}, std::pair{5, false}})
+    {
+        SCOPED_TRACE(extent);
+        const auto *record = owner.flow().record(0, id);
+        ASSERT_NE(record, nullptr);
+        const auto path = extentPath(h.fx.dir.path, record->head_extents.at(extent));
+        if (remove)
+            ASSERT_TRUE(std::filesystem::remove(path));
+        else
+            flipLastByte(path);
+        ASSERT_FALSE(h.admit(0, 4, prompt));
+        EXPECT_FALSE(h.error.empty());
+        EXPECT_EQ(owner.bindingFor(0), nullptr);
+        EXPECT_EQ(h.stateBytes(0), zero);
+        EXPECT_EQ(owner.flow().record(0, id), nullptr);
+        EXPECT_EQ(quota.count(), 0u);
+        ASSERT_TRUE(h.admit(0, 5, prompt)) << h.error;
+        EXPECT_EQ(h.restored, 0);
+        (void)h.prefill(0, prompt, 1);
+        ASSERT_TRUE(owner.demoteSlot(0, h.error)) << h.error;
+        ASSERT_TRUE(h.bank->resetSeat(0));
+        ASSERT_TRUE(owner.flow().reclaimIdleFrames(h.fx.pool_frames).satisfied);
+        ASSERT_EQ(quota.count(), 7u);
+    }
 }
 
 /** @test A restarted server finds complete records again: pages, recurrent
@@ -1297,6 +1337,107 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
     owner.releaseSlot(1);
     EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_hits_disk"), 0.0);
     EXPECT_EQ(fx.instance->diskStore(), nullptr);
+}
+
+/** @test A full pool is the normal state of a cache. A RAM hit that ends inside
+ * a page copies that page into one private frame, which an older idle prompt
+ * gives up. The source itself is never the victim, even when it ranks lowest. */
+TEST(PooledServingSlotOwner, RamHitInsideAPageWorksInAFullPool)
+{
+    for (const bool disk : {false, true})
+        for (const bool oldest : {false, true})
+        {
+            SCOPED_TRACE(std::string(disk ? "disk" : "ram only") + (oldest ? ", oldest source" : ", newest source"));
+            SlotFixture fx(2, disk, 40 * 1024);
+            auto &pool = fx.instance->pool();
+            PooledServingSlotOwner owner(*fx.instance, 2, 42, fx.pool_frames, fx.pool_frames, fx.pool_frames);
+            std::string error;
+            int restored = -1;
+            // Few long prompts: the fixture has only eight page-table roots.
+            std::vector<std::vector<int32_t>> prompts;
+            while (const auto free = pool.unprotectedFrames())
+            {
+                ASSERT_LT(prompts.size(), 6u) << "the pool never filled";
+                const int rows = 8 * static_cast<int>(std::min<std::size_t>(free, 7));
+                prompts.emplace_back(rows, static_cast<int32_t>(100 + prompts.size()));
+                ASSERT_TRUE(owner.admitSlot(0, prompts.size(), "", prompts.back(), restored, error)) << error;
+                ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+                    std::array{publishArchive(*fx.instance, rows, static_cast<int>(prompts.size()))}, 0, 0));
+                ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+            }
+            ASSERT_GT(prompts.size(), 2u);
+            PooledServingObservation seen;
+            const auto &prompt = oldest ? prompts.front() : prompts.back();
+            const int rows = static_cast<int>(prompt.size()) - 1;
+            ASSERT_TRUE(owner.admitSlot(0, 900, "", prompt, restored, error, &seen)) << error;
+            EXPECT_EQ(restored, rows);
+            EXPECT_EQ(seen.source_tier, "ram");
+            EXPECT_EQ(owner.bindingFor(0)->position(), rows);
+        }
+}
+
+/** @test When running requests hold every other frame, a hit ends earlier
+ * instead of failing: at the last whole page in RAM, or at the pages that fit
+ * from disk. */
+TEST(PooledServingSlotOwner, HitEndsEarlierWhenRunningRequestsHoldTheFrames)
+{
+    for (const bool disk : {false, true})
+    {
+        SCOPED_TRACE(disk);
+        SlotFixture fx(3, true, 40 * 1024);
+        auto &pool = fx.instance->pool();
+        PooledServingSlotOwner owner(*fx.instance, 3, 42, 4, 4, fx.pool_frames);
+        std::string error;
+        int restored = -1;
+        std::vector<int32_t> prompt(29);
+        for (int i = 0; i < 29; ++i) prompt[i] = 100 + i;
+        ASSERT_TRUE(owner.admitSlot(0, 1, "", prompt, restored, error)) << error;
+        ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 29)}, 0, 0));
+        ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+        if (disk) ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
+        // Two running requests leave no frame in RAM mode and two in disk mode.
+        const auto keep = disk ? 2u : 0u;
+        for (int slot : {1, 2})
+        {
+            const int rows = 8 * static_cast<int>(std::min<std::size_t>(pool.unprotectedFrames() - keep, 8));
+            const std::vector<int32_t> other(rows, 9000 + slot);
+            ASSERT_TRUE(owner.admitSlot(slot, 10 + slot, "", other, restored, error)) << error;
+            ASSERT_TRUE(owner.bindingFor(slot)->importPrefix(
+                std::array{publishArchive(*fx.instance, rows, 50 + slot)}, 0, 0));
+        }
+        ASSERT_EQ(pool.unprotectedFrames(), keep) << "two running requests must fill the rest";
+        PooledServingObservation seen;
+        ASSERT_TRUE(owner.admitSlot(0, 2, "", prompt, restored, error, &seen)) << error;
+        EXPECT_EQ(restored, disk ? 16 : 24);
+        EXPECT_EQ(seen.source_tier, disk ? "disk" : "ram");
+        EXPECT_EQ(owner.bindingFor(0)->position(), restored);
+    }
+}
+
+/** @test A damaged extent fails the request that needed it, with the reason. The
+ * record can never become valid again, so it leaves the index and the disk:
+ * the next request for the same prompt computes it. */
+TEST(PooledServingSlotOwner, DamagedExtentFailsOnceAndLeavesTheIndex)
+{
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 4, 4, fx.pool_frames);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 1, "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 10)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.flow().reclaimIdleFrames(fx.pool_frames).satisfied);
+    const auto id = hashPrefixBytes(prompt.data(), prompt.size() * sizeof(int32_t));
+    ASSERT_NE(owner.flow().record(0, id), nullptr);
+    flipLastByte(extentPath(fx.dir.path, owner.flow().record(0, id)->head_extents.front()));
+    EXPECT_FALSE(owner.admitSlot(0, 2, "", prompt, restored, error));
+    EXPECT_NE(error.find("digest"), std::string::npos) << error;
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    ASSERT_TRUE(owner.admitSlot(0, 3, "", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 0);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    owner.releaseSlot(0);
 }
 
 /** @test A prompt that cannot be retained is not cached, and nothing more: the
@@ -2032,31 +2173,35 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
     EXPECT_EQ(rows.pooled_demote_calls, 1); // retirement demoted exactly once
 }
 
-/** @test R55 (finding 4a): a concurrent IDENTICAL prompt with a live cold
- * record is REFUSED precisely — never removes/aliases the mutable record to
- * two bindings. After the first request releases, the same prefix admits
- * fresh (the record is idle metadata; no store content existed). */
-TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
+/** @test An identical prompt beside a producer that has no rows yet computes its
+ * own. The two seats never alias each other, the first to finish retains the
+ * prompt once, and the second finds it already retained. */
+TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptsComputeIndependently)
 {
-    SlotFixture fx(2);
-    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 8);
+    SlotFixture fx(3);
+    PooledServingSlotOwner owner(*fx.instance, 3, 42, 4, 8, fx.pool_frames);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 301, "24h", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 0);
-    // Same prompt + key while slot 0 is LIVE (no store yet): refuse.
-    EXPECT_FALSE(owner.admitSlot(1, 302, "24h", prompt, restored, error));
-    EXPECT_NE(error.find("in active use"), std::string::npos) << error;
-    EXPECT_TRUE(owner.bindingFor(0) != nullptr); // The live request is intact.
-    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
-    // The original request retires (release): the record becomes idle; the
-    // same prefix admits fresh afterwards.
-    owner.releaseSlot(0);
-    restored = -1;
-    error.clear();
-    ASSERT_TRUE(owner.admitSlot(1, 303, "24h", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 0);
+    for (const int slot : {0, 1})
+    {
+        ASSERT_TRUE(owner.admitSlot(slot, 301 + slot, "24h", prompt, restored, error)) << error;
+        EXPECT_EQ(restored, 0);
+    }
+    EXPECT_EQ(owner.flow().count(), 1u);
+    for (const int slot : {0, 1})
+        ASSERT_TRUE(owner.bindingFor(slot)->importPrefix(std::array{publishArchive(*fx.instance, 8, 5)}, 0, 0));
+    EXPECT_NE(owner.bindingFor(0)->publication().snapshot.pageAt(0)->frameIdentity().index,
+              owner.bindingFor(1)->publication().snapshot.pageAt(0)->frameIdentity().index);
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(owner.bindingFor(1)->position(), 8);
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    EXPECT_EQ(owner.flow().count(), 1u);
+    EXPECT_EQ(fx.instance->pool().unprotectedFrames(), fx.pool_frames - 1);
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(2, 303, "24h", prompt, restored, error, &seen)) << error;
+    EXPECT_EQ(restored, 7);
+    EXPECT_EQ(seen.source_tier, "ram");
 }
 
 /** @test R55 (finding 4b): bounded metadata is a RETENTION cache, never a
@@ -2381,11 +2526,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
     auto *mutable_rec = owner.flow().mutableRecord(0, pfx1);
     std::string victim_path;
     {
-        const auto &ext = mutable_rec->head_extents[0];
-        victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
-            std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
-        if (ext.layer >= 0)
-            victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+        victim_path = extentPath(fx.dir.path, mutable_rec->head_extents[0]);
         mutable_rec->pending_retire = mutable_rec->head_extents;
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.
@@ -2442,11 +2583,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
     ASSERT_EQ(mutable_rec->head_extents.size(), 2u); // Pages and manifest.
     std::string victim_path;
     {
-        const auto &ext = mutable_rec->head_extents[0];
-        victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
-            std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
-        if (ext.layer >= 0)
-            victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+        victim_path = extentPath(fx.dir.path, mutable_rec->head_extents[0]);
         mutable_rec->pending_retire = mutable_rec->head_extents;
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.

@@ -4,6 +4,7 @@
  */
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/prefix_cache/BlockHash.h"
+#include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -390,7 +391,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // deep into decode can share fewer tokens than a shorter idle record.
     // Only the exact prompt owns its first-decision logits. A longer
     // matching entry supplies KV, never the shorter prompt's decision.
-    const bool exact = rec && flow_->terminalEnabled() &&
+    bool exact = rec && flow_->terminalEnabled() &&
         // A row dropped under pressure leaves a KV-only hit. A stored row is
         // read only together with the stored pages of an idle prompt.
         (rec->terminal || (!rec->live && !rec->ram && flow_->hasTerminal(*rec) &&
@@ -434,6 +435,40 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = "pooled terminal checkpoint lacks a complete prompt or decision destination";
         return false;
     }
+    // A reclaim can compact the record array or take the source itself as its
+    // victim, so a retained source is pinned while frames are found for it.
+    struct SourcePin
+    {
+        PooledKVPrefixFlow &flow;
+        const RetentionEntryKey key;
+        const bool held;
+        SourcePin(PooledKVPrefixFlow &owner, RetentionEntryKey source)
+            : flow(owner), key(source), held(owner.takeHolder(source.namespace_id, source.entry_id)) {}
+        ~SourcePin() { if (held) (void)flow.dropHolder(key.namespace_id, key.entry_id); }
+        SourcePin(const SourcePin &) = delete;
+        SourcePin &operator=(const SourcePin &) = delete;
+    };
+    // A RAM hit shares whole pages and copies a clipped last one into a private
+    // frame; a disk hit needs a frame for every page. Idle prompts give those
+    // up. When running requests hold the rest, the hit ends earlier and the
+    // remaining tokens are computed: a full pool never fails a request.
+    const auto page = static_cast<std::size_t>(page_tokens_);
+    const bool resident = attach_rows > 0 && (live || stem->ram);
+    if (attach_rows > 0 && (!resident || attach_rows % page))
+    {
+        const auto source = live ? live_key : stem->owner_key;
+        const SourcePin pin(*flow_, source);
+        const auto frames = resident ? 1 : (attach_rows + page - 1) / page;
+        if (!flow_->reclaimIdleFrames(frames).satisfied)
+        {
+            const auto fits = resident ? attach_rows / page * page
+                                       : std::min(attach_rows, instance_.pool().unprotectedFrames() * page);
+            attach_rows = flow_->reusableRows(*flow_->record(source.namespace_id, source.entry_id), fits);
+            exact = false;
+        }
+        if (!live) stem = flow_->mutableRecord(source.namespace_id, source.entry_id);
+        rec = flow_->record(ns, prefix);
+    }
     // Recurrent state is the second half of a hybrid hit: both halves come
     // from one record at one boundary, or the seat stays closed.
     std::vector<PooledRecurrentCheckpoint> inherited;
@@ -466,31 +501,25 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     else if (attach_rows > 0 ||
         (!recurrent_ && need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
     {
-        // Pin the source during reclaim, which can compact the record array
-        // or evict disk records. A one-token hit authenticates zero rows.
-        const auto source_ns = need ? stem->namespace_id : ns;
-        const auto source_prefix = need ? stem->prefix_id : prefix;
-        if (!flow_->takeHolder(source_ns, source_prefix))
+        // A one-token hit authenticates zero rows.
+        const auto source = need ? stem->owner_key : RetentionEntryKey{ns, prefix};
+        bool restored = false;
         {
-            error = "pooled disk source disappeared before restore";
+            const SourcePin pin(*flow_, source);
+            restored = flow_->restore(source.namespace_id, source.entry_id, *binding, &error, attach_rows,
+                           nullptr, start, *resolution.intent) &&
+                restore_recurrent(source);
+        }
+        if (!restored)
+        {
+            // This request needed the stored copy and reports why it is
+            // unusable. It can never become valid again, so it must not fail
+            // the next request for the same prompt too.
+            LOG_WARN("[PooledServingSlotOwner] Dropped an unreadable cached prompt from disk: " << error);
+            PerfStatsCollector::addCounter("prefix_kv", "pooled_damaged_discards", 1.0, "pooled_prefix", "cpu");
+            (void)flow_->discardStored(source);
             return false;
         }
-        struct SourcePin
-        {
-            PooledKVPrefixFlow &flow;
-            std::uint64_t ns, prefix;
-            ~SourcePin() { (void)flow.dropHolder(ns, prefix); }
-        } pin{*flow_, source_ns, source_prefix};
-        const auto page = static_cast<std::size_t>(page_tokens_);
-        if (!flow_->reclaimIdleFrames((attach_rows + page - 1) / page).satisfied)
-        {
-            error = "pooled disk restore cannot reserve its matching prefix frames";
-            return false;
-        }
-        if (!flow_->restore(source_ns, source_prefix, *binding, &error, attach_rows, nullptr,
-                start, *resolution.intent) ||
-            !restore_recurrent({source_ns, source_prefix}))
-            return false;
         hit = disk = true;
     }
     else if (!recurrent_ && need == 0 && rec && rec->ram)
@@ -498,14 +527,8 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         flow_->recordUse(rec->owner_key, start, *resolution.intent);
         hit = true;
     }
-    // One-token prompts have no pre-terminal history to share, and a hybrid
-    // peer may have saved no boundary. Each holder then computes its own
-    // rows without aliasing a peer.
-    else if (!recurrent_ && need > 0 && rec && rec->live)
-    {
-        error = "pooled prefix is in active use by another slot (concurrent identical prompt)";
-        return false;
-    }
+    // Without a usable source every holder of an identical prompt computes its
+    // own rows in its own seat. The record only counts its holders.
 
     if (exact)
     {

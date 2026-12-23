@@ -1007,6 +1007,27 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
     return false;
 }
 
+bool PooledKVPrefixFlow::discardStored(RetentionEntryKey key)
+{
+    auto *rec = findRecord(key.namespace_id, key.entry_id);
+    if (!rec) return true;
+    auto owned = std::move(rec->head_extents);
+    owned.insert(owned.end(), rec->tail_extents.begin(), rec->tail_extents.end());
+    owned.insert(owned.end(), rec->pending_retire.begin(), rec->pending_retire.end());
+    auto *store = instance_.diskStore();
+    std::erase_if(owned, [&](const auto &extent) { return store && store->retire(extent); });
+    rec->head_extents.clear();
+    rec->tail_extents.clear();
+    rec->pending_retire = std::move(owned);
+    rec->stored_rows = 0;
+    rec->resident_head_rows = 0;
+    std::erase_if(rec->checkpoints, [](const auto &c) { return !c.image; });
+    for (auto &checkpoint : rec->checkpoints) checkpoint.stored = false;
+    if (!rec->pending_retire.empty()) return false;
+    if (!rec->ram && !rec->holders && !rec->live) (void)removeRecord(key.namespace_id, key.entry_id);
+    return true;
+}
+
 PooledPrefixRecord *PooledKVPrefixFlow::mutableRecord(
     std::uint64_t ns, std::uint64_t prefix)
 {
@@ -1123,57 +1144,19 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         if (needed_bytes && !wouldAdmitAfterRetire(store.quota(), needed_bytes,
                 victim_bytes, victim_count, needed_slots))
             continue; // A small victim cannot free enough: next candidate.
-        // R55 (finding 5): retire EVERY owned extent; a REAL retire failure
-        // keeps the extent OWNED — the failed keys move into the record's
-        // pending_retire (R51), successful frees release their quota, and the
-        // RECORD IS NOT REMOVED (never unowned quota; a silent clear would
-        // strand admitted bytes). Only a complete retire removes the victim.
-        bool any_success = false;
-        bool any_failure = false;
-        std::vector<PagedKVArchiveExtentKey> failed;
-        auto attempt = [&](const std::vector<PagedKVArchiveExtentKey> &extents) {
-            for (const auto &extent : extents)
-            {
-                if (store.retire(extent))
-                    any_success = true;
-                else
-                {
-                    any_failure = true;
-                    failed.push_back(extent);
-                }
-            }
-        };
-        attempt(rec->head_extents);
-        attempt(rec->tail_extents);
-        attempt(rec->pending_retire);
-        if (any_failure)
-        {
-            rec->pending_retire = std::move(failed);
-            std::erase_if(rec->checkpoints, [](const auto &c) { return !c.image; });
-            for (auto &checkpoint : rec->checkpoints) checkpoint.stored = false;
-            rec->head_extents.clear();
-            rec->tail_extents.clear();
-            rec->stored_rows = 0;
-            rec->resident_head_rows = 0;
-            continue; // The victim survives (owned pending); next candidate.
-        }
-        rec->head_extents.clear();
-        rec->tail_extents.clear();
-        rec->pending_retire.clear();
-        rec->stored_rows = 0;
-        rec->resident_head_rows = 0;
-        const bool any = any_success;
-        if (victim_bytes) flow.observeDisk(PrefixTierEvent::Eviction, victim_bytes);
+        // Every owned extent is retired. One that cannot be removed stays
+        // owned by its record, which survives, and the next candidate is tried.
         const bool expired_victim = owner.expired(key, now);
+        if (!flow.discardStored(key))
+            continue;
+        if (victim_bytes) flow.observeDisk(PrefixTierEvent::Eviction, victim_bytes);
         PerfStatsCollector::addCounter("prefix_kv",
             expired_victim ? "pooled_expired_discards" : "pooled_class_discards",
             1.0, "pooled_prefix", "cpu");
-        // R53b F-owner / R53a F1-carried: ONE removal contract — removeRecord
-        // releases BOTH the flow slot and the owner entry; a later
-        // same-prefix request re-admits fresh (never a zombie duplicate).
-        if (!flow.removeRecord(key.namespace_id, key.entry_id))
-            return any;
-        return any;
+        // A disk deficit is covered now, and a RAM backing stays useful. A
+        // metadata deficit needs the record itself gone.
+        if (!needed_bytes) (void)flow.removeRecord(key.namespace_id, key.entry_id);
+        return true;
     }
     return false;
 }

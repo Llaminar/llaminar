@@ -394,6 +394,13 @@ public:
      * bounded metadata slot is freed (count_--, erase) — a later same-prefix
      * request re-admits fresh instead of duplicate-refusing on a zombie. */
     bool removeRecord(std::uint64_t namespace_id, std::uint64_t prefix_id);
+    /**
+     * @brief Drop a record's disk copy, and the record itself when no RAM
+     *        backing and no holder keeps it.
+     * @return False when an extent could not be removed. The record then has no
+     *         disk content but still owns that extent (pending retirement).
+     */
+    bool discardStored(RetentionEntryKey key);
     /** @brief Mutable record access for the flow's own cascade/discard
      * paths (exact retire + owner remove — never a caller public surface). */
     PooledPrefixRecord *mutableRecord(std::uint64_t namespace_id,
