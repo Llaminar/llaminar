@@ -70,7 +70,7 @@
         EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device, bad, generation), std::invalid_argument);
     }
 
-    struct Result { std::vector<float> slots, weights, shared, routed, combined; std::vector<int> inverse; };
+    struct Result { std::vector<float> slots, weights, shared, routed, combined, ids; std::vector<int> inverse; };
     const auto run = [&](ll::CUDAGraphCapture &capture, const std::vector<ll::DeviceMoELayerRuntime> &placement, Result &out) {
         const std::vector<float> fill(slots * hidden, untouched);
         uploadInput(runtime, placement);
@@ -79,7 +79,7 @@
         uploadInput(prior, priorValues);
         ASSERT_TRUE(capture.launch());
         CUDA_OK(cudaStreamSynchronize(stream_));
-        out = {download(canonical), download(weights), download(shared), download(routed), download(combined), download(inverse)};
+        out = {download(canonical), download(weights), download(shared), download(routed), download(combined), download(ids), download(inverse)};
     };
     const auto record = [&](ll::CUDAGraphCapture &capture, int rows, bool cpuExperts) {
         const auto exact = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device, exactBinding(rows, cpuExperts), generation);
@@ -123,10 +123,20 @@
             ASSERT_EQ(std::bit_cast<std::uint32_t>(float(sum)), std::bit_cast<std::uint32_t>(local.routed[cell])) << "routed sum at " << cell;
             ASSERT_EQ(std::bit_cast<std::uint32_t>(float(total)), std::bit_cast<std::uint32_t>(local.combined[cell])) << "FFN sum at " << cell;
         }
+        // A row holds exactly its table's experts, ordered by router weight. Placement must not change that order.
+        for (int row = 0; row < rows; ++row)
+        {
+            std::vector<int> expected(routes.begin() + row * topK, routes.begin() + (row + 1) * topK), chosen(topK);
+            std::transform(mixed.ids.begin() + row * topK, mixed.ids.begin() + (row + 1) * topK, chosen.begin(), [](float id) { return static_cast<int>(id); });
+            std::ranges::sort(expected);
+            std::ranges::sort(chosen);
+            ASSERT_EQ(chosen, expected) << "experts of row " << row;
+        }
+        EXPECT_TRUE(same(mixed.ids, local.ids, 0, liveSlots) && same(mixed.weights, local.weights, 0, liveSlots));
         std::size_t owned = 0;
         for (std::size_t slot = 0; slot < liveSlots; ++slot)
         {
-            const bool cpu = external(routes[slot]);
+            const bool cpu = external(static_cast<int>(mixed.ids[slot]));
             owned += !cpu;
             EXPECT_EQ(mixed.inverse[slot] == -1, cpu) << slot;
             const auto *actual = mixed.slots.data() + slot * hidden;
