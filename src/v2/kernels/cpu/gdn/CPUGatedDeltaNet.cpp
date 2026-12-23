@@ -135,7 +135,7 @@ namespace llaminar2
     bool CPUGatedDeltaNet::resetGPUState(void *stream)
     {
         (void)stream;
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         request_state_bank_.clear();
         request_state_size_ = 0;
         request_state_capacity_ = 0;
@@ -176,7 +176,7 @@ namespace llaminar2
 
     void CPUGatedDeltaNet::bindVerifierStateCaptureWorkspace(float *workspace, int rows, int state_size)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         verifier_state_capture_ = workspace;
         verifier_state_capture_rows_ = rows;
         verifier_state_capture_size_ = state_size;
@@ -193,7 +193,7 @@ namespace llaminar2
      */
     void CPUGatedDeltaNet::bindCPUSharedStateCapture(float *slots,size_t slot_floats,int rows)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if ((slots && (!slot_floats || rows<=0 || rows>std::numeric_limits<int>::max()-8)) ||
             (!slots && (slot_floats || rows)) || slot_floats>std::numeric_limits<size_t>::max()/sizeof(float))
             throw std::invalid_argument("CPU shared epoch capture requires complete admitted slot binding");
@@ -214,7 +214,7 @@ namespace llaminar2
      */
     bool CPUGatedDeltaNet::prepareShared(int requests,int width,int heads,int dk,int dv)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         const CPUGDNStateLayout l(heads,dk,dv);
         if (requests<=0 || shared_rows_<=0 || shared_rows_%requests || width>shared_rows_/requests) return false;
         shared_live_width_=width;
@@ -800,7 +800,7 @@ namespace llaminar2
         float *output, float *state,
         int n_heads, int d_k, int d_v, bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!q || !k || !v || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
@@ -858,7 +858,12 @@ namespace llaminar2
         };
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (capture) shared_valid_=true;
+        if (capture)
+        {
+            shared_valid_ = true;
+            shared_preserved_initial_bank_ = state;
+            shared_preserved_slots_ = shared_slots_;
+        }
         return true;
     }
 
@@ -870,7 +875,7 @@ namespace llaminar2
         int seq_len, int n_heads, int d_k, int d_v,
         int chunk_size, bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
         const int state_floats = CPUGDNStateLayout(n_heads, d_k, d_v).floats();
@@ -920,7 +925,7 @@ namespace llaminar2
         int global_v_head_offset, int chunk_size,
         bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!merged_qkv || seq_len <= 0 || n_k_heads <= 0 ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0)
         {
@@ -1079,7 +1084,7 @@ namespace llaminar2
         int n_heads, int d_k, int d_v, bool use_qk_l2norm,
         const int *host_request_seq_lens)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!alpha || !beta_raw || !A_log || !dt_bias || !output || !state || !host_request_seq_lens ||
             request_count <= 0 || request_seq_len <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0 ||
             d_k > 512 || d_v > 512 || request_seq_len > std::numeric_limits<int>::max()/request_count ||
@@ -1192,7 +1197,12 @@ namespace llaminar2
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
         if (failed.load(std::memory_order_relaxed)) return false;
-        if (shared_capture) shared_valid_=true;
+        if (shared_capture)
+        {
+            shared_valid_ = true;
+            shared_preserved_initial_bank_ = request_state_bank_.data();
+            shared_preserved_slots_ = shared_slots_;
+        }
         if (!capture) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
         return true;
     }
@@ -1289,7 +1299,7 @@ namespace llaminar2
         int max_snapshot_rows,
         InputStateDisposition input_state_disposition)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!input.q || !input.k || !input.v || !input.layout_name ||
             input.q_row_stride <= 0 || input.k_row_stride <= 0 ||
             input.v_row_stride <= 0 || input.n_k_heads <= 0 ||
@@ -1311,7 +1321,7 @@ namespace llaminar2
         const int state_floats = static_cast<int>(state_floats_wide);
         const bool capture_state_snapshots = state_snapshots != nullptr;
         const bool shared_capture = capture_state_snapshots && state_snapshots==shared_slots_;
-        if (shared_capture) shared_valid_=false;
+        if (shared_capture) invalidateSharedCaptureState();
         if (capture_state_snapshots &&
             (snapshot_stride_floats < state_floats ||
              max_snapshot_rows < seq_len))
@@ -1585,7 +1595,20 @@ namespace llaminar2
          */
         OMP_WORKSHARE_REGION(do_work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (shared_capture) shared_valid_=true;
+        if (shared_capture)
+        {
+            shared_valid_ = true;
+            if (input_state_disposition == InputStateDisposition::PreserveInitialState)
+            {
+                shared_preserved_initial_bank_ = state;
+                shared_preserved_slots_ = shared_slots_;
+            }
+            else
+            {
+                shared_preserved_initial_bank_ = nullptr;
+                shared_preserved_slots_ = nullptr;
+            }
+        }
 
 #if defined(__AVX512F__)
 #undef GDN_PREFETCH_S
@@ -1596,7 +1619,7 @@ namespace llaminar2
 
     void CPUGatedDeltaNet::prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k)
     {
-        shared_valid_ = false;
+        invalidateSharedCaptureState();
         const int prepared_qk_heads = std::min(n_k_heads, n_heads);
         if (prepared_qk_heads > 0 && n_heads > 0 && d_k > 0)
             ensureScratch(1, prepared_qk_heads, n_heads, d_k);
@@ -1685,7 +1708,7 @@ namespace llaminar2
     bool CPUGatedDeltaNet::prepareMergedVerifierScratch(
         int live_rows, int n_k_heads, int n_heads, int d_k, int d_v)
     {
-        shared_valid_ = false;
+        invalidateSharedCaptureState();
         if (live_rows <= 0 || n_k_heads <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0)
             return false;
         const int prepared_qk_heads = std::min(n_k_heads, n_heads);
@@ -1805,7 +1828,11 @@ namespace llaminar2
                 post_head_fn(head, post_head_ctx);
         }
         if (shared_capture && omp_get_thread_num() == 0)
+        {
             shared_valid_ = true;
+            shared_preserved_initial_bank_ = state;
+            shared_preserved_slots_ = shared_slots_;
+        }
         return true;
     }
 

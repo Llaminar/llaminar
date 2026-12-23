@@ -777,6 +777,46 @@ namespace llaminar2
                participant_index == checkpoint.participant_snapshots.size();
     }
 
+    bool StageRunnerRegistry::commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        if (!checkpoint.valid || checkpoint.participant_snapshots.empty())
+            return false;
+
+        size_t participant_index = 0;
+        bool saw_runner = false;
+        bool ok = true;
+        auto commit_runner = [&](IInferenceRunner &runner)
+        {
+            saw_runner = true;
+            if (participant_index >= checkpoint.participant_snapshots.size())
+            {
+                ok = false;
+                return;
+            }
+            ok = runner.commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                     checkpoint.participant_snapshots[participant_index++],
+                     tokens,
+                     token_count,
+                     main_forward_token_count,
+                     allow_speculative_discard,
+                     position_offset_override) &&
+                 ok;
+        };
+
+        for (auto &entry : entries_)
+        {
+            commit_runner(*entry.runner);
+        }
+        return saw_runner && ok &&
+               participant_index == checkpoint.participant_snapshots.size();
+    }
+
     bool StageRunnerRegistry::setComputeAllPositionLogitsAll(bool enabled)
     {
         bool saw_runner = false;
@@ -1306,6 +1346,7 @@ namespace llaminar2
         bool have_common_provenance = false;
         bool same_provenance = true;
         bool all_logical = true;
+        bool any_terminal_hidden_only = false;
         int common_tokens = 0;
         PrefixStateProvenance common_provenance = PrefixStateProvenance::Unknown;
 
@@ -1328,6 +1369,8 @@ namespace llaminar2
             }
 
             all_logical = all_logical && child.logical_checkpoint;
+            any_terminal_hidden_only =
+                any_terminal_hidden_only || child.terminal_hidden_only;
             if (!have_common_provenance)
             {
                 common_provenance = child.provenance;
@@ -1353,6 +1396,7 @@ namespace llaminar2
 
         aggregate.valid = true;
         aggregate.logical_checkpoint = all_logical;
+        aggregate.terminal_hidden_only = any_terminal_hidden_only;
         aggregate.cached_tokens = common_tokens;
         aggregate.provenance = same_provenance
                                    ? common_provenance
@@ -1381,7 +1425,7 @@ namespace llaminar2
 
     bool StageRunnerRegistry::restoreLivePrefixStateAll(const PrefixStateSnapshot &snapshot, int seq_idx)
     {
-        if (!snapshot.valid || snapshot.participant_snapshots.empty())
+        if (!snapshot.valid || snapshot.terminal_hidden_only || snapshot.participant_snapshots.empty())
             return false;
 
         size_t participant_index = 0;
@@ -2677,6 +2721,25 @@ namespace llaminar2
             checkpoint,
             token,
             already_appended_tokens,
+            allow_speculative_discard,
+            position_offset_override);
+    }
+
+    bool GlobalOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        if (!mtpDecodeUnsupportedReason().empty())
+            return false;
+        return stage_runners_.commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+            checkpoint,
+            tokens,
+            token_count,
+            main_forward_token_count,
             allow_speculative_discard,
             position_offset_override);
     }

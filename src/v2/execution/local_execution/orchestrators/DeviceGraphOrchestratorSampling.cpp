@@ -35,6 +35,10 @@ namespace llaminar2
         {
             return fail("invalid snapshot, missing KV cache, or sequence index out of range");
         }
+        if (snapshot.terminal_hidden_only)
+        {
+            return fail("terminal-hidden-only checkpoint cannot restore full live prefix state");
+        }
         if (snapshot.cached_tokens < 0 || snapshot.cached_tokens > state_.kv_cache->max_seq_len())
         {
             return fail("cached token count out of range: cached_tokens=" +

@@ -295,6 +295,14 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1);
+        /** @copydoc IInferenceRunner::commitMTPShiftedRowsFromCheckpointAndPartialForward */
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1);
         /** @copydoc IInferenceRunner::ensureMTPCheckpointTerminalHidden */
         bool ensureMTPCheckpointTerminalHiddenAll();
         /** @copydoc IInferenceRunner::setComputeAllPositionLogits */
@@ -641,6 +649,13 @@ namespace llaminar2
             const PrefixStateSnapshot &checkpoint,
             int32_t token,
             int already_appended_tokens,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
         bool ensureMTPCheckpointTerminalHidden() override;

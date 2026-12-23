@@ -2608,6 +2608,34 @@ namespace llaminar2
         }
 
         /**
+         * @brief Commit row zero from checkpoint terminal hidden plus rows
+         *        1..token_count-1 from the last verifier forward in one batched
+         *        CPU KV-only MTP sidecar call.
+         *
+         * Combines `commitMTPShiftedRowFromCheckpointTerminalHidden` (row 0)
+         * and `commitMTPShiftedRowsFromPartialForward` (rows 1..token_count-1)
+         * into a single multi-row depth-0 KV-only graph invocation so shifted
+         * KV catchup pays one weight read, one OpenMP dispatch, and one TP
+         * collective instead of two separate calls.
+         */
+        virtual bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1)
+        {
+            (void)checkpoint;
+            (void)tokens;
+            (void)token_count;
+            (void)main_forward_token_count;
+            (void)allow_speculative_discard;
+            (void)position_offset_override;
+            return false;
+        }
+
+        /**
          * @brief Append the first shifted MTP row from checkpoint hidden and resident outcome token zero.
          *
          * Grouped GPU publication keeps the compact verifier outcome on device
