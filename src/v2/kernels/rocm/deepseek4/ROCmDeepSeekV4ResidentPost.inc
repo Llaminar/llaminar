@@ -499,7 +499,8 @@ ResidentPostProgram ResidentPostProgram::prepare(DeviceId device, const Resident
         : static_cast<std::size_t>(tiles::tileCount(static_cast<unsigned>(rows), tiles::kTileRows)) * (outer + 2u * sharedColumns) / tiles::kLanes;
     const auto work = std::max({expertWaves / tiles::kWaves, denseWaves / tiles::kWaves, rows, std::size_t{1}});
     return ResidentPostProgram(std::make_shared<const Impl>(Impl{a, native, b.team,
-        static_cast<unsigned>(std::min<std::size_t>(work, native.maximumGrid()))}));
+        static_cast<unsigned>(std::min<std::size_t>({work, native.maximumGrid(),
+            single ? native.availableProcessors() * tiles::kDecodeGroupsPerProcessor : native.maximumGrid()}))}));
 }
 
 void ResidentPostProgram::record(void *stream, std::uint64_t workspaceGeneration) const

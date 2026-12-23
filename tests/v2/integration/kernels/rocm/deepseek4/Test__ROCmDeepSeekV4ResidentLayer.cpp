@@ -208,7 +208,11 @@ protected:
 };
 
 class ROCmDeepSeekV4ResidentLayer : public ROCmDeepSeekV4ResidentFixture, public ::testing::WithParamInterface<DenseEncoding> {};
-class ROCmDeepSeekV4ResidentAttention : public ROCmDeepSeekV4ResidentFixture {};
+class ROCmDeepSeekV4ResidentAttention : public ROCmDeepSeekV4ResidentFixture
+{
+protected:
+    template<int Start, int PoolRows, int IndexHeads> void check();
+};
 
 /** @test Layer start with both compact streams: a counted chunk equals its rows decoded one by one. */
 TEST_P(ROCmDeepSeekV4ResidentLayer, IngressChunkEqualsSingleRowsAndHostModel)
@@ -575,11 +579,11 @@ TEST_P(ROCmDeepSeekV4ResidentLayer, PostChunkEqualsSingleRowsAndHostModel)
     expectNear(routed, hRouted, 0.02f * routedSize, "routed experts");
 }
 
-/** @test Shortlist, attention and window writes: a counted chunk equals its rows decoded one by one, and the CPU kernels. */
-TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
+template<int Start, int PoolRows, int IndexHeads> void ROCmDeepSeekV4ResidentAttention::check()
 {
     // Two head tiles with the second one partly empty, a window that wraps inside the chunk, and more blocks than the shortlist keeps.
-    constexpr int heads = 96, dim = 128, ropeDim = 64, window = 16, start = 37, ratio = 4, poolRows = 32, groupHeads = 12, indexHeads = 4;
+    constexpr int heads = 96, dim = 128, ropeDim = 64, window = 16, ratio = 4, groupHeads = 12;
+    constexpr int start = Start, poolRows = PoolRows, indexHeads = IndexHeads;
     const PackedKVEntryFormat format{dim, ropeDim};
     const PackedIndexerKeyFormat keyFormat{128};
     const RopePolicy rope{.ropeDim = ropeDim};
@@ -615,12 +619,13 @@ TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
             native::AttentionLayout layout;
             Device<float> query, kv, output, indexQuery, indexWeights, indexScores, bank, scores, folds;
             Device<std::uint8_t> ring;
+            Device<std::int8_t> indexQueries;
             Device<std::int32_t> positions, selected;
             Device<std::uint32_t> lists;
             Bank(int rows, const native::AttentionLayout &l, const std::vector<std::uint8_t> &ring0, hipStream_t s)
                 : layout(l), query(std::size_t(rows) * heads * dim, s), kv(rows * dim, s), output(std::size_t(rows) * heads * dim, s),
                   indexQuery(rows * indexHeads * 128, s), indexWeights(rows * indexHeads, s), indexScores(8 * poolRows, s), bank(l.bankCells(), s),
-                  scores(l.scoreCells(), s), folds(l.foldCells(), s), ring(ring0, s), positions(rows, s), selected(rows * 6, s), lists(l.listCells(), s) {}
+                  scores(l.scoreCells(), s), folds(l.foldCells(), s), ring(ring0, s), indexQueries(native::indexQueryBytes(rows, indexHeads, 128), s), positions(rows, s), selected(rows * 6, s), lists(l.listCells(), s) {}
         };
         const auto args = [&](RowExtent rows, auto *positions, auto *q, auto *kv, auto *ring, auto *poolRecords, auto *selected, auto *sink, auto *out) {
             return SparseAttentionArgs{.extent = rows, .heads = heads, .format = format, .window = window, .ratio = access == CompressedAccess::None ? 0 : ratio,
@@ -639,7 +644,7 @@ TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
                 .raw = {extent, format, window, b.positions, b.kv, b.ring}, .indexer = {},
                 .phase = counted ? native::NativeAttentionPhase::CountedPrefill : native::NativeAttentionPhase::FixedDecodePosition, .team = *team_,
                 .poolRows = access == CompressedAccess::None ? 0 : poolRows, .outputGroupHeads = groupHeads, .bank = span(b.bank), .lists = span(b.lists),
-                .scores = span(b.scores), .folds = span(b.folds)};
+                .scores = span(b.scores), .folds = span(b.folds), .indexQueries = span(b.indexQueries)};
             if (topK) out.indexer = shortlist(extent, b.positions.data(), b.indexQuery.data(), b.indexWeights.data(), dKeyPool.data(), b.indexScores.data(), b.selected.data(), counted ? 8 : 1);
             return out;
         };
@@ -689,6 +694,12 @@ TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
         expectBytes(chunk.ring.get(), ring, "raw window against the CPU");
     }
 }
+
+/** @test Shortlist, attention and window writes: a counted chunk equals its rows decoded one by one, and the CPU kernels. */
+TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU) { check<37, 32, 4>(); }
+
+/** @test The same with release head counts and keys that span several score tiles, the last one partly visible. */
+TEST_F(ROCmDeepSeekV4ResidentAttention, ManyKeyTilesEqualSingleRowsAndCPU) { check<1131, 320, 64>(); }
 
 /** @test An executable ROCm forward without its row owner fails; only declarations may keep the original stages. */
 TEST(ROCmDeepSeekV4ResidentRows, ExecutableForwardWithoutOwnerIsAnError)

@@ -15,7 +15,6 @@
  */
 #include "ROCmDeepSeekV4NativeAttention.h"
 #include "ROCmDeepSeekV4ResidentTiles.cuh"
-#include "kernels/common/OrderedVisibleTileWork.h"
 
 #include <algorithm>
 #include <array>
@@ -43,8 +42,9 @@ namespace
     struct CompetitiveShortlist
     {
         IndexerTopKArgs indexer;
-        OrderedVisibleTileWork work;
         unsigned firstCompetitivePosition;
+        std::int8_t *codes; ///< [rows, heads, headDim] queries as exact integers.
+        std::int32_t *basis; ///< [rows, heads, blocks] their binary exponents.
     };
 
     /** @brief Reject foreign original position/count pairs before any unsigned prefix arithmetic. */
@@ -56,15 +56,99 @@ namespace
         return static_cast<unsigned>(start);
     }
 
+    constexpr unsigned kIndexDim = 128u, kIndexBlocks = kIndexDim / kFP4BlockSize; ///< Key shape of the resident score tile.
+
     /** @return Most groups any position of @p rows rows can use, bounded by residency. */
     unsigned shortlistGrid(const CompetitiveShortlist &s, unsigned rows, unsigned resident)
     {
         const auto pass = std::min(rows, static_cast<unsigned>(s.indexer.scoreRows));
+        const auto tiles = s.indexer.poolRows > s.indexer.topK ? tiles::tileCount(static_cast<unsigned>(s.indexer.poolRows), tiles::kLanes) : 0u;
         return static_cast<unsigned>(std::min<std::uint64_t>(resident,
-            static_cast<std::uint64_t>(pass) * std::max(1u, s.work.cap)));
+            std::max<std::uint64_t>(pass, (static_cast<std::uint64_t>(pass) * tiles + tiles::kWaves - 1u) / tiles::kWaves)));
     }
 
-    /** @brief Original IMMA score tiles and ordered radix shortlists with one reused score window. */
+    /** @brief Write each FP4 query block as integers on one binary exponent (qat::indexerQueryInteger). */
+    __device__ __forceinline__ void publishIndexQueries(const CompetitiveShortlist &s, unsigned rows, tiles::WaveWorker worker)
+    {
+        const auto heads = static_cast<unsigned>(s.indexer.heads);
+        const unsigned lane = threadIdx.x % tiles::kLanes;
+        worker.each(rows * heads, 0u, [&](unsigned task) {
+            const auto first = static_cast<std::size_t>(task) * kIndexDim;
+#pragma unroll
+            for (unsigned channel = lane; channel < kIndexDim; channel += tiles::kLanes) // Two blocks per wave and step.
+            {
+                const float value = s.indexer.query[first + channel];
+                int most = qat::indexerExponentClass(value);
+#pragma unroll
+                for (int stride = static_cast<int>(kFP4BlockSize) / 2; stride > 0; stride /= 2)
+                    most = max(most, __shfl_xor_sync(~0ull, most, stride, tiles::kLanes));
+                const int basis = qat::indexerQueryBasis(most);
+                int integer = 0;
+                if (!qat::indexerQueryInteger(value, basis, integer)) backend::invalidDeviceState();
+                s.codes[first + channel] = static_cast<std::int8_t>(integer);
+                if (channel % kFP4BlockSize == 0u)
+                    s.basis[static_cast<std::size_t>(task) * kIndexBlocks + channel / kFP4BlockSize] = basis;
+            }
+        });
+    }
+
+    /**
+     * @brief Scores of 64 keys, one per lane, for one token row.
+     *
+     * A lane holds its unpacked key in registers while all heads pass through
+     * the scalar cache. Same operations as qat::indexerDot and
+     * qat::indexerAccumulate: exact integer block sums, scaled and added in
+     * ascending block order, then rectified heads in ascending order.
+     */
+    __device__ __forceinline__ void scoreIndexTile(const CompetitiveShortlist &s, unsigned row, unsigned passRow, unsigned firstKey, unsigned visible)
+    {
+        const auto &a = s.indexer;
+        const unsigned key = firstKey + threadIdx.x % tiles::kLanes, held = min(key, visible - 1u);
+        const auto *const entry = a.pool + static_cast<std::size_t>(held) * a.format.entryBytes();
+        int terms[kIndexBlocks][8];
+        float scale[kIndexBlocks];
+#pragma unroll
+        for (unsigned b = 0u; b < kIndexBlocks; ++b)
+        {
+            // Bytes hold two neighbouring channels, so one 32-bit word becomes two words of four channels.
+            typedef unsigned Packed __attribute__((ext_vector_type(4), aligned(4))); // Records are only word aligned.
+            const Packed packed = *reinterpret_cast<const Packed *>(entry + b * (kFP4BlockSize / 2u));
+#pragma unroll
+            for (unsigned i = 0u; i < 4u; ++i)
+            {
+                const unsigned word = i == 0u ? packed.x : i == 1u ? packed.y : i == 2u ? packed.z : packed.w;
+                terms[b][2u * i] = static_cast<int>(backend::e2m1TwiceX4(static_cast<std::uint16_t>(word)));
+                terms[b][2u * i + 1u] = static_cast<int>(backend::e2m1TwiceX4(static_cast<std::uint16_t>(word >> 16)));
+            }
+            scale[b] = qat::exp2i(static_cast<int>(entry[a.format.scaleOffset() + static_cast<int>(b)]) - 127);
+        }
+        const auto heads = static_cast<unsigned>(a.heads);
+        const auto firstHead = static_cast<std::size_t>(row) * heads;
+        const auto *const codes = reinterpret_cast<const int *>(tiles::uniform(static_cast<const std::int8_t *>(s.codes)) + firstHead * kIndexDim);
+        const auto *const bases = tiles::uniform(static_cast<const std::int32_t *>(s.basis)) + firstHead * kIndexBlocks;
+        const auto *const weights = tiles::uniform(a.weights) + firstHead;
+        float score = 0.0f;
+#pragma unroll 1
+        for (unsigned h = 0u; h < heads; ++h)
+        {
+            const auto basis = tiles::scalarLoad<kIndexBlocks>(bases + h * kIndexBlocks);
+            const float weight = tiles::scalarLoad<1u>(weights + h)[0];
+            float dot = 0.0f;
+#pragma unroll
+            for (unsigned b = 0u; b < kIndexBlocks; ++b)
+            {
+                const auto query = tiles::scalarLoad<8u>(codes + (h * kIndexBlocks + b) * 8u);
+                int sum = 0;
+#pragma unroll
+                for (unsigned i = 0u; i < 8u; ++i) sum = ::llaminar2::rocm_integer_contract::signedDot4(query[i], terms[b][i], sum);
+                dot = qat::fmaRn(qat::indexerBlockValue(sum, basis[b]), scale[b], dot);
+            }
+            score = qat::indexerAccumulate(score, dot, weight, a.weightScale);
+        }
+        if (key < visible) a.scores[static_cast<std::size_t>(passRow) * a.poolRows + key] = score;
+    }
+
+    /** @brief Score tiles and ordered radix shortlists with one reused score window. */
     __global__ __launch_bounds__(backend::kThreads) void competitiveShortlistKernel(
         const CompetitiveShortlist s,
         ::llaminar2::rocm::ResidentTeamState *state)
@@ -73,47 +157,48 @@ namespace
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
         __shared__ unsigned roster[2];
-        const auto grid = ::llaminar2::rocm::ResidentTeam::join(state, roster);
-        if (!grid.size)
+        const auto team = ::llaminar2::rocm::ResidentTeam::join(state, roster);
+        if (!team.size)
         {
-            grid.leave();
+            team.leave();
             return;
         }
+        const tiles::WaveWorker worker(team);
+        const auto visibleAt = [&](unsigned row) {
+            return min((start + row + 1u) / static_cast<unsigned>(s.indexer.ratio), static_cast<unsigned>(s.indexer.poolRows));
+        };
         const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
+        if (start + rows - 1u >= s.firstCompetitivePosition)
+        {
+            publishIndexQueries(s, rows, worker);
+            team.sync();
+        }
+#pragma unroll 1
         for (unsigned base = 0u; base < rows;)
         {
             const auto count = min(cap, rows - base);
-            const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            const auto tiles = s.work.count(span);
-            // CTA ownership is uniform. Compute these small index proofs once
-            // per CTA and retain the exact original score scratch row pitch.
-            __shared__ unsigned row, keyTile;
-            for (std::uint64_t task = grid.rank; task < tiles; task += grid.size)
+            const bool scored = start + base + count - 1u >= s.firstCompetitivePosition;
+            if (scored)
             {
-                if (threadIdx.x == 0u && !s.work.locate(span, task, row, keyTile)) backend::invalidDeviceState();
-                __syncthreads();
-                const auto visible = min((start + base + row + 1u) / s.work.interval,
-                    static_cast<unsigned>(s.indexer.poolRows));
-                const auto stride = deepSeekV4IndexerScoreGridX(static_cast<int>(visible)) * backend::kThreads;
-                backend::scoreVisibleIndexerTile(s.indexer, static_cast<int>(base + row), static_cast<int>(row),
-                    static_cast<int>(visible), static_cast<int>(keyTile * backend::kThreads), static_cast<int>(stride));
-                __syncthreads();
+                // Neighbouring tasks share keys, so all rows meet a key tile while it is cached.
+                const auto keyTiles = tiles::tileCount(visibleAt(base + count - 1u), tiles::kLanes);
+                worker.each(keyTiles * count, 0u, [&](unsigned task) {
+                    const unsigned row = task % count, firstKey = task / count * tiles::kLanes, visible = visibleAt(base + row);
+                    if (start + base + row >= s.firstCompetitivePosition && firstKey < visible)
+                        scoreIndexTile(s, base + row, row, firstKey, visible);
+                });
+                team.sync(); // No score has a reader before the whole pass is complete.
             }
-            // No score has a reader before the whole pass is complete. An
-            // all-fit pass needs neither score writes nor this dependency.
-            if (tiles) grid.sync();
-            for (auto k = grid.rank; k < count; k += grid.size)
+            for (auto k = team.rank; k < count; k += team.size)
             {
-                const auto visible = min((start + base + k + 1u) / s.work.interval,
-                    static_cast<unsigned>(s.indexer.poolRows));
                 backend::publishIndexerShortlistRow(s.indexer, static_cast<int>(base + k), static_cast<int>(k),
-                    static_cast<int>(visible), true);
+                    static_cast<int>(visibleAt(base + k)), true);
                 __syncthreads();
             }
             base += count;
-            if (base < rows && tiles) grid.sync(); // Last readers release reusable score storage.
+            if (base < rows && scored) team.sync(); // Last readers release reusable score storage.
         }
-        grid.leave();
+        team.leave();
     }
 
     /** @brief Key counts of one token row; equal in all lanes. */
@@ -411,15 +496,16 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             !i.selected || i.selected != a.selected || i.topK <= 0 || i.topK != a.topK || i.ratio != 4 || i.ratio != a.ratio ||
             i.poolRows <= 0 || i.scoreRows <= 0 || !i.format.valid() || i.heads <= 0)
             throw std::invalid_argument("DeepSeek-V4 native CSA requires the original bounded score window and shortlist view");
-        const auto scratch = backend::indexerScoreSharedBytes(i.heads, i.format.headDim);
-        if (scratch + sizeof(float) * backend::kIndexerHeadTile * backend::kIndexerDotStride > 48u * 1024u)
-            throw std::invalid_argument("DeepSeek-V4 native CSA score scratch exceeds the admitted CTA layout");
+        const auto cells = static_cast<std::size_t>(m) * i.heads * (kIndexDim + kIndexBlocks * sizeof(std::int32_t));
+        if (i.format.headDim != static_cast<int>(kIndexDim) || i.format.fp8() || i.format.entryBytes() % 4 != 0 ||
+            !b.indexQueries.data() || b.indexQueries.size() < cells || reinterpret_cast<std::uintptr_t>(b.indexQueries.data()) % 4u != 0u)
+            throw std::invalid_argument("DeepSeek-V4 resident shortlist needs 128-channel FP4 keys and room for its integer queries");
         const auto first = (static_cast<std::uint64_t>(i.topK) + 1u) * i.ratio - 1u;
         const auto threshold = i.poolRows <= i.topK || first >= INT_MAX ? INT_MAX : static_cast<unsigned>(first);
-        p.indexed = CompetitiveShortlist{i, {static_cast<unsigned>(i.ratio), backend::kThreads,
-            static_cast<unsigned>(deepSeekV4IndexerScoreGridX(i.poolRows))}, threshold};
+        p.indexed = CompetitiveShortlist{i, threshold, b.indexQueries.data(),
+            reinterpret_cast<std::int32_t *>(b.indexQueries.data() + static_cast<std::size_t>(m) * i.heads * kIndexDim)};
         p.cooperative.emplace(Native::prepare(device, reinterpret_cast<const void *>(competitiveShortlistKernel),
-            backend::kThreads, generation, NativeCoResidencyReservation::none(), scratch));
+            backend::kThreads, generation));
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
 }
