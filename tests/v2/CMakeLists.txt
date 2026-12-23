@@ -4990,6 +4990,15 @@ set_tests_properties(V2_Unit_MTPPerfStatsSummary PROPERTIES
     TIMEOUT 30
 )
 
+add_test(NAME V2_Unit_RooflineScorecardGate
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_verify_roofline_scorecard.py
+)
+set_tests_properties(V2_Unit_RooflineScorecardGate PROPERTIES
+    LABELS "V2;Unit;DeviceFree;Benchmark;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+
 add_test(NAME V2_Unit_ServerGraphCapturePerfPolicy
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_server_graph_capture_perf_policy.py

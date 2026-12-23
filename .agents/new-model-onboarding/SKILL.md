@@ -143,12 +143,23 @@ every blessed topology (`4×MI50`, `2×CUDA`, `2×CUDA+2×CPU`, `4×ROCm+2×CPU`
 
 A roofline claim is **invalid** unless every rule below is satisfied:
 
-1. **Anchor the silicon roof to the actual runtime-admitted placement — never a stale estimate:**
-   - On heterogeneous topologies (`4×ROCm + 2×CPU`, `2×CUDA + 2×CPU`), compute
-     the theoretical roofline from the **actual runtime-admitted GPU/CPU expert
+1. **Strict hardware denominator law — NEVER bake software overhead into the roof:**
+   - The primary gating denominator MUST be the **strict hardware silicon floor**
+     derived from empirical STREAM/HBM/GDDR bandwidth, matrix/VNNI compute, and
+     minimum physical interconnect wire time under the optimal sharding topology
+     (e.g., balanced `TensorSharded` `TP`, never adding current software
+     dispatch, `EP` load-imbalance, ExpertOverlay, or barrier overhead into the
+     denominator!).
+   - A secondary "current-architecture / measured-topology roof" may be shown
+     only as a subordinate diagnostic column — **never** as the primary `%`
+     column, **never** as the `85%` signoff gate, and **never** without the
+     strict hardware `%` right beside it.
+   - On heterogeneous topologies (`4×ROCm + 2×CPU`, `2×CUDA + 2×CPU`), anchor
+     the strict silicon roof to the **actual runtime-admitted GPU/CPU expert
      split (`avg_tier0_cap`)** at each evaluated context length (e.g., `32K` vs.
-     `64K` when KV capacity changes GPU expert count) and the **actual measured
-     GPU hit-rate** for that run.
+     `64K` when KV capacity changes GPU expert count), the **actual measured
+     GPU hit-rate**, and the **current** pure-GPU baseline on the same branch
+     (never a stale pre-tuning commit anchor!).
    - Whenever VRAM reclamation, residency-maintenance changes, or BOM fixes
      increase GPU-resident capacity, **re-anchor the roofline immediately** to
      the new admitted split. Grading an improved residency split against an
@@ -156,40 +167,64 @@ A roofline claim is **invalid** unless every rule below is satisfied:
    - Audit `PhysicalMemoryAuthority` BOM entries against real allocations so
      oversized scratch/collective reservations do not artificially shrink GPU
      residency.
-2. **Strict regime matching — never compare one regime against another regime's roof:**
-   Independently compute and clear **>= 85% of the regime-matched silicon roof**
-   for every applicable regime:
-   - **Prefill (`512t`/chunk):** Model actual GPU-resident vs. CPU-resident
-     byte traffic/compute at the admitted split (for each distinct context tier
-     whose admitted split differs).
+2. **Strict regime matching & universal per-cell pass gate — zero cherry-picking:**
+   Independently compute and clear **>= 85% of the strict regime-matched
+   hardware roof** for **every** admitted `(topology × quant × regime)` cell —
+   one passing cell (e.g., `Q8_0` `dyn_prose`) **never** excuses a failing
+   `off_prose`, `off_code`, `M=1`, or sibling quant cell:
+   - **Prefill (`512t`/chunk, `off` and `dyn`):** Model actual GPU-resident vs.
+     CPU-resident byte traffic/compute at the admitted split (for each distinct
+     context tier whose admitted split differs). Every admitted quant must clear
+     `>= 85%` of its strict hardware prefill roof on `off` (and `dyn` where MTP
+     is enabled).
    - **Decode `M=1` Cold (`--no-mtp`, no routing prior):** Model the uniform
      cold GPU hit-rate (`avg_tier0_cap / n_experts`) plus GPU non-MoE work
-     (attention/GDN, shared experts, LM head, collectives).
+     (attention/GDN, shared experts, LM head, collectives). Every admitted quant
+     must clear `>= 85%` of its strict hardware decode roof.
    - **Decode `M=1` Hot-Prior (`--no-mtp`, with routing prior):** Model the
      **actual measured GPU hit-rate** of the run (accounting for the true
      fraction of layers with `0` CPU experts). **Never** evaluate a Hot-Prior
      run against a Cold roofline target, and **never** use Hot-Prior to mask a
      Cold decode miss.
    - **Dynamic MTP (`prose` and `code`):** Model the grouped verifier (`M=2..16`
-     multi-row traffic + draft head + observed accept rate). Require healthy net
-     speedup over `--no-mtp` on **both** `code` and `prose` prompts alongside
-     `0/N` serial-vs-grouped equivalence; flat or regressed Dynamic MTP
-     throughput is a **FAIL** even when `M=1` passes.
-3. **Keep canonical roofline timings free of instrumentation overhead:**
+     multi-row traffic + draft head + observed accept rate). Require
+     `DC_dyn >= DC_M1` (zero regression below `--no-mtp`, with healthy net
+     speedup) on **both** `code` and `prose` prompts alongside `0/N`
+     serial-vs-grouped equivalence; flat or regressed Dynamic MTP throughput on
+     either `prose` or `code` is a **FAIL** even when `M=1` passes.
+   - **Explicit `Gate Verdict` (`PASS` / `FAIL`) & zero self-granted exceptions:**
+     Every dashboard table MUST include an explicit per-row `Gate` (`PASS`/`FAIL`)
+     column graded against the strict hardware roof. A topology is **FAIL** if
+     ANY mandatory cell fails `< 85%`, `DC_dyn < DC_M1`, or `64K` retention
+     `< 80%`. Agents may **never** self-grant an exception; only the user may
+     approve a documented, profiler-proven physical exception (`ncu`/`rocprof`/`perf`).
+3. **No cross-lane ownership punts:**
+   - Never declare a topology lane "done" while listing a `< 85%` root cause in
+     "Remaining Follow-Ups" as *"owned by another lane"* or *"outside this pass"*
+     (e.g., `EP=2` overlay overhead vs. `TensorSharded` admission, or unfused
+     `M >= 2` verifier). If the bottleneck crosses directories/lanes, escalate
+     immediately and keep the topology **OPEN** until the root cause is fixed
+     and re-measured past `>= 85%`.
+4. **Keep canonical roofline timings free of instrumentation overhead:**
    - Run all canonical roofline benchmarks on a `Release` binary on a quiet host
      with **`unset LLAMINAR_PERF_STATS_JSON`**. `PerfStats` adds substantial
      per-chunk prefill and per-token decode overhead and must only be enabled in
      a **separate** diagnostic/proof run.
-4. **Cover every admitted quant per topology & commit the tuning dashboard:**
-   - Do not certify only a single quant on a topology when multiple Unsloth
-     quants admit on it; certify admission and roofline across **all** admitted
-     quants belonging to each blessed topology.
+5. **Cover every admitted quant, commit the dashboard, & pass the mechanical gate:**
+   - Certify admission and roofline across **all** admitted quants belonging to
+     each blessed topology (including single-GPU and `2×CPU` topologies when in
+     scope).
    - Commit a concise tuning dashboard (`<= 15,000` UTF-8 bytes) under
      `docs/v2/projects/YYYY-MM/` in the same PR documenting the exact admitted
-     split (`avg_tier0_cap`), measured hit-rate, silicon roof formula, `85%`
-     gates, and clean (`unset LLAMINAR_PERF_STATS_JSON`) measurements across
-     Prefill, Decode `M=1` Cold, Decode `M=1` Hot-Prior, Dynamic MTP
-     (`prose` + `code`), and `2K → 64K` scaling.
+     split (`avg_tier0_cap`), measured hit-rate, strict hardware roof formula,
+     per-cell `PASS`/`FAIL` verdicts across Prefill (`off` & `dyn`), Decode
+     `M=1` (Cold & Hot-Prior), Dynamic MTP (`prose` + `code`), and `2K → 64K`
+     scaling.
+   - **Mandatory mechanical signoff check:** Before marking any topology lane
+     DONE or declaring a PR merge-ready, run
+     `python3 scripts/ci/verify_roofline_scorecard.py <scorecard.json>` (or
+     `--markdown <dashboard.md>` with a fenced `json roofline-scorecard` block).
+     The gate MUST exit `0` across every admitted topology and quant.
 
 ## 4. PyTorch / HuggingFace Golden Accuracy Reference (KLD Panel)
 
@@ -296,12 +331,13 @@ matrix covering all applicable blessed topologies, linked to a committed tuning
 dashboard under `docs/v2/projects/YYYY-MM/` (`<= 15,000` UTF-8 bytes), plus
 explicit confirmation of `README.md` and release CI/CD integration:
 
-| Blessed Topology | Admitted Quants & Split (`avg_tier0_cap` / Rejected + Reason) | Prefill `512t` (% Actual-Split Roof) | Decode `M=1` Cold & Hot-Prior (% Regime-Matched Roof) | Dynamic MTP (`code` / `prose` + `0/N` Parity) | `2K → 64K` Scaling | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress | Release CI/CD Lane |
-|---|---|---|---|---|---|---|---|---|
-| `4×MI50` | … | … | … | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) | Wired / PASS |
-| `2×CUDA` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
-| `2×CUDA + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
-| `4×ROCm + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | Wired / PASS |
+| Blessed Topology | Admitted Quants & Split (`avg_tier0_cap` / Rejected + Reason) | Prefill `off`/`dyn` (`% Strict HW Roof`) | Decode `M=1` Cold & Hot-Prior (`% Strict HW Roof`) | Dynamic MTP (`code` / `prose`, `>= M=1` + `0/N` Parity) | `2K → 64K` Scaling (`>= 80%`) | PyTorch/HF KLD Panel | 10-Stage OpenCode Stress | Mechanical Gate (`verify_roofline_scorecard.py`) | Release CI/CD Lane |
+|---|---|---|---|---|---|---|---|---|---|
+| `4×MI50` | … | … | … | … | … | PASS (prefill/decode KL, top-1, top-5) | PASS (10/10) | PASS | Wired / PASS |
+| `2×CUDA` | … | … | … | … | … | PASS | PASS (10/10) | PASS | Wired / PASS |
+| `2×CUDA + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | PASS | Wired / PASS |
+| `4×ROCm + 2×CPU` | … | … | … | … | … | PASS | PASS (10/10) | PASS | Wired / PASS |
 
+- **Mechanical roofline gate:** `python3 scripts/ci/verify_roofline_scorecard.py ...` exited `0` (`YES` / zero unapproved `< 85%` cells, zero `dyn < M=1` regressions, zero punted blockers).
 - **`README.md` updated:** `Supported Models` (and recipes where applicable) updated in this PR (`YES` / link).
 - **Release CI/CD wired:** `rc_release_contract.py` / `release-certification.yml` + script unit tests cover KLD, benchmarks, and 10-phase OpenCode for blessed topologies (`YES` / test command).
