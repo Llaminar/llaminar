@@ -720,7 +720,7 @@ inline std::size_t indexerScoreSharedBytes(int heads, int headDim)
  * A owns rows g and g + 8, bytes 4t..4t + 3 (+16); B owns column g,
  * rows 4t..4t + 3 (+16); C owns rows g and g + 8, columns 2t and 2t + 1.
  */
-__device__ inline void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
+__device__ __forceinline__ void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
 {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int aRow = lane & ~3;
@@ -764,8 +764,13 @@ __device__ inline void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint
  */
 __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
 {
-    const std::uint32_t magnitude = __byte_perm(0x03020100u, 0x0C080604u, nibbles & 0x7777u);
-    const std::uint32_t sign = __byte_perm(0x0000FF00u, 0u, (nibbles >> 3) & 0x1111u);
+    // V_PERM_B32 takes one selector per byte. HIP's __byte_perm goes through private
+    // memory, which is slow here and which cooperative admission rejects.
+    std::uint32_t select = nibbles & 0xFFFFu;
+    select = (select | (select << 8)) & 0x00FF00FFu;
+    select = (select | (select << 4)) & 0x0F0F0F0Fu;
+    const std::uint32_t magnitude = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, select & 0x07070707u);
+    const std::uint32_t sign = __builtin_amdgcn_perm(0u, 0x0000FF00u, (select >> 3) & 0x01010101u);
     return __vsub4(magnitude ^ sign, sign);
 }
 

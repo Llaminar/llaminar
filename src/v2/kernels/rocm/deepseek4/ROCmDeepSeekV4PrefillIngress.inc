@@ -35,8 +35,10 @@ namespace
         HeadNormRopeArgs queryFinish;
         HeadNormRopeArgs indexFinish;
         wave::ResidentDenseK32Bank bank;
-        std::optional<PrefillCompactStateBinding> compressedAttention;
-        std::optional<PrefillCompactStateBinding> compressedIndexer;
+        /// A null pool is an absent role. A by-value optional would be copied into private
+        /// memory by the kernel, and cooperative admission rejects private memory.
+        PrefillCompactStateBinding compressedAttention;
+        PrefillCompactStateBinding compressedIndexer;
         unsigned bucketRows = 0u; ///< Admitted class extent, never the live prefix.
         ::llaminar2::NativeEmbeddingIQTables tables;
     };
@@ -50,7 +52,7 @@ namespace
     };
 
     /** @return Largest useful wave in the positive prefix, bounded by exact compiled residency. */
-    __device__ __host__ unsigned prefillIngressGrid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
+    __device__ __host__ __forceinline__ unsigned prefillIngressGrid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
     {
         const auto primaryHeads = static_cast<unsigned>(a.queryFinish.heads + a.indexFinish.heads) * rows;
         auto peak = primaryHeads > 2u * rows ? primaryHeads : 2u * rows;
@@ -135,8 +137,8 @@ namespace
         }
         // Compressor operands were published by earlier completed projection
         // waves. Head transforms and both compact streams are disjoint.
-        commitPrefillCompactState(a.compressedAttention.value_or(PrefillCompactStateBinding{}), rows, grid);
-        commitPrefillCompactState(a.compressedIndexer.value_or(PrefillCompactStateBinding{}), rows, grid);
+        commitPrefillCompactState(a.compressedAttention, rows, grid);
+        commitPrefillCompactState(a.compressedIndexer, rows, grid);
     }
 } // namespace (anonymous)
 
