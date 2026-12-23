@@ -330,6 +330,13 @@ namespace llaminar2
                   ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
                  (mtp.enabled && mtp.max_request_batch == 1)))
                 return MTPTerminalHeadPolicy::VocabularySharded;
+            // The DeepSeek-V4 head is one gigabyte of floating-point weights, a sixth of the bytes that a decode step reads. In an equal local
+            // domain every card projects its share of the vocabulary, and greedy decode exchanges one (value, id) pair per card. Measured on
+            // two H100 cards. This model has no ROCm implementation yet; when it gets one, this choice needs its own measurement there.
+            if (model.name == "deepseek4" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA &&
+                !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
+                ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow)
+                return MTPTerminalHeadPolicy::VocabularySharded;
             const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
                 mtp.sidecar_dense_policy, devices, ranks, model);
             if (measured_model && mtp.enabled && mtp.max_request_batch == 1 &&

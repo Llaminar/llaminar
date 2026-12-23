@@ -585,6 +585,16 @@ OrdinaryForwardRetentionKind DeviceGraphOrchestrator::ordinaryForwardRetentionKi
     return resolveOrdinaryForwardRetention(execution, domain);
 }
 
+bool DeviceGraphOrchestrator::ordinaryShardArgmaxAvailable() const
+{
+    return state_.device_id.is_gpu() && graph_builder_ &&
+        graph_builder_->config().lm_head_column_parallel &&
+        graph_builder_->config().hasNativeLocalVocabularyGather() &&
+        !graph_builder_->config().mtpUsesMirroredTerminalHeadBinding() &&
+        argmax_partial_vals_dev_ != nullptr && argmax_partial_idxs_dev_ != nullptr &&
+        argmax_partial_capacity_ >= 1;
+}
+
 std::optional<DeviceGraphOrchestrator::OrdinaryGenerationForward>
 DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
     const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
@@ -830,14 +840,7 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     if (!bindRetainedStorageSubmissionStream(loop.stream, error)) return false;
 
     const bool use_compact_shard_argmax =
-        greedy && !law.has_penalties() && !pipeline_tail &&
-        state_.device_id.is_gpu() && graph_builder_ &&
-        graph_builder_->config().lm_head_column_parallel &&
-        graph_builder_->config().hasNativeLocalVocabularyGather() &&
-        !graph_builder_->config().mtpUsesMirroredTerminalHeadBinding() &&
-        argmax_partial_vals_dev_ != nullptr &&
-        argmax_partial_idxs_dev_ != nullptr &&
-        argmax_partial_capacity_ >= 1;
+        greedy && !law.has_penalties() && !pipeline_tail && ordinaryShardArgmaxAvailable();
     const auto retention = (pipeline_tail || !expert_overlay)
         ? OrdinaryForwardRetentionKind::NativeComposable : ordinaryForwardRetentionKind();
     const auto prepared = materializeOrdinaryGenerationForward(
