@@ -212,4 +212,7 @@ Compiled, not yet run on a GPU: `V2_Integration_CUDA_DeepSeekV4DSparkParentRepla
 verifier width), `V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at
 the published two-card shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
 
-Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs, the mixed placement.
+Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs, the mixed placement, and one grid for the first half
+of a verifier layer. Ordinary decode runs one persistent grid before the attention sum and one after it. The verifier has the
+second one, but before the sum it launches ingress, key packing, compression, index selection, attention and output
+separately: 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer.
