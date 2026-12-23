@@ -54,6 +54,10 @@ namespace llaminar2::deepseek4::rocm
         [[nodiscard]] constexpr std::size_t foldCells() const noexcept { return std::size_t(pass()) * (2u * tiles() + 1u) * heads; }
     };
 
+    /** @return Scratch of the integer index queries: one byte per channel and one INT32 exponent per 32-channel block. */
+    [[nodiscard]] constexpr std::size_t indexQueryBytes(int rows, int heads, int headDim) noexcept
+    { return std::size_t(rows) * heads * (headDim + headDim / 32 * 4); }
+
     /** @brief Phase owns arithmetic and control geometry, not an inference from storage shape. */
     enum class NativeAttentionPhase : std::uint8_t { CountedPrefill, FixedDecodePosition };
 
@@ -78,6 +82,7 @@ namespace llaminar2::deepseek4::rocm
         std::span<std::uint32_t> lists; ///< AttentionLayout::listCells()
         std::span<float> scores;        ///< AttentionLayout::scoreCells()
         std::span<float> folds;         ///< AttentionLayout::foldCells()
+        std::span<std::int8_t> indexQueries; ///< indexQueryBytes(); only with an indexer.
     };
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */

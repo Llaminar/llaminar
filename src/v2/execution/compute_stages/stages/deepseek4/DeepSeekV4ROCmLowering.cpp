@@ -111,12 +111,13 @@ namespace
     struct AttentionScratch
     {
         static constexpr const char *kBank = "rocm_dsv4_key_bank", *kLists = "rocm_dsv4_key_lists",
-            *kScores = "rocm_dsv4_attention_scores", *kFolds = "rocm_dsv4_attention_folds";
+            *kScores = "rocm_dsv4_attention_scores", *kFolds = "rocm_dsv4_attention_folds", *kIndexQueries = "rocm_dsv4_index_queries";
 
         static rocm::AttentionLayout layout(bool single, int rows, const Primitive::SparseAttention &a)
         { return rocm::AttentionLayout::of(single, rows, a.heads, a.format.headDim, a.window, a.access, a.poolRows, a.topK); }
-        template<class Add> static void each(const rocm::AttentionLayout &l, Add add)
+        template<class Add> static void each(const rocm::AttentionLayout &l, const Primitive::IndexerTopK *indexer, Add add)
         {
+            if (indexer) add(kIndexQueries, rocm::indexQueryBytes(static_cast<int>(l.rows), indexer->heads, indexer->format.headDim));
             add(kBank, l.bankCells() * sizeof(float));
             add(kLists, l.listCells() * sizeof(std::uint32_t));
             add(kScores, l.scoreCells() * sizeof(float));
@@ -613,7 +614,7 @@ namespace
             // Grouped rows, not token rows: no per-row dump. See NativeAttentionBinding::outputGroupHeads.
             bankView(a_.output, rowCount * width, "attention", Access::Write);
             weight(a_.sinks.tensor, TensorType::FP32);
-            AttentionScratch::each(AttentionScratch::layout(!prefill(), extent().rows, a_),
+            AttentionScratch::each(AttentionScratch::layout(!prefill(), extent().rows, a_), i_ ? &*i_ : nullptr,
                 [&](const char *name, std::size_t bytes) { scratch(name, bytes); });
         }
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
@@ -634,6 +635,7 @@ namespace
                 prefill() ? rocm::NativeAttentionPhase::CountedPrefill : rocm::NativeAttentionPhase::FixedDecodePosition, team(),
                 a_.poolRows, outputGroupHeads_, scratchSpan<float>(AttentionScratch::kBank), scratchSpan<std::uint32_t>(AttentionScratch::kLists),
                 scratchSpan<float>(AttentionScratch::kScores), scratchSpan<float>(AttentionScratch::kFolds)};
+            if (i_) b.indexQueries = scratchSpan<std::int8_t>(AttentionScratch::kIndexQueries);
             if (i_)
                 b.indexer = IndexerTopKArgs{rows, i_->heads, i_->format, i_->ratio, i_->topK, i_->poolRows, i_->scoreRows, positions(),
                     ptr(i_->query), ptr(i_->weights), i_->weightScale, ptr(i_->pool), ptr(i_->scores),
@@ -1056,12 +1058,19 @@ void declareROCmPostAttention(ComputeGraph &graph, DeviceId device, int rows, co
         [&](const char *name, std::size_t bytes) { requirements.buffers.push_back({name, bytes, 256u, true}); });
     // The attention that feeds this region keeps its original stage in the declaration
     // graph; its resident scratch is declared here with the rest of the layer.
-    const Primitive::SparseAttention *attention = nullptr;
-    for (const auto &producer : graph.getNode(region.grouped.name())->dependencies)
-        if (const auto *p = dynamic_cast<const Primitive *>(graph.getNode(producer)->stage.get()))
-            if (const auto *a = std::get_if<Primitive::SparseAttention>(&p->getParams().operation)) attention = a;
+    const auto producerOf = [&]<class Operation>(const std::string &consumer, std::type_identity<Operation>) {
+        std::pair<const Operation *, std::string> found{};
+        for (const auto &producer : graph.getNode(consumer)->dependencies)
+            if (const auto *p = dynamic_cast<const Primitive *>(graph.getNode(producer)->stage.get()))
+                if (const auto *o = std::get_if<Operation>(&p->getParams().operation)) found = {o, producer};
+        return found;
+    };
+    const auto [attention, attentionName] = producerOf(region.grouped.name(), std::type_identity<Primitive::SparseAttention>{});
     require(attention, "the declaration graph has no attention before its output projection");
-    AttentionScratch::each(AttentionScratch::layout(false, rows, *attention),
+    const auto *const indexer = attention->access == CompressedAccess::Selected
+        ? producerOf(attentionName, std::type_identity<Primitive::IndexerTopK>{}).first : nullptr;
+    require((attention->access == CompressedAccess::Selected) == (indexer != nullptr), "the declaration graph has no shortlist before its attention");
+    AttentionScratch::each(AttentionScratch::layout(false, rows, *attention), indexer,
         [&](const char *name, std::size_t bytes) { requirements.buffers.push_back({name, bytes, 256u, true}); });
     requirements.buffers.push_back(teamDescriptor());
     StageBufferContract contract;
