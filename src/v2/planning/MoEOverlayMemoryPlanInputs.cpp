@@ -37,6 +37,12 @@
 
 namespace llaminar2
 {
+int MoEOverlayActivationBatchInventory::targetOwnedVerifierWidths(
+    const MoEOverlayInferenceGraphFamilyIdentity& family, const MTPRuntimeConfig& mtp)
+{
+    return retainsMTPGraphCapacity(mtp) || family.max_decode_rows <= 1 ? 0 : family.max_decode_rows;
+}
+
 std::shared_ptr<const MoEOverlayActivationBatchInventory> MoEOverlayActivationBatchInventory::declare(
     const MoEOverlayInferenceGraphFamilyIdentity& family, std::span<const int> prefill_rows,
     int segment_rows, int batch, const MTPRuntimeConfig& mtp,
@@ -94,6 +100,10 @@ std::shared_ptr<const MoEOverlayActivationBatchInventory> MoEOverlayActivationBa
             add(SourceKind::VerifierStochastic, 0, program, rows, rows, main_layers);
         }
     }
+    // A target-owned drafter has no recurrent MTP policy; its rows are the family's decode rows. Every width keeps one target
+    // graph for greedy and sampled requests alike, because the choice of tokens is recorded behind it.
+    for (int rows = 1; rows <= targetOwnedVerifierWidths(family, mtp); ++rows)
+        add(SourceKind::VerifierGreedy, 0, SparseQueryExecutionProgram::RankingPossible, flatten(rows), flatten(rows), main_layers);
     // The canonical continuation cache owns Full/Chained host/device sources
     // at depth zero. Other learned manifests may own follower programs, but
     // do not imply extra continuation cache owners. KVOnly exits before FFN.
@@ -614,7 +624,8 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             (std::numeric_limits<std::size_t>::max() - serving.fixed_executable_count) / query_programs)
         throw std::overflow_error("Overlay retained prefill program quantity overflows");
     const auto graph_identities = (prefill_identities + kExpertOverlayPrefillGraphIdentityReserve) * query_programs +
-        serving.fixed_executable_count;
+        serving.fixed_executable_count +
+        static_cast<std::size_t>(MoEOverlayActivationBatchInventory::targetOwnedVerifierWidths(family, mtp));
     const auto batch_inventory = MoEOverlayActivationBatchInventory::declare(
         family, retained_buckets, segment_rows, plan.runtime.batch_size, mtp,
         verifier_family, query_programs,
