@@ -1007,6 +1007,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4CountedHCReplay.inc"
 #include "DeepSeekV4DSparkHCTapeReplay.inc"
 #include "DeepSeekV4DSparkGreedyMarkovReplay.inc"
+#include "DeepSeekV4DraftLatencyReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 #include "DeepSeekV4HopperPostReplay.inc"
 

@@ -1228,6 +1228,14 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay)
+    # The mixer with one warp per output and the held-operand Markov bias keep the bits of the original folds.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkDraftLatencyReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.MixerWarpArithmeticReplay:DeepSeekV4CUDAKernels.DSparkGreedyMarkovHeldRankReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkDraftLatencyReplay)
     # Focused M=256/768 replay of the M-invariant fixed-order head-mix
     # projection (saved real row 12977 + output_hc_fn.weight). Registered by
     # exact case, not merely via its containing binary, because it guards the

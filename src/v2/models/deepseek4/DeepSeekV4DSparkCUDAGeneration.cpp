@@ -294,7 +294,12 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
         .stopIds = stopsDevice_, .stopCount = kSpeculativeBatchMaxStopTokens, .receipt = nullptr,
         .budgetBoundary = DSparkCUDAControlLayout::budgetBoundary(selectorDevice_),
         .activeStopCount = selectorDevice_ + DSparkCUDAControlLayout::kActiveStopCount, .publicationCounts = nullptr};
-    const auto budget = static_cast<std::size_t>(std::min(1024, 32 + 8 * verifierBuilder_->config().n_layers));
+    // Two grids per layer and their edges take at most 8 nodes. Decode rows launch the first grid once per row until it has a
+    // program for several rows (DeepSeekV4VerifierPreSumLowering.cpp), so every row after the first adds one node to a layer.
+    const auto &verifier = verifierBuilder_->config().deepseek_v4_verifier;
+    require(verifier != nullptr, "exact target family lost its verifier workspace");
+    const int layerNodes = 8 + (verifier->geometry().decodeRows ? width_ - 1 : 0);
+    const auto budget = static_cast<std::size_t>(std::min(1024, 32 + layerNodes * verifierBuilder_->config().n_layers));
     const auto decide = [&](const DSparkCUDAGenerationDecisionArgs &bound) {
         if (compact)
             recordDSparkCUDAArenaCompactTargetDecision(*backend_, device_, arena_,

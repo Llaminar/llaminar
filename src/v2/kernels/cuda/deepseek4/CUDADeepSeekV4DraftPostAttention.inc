@@ -100,8 +100,7 @@ namespace
     __device__ __host__ unsigned draftPostGrid(const NativeDraftPost &a, unsigned resident)
     {
         const auto output = post::prefillOutputWork(a.attention, a.rows);
-        const auto mix = post::groupedTilesFor(a.rows, cuda_detail::kProjectionRowTile) *
-            post::groupedTilesFor(a.mix.rank, cuda_detail::kProjectionOutputsPerCTA);
+        const auto mix = cuda_detail::mixerWarpBlocks(a.mix, a.rows);
         const auto router = a.routerFp32 ? fp32RouterTiles(a.rows, a.plan.experts) : bf16DraftRouterTiles(a.rows, static_cast<unsigned>(a.plan.experts));
         auto work = output > mix ? output : mix;
         if (router > work) work = router;
@@ -127,16 +126,7 @@ namespace
         if (gridDim.x != draftPostGrid<Imma>(a, resident)) __trap();
         const auto grid = cooperative_groups::this_grid();
         post::publishPrefillAttentionOutput<Domain>(a.attention, a.rows, scratch.layer.prefix.attention, grid);
-        const auto columns = post::groupedTilesFor(a.mix.rank, cuda_detail::kProjectionOutputsPerCTA);
-        const auto cells = columns * post::groupedTilesFor(a.rows, cuda_detail::kProjectionRowTile);
-        for (auto tile = blockIdx.x; tile < cells; tile += gridDim.x)
-        {
-            const auto first = (tile / columns) * cuda_detail::kProjectionRowTile;
-            cuda_detail::executeGroupedProjectionTile(a.mix, static_cast<int>(tile % columns), static_cast<int>(first),
-                static_cast<int>(min(a.rows - first, static_cast<unsigned>(cuda_detail::kProjectionRowTile))),
-                scratch.layer.prefix.attention.grouped.activation);
-            __syncthreads();
-        }
+        cuda_detail::publishMixerWarps(a.mix, a.rows);
         grid.sync();
         for (auto row = blockIdx.x; row < a.rows; row += gridDim.x)
         {

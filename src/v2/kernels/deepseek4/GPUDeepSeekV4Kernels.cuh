@@ -33,6 +33,7 @@
 #pragma once
 #include "DeepSeekV4Kernels.h"
 #include "CUDADeepSeekV4RowPrimitives.cuh"
+#include "CUDADeepSeekV4MixerWarps.cuh"
 #include "DeepSeekV4DSparkKernels.h"
 #include "DeepSeekV4Math.h"
 #include "DeepSeekV4PrefillDecodedKV.h"
@@ -1374,6 +1375,12 @@ __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProje
     executeGroupedProjectionTile(a, static_cast<int>(blockIdx.x), r0, min(kProjectionRowTile, live - r0), inputTile);
 }
 
+/** @brief A one-group mixer over a few fixed rows: the same bits with one warp per (row, output). */
+__global__ __launch_bounds__(kThreads) void mixerWarpKernel(GroupedProjectionArgs a)
+{
+    publishMixerWarps(a, static_cast<unsigned>(a.extent.rows));
+}
+
 // --------------------------------------------------------------------------- routing
 __global__ __launch_bounds__(kThreads) void routeKernel(SqrtSoftplusRouteArgs a)
 {
@@ -1594,6 +1601,13 @@ public:
         require(a.weight && a.input && a.output && (a.format != WeightFormat::Q8_0 || a.groupWidth % 32 == 0),
                 "groupedProjection operands");
         require(a.groups > 0 && a.rank > 0 && a.groupWidth > 0 && a.extent.rows > 0, "groupedProjection geometry");
+        // The tile shares each weight among 16 rows. Fewer rows of one group would leave the whole mixer to a block or two.
+        if (a.groups == 1 && !a.extent.liveRows && a.extent.rows <= kProjectionRowTile)
+        {
+            mixerWarpKernel<<<mixerWarpBlocks(a, static_cast<unsigned>(a.extent.rows)), kThreads, 0, explicitStream(stream)>>>(a);
+            checkLaunch("mixerProjection");
+            return;
+        }
         const dim3 tiles(grid(static_cast<std::size_t>(a.groups) *
                                   ((a.rank + kProjectionOutputsPerCTA - 1) / kProjectionOutputsPerCTA), 1),
                          grid(static_cast<std::size_t>(a.extent.rows), kProjectionRowTile));

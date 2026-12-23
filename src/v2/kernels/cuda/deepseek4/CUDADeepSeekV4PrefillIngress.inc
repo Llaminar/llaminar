@@ -76,17 +76,11 @@ namespace
         finishIngressQueryHeads(a, rows, scratch.head);
     }
 
-    /** @return Number of real grouped mixer column tiles for the original draft. */
-    __device__ __host__ unsigned draftMixerTiles(const GroupedProjectionArgs &mix)
-    {
-        return ::llaminar2::cuda::prefill::residentBK64Tiles(mix.rank, cuda_detail::kProjectionOutputsPerCTA);
-    }
-
     /** @return Peak CTA work of actual fixed draft rows, bounded by native occupancy. */
     __device__ __host__ unsigned draftIngressGrid(const PrefillIngressArgs &a, const GroupedProjectionArgs &mix, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(mix.extent.rows);
-        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * draftMixerTiles(mix);
+        const auto tiles = cuda_detail::mixerWarpBlocks(mix, rows);
         const auto projections = prefillIngressGrid(a, rows, resident);
         const auto peak = tiles > projections ? tiles : projections;
         return peak < resident ? peak : resident;
@@ -100,16 +94,7 @@ namespace
         if (gridDim.x != draftIngressGrid(a, mix, resident)) cuda_detail::invalidDeviceState();
         __shared__ PrefillIngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
-        const auto cols = draftMixerTiles(mix);
-        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * cols;
-        for (auto tile = blockIdx.x; tile < tiles; tile += gridDim.x)
-        {
-            const auto first = (tile / cols) * cuda_detail::kProjectionRowTile;
-            const auto live = min(rows - first, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
-            cuda_detail::executeGroupedProjectionTile(mix, static_cast<int>(tile % cols), static_cast<int>(first),
-                static_cast<int>(live), scratch.grouped);
-            __syncthreads();
-        }
+        cuda_detail::publishMixerWarps(mix, rows);
         grid.sync(); // Mix columns can be produced by CTAs other than the HC reader.
         publishIngressAfterMix(a, rows, scratch, grid);
     }
