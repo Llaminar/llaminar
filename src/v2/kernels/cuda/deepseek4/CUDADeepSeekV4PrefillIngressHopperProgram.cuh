@@ -814,10 +814,11 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         // fills the BF16 plane. Keep packet state out of the WGMMA prologue.
         const unsigned width = prior.hidden;
         const auto &tape = a.priorTape;
-        const unsigned kept = tape.retainedRows, skip = live > kept ? live - kept : 0u;
+        // The tape keeps the last active rows. The padded tile count is no row count: it would move the kept rows to earlier slots.
+        const unsigned kept = tape.retainedRows, skip = rows > kept ? rows - kept : 0u;
         visitFFNColumns(a.priorFFN, rows, width, [&](unsigned i, float value) {
             const unsigned row = i / width, col = i % width;
-            DSparkHCLaneMean mean{.retained = tape.bank && row >= skip && row < live};
+            DSparkHCLaneMean mean{.retained = tape.bank && row >= skip && row < rows};
             cuda_detail::publishHCColumn(prior, row, col, value, [&](int stream, float y) {
                 if (packPrior)
                     maps.activation[static_cast<std::size_t>(row) * 16384u + stream * 4096u + col] =
