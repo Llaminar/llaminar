@@ -78,12 +78,15 @@ public:
     void reset() noexcept;
 
     /**
-     * @brief Execute the positive caller budget; only joined state may advance the original frontier.
+     * @brief Publish the next tokens of the request; only joined state may advance the original frontier.
      * @param executor Original CPU graph execution authority.
      * @param context Original exact CPU execution context.
      * @param frontier Owning runner's only next uncommitted position, borrowed for this call.
      * @param budget Authored window vs hard limit, never inferred from its count.
      * @return Immutable retired response observation and actual native work.
+     * @details The host owns this loop, so nothing waits for a full window. A fresh request returns the token that its
+     * prompt already determines, before any draft or target row. Every later call returns after a whole transaction, so
+     * the caller's window has no influence on what is drafted. A second one follows only if the first left room for it.
      */
     [[nodiscard]] DSparkCPUWindowResult decode(DeviceGraphExecutor &executor, IDeviceContext &context,
         std::int32_t &frontier, DecodeStepBudget budget);
@@ -126,6 +129,11 @@ private:
         DSparkVerificationDepthInput live, int capacity);
     /** @brief Publish an optional fresh stop token without entering a target model row. */
     void publishFreshStop(int token);
+    /**
+     * @brief Emit a token before a target row consumes it.
+     * @return Whether it stopped the request. Any other token is the anchor of the next transaction.
+     */
+    bool publishLeading(std::int32_t token);
 
     BufferArena &arena_;
     const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_; ///< blockRows_ also bounds a transaction's proposals.

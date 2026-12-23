@@ -537,10 +537,35 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
     Sampler penaltyHistory(1);
     const SamplingParams penaltyLaw{.temperature = 0.f, .presence_penalty = 1.5f, .frequency_penalty = 0.5f};
     penalized.sampling = DSparkCPUSamplerRequest{penaltyLaw, &penaltyHistory};
-    struct Case { const char *name; const DSparkCPUGenerationRequest &request; bool split; };
-    for (const auto &[name, request, split] : {Case{"fixed", greedy, false}, Case{"fixed split", greedy, true},
-             Case{"adaptive", adaptive, false}, Case{"eager", eager, false}, Case{"reluctant", reluctant, false},
-             Case{"penalized", penalized, true}})
+    // One call publishes the prompt's own token or one transaction, so a request takes several.
+    struct Total { std::vector<std::int32_t> tokens; int attempted = 0, accepted = 0, rejected = 0, verifierRows = 0; bool paused = true, stopped = false; };
+    const auto drive = [&](std::int32_t &position, int window) {
+        Total total;
+        const int widest = greedy.comparisons + 1, start = position;
+        while (total.paused && static_cast<int>(total.tokens.size()) < outputs)
+        {
+            const bool begins = total.tokens.empty();
+            const auto step = generation.decode(executor, *context, position,
+                DecodeStepBudget::capped(outputs - static_cast<int>(total.tokens.size()), window));
+            EXPECT_FALSE(step.tokens.empty()) << "an empty step would end the request for its caller";
+            if (step.tokens.empty()) break;
+            EXPECT_LE(static_cast<int>(step.tokens.size()), begins ? 1 : widest);
+            if (begins) EXPECT_TRUE(step.verifierRows == 0 && step.committed == 0 && position == start) << "the first token needs no target row";
+            else EXPECT_GT(step.transactions, 0);
+            total.tokens.insert(total.tokens.end(), step.tokens.begin(), step.tokens.end());
+            total.attempted += step.attempted;
+            total.accepted += step.accepted;
+            total.rejected += step.rejectedTransactions;
+            total.verifierRows += step.verifierRows;
+            total.paused = step.paused;
+            total.stopped = step.stopped;
+        }
+        return total;
+    };
+    struct Case { const char *name; const DSparkCPUGenerationRequest &request; int window; };
+    for (const auto &[name, request, window] : {Case{"fixed", greedy, outputs}, Case{"fixed, narrow windows", greedy, 2},
+             Case{"adaptive", adaptive, outputs}, Case{"eager", eager, outputs}, Case{"reluctant", reluctant, outputs},
+             Case{"penalized", penalized, 3}})
     {
         SCOPED_TRACE(name);
         penaltyHistory.reset_history();
@@ -548,34 +573,20 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
         std::int32_t position = prefillRows;
         generation.admit(request);
         EXPECT_THROW(generation.admit(request), std::invalid_argument);
-        std::vector<std::int32_t> generated;
-        int attempted = 0, agreed = 0, rejected = 0;
-        if (split)
-        {
-            const auto one = generation.decode(executor, *context, position, DecodeStepBudget::window(2));
-            ASSERT_TRUE(one.paused);
-            ASSERT_EQ(one.tokens.size(), 2u);
-            generated.assign(one.tokens.begin(), one.tokens.end());
-            attempted = one.attempted;
-            agreed = one.accepted;
-            rejected = one.rejectedTransactions;
-        }
-        const auto final = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(split ? outputs - 2 : outputs));
-        EXPECT_FALSE(final.paused);
-        EXPECT_FALSE(final.stopped);
-        generated.insert(generated.end(), final.tokens.begin(), final.tokens.end());
+        const auto run = drive(position, window);
+        const auto &generated = run.tokens;
+        EXPECT_FALSE(run.paused);
+        EXPECT_FALSE(run.stopped);
         ASSERT_EQ(generated.size(), outputs);
-        agreed += final.accepted;
-        rejected += final.rejectedTransactions;
-        if (&request == &reluctant) EXPECT_EQ(final.attempted, 0);
-        else EXPECT_GT(attempted + final.attempted, 0);
-        if (&request == &greedy || &request == &eager)
+        if (&request == &reluctant) EXPECT_EQ(run.attempted, 0);
+        else EXPECT_GT(run.attempted, 0);
+        if (window == outputs && (&request == &greedy || &request == &eager))
         {
             // python/reference/deepseek4_nextn.py records the same four transactions with two proposals each:
             // both accepted, both accepted, the wrong link rejected first, both accepted.
-            EXPECT_EQ(agreed, 6) << "the authored drafter must commit multi-row windows";
-            EXPECT_EQ(rejected, 1) << "the authored wrong link must reject a proposal";
-            if (!split) EXPECT_EQ(attempted + final.attempted, 8);
+            EXPECT_EQ(run.accepted, 6) << "the authored drafter must commit multi-row windows";
+            EXPECT_EQ(run.rejected, 1) << "the authored wrong link must reject a proposal";
+            EXPECT_EQ(run.attempted, 8);
         }
         const auto actualBanks = snapshot();
         const auto committed = position - prefillRows;
@@ -621,7 +632,7 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
         ASSERT_NO_FATAL_FAILURE(restart());
         std::int32_t position = prefillRows;
         generation.admit(fullVocabulary ? general : stochastic);
-        const auto observed = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(outputs));
+        const auto observed = drive(position, outputs);
         ASSERT_EQ(observed.tokens.size(), outputs);
         EXPECT_GT(observed.attempted, 0);
         EXPECT_GT(observed.verifierRows, 0);
@@ -817,10 +828,25 @@ void checkPublicCPUGeneration(const std::filesystem::path &path, DrafterMethod m
     ASSERT_TRUE(first.success()) << first.error;
     ASSERT_EQ(first.tokens, (std::vector<std::int32_t>{expected.front()}));
     EXPECT_FALSE(first.is_complete);
-    paired.setDecodeStepBudget(DecodeStepBudget::hardLimit(outputs - 1));
-    const auto rest = paired.decodeStep();
-    ASSERT_TRUE(rest.success()) << rest.error;
-    EXPECT_TRUE(std::ranges::equal(rest.tokens, std::span(expected).subspan(1)));
+    EXPECT_EQ(paired.requestRuntimeSummary().mtp_request.draft_steps, 0) << "the prompt already determines the first token";
+    std::vector<std::int32_t> rest = first.tokens;
+    while (rest.size() < outputs)
+    {
+        paired.setDecodeStepBudget(DecodeStepBudget::hardLimit(static_cast<int>(outputs - rest.size())));
+        const auto step = paired.decodeStep();
+        ASSERT_TRUE(step.success()) << step.error;
+        ASSERT_FALSE(step.tokens.empty());
+        ASSERT_LE(step.tokens.size(), 3u) << "a reader waits for one transaction, not for the whole answer";
+        rest.insert(rest.end(), step.tokens.begin(), step.tokens.end());
+    }
+    EXPECT_EQ(rest, expected);
+    EXPECT_FALSE(paired.decodeStep().success()) << "a request's own limit must not be resumed";
+    paired.clearCache();
+    paired.setSamplingParams(greedy);
+    const auto single = paired.generate(prompt, 1, greedy);
+    ASSERT_TRUE(single.success()) << single.error;
+    EXPECT_EQ(single.tokens, first.tokens);
+    EXPECT_FALSE(paired.decodeStep().success()) << "a limit of one token ends the request as well";
 
     const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
     std::vector<std::int32_t> compactTokens;

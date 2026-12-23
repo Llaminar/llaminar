@@ -202,6 +202,22 @@ void DSparkCPUGeneration::publishFreshStop(int token)
     *view_.response.anchor = -1;
 }
 
+bool DSparkCPUGeneration::publishLeading(std::int32_t token)
+{
+    auto *c = view_.response.control;
+    const int first = c[kDeviceGenerationControlResponseTokenCount];
+    const bool stopped = std::ranges::find(active_->stops, token) != active_->stops.end();
+    c[kDeviceGenerationControlOk] = 1;
+    c[kDeviceGenerationControlRequestComplete] = 1;
+    view_.response.response[first] = token;
+    active_->sampler.recordOutputs({&token, 1});
+    c[kDeviceGenerationControlResponseTokenCount] = first + 1;
+    c[kDeviceGenerationControlModelStopped] = stopped ? 1 : 0;
+    c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = stopped ? 0 : 1;
+    *view_.response.anchor = stopped ? -1 : token;
+    return stopped;
+}
+
 DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor, IDeviceContext &context,
     std::int32_t &frontier, DecodeStepBudget budget)
 {
@@ -220,11 +236,21 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
     {
         const int chosen = request.sampler.first(prefillLogits_, frontier);
         require(chosen >= 0 && chosen < view_.response.vocab, "ordinary prefill failed to sample its first condition");
-        *view_.response.anchor = chosen;
-        c[kDeviceGenerationControlOk] = 1;
-        c[kDeviceGenerationControlRemainingTokenCount] = budget.tokens();
+        const bool stopped = publishLeading(chosen);
+        const bool last = budget.boundary() == DecodeStepBudgetBoundary::RequestHardLimit && budget.tokens() == 1;
+        if (last)
+        {
+            // Nothing may follow a request's own limit.
+            *view_.response.anchor = -1;
+            c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = 0;
+        }
+        return {.tokens = {view_.response.response + first, 1}, .committed = 0, .transactions = 0, .attempted = 0, .accepted = 0,
+            .rejectedTransactions = 0, .verifierRows = 0, .lastDepth = 0, .lastEmitted = 0,
+            .paused = !stopped && !last, .stopped = stopped, .contextExhausted = false};
     }
-    else require(resumeDSparkPublicationWindow(view_.response, budget.tokens(), origin), "step cannot follow a terminal or unretired publication");
+    // The smallest window that never cuts a transaction short.
+    if (const int whole = request.comparisons + 1; budget.tokens() > whole) budget = DecodeStepBudget::window(whole);
+    require(resumeDSparkPublicationWindow(view_.response, budget.tokens(), origin), "step cannot follow a terminal or unretired publication");
     const auto snapshot = [&] {
         return std::array{c[kDeviceGenerationControlTransactionCount], c[kDeviceGenerationControlAttemptedDraftTokenCount],
             c[kDeviceGenerationControlAcceptedSpeculativeTokenCount], c[kDeviceGenerationControlRejectedTransactionCount],
@@ -307,14 +333,6 @@ DSparkCPUForcedOutput DSparkCPUGeneration::force(DeviceGraphExecutor &executor, 
         ++frontier;
         ++c[kDeviceGenerationControlPublishedStateCommitCount];
     }
-    c[kDeviceGenerationControlOk] = 1;
-    c[kDeviceGenerationControlRequestComplete] = 1;
-    view_.response.response[first] = token;
-    active_->sampler.recordOutputs({&token, 1});
-    c[kDeviceGenerationControlResponseTokenCount] = first + 1;
-    c[kDeviceGenerationControlModelStopped] = stopped ? 1 : 0;
-    c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = stopped ? 0 : 1;
-    *view_.response.anchor = stopped ? -1 : token;
-    return stopped ? DSparkCPUForcedOutput::Stopped : DSparkCPUForcedOutput::PendingInput;
+    return publishLeading(token) ? DSparkCPUForcedOutput::Stopped : DSparkCPUForcedOutput::PendingInput;
 }
 } // namespace llaminar2::deepseek4
