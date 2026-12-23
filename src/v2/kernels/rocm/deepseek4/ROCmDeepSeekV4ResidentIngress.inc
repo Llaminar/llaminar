@@ -183,7 +183,10 @@ namespace
         const auto rows = static_cast<unsigned>(live);
         __shared__ ResidentIngressScratch scratch;
         __shared__ unsigned roster[2];
-        const auto team = ResidentTeam::join(state, roster);
+        // A few rows leave most lanes of a wave idle while every lane still streams its own weights.
+        // Extra groups then only compete for memory, so the team follows the live row tiles.
+        const auto team = ResidentTeam::join(state, roster, SingleRow ? ~0u :
+            max(8u, min(4u * rows, 32u * tiles::tileCount(rows, tiles::kTileRows))));
         if (!team.size)
         {
             team.leave();
@@ -326,7 +329,8 @@ ResidentIngressProgram ResidentIngressProgram::prepare(DeviceId device, const Re
         return tiles::tileCount(tasks, tiles::kWaves);
     };
     work = std::max({work, waves(a.normalized), waves(a.narrow)});
-    return ResidentIngressProgram(std::make_shared<const Impl>(Impl{a, native, b.team, std::min(work, native.maximumGrid())}));
+    return ResidentIngressProgram(std::make_shared<const Impl>(Impl{a, native, b.team, std::min({work, native.maximumGrid(),
+        native.availableProcessors() * (single ? tiles::kDecodeGroupsPerProcessor : 4u)})}));
 }
 
 void ResidentIngressProgram::record(void *stream, std::uint64_t workspaceGeneration) const

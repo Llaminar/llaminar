@@ -42,6 +42,13 @@ namespace llaminar2::deepseek4::rocm::tiles
     inline constexpr unsigned kSegmentGroup = 8u;    ///< Segment sums per ordered intermediate sum.
 
 
+    /**
+     * @brief Groups per processor for one decode row.
+     * One row is limited by weight reads, and more waves only compete for memory:
+     * on gfx1151 the post-attention program takes 1.29 ms with 2 and 1.42 ms with 5.
+     */
+    inline constexpr unsigned kDecodeGroupsPerProcessor = 2u;
+
     [[nodiscard]] __device__ __host__ constexpr unsigned tileCount(unsigned elements, unsigned tile) noexcept
     { return elements / tile + (elements % tile != 0u); }
 

@@ -3,7 +3,7 @@
  * @brief Barrier domain made only of work groups that are actually running.
  *
  * Every group registers when it starts. The team is sealed as soon as the
- * whole grid is present, or once no further group has started for a short
+ * whole wanted team is present, or once no further group has started for a short
  * quiet period. Sealed members split the work by (rank, size) and meet at
  * barriers; a group that starts later finds the seal and leaves at once.
  * Nobody waits for a group that is not resident, so a partly placed grid
@@ -36,9 +36,14 @@ namespace llaminar2::rocm
          * @brief Register this group and wait only for groups that keep arriving.
          * @param state Zeroed state, ordered by the launching stream.
          * @param scratch Two shared words, reusable after return.
+         * @param wanted Largest useful team for the live work, equal in all groups. Groups beyond it
+         *        do not register: they get size zero and may only leave().
          */
-        [[nodiscard]] static __device__ __forceinline__ ResidentTeam join(ResidentTeamState *state, unsigned (&scratch)[2])
+        [[nodiscard]] static __device__ __forceinline__ ResidentTeam join(ResidentTeamState *state, unsigned (&scratch)[2],
+            unsigned wanted = ~0u)
         {
+            const unsigned expected = min(wanted, static_cast<unsigned>(gridDim.x));
+            if (blockIdx.x >= expected) return {state, 0u, 0u};
             if (threadIdx.x == 0u)
             {
                 const unsigned ticket = atomicAdd(&state->arrived, 1u);
@@ -49,7 +54,7 @@ namespace llaminar2::rocm
                         const unsigned present = atomicOr(&state->arrived, kSealed);
                         if (!(present & kSealed)) store(&state->size, present);
                     };
-                    if (ticket + 1u == gridDim.x) seal();
+                    if (ticket + 1u == expected) seal();
                     else if (!ticket)
                     {
                         unsigned seen = 1u;
