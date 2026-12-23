@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "DeepSeekV4DecodeIngressLowering.h"
 #include "DeepSeekV4GridVisitBinding.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -51,6 +52,8 @@ namespace llaminar2::deepseek4
         virtual std::shared_ptr<const cuda::split_output::FusedWoOutputCut> fusedCut(void *stream) const = 0;
         virtual const cuda::AttentionOutputPartialBinding &preSumCut(void *stream) const = 0;
         virtual std::array<TensorBase *, 3> fusedOutputRoots() const noexcept = 0;
+        /** @return FP8 planes of the low-rank and of the output projection. */
+        virtual std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 2> exactPlanes() const = 0;
     };
 
     /** @brief Validate original local output/collective refs and retain only their fused cold owner. */
@@ -82,6 +85,14 @@ namespace llaminar2::deepseek4
     /** @brief Publish the rounded post plane before serial graph-family workspace is sealed. */
     void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
         const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic);
+
+    /**
+     * @brief Publish the persistent banks of the decode dataflow kernels before serial graph-family workspace is sealed.
+     * @param graph Non-executable decode graph. One declaration serves all layers, because they share the banks.
+     * @param after Any node of the graph; it only keeps the declaration connected.
+     * @param major,minor Compute capability of the participant. Others than Hopper declare nothing.
+     */
+    void declareDecodeFlowWorkspace(ComputeGraph &graph, const ForwardInput &input, const GraphNodeRef &after, int major, int minor);
 
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,

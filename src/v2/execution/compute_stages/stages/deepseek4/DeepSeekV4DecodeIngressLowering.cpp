@@ -308,6 +308,7 @@ namespace
             }
         }
 
+        // An inline prior sum does not count here: its TPAllreduceStage stays in the graph and keeps the capture wave.
         bool isCollectiveStage() const override { return decl_.priorFFN && decl_.priorFFN->cohort.has_value(); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
@@ -370,6 +371,12 @@ namespace
         {
             verify(stream);
             return tapeBinding();
+        }
+        std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 4> exactPlanes() const override
+        {
+            using Role = ProjectionFP8Role;
+            return {exactPlane(decl_.queryA, Role::QueryA), exactPlane(decl_.rawKV, Role::RawKV), exactPlane(decl_.queryB, Role::QueryB),
+                decl_.indexer ? exactPlane(decl_.indexer->query, Role::IndexQueryB) : nullptr};
         }
         const cuda::DecodeIngressBinding &operands(void *stream) const override
         {
@@ -516,6 +523,11 @@ namespace
             }
             workspace_id_ = workspace_->id();
             if (decl_.priorFFN && decl_.priorFFN->cohort) cohort_ = decl_.priorFFN->cohort->bind(device());
+            if (decl_.priorFFN && decl_.priorFFN->sum)
+            {
+                require(!prefill() && !verifier(), "DeepSeek-V4 only one decode row receives its prior sum inline");
+                priorSum_ = decl_.priorFFN->sum->bind(device());
+            }
             if (const auto *p = prefill())
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
@@ -529,8 +541,8 @@ namespace
                     {
                         require(HopperIngressPlan::resolve(ingressSources(decl_).formats()).kernel() == HopperIngressKernel::HotBF16,
                             "DeepSeek-V4 grouped prefill requires the prepared BF16 projection roster");
-                        queryWeights_[0] = preparedQuery(decl_.queryB, QueryFP8Role::Main);
-                        if (decl_.indexer) queryWeights_[1] = preparedQuery(decl_.indexer->query, QueryFP8Role::Indexer);
+                        queryWeights_[0] = exactPlane(decl_.queryB, ProjectionFP8Role::QueryB);
+                        if (decl_.indexer) queryWeights_[1] = exactPlane(decl_.indexer->query, ProjectionFP8Role::IndexQueryB);
                         binding.queryWeights = queryWeights_;
                     }
                     split_ = workspace_->retainBuffer(kPrefillIngressSplitBank, 0u, bytes);
@@ -658,7 +670,8 @@ namespace
             mix(decl_.compressor.has_value() ? 1u : 0u);
             mix(decl_.indexer.has_value() ? 1u : 0u);
             if (decl_.indexer) mixHead(decl_.indexer->finish);
-            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : 1u) : 0u);
+            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : decl_.priorFFN->sum ? 4u : 1u) : 0u);
+            mix(reinterpret_cast<std::uintptr_t>(priorSum_.endpoints));
             if (decl_.priorFFN) decl_.priorFFN->signature(mix, cohort_);
             if (decl_.priorFFN)
             {
@@ -873,7 +886,7 @@ namespace
             const auto &prior = decl_.priorFFN.value();
             const auto &h = prior.write;
             return {{row, h.hc, h.hidden, ptr(h.block), ptr(h.post), ptr(h.comb), ptr(h.trunk), ptr(h.output)},
-                prior.routed ? ptr(*prior.routed) : nullptr, cohort_};
+                prior.routed ? ptr(*prior.routed) : nullptr, priorSum_, cohort_};
         }
         /** @return Original mutable pointer, whose lease has already been secured. */
         static float *ptr(FloatBinding x)
@@ -898,12 +911,12 @@ namespace
             return {extent(), h.heads, h.headDim, h.normalize, h.eps, h.gain ? weight(*h.gain) : nullptr,
                 h.rope, h.inverse, h.quant, h.positions ? positions() : nullptr, ptr(h.data)};
         }
-        /** @brief Reject a foreign prepared payload before committing a query map. */
-        std::shared_ptr<const QueryFP8PreparedOwner> preparedQuery(const Projection &p, QueryFP8Role role) const
+        /** @brief Reject a foreign prepared payload before a kernel embeds its address. */
+        std::shared_ptr<const ProjectionFP8PreparedOwner> exactPlane(const Projection &p, ProjectionFP8Role role) const
         {
-            const auto plane = p.prepared_store->queryFP8Lifetime(*p.prepared_ref);
+            const auto plane = p.prepared_store->projectionFP8Lifetime(*p.prepared_ref);
             const auto binding = p.prepared_store->binding(*p.prepared_ref);
-            require(plane && binding, "DeepSeek-V4 prefill lost the prepared query owner");
+            require(plane && binding, "DeepSeek-V4 ingress lost the FP8 plane of a projection");
             plane->requireBinding({binding->identity.layer,role}, device().ordinal, p.n, p.k);
             return plane;
         }
@@ -913,7 +926,7 @@ namespace
         {
             require((program_ || cut_) && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
                 "DeepSeek-V4 ingress capture identity changed");
-            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_);
+            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_, priorSum_);
             const auto &transfer = TransferEngine::instance();
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
             for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
@@ -921,7 +934,7 @@ namespace
             if (queryWeights_[0])
             {
                 const auto same = [](const Projection &p, const auto &owner) {
-                    return p.prepared_store->queryFP8Lifetime(*p.prepared_ref) == owner;
+                    return p.prepared_store->projectionFP8Lifetime(*p.prepared_ref) == owner;
                 };
                 require(same(decl_.queryB, queryWeights_[0]) &&
                     (!decl_.indexer || same(decl_.indexer->query, queryWeights_[1])),
@@ -945,6 +958,7 @@ namespace
         const LocalIngressRows rows_;
         const Declaration decl_;
         CohortRouteBroadcast cohort_{};
+        PeerPushBinding priorSum_{}; ///< Resolved with the operands; checked again before every replay.
         std::vector<View> views_;
         std::vector<PoolView> pools_;
         std::vector<Weight> weights_;

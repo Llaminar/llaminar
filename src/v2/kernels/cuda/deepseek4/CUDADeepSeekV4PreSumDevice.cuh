@@ -134,37 +134,42 @@ namespace llaminar2::deepseek4::cuda::bottleneck_lookahead
         // use the identical leaf and tree, including views with front guards.
         const bool packed =
             !(reinterpret_cast<std::uintptr_t>(row) & 7u) && !(reinterpret_cast<std::uintptr_t>(w) & 3u);
-#pragma unroll 1
-        for (unsigned base = 2 * lane; base < K; base += 256)
+        // A round trip to memory takes far longer than its arithmetic. Sixteen steps in flight keep the SM's
+        // miss path busy; four left the wave waiting although HBM had bandwidth to spare.
+        if (packed)
         {
-            unsigned word[4];
-            float a[4], b[4];
-            if (packed)
+#pragma unroll 1
+            for (unsigned base = 2 * lane; base < K; base += 1024)
             {
+                unsigned word[16];
+                float a[16], b[16];
 #pragma unroll
-                for (unsigned j = 0; j < 4; ++j)
+                for (unsigned j = 0; j < 16; ++j)
                 {
                     const unsigned k = base + 64 * j;
                     asm volatile("ld.global.u32 %0,[%1];" : "=r"(word[j]) : "l"(w + k));
                     asm volatile("ld.global.v2.f32 {%0,%1},[%2];" : "=f"(a[j]), "=f"(b[j]) : "l"(row + k));
                 }
+#pragma unroll
+                for (unsigned j = 0; j < 16; ++j)
+                {
+                    even[j & 3u] += a[j] * __uint_as_float(word[j] << 16);
+                    odd[j & 3u] += b[j] * __uint_as_float(word[j] & 0xffff0000u);
+                }
             }
-            else
+        }
+        else
+        {
+#pragma unroll 1
+            for (unsigned base = 2 * lane; base < K; base += 256)
             {
 #pragma unroll
                 for (unsigned j = 0; j < 4; ++j)
                 {
                     const unsigned k = base + 64 * j;
-                    word[j] = unsigned(w[k]) | (unsigned(w[k + 1]) << 16);
-                    a[j] = row[k];
-                    b[j] = row[k + 1];
+                    even[j] += row[k] * __uint_as_float(unsigned(w[k]) << 16);
+                    odd[j] += row[k + 1] * __uint_as_float(unsigned(w[k + 1]) << 16);
                 }
-            }
-#pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-            {
-                even[j] += a[j] * __uint_as_float(word[j] << 16);
-                odd[j] += b[j] * __uint_as_float(word[j] & 0xffff0000u);
             }
         }
         float lo = (even[0] + even[2]) + (even[1] + even[3]);
@@ -216,6 +221,47 @@ namespace llaminar2::deepseek4::cuda
         {
             const auto &a = args.a;
             const auto *w = static_cast<const std::uint16_t *>(a.weight);
+            if (!(reinterpret_cast<std::uintptr_t>(a.input) & 7u) && !(reinterpret_cast<std::uintptr_t>(w) & 3u))
+            {
+                // Half a warp per column, two adjacent chains per thread: the same 32 ordered chains and the same
+                // fold with half the load instructions and sixteen steps in flight.
+                // Reuse the lane value of the other phases: a second mask of the thread index stays live across the
+                // whole kernel and costs the window entry its last register.
+                const unsigned lane = threadIdx.x & 31u, slot = lane & 15u;
+                for (unsigned tile = blockIdx.x; tile < unsigned(a.groups) * 64; tile += gridDim.x)
+                {
+                    const unsigned col = 16u * tile + (threadIdx.x >> 4);
+                    const auto *x = reinterpret_cast<const float2 *>(a.input + (col >> 10) * 4096) + slot;
+                    const auto *b = reinterpret_cast<const unsigned *>(w + col * 4096) + slot;
+                    float low = 0.f, high = 0.f;
+#pragma unroll 1
+                    for (unsigned step = 0; step < 128; step += 16)
+                    {
+                        unsigned word[16];
+                        float2 act[16];
+#pragma unroll
+                        for (unsigned k = 0; k < 16; ++k)
+                        {
+                            word[k] = b[(step + k) * 16];
+                            act[k] = x[(step + k) * 16];
+                        }
+#pragma unroll
+                        for (unsigned k = 0; k < 16; ++k)
+                        {
+                            low = fmaf(__uint_as_float(word[k] << 16), act[k].x, low);
+                            high = fmaf(__uint_as_float(word[k] & 0xffff0000u), act[k].y, high);
+                        }
+                    }
+#pragma unroll
+                    for (int d = 8; d; d >>= 1)
+                    {
+                        low += __shfl_down_sync(0xffffffffu, low, d);
+                        high += __shfl_down_sync(0xffffffffu, high, d);
+                    }
+                    if (!slot) a.output[col] = low + high;
+                }
+                return;
+            }
             const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
             for (unsigned tile = blockIdx.x; tile < unsigned(a.groups) * 64; tile += gridDim.x)
             {
@@ -249,24 +295,71 @@ namespace llaminar2::deepseek4::cuda
             const auto *w = static_cast<const std::uint16_t *>(args.floatingWeights);
             const auto *x = args.a.output;
             const unsigned reduction = unsigned(args.a.groups) * 1024u;
+            const bool wide = !(reinterpret_cast<std::uintptr_t>(x) & 7u) && !(reinterpret_cast<std::uintptr_t>(w) & 3u);
             for (unsigned tile = blockIdx.x; tile < 256; tile += gridDim.x)
             {
-                float low[8] = {}, high[8] = {};
-#pragma unroll 1
-                for (unsigned base = leaf; base < reduction; base += 256)
+                const unsigned epoch = args.openSum(tile * 16);
+                if (wide)
                 {
-                    const float a = x[base], b = x[base + 128u];
+                    // Four columns and two adjacent leaves per thread instead of eight columns and one leaf: the same
+                    // 256-leaf trees from half the load instructions, two steps in flight.
+                    const unsigned leaves = (t & 63u) * 2u, part = (t >> 6) * 4u;
+                    float low[4][2] = {}, high[4][2] = {};
+#pragma unroll 1
+                    for (unsigned base = leaves; base < reduction; base += 512)
+                    {
+                        float2 a[2], b[2];
+                        unsigned p[2][4], q[2][4];
+#pragma unroll
+                        for (unsigned u = 0; u < 2; ++u)
+                        {
+                            const unsigned at = base + 256 * u;
+                            a[u] = *reinterpret_cast<const float2 *>(x + at);
+                            b[u] = *reinterpret_cast<const float2 *>(x + at + 128u);
+#pragma unroll
+                            for (unsigned j = 0; j < 4; ++j)
+                            {
+                                const auto *column = w + (tile * 16 + part + j) * reduction + at;
+                                p[u][j] = *reinterpret_cast<const unsigned *>(column);
+                                q[u][j] = *reinterpret_cast<const unsigned *>(column + 128u);
+                            }
+                        }
+#pragma unroll
+                        for (unsigned u = 0; u < 2; ++u)
+#pragma unroll
+                            for (unsigned j = 0; j < 4; ++j)
+                            {
+                                low[j][0] = fmaf(a[u].x, __uint_as_float(p[u][j] << 16), low[j][0]);
+                                low[j][1] = fmaf(a[u].y, __uint_as_float(p[u][j] & 0xffff0000u), low[j][1]);
+                                high[j][0] = fmaf(b[u].x, __uint_as_float(q[u][j] << 16), high[j][0]);
+                                high[j][1] = fmaf(b[u].y, __uint_as_float(q[u][j] & 0xffff0000u), high[j][1]);
+                            }
+                    }
+#pragma unroll
+                    for (unsigned j = 0; j < 4; ++j)
+#pragma unroll
+                        for (unsigned k = 0; k < 2; ++k)
+                            pairs[part + j][leaves + k] = low[j][k] + high[j][k];
+                }
+                else
+                {
+                    float low[8] = {}, high[8] = {};
+#pragma unroll 1
+                    for (unsigned base = leaf; base < reduction; base += 256)
+                    {
+                        const float a = x[base], b = x[base + 128u];
+#pragma unroll
+                        for (unsigned j = 0; j < 8; ++j)
+                        {
+                            const unsigned i = (tile * 16 + halfBase + j) * reduction + base;
+                            low[j] = fmaf(a, math::bf16ToFloat(w[i]), low[j]);
+                            high[j] = fmaf(b, math::bf16ToFloat(w[i + 128u]), high[j]);
+                        }
+                    }
 #pragma unroll
                     for (unsigned j = 0; j < 8; ++j)
-                    {
-                        const unsigned i = (tile * 16 + halfBase + j) * reduction + base;
-                        low[j] = fmaf(a, math::bf16ToFloat(w[i]), low[j]);
-                        high[j] = fmaf(b, math::bf16ToFloat(w[i + 128u]), high[j]);
-                    }
+                        pairs[halfBase + j][leaf] = low[j] + high[j];
                 }
-#pragma unroll
-                for (unsigned j = 0; j < 8; ++j)
-                    pairs[halfBase + j][leaf] = low[j] + high[j];
                 __syncthreads();
                 const unsigned lane = t & 31u;
 #pragma unroll
@@ -278,7 +371,7 @@ namespace llaminar2::deepseek4::cuda
 #pragma unroll
                     for (int stride = 16; stride; stride >>= 1)
                         sum += __shfl_down_sync(0xffffffffu, sum, stride);
-                    if (!lane) args.projection[tile * 16 + col] = sum;
+                    if (!lane) args.publish(tile * 16 + col, sum, epoch);
                 }
                 if (tile + gridDim.x < 256 || (args.raw.ring && blockIdx.x == gridDim.x - 1u)) __syncthreads();
             }
@@ -900,22 +993,25 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
         // Each lane owns an ordered interval of source IDs. Scan counts once,
         // then scatter set bits only. At most 9216 per half, no carry between
         // fields. Dropped candidates may be strictly ABOVE the cutoff.
-        unsigned gt = 0, eq = 0, tailGt = 0, tailEq = 0;
-#pragma unroll 4
-        for (unsigned k = 0; k < 32; ++k)
+        // Integer arithmetic on purpose: ptxas 13.0 packs the predicates of an unrolled mask build and can lose comparisons.
+        std::uint64_t above = 0, equal = 0;
+#pragma unroll 1
+        for (unsigned base = 0; base < 36; base += 4)
         {
-            const unsigned v = s.keys[tid][k];
-            gt |= unsigned(k < live && v > prefix) << k;
-            eq |= unsigned(k < live && v == prefix) << k;
-        }
+            unsigned v[4];
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k)
-        {
-            const unsigned v = s.keys[tid][k + 32];
-            tailGt |= unsigned(32 + k < live && v > prefix) << k;
-            tailEq |= unsigned(32 + k < live && v == prefix) << k;
+            for (unsigned k = 0; k < 4; ++k) v[k] = s.keys[tid][base + k];
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k)
+            {
+                above |= ((std::uint64_t(prefix) - v[k]) >> 63) << (base + k);          // borrow: v > prefix
+                equal |= std::uint64_t(unsigned(__clz(v[k] ^ prefix)) >> 5) << (base + k); // 32 leading zeros: v == prefix
+            }
         }
-        unsigned counts = unsigned(__popc(gt) + __popc(tailGt)) + (unsigned(__popc(eq) + __popc(tailEq)) << 16);
+        const std::uint64_t alive = live ? ~std::uint64_t(0) >> (64u - live) : 0u;
+        above &= alive;
+        equal &= alive;
+        unsigned counts = unsigned(__popcll(above)) + (unsigned(__popcll(equal)) << 16);
         unsigned inclusive = counts;
 #pragma unroll
         for (int d = 1; d < 32; d *= 2)
@@ -931,22 +1027,16 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
             if (w < warp) preceding += s.sums[w];
         const unsigned ties = preceding >> 16;
         unsigned dst = (preceding & 65535u) + min(ties, need), quota = need - min(ties, need);
-#pragma unroll
-        for (unsigned part = 0; part < 2; ++part)
+        while (quota && equal)
         {
-            unsigned more = part ? tailGt : gt, same = part ? tailEq : eq;
-            while (quota && same)
-            {
-                more |= same & -same;
-                same &= same - 1;
-                --quota;
-            }
-            while (more)
-            {
-                const unsigned k = __ffs(more) - 1u;
-                a.selected[dst++] = start + 32 * part + k;
-                more &= more - 1;
-            }
+            above |= equal & (~equal + 1u);
+            equal &= equal - 1u;
+            --quota;
+        }
+        while (above)
+        {
+            a.selected[dst++] = start + __ffsll(above) - 1;
+            above &= above - 1u;
         }
     }
 

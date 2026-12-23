@@ -13,7 +13,7 @@
 
 #include "CUDADeepSeekV4DecodeIngress.h"
 #include "CUDADeepSeekV4CountedHC.h"
-#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/common/DeviceRowRange.h"

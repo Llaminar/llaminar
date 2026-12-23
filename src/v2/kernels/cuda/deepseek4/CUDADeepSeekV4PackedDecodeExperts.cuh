@@ -191,6 +191,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         PackedDecodeExpertRows routed;
         float *canonical;
         PackedDecodeSharedExpert shared;
+        PeerPushBinding ffnSum; ///< Declared inline sum of the committed FFN partial; the next ingress receives it.
     };
 
     /** @return Original router slot of this compact local-work ordinal. */
@@ -463,7 +464,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                             for (unsigned r = 0; r < live; ++r)
                                 total = device_fp32_contract::add(total, scratch.first[r / 2u][(r % 2u) * 16u + lane]);
                     }
-                    if (!part) commitFoldedFFNColumn(commit, 0u, col, col, total);
+                    if (!part) commitDecodeFFNColumn(commit, a.ffnSum, col, total, openDecodeFFNSum(a.ffnSum, col));
                 }
                 grid.sync();
                 return;
@@ -493,7 +494,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 if (threadIdx.x < 32u)
                 {
                     const auto col = static_cast<std::size_t>(column) + threadIdx.x;
-                    commitFoldedFFNColumn(commit, 0u, col, col, sum);
+                    commitDecodeFFNColumn(commit, a.ffnSum, col, sum, openDecodeFFNSum(a.ffnSum, col));
                 }
             }
             grid.sync();
@@ -582,7 +583,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                     const auto term = project(slot, column);
                     if (owner) sum = device_fp32_contract::add(sum, term);
                 }
-                if (owner) commitFoldedFFNColumn(commit, 0u, column, column, sum);
+                if (owner) commitDecodeFFNColumn(commit, a.ffnSum, column, sum, openDecodeFFNSum(a.ffnSum, column));
             }
         }
         grid.sync();

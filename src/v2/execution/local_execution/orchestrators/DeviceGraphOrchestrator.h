@@ -12521,6 +12521,14 @@ namespace llaminar2
             OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode,
             bool compact_shard_argmax = false);
 
+        /**
+         * @brief Whether penalty-free greedy decode reduces this participant's vocabulary shard to one (value, id) pair in its graph.
+         *
+         * The reduced forward is a different capture than the one that gathers all logits. Startup materializes both, because the first
+         * greedy request would otherwise wait for a graph build. The request-dependent half of the decision stays with the caller.
+         */
+        [[nodiscard]] bool ordinaryShardArgmaxAvailable() const;
+
         /** @brief Authenticate the immutable serving-domain export contract.
          * @return Hosted only for a declared host-serviced ExpertOverlay body.
          * @throws std::logic_error For a missing builder or divergent epoch owner.

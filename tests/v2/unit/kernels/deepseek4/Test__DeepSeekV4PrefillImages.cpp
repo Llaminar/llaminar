@@ -24,7 +24,7 @@
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "loaders/PreparedWeightStore.h"
 #endif
-#include "loaders/DeepSeekV4QueryFP8Source.h"
+#include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "tensors/MXFP4E4M3Operand.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -829,21 +829,21 @@ TEST(DeepSeekV4PrefillImages, SwizzleBijectionAndScaleExtent)
 }
 
 /** @test Check a 4096-row transfer boundary, both signs including negative zero, dirty replay and strict rejection. */
-TEST(DeepSeekV4PrefillImages, BoundedLosslessQueryWeightReplay)
+TEST(DeepSeekV4PrefillImages, BoundedLosslessProjectionWeightReplay)
 {
-    using Layout = QueryFP8Layout;
-    for (unsigned n : {256u, 4352u})
+    using Layout = ProjectionFP8Layout;
+    for (const auto &[n, width] : {std::pair{256u, 1024u}, {4352u, 1024u}, {512u, 4096u}, {1152u, 4096u}})
     {
-        const Layout layout(n, 1024);
+        const Layout layout(n, width);
         const auto plane = layout.plane();
         ASSERT_EQ(std::size_t(layout.records()) * layout.recordBytes, plane.bytes());
-        std::vector<std::uint16_t> input(plane.codes), scratch(std::min(n, Layout::packRows) * 1024);
+        std::vector<std::uint16_t> input(plane.codes), scratch(std::size_t(std::min(n, layout.packRows())) * width);
         std::vector<std::uint8_t> expected(plane.bytes()), output(plane.bytes());
         for (unsigned r = 0; r < n; ++r)
-            for (unsigned k = 0; k < 1024; ++k)
+            for (unsigned k = 0; k < width; ++k)
             {
-                const auto idx = std::size_t(r) * 1024 + k;
-                const auto scale = std::size_t(r / 128) * 8 + k / 128;
+                const auto idx = std::size_t(r) * width + k;
+                const auto scale = std::size_t(r / 128) * (width / 128) + k / 128;
                 const auto exponent = static_cast<std::uint8_t>(111 + scale % 32);
                 const auto code = static_cast<std::uint8_t>(((k % 128) % 127) | ((r & 1u) << 7));
                 const float value = SharedFP8WeightEncoding::decode(code, exponent);
@@ -856,7 +856,7 @@ TEST(DeepSeekV4PrefillImages, BoundedLosslessQueryWeightReplay)
             ASSERT_EQ(offset, consumed);
             ASSERT_LE(offset + bytes.size(), input.size() * 2);
             ASSERT_LE(bytes.size(), scratch.size() * 2);
-            ASSERT_EQ(bytes.size() % (128 * 1024 * 2), 0u);
+            ASSERT_EQ(bytes.size() % (128 * width * 2), 0u);
             std::memcpy(bytes.data(), reinterpret_cast<const std::byte *>(input.data()) + offset, bytes.size());
             consumed += bytes.size();
         };
@@ -865,35 +865,47 @@ TEST(DeepSeekV4PrefillImages, BoundedLosslessQueryWeightReplay)
             consumed = 0;
             std::fill(output.begin(), output.end(), poison);
             std::fill(scratch.begin(), scratch.end(), 0x7fff);
-            packQueryFP8(layout, scratch, output, read);
+            packProjectionFP8(layout, scratch, output, read);
             ASSERT_EQ(consumed, input.size() * 2);
             ASSERT_EQ(output, expected);
         }
-        EXPECT_THROW(packQueryFP8(layout, std::span(scratch).subspan(1), output, read), std::invalid_argument);
-        EXPECT_THROW(packQueryFP8(layout, scratch, std::span(output).subspan(1), read), std::invalid_argument);
+        EXPECT_THROW(packProjectionFP8(layout, std::span(scratch).subspan(1), output, read), std::invalid_argument);
+        EXPECT_THROW(packProjectionFP8(layout, scratch, std::span(output).subspan(1), read), std::invalid_argument);
         for (auto invalid : {0x3f81u, 0x7fc0u, 0xff80u})
         {
             consumed = 0;
             input.back() = invalid;
-            EXPECT_THROW(packQueryFP8(layout, scratch, output, read), std::invalid_argument);
+            EXPECT_THROW(packProjectionFP8(layout, scratch, output, read), std::invalid_argument);
         }
     }
 }
 
 /** @test Charge exactly one plane per original shard, not per alias or decode binding. */
-TEST(DeepSeekV4PrefillImages, QueryPlaneIdentityAndGeometry)
+TEST(DeepSeekV4PrefillImages, ProjectionPlaneIdentityAndGeometry)
 {
-    using I = QueryFP8Identity;
-    using Q = QueryFP8Layout;
-    EXPECT_EQ(I::parse("blk.42.attn_q_b.weight"), (I{42, QueryFP8Role::Main}));
-    EXPECT_EQ(I::parse("blk.0.indexer.attn_q_b.weight"), (I{0, QueryFP8Role::Indexer}));
+    using I = ProjectionFP8Identity;
+    using Q = ProjectionFP8Layout;
+    EXPECT_EQ(I::parse("blk.42.attn_q_b.weight"), (I{42, ProjectionFP8Role::QueryB}));
+    EXPECT_EQ(I::parse("blk.0.indexer.attn_q_b.weight"), (I{0, ProjectionFP8Role::IndexQueryB}));
+    EXPECT_EQ(I::parse("blk.7.attn_q_a.weight"), (I{7, ProjectionFP8Role::QueryA}));
+    EXPECT_EQ(I::parse("blk.7.attn_kv.weight"), (I{7, ProjectionFP8Role::RawKV}));
+    EXPECT_EQ(I::parse("blk.7.attn_output_a.weight"), (I{7, ProjectionFP8Role::OutputA}));
+    EXPECT_EQ(I::parse("blk.7.attn_output_b.weight"), (I{7, ProjectionFP8Role::OutputB}));
+    // These are BF16 in the checkpoint: their mantissas use all seven bits.
+    for (auto name : {"blk.7.attn_compressor_kv.weight", "blk.7.attn_compressor_gate.weight", "blk.7.indexer_compressor_kv.weight",
+                      "blk.7.indexer.proj.weight", "blk.7.ffn_gate_inp.weight", "output.weight"})
+        EXPECT_FALSE(I::parse(name)) << name;
     for (auto name : {"attn_q_b.weight", "blk.09.attn_q_b.weight", "blk.-1.attn_q_b.weight", "blk..attn_q_b.weight",
                       "blk.-0.attn_q_b.weight", "blk.-00.indexer.attn_q_b.weight", "blk.2147483648.attn_q_b.weight",
-                      "blk.1.nextn.attn_q_b.weight", "blk.42.attn_q_a.weight", "blk.42.attn_q_b.weight.2", "blk.1.indexer_q_b.weight"})
+                      "blk.1.nextn.attn_q_b.weight", "blk.42.attn_q_a.bias", "blk.42.attn_q_b.weight.2", "blk.1.indexer_q_b.weight"})
         EXPECT_FALSE(I::parse(name));
     for (auto n : {0u, 128u, 257u, 0xffffff00u}) EXPECT_THROW((void)Q(n, 1024), std::invalid_argument);
-    EXPECT_THROW((void)Q(16384, 2048), std::invalid_argument);
+    for (auto width : {0u, 64u, 1000u, 3072u, 65536u}) EXPECT_THROW((void)Q(16384, width), std::invalid_argument) << width;
     EXPECT_EQ(43 * Q(16384, 1024).plane().bytes() + 21 * Q(8192, 1024).plane().bytes(), 897635840u);
+    // One card of two: query A, raw row, both output projections. Prefill keeps its BF16 operands of these four.
+    EXPECT_EQ(43 * (Q(1024, 4096).plane().bytes() + Q(512, 4096).plane().bytes() + 2 * Q(4096, 4096).plane().bytes()), 1713373184u + 43u * 2432u);
+    EXPECT_TRUE(Q(16384, 1024).queryPanels());
+    EXPECT_FALSE(Q(4096, 4096).queryPanels()) << "the counted query wave reads tiles of 256 x 1024";
 }
 
 /** @test Bound every submitted block by a real live HC vector or shared Down tile.

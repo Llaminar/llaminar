@@ -4,7 +4,7 @@
  */
 #include "WeightManagerInternal.h"
 #include "loaders/GPUPreparedWeightPoolLayout.h"
-#include "loaders/DeepSeekV4QueryFP8Source.h"
+#include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "loaders/DeepSeekV4SharedFP8Source.h"
 #include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include <map>
@@ -1953,29 +1953,49 @@ namespace llaminar2
         size_t planned_storage_count = 0;
         std::vector<std::pair<std::string, const NativeQuantisedFormatInfo *>> weight_formats;
         weight_formats.reserve(gemm_weights.size());
-        std::map<std::size_t, deepseek4::QueryFP8Job> queryFP8Jobs;
+        std::map<std::size_t, deepseek4::ProjectionFP8Job> projectionFP8Jobs;
+        std::map<std::size_t, std::pair<deepseek4::ProjectionFP8Job, DenseGemmJob>> lowRankFP8Jobs; ///< Raw Wo-A, by the Wo-B behind it.
         std::map<int, deepseek4::SharedFP8TripletJobs> sharedFP8Jobs;
         const auto prefillFamily = deepseek_v4_family_.load(std::memory_order_acquire);
         const bool groupedFP8 = deepseek4::resolveSharedArithmetic(target_device, loader_.architecture(), prefillFamily) ==
             deepseek4::SharedArithmetic::HopperFP8K128V2;
         if (groupedFP8)
         {
+            const auto &hardware = cudaHardwareMetadata().at(target_device.ordinal);
+            const bool dataflow = deepseek4::decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count);
+            const auto planPlane = [&](const DenseGemmJob &job, deepseek4::ProjectionFP8Identity identity) {
+                if (!job.binding || !job.binding->immutable || !job.tensor ||
+                    job.binding->identity.layer != identity.layer || job.tensor->native_type() != TensorType::BF16)
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection requires its frozen BF16 binding: " + job.name);
+                const deepseek4::ProjectionFP8Layout layout(job.tensor->rows(), job.tensor->cols());
+                const auto *bounded = boundedGPUWeightSource(*job.tensor);
+                if ((bounded ? bounded->sourceBytes() : job.tensor->size_bytes()) != layout.plane().codes * sizeof(std::uint16_t))
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection has a foreign native extent: " + job.name);
+                deepseek4::ProjectionFP8Job plane{identity, layout, job.name + ".exact_e4m3"};
+                plane.plan(*orchestrator, target_device.ordinal);
+                max_raw_bytes = std::max(max_raw_bytes, layout.plane().bytes());
+                ++planned_storage_count;
+                return plane;
+            };
             for (std::size_t i = 0; i < gemm_weights.size(); ++i)
             {
                 const auto &job = gemm_weights[i];
-                if (const auto query = deepseek4::QueryFP8Identity::parse(job.name))
+                if (const auto projection = deepseek4::ProjectionFP8Identity::parse(job.name))
                 {
-                    if (!job.binding || !job.binding->immutable || !job.tensor ||
-                        job.binding->identity.layer != query->layer || job.tensor->native_type() != TensorType::BF16)
-                        throw std::invalid_argument("DeepSeek-V4 FP8 query requires its frozen BF16 binding: " + job.name);
-                    const deepseek4::QueryFP8Layout layout(job.tensor->rows(), job.tensor->cols());
-                    const auto *bounded = boundedGPUWeightSource(*job.tensor);
-                    if ((bounded ? bounded->sourceBytes() : job.tensor->size_bytes()) != layout.plane().codes * sizeof(std::uint16_t))
-                        throw std::invalid_argument("DeepSeek-V4 FP8 query has a foreign native extent: " + job.name);
-                    auto &plane = queryFP8Jobs.emplace(i, deepseek4::QueryFP8Job{*query,layout,job.name + ".prefill_e4m3"}).first->second;
-                    plane.plan(*orchestrator, target_device.ordinal);
-                    max_raw_bytes = std::max(max_raw_bytes, layout.plane().bytes());
-                    ++planned_storage_count;
+                    if (deepseek4::servesDecodeOnly(projection->role) && (!dataflow || !job.tensor || job.tensor->native_type() != TensorType::BF16)) continue;
+                    projectionFP8Jobs.emplace(i, planPlane(job, *projection));
+                    if (projection->role != deepseek4::ProjectionFP8Role::OutputB || !frozen_weights) continue;
+                    // The low-rank matrix in front of it is a raw operand, not a GEMM. Its plane is loaded and retained together with this one.
+                    const deepseek4::ProjectionFP8Identity lowRank{projection->layer, deepseek4::ProjectionFP8Role::OutputA};
+                    for (const auto &binding : frozen_weights->bindings())
+                    {
+                        if (!binding.tensor || !bindingTargetsDevice(binding, target_device) ||
+                            deepseek4::ProjectionFP8Identity::parse(binding.identity.canonical_name) != lowRank ||
+                            binding.tensor->native_type() != TensorType::BF16) continue;
+                        const DenseGemmJob raw{binding.identity.canonical_name, binding.tensor, nullptr, binding};
+                        lowRankFP8Jobs.emplace(i, std::pair{planPlane(raw, lowRank), raw});
+                        break;
+                    }
                     continue;
                 }
                 if (!job.binding || !isSharedExpertRole(job.binding->identity.role)) continue;
@@ -2442,21 +2462,21 @@ namespace llaminar2
         // ------------------------------------------------------------------
         // Step 5: Create weight jobs
         // ------------------------------------------------------------------
-        for (const auto &[index, plane] : queryFP8Jobs)
-        {
+        const auto uploadPlane = [&](const deepseek4::ProjectionFP8Job &plane, const DenseGemmJob &dense) {
             // The frozen binding retains the source tensor until the producer
             // drains. Read bounded shard coordinates, never the device mirror.
-            const auto dense = gemm_weights[index];
-            orchestrator->addWeightJob(target_device.ordinal, deepseek4::queryFP8Upload(
+            orchestrator->addWeightJob(target_device.ordinal, deepseek4::projectionFP8Upload(
                 plane, staging_slot_bytes, memory_authority, [dense](std::size_t offset, std::span<std::byte> bytes) {
                     if (const auto *bounded = boundedGPUWeightSource(*dense.tensor))
                         bounded->source()->read(bounded->sourceOffset() + offset, bytes);
                     else if (const auto *base = static_cast<const std::byte *>(dense.tensor->raw_data()))
                         std::memcpy(bytes.data(), base + offset, bytes.size());
                     else
-                        throw std::invalid_argument("DeepSeek-V4 FP8 query lost its original source");
+                        throw std::invalid_argument("DeepSeek-V4 FP8 projection lost its original source");
                 }));
-        }
+        };
+        for (const auto &[index, plane] : projectionFP8Jobs) uploadPlane(plane, gemm_weights[index]);
+        for (const auto &[index, job] : lowRankFP8Jobs) uploadPlane(job.first, job.second);
         if (!sharedFP8Jobs.empty())
         {
             using Geometry = deepseek4::SharedFP8Geometry;
@@ -2630,7 +2650,8 @@ namespace llaminar2
 
         auto register_pipeline_gemm = [&](const DenseGemmJob &dense_job,
                                           std::shared_ptr<ITensorGemm> kernel,
-                                          std::shared_ptr<const deepseek4::QueryFP8PreparedOwner> query = {}) -> bool
+                                          std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> exact = {},
+                                          std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> lowRank = {}) -> bool
         {
             const std::string &name = dense_job.name;
             TensorBase *tensor = dense_job.tensor;
@@ -2704,7 +2725,7 @@ namespace llaminar2
                     prepared_kind_for_device(target_device),
                     target_device,
                     std::move(handle),
-                    query ? std::optional{effective_persistent_owner} : std::nullopt, {}, query);
+                    exact ? std::optional{effective_persistent_owner} : std::nullopt, {}, exact, lowRank);
                 return true;
             }
             catch (const std::exception &e)
@@ -2751,9 +2772,11 @@ namespace llaminar2
 
             if (kernel)
             {
-                const auto job = queryFP8Jobs.find(i);
-                const auto plane = job == queryFP8Jobs.end() ? nullptr : job->second.bind(orchestrator, target_device.ordinal);
-                if (register_pipeline_gemm(dense_job, std::shared_ptr<ITensorGemm>(std::move(kernel)), plane))
+                const auto job = projectionFP8Jobs.find(i);
+                const auto plane = job == projectionFP8Jobs.end() ? nullptr : job->second.bind(orchestrator, target_device.ordinal);
+                const auto front = lowRankFP8Jobs.find(i);
+                const auto lowRank = front == lowRankFP8Jobs.end() ? nullptr : front->second.first.bind(orchestrator, target_device.ordinal);
+                if (register_pipeline_gemm(dense_job, std::shared_ptr<ITensorGemm>(std::move(kernel)), plane, lowRank))
                 {
                     markPrepState(name, target_device, WeightPrepState::UPLOADED_DEVICE, true,
                                   "GPU pipeline: loaded + registered");

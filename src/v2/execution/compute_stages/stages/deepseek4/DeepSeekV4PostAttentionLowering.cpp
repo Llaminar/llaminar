@@ -8,6 +8,8 @@
  * their original NUMA participant, completion checks and abort behavior.
  */
 #include "DeepSeekV4PostAttentionLowering.h"
+#include "DeepSeekV4DecodeFlowWorkspace.h"
+#include "DeepSeekV4InlineSum.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
@@ -266,6 +268,7 @@ namespace
             : FusedWoProjectionOwner(device), rows_(std::move(rows)), capture_(capture),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
+              sumSource_(InlineSum::of(cut.sum)),
               output_(cut.sum ? cut.sum->params().tensor : dynamic_cast<TensorBase *>(cut.output->getParams().C)), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
         {
             const auto &b = cut.output->getParams();
@@ -403,6 +406,12 @@ namespace
                 auto *const output = fp32(output_, 0u, out);
                 const auto w = prepared_.bind();
                 backend::AttentionOutputPartialBinding binding{a, w, {output, out}, prepared_.n, {}, {}};
+                if (sumSource_)
+                {
+                    requirePost(capture_ == Capture::PreSum && std::holds_alternative<ExactDecodeRow>(rows_),
+                        "DeepSeek-V4 only a decode pre-sum pushes its partial inline");
+                    binding.sum = sum_ = sumSource_->bind(device());
+                }
                 if (const auto bytes = splitBankBytes())
                 {
                     const auto &lease = workLeases_.emplace_back(PostWorkspaceLease{kPrefillOutputSplitBank,
@@ -483,6 +492,18 @@ namespace
         }
         std::array<TensorBase *, 3> fusedOutputRoots() const noexcept override
         { return {grouped_.output.tensor, output_, raw_ ? raw_->ring.tensor : nullptr}; }
+        std::array<std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>, 2> exactPlanes() const override
+        {
+            using Role = deepseek4::ProjectionFP8Role;
+            requirePost(prepared_.valid(), "DeepSeek-V4 output projection lost its prepared weight");
+            const auto high = prepared_.store->projectionFP8Lifetime(*prepared_.ref), low = prepared_.store->lowRankFP8Lifetime(*prepared_.ref);
+            const auto binding = prepared_.store->binding(*prepared_.ref);
+            requirePost(high && low && binding, "DeepSeek-V4 decode dataflow requires the FP8 planes of both output projections");
+            high->requireBinding({binding->identity.layer, Role::OutputB}, device().ordinal, prepared_.n, prepared_.k);
+            low->requireBinding({binding->identity.layer, Role::OutputA}, device().ordinal,
+                static_cast<std::size_t>(grouped_.groups) * grouped_.rank, grouped_.groupWidth);
+            return {low, high};
+        }
 
         /** @brief Publish both stage-owned arena writes on the same captured stream. */
         bool execute(IDeviceContext *ctx) override
@@ -517,6 +538,7 @@ namespace
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
             }
             if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
+            if (sumSource_) h = mixPrefillScratchAddress(h, sum_.endpoints);
             return h;
         }
         /** @brief Destroy only the cold native image and release the original physical leases. */
@@ -564,6 +586,7 @@ namespace
         {
             requirePost((program_ || fusedCut_ || preSum_) && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 prepared_.store->gemmKernel(*prepared_.ref) == prepared_.engine, "DeepSeek-V4 partial capture identity changed");
+            if (sumSource_) sumSource_->verify(device(), sum_);
             for (const auto &l : tensorLeases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
             for (const auto &l : workLeases_)
@@ -573,6 +596,8 @@ namespace
         const Capture capture_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
+        const std::optional<InlineSum> sumSource_; ///< Present when this partial pushes its own columns to the peers.
+        PeerPushBinding sum_{};
         TensorBase *const output_;
         PreparedPostProjection prepared_;
         StageBufferContract contract_;
@@ -623,6 +648,8 @@ namespace
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
               decodeRoutedFormat_((prefill() || verifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
+              attentionSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.sum)),
+              ffnSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
                                   : std::nullopt), tape_(std::move(tape))
         {
@@ -780,6 +807,8 @@ namespace
                 }
                 requirements_.buffers.push_back(std::move(bank));
             }
+
+            if (declaresFlow()) requirements_.buffers.push_back(decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank));
 
             GraphArenaDependencyTracker external;
             for (const auto &name : cut.local)
@@ -948,6 +977,8 @@ namespace
             if (program_) verify(recordingStream_);
             std::uint64_t h = 14695981039346656037ull;
             if (visit_) h = (h ^ visit_->captureIdentity()) * 1099511628211ull;
+            if (attentionSum_) h = (h ^ 1u ^ reinterpret_cast<std::uintptr_t>(boundAttentionSum_.endpoints)) * 1099511628211ull;
+            if (ffnSum_) h = (h ^ 2u ^ reinterpret_cast<std::uintptr_t>(boundFFNSum_.endpoints)) * 1099511628211ull;
             for (const auto sig : signatures_) h = (h ^ sig) * 1099511628211ull;
             if (mapped_) h = (h ^ 0x4d41505045444631ull) * 1099511628211ull; // MAPPEDF1: canonical raw fragments
             for (const void *ptr : {static_cast<const void *>(router_.input), static_cast<const void *>(extent().liveRows),
@@ -959,6 +990,11 @@ namespace
             if (prefill() && !verifier())
                 h = mixPrefillHCMixerIdentity(h, prefillHCMixerArithmetic(prefill()->routedArithmetic));
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
+            if (declaresFlow() && workspace_)
+            {
+                h = (h ^ workspace_->id()) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(workspace_->getBuffer(kPostAttentionFlowBank))) * 1099511628211ull;
+            }
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             if (postRoundedBytes_)
             {
@@ -1012,6 +1048,32 @@ namespace
         void resetSessionStatePreservingLazyInitialization() override {}
 
     private:
+        /**
+         * @return Whether the shape and the device of this layer admit the post-attention dataflow. Known before any storage exists, so it also
+         *         decides about the workspace. The codebooks of the routed experts are checked when their descriptors are bound.
+         */
+        bool declaresFlow() const
+        {
+            using S = decode_flow::PostAttentionSchedule;
+            if (prefill() || verifier() || !shard_ || mapped_ || hosted_ || decodeRoutedFormat_ != DeviceMoEWeightFormat::NativeQuantised ||
+                router_.num_experts != static_cast<int>(S::kExperts) || router_.top_k != static_cast<int>(S::kRoutes) || read_.hidden != 4096 ||
+                read_.hc != 4 || routedIntermediate() != 1024 || !admittedSharedFP8Owner()) return false;
+            const auto &hardware = cudaHardwareMetadata().at(device().ordinal);
+            return hardware.sm_major == 9 && hardware.sm_minor == 0 && S::admits(decode_flow::kResidents * static_cast<unsigned>(hardware.sm_count));
+        }
+        /** @return Whether the dataflow can multiply every matrix of a published layer: MXFP4 in plain planes, aligned for its 16-byte loads. */
+        static bool admitsPostAttentionFlow(const DeviceMoELayerRuntime &layer)
+        {
+            const auto usable = [](const DeviceNativeQuantisedMatrixDesc &m) {
+                return !m.valid() || (m.codebook_id == kNativeQuantisedMXFP4Codebook && !m.metadata_layout &&
+                    !((reinterpret_cast<std::uintptr_t>(m.payload) | reinterpret_cast<std::uintptr_t>(m.scales)) % 16u));
+            };
+            for (const auto &bank : layer.banks)
+                for (std::uint32_t e = 0; e < layer.expert_count; ++e)
+                    if (!usable(bank.experts[e].gate) || !usable(bank.experts[e].up) || !usable(bank.experts[e].down)) return false;
+            return layer.expert_count == decode_flow::PostAttentionSchedule::kExperts;
+        }
+
         /** @return The immutable triplet selected by the same participant policy as the quote. */
         std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> admittedSharedFP8Owner() const
         {
@@ -1147,6 +1209,8 @@ namespace
         void verify(void *stream) const
         {
             if (visit_) (void)visit_->native(device(), prefill() ? GridPhase::Prefill : GridPhase::Decode);
+            if (attentionSum_) attentionSum_->verify(device(), boundAttentionSum_);
+            if (ffnSum_) ffnSum_->verify(device(), boundFFNSum_);
             requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
                 "DeepSeek-V4 native post capture identity changed");
@@ -1181,6 +1245,8 @@ namespace
         const MoEExpertComputeStage::Params expert_;
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
         const std::optional<SharedExpertFFNStage::Params> shared_;
+        const std::optional<InlineSum> attentionSum_, ffnSum_; ///< Present when this kernel transports the adjacent sums.
+        PeerPushBinding boundAttentionSum_{}, boundFFNSum_{};
         const std::optional<OriginalHostedPublication> hosted_;
         const std::optional<DSparkPrefillHCTapeBinding> tape_; ///< Same retained arena/window across every replay.
         std::array<PreparedPostProjection, 3> sharedProjections_{};
@@ -1300,7 +1366,11 @@ namespace
         const auto source = [&](std::size_t packed) -> backend::AttentionHCSource {
             const auto codes = packed ? code(packed) : std::span<std::int8_t>{};
             const auto scales = packed ? scale(packed) : std::span<float>{};
-            if (!localOutput) return backend::ReducedAttentionHCBinding{aHC, codes, scales};
+            if (!localOutput)
+            {
+                if (attentionSum_) boundAttentionSum_ = attentionSum_->bind(device());
+                return backend::ReducedAttentionHCBinding{aHC, codes, scales, boundAttentionSum_};
+            }
             localOutput->codes = codes;
             localOutput->scales = scales;
             return *localOutput;
@@ -1494,6 +1564,9 @@ namespace
                 : backend::DecodeRoutedExpertWorkspace{backend::FloatingDecodeRoutedExpertWorkspace{
                     scratch<float>(MoEWorkspaceBuffers::PREFILL_GATE, f), scratch<float>(MoEWorkspaceBuffers::PREFILL_UP, f),
                     routedIntermediate(), format, activation}};
+            if (ffnSum_) boundFFNSum_ = ffnSum_->bind(device());
+            auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)
+                ? armDecodeFlowBank<decode_flow::PostAttentionBank>(*workspace_, kPostAttentionFlowBank, device(), stream) : nullptr;
             program_ = backend::PackedDecodePostAttentionProgram::prepare(device(), {
                 .attention = source(outputPack),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read,
@@ -1508,7 +1581,7 @@ namespace
                 .routedScratch = routedScratch,
                 .shared = shared, .canonical = canonical, .routed = routed, .combined = combined,
                 .terminal = finalHC, .boundary = endpoints,
-                .visit = visit_ ? visit_->native(device(), GridPhase::Decode) : GridVisit{}}, generation_, sealCoResidentProcessors());
+                .visit = visit_ ? visit_->native(device(), GridPhase::Decode) : GridVisit{}, .flow = flow, .ffnSum = boundFFNSum_}, generation_, sealCoResidentProcessors());
         }
     }
 }
@@ -1536,6 +1609,24 @@ void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device
         const auto quote = composer.add({.name = projection.name() + "_split_workspace",
             .stage = std::make_unique<CountedPostWorkspaceDeclaration>(device, countedOutputSplitBank(bytes)), .device = device});
         graph.addDependency(projection.name(), quote.name());
+    }
+}
+
+void declareDecodeFlowWorkspace(ComputeGraph &graph, const ForwardInput &input, const GraphNodeRef &after, int major, int minor)
+{
+    GraphComposer composer(graph);
+    composer.requireMember(after, "decode dataflow workspace anchor");
+    requirePost(graph.isWorkspaceDeclaration() && input.device.is_cuda() &&
+        input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        input.execution_role == ForwardExecutionRole::MainInference && input.execution_phase == ForwardExecutionPhase::Decode,
+        "DeepSeek-V4 decode dataflow banks require an ordinary non-executable CUDA decode graph");
+    if (!reservesDecodeFlowBanks(major, minor)) return;
+    for (auto &bank : decodeFlowBanks())
+    {
+        const auto name = after.name() + "_" + bank.name;
+        const auto quote = composer.add({.name = name,
+            .stage = std::make_unique<CountedPostWorkspaceDeclaration>(input.device, std::move(bank)), .device = input.device});
+        graph.addDependency(after.name(), quote.name());
     }
 }
 

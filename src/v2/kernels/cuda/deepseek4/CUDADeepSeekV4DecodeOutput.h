@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -48,6 +49,7 @@ namespace llaminar2::deepseek4::cuda
         std::span<std::int8_t> codes;
         std::span<float> scales;
         std::optional<RawStoreArgs> raw{}; ///< Optional original fixed-row raw retirement after sparse attention.
+        PeerPushBinding sum{}; ///< Declared inline sum: push each finished column to the peers. The next kernel receives.
         std::span<std::uint16_t> splitPlanes{}; ///< Counted Hopper BF16 pair: one PMA-owned reusable activation bank.
     };
 

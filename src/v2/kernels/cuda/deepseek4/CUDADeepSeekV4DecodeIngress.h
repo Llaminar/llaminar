@@ -62,12 +62,16 @@ namespace llaminar2::deepseek4::cuda
     {
         HCWriteArgs write;
         const float *routed = nullptr;
+        PeerPushBinding sum{}; ///< Declared inline sum of write.block, exclusive of both routed forms.
         CohortRouteBroadcast cohort{}; ///< Declared inline rooted publication, exclusive of a precomputed broadcast.
 
         /** @brief Both FP32 sources must still be independent of the in-place trunk. */
         [[nodiscard]] bool validSources() const noexcept
         {
             if (!write.block || write.block == write.trunk) return false;
+            if (sum.endpoints)
+                return !routed && !cohort.present() && !write.extent.liveRows && write.extent.rows == 1 && sum.abort &&
+                    sum.rank >= 0 && sum.rank < sum.layout.participants && std::size_t(write.hidden) <= sum.layout.bank_elements / 2u;
             if (cohort.present())
                 return !routed && cohort.valid(write.extent.rows, write.hidden) &&
                     (!cohort.slots || (cohort.slots != write.trunk && cohort.slots != write.block));

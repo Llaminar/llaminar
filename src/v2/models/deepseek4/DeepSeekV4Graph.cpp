@@ -1815,7 +1815,17 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     {
         const auto &input = core_.modelForwardInput();
         const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
-        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill) return;
+        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill)
+        {
+            // The resident decode kernels do not exist in this graph, so nothing else names their persistent banks.
+            if (layer.device.is_cuda() && input.execution_phase == ForwardExecutionPhase::Decode &&
+                input.execution_role == ForwardExecutionRole::MainInference && layer.layer == core_.config().pp_layer_offset)
+            {
+                const auto &hw = cudaHardwareMetadata().at(layer.device.ordinal);
+                deepseek4::declareDecodeFlowWorkspace(graph, input, GraphComposer(graph).ref(layer.ffn_terminal), hw.sm_major, hw.sm_minor);
+            }
+            return;
+        }
         auto &recorded = layer_frontiers_.at(layer.layer);
         const GraphComposer composer(graph);
         const auto &cfg = core_.config();
@@ -1859,6 +1869,20 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 if (!prefill->terminalTrunk) bindPackedSum(*sumStage(recorded.ffn_sum_node), prefill->rows);
             }
             prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(recorded.q_norm_rope_node), *prefill);
+        }
+        if (decode && !mapped)
+        {
+            // Both one-row sums sit between two resident kernels of this participant. Let those kernels carry them:
+            // the producer pushes each finished column and the consumer adds in rank order. A separate transport
+            // kernel costs two launch boundaries and starts only after the producer's slowest block. The terminal
+            // layer's FFN sum feeds the head, which reads a complete tensor.
+            const auto inlineSum = [&](const std::string &name) {
+                auto *stage = dynamic_cast<TPAllreduceStage *>(graph.getNode(name)->stage.get());
+                if (!stage) throw std::logic_error("DeepSeek-V4 decode lost its collective stage " + name);
+                (void)stage->declareInlineTransport();
+            };
+            inlineSum(recorded.projection_sum_node);
+            if (layer.layer != cfg.pp_layer_offset + cfg.n_layers - 1) inlineSum(recorded.ffn_sum_node);
         }
         if (layer.layer > core_.config().pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
@@ -1905,7 +1929,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             });
             const auto &hw = cudaHardwareMetadata().at(layer.device.ordinal);
             const auto layout = deepseek4::decodeAttentionLayout(DeepSeekV4MemoryGeometry::fromConfig(m),
-                attentionShard(layer.device), ratio, cfg.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor,
+                attentionShard(layer.device), ratio, cfg.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor, hw.sm_count,
+                deepseek4::requiresGroupedRoutedPrefillWorkspace(countedRoutedArithmetic()),
                 deepseek4::HopperIngressPlan::resolve(sources.formats()).kernel(), encoding(w.output_a), encoding(w.output_b));
             if (!layout) throw std::invalid_argument("DeepSeek-V4 fixed TP pre-sum lost its shard or score bank");
             const deepseek4::NativeAttentionRegion region{.indexer = index, .sparse = composer.ref(recorded.attention_node),

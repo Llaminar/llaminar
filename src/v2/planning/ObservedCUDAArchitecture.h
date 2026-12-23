@@ -16,6 +16,7 @@ namespace llaminar2
     {
         DeviceId device;
         int sm_major, sm_minor;
+        int sm_count = 0; ///< Zero when only the architecture was observed.
 
         /** @brief Reject foreign or missing architecture observations before selecting scratch or weights. */
         void require(DeviceId target) const

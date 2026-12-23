@@ -119,7 +119,7 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
             const auto &p=a.query.projections[i];
             const auto &owner = owners.at(i);
             if (!owner || !owners.front()) throw std::invalid_argument("DeepSeek-V4 missing prepared query plane");
-            owner->requireBinding({owners.front()->identity.layer, i ? QueryFP8Role::Indexer : QueryFP8Role::Main},
+            owner->requireBinding({owners.front()->identity.layer, i ? ProjectionFP8Role::IndexQueryB : ProjectionFP8Role::QueryB},
                                   owners.front()->ordinal, p.columns, a.query.reduction);
             set8(maps.query8[i].map,owner->codes,a.query.reduction,p.columns,256u);
             maps.query8[i].exponents=owner->exponents();

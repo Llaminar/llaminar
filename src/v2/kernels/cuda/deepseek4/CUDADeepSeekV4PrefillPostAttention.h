@@ -156,6 +156,7 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs trunk; ///< Its block is the in-place collective's published output.
         std::span<std::int8_t> codes; ///< Admitted serially reusable FFN dense bank, unused in decode.
         std::span<float> scales;
+        PeerPushBinding sum{}; ///< Declared inline sum of one decode row: trunk.block still holds the local partial.
     };
 
     /** @brief The original complete output, or a suffix that borrows only the reduced result. */

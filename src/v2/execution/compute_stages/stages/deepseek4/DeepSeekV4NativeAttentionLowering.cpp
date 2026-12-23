@@ -7,6 +7,7 @@
  * is recorded in the native graph; the host never reads the live dimensions.
  */
 #include "DeepSeekV4NativeAttentionLowering.h"
+#include "DeepSeekV4DecodeFlowWorkspace.h"
 #include "DeepSeekV4PostAttentionLowering.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
@@ -230,6 +231,7 @@ namespace
             WorkspaceRequirements out;
             if (ingress_) out = ingress_->getWorkspaceRequirements(1,1,1);
             if (decoded_) out.buffers.push_back(prefillDecodedKVDescriptor(*decoded_));
+            if (dataflow()) out.buffers.push_back(decodeFlowDescriptor<decode_flow::PreAttentionBank>(kPreAttentionFlowBank));
             if (fused_)
             {
                 // The Wo-B pack follows the last Q/KV reader. Both phases
@@ -316,6 +318,12 @@ namespace
                     "DeepSeek-V4 sparse prefill did not materialize its admitted arena operand image");
                 binding.decoded = cuda::NativeDecodedKVBinding{base, *decoded_};
                 decodedBase_ = base;
+            }
+            if (dataflow())
+            {
+                binding.flow = flowBase_ = armDecodeFlowBank<decode_flow::PreAttentionBank>(*workspace_, kPreAttentionFlowBank, device(), stream);
+                exact_ = exactPlanes();
+                binding.exact = matrices(exact_);
             }
             // The absorbed ingress still prepares its own operand maps. Its cold
             // admission must see the same auxiliary processor budget as the body.
@@ -432,6 +440,12 @@ namespace
                 pointer(workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A));
                 pointer(workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
             }
+            if (dataflow() && workspace_)
+            {
+                mix(workspace_->id());
+                pointer(workspace_->getBuffer(kPreAttentionFlowBank));
+                for (const auto &plane : exactPlanes()) pointer(plane ? plane->codes : nullptr);
+            }
             if (rows_.denseGrid) mix(rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention));
             if (decoded_)
             {
@@ -485,6 +499,7 @@ namespace
             if (fused_) fused_->invalidateKernelDynamicState();
             boundPeer_.reset();
             leases_.clear(); stream_ = nullptr; generation_ = 0u; decodedBase_ = nullptr;
+            flowBase_ = nullptr; exact_ = {};
         }
         /** @brief Replay sees data reset through the original publishers, not a new program. */
         void resetSessionStatePreservingCapturedReplay() override {}
@@ -553,6 +568,9 @@ namespace
             if (decoded_)
                 checkAttention(workspace_->getBuffer(kPrefillDecodedKVBank) == decodedBase_,
                     "DeepSeek-V4 decoded KV workspace address changed after native admission");
+            if (dataflow())
+                checkAttention(workspace_->getBuffer(kPreAttentionFlowBank) == flowBase_ && exactPlanes() == exact_,
+                    "DeepSeek-V4 decode dataflow lost its bank or its weights after native admission");
             if (ingress_ && !rows_.counted())
             {
                 (void)ingress_->operands(stream);
@@ -578,6 +596,24 @@ namespace
                 i ? i->scoreRows : 0, i ? i->poolRows : 0};
         }
 
+        /** @return Whether this cut runs as a dataflow and therefore owns a persistent bank. */
+        [[nodiscard]] bool dataflow() const noexcept { return rows_.decodeLayout == DecodeAttentionLayout::HopperFlow; }
+        /** Planes in the order of decode_flow::PreAttentionWeights. */
+        using ExactPlanes = std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 6>;
+        /** @return The planes that the prepared weights own now. A capture retains the ones that it embeds. */
+        [[nodiscard]] ExactPlanes exactPlanes() const
+        {
+            checkAttention(ingress_ && fused_, "DeepSeek-V4 decode dataflow lost its ingress or its output projection");
+            const auto in = ingress_->exactPlanes();
+            const auto out = fused_->exactPlanes();
+            return {in[0], in[1], in[2], in[3], out[0], out[1]};
+        }
+        [[nodiscard]] static decode_flow::PreAttentionWeights matrices(const ExactPlanes &p)
+        {
+            const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };
+            return {of(p[0]), of(p[1]), of(p[2]), of(p[3]), of(p[4]), of(p[5])};
+        }
+
         [[nodiscard]] cuda::NativeAttentionDecodeMode admittedDecodeMode() const
         {
             const auto sparse = cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
@@ -594,6 +630,8 @@ namespace
         DeviceWorkspaceManager *workspace_ = nullptr;
         void *stream_ = nullptr;
         const void *decodedBase_ = nullptr;
+        decode_flow::PreAttentionBank *flowBase_ = nullptr;
+        ExactPlanes exact_{};
         std::uint64_t generation_ = 0u;
         std::size_t flops_ = 0u;
     };

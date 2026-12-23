@@ -7,6 +7,7 @@
  * policy. This declaration never enables itself from a padded prefill bucket.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
@@ -79,6 +80,10 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs terminal;
         PrefillPostAttentionBoundary boundary; ///< Same physical ticket ABI, no prefill row inference.
         GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
+        /** Persistent memory of the dataflow, zero before its first launch. Null selects the program with phases. The caller has checked that every
+         *  routed expert of the layer has MXFP4 matrices, see admitsPostAttentionFlow(). */
+        decode_flow::PostAttentionBank *flow = nullptr;
+        PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */

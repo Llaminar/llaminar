@@ -61,7 +61,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
-#include "loaders/DeepSeekV4QueryFP8Source.h"
+#include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "collective/LocalTPContext.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
 #include "planning/CollectiveMemoryEstimator.h"
@@ -172,6 +172,7 @@ protected:
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
     void replayFixedPreSum(DecodeAttentionLayout layout);
+    void replayHopperPost(bool flow);
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
     void replayHeadIngress(HeadReplay transport);
@@ -975,6 +976,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
+#include "DeepSeekV4ScriptedPeer.inc"
 #include "DeepSeekV4HopperPreSumReplay.inc"
 #include "DeepSeekV4GeneralPreSumReplay.inc"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.h"

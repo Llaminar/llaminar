@@ -847,6 +847,29 @@ namespace llaminar2
                      {"submission", "materialized_unlaunched"},
                      {"capacity_authority", "orchestration_memory_plan"}});
             }
+            if (!pp_stage_config_ && ordinaryShardArgmaxAvailable())
+            {
+                // Penalty-free greedy requests reduce the vocabulary shard inside the forward. That capture has its own identity. Without
+                // this step the first greedy request would build it and answer more than 100 ms later.
+                ServingGraphMaterializationPhaseTrace phase(
+                    state_.device_id, "device_resident_greedy_forward");
+                std::string error;
+                if (!materializeOrdinaryGenerationForward(
+                        device_resident_logical_sequence_state_storage_.next_condition_tokens_device,
+                        ordinaryForwardRetentionKind(), &error,
+                        OrdinaryForwardPurpose::OutputGeneratingDecode, /*compact_shard_argmax=*/true))
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Serving graph setup could not retain "
+                              "its greedy ordinary forward: " << error);
+                    return false;
+                }
+                PerfStatsCollector::addCounter(
+                    "forward_graph", "serving_graph_family_materializations", 1.0,
+                    "setup", state_.device_id.toString(),
+                    {{"role", "device_resident_greedy_decode"}, {"physical_rows", "1"},
+                     {"submission", "materialized_unlaunched"},
+                     {"capacity_authority", "orchestration_memory_plan"}});
+            }
 
             if (graph_builder_ && retainsMTPGraphCapacity(graph_builder_->config().mtp))
             {

@@ -367,6 +367,7 @@ namespace
 
 } // namespace llaminar2::deepseek4::cuda
 #include "CUDADeepSeekV4DecodePreSum.inc"
+#include "CUDADeepSeekV4PreAttentionFlow.inc"
 #include "CUDADeepSeekV4GeneralPreSum.inc"
 #include "CUDADeepSeekV4PortablePreSum.inc"
 namespace llaminar2::deepseek4::cuda {
@@ -404,6 +405,8 @@ struct NativeAttentionProgram::Impl
     GridVisit visit{};
     int admittedContext = 0;
     unsigned liveOutputBlocks = 0;
+    decode_flow::PreAttentionBank *flow = nullptr; ///< Bound for the dataflow only.
+    decode_flow::PreAttentionWeights exact{};
     std::optional<pre_attention::Ingress> joined; ///< Residual and sum contract, sealed before capture.
     std::optional<PeerPushPrefixBinding> exchange; ///< Original participant-local endpoint, never a new communicator.
 };
@@ -862,7 +865,16 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreSumWindowOrHCA)
                 : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreSumCSA)
                                                   : reinterpret_cast<const void *>(&deepSeekV4PreSumCSAMXFP4);
-            constexpr auto slab = sizeof(backend::pre_sum::StripPV);
+            std::size_t slab = sizeof(backend::pre_sum::StripPV);
+            if (cut->layout == DecodeAttentionLayout::HopperFlow)
+            {
+                validatePreAttentionFlow(std::get<PreSumArguments>(p.preSum), b, cut->projection);
+                p.flow = b.flow;
+                p.exact = b.exact;
+                function = p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSA)
+                                     : reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowWindowOrHCA);
+                slab = decode_flow::kSharedBytes;
+            }
             if (shared > slab) throw std::invalid_argument("DeepSeek-V4 pre-sum scratch obligation exceeds the strip bank");
             shared = slab;
         }
@@ -875,6 +887,15 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             p.liveOutputBlocks = std::min(p.decode->maximumGrid(), 4096u / (backend::kThreads/32u));
             if (p.liveOutputBlocks < 64u || groups > p.liveOutputBlocks / 32u)
                 throw std::invalid_argument("DeepSeek-V4 pre-sum needs all concurrent local PV partitions");
+            if (p.flow)
+            {
+                // The graph chose this layout from the device. The loaded kernel must now really have a resident block for every job.
+                const auto &bound = std::get<PreSumArguments>(p.preSum).ingress;
+                const auto roles = decode_flow::PreAttentionSchedule::of(p.liveOutputBlocks, p.indexed ? static_cast<unsigned>(bound.indexFinish.heads) : 0u,
+                    static_cast<unsigned>(bound.normalized.projections[0].columns));
+                if (!roles.admits(static_cast<unsigned>(a.heads)))
+                    throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow lost the residency that its layout was admitted with");
+            }
         }
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
@@ -918,7 +939,9 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
         {
             auto blocks = impl_->liveOutputBlocks;
             auto args = *hopper;
-            void *params[]{&args.ingress, &full, &args.output, &blocks};
+            auto *flow = impl_->flow;
+            auto exact = impl_->exact;
+            void *params[]{&args.ingress, &full, &args.output, flow ? static_cast<void *>(&exact) : static_cast<void *>(&blocks), &flow};
             Native::launch(*impl_->decode, params, blocks, stream, generation);
             return;
         }

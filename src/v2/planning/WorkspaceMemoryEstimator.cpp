@@ -28,6 +28,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeFlowWorkspace.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -2861,7 +2862,7 @@ size_t WorkspaceMemoryEstimator::estimate(
         (profile.deepseek_v4->csa_layers || deepseek4::kDeepSeekV4HopperSplitCompiled))
     {
         const auto &local = cudaHardwareMetadata().at(geometry.device.ordinal);
-        hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor};
+        hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor, local.sm_count};
     }
     if (denseCUDA && profile.deepseek_v4->csa_layers)
     {
@@ -2978,6 +2979,12 @@ size_t WorkspaceMemoryEstimator::estimate(
             }
         }
         const auto &m = *profile.deepseek_v4;
+        if (!hardware || deepseek4::reservesDecodeFlowBanks(hardware->sm_major, hardware->sm_minor))
+        {
+            // Persistent banks of the two decode dataflow kernels, one each for all layers. Which layers use them depends on shard, SM count and
+            // codebooks. Both are charged for every Hopper participant; together they take less than 256 KB.
+            for (auto &bank : deepseek4::decodeFlowBanks()) dsv4_launch_scratch.buffers.push_back(std::move(bank));
+        }
         // Dense CUDA TP owns a full-depth layer roster. One required bank
         // has the maximum original compressed pool size across serial layers.
         if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())

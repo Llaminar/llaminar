@@ -46,6 +46,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "execution/compute_stages/stages/LMHeadStage.h"
 #include "tensors/TensorClasses.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
@@ -3096,15 +3097,18 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
             auto withoutCountedScratch = geometry;
             withoutCountedScratch.first_layer = 43;
             constexpr size_t kMetadataOnlyWorkspaceBytes = 2079252992;
+            // Both decode dataflow kernels keep a bank of their own beside every overlay.
+            const auto aligned = [](size_t bytes) { return (bytes + 255u) / 256u * 256u; };
+            const size_t flowBanks = aligned(sizeof(deepseek4::decode_flow::PreAttentionBank)) + aligned(sizeof(deepseek4::decode_flow::PostAttentionBank));
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, withoutCountedScratch),
                       kMetadataOnlyWorkspaceBytes);
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
-                      kMetadataOnlyWorkspaceBytes);
+                      kMetadataOnlyWorkspaceBytes + flowBanks);
             auto grouped = geometry;
             grouped.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
             EXPECT_THROW((void)WorkspaceMemoryEstimator::estimate(profile, grouped), std::invalid_argument);
             grouped.deepseek_v4_grouped_routed_intermediate = 1024;
-            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, grouped), kMetadataOnlyWorkspaceBytes);
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, grouped), kMetadataOnlyWorkspaceBytes + flowBanks);
 
             // Force a smaller gate in a geometry-only witness. The production
             // estimator must now price the largest live plane, not zero and
@@ -3115,7 +3119,7 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
             constexpr size_t kSmallGateBytes = 4096u * 4096u * sizeof(float);
             const size_t largestPlane = context == 33024 ? 135266304u : 272760832u;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
-                WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes);
+                WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes + flowBanks);
         }
 #endif
 }

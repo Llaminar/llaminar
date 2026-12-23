@@ -487,8 +487,26 @@ namespace llaminar2
     // IComputeStage Implementation
     // =========================================================================
 
+    bool TPAllreduceStage::declareInlineTransport()
+    {
+        // In-band packets are the small-payload form of the peer push. Above this size the bulk form wins.
+        constexpr std::size_t kInlineMaxElements = 4096u;
+        const auto *local = dynamic_cast<const ILocalTPContext *>(params_.tp_ctx);
+        const auto count = params_.count ? params_.count : params_.tensor ? params_.tensor->numel() : 0u;
+        if (!params_.device_id.is_cuda() || !local || local->degree() < 2 ||
+            local->backend() != CollectiveBackendType::NCCL || !local->hasRankOrderedPeerPush() ||
+            !params_.tensor || params_.tensor->native_type() != TensorType::FP32 || !count || count > kInlineMaxElements ||
+            effectiveTransportPrecision(params_, count) != "fp32" || params_.live_rows || params_.request_rows ||
+            !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() ||
+            params_.sideband_device_index < 0 || params_.sideband_device_index >= local->degree())
+            return false;
+        inline_transport_ = true;
+        return true;
+    }
+
     std::uint64_t TPAllreduceStage::graphCaptureVariantSignature() const
     {
+        if (inline_transport_) return 0x494e4c494e453031ull; // Same operands, no launch of its own.
         if (!params_.live_rows || params_.live_rows->payload() == NativeRowPayload::Tensor) return 0;
         const auto &rows = *params_.live_rows;
         std::uint64_t h = 14695981039346656037ull;
@@ -553,6 +571,10 @@ namespace llaminar2
         {
             return true;
         }
+
+        // The producer kernel has pushed the packets and the consumer kernel adds them. Both hold the endpoint.
+        if (inline_transport_)
+            return true;
 
         LOG_TRACE("TPAllreduceStage: tensor diagnostics"
                       << " stage_name=" << (params_.stage_name.empty() ? "(none)" : params_.stage_name)
@@ -780,6 +802,8 @@ namespace llaminar2
             input.device() != params_.device_id ||
             !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() || params_.request_rows)
             throw std::invalid_argument("TP allreduce fork requires its exact tensor without control sidebands");
+        if (inline_transport_)
+            throw std::invalid_argument("TP allreduce fork cannot launch a sum its adjacent kernels transport");
         const auto count = params_.count ? params_.count : params_.tensor->numel();
         if (count == 0 || count > params_.tensor->numel())
             throw std::invalid_argument("TP allreduce fork exceeds its exact tensor extent");

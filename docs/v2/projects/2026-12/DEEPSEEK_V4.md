@@ -311,6 +311,15 @@ planes only after the last reader. Counted chunks, even at capacity one, do not 
   (`UD-Q8_K_XL@87ce1581`, 12/12 bit-identical) and
   [`dsv4-gguf-exactness-ggml-mxfp4.json`](dsv4-gguf-exactness-ggml-mxfp4.json) (`MXFP4@45ddc483`). This is
   sampled evidence, not exhaustive checkpoint equality.
+- On SM90 with BF16 dense weights, CUDA keeps FP8 planes of the shared experts and of the attention
+  projections (q_a, q_b, kv, Wo-A, Wo-B, indexer q_b): E4M3 codes with one power of two per 128 × 128 block,
+  packed from the BF16 tensors at load. Packing is lossless or the load fails
+  (`SharedFP8WeightEncoding::packLosslessly`), so a plane never changes a product. Prefill already used the
+  shared-expert and q_b planes; decode reads all projection planes since Dec 23
+  ([measurements](DEEPSEEK_V4_DECODE.md#decode-dataflows-with-exact-fp8-projections-dec-23)). The four
+  decode-only planes cost 1.71 GB per card and about 10 s of load time. A BF16 file whose projections are not
+  exactly FP8 is therefore refused on SM90. No such file is known: the official checkpoint holds these
+  matrices in FP8.
 - The SwiGLU clamp applies on every expert format and activation owner, chosen by the model's typed
   activation policy, never by codebook: the gate is clipped from above and the up operand symmetrically,
   before SwiGLU and before any Q8 quantization. Routed (`swiglu_clamp_exp`) and shared

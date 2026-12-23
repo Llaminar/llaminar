@@ -55,10 +55,11 @@ namespace llaminar2::deepseek4::cuda
                 }
                 if (args.priorFFN.write.output)
                 {
-                    visitFFNColumns(args.priorFFN, 1, args.priorFFN.write.hidden, [&](unsigned col, float value) {
+                    visitDecodeFFNColumns(args.priorFFN, args.priorFFN.write.hidden, [&](unsigned col, float value) {
                         cuda_detail::publishHCColumn(args.priorFFN.write, 0u, static_cast<int>(col), value);
                     });
                     grid.sync();
+                    retireDecodeFFNSum(args.priorFFN, args.priorFFN.write.hidden);
                 }
                 if (blockIdx.x == gridDim.x - 1)
                 {
@@ -469,7 +470,7 @@ namespace llaminar2::deepseek4::cuda
             if (selected)
             {
                 const auto &i = *binding.indexer;
-                if (mode != NativeAttentionDecodeMode::PreSum || binding.admittedContext <= 0 || i.heads != 64 ||
+                if ((mode != NativeAttentionDecodeMode::PreSum && mode != NativeAttentionDecodeMode::Flow) || binding.admittedContext <= 0 || i.heads != 64 ||
                     i.format.storage != index.geometry.indexerStorage || index.geometry.headDim != 128 ||
                     i.format.headDim != 128 || i.topK != 512 || i.stripeDegree || h.indexFinish.heads != 64 ||
                     h.indexFinish.headDim != 128 ||
