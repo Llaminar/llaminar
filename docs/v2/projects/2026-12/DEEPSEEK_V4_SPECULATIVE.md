@@ -47,7 +47,8 @@ Each card holds the whole drafter: 10.1 GiB for DSpark, 3.4 GiB for NextN. No GP
 | 1,048,576 | 8,192 | does not fit | 8,192 | 8,192 |
 
 The chunk is set with `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows`; without them it is 512, and
-DSpark then fits up to a context of 524,288. Smaller chunks make a long prompt slower, which belongs to the price of DSpark
+DSpark then fits up to a context of 524,288. Ask for 8,192 by that number: when a requested maximum does not fit, the
+planner falls back to its standard sizes, of which 4,096 is the largest. Smaller chunks make a long prompt slower, which belongs to the price of DSpark
 on two cards.
 
 ## Export
@@ -127,29 +128,23 @@ greedy and top-k (up to 256) with top-p, without penalties.
 
 The byte-equivalence tests use generated checkpoints: one target, both drafters, and one recorded prompt. The
 drafters are authored to follow the target's greedy continuation with one wrong link, which gives fully accepted,
-partly accepted and corrected transactions.
+partly accepted and corrected transactions. One script rebuilds all files and checks them byte for byte:
 
 ```bash
-CHAIN=79673,50639,92025,3925,126411,69187,71533,5,20076,75969,24143,125501,35602,2758,34445,84742,111995,68127
-python3 scripts/deepseek4/make_tiny_checkpoint.py --dspark --dspark-markov-chain $CHAIN --ref REF --out hf-dspark --seed 1234
-python3 scripts/deepseek4/make_tiny_checkpoint.py --nextn --nextn-chain $CHAIN --ref REF --out hf-nextn --seed 1234
-for m in dspark nextn; do
-  python3 scripts/deepseek4/export_drafter_gguf.py --source hf-$m --target target.gguf --external $m.gguf
-  python3 scripts/deepseek4/export_drafter_gguf.py --source hf-$m --target target.gguf --embed packed-$m
-done
-python3 LLAMA_CPP/convert_hf_to_gguf.py hf-dspark --mmproj --outtype f32 --outfile mmproj.gguf
+scripts/deepseek4/make_drafter_fixtures.sh REF LLAMA_CPP DIR
+cmake ... -DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR
 ```
 
-The published Vision-Exp target stores its dense matrices in BF16, the fixture above in Q8_0. `bf16/` holds the same
-target and drafters with BF16 matrices: repeat the commands with `--bf16-dense` and without a chain.
+`REF` holds the `config.json`, `generation_config.json` and tokenizer files of DeepSeek-V4-Flash, `LLAMA_CPP` is
+llama.cpp at `15fcfc7357f8de73671d39e7d8c594e1beb3052d`, and the weights are draws of Torch 2.15.0+cpu.
 
-The CUDA tests read `dspark-q8.gguf` and `nextn-q8.gguf`: the same commands with `--dense q8_0` and the chain that
-CUDA serial decode produces for its own prompt, `113805,55517,119894,84708,125925,3764,121113,5061,112733,128900,123286,37046`.
-CPU decode leaves that chain at its eleventh token, so the two backends need separate fixtures.
+| Files | Use |
+|---|---|
+| `target.gguf`, `dspark.gguf`, `nextn.gguf`, `packed-*/` | Q8_0 target with external and packed drafters, on the CPU |
+| `dspark-q8.gguf`, `nextn-q8.gguf` | CUDA: Q8_0 drafters that follow CUDA serial decode, which leaves the CPU's at the eleventh token |
+| `bf16/` | The same with BF16 matrices, the storage of the published Vision-Exp target |
+| `public/` | Packed targets for the public test, laid out like the directories of published weights |
 
-Configure with `-DLLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY=DIR`. The tests check every file by SHA-256. Recipe versions:
-Torch 2.15.0+cpu, llama.cpp `15fcfc7357f8de73671d39e7d8c594e1beb3052d` for `target.gguf` (`convert_hf_to_gguf.py --no-nextn`),
-and `REF` with the DeepSeek-V4-Flash `config.json`, tokenizer files and `generation_config.json`.
 `python/reference/deepseek4_nextn.py` is the independent PyTorch reference of the NextN method.
 
 ## Evidence
@@ -166,10 +161,18 @@ Published weights, greedy, 48 tokens after "Binary search on a sorted array work
 That is one easy prompt per model. It shows that the exported drafters work with their targets. It is no estimate of the
 usual acceptance rate, and it contains no rejection.
 
-`V2_Integration_DeepSeekV4RealDrafterCPU_NEXTN_Text` passed on the same V4-Flash weights: cold, fully cached and partly
-cached requests returned the tokens and prompt logits of the target-only run, and a seeded top-4 request repeated itself
-after a cache hit. Over its six requests of 24 tokens the target accepted 64 of 76 proposals and corrected 10
-transactions. The DSpark cases of that test have not finished yet.
+`V2_Integration_DeepSeekV4RealDrafterCPU_*` on the same weights at `152a4c8b7`: cold, fully cached and partly cached
+requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats itself after a
+cache hit. Six requests of 24 tokens each:
+
+| Test | Transactions | Proposals accepted | Transactions with a rejection |
+|---|---|---|---|
+| `DSPARK_Text`, Vision-Exp | 70 | 74 of 82 | 8 |
+| `NEXTN_Text`, V4-Flash | 78 | 64 of 76 | 10 |
+
+`V2_Integration_DeepSeekV4FrozenVerifier_DSPARK` passed at `152a4c8b7` on the three histories of the accuracy panel: for
+every width from one to three rows and every number of committed rows, the grouped logits over the whole vocabulary and all
+committed banks equal serial decode bit for bit.
 
 Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
 banks equal serial decode bit for bit at the same history, for every width from one to six rows and every number of
@@ -183,8 +186,9 @@ decoding: five output limits, a stop string, a seeded request and a request afte
 does the same with pictures: another picture of the same size, text after a picture and the first picture again. The grouped
 comparison also runs on the BF16 target for both methods, and the picture test for DSpark.
 
-The same public test runs on the GPU placements as `V2_Integration_CUDA_DeepSeekV4RealDrafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`.
-It fails until `ModelCapabilities.h` admits the placement. The mixed cases skip the prefix requests.
+The `RealDrafter` checks also run on the tiny `public/` targets within seconds: `V2_Integration_DeepSeekV4TinyDrafter_cpu_*`
+passes. For the GPU placements there are `V2_Integration_CUDA_DeepSeekV4{Real,Tiny}Drafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`. They
+fail until `ModelCapabilities.h` admits the placement, and none has run. The mixed cases skip the prefix requests.
 
 Device-free, in `ProductionTestPreflight`: `V2_Integration_DeepSeekV4SpeculativeDomainReplay` (members run together and
 must agree) and `V2_Integration_DeepSeekV4SpeculativeTicketReplay` (every accepted and rejected ticket sequence).

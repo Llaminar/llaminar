@@ -7,6 +7,7 @@ explicit checkpoint and original fixture.
 | File | Purpose |
 |---|---|
 | `make_tiny_checkpoint.py` | Writes a tiny random checkpoint in DeepSeek's original layout (FP8 e4m3 128x128 blocks + UE8M0 scales, MXFP4 routed experts, BF16/F32 small tensors, vision tower + aligner) with the real tokenizer, from the production `config.json`. |
+| `make_drafter_fixtures.sh` | Rebuilds every tiny target and drafter of the speculative decoding tests and checks them byte for byte. |
 | `slice_gguf_layers.py` | Writes a single-file GGUF holding the first N main layers of a (split) DeepSeek-V4 GGUF, keeping every kept tensor byte for byte; used to produce small runnable test models on hosts that cannot admit the full checkpoint. |
 
 ## Real CUDA image-prefix extension regression
@@ -82,7 +83,7 @@ DSpark weights are part of Vision-Exp's `mtp.0..2` checkpoint namespace.
 Convert the target with llama.cpp revision
 [`15fcfc7357f8de73671d39e7d8c594e1beb3052d`](https://github.com/ggml-org/llama.cpp/tree/15fcfc7357f8de73671d39e7d8c594e1beb3052d)
 (it accepts the native `*.scale` FP8 layout) and pack either drafter with `export_drafter_gguf.py`; see
-[the fixture recipe](../../docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures).
+[the test fixtures](../../docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures).
 
 ```bash
 python scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref <hf-dir> --out <tiny-hf>

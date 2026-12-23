@@ -11469,10 +11469,48 @@ set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter")
 set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
+add_executable(v2_test_deepseek4_real_drafter_cpu
+    integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
+target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
+# The same public checks as on published weights, in seconds: tiny targets with a packed drafter that follows them.
+if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
+    set(_topologies cpu)
+    if(HAVE_CUDA)
+        list(APPEND _topologies cuda cuda_tp2 cuda_tp2_cpu2)
+    endif()
+    foreach(topology IN LISTS _topologies)
+        set(_name CUDA_DeepSeekV4TinyDrafter_${topology})
+        set(_labels "V2;Integration;CUDA;DeepSeekV4;MTP;TinyModel;PrefixCache;Lifecycle")
+        set(_run NO_MPI CUDA_DEVICES 1 RESOURCE_LOCK cuda_gpu_0)
+        set(_startup "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+        set(_ranks 1)
+        if(topology STREQUAL cpu)
+            set(_name DeepSeekV4TinyDrafter_cpu)
+            set(_labels "V2;Integration;CPU;DeepSeekV4;MTP;TinyModel;PrefixCache;Lifecycle")
+            set(_run NO_MPI)
+            set(_startup "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+        elseif(topology STREQUAL cuda_tp2)
+            set(_run NO_MPI CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1)
+        elseif(topology STREQUAL cuda_tp2_cpu2)
+            set(_run CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1)
+            set(_ranks 2)
+        endif()
+        foreach(case IN ITEMS dspark_Text dspark_Vision nextn_Text)
+            string(REPLACE "_" ";" _case ${case})
+            list(GET _case 0 _method)
+            list(GET _case 1 _phase)
+            set(_source "${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/public/${_method}")
+            add_v2_test(V2_Integration_${_name}_${case}
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
+                    --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
+                LABELS "${_labels}"
+                ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${_source};${_startup};LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                REQUIRED_FILES "${_source}/real-sources.json" "${_source}/target.gguf"
+                MPI_PROCS ${_ranks} ${_run} NO_MODELS TIMEOUT 300)
+        endforeach()
+    endforeach()
+endif()
 if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
-    add_executable(v2_test_deepseek4_real_drafter_cpu
-        integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
-    target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
     # Metadata only: recorded cards, no device and no weight payload.
     add_executable(v2_test_deepseek4_speculative_admission
         integration/models/deepseek4/Test__DeepSeekV4SpeculativeAdmission.cpp)

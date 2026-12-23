@@ -52,8 +52,12 @@ struct Topology
     bool gpu = false, prefixes = true;
 };
 
-/** @return The placement under test. @throws std::invalid_argument For an unknown name. */
-Topology selectedTopology()
+/**
+ * @return The placement under test.
+ * @param gpuExperts Experts per layer that the GPUs keep where CPU ranks serve the others.
+ * @throws std::invalid_argument For an unknown name.
+ */
+Topology selectedTopology(int gpuExperts)
 {
     const char *value = std::getenv("LLAMINAR_DSV4_SPECULATION_TOPOLOGY");
     const std::string name = value && *value ? value : "cpu";
@@ -66,7 +70,7 @@ Topology selectedTopology()
     else if (name == "cuda_tp2_cpu2")
     {
         // Prefix reuse is not a qualified option of this placement, with or without a drafter.
-        out.args = {"--mpi-procs", "2", "--expert-tier", gpus + ";max-experts-per-layer=192", "--expert-tier",
+        out.args = {"--mpi-procs", "2", "--expert-tier", gpus + ";max-experts-per-layer=" + std::to_string(gpuExperts), "--expert-tier",
             "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded",
             "--moe-routed-expert-residency", "rebalanced"};
         out.ranks = 2;
@@ -116,7 +120,6 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
 /** @brief Run both original loaders with matched independently observed request phases. */
 void verifyPublicSpeculation(bool vision)
 {
-    const auto topology = selectedTopology();
     const char *path = std::getenv("LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY");
     ASSERT_TRUE(path && *path);
     const std::filesystem::path dir(path);
@@ -124,12 +127,15 @@ void verifyPublicSpeculation(bool vision)
     ASSERT_TRUE(source);
     const auto inputs = nlohmann::json::parse(source);
     ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.real_drafter.v1");
-    const auto target = inputs.at("target").get<std::string>();
+    // 192 of the published 256 experts; a tiny model names its own share.
+    const auto topology = selectedTopology(inputs.value("gpu_experts_per_layer", 192));
+    // A path is absolute, or relative to the directory of the source file.
+    const auto target = (dir / inputs.at("target").get<std::string>()).string();
     const auto method = inputs.at("method").get<std::string>();
     ASSERT_TRUE(method == "dspark" || method == "nextn");
     const auto context = inputs.at("context").get<int>();
     ASSERT_GT(context, 0);
-    const auto mmproj = vision ? inputs.at("mmproj").get<std::string>() : std::string{};
+    const auto mmproj = vision ? (dir / inputs.at("mmproj").get<std::string>()).string() : std::string{};
     initCPUBackend(-1);
     PerfStatsCollector::reloadConfigurationFromEnvironment();
     ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("dspark"));
@@ -245,6 +251,8 @@ void verifyPublicSpeculation(bool vision)
     EXPECT_EQ(cold.logits, coldControl.logits);
     EXPECT_EQ(cold.tokens, coldControl.tokens);
     EXPECT_GT(cold.mtp.draft_steps, 0);
+    // A drafter that is authored to follow the target must also get proposals committed.
+    if (!vision) EXPECT_GE(cold.mtp.accepted_tokens, inputs.value("minimum_accepted", 0));
     const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
     if (!topology.prefixes)
     {
