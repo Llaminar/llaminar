@@ -4,6 +4,7 @@
  */
 
 #include "execution/serving/ServingSession.h"
+#include "execution/PromptEmbeddingRows.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -63,6 +64,13 @@ namespace llaminar2
         return true;
     }
 
+    /** @return The spans of a prompt that one chunk must hold whole. */
+    static std::span<const std::pair<int, int>> wholeSpans(const ServingBatchRequest &request)
+    {
+        if (!request.prompt_rows) return {};
+        return request.prompt_rows->atomic_spans;
+    }
+
     ServingSubmissionOutcome ServingSession::submit(ServingBatchRequest request, std::string &error)
     {
         if (!active_)
@@ -75,10 +83,22 @@ namespace llaminar2
             error = "Serving request requires a prompt and a positive output budget";
             return ServingSubmissionOutcome::Refused;
         }
-        if (request.prompt_rows)
+        if (const auto &rows = request.prompt_rows)
         {
-            error = "Serving rows take token prompts only, no image rows";
-            return ServingSubmissionOutcome::Refused;
+            if (!rows->valid() || rows->source() != PromptEmbeddingRowSource::Host ||
+                rows->position_rows.size() > request.prompt.size())
+            {
+                error = "The image rows of a serving request must be host rows inside its prompt";
+                return ServingSubmissionOutcome::Refused;
+            }
+            for (const auto &[first, last] : rows->atomic_spans)
+                if (last - first > chunk_tokens_)
+                {
+                    error = "An image of " + std::to_string(last - first) + " tokens does not fit in one prompt chunk of " +
+                        std::to_string(chunk_tokens_) + " (--prefill-max-bucket-size)";
+                    return ServingSubmissionOutcome::Refused;
+                }
+            request.prompt_key = promptEmbeddingPrefixKeyTokens(request.prompt, *rows);
         }
         if (static_cast<int>(request.prompt.size()) > context_)
         {
@@ -261,6 +281,7 @@ namespace llaminar2
         const auto prompt = static_cast<int>(row.request.prompt.size());
         const bool complete = !seen.terminal_logits.empty();
         if (seen.restored_rows < 0 || seen.restored_rows > prompt || (seen.restored_rows == prompt) != complete ||
+            promptEmbeddingCut(wholeSpans(row.request), seen.restored_rows) != seen.restored_rows ||
             (complete && (!seen.hit || seen.terminal_logits.size() != static_cast<std::size_t>(vocab_))))
             return false;
         if (complete)
@@ -467,7 +488,7 @@ namespace llaminar2
             for (const auto &peer : rows_)
             {
                 if (!peer.pooled_lookup_enabled ||
-                    peer.request.prompt != head.prompt)
+                    peer.request.prefixKey() != head.prefixKey())
                     continue;
                 waiting_for_prefix = peer.prompt_consumed < peer.request.prompt.size();
                 if (!waiting_for_prefix) break; // One complete producer is enough.
@@ -540,8 +561,8 @@ namespace llaminar2
             PooledServingObservation seen;
             std::string refusal;
             const auto state = pool.open({.slot = slot, .request_id = row.request.id,
-                .retention = row.request.prompt_cache_retention, .prompt = row.request.prompt,
-                .peak_rows = head_peak}, seen, refusal);
+                .retention = row.request.prompt_cache_retention, .prompt = row.request.prefixKey(),
+                .whole = wholeSpans(row.request), .peak_rows = head_peak}, seen, refusal);
             if (state == PooledSeatState::Refused)
             {
                 ServingBatchEvent event;
@@ -624,10 +645,11 @@ namespace llaminar2
                 const auto chunk = pool.prefillChunk(row.slot, row.prompt_consumed,
                     std::min<std::size_t>(static_cast<std::size_t>(chunk_tokens_),
                         row.request.prompt.size() - row.prompt_consumed));
+                const auto end = promptEmbeddingCut(wholeSpans(row.request), static_cast<int>(row.prompt_consumed + chunk));
                 prefill_work.push_back(
                     {r, std::vector<int>(
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed),
-                            row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed + chunk))});
+                            row.request.prompt.begin() + end)});
             }
             // A restored decision already consumed this step's grant. Do
             // not feed its token again until the next scheduling boundary.
@@ -675,7 +697,22 @@ namespace llaminar2
                 slots.push_back(rows_[item.r].slot);
                 rows.push_back(item.tokens);
             }
-            if (!executor_.forwardServingRows(slots, rows))
+            const auto &first = rows_[work.front().r];
+            const auto &images = first.request.prompt_rows;
+            const bool with_images = images && first.prompt_consumed < images->position_rows.size() &&
+                std::any_of(images->position_rows.begin() + static_cast<std::ptrdiff_t>(first.prompt_consumed),
+                    images->position_rows.begin() + static_cast<std::ptrdiff_t>(std::min(images->position_rows.size(),
+                        first.prompt_consumed + rows.front().size())), [](auto row) { return row != 0; });
+            if (with_images && !executor_.stagePromptRows(images))
+            {
+                finish[work.front().r] = ServingFinishReason::Error;
+                finish_error[work.front().r] = "The model cannot take the images of this prompt";
+                return ForwardOutcome::RefusedBeforeSubmission;
+            }
+            const bool ran = executor_.forwardServingRows(slots, rows);
+            // The next forward belongs to another request, whose text may have placeholder tokens too.
+            if (with_images && !executor_.stagePromptRows(nullptr)) return ForwardOutcome::Failed;
+            if (!ran)
             {
                 if (!executor_.servingStepRefusedBeforeSubmission())
                     return ForwardOutcome::Failed;

@@ -2487,6 +2487,10 @@ namespace llaminar2
                 for (const int slot : slots) pooled_.captureBoundary(slot);
                 return true;
             }
+            bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override
+            {
+                return runner_.stagePromptEmbeddingRows(std::move(rows));
+            }
             IPooledServingSeats &seats() const override { return pooled_; }
             bool servingStepRefusedBeforeSubmission() const override
             {
@@ -2536,12 +2540,8 @@ namespace llaminar2
         const auto geometry = servingGeometry();
         const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
         const auto &workspace = *packed->forward_workspaces;
-        int kv_heads = 0, head_dim = 0, layers = 0;
+        // The runner has checked the content of the pages against its graph.
         if (capacity <= 0 || static_cast<std::size_t>(capacity) > workspace.seats ||
-            !runner_->pooledKVCacheGeometry(kv_heads, head_dim, layers) ||
-            kv_heads != workspace.heads || head_dim != workspace.dimension ||
-            static_cast<std::size_t>(layers) != packed->pool_geometry.layers ||
-            packed->table_geometry.page_tokens != geometry.page_tokens ||
             workspace.max_rows != std::min(context, geometry.chunk_tokens))
         {
             error = "packed CPU serving geometry differs from the startup-admitted KV owner";
@@ -2570,13 +2570,9 @@ namespace llaminar2
                     runner_->primaryDeviceId(), CPUStoragePlacement::local(), &error);
                 if (!instance) return false;
                 shifted = std::make_unique<PagedKVInstance>(std::move(*instance));
-                mtp_state = std::make_unique<CPUServingMTPState>(CPUServingMTPGeometry{
-                        // Every admitted seat, as priced: a session may open
-                        // fewer, but it resets all of them.
-                        .seats = static_cast<int>(workspace.seats),
-                        .verifier_rows = resolveMTPRetainedDraftCapacity(plan_.runtime.mtp) + 1,
-                        .residual_width = model_ctx_->embeddingLength(),
-                    }, runner_->primaryDeviceId(), *physical_memory_authority_);
+                // Every admitted seat, as priced: a session may open fewer, but it resets all of them.
+                mtp_state = std::make_unique<CPUServingMTPState>(shifted_plan->mtp_state.value(),
+                    runner_->primaryDeviceId(), *physical_memory_authority_);
             }
             // Cached prompts are bounded by the planned page-table roots, not
             // by the number of requests.
@@ -2591,8 +2587,16 @@ namespace llaminar2
                 slots->cache().bindTerminalRows(vocabSize(), mtp_state ? mtp_state->geometry().residual_width : 0,
                     packed->terminal_rows,
                     runner_->primaryDeviceId(), physical_memory_authority_);
-            if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
-                slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
+            auto *seat_state = runner_->servingSeatState();
+            std::unique_ptr<JoinedServingSeatState> joined;
+            if (mtp_state && mtp_state->geometry().zeroStart())
+            {
+                if (!seat_state) throw std::logic_error("a waiting hidden row is saved with a seat's other state only");
+                joined = std::make_unique<JoinedServingSeatState>(*seat_state, std::vector{mtp_state->waitingRow()});
+                seat_state = joined.get();
+            }
+            if (seat_state && prefix.enabled)
+                slots->bindRecurrent(*seat_state, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);
             if (prefix.enabled)
             {
@@ -2605,9 +2609,17 @@ namespace llaminar2
                 error = runner_->servingRowError();
                 return false;
             }
+            std::vector<PooledKVBlockForward *> seats;
+            for (std::size_t seat = 0; seat < admitted->forwardSeatCount(); ++seat) seats.push_back(&admitted->forwardSeat(seat));
+            if (!runner_->declareServingWorkspace(seats, shifted ? &shifted->forwardSeat(0) : nullptr))
+            {
+                error = "the graphs of the serving session could not be declared (see the preceding error)";
+                return false;
+            }
             pooled_instance_ = std::move(admitted);
             pooled_shifted_instance_ = std::move(shifted);
             pooled_mtp_state_ = std::move(mtp_state);
+            pooled_seat_state_ = std::move(joined);
             pooled_slots_ = std::move(slots);
             return true;
         }
@@ -2736,6 +2748,7 @@ namespace llaminar2
             if (auto *mtp = runner_->servingMTPExecutor())
                 (void)mtp->bindServingMTP(nullptr, nullptr);
         pooled_slots_.reset();
+        pooled_seat_state_.reset();
         pooled_mtp_state_.reset();
         pooled_shifted_instance_.reset();
         pooled_instance_.reset();

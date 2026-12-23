@@ -32,6 +32,7 @@
  */
 #pragma once
 
+#include "execution/serving/ServingSeatState.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IGDNLiveStateSource.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -43,7 +44,7 @@
 
 namespace llaminar2
 {
-    class CPUServingRecurrentStateBank final : public IGDNLiveStateSource
+    class CPUServingRecurrentStateBank final : public IGDNLiveStateSource, public IServingSeatState
     {
     public:
         /**
@@ -84,24 +85,22 @@ namespace llaminar2
          * @brief Zero the recurrent and conv state of one seat in every GDN layer.
          * @return False for a seat outside the admitted range.
          */
-        bool resetSeat(int seat) noexcept;
+        bool resetSeat(int seat) noexcept override;
 
         /** @return FP32 extent of one complete seat image, every GDN layer in global order. */
-        std::size_t seatFloats() const noexcept;
+        std::size_t seatFloats() const noexcept override;
         /** @brief Copy a committed seat's complete physical state. @return False on a wrong seat or extent. */
-        bool copySeat(int seat, std::span<float> image) const noexcept;
+        bool copySeat(int seat, std::span<float> image) const noexcept override;
         /** @brief Replace an exclusive seat with a copySeat() image. @return False, seat unchanged, on a wrong extent. */
-        bool loadSeat(int seat, std::span<const float> image) noexcept;
-        /** @return Global GDN layer indices in bank order. */
-        std::vector<int> recurrentLayerIds() const;
-        /** @return Global full-attention layer indices in pool order. */
-        std::vector<int> attentionLayerIds() const;
+        bool loadSeat(int seat, std::span<const float> image) noexcept override;
+        /** @return The global indices of the attention layers, then those of the GDN layers. */
+        std::vector<std::uint64_t> layoutIdentity() const override;
 
         /** @brief Zero every seat (session open). */
-        void resetAll() noexcept;
+        void resetAll() noexcept override;
 
         /** @return Admitted seat count. */
-        int seats() const noexcept { return seats_; }
+        int seats() const noexcept override { return seats_; }
         /** @return GDN layers owned by this participant. */
         int gdnLayers() const noexcept { return layer_map_.gdnLayerCount(); }
         /** @return Full-attention layers of this participant (the pool's layer count). */

@@ -1069,7 +1069,7 @@ namespace llaminar2
         }
         auto *kernel = getOrCreateKernel();
         if (!kernel) return false;
-        const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.pooled_layer)};
+        const PhysicalPagePool::FrameSection section{static_cast<std::size_t>(params_.pooled_layer)};
         const auto *rotation = params_.kv_rotation;
         const auto rows = std::int64_t(params_.seq_len) * params_.batch_size;
         const auto width = std::int64_t(params_.n_heads) * params_.head_dim;
@@ -1103,7 +1103,7 @@ namespace llaminar2
             if (grouped)
             {
                 auto &scratch = *pooled_operands_;
-                return PooledKVBlockForward::consumeLayerGroup(layer, members, scratch.reads, scratch.views,
+                return PooledKVBlockForward::consumeLayerGroup(section, members, scratch.reads, scratch.views,
                     [&](std::span<const PagedKVReadView> views) {
                         for (std::size_t row = 0; row < views.size(); ++row)
                         {
@@ -1122,7 +1122,7 @@ namespace llaminar2
             }
 
             auto &member = *members.front();
-            return member.consumeLayer(layer, [&](const CPUNativePagedKVView &native) {
+            return member.consumeLayer(section, [&](const CPUNativePagedKVView &native) {
                 const int start = member.position();
                 // A single request may supply a complete or continued prefill
                 // chunk. Its causal start is the pre-append logical frontier,

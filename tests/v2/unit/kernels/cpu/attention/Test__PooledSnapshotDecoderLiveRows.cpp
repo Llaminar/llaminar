@@ -33,6 +33,7 @@
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -179,7 +180,7 @@ std::vector<float> runPackedWithArenaBanks(const Request &request, const Codec &
     Participant fx;
     constexpr std::size_t available = 4u << 20;
     const PhysicalMemoryResource resource{0, fx.cpu, available, available};
-    const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
+    const auto plan = test::planServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
         1, kContext, 1, kKVHeads, kDimension, codec.format);
     EXPECT_TRUE(plan.has_value());
     if (!plan)

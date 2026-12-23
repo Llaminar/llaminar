@@ -254,6 +254,7 @@ namespace llaminar2::test
                     logits_[r * kVocab + 3] = 1.0f;
                 return true;
             }
+            bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override { return !rows; }
             /** @brief No MTP: these scripted rows decode one token per step. */
             const ServingMTPBinding *servingMTP() const override { return nullptr; }
             const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }

@@ -9,6 +9,7 @@
  * registered in ProductionTestPreflight. No model weights are needed.
  */
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -1291,7 +1292,7 @@ namespace
 /** @brief A PMA-backed packed fixture with exact per-layer storage and startup seats. */
 struct PackedAttentionFixture
 {
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const DeviceId device = DeviceId::cpu();
     const CPUStoragePlacement placement = CPUStoragePlacement::local();
     const int heads, dimension, block;
@@ -1310,12 +1311,12 @@ struct PackedAttentionFixture
         : heads(kv_heads), dimension(head_dim), block(block_size),
           width(static_cast<std::size_t>(heads) * dimension)
     {
-        const PhysicalPagePoolGeometry pool_geometry{frames,
-            layers * block * 2 * width * sizeof(float), seats * 2 + 2, blocks, layers};
+        const auto pool_geometry = test::testPool(frames,
+            test::kvPage(block, heads, dimension, KVStorageFormat::FP32, layers), seats * 2 + 2, blocks);
         const CPUFP32PagedKVTableGeometry table_geometry{blocks, 2 * seats + 2, 4, block, 2 * frames + 4};
         const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device, placement) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device, placement) +
-            seats * PooledKVBlockForward::physicalBytes(blocks, device, placement);
+            seats * PooledKVBlockForward::physicalBytes(blocks, 0, device, placement);
         PhysicalMemoryPlanBuilder builder;
         builder.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
             PhysicalMemoryOwner::KVCache, bytes);
@@ -1379,7 +1380,7 @@ void checkPackedSequence(PackedAttentionFixture &fx, std::span<const int> extent
     auto &forward = *fx.forwards.front();
     const int tokens = std::accumulate(extents.begin(), extents.end(), 0);
     const auto count = tokens * fx.width;
-    const auto slices = fx.pool->geometry().layers;
+    const auto slices = fx.pool->geometry().page.sections.size();
     std::vector<std::vector<float>> keys(slices, std::vector<float>(count)), values = keys, queries = keys;
     std::mt19937 random(101);
     std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
@@ -1576,7 +1577,7 @@ TEST(PooledMatrix, PermutedPhysicalFramesKeepLogicalPageOrder)
     const auto low_frame = blocker->assignFrame();
     const auto append_block = [&](float marker) {
         ASSERT_TRUE(forward.prepare(4));
-        for (std::size_t layer = 0; layer < fx.pool->geometry().layers; ++layer)
+        for (std::size_t layer = 0; layer < fx.pool->geometry().page.sections.size(); ++layer)
         {
             std::vector<float> keys(4 * fx.width, marker + layer), values(keys.size(), -marker);
             ASSERT_TRUE(fx.append(forward, static_cast<int>(layer), 4, keys, values));
@@ -1595,7 +1596,7 @@ TEST(PooledMatrix, PermutedPhysicalFramesKeepLogicalPageOrder)
     EXPECT_GT(old_frame.index, low_frame.index);
     EXPECT_EQ(current.pageAt(0)->frameIdentity(), old_frame);
     EXPECT_EQ(current.pageAt(1)->frameIdentity().index, low_frame.index);
-    for (std::size_t layer = 0; layer < fx.pool->geometry().layers; ++layer)
+    for (std::size_t layer = 0; layer < fx.pool->geometry().page.sections.size(); ++layer)
     {
         const auto previous = pinned->view({layer});
         const auto now = current.view({layer});

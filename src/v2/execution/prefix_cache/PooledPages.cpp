@@ -108,7 +108,7 @@ std::size_t PooledHistories::pageBytes(std::size_t page, PooledRows rows) const 
 
 std::size_t PooledHistories::frameBytes() const noexcept
 {
-    return main_.pool().geometry().frame_bytes + (shifted_ ? shifted_->pool().geometry().frame_bytes : 0);
+    return main_.pool().geometry().page.bytes() + (shifted_ ? shifted_->pool().geometry().page.bytes() : 0);
 }
 
 void PooledHistories::open(std::size_t slot, std::uint64_t request)

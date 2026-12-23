@@ -69,9 +69,14 @@ void PooledServingSlotOwner::bindMTP(CPUServingMTPState &state)
     if (!histories_.mtp() || state.geometry().seats < slots_)
         throw std::invalid_argument("Waiting hidden states belong to the seats of a pool with a shifted history");
     mtp_state_ = &state;
+    if (state.geometry().zeroStart())
+    {
+        histories_.setZeroStart();
+        cache_->setZeroStart();
+    }
 }
 
-void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+void PooledServingSlotOwner::bindRecurrent(IServingSeatState &seats, std::size_t images, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
     if (reuse_ != PooledPrefixReuse::Enabled || seats.seats() < slots_)
@@ -467,7 +472,7 @@ bool PooledServingSlotOwner::hasRoom(const std::vector<int> &slots, const std::v
 
 PooledCheckpointPolicy PooledServingSlotOwner::checkpointPolicy() const noexcept
 {
-    return {static_cast<int>(page_tokens_), cache_->terminalEnabled(), histories_.mtp()};
+    return {static_cast<int>(page_tokens_), cache_->terminalEnabled(), histories_.pairsNeedSuccessor()};
 }
 
 void PooledServingSlotOwner::close(int slot) noexcept
@@ -505,6 +510,7 @@ PooledSeatState PooledServingSlotOwner::open(const PooledSeatRequest &request, P
     seat.content.tokens.assign(request.prompt.begin(), request.prompt.end());
     seat.content.intent = *intent;
     seat.content.used_seconds = cache_->now();
+    seat.whole.assign(request.whole.begin(), request.whole.end());
     seat.peak_rows = request.peak_rows;
     seat.age = ++admissions_;
     histories_.open(slot, request.request_id);
@@ -690,7 +696,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     }
     if (recurrent_ && cache_->recurrent()->capacity())
     {
-        seat.boundaries = checkpointPolicy().boundaries(static_cast<int>(prompt.size()), rows);
+        seat.boundaries = checkpointPolicy().boundaries(static_cast<int>(prompt.size()), rows, seat.whole);
         std::size_t wanted = 0;
         for (int other = 0; other < slots_; ++other)
             if (const auto *running_seat = bindingFor(other))

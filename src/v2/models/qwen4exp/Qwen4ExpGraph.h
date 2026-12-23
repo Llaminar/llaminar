@@ -69,6 +69,8 @@ public:
      * @throws std::invalid_argument For an invalid/out-of-model PP interval.
      */
     AuxiliaryContent auxiliaryContent() const;
+    /** @copydoc IGraphBuilder::servingSeatPieces */
+    std::vector<ServingSeatPiece> servingSeatPieces() const override;
     /** @copydoc IGraphBuilder::initializeCacheAuxiliaryState */
     void initializeCacheAuxiliaryState(IKVCache &cache,void *publicationStream) override;
     /** @brief Preserve resident prefill errors in the canonical request controller until ordered reset. */
@@ -100,7 +102,15 @@ private:
   struct PooledPrefix;
   struct ResidentPrefix;
   /** @brief Resolve the original admitted PLE source for both prefix and consumer construction. */
-  Qwen4ExpPLEBuilder::LookupStorage pleLookupStorage(const ForwardInput&,DeviceId,Qwen4ExpStageRows,Qwen4ExpAuxiliaryState&);
+  Qwen4ExpPLEBuilder::LookupStorage pleLookupStorage(const ForwardInput&,DeviceId,Qwen4ExpStageRows,const Qwen4ExpAuxiliaryState*);
+  /** @return The arena banks that hold the n-gram histories of one request. */
+  Qwen4ExpAuxiliaryState::PLEHistory pleHistory(int sequence) const;
+  /** @return First raw index key of the incomplete pool of a request, in the arena bank of a main sparse layer. */
+  std::size_t partialKeysOffset(int sparseIndex,int sequence) const;
+  /** @brief Selected attention over the pages of the requests of a CPU serving step. */
+  std::string addServingAttention(ComputeGraph &graph,const AttentionConsumerBinding &binding);
+  /** @brief N-gram input of a CPU serving step, with the histories of its requests. */
+  std::string addServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,const std::string &dependency);
   const qwen4exp::QwenSparseAttentionArithmetic sparse_attention_arithmetic_; ///< Existing explicit base arithmetic snapshot.
   const qwen4exp::QwenSparseAttentionPhaseSchedule sparse_attention_phase_schedule_; ///< Canonical immutable setup scalar shared with arena planning; no DebugEnv reread.
   /**

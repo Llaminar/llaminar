@@ -15,6 +15,7 @@
  */
 #pragma once
 #include "execution/config/RuntimeConfig.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "planning/PagedKVPoolGeometry.h"
 #include "planning/PhysicalPagePool.h"
@@ -35,14 +36,17 @@ struct PagedKVForwardWorkspacePlan
 {
     std::size_t seats; ///< Number of concurrently installed serving seats.
     int max_rows;      ///< Largest per-request forward chunk (before compact grouping).
-    int heads;         ///< Participant-local native KV head count.
+    int heads;         ///< Participant-local native KV head count, or zero for pages without K and V.
     int dimension;     ///< Coordinates per native head.
 
     /** @return Worst intersected blocks including a possible partial predecessor. */
     std::size_t maxSuffixBlocks(int page_tokens) const;
     /** @return Exact allocator-rounded BOM, including the persistent transaction objects. */
-    std::size_t physicalBytes(int page_tokens, DeviceId device, CPUStoragePlacement placement) const;
-    /** @brief Authenticate the physical slice and workspace against the admitted instance. */
+    std::size_t physicalBytes(const PageFrameLayout &page, const CPUFP32PagedKVTableGeometry &table,
+        DeviceId device, CPUStoragePlacement placement) const;
+    /** @return The section that holds K and V of one layer, for these heads. */
+    KVPageSection attentionSection(KVStorageFormat format) const;
+    /** @brief Authenticate the page content and workspace against the admitted instance. */
     void validate(const PhysicalPagePoolGeometry &pool, const CPUFP32PagedKVTableGeometry &table,
         DeviceId device) const;
 };
@@ -76,6 +80,8 @@ struct PagedKVInstancePlan
     std::size_t idle_prefixes = 0;
     /** @brief FP32 vocabulary rows priced for retained prompts (at least one per seat when enabled). */
     std::size_t terminal_rows = 0;
+    /** @brief Hidden rows that wait for their successor token; in the plan of a shifted history. */
+    std::optional<CPUServingMTPGeometry> mtp_state;
     /** @brief Terminal rows and recurrent images priced beside the pool for retained prefixes. */
     std::size_t retained_state_bytes = 0;
 };
@@ -97,26 +103,21 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const PagedKVTierLimits &config, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
-/**
- * @brief Price the largest complete CPU packed instance in the allocator's uncommitted bytes.
- * @param mandatory Fully merged non-KV demand for the original CPU allocator; no ring charge.
- * @param config Resolved limits: a positive pool cap is the exact complete
- *        instance bound and must fit the remaining bytes (never clamped);
- *        zero takes all remaining bytes. Optional disk tier.
- * @param geometry Physical block and compute chunk sizes.
- * @param seats Number of admitted serving seats.
- * @param context Maximum context rows per seat.
- * @param layers Main-model attention layers.
- * @param heads Local KV heads.
- * @param dimension Coordinates per head.
- * @param format Native packed KV encoding, independent of activation precision.
- * @param placement CPU storage placement used for exact component pricing.
- * @return Immutable candidate inputs, or empty if the minimum complete layout cannot fit.
- */
-std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
-    int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
-    CPUStoragePlacement placement = CPUStoragePlacement::local());
+/** @brief What the pages of a CPU server hold for every request. */
+struct ServingPageContent
+{
+    std::vector<KVPageSection> main;
+    std::vector<KVPageSection> shifted; ///< The history of the MTP predictor; empty without MTP.
+    int heads = 0, dimension = 0;       ///< Of the sections with K and V; zero when there are none.
+    KVStorageFormat format = KVStorageFormat::FP32; ///< Their codec.
+
+    /**
+     * @return K and V of the main attention layers and of the predictor's.
+     * @param index What every main attention layer keeps after its K and V, if anything.
+     */
+    static ServingPageContent attention(int layers, int shifted_layers, int heads, int dimension, KVStorageFormat format,
+        std::optional<KVPageSection> index = std::nullopt);
+};
 
 /**
  * @return Pages the shifted pool has beyond those of the main pool.
@@ -134,24 +135,30 @@ constexpr std::size_t pooledShiftedSpareFrames(std::size_t prompts) noexcept { r
 /** @brief The main and MTP-shifted pool instances of one CPU serving participant. */
 struct PackedCPUServingRolePlans
 {
-    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk tier of both.
-    PagedKVInstancePlan shifted; ///< MTP predictor history (role Shifted).
+    PagedKVInstancePlan main; ///< Main history (role Main), with the optional disk tier of both.
+    std::optional<PagedKVInstancePlan> shifted; ///< MTP predictor history (role Shifted), with MTP only.
 };
 
 /**
- * @brief Price the main and shifted CPU packed instances together within one budget.
+ * @brief Price the pool of a CPU server in the allocator's uncommitted bytes.
  *
- * Each role is its own page class and instance. The budget (authored, the
- * adaptive default, or all remaining bytes, exactly as for one instance) is
- * split between the roles by their per-token frame bytes: the main instance
- * gets the largest share for which the shifted instance, priced in the rest,
- * has as many frames and pooledShiftedSpareFrames() more. Each holds at least
- * one full-context request, and the two totals together never exceed the budget.
- * @param shifted_layers Attention layers of the MTP predictor (positive).
- * @return Both candidates, or empty when either cannot hold one full-context request.
+ * With MTP the main and the shifted history are page classes and instances of
+ * their own. The budget is split between them by their frame bytes: the main
+ * instance gets the largest share for which the shifted one, priced in the
+ * rest, has as many frames and pooledShiftedSpareFrames() more. Each holds at
+ * least one full-context request, and the two together never exceed the budget.
+ * @param mandatory Fully merged non-KV demand for the original CPU allocator.
+ * @param config Resolved limits: a positive pool cap is the exact complete
+ *        bound and must fit the remaining bytes (never clamped); zero takes all
+ *        remaining bytes. Optional disk tier.
+ * @param geometry Page and prompt chunk sizes.
+ * @param seats Number of admitted serving seats.
+ * @param context Maximum context rows per seat.
+ * @param content What every page holds.
+ * @return The plans, or empty if the minimum complete layout cannot fit.
  */
-std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoleKV(
+std::optional<PackedCPUServingRolePlans> planPackedCPUServing(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
-    int seats, int context, int layers, int shifted_layers, int heads, int dimension, KVStorageFormat format,
+    int seats, int context, const ServingPageContent &content,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

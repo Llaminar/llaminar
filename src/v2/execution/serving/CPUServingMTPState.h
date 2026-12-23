@@ -19,6 +19,8 @@
  */
 #pragma once
 
+#include "execution/mtp/MTPShiftedCacheOrigin.h"
+#include "execution/serving/JoinedServingSeatState.h"
 #include "planning/PhysicalMemoryAuthority.h"
 
 #include <cstddef>
@@ -33,6 +35,11 @@ namespace llaminar2
         int seats = 0;          ///< Concurrent serving seats.
         int verifier_rows = 0;  ///< Fed token plus the admitted maximum draft depth.
         int residual_width = 0; ///< Main hidden width the predictor consumes.
+        /** The predictor also sees a pair of a zero hidden row and the first token. */
+        MTPShiftedCacheOrigin origin = MTPShiftedCacheOrigin::SuccessorPairsOnly;
+
+        /** @return Whether the pair of every token is in the shifted history once the token is in the main one. */
+        bool zeroStart() const noexcept { return origin == MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero; }
 
         /** @return FP32 elements of one seat's pending hidden rows. */
         std::size_t pendingElements() const;
@@ -77,8 +84,10 @@ namespace llaminar2
         /** @return Number of pending rows of the seat. */
         int pendingRows(int seat) const;
 
-        /** @brief Retire the seat: no pending rows survive into the next request. */
+        /** @brief Give the seat what waits before the first token: a zero row, or nothing. */
         void resetSeat(int seat);
+        /** @return The first waiting row of every seat, to be saved and restored with the rest of a seat's state. */
+        ServingSeatPiece waitingRow() noexcept;
 
     private:
         /** @throws std::invalid_argument For a seat outside the admitted range. */

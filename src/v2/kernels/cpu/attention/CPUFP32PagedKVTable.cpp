@@ -192,7 +192,7 @@ CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVP
         {
             if (page.heads() != existing.page.heads() ||
                 page.dimension() != existing.page.dimension() || page.rows() != existing.page.rows() ||
-                page.layerCount() != existing.page.layerCount())
+                page.sectionCount() != existing.page.sectionCount())
                 throw std::invalid_argument("CPU page-table descriptor has incompatible native geometry");
             if (existing.references == std::numeric_limits<std::size_t>::max())
                 throw std::overflow_error("CPU page-table descriptor reference count exhausted");
@@ -473,8 +473,8 @@ void CPUFP32PagedKVTable::Update::retainFullPrefix(const Snapshot &source, std::
     table_->retainFullPrefix(table_->require(bank_, version_, Phase::Preparing), source, full_pages);
 }
 
-CPUNativePagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::FrameLayer layer,
-    std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const
+CPUNativePagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::FrameSection section,
+    std::span<const PhysicalPagePool::StagedSection> suffix, int heads, int dimension) const
 {
     if (!table_) throw std::logic_error("CPU staged attention requires its original update");
     const auto &state = table_->require(bank_, version_, Phase::Preparing);
@@ -485,24 +485,26 @@ CPUNativePagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::F
     if (state.pages)
     {
         const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
-        if (first.heads() != heads || first.dimension() != dimension || layer.index >= first.layerCount())
+        if (first.heads() != heads || first.dimension() != dimension || section.index >= first.sectionCount())
             throw std::invalid_argument("CPU staged attention mismatches the retained prefix geometry");
     }
     const auto format = table_->geometry_.format;
     const auto layout = KVNativeStorageLayout::forCPUPages(format, heads, dimension).page();
+    const auto kv = layout.section();
     int rows = state.rows;
     for (std::size_t i = 0; i < suffix.size(); ++i)
     {
         const auto &borrow = suffix[i];
-        const auto count = cpuPageRows(borrow.bytes(), layout);
-        if (borrow.issuer() != table_->authority_.get() || borrow.layer().index != layer.index ||
-            !count || count > block || (i + 1 < suffix.size() && count != block) ||
-            count > std::numeric_limits<int>::max() - rows)
-            throw std::invalid_argument("CPU staged attention suffix has foreign, incomplete or malformed layers");
+        const int count = borrow.tokens();
+        if (borrow.issuer() != table_->authority_.get() || borrow.section().index != section.index ||
+            count <= 0 || count > block || (i + 1 < suffix.size() && count != block) ||
+            count > std::numeric_limits<int>::max() - rows || borrow.bytes().size() != kv.bytes(count) ||
+            reinterpret_cast<std::uintptr_t>(borrow.bytes().data()) % alignof(float))
+            throw std::invalid_argument("CPU staged attention suffix has foreign, incomplete or malformed sections");
         rows += count;
     }
     return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
-        table_->frames_bytes_, sizeof(FrameDescriptor), block, rows, layer, heads, dimension,
+        table_->frames_bytes_, sizeof(FrameDescriptor), block, rows, section, heads, dimension,
         format, layout, state.pages, suffix);
 }
 
@@ -534,8 +536,8 @@ void CPUFP32PagedKVTable::Update::append(CPUNativeKVPage &&page)
     {
         const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
         if (page.heads() != first.heads() || page.dimension() != first.dimension() ||
-            page.layerCount() != first.layerCount())
-            throw std::invalid_argument("CPU page-table append has incompatible native or layer geometry");
+            page.sectionCount() != first.sectionCount())
+            throw std::invalid_argument("CPU page-table append has incompatible native geometry or sections");
     }
     const auto ordinal = table_->frameOrdinal(std::move(page), state.descriptor_seat != 0);
     if (state.descriptor_seat)
@@ -583,19 +585,21 @@ CPUFP32PagedKVTable::Snapshot &CPUFP32PagedKVTable::Snapshot::operator=(Snapshot
 }
 CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view() const
 {
-    if (pageAt(0)->layerCount() != 1)
-        throw std::logic_error("CPU layered publication requires a named native layer");
-    return view(PhysicalPagePool::FrameLayer{0});
+    if (pageAt(0)->sectionCount() != 1)
+        throw std::logic_error("A CPU publication of several sections requires a named section");
+    return view(PhysicalPagePool::FrameSection{0});
 }
-CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameLayer layer) const
+CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameSection section) const
 {
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
     const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
-    if (layer.index >= first.layerCount())
-        throw std::out_of_range("CPU snapshot layer is outside the admitted block");
+    if (section.index >= first.sectionCount())
+        throw std::out_of_range("CPU snapshot section is outside the admitted page");
+    if (!first.holdsKV(section))
+        throw std::logic_error("This CPU snapshot section holds no K and V");
     return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
-        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer,
+        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, section,
         first.heads(), first.dimension(), first.format(), first.layout());
 }
 const CPUNativeKVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const

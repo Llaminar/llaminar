@@ -89,12 +89,11 @@ void PooledPrefixCache::bindTerminalRows(int vocab, int hidden, std::size_t rows
     for (std::size_t row = rows; row-- > 0;) free_terminal_rows_.push_back(row);
 }
 
-void PooledPrefixCache::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+void PooledPrefixCache::bindRecurrent(IServingSeatState &seats, std::size_t images, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
-    if (!entries_.empty() || store_ || recurrent_ ||
-        static_cast<std::size_t>(seats.attentionLayers()) != pool().geometry().layers)
-        throw std::invalid_argument("Recurrent checkpoints need an unused cache with the same attention layers");
+    if (!entries_.empty() || store_ || recurrent_)
+        throw std::invalid_argument("Recurrent checkpoints need an unused cache");
     recurrent_ = std::make_unique<PooledRecurrentCheckpointBank>(seats, images, device, std::move(authority));
 }
 
@@ -112,17 +111,18 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
     std::chrono::milliseconds look_interval)
 {
     if (!entries_.empty() || store_) throw std::logic_error("The disk tier binds once, before the first prompt");
-    const auto &frames = pool().geometry();
     const auto &seat = histories_.seat(0);
     // Everything besides the program and the model that gives stored bytes their
     // meaning. The model artifact is part of the directory name.
-    std::vector<std::uint64_t> layout{static_cast<std::uint64_t>(seat.format()), page_tokens_, frames.layers,
-        frames.frame_bytes, histories_.frameBytes(), hidden_, static_cast<std::uint64_t>(seat.kvHeads()), static_cast<std::uint64_t>(seat.headDim())};
+    std::vector<std::uint64_t> layout{static_cast<std::uint64_t>(seat.format()), page_tokens_,
+        histories_.frameBytes(), hidden_, static_cast<std::uint64_t>(seat.kvHeads()), static_cast<std::uint64_t>(seat.headDim())};
+    for (const auto &section : seat.pageLayout().sections)
+        layout.insert(layout.end(), {section.row_bytes, section.lead_bytes, static_cast<std::uint64_t>(section.row_tokens)});
     if (recurrent_)
     {
         layout.push_back(recurrent_->imageBytes());
-        for (const int layer : recurrent_->seats().attentionLayerIds()) layout.push_back(static_cast<std::uint64_t>(layer));
-        for (const int layer : recurrent_->seats().recurrentLayerIds()) layout.push_back(static_cast<std::uint64_t>(layer));
+        const auto seats = recurrent_->seats().layoutIdentity();
+        layout.insert(layout.end(), seats.begin(), seats.end());
     }
     store_ = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{
         .directory = tier.directory,
@@ -412,7 +412,7 @@ PrefixMatch PooledPrefixCache::match(const PrefixContent &content, PooledRows av
     // Without its logits the last token is computed again.
     auto rows = std::min({common, main, prompt.size() - 1});
     // The last pair of any other shifted prefix contains the token behind it.
-    if (histories_.mtp()) rows = std::min({rows, common - std::min<std::size_t>(common, 1), static_cast<std::size_t>(available.shifted)});
+    if (histories_.pairsNeedSuccessor()) rows = std::min({rows, common - std::min<std::size_t>(common, 1), static_cast<std::size_t>(available.shifted)});
     return {boundary(rows)};
 }
 

@@ -5,7 +5,11 @@
 #include "GraphTypes.h"
 #include "../config/PipelineConfig.h"
 #include "deepseek4/DeepSeekV4Config.h"
+#include "deepseek4/DeepSeekV4BufferLayout.h"
 #include "nemochonk/NemoChonkConfig.h"
+#include "qwen4exp/Qwen4ExpConfig.h"
+#include "../planning/ModelMemoryProfile.h"
+#include "nemochonk/NemoChonkMemoryGeometry.h"
 #include "qwen4exp/Qwen4ExpConfig.h"
 
 #include <stdexcept>
@@ -78,4 +82,17 @@ DeviceId GraphConfig::getDeviceForLayer(int layer_idx) const
     return default_device;
 }
 
+
+std::optional<SparseServingState> GraphConfig::sparseServingState() const
+{
+    if (!flash_next) return std::nullopt;
+    return Qwen4ExpMemoryGeometry::fromConfig(*flash_next).servingState(static_cast<int>(flash_next->mainLayers()));
+}
+
+std::optional<ModelServingState> GraphConfig::servingState() const
+{
+    if (deepseek_v4) return DeepSeekV4MemoryGeometry::fromConfig(*deepseek_v4).servingState();
+    if (nemochonk) return NemoChonkMemoryGeometry::fromConfig(*nemochonk).servingState();
+    return std::nullopt;
+}
 } // namespace llaminar2

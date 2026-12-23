@@ -14,6 +14,12 @@
  * token B to be equal too: its last pair contains that token. No hidden state
  * waits then, because every pair up to there exists.
  *
+ * A model whose predictor also sees a pair of a zero hidden state and token 0
+ * pairs token i with the state before it: row i needs token i only. Then every
+ * history has as many shifted as main rows, and the hidden state that waits is
+ * saved with the other fixed-size state of the seat, because such a model is
+ * reusable only where that state was saved.
+ *
  * Sharing. A page can be shared once it is full in both classes. Its shifted
  * half ends with the first token of the next page, so two histories that differ
  * exactly there share the main half only.
@@ -108,8 +114,13 @@ public:
     /** @return The predictor's seat, or null without MTP. */
     PooledKVBlockForward *shiftedSeat(std::size_t slot) const { return shifted_ ? &shifted_->forwardSeat(slot) : nullptr; }
 
+    /** @brief The shifted row of a token does not need the next token. Set before the first request. */
+    void setZeroStart() noexcept { zero_start_ = true; }
+    /** @return Whether the last pair of a prefix contains the token behind the prefix. */
+    bool pairsNeedSuccessor() const noexcept { return shifted_ && !zero_start_; }
+
     /** @return What a complete prompt of @p tokens tokens keeps. */
-    PooledRows promptRows(int tokens) const noexcept { return {tokens, shifted_ ? tokens - 1 : 0}; }
+    PooledRows promptRows(int tokens) const noexcept { return {tokens, shifted_ ? tokens - !zero_start_ : 0}; }
     /** @return What a prefix of @p rows rows takes from a longer history. */
     PooledRows prefixRows(int rows) const noexcept { return {rows, shifted_ ? rows : 0}; }
     /** @return Committed rows of a seat. */
@@ -141,5 +152,6 @@ private:
 
     PagedKVInstance &main_;
     PagedKVInstance *const shifted_;
+    bool zero_start_ = false;
 };
 } // namespace llaminar2

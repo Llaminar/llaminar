@@ -3079,8 +3079,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             int attention_layers = 0;
             for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
-            const auto &prefix = plan_.runtime.prefix_cache;
-            auto limits = resolvePackedCPUServingLimits(prefix);
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
@@ -3088,12 +3086,19 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 .architecture = profile.architecture,
             });
             if (single_cpu) no_paged_pool_reason_ = selection.ring_reason;
+            const auto &prefix = plan_.runtime.prefix_cache;
+            auto limits = resolvePackedCPUServingLimits(prefix);
             // The zero-budget refusal belongs to the pool only; ring routes
             // keep develop's handling of small RAM budgets.
             if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix);
                 selection.packed() && !refusal.empty())
                 return setError(refusal);
-            const auto serving_geometry = servingGeometry();
+            auto serving_geometry = servingGeometry();
+            if (const auto state = profile.servingState())
+                for (const auto &kept : {state->sections, state->predictor})
+                    serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, kept);
+            if (const auto sparse = profile.sparseServingState())
+                serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, {&sparse->index, 1});
             if (std::string geometry_error;
                 selection.packed() && !serving_geometry.aligned(&geometry_error))
                 return setError("Packed CPU serving page geometry refused: " + geometry_error);
@@ -3512,7 +3517,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // whole pool is the capacity they can reach.
             const auto &pool = packed->pool_geometry;
             pooled_ram_telemetry_ = std::make_shared<PrefixCacheTierTelemetry>(
-                pool.frames * pool.layerBytes() * pool.layers + packed->retained_state_bytes);
+                pool.frames * pool.page.bytes() + packed->retained_state_bytes);
             pooled_disk_telemetry_ = packed->disk
                 ? std::make_shared<PrefixCacheTierTelemetry>(packed->disk->quota_bytes) : nullptr;
             pooled_prefix_telemetry_ = std::make_shared<PrefixCacheTelemetry>();

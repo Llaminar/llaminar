@@ -44,6 +44,7 @@
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/PagedKVInstancePlan.h"
 #include "execution/serving/CPUServingMTPState.h"
+#include "execution/serving/CPUServingStateBank.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "models/ModelCapabilities.h"
 #include "planning/ActivationMemoryEstimator.h"
@@ -711,6 +712,14 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
         throw std::invalid_argument("Fixed head lookup requires actual homogeneous full-main native rank-local GPU TP degree2/4/8");
     return p;
 }
+/** @brief Hidden rows of a pooled MTP server that wait for the token after them. */
+CPUServingMTPGeometry servingMTPState(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
+{
+    return {.seats = cfg.batch_size, .verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows,
+        .residual_width = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model,
+        .origin = profile.flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly};
+}
+
 /** @return Same resident graph row capacity used by the complete device plan. */
 int ngramActivationRows(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
@@ -811,6 +820,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
+            .paged_serving_state = cfg.packed_cpu_serving_request.has_value(),
             .local_d_ff = dff,
             .local_n_heads = heads,
             .local_n_kv_heads = kv,
@@ -2082,9 +2092,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled != pooled_mtp ||
                     (pooled_mtp && (persistent_state.mtp_full_attention_layers != 1 ||
                                     mtp_local_kv_heads != profile.n_kv_heads)) ||
-                    persistent_state.main_full_attention_layers <= 0 ||
+                    (persistent_state.main_full_attention_layers <= 0 && !profile.servingState()) ||
                     !modelCapabilitiesOf(profile.architecture).packed_cpu_kv ||
-                    profile.flash_next || local_kv_heads != profile.n_kv_heads)
+                    local_kv_heads != profile.n_kv_heads)
                     throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
                 // No ring placeholder: the packed owner is sized once all mandatory
                 // host services and the response pool have reached the same physical BOM.
@@ -2095,18 +2105,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // for these seats; only KV moves into the pool.
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
-                live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes,
-                    static_cast<std::size_t>(cfg.batch_size), "recurrent state of the serving seats");
+                const auto own_state = profile.servingState();
+                live_recurrent_state_bytes = own_state && !own_state->regions.empty()
+                    ? CPUServingStateBank::physicalBytes(own_state->regions, cfg.batch_size)
+                    : checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(cfg.batch_size),
+                                      "recurrent state of the serving seats");
                 // Pooled MTP keeps no ring rollback sets: rejected verifier rows
                 // are never published, and its only rollback state is the
                 // request-owned bank of pending main hidden rows, claimed on
                 // this same line.
-                if (pooled_mtp)
-                    checkpoint_state_bytes = CPUServingMTPGeometry{
-                        .seats = cfg.batch_size,
-                        .verifier_rows = mtp_verifier_rows,
-                        .residual_width = profile.d_model,
-                    }.physicalBytes();
+                if (pooled_mtp) checkpoint_state_bytes = servingMTPState(profile, cfg).physicalBytes();
             }
 
             /*
@@ -3080,9 +3088,22 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         // A frame holds the attention layers the participant owns; recurrent
         // layers of a hybrid model own no pages (they are priced on their
         // own RecurrentLiveState line, already in the mandatory BOM).
-        int attention_layers = 0;
-        for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
-            attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+        const bool with_predictor = request.mtp_verifier_rows > 0;
+        ServingPageContent content;
+        if (auto own_state = profile.servingState())
+        {
+            content.main = std::move(own_state->sections);
+            if (with_predictor) content.shifted = std::move(own_state->predictor);
+        }
+        else
+        {
+            int attention_layers = 0;
+            for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+                attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+            const auto sparse = profile.sparseServingState();
+            content = ServingPageContent::attention(attention_layers, with_predictor, profile.n_kv_heads, profile.head_dim,
+                parseKVStorageFormat(cfg.kv_precision), sparse ? std::optional(sparse->index) : std::nullopt);
+        }
         PhysicalMemoryBOMBuilder complete(allocator->bom());
         {
             // Recurrent checkpoints of a hybrid model are optional cache
@@ -3101,14 +3122,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats");
             // With MTP the hidden state of the last token is kept with its logits.
             const bool mtp = request.mtp_verifier_rows > 0;
-            const std::size_t row_floats = terminal ? profile.vocab_size + (mtp ? profile.d_model : 0) : 0;
+            const std::size_t row_floats = terminal ? profile.vocab_size + (mtp ? servingMTPState(profile, cfg).residual_width : 0) : 0;
             const std::size_t terminal_rows = terminal
                 ? std::min(records, cfg.batch_size + pool_budget / 64 / (row_floats * sizeof(float))) : 0;
             const std::size_t terminal_bytes = terminal ? CPUStorageRoot<float>(
                 checkedMultiply(terminal_rows, row_floats, "pooled terminal logits"),
                 PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0;
             const std::size_t seat_bytes = cfg.prefix_cache.enabled
-                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size)
+                ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size) +
+                    (profile.flash_next ? (profile.sparseServingState()->arena_floats +
+                        (mtp ? profile.flash_next->residual_width : 0u)) * sizeof(float) : 0u)
                 : 0u;
             const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal, mtp};
             const std::size_t images_per_record = seat_bytes
@@ -3138,24 +3161,15 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     limits.pool_cap_bytes = limits.pool_cap_bytes > retained
                         ? limits.pool_cap_bytes - retained : 1;
                 }
-                if (mtp)
+                // Main and MTP-shifted histories are separate page classes: each
+                // has its own instance, priced as its own contribution, and the
+                // budget is split between them by per-token frame bytes.
+                if (auto roles = planPackedCPUServing(with_checkpoints.build(), limits, request.geometry,
+                        cfg.batch_size, allocator->max_seq_len(), content))
                 {
-                    // Main and MTP-shifted histories are separate page classes: each
-                    // has its own instance, priced as its own contribution, and the
-                    // budget is split between them by per-token frame bytes.
-                    auto roles = planPackedCPUServingRoleKV(with_checkpoints.build(), limits, request.geometry,
-                        cfg.batch_size, allocator->max_seq_len(), attention_layers, /*shifted_layers=*/1,
-                        profile.n_kv_heads, profile.head_dim, parseKVStorageFormat(cfg.kv_precision));
-                    if (roles)
-                    {
-                        packed = std::move(roles->main);
-                        shifted = std::move(roles->shifted);
-                    }
+                    packed = std::move(roles->main);
+                    shifted = std::move(roles->shifted);
                 }
-                else
-                    packed = planPackedCPUServingKV(with_checkpoints.build(), limits, request.geometry,
-                        cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
-                        parseKVStorageFormat(cfg.kv_precision));
                 if (packed || !images) break;
             }
             if (!packed)
@@ -3172,6 +3186,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
             if (shifted)
             {
+                shifted->mtp_state = servingMTPState(profile, cfg);
                 complete.add(PhysicalMemoryOwner::KVCache, shifted->total_bytes);
                 result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
             }

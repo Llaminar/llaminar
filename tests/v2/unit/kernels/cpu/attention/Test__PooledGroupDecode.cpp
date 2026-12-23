@@ -17,6 +17,7 @@
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -62,7 +63,7 @@ protected:
         const auto *rotations = format == KVStorageFormat::TQ4 || format == KVStorageFormat::TQ8 ? &shared : nullptr;
         constexpr std::size_t available = 128u << 20;
         const PhysicalMemoryResource resource{0, cpu_, available, available};
-        const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
+        const auto plan = test::planServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
             static_cast<int>(kHistories.size()), kContext, 1, kKVHeads, kDimension, format);
         ASSERT_TRUE(plan);
         PhysicalMemoryPlanBuilder admitted;

@@ -419,7 +419,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         ASSERT_TRUE(selected.fits());
         const auto packed = selected.packedCPUServingKV();
         ASSERT_TRUE(packed);
-        EXPECT_EQ(packed->pool_geometry.layers, 24u);
+        EXPECT_EQ(packed->pool_geometry.page.sections.size(), 24u);
         EXPECT_EQ(packed->table_geometry.page_tokens, 8);
         EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(3 * seats + 2));
         EXPECT_GE(packed->pool_geometry.frames, static_cast<std::size_t>(seats * (cfg.max_seq_len / 8)));
@@ -470,7 +470,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
             ASSERT_TRUE(plan.packedCPUServingKV()) << codec;
             const auto layer = KVNativeStorageLayout::forCPUPages(
                 parseKVStorageFormat(codec), profile.n_kv_heads, profile.head_dim).archivePayload(8);
-            EXPECT_EQ(plan.packedCPUServingKV()->pool_geometry.frame_bytes, 24 * layer.totalBytes()) << codec;
+            EXPECT_EQ(plan.packedCPUServingKV()->pool_geometry.page.bytes(), 24 * layer.totalBytes()) << codec;
             EXPECT_EQ(plan.packedCPUServingKV()->table_geometry.format, parseKVStorageFormat(codec));
         }
         cfg.kv_precision = "bf16";
@@ -623,6 +623,44 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     EXPECT_EQ(tight.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
 }
 
+/** @test A page of a model with sparse attention also has the index rows of its attention layers,
+ * and a kept boundary also has what the graph's arena holds for the request. */
+TEST(Test__MemoryPlanner, PackedCPUSparseAttentionKeepsItsIndexInPages)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &profile = source.metadata().memoryProfile();
+    const auto cpu = DeviceId::cpu();
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = cpu;
+    cfg.device_total_bytes = cfg.device_free_bytes = 4096ull << 30;
+    cfg.max_seq_len = 4096;
+    cfg.batch_size = 2;
+    cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    cfg.device_compute_units = 4;
+    cfg.kv_precision = "Q16_1";
+    cfg.prefix_cache.enabled = true;
+    PagedKVTierLimits limits;
+    limits.pool_cap_bytes = 32ull << 30;
+    limits.pool_cap_exact = true;
+    cfg.packed_cpu_serving_request = PackedCPUServingRequest{limits, ServingGeometry{64, 512}};
+    const auto plan = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(plan.fits());
+    ASSERT_TRUE(plan.packedCPUServingKV());
+    const auto &pool = *plan.packedCPUServingKV();
+    const auto state = profile.sparseServingState();
+    ASSERT_TRUE(state);
+    ASSERT_EQ(pool.pool_geometry.page.sections.size(), 24u) << "twelve attention layers";
+    const auto kv = pool.forward_workspaces->attentionSection(KVStorageFormat::Q16_1);
+    for (std::size_t section = 0; section < 24; ++section)
+        EXPECT_EQ(pool.pool_geometry.page.sections[section], section % 2 ? state->index : kv) << section;
+    const auto *bom = plan.physicalPlan().find({0, cpu});
+    const auto seat = bom->bytes(PhysicalMemoryOwner::RecurrentLiveState) / 2 + state->arena_floats * sizeof(float);
+    EXPECT_GE(bom->bytes(PhysicalMemoryOwner::PrefixHostTier), pool.recurrent_checkpoint_images * seat);
+    EXPECT_GT(pool.recurrent_checkpoint_images, 0u);
+}
+
 /** @test With MTP the pool has two page classes, and a kept prompt end also has the hidden
  * state that waits for the next token. Everything stays inside the authored budget. */
 TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
@@ -654,8 +692,8 @@ TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
     ASSERT_TRUE(plan.fits());
     const auto main = plan.packedCPUServingKV(), shifted = plan.packedCPUServingShiftedKV();
     ASSERT_TRUE(main && shifted);
-    EXPECT_EQ(shifted->pool_geometry.layers, 1u);
-    EXPECT_GT(main->pool_geometry.layers, 1u);
+    EXPECT_EQ(shifted->pool_geometry.page.sections.size(), 1u);
+    EXPECT_GT(main->pool_geometry.page.sections.size(), 1u);
     EXPECT_GE(shifted->pool_geometry.frames, main->pool_geometry.frames + pooledShiftedSpareFrames(2 + main->idle_prefixes));
     EXPECT_TRUE(main->disk && !shifted->disk);
     const auto *bom = plan.physicalPlan().find({0, cpu});
@@ -703,10 +741,10 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         const auto *bom = automatic.physicalPlan().find({0, cpu});
         ASSERT_NE(bom, nullptr);
         ASSERT_EQ(packed->table_geometry.format, KVStorageFormat::Q16_1);
-        ASSERT_EQ(packed->pool_geometry.layers, 24u);
+        ASSERT_EQ(packed->pool_geometry.page.sections.size(), 24u);
         const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
             profile.n_kv_heads, profile.head_dim, KVStorageFormat::Q16_1, cpu);
-        EXPECT_EQ(packed->pool_geometry.layerBytes(), native.pagePayload(8).totalBytes());
+        EXPECT_EQ(packed->pool_geometry.page.sections.front().bytes(8), native.pagePayload(8).totalBytes());
         EXPECT_EQ(packed->forward_workspaces->seats, static_cast<std::size_t>(seats));
         EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
         EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);

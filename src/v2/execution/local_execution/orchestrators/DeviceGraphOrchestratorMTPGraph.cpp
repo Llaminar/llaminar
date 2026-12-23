@@ -3228,7 +3228,7 @@ namespace llaminar2
         output.gate = mtp_gate;
         output.up = mtp_up;
         output.ffn_output = mtp_ffn_output;
-        if (!kv_cache_only && mtp_moe_sidecar)
+        if (!kv_cache_only && mtp_moe_sidecar && graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers())
             output.moe = MoEActivationBindings::bind(
                 graph_builder_->config().moe.routed_compute_policy, total_rows, get_extension);
 

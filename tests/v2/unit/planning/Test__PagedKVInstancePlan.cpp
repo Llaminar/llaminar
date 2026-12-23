@@ -11,6 +11,7 @@
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "planning/PagedKVInstance.h"
 #include "planning/PagedKVInstancePlan.h"
+#include "../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 using namespace llaminar2;
@@ -21,7 +22,7 @@ PagedKVPoolBudget budgetFor(std::size_t remaining = 4096 * 1024)
 {
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = remaining;
-    budget.frame_bytes = 64 * 1024;
+    budget.page = {.tokens = 8, .sections = {{.row_bytes = 8 * 1024}}};
     budget.request_records = 4;
     budget.max_pages_per_request = 4;
     return budget;
@@ -36,7 +37,7 @@ TEST(PagedKVInstancePlan, AutoIntentProducesCompleteCandidate)
         PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
     ASSERT_TRUE(plan);
     EXPECT_GT(plan->pool_geometry.frames, 0u);
-    EXPECT_EQ(plan->pool_geometry.frame_bytes, 64 * 1024u);
+    EXPECT_EQ(plan->pool_geometry.page.bytes(), 64 * 1024u);
     EXPECT_EQ(plan->table_geometry.page_tokens, 8);
     EXPECT_EQ(plan->table_geometry.bank_count, 2u);
     EXPECT_GT(plan->table_geometry.frame_capacity, 0u);
@@ -44,7 +45,7 @@ TEST(PagedKVInstancePlan, AutoIntentProducesCompleteCandidate)
     EXPECT_GT(plan->total_bytes, 0u);
     // Table metadata is priced inside the same remaining budget, so the pool
     // never over-admits: pool + table bytes stay within the supplied value.
-    EXPECT_LE(plan->pool_geometry.frames * plan->pool_geometry.frame_bytes +
+    EXPECT_LE(plan->pool_geometry.frames * plan->pool_geometry.page.bytes() +
         CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, DeviceId::cpu()),
         4096 * 1024u);
     // Both geometries are independently valid.
@@ -60,7 +61,7 @@ TEST(PagedKVInstancePlan, ExplicitCapBoundsPoolWithinBudget)
     auto plan = planPagedKVInstance(config, budgetFor(),
         PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
     ASSERT_TRUE(plan);
-    EXPECT_EQ(plan->pool_geometry.frames * plan->pool_geometry.frame_bytes, 256 * 1024u);
+    EXPECT_EQ(plan->pool_geometry.frames * plan->pool_geometry.page.bytes(), 256 * 1024u);
     EXPECT_EQ(plan->pool_geometry.frames, 4u);
     // A cap below one full per-request set is refused as never-admitted.
     config.pool_cap_bytes = 128 * 1024; // 2 frames < bound 4.
@@ -90,30 +91,26 @@ TEST(PagedKVInstancePlan, AllLayerFramesPriceEqualUsefulCapacity)
     const auto device = DeviceId::cpu();
     const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 2, 64, "fp32", device);
     const auto per_layer_bytes = layout.pagePayload(page_tokens).totalBytes();
-    const auto packed = pricePagedKVAttentionFrames(limit, layout, page_tokens, layers, seats + 2, pages);
-    EXPECT_EQ(packed.frame_bytes, layers * per_layer_bytes);
+    const PagedKVPoolBudget packed{.remaining_budget_bytes = limit, .page = attentionPage(layout, page_tokens, layers),
+        .request_records = seats + 2, .max_pages_per_request = pages};
+    EXPECT_EQ(packed.page.bytes(), layers * per_layer_bytes);
 
     PagedKVTierLimits config;
-    config.pool_cap_bytes = useful_frames * packed.frame_bytes;
+    config.pool_cap_bytes = useful_frames * packed.page.bytes();
     const PagedKVForwardWorkspacePlan workspaces{seats, 64, 2, 64};
     EXPECT_EQ(workspaces.maxSuffixBlocks(page_tokens), 9u);
     const auto plan = planPagedKVInstance(config, packed,
         PagedKVInstancePolicy{page_tokens, useful_frames + seats, 4, seats + 2, workspaces}, device);
     ASSERT_TRUE(plan);
     EXPECT_EQ(plan->pool_geometry.frames, useful_frames);
-    EXPECT_EQ(plan->pool_geometry.layers, layers);
-    EXPECT_EQ(plan->pool_geometry.layerBytes(), per_layer_bytes);
+    EXPECT_EQ(plan->pool_geometry.page, packed.page);
     EXPECT_EQ(plan->table_geometry.page_capacity, pages);
     EXPECT_EQ(plan->table_geometry.page_tokens, page_tokens);
 
-    // Same payload, not a comparison against fewer useful context tokens.
-    const auto layer_local = pricePagedKVAttentionFrames(limit, layout, page_tokens, 1, seats + 2, pages);
-    EXPECT_EQ(useful_frames * layers * layer_local.frame_bytes,
-        plan->pool_geometry.frames * plan->pool_geometry.frame_bytes);
     EXPECT_EQ(plan->total_bytes,
         PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, device) +
-        workspaces.physicalBytes(page_tokens, device, CPUStoragePlacement::local()));
+        workspaces.physicalBytes(packed.page, plan->table_geometry, device, CPUStoragePlacement::local()));
     EXPECT_LT(plan->total_bytes, limit);
 }
 
@@ -123,11 +120,11 @@ TEST(PagedKVInstancePlan, ServingWorkspaceIsSeatedOnceAndReused)
     constexpr int page_tokens = 4, dimension = 4;
     const auto device = DeviceId::cpu();
     const auto placement = CPUStoragePlacement::local();
-    auto budget = pricePagedKVAttentionFrames(1024 * 1024,
-        KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 1, dimension, "fp32", device),
-        page_tokens, 3, 5, 4);
+    PagedKVPoolBudget budget{.remaining_budget_bytes = 1024 * 1024,
+        .page = test::kvPage(page_tokens, 1, dimension, KVStorageFormat::FP32, 3),
+        .request_records = 5, .max_pages_per_request = 4};
     PagedKVTierLimits config;
-    config.pool_cap_bytes = 6 * budget.frame_bytes;
+    config.pool_cap_bytes = 6 * budget.page.bytes();
     const PagedKVForwardWorkspacePlan workspaces{3, 4, 1, dimension};
     const PagedKVInstancePolicy policy{page_tokens, 8, 4, 5, workspaces};
     const auto candidate = planPagedKVInstance(config, budget, policy, device, placement);
@@ -161,7 +158,7 @@ TEST(PagedKVInstancePlan, ServingWorkspaceIsSeatedOnceAndReused)
         std::array<float, dimension> kv{static_cast<float>(id)};
         for (std::size_t layer = 0; layer < 3; ++layer)
         {
-            const PhysicalPagePool::FrameLayer named{layer};
+            const PhysicalPagePool::FrameSection named{layer};
             seat->writeLayer(named, kv, kv);
             ASSERT_TRUE(seat->consumeLayer(named, [](const auto &) { return true; }));
         }
@@ -183,7 +180,7 @@ TEST(PagedKVInstancePlan, CompleteBOMMaximizesUnderRoundedCapacity)
     const auto device = DeviceId::cpu();
     auto budget = budgetFor();
     const PagedKVInstancePolicy policy{8, 2, 4, 4};
-    auto geometry = PhysicalPagePoolGeometry{4, budget.frame_bytes, 4, budget.max_pages_per_request};
+    auto geometry = test::testPool(4, budget.page, 4, budget.max_pages_per_request);
     const auto quote = [&](std::size_t frames) {
         geometry.frames = frames;
         return PhysicalPagePool::physicalBytes(geometry, device) +

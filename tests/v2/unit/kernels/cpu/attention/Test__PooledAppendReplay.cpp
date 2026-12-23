@@ -23,6 +23,7 @@
 #include "planning/PhysicalPagePool.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "PhysicalPagePoolTraceData.h"
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <bit>
 #include <cstring>
@@ -140,14 +141,12 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
     const auto trace = parsePooledTrace(input);
     const auto device = DeviceId::cpu();
 
-    const PhysicalPagePoolGeometry pool_geometry{8,
-        static_cast<std::size_t>(trace.page_tokens) * 2 * trace.heads *
-            trace.dimension * sizeof(float), 2, 8};
+    const auto pool_geometry = test::testPool(8, test::kvPage(trace.page_tokens, trace.kv_heads, trace.dimension), 2, 8);
     const CPUFP32PagedKVTableGeometry table_geometry{4, 8, 4, trace.page_tokens, 8};
     const auto placement = CPUStoragePlacement::local();
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device, placement) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device, placement) +
-        PooledKVBlockForward::physicalBytes(1, device, placement);
+        PooledKVBlockForward::physicalBytes(1, 0, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
@@ -159,7 +158,7 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
     MPIContext mpi{0, 1, MPI_COMM_WORLD};
     TensorFactory factory(mpi);
     const size_t width = static_cast<size_t>(trace.kv_heads * trace.dimension);
-    const PhysicalPagePool::FrameLayer layer{0};
+    const PhysicalPagePool::FrameSection layer{0};
     PooledKVBlockForward forward(*pool, *table, device, placement, 1,
         /*slot=*/0, trace.kv_heads, trace.dimension);
     forward.open(5);

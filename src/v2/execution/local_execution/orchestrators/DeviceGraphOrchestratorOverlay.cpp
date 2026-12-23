@@ -1475,7 +1475,7 @@ namespace llaminar2
         if (!packed_cpu_serving_kv_ || slot < 0 || slot >= state_.batch_size)
             return false;
         // The next request in this seat must not inherit recurrent history.
-        if (serving_recurrent_bank_ && !serving_recurrent_bank_->resetSeat(slot))
+        if (auto *state = servingSeatState(); state && !state->resetSeat(slot))
             return false;
         // A retired seat's staged verifier was withdrawn with its pages; its
         // pending hidden rows never reach the next request.
@@ -1877,6 +1877,9 @@ namespace llaminar2
             return true;
 
         const GraphConfig &cfg = graph_builder_->config();
+        // These slabs hold gate, up and down. The graph of a model without gates takes the engines
+        // of its experts from the registry.
+        if (cfg.nemochonk) return true;
         int prepared_depths = 0;
         int reused_depths = 0;
 
@@ -3218,8 +3221,9 @@ namespace llaminar2
         const int maximum_rows =
             mtp_sidecar_capture_layout_.maximumRows();
         const auto &sidecar_weights = bindings.mtp.depths[0].fa_block;
-        if (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
-            sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps)
+        if (graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers() &&
+            (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
+             sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps))
             output.moe = MoEActivationBindings::bind(
                 graph_builder_->config().moe.routed_compute_policy, maximum_rows, extension);
         std::vector<int32_t> host_tokens(
@@ -3290,6 +3294,7 @@ namespace llaminar2
                 .graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration,
             };
 
+            input.pooled_kv = pooled_shifted_binding_;
             ComputeGraph sidecar = graph_builder_->buildMTPGraph(
                 0,
                 bindings.mtp.depths[0],
@@ -3427,6 +3432,29 @@ namespace llaminar2
         return grouped;
     }
 
+    bool DeviceGraphOrchestrator::declareServingWorkspace(
+        const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+    {
+        if (forward_workspace_family_materialized_ || !graph_builder_ || !graph_builder_->config().flash_next ||
+            !graph_builder_->config().paged_serving_state)
+            return true;
+        if (seats.empty() || pooled_kv_binding_ || !pooled_kv_binding_group_.empty())
+            throw std::logic_error("Serving graphs are declared once, before the first step of a session");
+        struct Detach
+        {
+            DeviceGraphOrchestrator &owner;
+            ~Detach()
+            {
+                owner.setPooledDecodeGroup({});
+                owner.setPooledDecodeBinding(nullptr);
+                owner.pooled_shifted_binding_ = nullptr;
+            }
+        } detach{*this};
+        setPooledDecodeGroup(seats);
+        pooled_shifted_binding_ = shifted;
+        return materializeForwardGraphForShape(/*seq_len=*/1, static_cast<int>(seats.size()));
+    }
+
     bool DeviceGraphOrchestrator::materializeForwardGraphForShape(
         int seq_len,
         int batch_size,
@@ -3532,6 +3560,17 @@ namespace llaminar2
         input.moe_overlay_collective_step_id = 0;
         input.device = state_.device_id;
         input.kv_cache = state_.kv_cache.get();
+        // A decode step has a row of every seat; a prompt chunk and a verifier have one seat.
+        std::vector<int> seat_slots;
+        const bool serving_seats = !pooled_kv_binding_group_.empty();
+        if (serving_seats)
+        {
+            seat_slots.resize(pooled_kv_binding_group_.size());
+            std::iota(seat_slots.begin(), seat_slots.end(), 0);
+            input.serving_state = serving_state_bank_.get();
+            input.gdn_live_state = serving_recurrent_bank_.get();
+            if (input.gdn_live_state) input.gdn_live_seats = &seat_slots;
+        }
         input.external_hidden_state = pipeline_hidden_input;
         input.fixed_head_pipeline_port = std::move(fixed_head_port);
 
@@ -3571,6 +3610,16 @@ namespace llaminar2
         {
             LOG_ERROR("[DGO] Eager forward graph materialization failed: " << result.error());
             return false;
+        }
+
+        if (serving_seats)
+        {
+            auto *const seat = pooled_kv_binding_group_.front();
+            setPooledDecodeGroup({});
+            setPooledDecodeBinding(seat);
+            seat_slots.resize(1);
+            batch_size = 1;
+            input.batch_size = 1;
         }
 
         std::vector<std::unique_ptr<ComputeGraph>>
@@ -3661,6 +3710,11 @@ namespace llaminar2
                 participant_role);
             return true;
         };
+
+        // One row alone can take another kernel path than a group.
+        if (serving_seats && !append_forward_participant(input, WorkspaceGraphParticipantRole::Decode,
+                "forward_workspace_family_one_request"))
+            return false;
 
         int maximum_prefill_seq_len =
             state_.activation_seq_len > 0

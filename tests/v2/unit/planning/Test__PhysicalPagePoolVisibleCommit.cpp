@@ -15,6 +15,7 @@
  *    after the grant retires.
  */
 #include "planning/PhysicalPagePool.h"
+#include "../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <cstring>
 #include <vector>
@@ -30,7 +31,7 @@ struct VisibleFixture
     explicit VisibleFixture(std::size_t frames, std::size_t frame_bytes = 64, std::size_t max_pages = 4)
     {
         const auto device = DeviceId::cpu();
-        const PhysicalPagePoolGeometry geometry{frames, frame_bytes, 3, max_pages};
+        const auto geometry = test::testPool(frames, test::bytePage(frame_bytes), 3, max_pages);
         const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
         PhysicalMemoryPlanBuilder plan;
         plan.add({.world_rank = 0, .device = device, .total_bytes = bytes, .admission_available_bytes = bytes},
@@ -66,11 +67,11 @@ TEST(PhysicalPagePoolVisibleCommit, AppendPublishesOnlyItsVisiblePrefix)
         EXPECT_THROW((void)plan->commitVisible(0), std::logic_error);
         EXPECT_THROW((void)plan->commitVisible(25), std::logic_error);
         {
-            auto borrow = plan->stagedLayer(PhysicalPagePool::FrameLayer{0});
+            auto borrow = plan->stagedSection(PhysicalPagePool::FrameSection{0});
             EXPECT_THROW((void)plan->commitVisible(visible), std::logic_error) << "a staged borrow is live";
         }
         auto page = plan->commitVisible(visible);
-        ASSERT_EQ(page.bytes(), visible);
+        ASSERT_EQ(page.tokens(), static_cast<int>(visible));
         EXPECT_EQ(std::memcmp(page.read().data(), bytes.data(), visible), 0);
         // The next exclusive tail append starts at the visible extent and
         // overwrites the unpublished bytes.
@@ -81,7 +82,7 @@ TEST(PhysicalPagePoolVisibleCommit, AppendPublishesOnlyItsVisiblePrefix)
             const auto next = pattern(8, 200);
             tail->copyFrom(next);
             auto extended = tail->commit();
-            ASSERT_EQ(extended.bytes(), visible + 8);
+            ASSERT_EQ(extended.tokens(), static_cast<int>(visible) + 8);
             EXPECT_EQ(std::memcmp(extended.read().data(), bytes.data(), visible), 0);
             EXPECT_EQ(std::memcmp(extended.read().data() + visible, next.data(), 8), 0);
         }
@@ -110,11 +111,11 @@ TEST(PhysicalPagePoolVisibleCommit, CopyOnWritePublishesSourcePlusVisibleFresh)
     EXPECT_THROW((void)cow->commitVisible(0), std::logic_error);
     EXPECT_THROW((void)cow->commitVisible(13), std::logic_error);
     {
-        auto borrow = cow->stagedLayer(PhysicalPagePool::FrameLayer{0});
+        auto borrow = cow->stagedSection(PhysicalPagePool::FrameSection{0});
         EXPECT_THROW((void)cow->commitVisible(4), std::logic_error) << "a staged borrow is live";
     }
     auto page = cow->commitVisible(4);
-    ASSERT_EQ(page.bytes(), 20u);
+    ASSERT_EQ(page.tokens(), 20);
     EXPECT_EQ(std::memcmp(page.read().data(), source_bytes.data(), 16), 0);
     EXPECT_EQ(std::memcmp(page.read().data() + 16, fresh.data(), 4), 0);
     EXPECT_EQ(std::memcmp(shared.read().data(), source_bytes.data(), 16), 0) << "the shared source is unchanged";

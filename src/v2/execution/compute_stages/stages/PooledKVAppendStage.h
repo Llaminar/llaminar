@@ -26,7 +26,7 @@ public:
         const ITensor *K = nullptr; ///< CPU FP32 keys after position encoding.
         const ITensor *V = nullptr; ///< CPU FP32 values of the same projection.
         PooledKVBlockForward *forward = nullptr; ///< Owner of the pre-admitted all-layer suffix.
-        int layer_idx = -1; ///< Participant-local physical layer ordinal.
+        int layer_idx = -1; ///< Section of the pages that holds K and V of this layer.
         int live_rows = 1;  ///< Live token rows belonging to this request.
         int row_offset = 0; ///< First token row of this request in the projection.
         const ActivationRotation *kv_rotation = nullptr; ///< Original graph Q16_1 basis retained by its runner.

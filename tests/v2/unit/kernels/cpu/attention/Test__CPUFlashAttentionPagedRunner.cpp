@@ -10,6 +10,7 @@
  * permutation. No contiguous adapter or full-history gather exists here.
  */
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
@@ -25,14 +26,11 @@ struct RunnerFixture
     std::shared_ptr<PhysicalMemoryAuthority> authority;
     std::shared_ptr<PhysicalPagePool> pool;
     std::shared_ptr<CPUFP32PagedKVTable> table;
-    RunnerFixture(int page_tokens, int max_pages, int dimension = 128)
+    RunnerFixture(int page_tokens, int max_pages, int heads, int dimension)
     {
         const auto device = DeviceId::cpu();
-        // Frame bytes cover the largest geometry tested (kv_heads=2, dim=128).
-        const size_t frame_bytes = static_cast<size_t>(page_tokens) * 2 * 2 *
-            static_cast<size_t>(dimension) * sizeof(float);
-        const PhysicalPagePoolGeometry pool_geometry{static_cast<size_t>(max_pages),
-            frame_bytes, 2, static_cast<size_t>(max_pages)};
+        const auto pool_geometry = test::testPool(static_cast<size_t>(max_pages),
+            test::kvPage(page_tokens, heads, dimension), 2, static_cast<size_t>(max_pages));
         const CPUFP32PagedKVTableGeometry table_geometry{
             static_cast<size_t>(max_pages), 4, 4, page_tokens,
             2 * static_cast<size_t>(max_pages) + 4};
@@ -70,7 +68,7 @@ CPUFP32PagedKVTable::Snapshot publishRunnerSet(RunnerFixture &fx, const std::vec
             std::copy_n(v.data() + (first + row) * width, width, fixture.data() + row * 2 * width + width);
         }
         const auto frame = request->assignFrame();
-        auto write = request->prepareAppend(frame, fixture.size() * sizeof(float));
+        auto write = request->prepareAppend(frame, count);
         if (!write) throw std::logic_error("Runner fixture write refused");
         write->copyFrom(std::as_bytes(std::span(fixture)));
         update->append(CPUFP32KVPage(write->commit(), heads, dimension));
@@ -91,7 +89,7 @@ TEST(CPUFlashAttentionPagedRunner, SnapshotViewMatchesContiguousAcrossRunnerGeom
         const int kv_heads = heads == 1 ? 1 : 2;
         const size_t width = static_cast<size_t>(kv_heads * dimension);
         const size_t page_count = (static_cast<size_t>(tokens) + page_tokens - 1) / page_tokens;
-        RunnerFixture fx(page_tokens, static_cast<int>(page_count) + 2);
+        RunnerFixture fx(page_tokens, static_cast<int>(page_count) + 2, kv_heads, dimension);
         std::mt19937 random(7);
         std::uniform_real_distribution<float> values(-0.5f, 0.5f);
         std::vector<float> k(static_cast<size_t>(tokens) * width), v(k.size());
@@ -120,7 +118,7 @@ TEST(CPUFlashAttentionPagedRunner, ReplacementRetainsOriginalSnapshotBytes)
     constexpr int heads = 1, dimension = 64, tokens = 20;
     const size_t width = static_cast<size_t>(heads * dimension);
     const size_t page_count = 2;
-    RunnerFixture fx(page_tokens, static_cast<int>(page_count) * 2 + 1);
+    RunnerFixture fx(page_tokens, static_cast<int>(page_count) * 2 + 1, heads, dimension);
     std::mt19937 random(11);
     std::uniform_real_distribution<float> values(-0.5f, 0.5f);
     std::vector<float> k(static_cast<size_t>(tokens) * width), v(k.size());
@@ -149,7 +147,7 @@ TEST(CPUFlashAttentionPagedRunner, ReplacementRetainsOriginalSnapshotBytes)
 TEST(CPUFlashAttentionPagedRunner, InsufficientGrowthRefusesBeforePublication)
 {
     constexpr int page_tokens = 16;
-    RunnerFixture fx(page_tokens, 1); // Only one frame: two requests cannot both fit.
+    RunnerFixture fx(page_tokens, 1, 1, 64); // Only one frame: two requests cannot both fit.
     std::vector<float> k(16 * 64), v(16 * 64);
     auto one = publishRunnerSet(fx, k, v, page_tokens, 1, 64);
     EXPECT_NO_THROW(one.view());
@@ -167,7 +165,7 @@ TEST(CPUFlashAttentionPagedRunner, MixedLengthsAndLongOverEqualShareRemainByteEx
     const size_t short_frames = (static_cast<size_t>(short_tokens) + page_tokens - 1) / page_tokens;
     const size_t long_frames = (static_cast<size_t>(long_tokens) + page_tokens - 1) / page_tokens;
     const int max_pages = static_cast<int>(short_frames + long_frames + 1);
-    RunnerFixture fx(page_tokens, max_pages, dimension);
+    RunnerFixture fx(page_tokens, max_pages, heads, dimension);
     std::mt19937 random(23);
     std::uniform_real_distribution<float> values(-0.6f, 0.6f);
     const size_t width = static_cast<size_t>(heads * dimension);
@@ -205,7 +203,7 @@ TEST(CPUFlashAttentionPagedRunner, TwoPooledRequestsShareOneForwardByteExactPerR
     constexpr int page_tokens = 16;
     constexpr int heads = 1, dimension = 64;
     constexpr int short_tokens = 7, long_tokens = 120;
-    RunnerFixture fx(page_tokens, 16, dimension);
+    RunnerFixture fx(page_tokens, 16, heads, dimension);
     std::mt19937 random(47);
     std::uniform_real_distribution<float> values(-0.8f, 0.8f);
     const size_t width = static_cast<size_t>(heads * dimension);

@@ -65,6 +65,11 @@ namespace llaminar2
         std::string prompt_cache_key;
         /** @brief Embedding rows that replace those of placeholder tokens (images), or null. */
         std::shared_ptr<const PromptEmbeddingRows> prompt_rows;
+        /** @brief What identifies a prompt with images in the prefix cache; the session sets it. */
+        std::vector<int32_t> prompt_key;
+
+        /** @return The tokens that two requests must have in common to share a prefix. */
+        const std::vector<int32_t> &prefixKey() const noexcept { return prompt_rows ? prompt_key : prompt; }
     };
 
     /** @brief Why a serving request stopped producing tokens. */

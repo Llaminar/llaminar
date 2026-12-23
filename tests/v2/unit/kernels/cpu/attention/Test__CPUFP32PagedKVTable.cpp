@@ -8,6 +8,7 @@
  */
 #include "v2/execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <vector>
@@ -38,14 +39,14 @@ TEST(CPUFP32PagedKVTable, MetadataGeometryAndPartialConstructionRollback)
 TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
 {
     constexpr int dimension = 4, block = 4, layers = 3;
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const auto device = DeviceId::cpu();
     const auto placement = CPUStoragePlacement::local();
-    const PhysicalPagePoolGeometry pool_geometry{3, layers * block * 2 * dimension * sizeof(float), 4, 3, layers};
+    const auto pool_geometry = test::testPool(3, test::kvPage(block, 1, dimension, KVStorageFormat::FP32, layers), 4, 3);
     const CPUFP32PagedKVTableGeometry table_geometry{3, 4, 4, block, 6};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device) +
-        PooledKVBlockForward::physicalBytes(2, device, placement);
+        PooledKVBlockForward::physicalBytes(2, 0, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
@@ -69,12 +70,12 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
                     keys[row * dimension + col] = 100 * layer + 10 * (start + row) + col;
                     values[row * dimension + col] = -1 - keys[row * dimension + col];
                 }
-            forward.writeLayer(Layer{static_cast<std::size_t>(layer)},
+            forward.writeLayer(Section{static_cast<std::size_t>(layer)},
                 std::span(keys).first(rows * dimension), std::span(values).first(rows * dimension));
         };
         auto consume = [&](int layer, int total)
         {
-            EXPECT_TRUE(forward.consumeLayer(Layer{static_cast<std::size_t>(layer)},
+            EXPECT_TRUE(forward.consumeLayer(Section{static_cast<std::size_t>(layer)},
                 [&](const CPUFP32PagedKVView &view) {
                     EXPECT_EQ(view.rows(), total);
                     for (int row = 0; row < total; ++row)
@@ -91,7 +92,7 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
         ASSERT_TRUE(forward.prepare(3));
         for (int layer = 0; layer < layers; ++layer)
         {
-            EXPECT_THROW(forward.consumeLayer(Layer{static_cast<std::size_t>(layer)}, [](const auto &) { return true; }),
+            EXPECT_THROW(forward.consumeLayer(Section{static_cast<std::size_t>(layer)}, [](const auto &) { return true; }),
                 std::logic_error);
             write_one_layer(layer, 0, 3);
             consume(layer, 3);
@@ -115,8 +116,8 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
         EXPECT_THROW(forward.commit(), std::logic_error);
         EXPECT_EQ(forward.publication().ref.publication_version, first.publication_version);
         forward.cancel();
-        EXPECT_EQ(reader->view(Layer{2}).key(2, 0)[0], 220.0f);
-        EXPECT_EQ(reader->view(Layer{2}).rows(), 3);
+        EXPECT_EQ(reader->view(Section{2}).key(2, 0)[0], 220.0f);
+        EXPECT_EQ(reader->view(Section{2}).rows(), 3);
         EXPECT_EQ(forward.position(), 3);
 
         ASSERT_TRUE(forward.prepare(3));
@@ -133,9 +134,9 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
         EXPECT_EQ(snapshot.pageAt(0)->rows(), block);
         EXPECT_EQ(snapshot.pageAt(1)->rows(), 2);
         EXPECT_NE(snapshot.pageAt(1)->frameIdentity(), first_tail);
-        EXPECT_EQ(snapshot.view(Layer{2}).key(5, 0)[0], 250.0f);
-        EXPECT_EQ(reader->view(Layer{2}).rows(), 3);
-        EXPECT_EQ(reader->view(Layer{2}).key(2, 0)[0], 220.0f);
+        EXPECT_EQ(snapshot.view(Section{2}).key(5, 0)[0], 250.0f);
+        EXPECT_EQ(reader->view(Section{2}).rows(), 3);
+        EXPECT_EQ(reader->view(Section{2}).key(2, 0)[0], 220.0f);
         EXPECT_FALSE(table->resolveSnapshotRef(first));
         EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
             PhysicalMemoryMaterializationKind::NewAllocation), bytes);
@@ -147,14 +148,14 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
 TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffix)
 {
     constexpr int dimension = 4, block = 4, layers = 3;
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const auto device = DeviceId::cpu();
     const auto placement = CPUStoragePlacement::local();
-    const PhysicalPagePoolGeometry pg{4, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const auto pg = test::testPool(4, test::kvPage(block, 1, dimension, KVStorageFormat::FP32, layers), 6, 4);
     const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
     const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
         CPUFP32PagedKVTable::physicalBytes(tg, device) +
-        3 * PooledKVBlockForward::physicalBytes(3, device, placement);
+        3 * PooledKVBlockForward::physicalBytes(3, 0, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes,
         .admission_available_bytes=bytes}, PhysicalMemoryOwner::KVCache, bytes);
@@ -175,8 +176,8 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
             keys[i] = static_cast<float>(100 * layer + i);
             values[i] = -1 - keys[i];
         }
-        producer.writeLayer(Layer{layer}, keys, values);
-        ASSERT_TRUE(producer.consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+        producer.writeLayer(Section{layer}, keys, values);
+        ASSERT_TRUE(producer.consumeLayer(Section{layer}, [](const auto &) { return true; }));
     }
     producer.commit();
     const auto original = producer.publication().ref;
@@ -194,7 +195,7 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
         for (const auto part : partial->pageBytes(page, rows)) copied.insert(copied.end(), part.begin(), part.end());
         for (std::size_t layer = 0; layer < layers; ++layer)
         {
-            const auto all = producer.publication().snapshot.pageAt(page)->storage(Layer{layer});
+            const auto all = producer.publication().snapshot.pageAt(page)->storage(Section{layer});
             const auto part = all.first(static_cast<std::size_t>(rows * 2 * dimension) * sizeof(float));
             original_bytes.insert(original_bytes.end(), part.begin(), part.end());
         }
@@ -223,8 +224,8 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     EXPECT_EQ(clipped.position(), 5);
     EXPECT_EQ(clipped.publication().snapshot.pageAt(0)->frameIdentity(), shared_first);
     EXPECT_NE(clipped.publication().snapshot.pageAt(1)->frameIdentity(), shared_second);
-    EXPECT_EQ(clipped.publication().snapshot.view(Layer{2}).key(4, 0)[0], 216.0f);
-    EXPECT_EQ(clipped.publication().snapshot.view(Layer{2}).value(4, 0)[0], -217.0f);
+    EXPECT_EQ(clipped.publication().snapshot.view(Section{2}).key(4, 0)[0], 216.0f);
+    EXPECT_EQ(clipped.publication().snapshot.view(Section{2}).value(4, 0)[0], -217.0f);
     auto reader = table->resolveSnapshotRef(clipped.publication().ref);
     ASSERT_TRUE(reader);
     EXPECT_FALSE(pool->tryAdmit(2)); // Two original frames plus one clipped private frame.
@@ -242,14 +243,14 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
 TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
 {
     constexpr int dimension = 4, block = 4, layers = 3;
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const auto device = DeviceId::cpu();
     const auto placement = CPUStoragePlacement::local();
-    const PhysicalPagePoolGeometry pg{4, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const auto pg = test::testPool(4, test::kvPage(block, 1, dimension, KVStorageFormat::FP32, layers), 6, 4);
     const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
     const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
         CPUFP32PagedKVTable::physicalBytes(tg, device) +
-        3 * PooledKVBlockForward::physicalBytes(2, device, placement);
+        3 * PooledKVBlockForward::physicalBytes(2, 0, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
@@ -275,8 +276,8 @@ TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
             keys[i] = static_cast<float>(100 * layer + i);
             values[i] = -1 - keys[i];
         }
-        src->writeLayer(Layer{layer}, keys, values);
-        ASSERT_TRUE(src->consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+        src->writeLayer(Section{layer}, keys, values);
+        ASSERT_TRUE(src->consumeLayer(Section{layer}, [](const auto &) { return true; }));
     }
     src->commit();
     const auto &original = src->publication().snapshot;
@@ -289,7 +290,7 @@ TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
     ASSERT_TRUE(prior);
     ASSERT_TRUE(dst->truncate(block));
     EXPECT_FALSE(pool->tryAdmit(2)); // Clipped tail is still charged to the old reader.
-    EXPECT_EQ(prior->view(Layer{2}).key(4, 0)[0], 216.0f);
+    EXPECT_EQ(prior->view(Section{2}).key(4, 0)[0], 216.0f);
     prior.reset();
     EXPECT_TRUE(pool->tryAdmit(2));
 
@@ -309,14 +310,14 @@ TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
     ASSERT_TRUE(restored->truncate(0));
     EXPECT_FALSE(restored->publication().live());
     EXPECT_FALSE(table->resolveSnapshotRef(before_clear));
-    EXPECT_EQ(retained->view(Layer{2}).key(5, 0)[0], 220.0f);
+    EXPECT_EQ(retained->view(Section{2}).key(5, 0)[0], 220.0f);
     ASSERT_TRUE(restored->prepare(1));
     for (std::size_t layer = 0; layer < layers; ++layer)
     {
         std::array<float, dimension> kv{};
         kv[0] = static_cast<float>(layer + 7);
-        restored->writeLayer(Layer{layer}, kv, kv);
-        ASSERT_TRUE(restored->consumeLayer(Layer{layer}, [&](const CPUFP32PagedKVView &view) {
+        restored->writeLayer(Section{layer}, kv, kv);
+        ASSERT_TRUE(restored->consumeLayer(Section{layer}, [&](const CPUFP32PagedKVView &view) {
             EXPECT_EQ(view.rows(), 1);
             EXPECT_EQ(view.key(0, 0)[0], kv[0]);
             return true;
@@ -324,21 +325,21 @@ TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
     }
     restored->commit();
     EXPECT_EQ(restored->position(), 1);
-    EXPECT_EQ(retained->view(Layer{2}).rows(), 6);
+    EXPECT_EQ(retained->view(Section{2}).rows(), 6);
 }
 
 /** @test One grouped operand borrow preserves every member's frontier on failure. */
 TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
 {
     constexpr int dimension = 4, block = 4, layers = 2;
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const auto device = DeviceId::cpu();
     const auto placement = CPUStoragePlacement::local();
-    const PhysicalPagePoolGeometry pg{5, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const auto pg = test::testPool(5, test::kvPage(block, 1, dimension, KVStorageFormat::FP32, layers), 6, 4);
     const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
     const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
         CPUFP32PagedKVTable::physicalBytes(tg, device) +
-        3 * PooledKVBlockForward::physicalBytes(2, device, placement);
+        3 * PooledKVBlockForward::physicalBytes(2, 0, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
@@ -361,7 +362,7 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
     int calls = 0;
     for (std::size_t layer = 0; layer < layers; ++layer)
     {
-        const Layer named{layer};
+        const Section named{layer};
         for (std::size_t row = 0; row < members.size(); ++row)
         {
             std::array<float, dimension> kv{};
@@ -409,14 +410,14 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
     ASSERT_TRUE(c.attachPrefix(a, 1));
     ASSERT_TRUE(c.prepare(1));
     std::array<float, dimension> kv{};
-    c.writeLayer(Layer{0}, kv, kv);
-    ASSERT_FALSE(c.consumeLayer(Layer{0}, [](const auto &) { return false; }));
+    c.writeLayer(Section{0}, kv, kv);
+    ASSERT_FALSE(c.consumeLayer(Section{0}, [](const auto &) { return false; }));
     c.cancel();
     ASSERT_TRUE(c.prepare(1));
     for (std::size_t layer = 0; layer < layers; ++layer)
     {
-        c.writeLayer(Layer{layer}, kv, kv);
-        ASSERT_TRUE(c.consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+        c.writeLayer(Section{layer}, kv, kv);
+        ASSERT_TRUE(c.consumeLayer(Section{layer}, [](const auto &) { return true; }));
     }
     c.commit();
     EXPECT_EQ(c.position(), 2);
@@ -427,7 +428,7 @@ TEST(CPUFP32PagedKVTable, PublishedBanksRetainOriginalNativeOperands)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{3, 2 * 2 * dimension * sizeof(float), 3, 1};
+    const auto pool_geometry = test::testPool(3, test::kvPage(2, 1, dimension), 3, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 3};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -445,7 +446,7 @@ TEST(CPUFP32PagedKVTable, PublishedBanksRetainOriginalNativeOperands)
         std::vector<float> input(4 * dimension, 0.0f);
         for (int token = 0; token < 2; ++token)
             std::fill_n(input.data() + token * 2 * dimension + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
+        auto write = grant->prepareAppend(frame, input.size() / (2 * dimension));
         if (!write) throw std::logic_error("Fixture page write refused");
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);
@@ -517,12 +518,11 @@ TEST(CPUFP32PagedKVTable, PublishedBanksRetainOriginalNativeOperands)
 TEST(CPUFP32PagedKVTable, DescriptorIndexSeparatesPoolsAndRecyclesAfterLastBorrower)
 {
     constexpr int dimension = 4;
-    constexpr auto frame_bytes = 2 * dimension * sizeof(float);
     const auto device = DeviceId::cpu();
     for (const auto capacity : {3u, 4096u})
     {
         SCOPED_TRACE(capacity);
-        const PhysicalPagePoolGeometry pool_geometry{1, frame_bytes, 1, 1};
+        const auto pool_geometry = test::testPool(1, test::kvPage(1, 1, dimension), 1, 1);
         const CPUFP32PagedKVTableGeometry table_geometry{2, 3, 2, 1, capacity};
         const auto bytes = 2 * PhysicalPagePool::physicalBytes(pool_geometry, device) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -540,7 +540,7 @@ TEST(CPUFP32PagedKVTable, DescriptorIndexSeparatesPoolsAndRecyclesAfterLastBorro
             auto grant = pool.tryAdmit(1);
             if (!grant) throw std::logic_error("Fixture page grant refused");
             const auto frame = grant->assignFrame();
-            auto write = grant->prepareAppend(frame, frame_bytes);
+            auto write = grant->prepareAppend(frame, 1);
             if (!write) throw std::logic_error("Fixture page write refused");
             std::array<float, 2 * dimension> input;
             input.fill(value);
@@ -600,9 +600,11 @@ TEST(CPUFP32PagedKVTable, AppendRejectsMixedGeometryAndHolesWithoutConsumingTheP
 {
     constexpr int block = 2, dimension = 4;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{4, block * 2 * dimension * sizeof(float), 1, 4};
+    const auto pool_geometry = test::testPool(4, test::kvPage(block, 1, dimension), 1, 4);
+    const auto narrow_geometry = test::testPool(1, test::kvPage(block, 1, dimension / 2), 1, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{4, 2, 2, block, 4};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
+        PhysicalPagePool::physicalBytes(narrow_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -613,10 +615,13 @@ TEST(CPUFP32PagedKVTable, AppendRejectsMixedGeometryAndHolesWithoutConsumingTheP
     auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
     auto grant = pool->tryAdmit(4);
     ASSERT_TRUE(grant);
+    auto narrow = authority->createCPUPagePool(device, narrow_geometry, CPUStoragePlacement::local())->tryAdmit(1);
+    ASSERT_TRUE(narrow);
     const auto page = [&](int width, int rows, float marker) {
-        const auto frame = grant->assignFrame();
+        auto &owner = width == dimension ? grant : narrow;
+        const auto frame = owner->assignFrame();
         const std::vector<float> data(2 * width * rows, marker);
-        auto write = grant->prepareAppend(frame, data.size() * sizeof(float));
+        auto write = owner->prepareAppend(frame, rows);
         if (!write) throw std::logic_error("Fixture write refused");
         write->copyFrom(std::as_bytes(std::span(data)));
         return CPUFP32KVPage(write->commit(), 1, width);
@@ -650,7 +655,7 @@ TEST(CPUFP32PagedKVTable, VersionIssuanceStopsAndBurnedVersionsNeverRecycle)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
+    const auto pool_geometry = test::testPool(2, test::kvPage(2, 1, dimension), 3, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -667,7 +672,7 @@ TEST(CPUFP32PagedKVTable, VersionIssuanceStopsAndBurnedVersionsNeverRecycle)
         const auto frame = grant->assignFrame();
         std::vector<float> input(2 * 2 * dimension, 0.0f);
         std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
+        auto write = grant->prepareAppend(frame, input.size() / (2 * dimension));
         if (!write) throw std::logic_error("Fixture page write refused");
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);
@@ -698,7 +703,7 @@ TEST(CPUFP32PagedKVTable, PublishedBankBindingIsSingleUseAndRebindingRefused)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
+    const auto pool_geometry = test::testPool(2, test::kvPage(2, 1, dimension), 3, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -716,7 +721,7 @@ TEST(CPUFP32PagedKVTable, PublishedBankBindingIsSingleUseAndRebindingRefused)
         // 1 row (heads=1): K row then V row, 2*dimension floats total.
         std::vector<float> input(2 * dimension, 0.0f);
         std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
+        auto write = grant->prepareAppend(frame, input.size() / (2 * dimension));
         if (!write) throw std::logic_error("Fixture page write refused");
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);
@@ -746,7 +751,7 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
+    const auto pool_geometry = test::testPool(2, test::kvPage(2, 1, dimension), 3, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -764,7 +769,7 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
         // 1 row (heads=1): K row then V row, 2*dimension floats total.
         std::vector<float> input(2 * dimension, 0.0f);
         std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
+        auto write = grant->prepareAppend(frame, input.size() / (2 * dimension));
         if (!write) throw std::logic_error("Fixture page write refused");
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);
@@ -822,7 +827,7 @@ TEST(CPUFP32PagedKVTable, SupersededButStillLiveVersionResolvesForReaders)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
+    const auto pool_geometry = test::testPool(2, test::kvPage(2, 1, dimension), 3, 1);
     const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -840,7 +845,7 @@ TEST(CPUFP32PagedKVTable, SupersededButStillLiveVersionResolvesForReaders)
         // 1 row (heads=1): K row then V row, 2*dimension floats total.
         std::vector<float> input(2 * dimension, 0.0f);
         std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
+        auto write = grant->prepareAppend(frame, input.size() / (2 * dimension));
         if (!write) throw std::logic_error("Fixture page write refused");
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);

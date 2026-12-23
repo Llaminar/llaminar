@@ -23,7 +23,7 @@ struct FactoryFixture
     FactoryFixture()
     {
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
-        budget.frame_bytes = 64 * 1024;
+        budget.page = {.tokens = 8, .sections = {{.row_bytes = 8 * 1024}}};
         budget.request_records = 4;
         budget.max_pages_per_request = 4;
         const auto device = DeviceId::cpu();

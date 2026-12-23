@@ -690,10 +690,14 @@ namespace llaminar2
         if (!forward_input_construction_)
             return rows;
         const auto &input = *forward_input_construction_;
-        if (input.batch_size != 1)
+        // A serving step has no padding: it is one exact prompt chunk, or one row per request.
+        const bool serving = !input.servingSeats().empty();
+        if (input.batch_size != 1 && !serving)
             throw std::invalid_argument("Model extension requires explicit per-request row views for a padded request batch");
-        if (capacity != input.seq_len)
+        if (capacity != input.seq_len * input.batch_size)
             throw std::invalid_argument("Model primitive rows do not match their complete forward invocation");
+        if (serving)
+            return rows;
         const int32_t *count = nullptr;
         if (device.is_gpu())
         {
@@ -717,6 +721,9 @@ namespace llaminar2
     DeviceRowRange ParticipantGraphCore::singleRequestProjectionQueryRows(int capacity, DeviceId device) const
     {
         const auto &input = modelForwardInput();
+        // Every row of a serving step is live; a grouped one has one row per request.
+        if (!input.servingSeats().empty())
+            return DeviceRowRange::fullyActive(modelExtensionRows(input.seq_len * input.batch_size, device).capacity);
         if (capacity <= 0 || input.seq_len != capacity || input.batch_size != 1 || input.device != device ||
             (input.execution_phase != ForwardExecutionPhase::Prefill && input.execution_phase != ForwardExecutionPhase::Decode) ||
             (input.execution_role != ForwardExecutionRole::MainInference &&

@@ -42,7 +42,7 @@ namespace llaminar2
         lease_ = authority.claimNewAllocation(device, PhysicalMemoryOwner::RecurrentCheckpointState, bytes);
         const auto seats = static_cast<std::size_t>(geometry.seats);
         pending_.assign(seats * geometry.pendingElements(), 0.0f);
-        pending_rows_.assign(seats, 0);
+        pending_rows_.assign(seats, geometry.zeroStart() ? 1 : 0);
     }
 
     std::size_t CPUServingMTPState::checkedSeat(int seat) const
@@ -86,6 +86,15 @@ namespace llaminar2
 
     void CPUServingMTPState::resetSeat(int seat)
     {
-        pending_rows_[checkedSeat(seat)] = 0;
+        const auto index = checkedSeat(seat);
+        pending_rows_[index] = geometry_.zeroStart() ? 1 : 0;
+        std::fill_n(pending_.begin() + static_cast<std::ptrdiff_t>(index * geometry_.pendingElements()),
+                    pending_rows_[index] * geometry_.residual_width, 0.0f);
+    }
+
+    ServingSeatPiece CPUServingMTPState::waitingRow() noexcept
+    {
+        return {.first = pending_.data(), .floats = static_cast<std::size_t>(geometry_.residual_width),
+                .stride = static_cast<std::size_t>(geometry_.verifier_rows) * static_cast<std::size_t>(geometry_.residual_width)};
     }
 } // namespace llaminar2

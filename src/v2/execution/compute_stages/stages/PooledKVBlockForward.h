@@ -24,6 +24,7 @@
  */
 #pragma once
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
+#include "kernels/cpu/attention/CPUPagedRows.h"
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,9 +48,14 @@ public:
     PooledKVBlockForward(const PooledKVBlockForward &) = delete;
     PooledKVBlockForward &operator=(const PooledKVBlockForward &) = delete;
 
-    /** @return Exact physical workspace BOM for the same constructor geometry. */
-    static std::size_t physicalBytes(std::size_t blocks, DeviceId device, CPUStoragePlacement placement);
-    /** @brief Protect and prepare the complete suffix before any layer executes; false on pressure. */
+    /**
+     * @return Exact physical workspace BOM for the same constructor geometry.
+     * @param blocks Most pages that one step touches.
+     * @param mapped_pages Pages whose frames openRows() addresses; zero when every section holds K and V.
+     */
+    static std::size_t physicalBytes(std::size_t blocks, std::size_t mapped_pages, DeviceId device,
+        CPUStoragePlacement placement);
+    /** @brief Protect and prepare the complete suffix before any section is written; false on pressure. */
     bool prepare(int rows);
     /**
      * @brief Fresh pool frames prepare(@p rows) would protect, without mutating.
@@ -72,21 +78,37 @@ public:
      */
     std::size_t growthFramesTo(int target_rows) const;
     /**
-     * @brief Append the exact projected token rows from the next named layer.
-     * @param layer Next authenticated physical layer.
+     * @brief Append the exact projected token rows of one layer.
+     * @param section The next section; it holds K and V of that layer.
      * @param keys Exact FP32 K projection bank.
      * @param values Exact FP32 V projection bank.
      * @param rotation Original Q16_1 graph basis; null for an unrotated cache.
      * @param value_rotations The model's rotations of tq4 and tq values; null for other codecs.
      */
-    void writeLayer(PhysicalPagePool::FrameLayer layer, std::span<const float> keys,
+    void writeLayer(PhysicalPagePool::FrameSection section, std::span<const float> keys,
         std::span<const float> values, const ActivationRotation *rotation = nullptr,
         const TurboQuantContext *value_rotations = nullptr);
+    /**
+     * @brief Rows of a section without K and V, for a kernel that writes the new ones itself.
+     *
+     * The rows that precede the step are in place, also those of a copied last
+     * page. Several sections can be open together.
+     * @throws std::logic_error When the section is complete or holds K and V.
+     */
+    CPUPagedRows openRows(PhysicalPagePool::FrameSection section);
+    /** @brief Accept the rows that a kernel wrote. Sections complete in their declared order. */
+    void completeRows(PhysicalPagePool::FrameSection section);
+    /** @return The section with K and V of the @p layer-th attention layer in the pages; past the end if there is none. */
+    PhysicalPagePool::FrameSection kvSection(int layer) const noexcept;
+    /** @return The key basis of a completed section with K and V, for codecs that have one. */
+    const float *keyBasis(PhysicalPagePool::FrameSection section) const;
+    /** @return The rows of a completed section, to be read until the step ends. */
+    CPUPagedRows readRows(PhysicalPagePool::FrameSection section) const;
     /**
      * @brief Non-copyable synchronous borrow cell, constructed empty in graph storage.
      *
      * Only this transaction can open or complete the borrow; clearing a cell
-     * abandons it without advancing the layer. It owns no independent bytes.
+     * abandons it without advancing the section. It owns no independent bytes.
      */
     class PooledKVReadViewLease final
     {
@@ -99,35 +121,35 @@ public:
         PooledKVReadViewLease &operator=(const PooledKVReadViewLease &) = delete;
     private:
         friend class PooledKVBlockForward;
-        /** @brief Take the one active borrower slot of a completed staged layer. */
-        PooledKVReadViewLease(PooledKVBlockForward &owner, PhysicalPagePool::FrameLayer layer);
-        /** @brief Mark the layer consumed and allow the next layer write. */
+        /** @brief Take the one active borrower slot of a completed staged section. */
+        PooledKVReadViewLease(PooledKVBlockForward &owner, PhysicalPagePool::FrameSection section);
+        /** @brief Mark the section consumed and allow the next section's write. */
         void finish() noexcept;
-        /** @brief Return the borrower slot without advancing the layer. */
+        /** @brief Return the borrower slot without advancing the section. */
         void release() noexcept;
         PooledKVBlockForward *owner_ = nullptr;
     };
 
-    /** @brief Consume the original completed layer once, without publishing a per-layer ref. */
+    /** @brief Consume K and V of one completed layer once, without publishing a ref of its own. */
     template <typename Consumer>
-    bool consumeLayer(PhysicalPagePool::FrameLayer layer, Consumer &&consumer)
+    bool consumeLayer(PhysicalPagePool::FrameSection section, Consumer &&consumer)
     {
-        PooledKVReadViewLease read(*this, layer);
+        PooledKVReadViewLease read(*this, section);
         const bool consumed = std::forward<Consumer>(consumer)(*native_view_);
         if (consumed) read.finish();
         return consumed;
     }
     /**
-     * @brief Invoke one grouped kernel with simultaneous same-layer staged operands.
-     * @param layer Native participant-local layer ordinal.
+     * @brief Invoke one grouped kernel with simultaneous staged operands of one layer.
+     * @param section The section with K and V of that layer.
      * @param members Exactly the live forwards in projection order.
      * @param reads Preconstructed graph-local lease cells, one per live row.
      * @param views Preconstructed graph-local kernel view cells, one per live row.
      * @param consume Synchronous consumer; the view cells are invalidated before return.
-     * @return The kernel result. False or an exception preserves all members' layer frontiers.
+     * @return The kernel result. False or an exception preserves all members' section frontiers.
      */
     template <typename Consumer>
-    static bool consumeLayerGroup(PhysicalPagePool::FrameLayer layer,
+    static bool consumeLayerGroup(PhysicalPagePool::FrameSection section,
         std::span<PooledKVBlockForward *const> members, std::span<PooledKVReadViewLease> reads,
         std::span<PagedKVReadView> views, Consumer &&consume)
     {
@@ -152,13 +174,13 @@ public:
                 member->heads_ != first.heads_ || member->dimension_ != first.dimension_ ||
                 member->step_rows_ != 1)
                 throw std::invalid_argument("Grouped pooled attention requires original one-row peer operands");
-            reads[row] = PooledKVReadViewLease(*member, layer);
+            reads[row] = PooledKVReadViewLease(*member, section);
             views[row] = {.native_handle = &*member->native_view_, .rows = member->native_view_->rows(),
                 .heads = member->heads_, .dimension = member->dimension_, .page_tokens = member->block_,
                 .format = member->format()};
         }
         if (!std::forward<Consumer>(consume)(std::span<const PagedKVReadView>(views))) return false;
-        // Invalidate the public opaque handles before releasing the layer pins.
+        // Invalidate the public opaque handles before releasing the pins.
         for (auto &view : views) view = {};
         for (auto &read : reads) read.finish();
         return true;
@@ -166,7 +188,7 @@ public:
     /** @brief Committed KV publication work, excluding all attention reads. */
     struct PublicationWork
     {
-        std::size_t projection_bytes = 0; ///< Native bytes written for newly projected K and V.
+        std::size_t projection_bytes = 0; ///< Native bytes of the new rows of every section.
         std::size_t copied_prefix_bytes = 0; ///< Previously committed tail bytes copied on divergence.
         std::size_t fresh_frames = 0; ///< New physical destinations, excluding in-place tail extension.
         std::size_t block_entries = 0; ///< Installed logical entries, excluding retained prefix chunks.
@@ -176,7 +198,7 @@ public:
 
     /** @return True only while one complete unpublished transaction is ready to commit. */
     bool ready() const noexcept;
-    /** @brief Publish one new root only after every expected layer has completed. */
+    /** @brief Publish one new root only after every section has completed. */
     void commit();
 
     /**
@@ -186,7 +208,7 @@ public:
      * at position() + visible_rows; staged rows beyond it are never
      * published, fresh frames holding no visible row return to the pool
      * unpublished, and PublicationWork reports the visible rows only.
-     * @throws std::logic_error Before every layer completed or for more rows than staged.
+     * @throws std::logic_error Before every section completed or for more rows than staged.
      */
     void commit(int visible_rows);
     /** @return Rows staged by the current transaction (zero when none). */
@@ -250,8 +272,6 @@ public:
         int rows() const noexcept { return snapshot_.valid() ? rows_ : 0; }
         /** @return The original immutable snapshot authority (never empty when rows() > 0). */
         const CPUFP32PagedKVTable::Snapshot &snapshot() const noexcept { return snapshot_; }
-        /** @return Participant-local layer count sharing every retained frame. */
-        int layerCount() const noexcept { return rows() ? pool_->geometry().layers : 0; }
         /** @return Native tokens per packed block of the retained frames. */
         int pageTokens() const noexcept { return rows() ? block_ : 0; }
         /** @return Original retained native codec, including for RAM-only attachments. */
@@ -265,7 +285,7 @@ public:
         }
         /** @return The pool frame that holds one page. */
         PhysicalPagePool::FrameHandle frame(std::size_t page) const { return snapshot_.pageAt(page)->frameIdentity(); }
-        /** @return The first @p rows rows of one page in layer order; a full page is one span. */
+        /** @return The first @p rows rows of one page, section by section; a full page is one span. */
         std::vector<std::span<const std::byte>> pageBytes(std::size_t page, int rows) const;
         /** @return The first @p pages whole pages as a backing of their own, or empty without a free root. */
         std::optional<ResidentPrefix> firstPages(std::size_t pages) const;
@@ -296,7 +316,7 @@ public:
         std::size_t firstPage() const noexcept { return first_page_; }
         /** @return Pages of the finished backing. */
         std::size_t endPage() const noexcept { return first_page_ + writes_.size(); }
-        /** @return Memory for the valid bytes of one new page, in layer order. */
+        /** @return Memory for the valid bytes of one new page, section by section. */
         std::vector<std::span<std::byte>> pageTarget(std::size_t page);
         /** @brief Publish after every page was filled. @return Empty without a free root. */
         std::optional<ResidentPrefix> commit();
@@ -354,16 +374,16 @@ public:
     PhysicalPagePool *pool() const noexcept { return &pool_; }
     /** @return The original publication authority. */
     CPUFP32PagedKVTable *table() const noexcept { return &table_; }
-    /** @return The participant-local layer count sharing every logical block. */
-    int layerCount() const noexcept { return static_cast<int>(pool_.geometry().layers); }
+    /** @return What every page holds. */
+    const PageFrameLayout &pageLayout() const noexcept { return pool_.geometry().page; }
     /** @return Native local KV head count. */
     int kvHeads() const noexcept { return heads_; }
     /** @return Native coordinates per KV head. */
     int headDim() const noexcept { return dimension_; }
     /** @return Native tokens per packed block. */
     int pageTokens() const noexcept { return block_; }
-    /** @return Bytes that the first @p rows rows of one page take, over all layers. */
-    std::size_t pageBytes(int rows) const noexcept { return rows ? pool_.geometry().layers * page_.bytes(rows) : 0; }
+    /** @return Bytes that the first @p rows rows of one page take, over all sections. */
+    std::size_t pageBytes(int rows) const noexcept { return pageLayout().bytes(rows); }
     /** @return Codec fixed by the admitted table; no per-request precision substitution. */
     KVStorageFormat format() const noexcept { return table_.tableGeometry().format; }
     /** @return Page class fixed by the admitted table (main or MTP-shifted history). */
@@ -410,6 +430,12 @@ private:
     void advanceCursorEpoch() noexcept;
     /** @brief Publish the complete root and retire the old admission frontier. */
     void install(CPUFP32PagedKVTable::Snapshot next, int rows);
+    /** @brief Address the rows of a section; those from token @p fresh_from on may be written. */
+    CPUPagedRows rowsOf(PhysicalPagePool::FrameSection section, int fresh_from) const;
+    /** @brief Address the frames of all pages, those of the prepared step included. */
+    void mapFrames();
+    /** @brief Require the next section, open or not yet written. */
+    void requireNext(PhysicalPagePool::FrameSection section, bool with_kv) const;
     /** @brief Retire every plan and transient grant in dependency order. */
     void retireWrites() noexcept;
 
@@ -419,11 +445,13 @@ private:
     std::uint64_t request_ = 0; ///< Zero means no request has custody of this admitted seat.
     const int slot_, heads_, dimension_, block_;
     const std::size_t row_width_; ///< FP32 projection coordinates per operand, not packed bytes.
-    const KVPageLayout page_;     ///< Where each layer of a page keeps its rows.
+    const KVPageLayout page_;     ///< How a section with K and V keeps them.
     std::vector<const TurboQuantContext *> head_rotations_; ///< Of the layer being written, for tq4 and tq values.
     AlignedVector<std::byte> write_storage_, borrow_storage_;
     WriteCell *cells_ = nullptr;
-    PhysicalPagePool::StagedLayer *borrows_ = nullptr;
+    PhysicalPagePool::StagedSection *borrows_ = nullptr;
+    AlignedVector<std::byte *> frame_map_; ///< Address of every page's frame, for openRows(); else empty.
+    std::size_t mapped_pages_ = 0;         ///< Leading entries that name whole committed pages.
     Publication current_;
     std::uint64_t cursor_epoch_ = 0;
     std::optional<PhysicalPagePool::Grant> private_tail_grant_;
@@ -434,7 +462,7 @@ private:
     std::optional<CPUNativePagedKVView> native_view_; ///< Exact staged operands, live while the pins remain.
     bool borrowed_ = false; ///< A synchronous consumer holds the staged view.
     int position_ = 0, step_rows_ = 0;
-    std::size_t writes_ = 0, next_layer_ = 0;
+    std::size_t writes_ = 0, next_section_ = 0;
     PublicationWork staged_work_;
     PublicationWork published_work_;
     /** @brief The opening state a speculation scope reinstalls. */

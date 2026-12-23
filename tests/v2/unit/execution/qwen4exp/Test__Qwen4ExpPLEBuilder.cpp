@@ -237,6 +237,47 @@ TEST(Qwen4ExpPLEBuilder, RAMAndMmapPreparedGraphsMatchIndependentEquations)
     }
 }
 
+/** @test Requests of one serving step share the projections, but hash and convolve only their own rows and histories. */
+TEST(Qwen4ExpPLEBuilder, RequestsOfAServingStepKeepTheirOwnHistories)
+{
+    llaminar::v2::ThreadCountGuard threads(1);CPUDeviceContext cpu(DeviceId::cpu(),1);Source source;
+    const auto table=source.open(ImmutableRowStorage::RAM);
+    constexpr std::size_t each=2,channels=Fixture::channels,past=9*channels;
+    const auto run=[&](const std::vector<int> &members) {
+        Fixture f;ComputeGraph graph;
+        const std::array<std::int32_t,4> tokens{17,static_cast<std::int32_t>(f.hash.eosToken),19,23},earlier{11,13,29,31};
+        INT32Tensor prior{{2,2}};FP32Tensor history{{18,channels}};
+        std::vector<std::int32_t> rows;
+        std::vector<Qwen4ExpPLERequestHistory> requests;
+        for(const int member:members)
+        {
+            const auto at=requests.size(),from=static_cast<std::size_t>(member)*each;
+            rows.insert(rows.end(),tokens.begin()+from,tokens.begin()+from+each);
+            std::copy_n(earlier.begin()+2*member,2,static_cast<std::int32_t *>(prior.raw_mutable_data())+2*at);
+            for(std::size_t i=0;i<past;++i)
+                history.mutable_data()[at*past+i]=static_cast<float>(static_cast<int>((i*5+member*13)%31)-15)/17;
+            std::copy_n(f.original.begin()+from*channels,each*channels,f.trunk.mutable_data()+at*each*channels);
+            requests.push_back({Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY,2*at*sizeof(std::int32_t)),
+                Float(history,BufferId::QFN_PLE_CONV_HISTORY,at*past*sizeof(float))});
+        }
+        auto context=f.context();context.rows={static_cast<int>(rows.size()),std::nullopt};
+        auto buffers=f.buffers();
+        buffers.tokens=Qwen4ExpIntInput(Qwen4ExpNativeIntInput{DeviceId::cpu(),rows.data(),rows.size()});
+        buffers.priorTokens=requests.front().tokens;buffers.priorConvolution=requests.front().convolution;
+        if(members.size()>1)buffers.requests=requests;
+        const auto terminal=Qwen4ExpPLEBuilder::append(graph,context,f.weights(),buffers,
+            ImmutableLookupStage::CPUStorage{table,Qwen4ExpIntBinding(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)},{});
+        EXPECT_EQ(graph.getExecutionOrder().back(),terminal);
+        for(auto *stage:graph.getExecutionStages())EXPECT_TRUE(stage->execute(&cpu));
+        return std::vector<float>(f.trunk.data(),f.trunk.data()+rows.size()*channels);
+    };
+    auto alone=run({0});const auto second=run({1});
+    alone.insert(alone.end(),second.begin(),second.end());
+    const auto together=run({0,1});
+    ASSERT_EQ(together.size(),alone.size());
+    EXPECT_EQ(std::memcmp(together.data(),alone.data(),alone.size()*sizeof(float)),0);
+}
+
 /** @test Invalid operands cannot leave a partially wired lexical block in the graph. */
 TEST(Qwen4ExpPLEBuilder, RejectsAliasesAndMissingDependenciesBeforeGraphMutation)
 {

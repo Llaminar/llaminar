@@ -2573,37 +2573,48 @@ namespace llaminar2
             const int attention_layers = hybrid
                 ? static_cast<int>(std::count(config.layer_types.begin(), config.layer_types.end(), "full_attention"))
                 : n_layers;
+            const auto own_state = config.servingState();
+            const auto &sections = packed.pool_geometry.page.sections;
+            const bool same_pages = own_state ? sections == own_state->sections && !packed.forward_workspaces->heads
+                : sections.size() == static_cast<std::size_t>(attention_layers) * (config.flash_next ? 2 : 1) &&
+                  packed.forward_workspaces->heads == config.n_kv_heads &&
+                  packed.forward_workspaces->dimension == config.head_dim;
             // Routed experts need no seat state: one participant holds every
             // expert and its placement is instance state. MTP keeps its
             // shifted history in a second page class owned by the serving
             // seats, and a verifier leaves the recurrent bank unchanged.
             if (!device.is_cpu() || !packed.forward_workspaces ||
-                config.flash_next || pp_stage_config_ ||
+                pp_stage_config_ ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
-                attention_layers <= 0 ||
-                packed.pool_geometry.layers != static_cast<std::size_t>(attention_layers) ||
-                packed.forward_workspaces->heads != config.n_kv_heads ||
-                packed.forward_workspaces->dimension != config.head_dim)
+                (attention_layers <= 0 && !own_state) || !same_pages)
                 throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry: " +
-                    std::to_string(packed.pool_geometry.layers) + " planned attention layers for " +
-                    std::to_string(attention_layers) + " of the graph" +
+                    std::to_string(sections.size()) + " planned page sections for " +
+                    std::to_string(attention_layers) + " attention layers of the graph" +
                     (packed.forward_workspaces ? ", " + std::to_string(packed.forward_workspaces->seats) + " seats of " +
                         std::to_string(packed.forward_workspaces->heads) + " x " +
                         std::to_string(packed.forward_workspaces->dimension) + " for " + std::to_string(batch_size) +
                         " of " + std::to_string(config.n_kv_heads) + " x " + std::to_string(config.head_dim)
                         : std::string(", no seats")) +
                     (config.prefix_cache.enabled ? ", with a prefix cache of its own" : ""));
-            if (state_.kv_cache || serving_recurrent_bank_)
+            if (state_.kv_cache || servingSeatState())
                 throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache or recurrent bank");
+            if ((hybrid || own_state) && !physical_memory_authority_)
+                throw std::logic_error("Packed CPU serving recurrent state has no physical-memory authority");
+            if (own_state && !own_state->regions.empty())
+                serving_state_bank_ = std::make_unique<CPUServingStateBank>(own_state->regions, batch_size, device,
+                    *physical_memory_authority_);
             if (hybrid)
             {
-                if (!physical_memory_authority_)
-                    throw std::logic_error("Packed CPU serving recurrent state has no physical-memory authority");
                 serving_recurrent_bank_ = std::make_unique<CPUServingRecurrentStateBank>(
                     participantHybridKVCacheConfig(config, device, 0, n_layers), batch_size, device,
                     *physical_memory_authority_);
+                if (auto pieces = graph_builder_->servingSeatPieces(); !pieces.empty())
+                    serving_joined_state_ = std::make_unique<JoinedServingSeatState>(*serving_recurrent_bank_, std::move(pieces));
             }
+            // Every position keeps its token embedding until a request brings image rows.
+            if (const auto bank = graph_builder_->promptEmbeddingBank())
+                std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
         }
         else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {

@@ -56,7 +56,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto *manifest = model_ctx_->loader()->predictorManifest();
     if (!manifest || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
         input.first_sequence_index != 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1) ||
-        !input.terminal_hidden || !input.kv_cache ||
+        !input.terminal_hidden || (!input.kv_cache && !input.pooled_kv) ||
         (input.device.is_gpu() ? !input.position_ids_device : !input.position_ids))
         throw std::invalid_argument("QFN Dense0 composer requires an explicitly paired source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
 
@@ -127,6 +127,8 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto layer = toLegacyLayerWeights(frozen.fa_block);
     if (input.kv_cache_only)
     {
+        // In serving pages the append itself completes the layer: nothing reads it here.
+        const MTPKVCacheOnlyScope appends_only(*this, input.pooled_kv != nullptr);
         auto append = buildMTPFAKVCacheAppendGraphForLayer(layer, buffers, identity, input.seq_len, 1,
             input.kv_cache, input.position_ids, input.position_ids_device, input.sequence_lengths_device,
             device, source.prefix(), 0, &residual);

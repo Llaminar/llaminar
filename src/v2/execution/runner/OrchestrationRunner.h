@@ -71,24 +71,6 @@
 
 namespace llaminar2
 {
-    /**
-     * @brief Prefix-cache key tokens of a multimodal prompt.
-     * @details Prefix keys hash token ids, but every image uses the same
-     * sentinel ids. Each position whose embedding is replaced by a prompt row
-     * is keyed instead by an FNV-1a hash of its sentinel id and the row's
-     * content hash (PromptEmbeddingRows::rowContentHash: exact FP32 bytes for
-     * host rows, the producing image inputs for device-produced rows), mapped
-     * to a negative id that no vocabulary token uses.
-     * Forwards always consume the real tokens; only lookup and harvest keys
-     * use this vector, so equal images share prefix state and different
-     * images never do.
-     * @param tokens Real prompt token ids.
-     * @param rows The request's replacement rows and position map.
-     * @return Same length as @p tokens.
-     */
-    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
-        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows);
-
     class GlobalTPContext;
     struct GlobalPPTopology;
     class CapturedTransferRankSession;
@@ -2410,6 +2392,8 @@ namespace llaminar2
         std::unique_ptr<PagedKVInstance> pooled_shifted_instance_;
         /// Request-owned pending main hidden rows of pooled MTP seats; null without pooled MTP.
         std::unique_ptr<CPUServingMTPState> pooled_mtp_state_;
+        /** Seat state of the runner and the waiting hidden rows as one, for models that save both together. */
+        std::unique_ptr<JoinedServingSeatState> pooled_seat_state_;
         std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
         /** @brief Detach pooled MTP from the runner and retire the seat owner, state and instances in order. */
         void releasePooledServing() noexcept;

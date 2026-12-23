@@ -8,9 +8,12 @@
  * anything computed for other tokens therefore differs from the expected bytes,
  * which are always computed independently of the cache.
  */
+#include "../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
+#include "execution/PromptEmbeddingRows.h"
 #include "execution/prefix_cache/BlockHash.h"
+#include "execution/serving/CPUServingRecurrentStateBank.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingSession.h"
 #include "kernels/CPUGDNStateLayout.h"
@@ -103,6 +106,7 @@ struct Options
     std::size_t rows = 24;      ///< Kept logits.
     std::optional<std::size_t> images; ///< Set for a hybrid model.
     bool mtp = false;                  ///< With a predictor and its shifted history.
+    bool zero_start = false;           ///< The predictor also sees a pair of a zero state and the first token.
     std::uint64_t producer = 7;
     PooledPrefixReuse reuse = PooledPrefixReuse::Enabled;
 };
@@ -117,29 +121,32 @@ public:
         const auto seats = static_cast<std::size_t>(options_.seats);
         const PagedKVInstancePolicy policy{kPage, 3 * seats + 2 + options_.prompts, 4, 2 * seats + 2,
             PagedKVForwardWorkspacePlan{seats, 64, 1, kDim}};
-        const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 1, kDim, KVStorageFormat::FP32, cpu);
         const auto make = [&](std::size_t frames, int layers, PagedKVPageRole role) {
             auto role_policy = policy;
             role_policy.role = role;
-            auto plan = planPagedKVInstance({}, pricePagedKVAttentionFrames(1u << 20, native, kPage, static_cast<std::size_t>(layers),
-                policy.request_records, std::min<std::size_t>(options_.frames, 40)), role_policy, cpu);
+            const PagedKVPoolBudget budget{.remaining_budget_bytes = 1u << 20,
+                .page = test::kvPage(kPage, 1, kDim, KVStorageFormat::FP32, static_cast<std::size_t>(layers)),
+                .request_records = policy.request_records, .max_pages_per_request = std::min<std::size_t>(options_.frames, 40)};
+            auto plan = planPagedKVInstance({}, budget, role_policy, cpu);
             // A budget buys whole allocation blocks. The tests need an exact number of frames.
             plan->pool_geometry.frames = frames;
             plan->table_geometry.frame_capacity = 2 * frames + 4;
             const auto local = CPUStoragePlacement::local();
             plan->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, cpu) +
-                CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, cpu) + plan->forward_workspaces->physicalBytes(kPage, cpu, local);
+                CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, cpu) + plan->forward_workspaces->physicalBytes(
+                    plan->pool_geometry.page, plan->table_geometry, cpu, local);
             return std::move(*PagedKVInstance::create(admit(PhysicalMemoryOwner::KVCache, plan->total_bytes), *plan, cpu));
         };
         instance_ = make(options_.frames, kLayers, PagedKVPageRole::Main);
-        EXPECT_EQ(instance_->pool().geometry().frame_bytes, kFrameBytes);
+        EXPECT_EQ(instance_->pool().geometry().page.bytes(), kFrameBytes);
         if (options_.mtp)
             shifted_ = make(options_.frames + pooledShiftedSpareFrames(options_.prompts), 1, PagedKVPageRole::Shifted);
         owner_ = std::make_unique<PooledServingSlotOwner>(*instance_, options_.seats, options_.prompts, options_.reuse,
             shifted_ ? &*shifted_ : nullptr, testClock);
         if (options_.mtp)
         {
-            const CPUServingMTPGeometry geometry{.seats = options_.seats, .verifier_rows = 4, .residual_width = kHidden};
+            const CPUServingMTPGeometry geometry{.seats = options_.seats, .verifier_rows = 4, .residual_width = kHidden,
+                .origin = options_.zero_start ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly};
             waiting_authority_ = admit(PhysicalMemoryOwner::RecurrentCheckpointState, geometry.physicalBytes());
             waiting_ = std::make_unique<CPUServingMTPState>(geometry, cpu, *waiting_authority_);
             owner_->bindMTP(*waiting_);
@@ -157,7 +164,9 @@ public:
             hybrid_.n_heads = hybrid_.local_n_heads = 4;
             live_ = admit(PhysicalMemoryOwner::RecurrentLiveState, CPUServingRecurrentStateBank::physicalBytes(hybrid_, options_.seats));
             bank_ = std::make_unique<CPUServingRecurrentStateBank>(hybrid_, options_.seats, cpu, *live_);
-            owner_->bindRecurrent(*bank_, *options_.images, cpu, host_);
+            if (options_.zero_start)
+                joined_ = std::make_unique<JoinedServingSeatState>(*bank_, std::vector{waiting_->waitingRow()});
+            owner_->bindRecurrent(joined_ ? static_cast<IServingSeatState &>(*joined_) : *bank_, *options_.images, cpu, host_);
         }
         ram_ = std::make_shared<PrefixCacheTierTelemetry>(1u << 30);
         disk_ = std::make_shared<PrefixCacheTierTelemetry>(1u << 30);
@@ -198,10 +207,15 @@ public:
         for (std::size_t i = 0; i < state.size(); ++i) state[i] = valueOf(history, 2000 + static_cast<int>(i % 97));
         return state;
     }
+    /** @return Pairs of a history that holds the pairs of all its @p rows tokens as far as they are known. */
+    std::size_t pairsOf(std::size_t rows) const { return options_.zero_start ? rows : rows - 1; }
+    /** @return The tokens that determine pair @p row. */
+    std::size_t tokensOfPair(std::size_t row) const { return options_.zero_start ? row + 1 : row + 2; }
     /** @brief The main hidden state after the last of @p tokens. */
     static std::array<float, kHidden> hiddenOf(std::span<const std::int32_t> tokens)
     {
         std::array<float, kHidden> hidden{};
+        if (tokens.empty()) return hidden;
         for (int i = 0; i < kHidden; ++i) hidden[static_cast<std::size_t>(i)] = valueOf(historyHash(tokens), 3000 + i);
         return hidden;
     }
@@ -215,14 +229,14 @@ public:
         if (waiting_->pendingRows(slot))
         {
             // The first pair needs this state. It came from the last forward or from the cache.
-            const auto expected = hiddenOf(tokens.first(from + 1));
+            const auto expected = hiddenOf(tokens.first(tokensOfPair(from) - 1));
             ASSERT_TRUE(std::equal(expected.begin(), expected.end(), waiting_->pending(slot).begin(), waiting_->pending(slot).end()));
         }
         ASSERT_TRUE(pairs.prepare(static_cast<int>(rows - from))) << "room in the main pool is room for both";
         std::vector<float> keys, values;
         for (auto row = from; row < rows; ++row)
         {
-            const auto history = historyHash(tokens.first(row + 2)); // The pair contains the next token.
+            const auto history = historyHash(tokens.first(tokensOfPair(row)));
             for (int i = 0; i < kDim; ++i) keys.push_back(valueOf(history, 4000 + i));
             for (int i = 0; i < kDim; ++i) values.push_back(valueOf(history, 4000 + kDim + i));
         }
@@ -238,7 +252,7 @@ public:
         const auto from = request.rows;
         ASSERT_EQ(static_cast<std::size_t>(binding.position()), from);
         generate(request, from + static_cast<std::size_t>(accepted) + 1);
-        ASSERT_NO_FATAL_FAILURE(appendPairs(slot, from));
+        ASSERT_NO_FATAL_FAILURE(appendPairs(slot, pairsOf(from + 1)));
         waiting_->keepPending(slot, 0);
         if (depth > 1)
         {
@@ -257,7 +271,7 @@ public:
         ASSERT_NO_FATAL_FAILURE(stage(slot, from, depth + 1, accepted + 1));
         binding.commit(accepted + 1);
         request.rows += static_cast<std::size_t>(accepted) + 1;
-        ASSERT_NO_FATAL_FAILURE(appendPairs(slot, request.rows - 1));
+        ASSERT_NO_FATAL_FAILURE(appendPairs(slot, pairsOf(request.rows)));
         waiting_->setPending(slot, hiddenOf(std::span(request.tokens).first(request.rows)));
         if (bank_) ASSERT_TRUE(bank_->loadSeat(slot, stateOf(std::span(request.tokens).first(request.rows))));
     }
@@ -274,7 +288,7 @@ public:
             const auto history = historyHash(std::span(tokens).first(static_cast<std::size_t>(row) + 1));
             for (int layer = 0; layer < kLayers; ++layer)
             {
-                const auto stored = page.storage(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)});
+                const auto stored = page.storage(PhysicalPagePool::FrameSection{static_cast<std::size_t>(layer)});
                 std::array<float, 2 * kDim> got{}, expected{};
                 std::memcpy(got.data(), stored.data() + static_cast<std::size_t>(row % kPage) * sizeof(got), sizeof(got));
                 for (int i = 0; i < 2 * kDim; ++i) expected[static_cast<std::size_t>(i)] = valueOf(history, 100 * layer + i);
@@ -284,13 +298,13 @@ public:
         if (waiting_)
         {
             const auto &pairs = *owner_->shiftedBindingFor(slot);
-            ASSERT_EQ(pairs.position(), rows - waiting_->pendingRows(slot));
+            ASSERT_EQ(pairs.position(), rows - waiting_->pendingRows(slot) + options_.zero_start);
             for (int row = 0; row < pairs.position(); ++row)
             {
-                const auto stored = pairs.publication().snapshot.pageAt(static_cast<std::size_t>(row / kPage))->storage(PhysicalPagePool::FrameLayer{0});
+                const auto stored = pairs.publication().snapshot.pageAt(static_cast<std::size_t>(row / kPage))->storage(PhysicalPagePool::FrameSection{0});
                 std::array<float, 2 * kDim> got{}, expected{};
                 std::memcpy(got.data(), stored.data() + static_cast<std::size_t>(row % kPage) * sizeof(got), sizeof(got));
-                const auto history = historyHash(std::span(tokens).first(static_cast<std::size_t>(row) + 2));
+                const auto history = historyHash(std::span(tokens).first(tokensOfPair(static_cast<std::size_t>(row))));
                 for (int i = 0; i < 2 * kDim; ++i) expected[static_cast<std::size_t>(i)] = valueOf(history, 4000 + i);
                 ASSERT_EQ(got, expected) << "slot " << slot << " pair " << row << " of " << pairs.position();
             }
@@ -353,7 +367,7 @@ public:
         binding.commit();
         if (waiting_)
         {
-            ASSERT_NO_FATAL_FAILURE(appendPairs(slot, request.rows - 1));
+            ASSERT_NO_FATAL_FAILURE(appendPairs(slot, pairsOf(request.rows)));
             waiting_->setPending(slot, hiddenOf(std::span(request.tokens).first(request.rows)));
         }
         if (bank_) ASSERT_TRUE(bank_->loadSeat(slot, stateOf(std::span(request.tokens).first(static_cast<std::size_t>(binding.position())))));
@@ -561,6 +575,7 @@ private:
     std::shared_ptr<PhysicalMemoryAuthority> host_, live_;
     HybridKVCacheConfig hybrid_;
     std::unique_ptr<CPUServingRecurrentStateBank> bank_;
+    std::unique_ptr<JoinedServingSeatState> joined_;
     std::unique_ptr<PooledServingSlotOwner> owner_;
     std::shared_ptr<PrefixCacheTierTelemetry> ram_, disk_;
     std::vector<Request> running_;
@@ -1455,16 +1470,16 @@ TEST(PooledServingSlotOwner, HybridHitsRestoreBothHalvesAtOneBoundary)
         tokens[static_cast<std::size_t>(at)] = -1;
         return tokens;
     };
-    for (const bool mtp : {false, true})
+    for (const auto &[mtp, zero_start] : std::vector<std::pair<bool, bool>>{{false, false}, {true, false}, {true, true}})
     {
-        // With MTP the state is saved one token before the page ends, because the
+        // With MTP the state is saved one token before the page ends when the
         // last pair of a shared prefix contains the token behind it.
-        const int page_end = mtp ? 15 : 16;
-        Server server({.disk_slots = 400, .rows = 2, .images = 3, .mtp = mtp});
+        const int page_end = mtp && !zero_start ? 15 : 16;
+        Server server({.disk_slots = 400, .rows = 2, .images = 3, .mtp = mtp, .zero_start = zero_start});
         ASSERT_EQ(server.open(0, base, "", 3), State::Ready);
         ASSERT_EQ(server.chunk(0), page_end) << "the prefill stops at the last page boundary";
         ASSERT_TRUE(server.step(0, page_end));
-        if (mtp) ASSERT_TRUE(server.step(0, 1)); // Completes the last pair of the boundary.
+        if (page_end == 15) ASSERT_TRUE(server.step(0, 1)); // Completes the last pair of the boundary.
         // Row 18 matches, but only this one has a state.
         ASSERT_EQ(server.open(1, changed(18)), State::Ready);
         EXPECT_EQ(server.seen().restored_rows, page_end);
@@ -1579,6 +1594,13 @@ TEST(PooledServingSlotOwner, HybridCheckpointBoundariesFollowThePromptNotTheChun
     EXPECT_EQ(mtp.boundaries(20000, 5000), std::vector<int>({8191, 16383, 19967, 20000}));
     EXPECT_TRUE(mtp.sparseFrontier(8191));
     EXPECT_FALSE(mtp.sparseFrontier(8192));
+    // No boundary divides a range that one step computes as a whole.
+    const std::vector<std::pair<int, int>> images{{100, 162}, {4000, 4200}};
+    EXPECT_EQ(on.boundaries(170, 0, images), std::vector<int>({64, 170}));
+    EXPECT_EQ(on.boundaries(230, 0, images), std::vector<int>({192, 230}));
+    EXPECT_EQ(on.boundaries(9000, 0, images), std::vector<int>({8192, 8960, 9000})) << "4096 lies in the second image";
+    EXPECT_EQ(mtp.boundaries(170, 0, images), std::vector<int>({63, 170}));
+    EXPECT_EQ(on.boundaries(60, 0, std::vector<std::pair<int, int>>{{0, 60}}), std::vector<int>({60}));
     EXPECT_EQ(on.imagesPerRecord(4096), 3u);
     EXPECT_EQ(off.imagesPerRecord(20000), 5u);
 }
@@ -2008,6 +2030,9 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
              {"hybrid mtp ram", {.frames = 24, .seats = 4, .prompts = 9, .rows = 5, .images = 5, .mtp = true}},
              {"hybrid mtp disk", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5, .mtp = true}},
              {"long hybrid mtp answers", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5, .mtp = true}},
+             {"zero start ram", {.frames = 24, .seats = 4, .prompts = 9, .rows = 5, .images = 5, .mtp = true, .zero_start = true}},
+             {"zero start disk", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5, .mtp = true, .zero_start = true}},
+             {"long zero start answers", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5, .mtp = true, .zero_start = true}},
              {"long answers", {.frames = 24, .seats = 4, .disk_slots = 60, .prompts = 9, .rows = 5}},
              {"long answers, small disk", {.frames = 24, .seats = 4, .disk_slots = 16, .prompts = 9, .rows = 5}},
              {"long hybrid answers", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5}}})
@@ -2160,6 +2185,8 @@ public:
     bool disk_busy = false, disk_ready = false;
     std::vector<std::uint64_t> opened;
     std::vector<std::vector<int>> forwarded;
+    std::vector<const PromptEmbeddingRows *> images; ///< What each forward could replace.
+    bool refuse_images = false;
     int retired = 0, waits = 0;
 
     // Seats
@@ -2208,10 +2235,17 @@ public:
     {
         refused_ = refuse_step && refuse_step(slots);
         if (refused_) return false;
+        images.push_back(staged_.get());
         forwarded.push_back({});
         for (const auto &row : rows) forwarded.back().insert(forwarded.back().end(), row.begin(), row.end());
         logits_.assign(rows.size() * kLogits, 0.0f);
         for (std::size_t r = 0; r < rows.size(); ++r) logits_[r * kLogits + 3] = 1.0f;
+        return true;
+    }
+    bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override
+    {
+        if (rows && refuse_images) return false;
+        staged_ = std::move(rows);
         return true;
     }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * kLogits; }
@@ -2221,8 +2255,21 @@ public:
 
 private:
     std::vector<float> logits_;
+    std::shared_ptr<const PromptEmbeddingRows> staged_;
     bool refused_ = false;
 };
+
+/** @return Rows that replace the prompt positions [first, last); @p picture is their content. */
+std::shared_ptr<PromptEmbeddingRows> picture(std::size_t prompt, int first, int last, float picture)
+{
+    auto rows = std::make_shared<PromptEmbeddingRows>();
+    rows->width = 2;
+    rows->rows = {picture, 1.0f};
+    rows->position_rows.assign(prompt, 0);
+    std::fill(rows->position_rows.begin() + first, rows->position_rows.begin() + last, 1);
+    rows->atomic_spans = {{first, last}};
+    return rows;
+}
 
 ServingBatchRequest request(std::uint64_t id, std::size_t prompt, int output, int token = 5)
 {
@@ -2246,7 +2293,7 @@ struct Session
     std::set<std::uint64_t> started, prompt_ready; ///< What the events have reported.
     std::string error;
 
-    explicit Session(int slots, int queue = 8) : session(pool, 64, ScriptedPool::kLogits)
+    explicit Session(int slots, int queue = 8, int chunk = 512) : session(pool, 64, ScriptedPool::kLogits, chunk)
     {
         EXPECT_TRUE(session.begin(slots, slots, error, nullptr, queue)) << error;
     }
@@ -2274,6 +2321,55 @@ struct Session
     }
 };
 } // namespace
+
+/** @test A picture is computed in one chunk, replaces rows only of its own request, and is part of
+ * what identifies the prompt. */
+TEST(PooledServingSession, PicturesStayWithTheirRequest)
+{
+    Session s(2, 8, 8);
+    std::map<std::uint64_t, std::vector<std::int32_t>> keys;
+    s.pool.on_open = [&](const PooledSeatRequest &asked, PooledServingObservation &, std::string &) {
+        keys[asked.request_id].assign(asked.prompt.begin(), asked.prompt.end());
+        EXPECT_EQ(asked.whole.size(), asked.request_id % 3 == 0 ? 0u : 1u);
+        return State::Ready;
+    };
+    auto one = request(1, 20, 2), other = one, text = one;
+    one.prompt_rows = picture(20, 5, 12, 1.0f);
+    other.id = 2;
+    other.prompt_rows = picture(20, 5, 12, 2.0f);
+    text.id = 3;
+    s.submit(one);
+    s.submit(other);
+    s.submit(text);
+    s.runWhileRunnable();
+    ASSERT_EQ(s.ended.size(), 3u);
+    for (const auto &[id, event] : s.ended) EXPECT_EQ(event.finish, ServingFinishReason::Length) << id << event.error;
+    std::map<const PromptEmbeddingRows *, std::vector<std::size_t>> chunks;
+    for (std::size_t i = 0; i < s.pool.forwarded.size(); ++i) chunks[s.pool.images[i]].push_back(s.pool.forwarded[i].size());
+    EXPECT_EQ(chunks[one.prompt_rows.get()], std::vector<std::size_t>({8})) << "[5, 13) holds the whole picture";
+    EXPECT_EQ(chunks[other.prompt_rows.get()], std::vector<std::size_t>({8}));
+    EXPECT_GE(chunks[nullptr].size(), 7u) << "text around the pictures, the text request and every decode step";
+    EXPECT_EQ(keys[3], text.prompt);
+    EXPECT_NE(keys[1], keys[2]);
+    EXPECT_TRUE(std::equal(keys[1].begin(), keys[1].begin() + 5, text.prompt.begin()));
+    EXPECT_LT(keys[1][5], 0) << "no vocabulary token";
+
+    auto large = request(4, 20, 2);
+    large.prompt_rows = picture(20, 5, 14, 1.0f);
+    EXPECT_EQ(s.session.submit(large, s.error), ServingSubmissionOutcome::Refused);
+    EXPECT_NE(s.error.find("--prefill-max-bucket-size"), std::string::npos) << s.error;
+    large.prompt_rows = picture(21, 5, 12, 1.0f);
+    EXPECT_EQ(s.session.submit(large, s.error), ServingSubmissionOutcome::Refused) << "rows beyond the prompt";
+
+    s.pool.refuse_images = true;
+    one.id = 5;
+    text.id = 6;
+    s.submit(one);
+    s.submit(text);
+    s.runWhileRunnable();
+    EXPECT_EQ(s.ended.at(5).finish, ServingFinishReason::Error);
+    EXPECT_EQ(s.ended.at(6).finish, ServingFinishReason::Length);
+}
 
 /** @test A pooled session asks only the pool about prefixes, reports each request's
  * own reuse, and retires completed prompts into the cache. */

@@ -9,6 +9,7 @@
  * commitments protect completion growth without assigning private frame ranges.
  */
 #pragma once
+#include "kernels/kvcache/KVStorageLayout.h"
 #include "memory/CPUStorageRoot.h"
 #include <cstddef>
 #include <cstdint>
@@ -19,16 +20,32 @@
 
 namespace llaminar2
 {
-/** @brief Exact immutable pool dimensions; native format factories supply frame bytes. */
+/** @brief What one frame holds: the same tokens in every section, the sections one after the other. */
+struct PageFrameLayout
+{
+    int tokens = 0;                      ///< Tokens of a full page.
+    std::vector<KVPageSection> sections; ///< In the order of their writes.
+    /** @return Bytes in use with @p stored tokens, over all sections. */
+    std::size_t bytes(int stored) const noexcept
+    {
+        std::size_t total = 0;
+        for (const auto &section : sections) total += section.bytes(stored);
+        return total;
+    }
+    /** @return Bytes of a whole frame. */
+    std::size_t bytes() const noexcept { return bytes(tokens); }
+    /** @brief Reject a frame that holds nothing, ends inside a row or has no representable size. */
+    void validate() const;
+    bool operator==(const PageFrameLayout &) const = default;
+};
+
+/** @brief Exact immutable pool dimensions. */
 struct PhysicalPagePoolGeometry
 {
     std::size_t frames = 0;
-    std::size_t frame_bytes = 0;
     std::size_t request_records = 0;
     std::size_t max_pages_per_request = 0;
-    std::size_t layers = 1; ///< Equal, layer-major slices within each physical frame.
-    /** @return Byte stride of one layer in an already validated frame layout. */
-    std::size_t layerBytes() const noexcept { return frame_bytes / layers; }
+    PageFrameLayout page;
     /** @brief Reject empty, overflowing or internally inconsistent declarations. */
     void validate() const;
 };
@@ -42,31 +59,21 @@ struct PhysicalPagePoolGeometry
  */
 class PhysicalPagePool final : public std::enable_shared_from_this<PhysicalPagePool>
 {
-    /** @brief Progress of one uncommitted, layer-major write; no per-layer frame owners. */
+    /** @brief Progress of one uncommitted write, section by section. */
     struct WriteFrontier
     {
-        std::size_t layer = 0;
-        std::size_t copied = 0;
-        /** @brief Retire a copied fragment and advance only on an exact layer boundary. */
-        void advance(std::size_t bytes, std::size_t extent) noexcept
-        {
-            copied += bytes;
-            if (copied == extent)
-            {
-                ++layer;
-                copied = 0;
-            }
-        }
+        std::size_t section = 0; ///< The first section that is not complete.
+        std::size_t copied = 0;  ///< Bytes that were copied into it.
     };
 
 public:
-    /** @brief Exact native layer ordinal within one PMA-owned frame, never a raw byte offset. */
-    struct FrameLayer { std::size_t index; };
-    /** @brief The retained frame's uniform native layer geometry. */
-    struct FrameLayerLayout
+    /** @brief Ordinal of a section within one PMA-owned frame, never a raw byte offset. */
+    struct FrameSection { std::size_t index; };
+    /** @brief Where the sections of a retained frame lie. */
+    struct FrameSections
     {
-        std::size_t count = 0; ///< Number of layers in the original frame.
-        std::size_t stride_bytes = 0; ///< Distance between adjacent layer starts.
+        std::span<const KVPageSection> layouts;
+        std::span<const std::size_t> offsets; ///< Of the first byte of each section in its frame.
     };
     /** @return Original PMA instance this pool was issued from (same authority as the table). */
     [[nodiscard]] const std::shared_ptr<PhysicalMemoryAuthority> &admissionAuthority() const noexcept
@@ -101,32 +108,35 @@ public:
         FrameHandle handle_;
     };
 
-    /** @brief A finished layer of an unpublished write, pinned for one CPU operation.
+    /** @brief A finished section of an unpublished write, pinned for one CPU operation.
      *
      * Cancellation cannot recycle the borrowed bytes. This token does not
      * create a committed version or grant a table the right to retain them.
      */
-    class StagedLayer final
+    class StagedSection final
     {
     public:
-        StagedLayer() = default;
-        StagedLayer(StagedLayer &&other) noexcept;
-        StagedLayer &operator=(StagedLayer &&other) noexcept;
-        StagedLayer(const StagedLayer &) = delete;
-        StagedLayer &operator=(const StagedLayer &) = delete;
-        /** @return Exact native bytes of this completed layer while the borrow is live. */
+        StagedSection() = default;
+        StagedSection(StagedSection &&other) noexcept;
+        StagedSection &operator=(StagedSection &&other) noexcept;
+        StagedSection(const StagedSection &) = delete;
+        StagedSection &operator=(const StagedSection &) = delete;
+        /** @return Exact native bytes of this completed section while the borrow is live. */
         std::span<const std::byte> bytes() const noexcept { return bytes_; }
-        /** @return Named layer authenticated by the original producer. */
-        FrameLayer layer() const noexcept { return layer_; }
+        /** @return Tokens of the page that the finished write covers. */
+        int tokens() const noexcept { return tokens_; }
+        /** @return Named section authenticated by the original producer. */
+        FrameSection section() const noexcept { return section_; }
         /** @return Original PMA issuer, never a free-capacity observation. */
         const PhysicalMemoryAuthority *issuer() const noexcept { return issuer_; }
     private:
         friend class PhysicalPagePool;
-        StagedLayer(FramePin pin, FrameLayer layer, std::span<const std::byte> bytes,
+        StagedSection(FramePin pin, FrameSection section, std::span<const std::byte> bytes, int tokens,
             const PhysicalMemoryAuthority *issuer) noexcept;
         FramePin pin_;
-        FrameLayer layer_{0};
+        FrameSection section_{0};
         std::span<const std::byte> bytes_;
+        int tokens_ = 0;
         const PhysicalMemoryAuthority *issuer_ = nullptr;
     };
 
@@ -140,22 +150,22 @@ public:
         ReadAccess &operator=(ReadAccess &&other) noexcept;
         ReadAccess(const ReadAccess &) = delete;
         ReadAccess &operator=(const ReadAccess &) = delete;
-        /** @brief Start the original single-layer CPU access; it must complete before destruction. */
+        /** @brief Start the original CPU access to a frame of one section; it must complete before destruction. */
         std::span<const std::byte> beginCPU();
-        /** @brief Start the original lease on one explicit layer of its retained frame. */
-        std::span<const std::byte> beginCPU(FrameLayer layer);
+        /** @brief Start the original lease on one explicit section of its retained frame. */
+        std::span<const std::byte> beginCPU(FrameSection section);
         /** @brief Retire an actually completed synchronous CPU consumer, never a queued GPU operation. */
         void completeCPU();
     private:
         friend class PhysicalPagePool;
         enum class Phase : std::uint8_t { Registered, Executing, Completed };
         ReadAccess(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, std::size_t bytes);
+            std::uint64_t version, int tokens);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
         std::uint64_t version_ = 0;
-        std::size_t bytes_ = 0;
+        int tokens_ = 0;
         Phase phase_ = Phase::Registered;
     };
 
@@ -171,16 +181,12 @@ public:
         CommittedPage &operator=(CommittedPage &&other) noexcept;
         CommittedPage(const CommittedPage &) = delete;
         CommittedPage &operator=(const CommittedPage &) = delete;
-        /** @return Completed bytes of a single-layer frame; layered storage requires a named layer. */
+        /** @return Completed bytes of a frame of one section; others require a named section. */
         std::span<const std::byte> read() const;
-        /** @return Completed immutable extent of one original layer. */
-        std::span<const std::byte> readLayer(FrameLayer layer) const;
-        /** @return The physical layer geometry of this original pin, or empty geometry. */
-        FrameLayerLayout layerLayout() const noexcept
-        {
-            return pool_ ? FrameLayerLayout{pool_->geometry_.layers, pool_->geometry_.layerBytes()}
-                         : FrameLayerLayout{};
-        }
+        /** @return Completed immutable extent of one original section. */
+        std::span<const std::byte> readSection(FrameSection section) const;
+        /** @return The sections of this original pin, or none. */
+        FrameSections sections() const noexcept { return pool_ ? pool_->sections() : FrameSections{}; }
         /** @return Original allocation/suballocation issuer identity, never a free-capacity observation. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT frame incarnation (pool identity + frame index +
@@ -198,17 +204,17 @@ public:
         SharedPage share() const;
         /** @return The immutable content version; aborted write versions are never reused. */
         std::uint64_t version() const noexcept { return version_; }
-        /** @return Exact valid byte extent per layer of this publication. */
-        std::size_t bytes() const noexcept { return bytes_; }
+        /** @return Tokens that this publication holds in every section. */
+        int tokens() const noexcept { return tokens_; }
     private:
         friend class PhysicalPagePool;
         CommittedPage(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, std::size_t bytes);
+            std::uint64_t version, int tokens);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
         std::uint64_t version_ = 0;
-        std::size_t bytes_ = 0;
+        int tokens_ = 0;
     };
 
     /** @brief One immutable shared content reference; the frame retires with its last reference. */
@@ -221,16 +227,12 @@ public:
         SharedPage &operator=(SharedPage &&other) noexcept;
         SharedPage(const SharedPage &) = delete;
         SharedPage &operator=(const SharedPage &) = delete;
-        /** @return Shared single-layer byte extent; no implicit layer zero for a layered frame. */
+        /** @return Shared bytes of a frame of one section; others require a named section. */
         std::span<const std::byte> read() const;
-        /** @return Shared immutable live extent of the named layer. */
-        std::span<const std::byte> readLayer(FrameLayer layer) const;
-        /** @return The physical layer geometry of this retained shared reference. */
-        FrameLayerLayout layerLayout() const noexcept
-        {
-            return pool_ ? FrameLayerLayout{pool_->geometry_.layers, pool_->geometry_.layerBytes()}
-                         : FrameLayerLayout{};
-        }
+        /** @return Shared immutable live extent of the named section. */
+        std::span<const std::byte> readSection(FrameSection section) const;
+        /** @return The sections of this retained shared reference, or none. */
+        FrameSections sections() const noexcept { return pool_ ? pool_->sections() : FrameSections{}; }
         /** @return Original physical issuer, never a second capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT shared frame incarnation (the D4 descriptor key). */
@@ -239,22 +241,22 @@ public:
         ReadAccess registerRead() const;
         /** @return Immutable shared content version. */
         std::uint64_t version() const noexcept { return version_; }
-        /** @return Shared valid byte extent per layer. */
-        std::size_t bytes() const noexcept { return bytes_; }
+        /** @return Tokens that this reference shares in every section. */
+        int tokens() const noexcept { return tokens_; }
         /** @return Another logical reference to the same immutable shared content. */
         SharedPage cloneForBorrow() const;
     private:
         friend class PhysicalPagePool;
         SharedPage(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, std::size_t bytes);
+            std::uint64_t version, int tokens);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
         std::uint64_t version_ = 0;
-        std::size_t bytes_ = 0;
+        int tokens_ = 0;
     };
 
-    /** @brief Copy-on-write destination: exact shared bytes first, then fresh private rows. */
+    /** @brief Copy-on-write destination: exact shared tokens first, then fresh private ones. */
     class COWPlan final
     {
     public:
@@ -266,41 +268,40 @@ public:
         COWPlan &operator=(const COWPlan &) = delete;
         /** @brief Copy the shared source's complete valid extent into the new empty destination. */
         void copySource();
-        /** @brief Copy fresh rows of a single-layer destination. */
+        /** @brief Copy fresh rows of a destination of one section. */
         void copyNext(std::span<const std::byte> source);
-        /** @brief Copy the next fresh fragment of the current layer after its retained prefix. */
-        void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
-        /** @return A finished layer pinned for a synchronous consumer, not a publication. */
-        StagedLayer stagedLayer(FrameLayer layer) const;
+        /** @brief Copy the next fresh fragment of the current section after its retained prefix. */
+        void copyNext(FrameSection section, std::span<const std::byte> source);
+        /** @return A finished section pinned for a synchronous consumer, not a publication. */
+        StagedSection stagedSection(FrameSection section) const;
         /** @return Whether fresh rows alias any byte of the exclusive destination. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @brief Publish the completed copy-on-write page as this writer's private publication. */
         CommittedPage commit();
         /**
-         * @brief Publish the copied source and only the first @p visible_fresh_bytes of the fresh rows.
+         * @brief Publish the copied source and only the first @p visible_fresh of the fresh tokens.
          *
-         * The publication's extent is source bytes plus the visible fresh
-         * bytes. Fresh bytes beyond it stay physically present but are
-         * unreadable through any publication, and the next exclusive tail
-         * append of the frame overwrites them.
-         * @throws std::logic_error Before every layer completed, while a staged
-         *         borrow of this plan is live, or unless 0 < visible_fresh_bytes <= fresh bytes.
+         * The publication holds the tokens of the source plus the visible fresh
+         * ones. The others stay physically present but are unreadable through
+         * any publication, and the next exclusive tail append of the frame
+         * overwrites them.
+         * @throws std::logic_error Before every section completed, while a staged
+         *         borrow of this plan is live, or unless 0 < visible_fresh <= fresh tokens.
          */
-        CommittedPage commitVisible(std::size_t visible_fresh_bytes);
+        CommittedPage commitVisible(int visible_fresh);
     private:
         friend class PhysicalPagePool;
         COWPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle destination,
             FrameHandle source, std::uint64_t destination_version,
-            std::uint64_t source_version, std::size_t source_bytes,
-            std::size_t fresh_bytes);
+            std::uint64_t source_version, int source_tokens, int fresh_tokens);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle destination_;
         FrameHandle source_;
         std::uint64_t destination_version_ = 0;
         std::uint64_t source_version_ = 0;
-        std::size_t source_bytes_ = 0;
-        std::size_t fresh_bytes_ = 0;
+        int source_tokens_ = 0;
+        int fresh_tokens_ = 0;
         WriteFrontier frontier_; ///< Fresh progress; copied prefixes are independently authenticated.
         bool source_copied_ = false; ///< Typed phase: fresh fragments require the authenticated source first.
     };
@@ -314,31 +315,27 @@ public:
         AppendPlan &operator=(AppendPlan &&other) noexcept;
         AppendPlan(const AppendPlan &) = delete;
         AppendPlan &operator=(const AppendPlan &) = delete;
-        /** @brief Copy exactly the granted new byte extent; old committed bytes are never overwritten. */
+        /** @brief Copy exactly the granted new extent of a frame of one section; committed bytes are never overwritten. */
         void copyFrom(std::span<const std::byte> source);
-        /** @brief Copy the next fragment of the original single-layer write extent. */
+        /** @brief Copy the next fragment of the write extent of a frame of one section. */
         void copyNext(std::span<const std::byte> source);
-        /** @brief Copy the next exact fragment of the current named layer, rejecting holes and repeats. */
-        void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
+        /** @brief Copy the next exact fragment of the current named section, rejecting holes and repeats. */
+        void copyNext(FrameSection section, std::span<const std::byte> source);
         /**
-         * @brief Memory of the next layer's complete write extent, to be filled in place.
-         * @throws std::logic_error When another layer is next or a part of this one was already copied.
-         */
-        std::span<std::byte> layerTarget(FrameLayer layer);
-        /** @brief Accept the bytes written into layerTarget(). */
-        void completeLayer(FrameLayer layer);
-        /**
-         * @brief Memory of one layer's write extent, for a transfer on another thread.
+         * @brief Memory of one section's complete write extent, to be filled in place.
          *
-         * The plan keeps the frame exclusive, so it must outlive the transfer.
-         * completeTransfer() then accepts every layer at once.
-         * @throws std::logic_error When this plan already copied a fragment.
+         * The plan keeps the frame exclusive, so it must outlive every writer,
+         * also one on another thread. The extent is empty when these tokens
+         * complete no row of the section.
+         * @throws std::logic_error When the section is complete or a part of it was already copied.
          */
-        std::span<std::byte> transferTarget(FrameLayer layer);
-        /** @brief Accept the bytes that a finished transfer wrote into every transferTarget(). */
-        void completeTransfer();
-        /** @return A finished layer pinned for a synchronous consumer, not a publication. */
-        StagedLayer stagedLayer(FrameLayer layer) const;
+        std::span<std::byte> target(FrameSection section);
+        /** @brief Accept the bytes written into target(). Sections complete in their declared order. */
+        void complete(FrameSection section);
+        /** @brief Accept the bytes that a transfer wrote into target() of every section. */
+        void completeAll();
+        /** @return A finished section pinned for a synchronous consumer, not a publication. */
+        StagedSection stagedSection(FrameSection section) const;
         /** @return Whether source aliases any byte of this original exclusive write extent. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @return Whether the original CPU destination satisfies the producer's positive byte alignment. */
@@ -346,29 +343,29 @@ public:
         /** @brief Publish only after the exact CPU copy completed; cancellation cannot publish. */
         CommittedPage commit();
         /**
-         * @brief Publish only the first @p visible_bytes of the completed per-layer write extent.
+         * @brief Publish only the first @p visible tokens of the completed write.
          *
-         * Bytes beyond start + visible_bytes stay physically present but are
-         * unreadable: every publication, view, read and share uses the
-         * published extent, and the next exclusive tail append of this frame
-         * starts at that extent and overwrites them. An empty visible extent
-         * is not a publication: the caller cancels the plan instead.
-         * @throws std::logic_error Before every layer completed, while a staged
-         *         borrow of this plan is live, or unless 0 < visible_bytes <= write extent.
+         * The others stay physically present but are unreadable: every
+         * publication, view, read and share uses the published extent, and the
+         * next exclusive tail append of this frame starts there and overwrites
+         * them. No visible token is not a publication: the caller cancels the
+         * plan instead.
+         * @throws std::logic_error Before every section completed, while a staged
+         *         borrow of this plan is live, or unless 0 < visible <= written tokens.
          */
-        CommittedPage commitVisible(std::size_t visible_bytes);
+        CommittedPage commitVisible(int visible);
     private:
         friend class PhysicalPagePool;
         AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, std::size_t start, std::size_t count,
+            std::uint64_t version, int start, int count,
             bool readers_were_closed, std::size_t open_pins);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
         std::uint64_t version_ = 0;
-        std::size_t start_ = 0;
-        std::size_t count_ = 0;
-        WriteFrontier frontier_; ///< Monotonic per-layer writes of the original append extent.
+        int start_ = 0; ///< Tokens of the page before this write.
+        int count_ = 0; ///< Tokens that it adds.
+        WriteFrontier frontier_; ///< Monotonic writes of the original append extent, section by section.
         bool readers_were_closed_ = false; ///< Restore only on transaction cancellation.
         std::size_t open_pins_ = 0; ///< Frame pins when the plan opened; more means a live staged borrow.
     };
@@ -392,30 +389,30 @@ public:
         /** @brief Adopt one more immutable shared reference into this request's logical view. */
         std::optional<SharedPage> adoptShared(const SharedPage &source);
         /** @brief Prepare a copy-on-write destination, or empty before mutation when it cannot fit. */
-        std::optional<COWPlan> prepareCOW(const SharedPage &source, std::size_t fresh_bytes);
+        std::optional<COWPlan> prepareCOW(const SharedPage &source, int fresh_tokens);
         /** @brief Retain an original private frame without exposing payload or readiness. */
         FramePin pinFrame(FrameHandle handle);
         /** @brief Prepare an exact private append, or defer while an existing borrower pins the frame. */
-        std::optional<AppendPlan> prepareAppend(FrameHandle handle, std::size_t bytes);
+        std::optional<AppendPlan> prepareAppend(FrameHandle handle, int tokens);
         /**
          * @brief Extend ONE exclusively owned tail publication in place.
          *
          * The writer's own prior `CommittedPage` must hold the only pin.
          * The plan acquires a new pin and writes strictly beyond the old
-         * extent in each layer. Old retained views keep their original rows;
+         * extent in each section. Old retained views keep their original rows;
          * only the newest complete version can open new leases or share.
          * Cancel restores the original admission frontier.
          * @param handle Frame already owned by THIS request record.
          * @param prior The caller's own previous committed tail.
-         * @param bytes Fresh bytes appended after the prior extent.
-         * @return A plan appending after `prior.bytes()`, or empty when the
+         * @param tokens Fresh tokens appended after the prior extent.
+         * @return A plan appending after `prior.tokens()`, or empty when the
          * frame is shared, retiring, foreign, not exclusively pinned by
          * @p prior, or the new extent exceeds the frame.
          */
         std::optional<AppendPlan> prepareExclusiveTail(FrameHandle handle,
-            const CommittedPage &prior, std::size_t bytes);
-        /** @brief Prepare bytes only in an empty original private frame; never reinterpret older codec data. */
-        std::optional<AppendPlan> prepareFreshWrite(FrameHandle handle, std::size_t bytes);
+            const CommittedPage &prior, int tokens);
+        /** @brief Prepare a write only in an empty original private frame; never reinterpret older data. */
+        std::optional<AppendPlan> prepareFreshWrite(FrameHandle handle, int tokens);
         /** @return Original physical issuer identity, not another capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @brief Freeze admission of new readers before joining the existing access frontier. */
@@ -478,8 +475,8 @@ public:
             const auto &frame = requireFrame(handle);
             return frame.owned && !frame.shared && !frame.retiring && !frame.writer &&
                 frame.record == grant.record_ && frame.request_generation == grant.generation_ &&
-                frame.pins == (frame.valid_bytes ? 1u : 0u) &&
-                frame.valid_bytes < geometry_.layerBytes();
+                frame.pins == (frame.valid_tokens ? 1u : 0u) &&
+                frame.valid_tokens < geometry_.page.tokens;
         }
         catch (...)
         {
@@ -499,7 +496,7 @@ private:
         std::size_t pins = 0;
         std::uint64_t next_content_version = 0;
         std::uint64_t committed_version = 0;
-        std::size_t valid_bytes = 0; ///< Same live extent in every layer of the committed frame.
+        int valid_tokens = 0; ///< The live extent of every section of the committed frame.
         bool writer = false;
         bool readers_closed = false;
         bool owned = false;
@@ -532,26 +529,37 @@ private:
     /** @brief Return one actually retired frame to its original live request's fungible growth, or to free capacity. */
     void reclaim(Frame &frame) noexcept;
     void discard(const Grant &grant, FrameHandle handle);
-    std::optional<AppendPlan> prepareAppend(const Grant &grant, FrameHandle handle, std::size_t bytes);
+    std::optional<AppendPlan> prepareAppend(const Grant &grant, FrameHandle handle, int tokens);
     std::optional<AppendPlan> prepareExclusiveTail(const Grant &grant, FrameHandle handle,
-        const CommittedPage &prior, std::size_t bytes);
+        const CommittedPage &prior, int tokens);
     /** @return One exact live or retiring-but-pinned frame, never a reused incarnation. */
     Frame &requireFrame(FrameHandle handle);
-    /** @return Original address of a named layer, after typed bounds validation. */
-    std::byte *layerData(FrameHandle frame, FrameLayer layer);
+    /** @return Where the sections of every frame lie. */
+    FrameSections sections() const noexcept { return {geometry_.page.sections, section_offsets_}; }
+    /** @return The bytes of a named section that tokens [first, end) fill, after typed bounds validation. */
+    std::span<std::byte> extent(FrameHandle frame, FrameSection section, int first, int end);
+    /** @brief Move a write past the sections in which tokens [first, end) complete no row. */
+    void skipEmpty(WriteFrontier &frontier, int first, int end) const noexcept;
+    /** @brief Copy one fragment into the current section of a write of tokens [first, end). */
+    void copyFragment(WriteFrontier &frontier, FrameHandle frame, FrameSection section, int first, int end,
+        std::span<const std::byte> source);
+    /** @return Whether @p source aliases the current section of a write of tokens [first, end). */
+    bool aliases(const WriteFrontier &frontier, FrameHandle frame, int first, int end,
+        std::span<const std::byte> source);
     /** @brief Authenticate the current live write before touching its exact physical window. */
     Frame &requireWriter(FrameHandle frame, std::uint64_t version);
-    /** @brief Pin a producer-validated completed layer for one synchronous operation. */
-    StagedLayer borrowStagedLayer(FrameHandle frame, std::uint64_t version,
-        FrameLayer layer, std::size_t bytes);
+    /** @brief Pin a producer-validated completed section for one synchronous operation. */
+    StagedSection borrowStagedSection(FrameHandle frame, std::uint64_t version, FrameSection section, int tokens);
     ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
     std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);
-    std::optional<COWPlan> prepareCOW(const Grant &grant, const SharedPage &source, std::size_t fresh_bytes);
+    std::optional<COWPlan> prepareCOW(const Grant &grant, const SharedPage &source, int fresh_tokens);
     void unshare(FrameHandle handle) noexcept;
     std::shared_ptr<PhysicalMemoryAuthority> authority_; ///< Exact issuer, never an independent capacity observation.
     const std::uint64_t pool_identity_; ///< Non-reused process incarnation, issued at setup only.
-    PhysicalPagePoolGeometry geometry_;
+    const PhysicalPagePoolGeometry geometry_;
+    const std::size_t frame_bytes_;
+    const std::vector<std::size_t> section_offsets_; ///< Of each section's first byte in a frame.
     AlignedVector<std::byte> backing_;
     AlignedVector<Frame> frames_;
     AlignedVector<Request> requests_;

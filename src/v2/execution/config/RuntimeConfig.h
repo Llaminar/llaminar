@@ -517,7 +517,8 @@ namespace llaminar2
      *
      * Both come from existing settings, never a separate serving default: the
      * page is the prefix-cache block (`--prefix-cache-block-size`), so one
-     * block of the prefix index is one page, and the chunk is the largest
+     * block of the prefix index is one page; a model that stores one row for
+     * several tokens rounds it up to whole rows. The chunk is the largest
      * prefill bucket (`--prefill-max-bucket-size`). A full chunk is a whole
      * number of pages; a partial prefix hit, final prompt tail or short
      * request executes only its live tokens.

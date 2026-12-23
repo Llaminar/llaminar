@@ -12,7 +12,9 @@
  * history holds the M - 1 pairs (h_i, t_{i+1}) of model convention
  * `MTPShiftedCacheOrigin::SuccessorPairsOnly`, and the hidden row h_{M-1}
  * waits as the seat's single pending row, because its successor token is
- * not decided yet. Every main forward on the seat restores the invariant:
+ * not decided yet. With `VisibleZeroHiddenTokenZero` a zero row waits before
+ * the first token, so the history also holds the pair (0, t_0) and has M rows.
+ * Every main forward on the seat restores the invariant:
  *  - a prompt chunk or plain decode row appends the pairs its tokens
  *    complete (forwardServingRows);
  *  - a proposal appends the pair (h_{M-1}, fed token) and reads the first
@@ -80,6 +82,12 @@ namespace llaminar2
         return std::max(0, mtp_max_verifier_rows_ - 1);
     }
 
+    int DeviceGraphOrchestrator::servingShiftedPosition(const PooledKVBlockForward &seat) const
+    {
+        // A pair sits at the position of its token. Row i has token i + 1, or token i after a zero start.
+        return seat.position() + mtpShiftedPrefixOffset(graph_builder_->config().mtpShiftedCacheOrigin());
+    }
+
     std::size_t DeviceGraphOrchestrator::servingShiftedRowGroup() const
     {
         // One predictor transaction is bounded by its retained condition rows
@@ -127,9 +135,7 @@ namespace llaminar2
             return fail("the runner has no pooled MTP route or an owner is missing");
         const auto &config = graph_builder_->config();
         const auto &geometry = state->geometry();
-        if (config.mtpShiftedCacheOrigin() != MTPShiftedCacheOrigin::SuccessorPairsOnly)
-            return fail("only successor-pair shifted histories are served on the pool");
-        if (geometry.residual_width != config.residualWidth() || geometry.verifier_rows != mtp_max_verifier_rows_ ||
+        if (geometry.origin != config.mtpShiftedCacheOrigin() || geometry.residual_width != config.residualWidth() || geometry.verifier_rows != mtp_max_verifier_rows_ ||
             geometry.seats > state_.batch_size || seats->slots() > geometry.seats || maxServingDraftDepth() <= 0)
             return fail("the MTP state bank differs from the admitted verifier geometry");
         if (!ensureMTPTerminalHiddenBuffer(mtp_max_verifier_rows_))
@@ -155,9 +161,7 @@ namespace llaminar2
         state_.mtp_terminal_hidden_publication.invalidate();
         std::copy(hidden.begin(), hidden.end(), state_.prefix_terminal_hidden->mutable_data());
         state_.mtp_terminal_hidden_publication.publishServingRows();
-        // Pair i of the shifted history sits at RoPE position i + 1: the
-        // position of its successor token.
-        const int position = seat->position() + 1;
+        const int position = servingShiftedPosition(*seat);
         ScopedPooledShiftedBinding binding(pooled_shifted_binding_, seat);
         return executeMTPDepth0Batched(tokens.data(), static_cast<int>(rows), state_.prefix_terminal_hidden.get(),
             position, kv_only ? "pooled_serving_shifted_rows" : "pooled_serving_draft", kv_only,
@@ -235,7 +239,7 @@ namespace llaminar2
             for (int index = 1; index < depth && more; ++index)
             {
                 const int32_t token = drafts.back();
-                if (!executeMTPDepth0Batched(&token, 1, found->second.get(), shifted->position() + 1,
+                if (!executeMTPDepth0Batched(&token, 1, found->second.get(), servingShiftedPosition(*shifted),
                         "pooled_serving_draft_chain", false, BufferId::MTP_HIDDEN, false) ||
                     !draft_from_logits(index))
                     return false;
@@ -322,7 +326,7 @@ namespace llaminar2
         // rejected rows were never published.
         seat->commit(accepted_rows);
         serving_verifier_slot_ = -1;
-        if (serving_recurrent_bank_)
+        if (servingSeatState())
         {
             const MTPSpecStepPlan plan{.request_index = 0, .request_id = slot, .draft_count = serving_verifier_rows_,
                 .target_rows = serving_verifier_rows_ + 1, .accepted_count = accepted_rows};

@@ -24,14 +24,21 @@ namespace llaminar2
         }
     } // namespace
 
-    std::vector<int> PooledCheckpointPolicy::boundaries(int prompt, int restored) const
+    std::vector<int> PooledCheckpointPolicy::boundaries(int prompt, int restored,
+        std::span<const std::pair<int, int>> whole) const
     {
         if (page_tokens <= 0 || prompt <= 0 || restored < 0 || restored > prompt)
             throw std::invalid_argument("Recurrent checkpoints require a valid prompt, restored boundary and page");
         std::vector<int> result;
-        const int tail = (prompt - 1) / page_tokens * page_tokens;
+        const auto divided = [&](std::int64_t end) -> const std::pair<int, int> * {
+            for (const auto &range : whole)
+                if (range.first < end && end < range.second) return &range;
+            return nullptr;
+        };
+        int tail = (prompt - 1) / page_tokens * page_tokens;
+        while (const auto *range = divided(tail - mtp)) tail = (range->first + mtp) / page_tokens * page_tokens;
         for (auto frontier = firstFrontier(page_tokens); frontier < tail; frontier *= 2)
-            if (frontier - mtp > restored) result.push_back(static_cast<int>(frontier) - mtp);
+            if (frontier - mtp > restored && !divided(frontier - mtp)) result.push_back(static_cast<int>(frontier) - mtp);
         if (tail - mtp > restored) result.push_back(tail - mtp);
         if (prompt_end && prompt > restored) result.push_back(prompt);
         return result;
@@ -55,7 +62,7 @@ namespace llaminar2
         return count;
     }
 
-    PooledRecurrentCheckpointBank::PooledRecurrentCheckpointBank(CPUServingRecurrentStateBank &seats,
+    PooledRecurrentCheckpointBank::PooledRecurrentCheckpointBank(IServingSeatState &seats,
         std::size_t images, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority)
         : seats_(seats), capacity_(images), floats_(seats.seatFloats())
     {

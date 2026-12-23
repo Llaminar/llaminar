@@ -49,6 +49,7 @@
 #include "qwen4exp/Qwen4ExpWeights.h"
 #include "deepseek4/DeepSeekV4Weights.h"
 #include "nemochonk/NemoChonkWeights.h"
+#include "../execution/serving/ModelServingState.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -147,6 +148,12 @@ namespace llaminar2
 
         /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
         std::shared_ptr<const NemoChonkConfig> nemochonk;
+        /// Serving requests keep their attention state in pages and seats; the arena has no bank for it.
+        bool paged_serving_state = false;
+        /** @return What a serving request keeps, for models that do not keep K and V in a selectable codec. */
+        std::optional<ModelServingState> servingState() const;
+        /** @return What a serving request keeps beside K and V, for models with sparse attention. */
+        std::optional<SparseServingState> sparseServingState() const;
 
         /// Frozen family-level ordinary prefill arithmetic contract of the
         /// DeepSeek-V4 terminal head-mix projection ("hc_head_mixes"). The

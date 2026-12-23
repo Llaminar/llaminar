@@ -31,6 +31,7 @@
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "kernels/kvcache/KVStorageLayout.h"
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -82,7 +83,7 @@ struct Pool
     {
         constexpr std::size_t available = 8u << 20;
         const PhysicalMemoryResource resource{0, cpu, available, available};
-        const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
+        const auto plan = test::planServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
             kSeats, kContext, kLayers, kKVHeads, kDimension, format);
         if (!plan) throw std::runtime_error("packed plan refused");
         PhysicalMemoryPlanBuilder admitted;
@@ -110,7 +111,7 @@ void stage(PooledKVBlockForward &seat, int rows)
                 keys[static_cast<std::size_t>(row) * kWidth + i] = projection(first + row, layer, i, false);
                 values[static_cast<std::size_t>(row) * kWidth + i] = projection(first + row, layer, i, true);
             }
-        const PhysicalPagePool::FrameLayer slice{static_cast<std::size_t>(layer)};
+        const PhysicalPagePool::FrameSection slice{static_cast<std::size_t>(layer)};
         seat.writeLayer(slice, keys, values, nullptr, rotationsOf(seat.format()));
         ASSERT_TRUE(seat.consumeLayer(slice, [](const CPUNativePagedKVView &) { return true; }));
     }
@@ -133,7 +134,7 @@ std::vector<std::byte> publishedBytes(const PooledKVBlockForward &seat)
     for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
         for (int layer = 0; layer < kLayers; ++layer)
         {
-            const auto storage = snapshot.pageAt(page)->storage(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)});
+            const auto storage = snapshot.pageAt(page)->storage(PhysicalPagePool::FrameSection{static_cast<std::size_t>(layer)});
             bytes.insert(bytes.end(), storage.begin(), storage.end());
         }
     return bytes;
@@ -312,24 +313,23 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     limits.idle_prefixes = 9;
     limits.disk_cap_bytes = 64u << 20;
     limits.disk_dir = "/tmp/llaminar-role-pair";
-    const auto roles = planPackedCPUServingRoleKV(PhysicalMemoryBOMBuilder(resource).build(), limits,
-        {kPage, kChunk}, kSeats, kContext, /*layers=*/6, /*shifted_layers=*/1, kKVHeads, kDimension,
-        KVStorageFormat::FP32);
-    ASSERT_TRUE(roles.has_value());
+    const auto roles = planPackedCPUServing(PhysicalMemoryBOMBuilder(resource).build(), limits, {kPage, kChunk}, kSeats,
+        kContext, ServingPageContent::attention(/*layers=*/6, /*shifted_layers=*/1, kKVHeads, kDimension, KVStorageFormat::FP32));
+    ASSERT_TRUE(roles.has_value() && roles->shifted.has_value());
     EXPECT_EQ(roles->main.table_geometry.role, PagedKVPageRole::Main);
-    EXPECT_EQ(roles->shifted.table_geometry.role, PagedKVPageRole::Shifted);
-    EXPECT_LE(roles->main.total_bytes + roles->shifted.total_bytes, limits.pool_cap_bytes);
-    EXPECT_GE(roles->shifted.pool_geometry.frames,
+    EXPECT_EQ(roles->shifted->table_geometry.role, PagedKVPageRole::Shifted);
+    EXPECT_LE(roles->main.total_bytes + roles->shifted->total_bytes, limits.pool_cap_bytes);
+    EXPECT_GE(roles->shifted->pool_geometry.frames,
         roles->main.pool_geometry.frames + pooledShiftedSpareFrames(kSeats + roles->main.idle_prefixes));
-    EXPECT_EQ(roles->shifted.idle_prefixes, roles->main.idle_prefixes) << "a prompt is kept in both or in neither";
-    EXPECT_TRUE(roles->main.disk && !roles->shifted.disk) << "one store holds both halves of a page";
-    EXPECT_EQ(roles->main.pool_geometry.layers, 6u);
-    EXPECT_EQ(roles->shifted.pool_geometry.layers, 1u);
+    EXPECT_EQ(roles->shifted->idle_prefixes, roles->main.idle_prefixes) << "a prompt is kept in both or in neither";
+    EXPECT_TRUE(roles->main.disk && !roles->shifted->disk) << "one store holds both halves of a page";
+    EXPECT_EQ(roles->main.pool_geometry.page.sections.size(), 6u);
+    EXPECT_EQ(roles->shifted->pool_geometry.page.sections.size(), 1u);
     // Most of the budget is main history: six layers against one.
-    EXPECT_GT(roles->main.total_bytes, 4 * roles->shifted.total_bytes);
+    EXPECT_GT(roles->main.total_bytes, 4 * roles->shifted->total_bytes);
 
     PhysicalMemoryPlanBuilder admitted;
-    admitted.add(resource, PhysicalMemoryOwner::KVCache, roles->main.total_bytes + roles->shifted.total_bytes);
+    admitted.add(resource, PhysicalMemoryOwner::KVCache, roles->main.total_bytes + roles->shifted->total_bytes);
     auto authority = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(admitted.build()), 0);
     const auto claimed = [&] {
@@ -339,9 +339,9 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     auto main = PagedKVInstance::create(authority, roles->main, cpu);
     ASSERT_TRUE(main.has_value());
     EXPECT_EQ(claimed() - none, roles->main.total_bytes);
-    auto shifted = PagedKVInstance::create(authority, roles->shifted, cpu);
+    auto shifted = PagedKVInstance::create(authority, *roles->shifted, cpu);
     ASSERT_TRUE(shifted.has_value());
-    EXPECT_EQ(claimed() - none, roles->main.total_bytes + roles->shifted.total_bytes);
+    EXPECT_EQ(claimed() - none, roles->main.total_bytes + roles->shifted->total_bytes);
 
     auto &m = main->forwardSeat(0);
     auto &s = shifted->forwardSeat(0);
@@ -351,8 +351,8 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     s.open(1);
     ASSERT_TRUE(s.prepare(3));
     std::vector<float> keys(3 * kWidth, 0.25f), values(keys.size(), -0.5f);
-    s.writeLayer(PhysicalPagePool::FrameLayer{0}, keys, values);
-    ASSERT_TRUE(s.consumeLayer(PhysicalPagePool::FrameLayer{0}, [](const CPUNativePagedKVView &) { return true; }));
+    s.writeLayer(PhysicalPagePool::FrameSection{0}, keys, values);
+    ASSERT_TRUE(s.consumeLayer(PhysicalPagePool::FrameSection{0}, [](const CPUNativePagedKVView &) { return true; }));
     s.commit();
     EXPECT_FALSE(m.attachPrefix(s, 3)) << "a shifted page never attaches as main history";
     auto resident = s.retainResidentPrefix(3);

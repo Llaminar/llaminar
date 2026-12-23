@@ -22,6 +22,7 @@
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <bit>
@@ -187,7 +188,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     Participant fx;
     constexpr std::size_t available = 4u << 20;
     const PhysicalMemoryResource resource{0, fx.cpu, available, available};
-    const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), tiers, {kPage, kChunk},
+    const auto plan = test::planServingKV(PhysicalMemoryBOMBuilder(resource).build(), tiers, {kPage, kChunk},
         seats, kContext, 1, kKVHeads, kDimension, KVStorageFormat::Q16_1);
     require(plan.has_value(), "Recorded packed plan refused");
     PhysicalMemoryPlanBuilder admitted;
@@ -199,7 +200,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     std::unique_ptr<PooledPrefixStore> disk;
     if (plan->disk)
         disk = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{.directory = plan->disk->directory,
-            .quota = plan->disk->quota_bytes, .page_bytes = instance->pool().geometry().frame_bytes, .producer = 1, .wakeup = {}});
+            .quota = plan->disk->quota_bytes, .page_bytes = instance->pool().geometry().page.bytes(), .producer = 1, .wakeup = {}});
     const auto *basis = rotated ? &fx.rotation : nullptr;
     std::vector<std::vector<float>> outputs(seats);
     const auto step = [&](int first, int count, int rows, bool prefill) {
@@ -319,10 +320,10 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
         std::vector<std::byte> retained, direct;
         for (const auto part : backing->pageBytes(page, rowsIn(*backing, page))) retained.insert(retained.end(), part.begin(), part.end());
         const auto &live = *source.publication().snapshot.pageAt(page);
-        for (std::size_t layer = 0; layer < instance->pool().geometry().layers; ++layer)
+        for (std::size_t layer = 0; layer < instance->pool().geometry().page.sections.size(); ++layer)
         {
-            const auto all = live.storage(PhysicalPagePool::FrameLayer{layer});
-            const auto part = all.first(retained.size() / instance->pool().geometry().layers);
+            const auto all = live.storage(PhysicalPagePool::FrameSection{layer});
+            const auto part = all.first(retained.size() / instance->pool().geometry().page.sections.size());
             direct.insert(direct.end(), part.begin(), part.end());
         }
         require(retained == direct, "Q16 backing differs from committed native bytes");

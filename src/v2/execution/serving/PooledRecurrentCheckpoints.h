@@ -23,7 +23,7 @@
 #pragma once
 
 #include "execution/prefix_cache/PooledPrefixStore.h"
-#include "execution/serving/CPUServingRecurrentStateBank.h"
+#include "execution/serving/ServingSeatState.h"
 #include "tensors/AlignedVector.h"
 
 #include <cstddef>
@@ -53,8 +53,11 @@ namespace llaminar2
         bool prompt_end = false;      ///< Terminal logits are retained, so the exact end is reusable.
         bool mtp = false;             ///< The prompt has a shifted history.
 
-        /** @return Strictly increasing boundaries after @p restored, at most @p prompt. */
-        std::vector<int> boundaries(int prompt, int restored) const;
+        /**
+         * @return Strictly increasing boundaries after @p restored, at most @p prompt.
+         * @param whole Sorted, disjoint prompt ranges. No boundary lies inside one.
+         */
+        std::vector<int> boundaries(int prompt, int restored, std::span<const std::pair<int, int>> whole = {}) const;
         /** @return Whether @p tokens is the boundary of a sparse frontier, stable across growing prompts. */
         bool sparseFrontier(int tokens) const noexcept;
         /** @return Images one record can hold: sparse, inherited, tail and prompt end. */
@@ -80,7 +83,7 @@ namespace llaminar2
          * @param device CPU allocator that admitted the slab.
          * @param authority Rank-local physical memory authority.
          */
-        PooledRecurrentCheckpointBank(CPUServingRecurrentStateBank &seats, std::size_t images,
+        PooledRecurrentCheckpointBank(IServingSeatState &seats, std::size_t images,
                                       DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
         PooledRecurrentCheckpointBank(const PooledRecurrentCheckpointBank &) = delete;
         PooledRecurrentCheckpointBank &operator=(const PooledRecurrentCheckpointBank &) = delete;
@@ -98,12 +101,12 @@ namespace llaminar2
         /** @return Bytes of every image. */
         std::size_t imageBytes() const noexcept { return floats_ * sizeof(float); }
 
-        CPUServingRecurrentStateBank &seats() const noexcept { return seats_; }
+        IServingSeatState &seats() const noexcept { return seats_; }
         std::size_t capacity() const noexcept { return capacity_; }
         std::size_t available() const noexcept { return free_.size(); }
 
     private:
-        CPUServingRecurrentStateBank &seats_;
+        IServingSeatState &seats_;
         const std::size_t capacity_;
         const std::size_t floats_; ///< Complete seat extent.
         AlignedVector<float> slab_;

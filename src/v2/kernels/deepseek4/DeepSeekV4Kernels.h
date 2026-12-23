@@ -49,6 +49,10 @@
 #define DSV4_HD inline
 #endif
 
+namespace llaminar2
+{
+class CPUPagedRows;
+}
 namespace llaminar2::deepseek4
 {
 /** @brief Admitted row bound and optional execution-owner live row count. */
@@ -225,6 +229,7 @@ struct CompressorPoolArgs
     float eps = 1e-6f;                       ///< RMS epsilon.
     RopePolicy rope;                         ///< Rotation at block position b * ratio.
     std::uint8_t *pool = nullptr;            ///< [poolRows, entryBytes] packed completed entries.
+    const CPUPagedRows *pages = nullptr;     ///< CPU serving: the entries of one request in its pages, instead of pool.
 };
 
 /**
@@ -270,6 +275,7 @@ struct IndexerTopKArgs
     float *scores = nullptr;                 ///< [scoreRows, poolRows] GPU scratch; on CPU an optional
                                              ///< publication (requires scoreRows >= live rows).
     std::int32_t *selected = nullptr;        ///< [rows, topK] selected block ids or -1.
+    const CPUPagedRows *pages = nullptr;     ///< CPU serving: the keys of one request in its pages, instead of pool.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -440,6 +446,7 @@ struct SparseAttentionArgs
      */
     const std::int32_t *tokens = nullptr;
     ImageSentinelIds imageIds;
+    const CPUPagedRows *pages = nullptr;     ///< CPU serving: the compressed kv of one request in its pages, instead of pool.
 };
 
 /**

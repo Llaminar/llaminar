@@ -43,7 +43,7 @@ Llaminar is focused on and certified for the following flagship GGUF model famil
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
 * **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
-* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, concurrent requests on one CPU participant and a single request elsewhere, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
 Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 
@@ -451,12 +451,14 @@ continuous batching even at `--parallel 1`. Every other runner, including GPU
 and multi-rank configurations, runs its requests one after another and rejects
 larger values. `/stats` names the mode of the server.
 
-On a single CPU participant running a dense, hybrid (Qwen3.5) or Qwen3.5 MoE
-model, the server keeps the KV cache of all requests in one shared paged pool
-instead of a separate cache per request. This choice follows from the topology
-and model alone. With MTP the pool also holds the predictor's history of every
-request; both are cached, shared and moved together. The prefix-cache flags
-size that pool:
+On a single CPU participant the server keeps the KV cache of all requests in one
+shared paged pool instead of a separate cache per request. This choice follows
+from the topology and model alone, and holds for every supported model family,
+with MTP and with image prompts. A cached prefix with an image is reused only for
+the same image, and an image must fit in one prompt chunk
+(`--prefill-max-bucket-size`). With MTP the pool also holds the predictor's
+history of every request; both are cached, shared and moved together. The
+prefix-cache flags size that pool:
 
 | Flag | Meaning |
 |---|---|
@@ -480,9 +482,14 @@ the cache off, and `disk` is refused. To disable prefix caching, use
 the encoding of `--kv-cache-precision` in RAM and on disk; nothing is converted
 when a prefix moves. Choose `ram` to keep all retained prefixes in memory.
 
-A hybrid model also has recurrent state, which cannot be rewound. Its prefixes
-are therefore reusable only where that state was saved: at the last full page
-before the prompt end, at the prompt end (with terminal state on), and at
+A page covers `--prefix-cache-block-size` tokens. DeepSeek-V4 stores one row for up
+to 128 tokens, so its pages cover the next multiple of 128. DeepSeek-V4 and
+NemoChonk fix the format of their attention state themselves; `--kv-cache-precision`
+does not change it.
+
+Hybrid models, NemoChonk, DeepSeek-V4 and `qwen4exp` also have state that cannot be
+rewound. Their prefixes are therefore reusable only where that state was saved: at
+the last full page before the prompt end, at the prompt end (with terminal state on), and at
 4096, 8192, 16384… tokens. When memory for these checkpoints runs out, fewer
 prefixes are reusable; requests still run and give the same output.
 

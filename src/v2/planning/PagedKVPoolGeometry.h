@@ -24,27 +24,15 @@ namespace llaminar2
 struct PagedKVPoolBudget
 {
     std::size_t remaining_budget_bytes = 0; ///< PMA-reported bytes after the complete non-pool BOM.
-    std::size_t frame_bytes = 0;            ///< Exact byte cost of the whole block frame.
+    PageFrameLayout page;                   ///< What every frame holds; its size is the cost of a frame.
     std::size_t request_records = 0;        ///< Concurrent record slots (owner policy, not inferred).
     std::size_t max_pages_per_request = 0;  ///< Admitted per-request bound.
     bool capped = false;                    ///< False: `auto` maximizes; true: cap is authoritative.
     std::size_t cap_bytes = 0;              ///< Explicit cap; ignored when capped == false.
-    std::size_t layers = 1;                ///< Equal native layer slices in one frame.
 };
 
-/**
- * @brief Price an attention frame from the canonical per-layer native layout.
- * @param remaining_bytes Exact available BOM envelope from the caller.
- * @param layout Participant-local native K/V storage geometry.
- * @param page_tokens Tokens in one logical block.
- * @param layers Layers packed into each frame (one for a layer-local frame).
- * @param request_records Concurrent request commitments.
- * @param max_pages_per_request Approved whole-block completion bound.
- * @return One budget whose payload pricing and emitted layer stride agree.
- */
-PagedKVPoolBudget pricePagedKVAttentionFrames(std::size_t remaining_bytes,
-    const KVNativeStorageLayout &layout, int page_tokens, std::size_t layers,
-    std::size_t request_records, std::size_t max_pages_per_request);
+/** @return A page with K and V of @p layers attention layers and nothing else. */
+PageFrameLayout attentionPage(const KVNativeStorageLayout &layout, int page_tokens, std::size_t layers);
 
 /** @brief Resolved candidate geometry plus exact admitted byte cost. */
 struct PagedKVPoolResolution
@@ -58,8 +46,8 @@ struct PagedKVPoolResolution
  * @param budget Exact supplied budget and geometry constraints.
  * @return Geometry whose frame count is the largest whole-frame count inside
  * the effective limit, or empty when the budget cannot hold one frame.
- * @throws std::invalid_argument For zero frame cost, zero records, a zero
- * per-request bound, or arithmetic overflow in the cost calculation.
+ * @throws std::invalid_argument For an invalid page layout, zero records or a zero
+ * per-request bound.
  * @note The returned geometry must then be admitted by PMA (which remains the
  * sole physical authority); this function performs no accounting.
  */

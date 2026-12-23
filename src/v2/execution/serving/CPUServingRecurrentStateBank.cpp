@@ -147,19 +147,13 @@ namespace llaminar2
         return true;
     }
 
-    std::vector<int> CPUServingRecurrentStateBank::recurrentLayerIds() const
+    std::vector<std::uint64_t> CPUServingRecurrentStateBank::layoutIdentity() const
     {
-        std::vector<int> ids;
-        for (int local = 0; local < layer_map_.totalLayers(); ++local)
-            if (layer_map_.toGDNIndex(local) >= 0) ids.push_back(first_layer_ + local);
-        return ids;
-    }
-
-    std::vector<int> CPUServingRecurrentStateBank::attentionLayerIds() const
-    {
-        std::vector<int> ids;
-        for (int local = 0; local < layer_map_.totalLayers(); ++local)
-            if (layer_map_.toGDNIndex(local) < 0) ids.push_back(first_layer_ + local);
+        std::vector<std::uint64_t> ids;
+        for (const bool recurrent : {false, true})
+            for (int local = 0; local < layer_map_.totalLayers(); ++local)
+                if ((layer_map_.toGDNIndex(local) >= 0) == recurrent)
+                    ids.push_back(static_cast<std::uint64_t>(first_layer_ + local));
         return ids;
     }
 

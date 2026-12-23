@@ -10,7 +10,7 @@ updates it in the same change.
 
 Nothing here is a qualification. A case is done when it meets design §15.
 Unless a line says otherwise, a result comes from one host: a Linux arm64
-container on a Mac, with four CPUs and no GPU.
+container on a Mac, with ten CPUs, four threads per process and no GPU.
 
 ## 1. Where the PR stands
 
@@ -22,8 +22,7 @@ both through one interface (`IServingSession`).
 
 | # | Case | Path today |
 |---|---|---|
-| 1 | `serve` on one CPU participant: Qwen2, Qwen2.5, Qwen3, and Qwen3.5 or Qwen3.6 with or without routed experts. Every KV codec, MTP on or off, prefix cache on or off | **New** |
-| 2 | `serve` on one CPU participant: Qwen4exp, DeepSeek-V4, NemoChonk | Old |
+| 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
 | 3 | `serve` on CUDA or ROCm | Old |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
 | 5 | `serve` with more than one MPI rank | Old |
@@ -91,15 +90,15 @@ Rules for every step:
 | 1 | The decided flag surface on case 1 | Done, except two defaults: `--prefix-cache-storage device` waits for step 8, the VRAM budget for step 5 |
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
-| 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Hybrid, MTP and MoE done. Qwen4exp, DeepSeek-V4 and NemoChonk open |
+| 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | Not started |
 | 6 | More than one participant, rank and host | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Open |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
-Order: 4 is next. Steps 5 and 6 need the hardware named there. Steps 7 and 8
-follow them.
+Order: steps 5 and 6 need the hardware named there. Step 7 is independent of
+them; step 8 follows all.
 
 ### Step 3: every CPU codec on the pool
 
@@ -117,17 +116,18 @@ and throughput evidence on both CPU architectures.
 
 ### Step 4: models that own their attention state
 
-Design §6.6 has the rules. None of these three may size a bank as requests ×
-full context.
+Design §6.6 has the rules. Done: Qwen4exp, DeepSeek-V4 and NemoChonk (with its
+MTP) serve from the pool, also with image prompts and with the MTP of Qwen4exp,
+with prefix reuse, the disk tier and suspension.
 
-- **Qwen4exp** keeps indexer keys and separately committed partial raw keys
-  beside K and V (`QwenSparseAttention.h`). They become page classes of their
-  own.
-- **DeepSeek-V4** runs one request per graph, without prefix archive and MTP.
-  Its compressed pools grow with the context and become page classes; the raw
-  window and the compressor state are snapshots.
-- **NemoChonk** keeps per-token banks and recurrent state in arena tensors
-  (`NemoChonkAuxiliaryState.h`).
+The published files of these models do not fit the test host. Their tests build
+small models with the real graph, layout and kernels. For Qwen4exp the widths
+are the published ones, with 8 layers and 16 experts; a separate test program
+accepts them. Real models, KLD panels and throughput are open for all three.
+
+NemoChonk runs on CPU with floating point weights only:
+its CPU kernels have no path to prepared quantized weights, with or without the
+pool.
 
 ### Step 5: the pool on CUDA and ROCm
 
@@ -203,7 +203,7 @@ Old system:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| `SingleRequestSession` | Cases 2–5 | 8 |
+| `SingleRequestSession` | Cases 3–5, and case 6 on their runners | 8 |
 | `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `ChatCompletionHandler` on the old path, `CompletionMode`, `SingleShotChatMode`, `InferenceRunnerAdapter` | 7, 8 |
 | `prefillBatch`, `decodeStepBatch`, and the flags that size them, `--batch-size` and `--mtp-max-request-batch` | `InferenceRunnerAdapter` (`benchmark`), planners, MTP request-batch scheduler | 7 |
 | Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 4 for CPU serving, 5 for GPU, 8 for the rest |

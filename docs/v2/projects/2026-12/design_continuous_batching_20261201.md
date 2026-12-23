@@ -312,9 +312,9 @@ list per role, not one per layer.
 - "The layers one participant owns" is all attention layers on a single
   participant, the participant's shard of each layer under tensor parallelism,
   and the stage's layer interval under pipeline parallelism.
-- Roles are separate page classes: the main history, the shifted history of
-  the MTP predictor, and any history a model defines for itself (for Qwen4exp:
-  the indexer keys and compressed history of its sparse attention).
+- Roles are separate page classes: the main history and the shifted history of
+  the MTP predictor. State that a model defines for itself and that grows with
+  the context is a further section of the same page (§6.6).
 - State that does not grow with the context is not paged. Recurrent state and
   other fixed-size model state are snapshots owned by the request. A
   participant with only recurrent layers has no pages.
@@ -459,9 +459,8 @@ every backend and model family that supports it on develop:
 rules as develop's KV estimator; the table is a summary. The pool admits
 exactly what `KVStorageLayout` admits, no less.
 
-A format a model defines for its own state (Qwen4exp's FP16 sparse-attention
-program) is fixed by the model and carried unchanged in its own page class.
-§6.6 gives the rules for such models, including one that is on its way.
+A format a model defines for its own state is fixed by the model and carried
+unchanged in its own page section. §6.6 gives the rules for such models.
 
 The `auto` default does not change in this PR. After all codecs are
 implemented, a production evaluation per platform may change it, and only for
@@ -535,27 +534,29 @@ Both are named in the codec's layout and priced by PMA like the pages.
 
 ### 6.6 Models that keep their own attention state
 
-Some models do not use plain K and V per token. Qwen4exp, which is in the
-tree, keeps indexer keys and a compressed history beside its K and V.
-DeepSeek-V4 is on its way (PR #71, a draft on `feat/deepseek-v4-flash-vision`)
-and keeps all of its attention state itself. The rules below hold for any such
-model; DeepSeek-V4 is the worked case, read from that branch at `875931aac`.
+Some models do not use plain K and V per token. Qwen4exp keeps index keys
+beside its K and V. DeepSeek-V4 and NemoChonk keep all of their attention state
+themselves. The rules below hold for any such model.
 
 1. **The model fixes the format.** `--kv-cache-precision` does not apply to
    it. The format is part of prefix and archive identity and moves between
    tiers unchanged (§6.1). DeepSeek-V4 is trained with its storage formats, so
    its records are exact: a 584-byte KV record (FP8 values, BF16 rotary
    channels, scale bytes) and a 68-byte MXFP4 indexer key.
-2. **State that grows with the context is paged, each kind in its own page
-   class.** A row of such a class can stand for several tokens. DeepSeek-V4
+2. **State that grows with the context is paged, each kind in its own section
+   of the page.** A row of a section can stand for several tokens. DeepSeek-V4
    has compressed pools with one row per 4 tokens and one row per 128 tokens,
-   and an indexer pool with one key per 4 tokens. A page of a class holds a
-   whole number of its rows, so its token span is a multiple of the class's
-   ratio and can differ from the page size of plain K and V.
+   and an indexer pool with one key per 4 tokens; Qwen4exp has one index row
+   per 4 tokens after the K and V of each sparse layer. All sections of a page
+   cover the same tokens, so a prefix, a suspension and a disk slot stay one
+   unit. The page size is the configured one, rounded up until a page ends with
+   a whole row in every section: 128 tokens for DeepSeek-V4.
 3. **State that does not grow is a snapshot owned by the request** (§5.1),
    like recurrent state. For DeepSeek-V4 that is the sliding window of raw KV
-   records and the carry state of each compressor. It is saved with a
-   suspended request and with every prefix checkpoint.
+   records and the carry state of each compressor; for NemoChonk the recurrent
+   state; for Qwen4exp that and the keys of an unfinished index row and the
+   n-gram histories. It stays in the seat of a suspended request and is saved
+   with every prefix checkpoint.
 4. **A prefix can end only where the snapshots of item 3 were checkpointed**
    (§7.2). A boundary that falls inside a compression block is usable only
    with the compressor carry saved there. The sliding window is overwritten as
@@ -563,18 +564,13 @@ model; DeepSeek-V4 is the worked case, read from that branch at `875931aac`.
    of the checkpoint.
 5. **Prompt content that is not tokens belongs to prefix identity.** For a
    vision model the image behind a placeholder token is part of what must be
-   equal (§7.1).
+   equal (§7.1). An image is computed in one prompt chunk, no saved boundary
+   lies inside it, and its rows are visible only to the step that computes them.
 6. **Everything is declared to PMA by the model's own layout** and priced with
    the pool. No bank is sized as requests × full context.
-7. **The model follows the merge rule (§1.2).** If it reaches develop before
-   this PR merges, it is a develop case and runs on the new system at the
-   merge. If it lands afterwards, it lands on the new system directly. Either
-   way it gets no private full-context partition per request.
-
-At `875931aac` DeepSeek-V4 runs one request per graph on CPU and CUDA, with
-its state in banks sized for the full context, no prefix-cache archive and MTP
-refused. Its banks already separate what grows (the pools) from what does not
-(window and compressor state), which is the split items 2 and 3 need.
+7. **The model declares this state once** (`ModelServingState`,
+   `SparseServingState`). Memory planning, pages and graph read the same
+   declaration. No request gets a private partition for the full context.
 
 ## 7. Prefix reuse and retention
 

@@ -8,6 +8,7 @@
  */
 #include "planning/PhysicalPagePool.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
+#include "../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <cstring>
 #include <limits>
@@ -24,7 +25,7 @@ struct ShareFixture
         std::size_t max_pages = 2)
     {
         const auto device = DeviceId::cpu();
-        const PhysicalPagePoolGeometry geometry{frames, frame_bytes, 3, max_pages};
+        const auto geometry = test::testPool(frames, test::bytePage(frame_bytes), 3, max_pages);
         const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
         PhysicalMemoryPlanBuilder plan;
         plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -36,10 +37,10 @@ struct ShareFixture
 };
 
 /** @brief Write exactly one complete private page and return its publication. */
-PhysicalPagePool::CommittedPage writePage(PhysicalPagePool::Grant &grant, std::span<const std::byte> bytes)
+PhysicalPagePool::CommittedPage writePage(PhysicalPagePool::Grant &grant, std::span<const std::byte> bytes, int tokens = 0)
 {
     auto frame = grant.assignFrame();
-    auto plan = grant.prepareFreshWrite(frame, bytes.size());
+    auto plan = grant.prepareFreshWrite(frame, tokens ? tokens : static_cast<int>(bytes.size()));
     EXPECT_TRUE(plan);
     plan->copyFrom(bytes);
     return plan->commit();
@@ -131,15 +132,15 @@ TEST(PhysicalPagePoolSharing, PartialTailCopyOnWritePreservesSourceAndExactBytes
 /** @test A shared prefix enters an operation snapshot and peers stay byte-identical after COW divergence. */
 TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainImmutable)
 {
-    // One 8-token shared prefix (dimension=1 -> 8 bytes per interleaved row),
-    // borrowed by two request tables; one writer diverges via COW.
+    // One shared token, K and V of one FP32 coordinate each, borrowed by two
+    // request tables; one writer diverges via COW.
     // Pool + two tables share one PMA authority so attachment authentication holds.
     std::byte prefix[8];
     for (std::size_t i = 0; i < 8; ++i) prefix[i] = static_cast<std::byte>(0x20 + i);
     std::byte fresh[8];
     for (std::size_t i = 0; i < 8; ++i) fresh[i] = static_cast<std::byte>(0x50 + i);
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{3, 128, 3, 2};
+    const auto pool_geometry = test::testPool(3, test::kvPage(16, 1, 1), 3, 2);
     const CPUFP32PagedKVTableGeometry table_geometry{2, 8, 2, 8, 3};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         2 * CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -153,7 +154,7 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
     auto table_b = CPUFP32PagedKVTable::create(authority, device, table_geometry);
 
     auto exporter = *pool->tryAdmit(1);
-    auto shared = writePage(exporter, prefix).share();
+    auto shared = writePage(exporter, prefix, 1).share();
 
     {
         auto update_a = table_a->tryBeginUpdate();
@@ -177,7 +178,7 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
 
     // B diverges through COW; A and the exporter still see the original bytes.
     auto writer_b = *pool->tryAdmit(1);
-    auto cow = writer_b.prepareCOW(shared, 8);
+    auto cow = writer_b.prepareCOW(shared, 1);
     ASSERT_TRUE(cow);
     cow->copySource();
     cow->copyNext(fresh);
@@ -200,7 +201,7 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
 TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{2, 3 * 16, 2, 1, 3};
+    const auto geometry = test::testPool(2, test::bytePage(3 * 16, 3), 2, 1);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder memory;
     memory.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -211,7 +212,7 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
         PhysicalMemoryMaterializationKind::NewAllocation), bytes);
 
-    using Layer = PhysicalPagePool::FrameLayer;
+    using Section = PhysicalPagePool::FrameSection;
     const std::byte first[3][3]{{std::byte{11}}, {std::byte{22}}, {std::byte{33}}};
     const std::byte fresh[2]{std::byte{12}, std::byte{13}};
     auto grant = pool->tryAdmit(1);
@@ -222,50 +223,50 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     auto write = grant->prepareFreshWrite(frame, sizeof first[0]);
     ASSERT_TRUE(write);
     EXPECT_THROW(write->copyNext(first[0]), std::logic_error);
-    EXPECT_THROW(write->copyLayerNext(Layer{1}, first[1]), std::logic_error);
-    write->copyLayerNext(Layer{0}, std::span(first[0]).first(1));
-    EXPECT_THROW(write->stagedLayer(Layer{0}), std::logic_error);
-    write->copyLayerNext(Layer{0}, std::span(first[0]).subspan(1));
-    ASSERT_EQ(write->stagedLayer(Layer{0}).bytes().size(), sizeof first[0]);
+    EXPECT_THROW(write->copyNext(Section{1}, first[1]), std::logic_error);
+    write->copyNext(Section{0}, std::span(first[0]).first(1));
+    EXPECT_THROW(write->stagedSection(Section{0}), std::logic_error);
+    write->copyNext(Section{0}, std::span(first[0]).subspan(1));
+    ASSERT_EQ(write->stagedSection(Section{0}).bytes().size(), sizeof first[0]);
     EXPECT_THROW(write->commit(), std::logic_error);
-    EXPECT_THROW(write->copyLayerNext(Layer{0}, first[0]), std::logic_error);
-    write->copyLayerNext(Layer{1}, first[1]);
-    write->copyLayerNext(Layer{2}, first[2]);
+    EXPECT_THROW(write->copyNext(Section{0}, first[0]), std::logic_error);
+    write->copyNext(Section{1}, first[1]);
+    write->copyNext(Section{2}, first[2]);
     auto old = write->commit();
     EXPECT_EQ(old.frameIdentity(), frame);
     EXPECT_THROW(old.read(), std::logic_error);
-    EXPECT_THROW(old.readLayer(Layer{3}), std::out_of_range);
-    for (std::size_t i = 0; i < geometry.layers; ++i)
+    EXPECT_THROW(old.readSection(Section{3}), std::out_of_range);
+    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
     {
-        const auto extent = old.readLayer(Layer{i});
+        const auto extent = old.readSection(Section{i});
         EXPECT_EQ(extent.size(), sizeof first[0]);
-        EXPECT_EQ(extent.data() - old.readLayer(Layer{0}).data(),
-            static_cast<std::ptrdiff_t>(i * geometry.layerBytes()));
+        EXPECT_EQ(extent.data() - old.readSection(Section{0}).data(),
+            static_cast<std::ptrdiff_t>(i * static_cast<std::size_t>(geometry.page.tokens)));
         EXPECT_EQ(std::memcmp(extent.data(), first[i], extent.size()), 0);
     }
 
     auto reader = old.registerRead();
     EXPECT_FALSE(grant->prepareExclusiveTail(frame, old, sizeof fresh));
-    EXPECT_THROW(reader.beginCPU(Layer{3}), std::out_of_range);
-    EXPECT_EQ(reader.beginCPU(Layer{2})[0], std::byte{33});
+    EXPECT_THROW(reader.beginCPU(Section{3}), std::out_of_range);
+    EXPECT_EQ(reader.beginCPU(Section{2})[0], std::byte{33});
     reader.completeCPU();
     auto cancelled = grant->prepareExclusiveTail(frame, old, sizeof fresh);
     ASSERT_TRUE(cancelled);
-    cancelled->copyLayerNext(Layer{0}, fresh);
+    cancelled->copyNext(Section{0}, fresh);
     cancelled.reset();
     auto recovered = old.registerRead();
-    EXPECT_EQ(recovered.beginCPU(Layer{0}).size(), sizeof first[0]);
+    EXPECT_EQ(recovered.beginCPU(Section{0}).size(), sizeof first[0]);
     recovered.completeCPU();
 
     auto extension = grant->prepareExclusiveTail(frame, old, sizeof fresh);
     ASSERT_TRUE(extension);
-    for (std::size_t i = 0; i < geometry.layers; ++i)
-        extension->copyLayerNext(Layer{i}, fresh);
+    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
+        extension->copyNext(Section{i}, fresh);
     auto current = extension->commit();
     EXPECT_EQ(current.frameIdentity(), old.frameIdentity());
     EXPECT_GT(current.version(), old.version());
-    EXPECT_EQ(old.readLayer(Layer{2}).size(), sizeof first[0]);
-    EXPECT_EQ(current.readLayer(Layer{2})[sizeof first[0]], fresh[0]);
+    EXPECT_EQ(old.readSection(Section{2}).size(), sizeof first[0]);
+    EXPECT_EQ(current.readSection(Section{2})[sizeof first[0]], fresh[0]);
     EXPECT_THROW(old.share(), std::logic_error);
 
     auto source = current.share();
@@ -274,14 +275,14 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     auto cow = destination->prepareCOW(source, sizeof fresh);
     ASSERT_TRUE(cow);
     cow->copySource();
-    const auto preceding = source.bytes();
-    for (std::size_t i = 0; i < geometry.layers; ++i)
-        cow->copyLayerNext(Layer{i}, fresh);
+    const auto preceding = static_cast<std::size_t>(source.tokens());
+    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
+        cow->copyNext(Section{i}, fresh);
     auto derived = cow->commit();
-    for (std::size_t i = 0; i < geometry.layers; ++i)
+    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
     {
-        const auto prefix = source.readLayer(Layer{i});
-        const auto result = derived.readLayer(Layer{i});
+        const auto prefix = source.readSection(Section{i});
+        const auto result = derived.readSection(Section{i});
         ASSERT_EQ(result.size(), preceding + sizeof fresh);
         EXPECT_EQ(std::memcmp(result.data(), prefix.data(), preceding), 0);
         EXPECT_EQ(std::memcmp(result.data() + preceding, fresh, sizeof fresh), 0);
@@ -291,10 +292,10 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
 }
 
 /** @test Aborted layered work does not recycle a staged slice before its borrower retires. */
-TEST(PhysicalPagePoolSharing, StagedLayerPinsItsFrameThroughWriterCancellation)
+TEST(PhysicalPagePoolSharing, StagedSectionPinsItsFrameThroughWriterCancellation)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{1, 2 * 16, 1, 1, 2};
+    const auto geometry = test::testPool(1, test::bytePage(2 * 16, 2), 1, 1);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder memory;
     memory.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -308,8 +309,8 @@ TEST(PhysicalPagePoolSharing, StagedLayerPinsItsFrameThroughWriterCancellation)
     const std::byte data[4]{std::byte{7}, std::byte{8}, std::byte{9}, std::byte{10}};
     auto writer = grant->prepareFreshWrite(frame, sizeof data);
     ASSERT_TRUE(writer);
-    writer->copyLayerNext({0}, data);
-    auto borrow = writer->stagedLayer({0});
+    writer->copyNext({0}, data);
+    auto borrow = writer->stagedSection({0});
     auto moved = std::move(borrow);
     EXPECT_TRUE(borrow.bytes().empty());
     writer.reset();
@@ -530,7 +531,7 @@ TEST(PhysicalPagePoolSharing, ForeignAndStaleRefusalsPreserveOriginalOwners)
 
     // Oversized fresh extent refuses before assigning a destination.
     auto local = *fx.pool->tryAdmit(1);
-    EXPECT_THROW(local.prepareCOW(shared, fx.pool->geometry().frame_bytes),
+    EXPECT_THROW(local.prepareCOW(shared, fx.pool->geometry().page.tokens),
         std::invalid_argument);
     EXPECT_EQ(local.remainingCommitment(), 1u);
 }

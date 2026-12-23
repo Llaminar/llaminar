@@ -37,7 +37,7 @@ std::optional<PagedKVInstance> PagedKVInstance::create(
     if (plan.forward_workspaces)
     {
         plan.forward_workspaces->validate(plan.pool_geometry, plan.table_geometry, device);
-        exact_forward = plan.forward_workspaces->physicalBytes(plan.table_geometry.page_tokens, device, placement);
+        exact_forward = plan.forward_workspaces->physicalBytes(plan.pool_geometry.page, plan.table_geometry, device, placement);
     }
     if (exact_table > std::numeric_limits<std::size_t>::max() - exact_pool ||
         exact_forward > std::numeric_limits<std::size_t>::max() - exact_pool - exact_table)

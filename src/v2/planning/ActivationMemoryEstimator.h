@@ -34,6 +34,7 @@ struct ActivationGraphMemoryGeometry
     int batch_size = 1;             ///< Requests represented by the main graph.
     int resident_graph_rows = 1;    ///< Largest retained prefill bucket.
     int context_tokens = 0;         ///< Explicit admitted per-request context; required for sparse state.
+    bool paged_serving_state = false; ///< Serving requests keep attention state in pages and seats, not in the arena.
     int local_d_ff = 0;             ///< Participant-local dense FFN width.
     int local_n_heads = 0;          ///< Participant-local query head count.
     int local_n_kv_heads = 0;       ///< Participant-local KV head count.

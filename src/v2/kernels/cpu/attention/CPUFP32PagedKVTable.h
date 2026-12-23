@@ -53,10 +53,10 @@ public:
         Snapshot &operator=(Snapshot &&other) noexcept;
         Snapshot(const Snapshot &) = delete;
         Snapshot &operator=(const Snapshot &) = delete;
-        /** @return Native borrow for a single-layer publication; a block requires an explicit layer. */
+        /** @return Native borrow of a history of one section; others require a named section. */
         CPUNativePagedKVView view() const;
-        /** @return Native borrow of one named layer over the original all-layer history. */
-        CPUNativePagedKVView view(PhysicalPagePool::FrameLayer layer) const;
+        /** @return Native borrow of one named section with K and V over the original history. */
+        CPUNativePagedKVView view(PhysicalPagePool::FrameSection section) const;
         /** @return One immutable page of the exact retained publication. */
         const CPUNativeKVPage *pageAt(std::size_t index) const;
         /** @return Number of retained pages of this bank. */
@@ -95,8 +95,8 @@ public:
          */
         void retainFullPrefix(const Snapshot &source, std::size_t full_pages);
         /**
-         * @brief Execute a synchronous operation over the retained prefix and completed staged layers.
-         * @param layer The exact physical layer of every input.
+         * @brief Execute a synchronous operation over the retained prefix and completed staged sections.
+         * @param section The section of every input.
          * @param suffix Ordered live suffix borrows held by the calling transaction.
          * @param heads Local KV heads in the native block.
          * @param dimension Coordinates per local head.
@@ -104,11 +104,11 @@ public:
          * @return The exact callback result. No publication is minted.
          */
         template <typename Consumer>
-        bool consumeStagedLayer(PhysicalPagePool::FrameLayer layer,
-            std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension,
+        bool consumeStaged(PhysicalPagePool::FrameSection section,
+            std::span<const PhysicalPagePool::StagedSection> suffix, int heads, int dimension,
             Consumer &&consume) const
         {
-            const auto view = stagedView(layer, suffix, heads, dimension);
+            const auto view = stagedView(section, suffix, heads, dimension);
             return std::forward<Consumer>(consume)(view);
         }
         /** @brief Transfer one immutable page publication into the next logical table position. */
@@ -122,8 +122,8 @@ public:
         friend class PooledKVBlockForward;
         Update(std::shared_ptr<CPUFP32PagedKVTable> table, size_t bank, std::uint64_t version);
         /** @return An operation-only view after authenticating every newly staged extent. */
-        CPUNativePagedKVView stagedView(PhysicalPagePool::FrameLayer layer,
-            std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const;
+        CPUNativePagedKVView stagedView(PhysicalPagePool::FrameSection section,
+            std::span<const PhysicalPagePool::StagedSection> suffix, int heads, int dimension) const;
         void release() noexcept;
         std::shared_ptr<CPUFP32PagedKVTable> table_;
         size_t bank_ = 0;

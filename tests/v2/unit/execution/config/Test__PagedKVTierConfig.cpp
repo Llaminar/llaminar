@@ -194,9 +194,6 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts = eligibleServing();
     facts.single_cpu_participant = false;
     EXPECT_TRUE(selectsRing(facts));
-    facts = eligibleServing();
-    facts.architecture = "qwen4exp";
-    EXPECT_TRUE(selectsRing(facts));
 }
 
 /** @test The graph of a model decides, and nothing else about the model: recurrent
@@ -204,17 +201,14 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
 TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
 {
     auto facts = eligibleServing();
-    for (const auto architecture : {"qwen2", "qwen3", "qwen35", "qwen35moe"})
+    for (const auto architecture : {"qwen2", "qwen3", "qwen35", "qwen35moe", "qwen4exp", "deepseek4", "nemochonk"})
     {
         facts.architecture = architecture;
         EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << architecture;
     }
-    for (const auto architecture : {"deepseek4", "nemochonk", "qwen4exp", "unknown"})
-    {
-        facts.architecture = architecture;
-        EXPECT_TRUE(selectsRing(facts)) << architecture;
-        EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(architecture), std::string::npos);
-    }
+    facts.architecture = "unknown";
+    EXPECT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("unknown"), std::string::npos);
 }
 
 /** @test Disk retention is independent of the graph's choice of KV owner.

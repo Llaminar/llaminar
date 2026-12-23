@@ -2,6 +2,7 @@
  * @file Test__PooledDenseDecode.cpp
  * @brief P2 production caller: pooled decode through the actual runner/graph.
  */
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <cstring>
 #include <typeinfo>
@@ -85,9 +86,7 @@ TEST(PooledDenseDecode, RunnerPooledDecodeMatchesUninterruptedControl)
     PagedKVTierLimits tier_config; // Auto pool.
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = 8 * 1024 * 1024;
-    budget.layers = pooled_fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        pooled_fx.config.n_kv_heads * pooled_fx.config.head_dim;
+    budget.page = test::kvPage(8, pooled_fx.config.n_kv_heads, pooled_fx.config.head_dim, KVStorageFormat::FP32, pooled_fx.config.n_layers);
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
     // issuances, 1 layer), not test constants.
@@ -155,9 +154,7 @@ TEST(PooledDenseDecode, BindingToggleIsObservedByNextForwardGraph)
     {
         PagedKVPoolBudget budget;
         budget.remaining_budget_bytes = 8 * 1024 * 1024;
-        budget.layers = geometry.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            geometry.n_kv_heads * geometry.head_dim;
+        budget.page = test::kvPage(8, geometry.n_kv_heads, geometry.head_dim, KVStorageFormat::FP32, geometry.n_layers);
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -280,9 +277,7 @@ TEST(PooledDenseDecode, RunnerInPlacePrivateTailMatchesControl)
 
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = 8 * 1024 * 1024;
-    budget.layers = pooled_fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        pooled_fx.config.n_kv_heads * pooled_fx.config.head_dim;
+    budget.page = test::kvPage(8, pooled_fx.config.n_kv_heads, pooled_fx.config.head_dim, KVStorageFormat::FP32, pooled_fx.config.n_layers);
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -326,7 +321,7 @@ TEST(PooledDenseDecode, RunnerInPlacePrivateTailMatchesControl)
         EXPECT_EQ(prior.snapshot.view({0}).rows(), 3 + step + 1);
         EXPECT_EQ(prior.snapshot.pageAt(0)->frameIdentity(), original_frame);
         const auto &work = binding.lastPublicationWork();
-        EXPECT_EQ(work.projection_bytes, budget.frame_bytes / plan->table_geometry.page_tokens);
+        EXPECT_EQ(work.projection_bytes, budget.page.bytes() / plan->table_geometry.page_tokens);
         EXPECT_EQ(work.copied_prefix_bytes, 0u);
         EXPECT_EQ(work.block_entries, 1u);
         EXPECT_EQ(work.fresh_frames, (3 + step) % plan->table_geometry.page_tokens == 0 ? 1u : 0u);
@@ -386,9 +381,7 @@ TEST(PooledDenseDecode, TwoRequestsShareOnePoolWithoutCrossTalk)
     // ONE shared instance seats both requests (2 records, banks for 2x2).
     PagedKVPoolBudget budget;
      budget.remaining_budget_bytes = 12 * 1024 * 1024;
-    budget.layers = ctl_a.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        ctl_a.config.n_kv_heads * ctl_a.config.head_dim;
+    budget.page = test::kvPage(8, ctl_a.config.n_kv_heads, ctl_a.config.head_dim, KVStorageFormat::FP32, ctl_a.config.n_layers);
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -486,9 +479,7 @@ TEST(PooledDenseDecode, RunnerTruncateExportImportRoundTrip)
     {
         PagedKVPoolBudget budget;
          budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -612,9 +603,7 @@ TEST(PooledDenseDecode, GroupedMemberTruncateReseatsOnlyThatMember)
 
     PagedKVPoolBudget budget;
      budget.remaining_budget_bytes = 12 * 1024 * 1024;
-    budget.layers = fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        fx.config.n_kv_heads * fx.config.head_dim;
+    budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -712,9 +701,7 @@ TEST(PooledDenseDecode, GroupedGateRefusesShortCursorVector)
 
     PagedKVPoolBudget budget;
      budget.remaining_budget_bytes = 12 * 1024 * 1024;
-    budget.layers = fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        fx.config.n_kv_heads * fx.config.head_dim;
+    budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -795,9 +782,7 @@ TEST(PooledDenseDecode, RunnerCancellationRetiresBorrowersExactly)
     {
         PagedKVPoolBudget budget;
         budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -915,9 +900,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     // Pooled grouped: ONE shared instance, TWO bindings, batch=2 one-graph.
     PagedKVPoolBudget budget;
      budget.remaining_budget_bytes = 12 * 1024 * 1024;
-    budget.layers = fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        fx.config.n_kv_heads * fx.config.head_dim;
+    budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -1035,9 +1018,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
     {
         PagedKVPoolBudget budget;
          budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -1251,9 +1232,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
     {
         PagedKVPoolBudget budget;
          budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -1422,9 +1401,7 @@ TEST(PooledDenseDecode, ContinuedPrefillAfterSharedAttachMatchesControl)
     {
         PagedKVPoolBudget budget;
          budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -1549,9 +1526,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesEachRequestAlone)
     // POOLED: one instance, two bindings, single-binding prefills (M3).
     PagedKVPoolBudget budget;
      budget.remaining_budget_bytes = 12 * 1024 * 1024;
-    budget.layers = fx.config.n_layers;
-    budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-        fx.config.n_kv_heads * fx.config.head_dim;
+    budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
@@ -1658,9 +1633,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
     {
         PagedKVPoolBudget budget;
          budget.remaining_budget_bytes = 12 * 1024 * 1024;
-        budget.layers = fx.config.n_layers;
-        budget.frame_bytes = 8 * 2 * sizeof(float) * budget.layers *
-            fx.config.n_kv_heads * fx.config.head_dim;
+        budget.page = test::kvPage(8, fx.config.n_kv_heads, fx.config.head_dim, KVStorageFormat::FP32, fx.config.n_layers);
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,

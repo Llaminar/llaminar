@@ -7,6 +7,7 @@
  * full-history gather adapter or a production paged append implementation.
  */
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
@@ -30,7 +31,7 @@ TEST(CPUFlashAttentionPaged, PermutedPagesMatchContiguousBytes)
         const int kv_heads = heads == 1 ? 1 : 2;
         const size_t width = static_cast<size_t>(kv_heads * dimension);
         const size_t page_count = static_cast<size_t>((tokens + page_tokens - 1) / page_tokens);
-        const PhysicalPagePoolGeometry geometry{page_count, page_tokens * 2 * width * sizeof(float), 1, page_count};
+        const auto geometry = test::testPool(page_count, test::kvPage(page_tokens, kv_heads, dimension), 1, page_count);
         const auto device = DeviceId::cpu();
         const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
         PhysicalMemoryPlanBuilder plan;
@@ -60,7 +61,7 @@ TEST(CPUFlashAttentionPaged, PermutedPagesMatchContiguousBytes)
                 std::copy_n(k.data() + (first + row) * width, width, fixture.data() + row * 2 * width);
                 std::copy_n(v.data() + (first + row) * width, width, fixture.data() + row * 2 * width + width);
             }
-            auto write = request->prepareAppend(frames[(page + 1) % page_count], fixture.size() * sizeof(float));
+            auto write = request->prepareAppend(frames[(page + 1) % page_count], count);
             ASSERT_TRUE(write);
             write->copyFrom(std::as_bytes(std::span(fixture)));
             pages.emplace_back(write->commit(), kv_heads, dimension);

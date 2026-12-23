@@ -65,7 +65,21 @@ struct LogicalKVPayload
     /** @return Combined native payload; construction checks representability. */
     std::size_t totalBytes() const noexcept { return k_bytes + v_bytes; }
 };
-/** @brief Where one layer of a page keeps its rows: the key basis, then K and V of each token. */
+/** @brief One kind of row that a page keeps for the tokens it covers. */
+struct KVPageSection
+{
+    std::size_t row_bytes = 0;
+    std::size_t lead_bytes = 0; ///< In front of the rows, written with the first token.
+    int row_tokens = 1;         ///< Tokens that one row stands for; it exists once all of them are stored.
+    /** @return Complete rows of the first @p tokens tokens. */
+    int rows(int tokens) const noexcept { return tokens / row_tokens; }
+    /** @return Where a row starts inside the section. */
+    std::size_t offset(int row) const noexcept { return lead_bytes + static_cast<std::size_t>(row) * row_bytes; }
+    /** @return Bytes in use with @p tokens tokens stored. */
+    std::size_t bytes(int tokens) const noexcept { return tokens > 0 ? offset(rows(tokens)) : 0; }
+    bool operator==(const KVPageSection &) const = default;
+};
+/** @brief How a section keeps K and V of one layer: the key basis, then K and V of each token. */
 struct KVPageLayout
 {
     std::size_t basis_bytes = 0; ///< Copy of the request's key basis; zero for codecs without one.
@@ -73,8 +87,8 @@ struct KVPageLayout
     std::size_t value_bytes = 0; ///< V of one token, all heads.
     /** @return Bytes from one token to the next. */
     std::size_t rowBytes() const noexcept { return key_bytes + value_bytes; }
-    /** @return Bytes that the first @p rows rows take. */
-    std::size_t bytes(int rows) const noexcept { return basis_bytes + static_cast<std::size_t>(rows) * rowBytes(); }
+    /** @return The section that holds such rows. */
+    KVPageSection section() const noexcept { return {.row_bytes = rowBytes(), .lead_bytes = basis_bytes}; }
 };
 /** @brief Immutable basis scope; page assignment cannot change this policy. */
 enum class KVKeyBasisScope { None, RequestFirstSerialKey };

@@ -15,6 +15,7 @@
 #include "utils/FinalPhysicalMemoryCostEvidence.h"
 #include <sstream>
 
+#include "../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -56,8 +57,7 @@ namespace
 /** @test PMA page commitments are fungible and assign real nonoverlapping frame incarnations. */
 TEST(PhysicalMemoryAuthority, PagePoolUnpublishedCommitmentLifecycle)
 {
-    const PhysicalPagePoolGeometry geometry{.frames=8, .frame_bytes=128,
-        .request_records=4, .max_pages_per_request=8};
+    const auto geometry = test::testPool(8, test::bytePage(128), 4, 8);
     const auto device = DeviceId::cpu();
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
@@ -101,7 +101,7 @@ TEST(PhysicalMemoryAuthority, PagePoolPrivateFrameReturnIsGenerationQualified)
     const auto device = DeviceId::cpu();
     for (const bool reuse_request_record : {false, true})
     {
-        const PhysicalPagePoolGeometry geometry{3, 128, 1, reuse_request_record ? 1u : 2u};
+        const auto geometry = test::testPool(3, test::bytePage(128), 1, reuse_request_record ? 1u : 2u);
         const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
         PhysicalMemoryPlanBuilder plan;
         plan.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
@@ -149,7 +149,7 @@ TEST(PhysicalMemoryAuthority, PagePoolPrivateFrameReturnIsGenerationQualified)
 TEST(PhysicalMemoryAuthority, PagePoolFP32OperandsUseLogicalPagesNotPhysicalStride)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{3, 128, 1, 3};
+    const auto geometry = test::testPool(3, test::kvPage(/*tokens=*/2, /*heads=*/1, /*dimension=*/2), 1, 3);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
     builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
@@ -166,7 +166,7 @@ TEST(PhysicalMemoryAuthority, PagePoolFP32OperandsUseLogicalPagesNotPhysicalStri
     for (size_t page = 0; page < 3; ++page)
     {
         const size_t values = page == 2 ? 4 : 8;
-        auto write = request->prepareAppend(logical_order[page], values * sizeof(float));
+        auto write = request->prepareAppend(logical_order[page], static_cast<int>(values / 4));
         ASSERT_TRUE(write);
         write->copyFrom(std::as_bytes(std::span(source[page], values)));
         pages.emplace_back(write->commit(), 1, 2);
@@ -198,7 +198,7 @@ TEST(PhysicalMemoryAuthority, PagePoolFP32OperandsUseLogicalPagesNotPhysicalStri
 TEST(PhysicalMemoryAuthority, PagePoolRegisteredReadersCloseBeforeRetirement)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{1, 32, 3, 1};
+    const auto geometry = test::testPool(1, test::bytePage(32), 3, 1);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
     builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
@@ -242,7 +242,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRegisteredReadersCloseBeforeRetirement)
 TEST(PhysicalMemoryAuthority, PagePoolExclusiveAppendPublicationLifecycle)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{1, 16, 3, 1};
+    const auto geometry = test::testPool(1, test::bytePage(16), 3, 1);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
     builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
@@ -304,7 +304,7 @@ TEST(PhysicalMemoryAuthority, PagePoolExclusiveAppendPublicationLifecycle)
 TEST(PhysicalMemoryAuthority, PagePoolPrivatePinsDeferRealRetirement)
 {
     const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{1, 128, 3, 1};
+    const auto geometry = test::testPool(1, test::bytePage(128), 3, 1);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
     builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
@@ -344,13 +344,17 @@ TEST(PhysicalMemoryAuthority, PagePoolPrivatePinsDeferRealRetirement)
 TEST(PhysicalMemoryAuthority, PagePoolGeometryAndConstructionRollback)
 {
     const auto device = DeviceId::cpu();
-    for (const auto geometry : {PhysicalPagePoolGeometry{},
-        PhysicalPagePoolGeometry{1, 64, 1, 2},
-        PhysicalPagePoolGeometry{2, 0, 1, 1}})
+    for (const auto &geometry : {PhysicalPagePoolGeometry{},
+        test::testPool(1, test::bytePage(64), 1, 2), test::testPool(2, test::bytePage(0), 1, 1),
+        test::testPool(2, {.tokens = 8, .sections = {}}, 1, 1),
+        test::testPool(2, {.tokens = 6, .sections = {{.row_bytes = 1, .row_tokens = 4}}}, 1, 1)})
         EXPECT_THROW(PhysicalPagePool::physicalBytes(geometry, device), std::invalid_argument);
-    EXPECT_THROW(PhysicalPagePool::physicalBytes(
-        PhysicalPagePoolGeometry{2, std::numeric_limits<size_t>::max(), 1, 1}, device), std::overflow_error);
-    const PhysicalPagePoolGeometry geometry{3, 96, 5, 3};
+    constexpr auto huge = std::numeric_limits<size_t>::max();
+    for (const auto &page : {PageFrameLayout{.tokens = 1, .sections = {{.row_bytes = huge}}},
+        PageFrameLayout{.tokens = 2, .sections = {{.row_bytes = huge}}},
+        PageFrameLayout{.tokens = 1, .sections = {{.row_bytes = huge / 2 + 1}, {.row_bytes = huge / 2 + 1}}}})
+        EXPECT_THROW(PhysicalPagePool::physicalBytes(test::testPool(2, page, 1, 1), device), std::overflow_error);
+    const auto geometry = test::testPool(3, test::bytePage(96), 5, 3);
     const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
     PhysicalMemoryPlanBuilder builder;
     builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes - 1);

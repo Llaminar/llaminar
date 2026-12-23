@@ -18,7 +18,7 @@ TEST(PagedKVPoolGeometry, AutoMaximizesWholeFramesOnly)
 {
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = 1000;
-    budget.frame_bytes = 256;
+    budget.page = {.tokens = 1, .sections = {{.row_bytes = 256}}};
     budget.request_records = 4;
     budget.max_pages_per_request = 3;
     auto resolution = resolvePagedKVPoolGeometry(budget);
@@ -32,7 +32,7 @@ TEST(PagedKVPoolGeometry, ExplicitCapBoundsTheSamePool)
 {
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = 4096;
-    budget.frame_bytes = 256;
+    budget.page = {.tokens = 1, .sections = {{.row_bytes = 256}}};
     budget.request_records = 4;
     budget.max_pages_per_request = 4;
     auto free = resolvePagedKVPoolGeometry(budget);
@@ -55,7 +55,7 @@ TEST(PagedKVPoolGeometry, ExplicitCapBoundsTheSamePool)
 TEST(PagedKVPoolGeometry, InvalidInputsFailClosed)
 {
     PagedKVPoolBudget budget;
-    budget.frame_bytes = 64;
+    budget.page = {.tokens = 1, .sections = {{.row_bytes = 64}}};
     budget.request_records = 2;
     budget.max_pages_per_request = 1;
     EXPECT_FALSE(resolvePagedKVPoolGeometry(budget)); // Zero remaining budget.
@@ -63,7 +63,7 @@ TEST(PagedKVPoolGeometry, InvalidInputsFailClosed)
     EXPECT_FALSE(resolvePagedKVPoolGeometry(budget)); // Not enough for one whole frame.
     EXPECT_THROW(resolvePagedKVPoolGeometry([&] {
         auto broken = budget;
-        broken.frame_bytes = 0;
+        broken.page = {.tokens = 1, .sections = {{.row_bytes = 0}}};
         return broken;
     }()), std::invalid_argument);
     EXPECT_THROW(resolvePagedKVPoolGeometry([&] {

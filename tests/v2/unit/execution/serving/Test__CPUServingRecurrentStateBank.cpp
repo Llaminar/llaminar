@@ -60,6 +60,14 @@ namespace
         return authority.claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::RecurrentLiveState,
                                       PhysicalMemoryMaterializationKind::NewAllocation);
     }
+    /** @return The global indices of the GDN layers. */
+    std::vector<int> recurrentLayers(const CPUServingRecurrentStateBank &bank)
+    {
+        std::vector<int> layers;
+        const auto ids = bank.layoutIdentity();
+        for (auto id = ids.begin() + bank.attentionLayers(); id != ids.end(); ++id) layers.push_back(static_cast<int>(*id));
+        return layers;
+    }
 } // namespace
 
 /** @test The claim equals one local GDN payload per seat, is live while the bank
@@ -164,7 +172,7 @@ TEST(CPUServingRecurrentStateBank, SeatImageRestoresTheCompletePhysicalState)
     auto authority = makeAuthority(CPUServingRecurrentStateBank::physicalBytes(config, 2));
     CPUServingRecurrentStateBank bank(config, 2, DeviceId::cpu(), *authority);
     float next = 1.0f;
-    for (const int layer : bank.recurrentLayerIds())
+    for (const int layer : recurrentLayers(bank))
     {
         auto &state = *bank.getGDNSequenceState(layer, 0);
         for (auto &value : state.recurrence_state) value = next++;
@@ -176,7 +184,7 @@ TEST(CPUServingRecurrentStateBank, SeatImageRestoresTheCompletePhysicalState)
     EXPECT_FALSE(bank.copySeat(2, image));
     EXPECT_FALSE(bank.loadSeat(1, std::span(image).first(image.size() - 1)));
     ASSERT_TRUE(bank.loadSeat(1, image));
-    for (const int layer : bank.recurrentLayerIds())
+    for (const int layer : recurrentLayers(bank))
     {
         EXPECT_EQ(bank.getGDNSequenceState(layer, 0)->recurrence_state, bank.getGDNSequenceState(layer, 1)->recurrence_state);
         EXPECT_EQ(bank.getGDNSequenceState(layer, 0)->conv_state, bank.getGDNSequenceState(layer, 1)->conv_state);

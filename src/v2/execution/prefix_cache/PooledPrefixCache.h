@@ -149,6 +149,8 @@ public:
      * @param capacity Admitted number of prompts, running and cached together.
      */
     PooledPrefixCache(PooledHistories histories, std::size_t capacity, Clock clock = wallSeconds);
+    /** @brief See PooledHistories::setZeroStart(). */
+    void setZeroStart() noexcept { histories_.setZeroStart(); }
     /** @brief Finish writes in flight. RAM content ends here; stored prompts stay. */
     ~PooledPrefixCache();
     PooledPrefixCache(const PooledPrefixCache &) = delete;
@@ -161,7 +163,7 @@ public:
     void bindTerminalRows(int vocab, int hidden, std::size_t rows, DeviceId device,
         std::shared_ptr<PhysicalMemoryAuthority> authority);
     /** @brief Require a recurrent state at every reused boundary. Zero images reuse nothing. */
-    void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+    void bindRecurrent(IServingSeatState &seats, std::size_t images, DeviceId device,
         std::shared_ptr<PhysicalMemoryAuthority> authority);
     void bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> ram, std::shared_ptr<PrefixCacheTierTelemetry> disk);
     /**

@@ -22839,6 +22839,68 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
 
+# Models that keep attention state of their own on the paged pool. The test
+# writes the tiny random models itself.
+add_v2_test(V2_Integration_PooledOwnStateContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatchingOwnState*.*:SingleRequestServing.*:PooledCPUBatchingImages.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
+    MPI_PROCS 1)
+
+# Qwen4exp on the paged pool. Its published size does not fit a test, and production refuses
+# any other. This program compiles the two files that check the geometry from copies that
+# expect fewer layers and experts; everything else is the production library.
+set(_reduced_qwen4exp_layers 8)
+set(_reduced_qwen4exp_experts 16)
+get_filename_component(_production_dir ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2 ABSOLUTE)
+set(_reduced_qwen4exp_dir ${CMAKE_CURRENT_BINARY_DIR}/reduced_qwen4exp)
+foreach(_edit IN ITEMS
+        "models/qwen4exp/Qwen4ExpPublishedGeometry.h|MainLayers = 48|MainLayers = ${_reduced_qwen4exp_layers}"
+        "models/qwen4exp/Qwen4ExpConfig.cpp|\"expert_count\", 512|\"expert_count\", ${_reduced_qwen4exp_experts}"
+        "planning/ModelMemoryProfile.cpp||")
+    string(REPLACE "|" ";" _edit "${_edit}")
+    list(GET _edit 0 _file)
+    list(GET _edit 1 _published)
+    list(GET _edit 2 _reduced)
+    configure_file(${_production_dir}/${_file} ${_reduced_qwen4exp_dir}/${_file}.in COPYONLY)
+    file(READ ${_reduced_qwen4exp_dir}/${_file}.in _text)
+    if(_published)
+        string(FIND "${_text}" "${_published}" _found)
+        if(_found EQUAL -1)
+            message(FATAL_ERROR "src/v2/${_file} no longer contains '${_published}'")
+        endif()
+        string(REPLACE "${_published}" "${_reduced}" _text "${_text}")
+    endif()
+    file(CONFIGURE OUTPUT ${_reduced_qwen4exp_dir}/${_file} CONTENT "${_text}" @ONLY)
+endforeach()
+add_executable(v2_integration_reduced_qwen4exp_serving
+    integration/serving/Test__ContinuousBatchingCPU.cpp
+    integration/mpi_gtest_main.cpp
+    ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpConfig.cpp
+    ${_reduced_qwen4exp_dir}/planning/ModelMemoryProfile.cpp
+)
+target_compile_definitions(v2_integration_reduced_qwen4exp_serving PRIVATE
+    LLAMINAR_TEST_QWEN4EXP_LAYERS=${_reduced_qwen4exp_layers}
+    LLAMINAR_TEST_QWEN4EXP_EXPERTS=${_reduced_qwen4exp_experts})
+target_include_directories(v2_integration_reduced_qwen4exp_serving PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${_production_dir}/models/qwen4exp
+    ${_production_dir}/planning
+)
+target_link_libraries(v2_integration_reduced_qwen4exp_serving
+    llaminar2_core
+    v2_test_utils
+    GTest::gtest
+    MPI::MPI_CXX
+)
+add_v2_test(V2_Integration_PooledQwen4ExpContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_reduced_qwen4exp_serving>
+        --gtest_filter=PooledCPUBatchingOwnState*/Qwen4Exp.*:PooledCPUBatchingMTPQwen4Exp*.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;MoE;Regression"
+    MPI_PROCS 1
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_qwen4exp_perf_stats.json")
+
 # MTP rounds on the paged KV pool (main and shifted page classes): every
 # request's tokens and decision-logit digests equal itself alone, grouped with
 # seat reuse, from cached prefixes, after a suspension, and the same requests
@@ -49567,6 +49629,25 @@ add_v2_test(V2_Unit_PooledVerifierRowsDecodeEquivalence
 add_v2_test(V2_Integration_PooledVerifierRowsDecodeEquivalence
     COMMAND $<TARGET_FILE:v2_test_pooled_verifier_rows_decode_equivalence>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;MTP;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# Pages that hold rows of a model's own besides K and V, one per token or per several.
+add_executable(v2_test_cpu_paged_rows unit/kernels/cpu/attention/Test__CPUPagedRows.cpp)
+target_link_libraries(v2_test_cpu_paged_rows llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_cpu_paged_rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Integration_CPUPagedRows
+    COMMAND $<TARGET_FILE:v2_test_cpu_paged_rows>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;PagedKV;CPU;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# Sparse attention gives the same bytes over serving pages as over banks, for
+# every codec, and a seat state that lies in several places is handled as one.
+add_executable(v2_test_pooled_sparse_serving unit/execution/qwen4exp/Test__PooledSparseServing.cpp)
+target_link_libraries(v2_test_pooled_sparse_serving llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_pooled_sparse_serving PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Integration_PooledSparseServing
+    COMMAND $<TARGET_FILE:v2_test_pooled_sparse_serving>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;PagedKV;Pooled;Attention;ByteExact;Regression;CPU;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
 # A decode step of several requests gives each of them the bytes it gets alone,

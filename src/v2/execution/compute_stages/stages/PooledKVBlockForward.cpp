@@ -35,18 +35,33 @@ void addPiece(std::vector<std::span<Byte>> &pieces, std::span<Byte> bytes)
         pieces.push_back(bytes);
 }
 
+/** @brief Fill a fresh write with the first @p rows rows of a page. */
+void copyRows(PhysicalPagePool::AppendPlan &write, const CPUNativeKVPage &source, int rows)
+{
+    for (std::size_t index = 0; index < source.sectionCount(); ++index)
+    {
+        const PhysicalPagePool::FrameSection section{index};
+        const auto bytes = source.storage(section, rows);
+        std::copy(bytes.begin(), bytes.end(), write.target(section).begin());
+    }
+    write.completeAll();
 }
 
-std::size_t PooledKVBlockForward::physicalBytes(std::size_t blocks, DeviceId device,
+}
+
+std::size_t PooledKVBlockForward::physicalBytes(std::size_t blocks, std::size_t mapped_pages, DeviceId device,
     CPUStoragePlacement placement)
 {
     const auto writes = CPUStorageRoot<std::byte>(cellBytes<WriteCell>(blocks),
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    const auto borrows = CPUStorageRoot<std::byte>(cellBytes<PhysicalPagePool::StagedLayer>(blocks),
+    const auto borrows = CPUStorageRoot<std::byte>(cellBytes<PhysicalPagePool::StagedSection>(blocks),
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    if (writes > std::numeric_limits<std::size_t>::max() - borrows)
+    const auto map = mapped_pages ? CPUStorageRoot<std::byte *>(mapped_pages,
+        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes() : 0;
+    if (writes > std::numeric_limits<std::size_t>::max() - borrows ||
+        map > std::numeric_limits<std::size_t>::max() - writes - borrows)
         throw std::overflow_error("Pooled block forward workspace BOM overflows");
-    return writes + borrows;
+    return writes + borrows + map;
 }
 
 PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
@@ -54,24 +69,31 @@ PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedK
     int slot, int heads, int dimension)
     : pool_(pool), table_(table), max_suffix_blocks_(max_suffix_blocks), slot_(slot), heads_(heads), dimension_(dimension), block_(table.tableGeometry().page_tokens),
       row_width_(static_cast<std::size_t>(heads) * dimension),
-      page_(KVNativeStorageLayout::forCPUPages(table.tableGeometry().format, heads, dimension).page()),
+      page_(heads ? KVNativeStorageLayout::forCPUPages(table.tableGeometry().format, heads, dimension).page() : KVPageLayout{}),
       head_rotations_(format() == KVStorageFormat::TQ4 || format() == KVStorageFormat::TQ8 ? heads : 0)
 {
     const auto &authority = pool_.admissionAuthority();
-    if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || slot_ < 0 ||
+    const auto &sections = pageLayout().sections;
+    const auto with_kv = heads_ ? std::count(sections.begin(), sections.end(), page_.section()) : 0;
+    const bool mapped = with_kv != static_cast<std::ptrdiff_t>(sections.size());
+    const auto mapped_pages = mapped ? table_.tableGeometry().page_capacity : 0;
+    if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || slot_ < 0 || (heads_ && !with_kv) ||
         max_suffix_blocks_ > table_.tableGeometry().page_capacity ||
         max_suffix_blocks_ > pool_.geometry().max_pages_per_request ||
-        pool_.geometry().layerBytes() != page_.bytes(block_))
+        pageLayout().tokens != block_)
         throw std::invalid_argument("Pooled block forward requires original authorities and exact native geometry");
-    (void)physicalBytes(max_suffix_blocks_, device, placement);
+    (void)physicalBytes(max_suffix_blocks_, mapped_pages, device, placement);
     write_storage_ = CPUStorageRoot<std::byte>(cellBytes<WriteCell>(max_suffix_blocks_),
         PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
-    borrow_storage_ = CPUStorageRoot<std::byte>(cellBytes<PhysicalPagePool::StagedLayer>(max_suffix_blocks_),
+    borrow_storage_ = CPUStorageRoot<std::byte>(cellBytes<PhysicalPagePool::StagedSection>(max_suffix_blocks_),
         PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
     cells_ = reinterpret_cast<WriteCell *>(write_storage_.data());
-    borrows_ = reinterpret_cast<PhysicalPagePool::StagedLayer *>(borrow_storage_.data());
+    borrows_ = reinterpret_cast<PhysicalPagePool::StagedSection *>(borrow_storage_.data());
     std::uninitialized_value_construct_n(cells_, max_suffix_blocks_);
     std::uninitialized_value_construct_n(borrows_, max_suffix_blocks_);
+    if (mapped)
+        frame_map_ = CPUStorageRoot<std::byte *>(mapped_pages, PhysicalMemoryOwner::KVCache, device, placement)
+            .allocate(authority);
 }
 
 void PooledKVBlockForward::open(std::uint64_t request)
@@ -168,7 +190,7 @@ bool PooledKVBlockForward::prepare(int rows)
             if (extend)
             {
                 auto write = private_tail_grant_->prepareExclusiveTail(tail->frameIdentity(),
-                    *tail->privatePublication(), added * page_.rowBytes());
+                    *tail->privatePublication(), added);
                 if (!write) throw std::logic_error("Admitted exclusive block tail became unavailable");
                 addWrite(std::move(*write), added, 0, std::nullopt);
                 extended_tail_ = true;
@@ -176,7 +198,7 @@ bool PooledKVBlockForward::prepare(int rows)
             else
             {
                 const auto frame = fresh_grant_->assignFrame();
-                auto write = fresh_grant_->prepareFreshWrite(frame, page_.bytes(prefix_tail + added));
+                auto write = fresh_grant_->prepareFreshWrite(frame, prefix_tail + added);
                 if (!write) throw std::logic_error("Admitted private block copy destination became unavailable");
                 addWrite(std::move(*write), added, prefix_tail, frame);
                 copied_tail_ = tail;
@@ -187,12 +209,13 @@ bool PooledKVBlockForward::prepare(int rows)
         {
             const int added = std::min(block_, remaining);
             const auto frame = fresh_grant_->assignFrame();
-            auto write = fresh_grant_->prepareFreshWrite(frame, page_.bytes(added));
+            auto write = fresh_grant_->prepareFreshWrite(frame, added);
             if (!write) throw std::logic_error("Admitted fresh block destination became unavailable");
             addWrite(std::move(*write), added, 0, frame);
             remaining -= added;
         }
         step_rows_ = rows;
+        if (!frame_map_.empty()) mapFrames();
         return true;
     }
     catch (...)
@@ -202,12 +225,87 @@ bool PooledKVBlockForward::prepare(int rows)
     }
 }
 
-void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
+void PooledKVBlockForward::mapFrames()
+{
+    const PhysicalPagePool::FrameSection first{0};
+    const auto full = static_cast<std::size_t>(position_ / block_);
+    for (; mapped_pages_ < full; ++mapped_pages_)
+        frame_map_[mapped_pages_] = const_cast<std::byte *>(
+            current_.snapshot.pageAt(mapped_pages_)->storage(first, 0).data());
+    for (std::size_t i = 0; i < writes_; ++i)
+        // A write that extends the last page starts behind its rows, any other at the frame.
+        frame_map_[full + i] = i == 0 && extended_tail_
+            ? const_cast<std::byte *>(current_.snapshot.pageAt(full)->storage(first, 0).data())
+            : cells_[i].plan->target(first).data();
+}
+
+void PooledKVBlockForward::requireNext(PhysicalPagePool::FrameSection section, bool with_kv) const
+{
+    const auto &sections = pageLayout().sections;
+    if (!update_ || native_view_ || section.index < next_section_ || section.index >= sections.size())
+        throw std::logic_error("A pooled step writes each of its sections once, in order");
+    if ((heads_ && sections[section.index] == page_.section()) != with_kv)
+        throw std::logic_error(with_kv ? "This page section holds no K and V" : "K and V are written by their codec");
+}
+
+CPUPagedRows PooledKVBlockForward::openRows(PhysicalPagePool::FrameSection section)
+{
+    requireNext(section, false);
+    if (copied_tail_)
+    {
+        const auto kept = copied_tail_->storage(section);
+        const auto target = cells_[0].plan->target(section);
+        if (target.size() >= kept.size()) std::memcpy(target.data(), kept.data(), kept.size());
+    }
+    return rowsOf(section, position_);
+}
+
+PhysicalPagePool::FrameSection PooledKVBlockForward::kvSection(int layer) const noexcept
+{
+    const auto &sections = pageLayout().sections;
+    std::size_t index = 0;
+    for (; index < sections.size(); ++index)
+        if (heads_ && sections[index] == page_.section() && layer-- == 0) break;
+    return {index};
+}
+
+const float *PooledKVBlockForward::keyBasis(PhysicalPagePool::FrameSection section) const
+{
+    return reinterpret_cast<const float *>(readRows(section)(0) - page_.basis_bytes);
+}
+
+CPUPagedRows PooledKVBlockForward::readRows(PhysicalPagePool::FrameSection section) const
+{
+    if (!update_ || section.index >= next_section_ || frame_map_.empty())
+        throw std::logic_error("Only the completed sections of a running step can be read");
+    return rowsOf(section, position_ + step_rows_);
+}
+
+CPUPagedRows PooledKVBlockForward::rowsOf(PhysicalPagePool::FrameSection section, int fresh_from) const
+{
+    const auto &layout = pageLayout().sections[section.index];
+    std::size_t offset = layout.lead_bytes;
+    for (std::size_t i = 0; i < section.index; ++i) offset += pageLayout().sections[i].bytes(block_);
+    return {frame_map_.data(), offset, layout.row_bytes, layout.rows(block_),
+        layout.rows(position_ + step_rows_), layout.rows(fresh_from)};
+}
+
+void PooledKVBlockForward::completeRows(PhysicalPagePool::FrameSection section)
+{
+    requireNext(section, false);
+    if (section.index != next_section_)
+        throw std::logic_error("Sections of a pooled step complete in their declared order");
+    for (std::size_t i = 0; i < writes_; ++i) cells_[i].plan->complete(section);
+    ++next_section_;
+}
+
+void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameSection section,
     std::span<const float> keys, std::span<const float> values, const ActivationRotation *rotation,
     const TurboQuantContext *value_rotations)
 {
-    if (!update_ || native_view_ || layer.index != next_layer_ || layer.index >= pool_.geometry().layers)
-        throw std::logic_error("Pooled block append requires the next named layer");
+    requireNext(section, true);
+    if (section.index != next_section_)
+        throw std::logic_error("Pooled block append requires the next section");
     if (keys.size() != static_cast<std::size_t>(step_rows_) * row_width_ || values.size() != keys.size())
         throw std::invalid_argument("Pooled block append requires exact live projection rows");
     if (head_rotations_.empty() != !value_rotations || (value_rotations && value_rotations->head_dim() != dimension_))
@@ -215,28 +313,27 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
     const TurboQuantContext *layer_rotations = nullptr;
     if (value_rotations)
     {
-        layer_rotations = &value_rotations->for_layer(static_cast<int>(layer.index));
+        layer_rotations = &value_rotations->for_layer(static_cast<int>(section.index));
         layer_rotations->resolve_layer_contexts(heads_, head_rotations_.data(), head_rotations_.size());
     }
     // The first key of a request is the basis of all its pages, however its prompt was split.
     std::span<const float> basis;
     if (page_.basis_bytes)
         basis = position_ ? std::span(reinterpret_cast<const float *>(
-            current_.snapshot.pageAt(0)->storage(layer, 0).data()), row_width_) : keys.first(row_width_);
+            current_.snapshot.pageAt(0)->storage(section, 0).data()), row_width_) : keys.first(row_width_);
     for (std::size_t i = 0; i < writes_; ++i)
     {
         auto &write = *cells_[i].plan;
         if (write.overlaps(std::as_bytes(keys)) || write.overlaps(std::as_bytes(values)))
             throw std::invalid_argument("Pooled block append source aliases its exclusive destination");
-        auto target = write.layerTarget(layer);
+        auto target = write.target(section);
         const auto put = [&](std::span<const std::byte> bytes) {
             std::memcpy(target.data(), bytes.data(), bytes.size());
             target = target.subspan(bytes.size());
         };
         if (i == 0 && copied_tail_)
         {
-            put(copied_tail_->storage(layer));
-            staged_work_.copied_prefix_bytes += copied_tail_->storage(layer).size();
+            put(copied_tail_->storage(section));
         }
         else if (!basis.empty() && !(i == 0 && extended_tail_))
             put(std::as_bytes(basis));
@@ -253,11 +350,10 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
         });
     for (std::size_t i = 0; i < writes_; ++i)
     {
-        cells_[i].plan->completeLayer(layer);
-        borrows_[i] = cells_[i].plan->stagedLayer(layer);
+        cells_[i].plan->complete(section);
+        borrows_[i] = cells_[i].plan->stagedSection(section);
     }
-    staged_work_.projection_bytes += page_.rowBytes() * static_cast<std::size_t>(step_rows_);
-    native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
+    native_view_ = update_->stagedView(section, {borrows_, writes_}, heads_, dimension_);
     native_view_->bindValueRotations(layer_rotations);
 }
 
@@ -305,14 +401,15 @@ void PooledKVBlockForward::endSpeculation() noexcept
     // tail grant: its frames return to the pool once unpinned.
     private_tail_grant_ = std::move(speculation_.tail_grant);
     speculation_ = SpeculationOrigin{};
+    mapped_pages_ = std::min(mapped_pages_, static_cast<std::size_t>(position_ / block_));
     if (moved) advanceCursorEpoch();
 }
 
 PooledKVBlockForward::PooledKVReadViewLease::PooledKVReadViewLease(
-    PooledKVBlockForward &owner, PhysicalPagePool::FrameLayer layer)
+    PooledKVBlockForward &owner, PhysicalPagePool::FrameSection section)
 {
-    if (!owner.update_ || !owner.native_view_ || owner.borrowed_ || layer.index != owner.next_layer_)
-        throw std::logic_error("Pooled block attention requires its next completed, unborrowed layer");
+    if (!owner.update_ || !owner.native_view_ || owner.borrowed_ || section.index != owner.next_section_)
+        throw std::logic_error("Pooled block attention requires its next completed, unborrowed section");
     owner.borrowed_ = true;
     owner_ = &owner;
 }
@@ -344,7 +441,7 @@ void PooledKVBlockForward::PooledKVReadViewLease::finish() noexcept
     auto &owner = *owner_;
     release();
     owner.dropBorrows();
-    ++owner.next_layer_;
+    ++owner.next_section_;
 }
 
 void PooledKVBlockForward::dropBorrows() noexcept
@@ -359,7 +456,7 @@ void PooledKVBlockForward::retireWrites() noexcept
     dropBorrows();
     for (std::size_t i = writes_; i-- != 0;) cells_[i].plan.reset();
     fresh_grant_.reset();
-    writes_ = next_layer_ = 0;
+    writes_ = next_section_ = 0;
     copied_tail_ = nullptr;
     extended_tail_ = false;
     step_rows_ = 0;
@@ -368,20 +465,20 @@ void PooledKVBlockForward::retireWrites() noexcept
 
 bool PooledKVBlockForward::ready() const noexcept
 {
-    return update_ && !native_view_ && next_layer_ == pool_.geometry().layers;
+    return update_ && !native_view_ && next_section_ == pageLayout().sections.size();
 }
 
 void PooledKVBlockForward::commit()
 {
     if (!ready())
-        throw std::logic_error("Pooled block commit requires every layer to be consumed");
+        throw std::logic_error("Pooled block commit requires every section to be complete");
     commit(step_rows_);
 }
 
 void PooledKVBlockForward::commit(int visible_rows)
 {
     if (!ready())
-        throw std::logic_error("Pooled block commit requires every layer to be consumed");
+        throw std::logic_error("Pooled block commit requires every section to be complete");
     if (visible_rows < 0 || visible_rows > step_rows_)
         throw std::logic_error("Pooled block commit can publish at most the staged rows");
     if (!visible_rows)
@@ -396,7 +493,7 @@ void PooledKVBlockForward::commit(int visible_rows)
     const int last_cell_rows = cells_[visible_writes - 1].fresh_rows - (covered - visible_rows);
     // Fresh frames with no visible row return to the grant unpublished,
     // before anything is published. Their staged pins were dropped when
-    // their last layer was consumed, so each frame is reclaimed at once.
+    // their last section was consumed, so each frame is reclaimed at once.
     for (std::size_t i = writes_; i-- > visible_writes;)
     {
         auto &cell = cells_[i];
@@ -412,20 +509,22 @@ void PooledKVBlockForward::commit(int visible_rows)
     {
         auto &cell = cells_[i];
         const int rows = i + 1 == visible_writes ? last_cell_rows : cell.fresh_rows;
-        // A partly visible write publishes only its visible byte prefix;
-        // its later bytes stay invalid and the next append overwrites them.
+        // A partly visible write publishes only its visible rows; the later
+        // ones stay invalid and the next append overwrites them.
         auto committed = rows == cell.fresh_rows
-            ? cell.plan->commit()
-            : cell.plan->commitVisible(static_cast<std::size_t>(cell.prefix_rows + rows) * page_.rowBytes() +
-                  (cell.fresh_frame ? page_.basis_bytes : 0));
+            ? cell.plan->commit() : cell.plan->commitVisible(cell.prefix_rows + rows);
         if (partial && i + 1 == visible_writes)
             update_->append(CPUNativeKVPage(std::move(committed), heads_, dimension_, format()));
         else
             update_->appendShared(committed.share(), heads_, dimension_);
     }
-    install(update_->commit(), end);
     // Report what an accepted-rows-only transaction would have done.
-    staged_work_.projection_bytes = page_.rowBytes() * static_cast<std::size_t>(visible_rows) * pool_.geometry().layers;
+    if (copied_tail_) staged_work_.copied_prefix_bytes = pageBytes(cells_[0].prefix_rows);
+    for (const auto &section : pageLayout().sections)
+        staged_work_.projection_bytes += section.row_bytes *
+            static_cast<std::size_t>(section.rows(end) - section.rows(position_));
+    install(update_->commit(), end);
+    if (!frame_map_.empty()) mapped_pages_ = static_cast<std::size_t>(end / block_);
     staged_work_.fresh_frames = visible_writes - static_cast<std::size_t>(extended_tail_);
     staged_work_.block_entries = table_.descriptorLookupWork().page_entries_installed - prior_entries;
     published_work_ = staged_work_;
@@ -458,6 +557,7 @@ void PooledKVBlockForward::clear() noexcept
     private_tail_grant_.reset();
     published_work_ = {};
     position_ = 0;
+    mapped_pages_ = 0;
     // A seat retired inside a speculation scope drops the opening root and
     // tail ownership too; the scope's later close is then a no-op.
     speculation_ = SpeculationOrigin{};
@@ -520,8 +620,8 @@ std::vector<std::span<const std::byte>> PooledKVBlockForward::ResidentPrefix::pa
 {
     const auto &content = *snapshot_.pageAt(page);
     std::vector<std::span<const std::byte>> pieces;
-    for (std::size_t layer = 0; layer < pool_->geometry().layers; ++layer)
-        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}, rows));
+    for (std::size_t section = 0; section < content.sectionCount(); ++section)
+        addPiece(pieces, content.storage(PhysicalPagePool::FrameSection{section}, rows));
     return pieces;
 }
 
@@ -555,7 +655,7 @@ std::optional<PooledKVBlockForward::ResidentImport> PooledKVBlockForward::import
     for (int at = resident; at < rows; at += block_)
     {
         auto write = import.grant_->prepareFreshWrite(import.grant_->assignFrame(),
-            page_.bytes(std::min(block_, rows - at)));
+            std::min(block_, rows - at));
         if (!write) throw std::logic_error("A granted import frame cannot open its write");
         import.writes_.push_back(std::move(*write));
     }
@@ -566,8 +666,8 @@ std::vector<std::span<std::byte>> PooledKVBlockForward::ResidentImport::pageTarg
 {
     auto &write = writes_.at(page - first_page_);
     std::vector<std::span<std::byte>> pieces;
-    for (std::size_t layer = 0; layer < geometry_->pool_.geometry().layers; ++layer)
-        addPiece(pieces, write.transferTarget(PhysicalPagePool::FrameLayer{layer}));
+    for (std::size_t section = 0; section < geometry_->pageLayout().sections.size(); ++section)
+        addPiece(pieces, write.target(PhysicalPagePool::FrameSection{section}));
     return pieces;
 }
 
@@ -580,7 +680,7 @@ std::optional<PooledKVBlockForward::ResidentPrefix> PooledKVBlockForward::Reside
     int at = static_cast<int>(first_page_) * seat.block_;
     for (auto &write : writes_)
     {
-        write.completeTransfer();
+        write.completeAll();
         auto page = write.commit();
         at += seat.block_;
         if (at <= rows_)
@@ -616,13 +716,9 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
         auto grant = pool_.tryAdmit(1);
         if (!grant) return std::nullopt;
         const auto &src = *current_.snapshot.pageAt(full);
-        auto write = grant->prepareFreshWrite(grant->assignFrame(), page_.bytes(tail));
+        auto write = grant->prepareFreshWrite(grant->assignFrame(), tail);
         if (!write) throw std::logic_error("Retained clipped backing could not open its original write");
-        for (std::size_t layer = 0; layer < pool_.geometry().layers; ++layer)
-        {
-            const auto slice = PhysicalPagePool::FrameLayer{layer};
-            write->copyLayerNext(slice, src.storage(slice, tail));
-        }
+        copyRows(*write, src, tail);
         backing->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     auto snapshot = backing->commit();
@@ -685,17 +781,14 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
     if (tail_rows)
     {
         const auto &src = *source.pageAt(full);
-        auto write = grant->prepareFreshWrite(grant->assignFrame(), page_.bytes(tail_rows));
+        auto write = grant->prepareFreshWrite(grant->assignFrame(), tail_rows);
         if (!write) throw std::logic_error("Protected clipped block cannot open its original write");
-        for (std::size_t layer = 0; layer < pool_.geometry().layers; ++layer)
-        {
-            const auto slice = PhysicalPagePool::FrameLayer{layer};
-            write->copyLayerNext(slice, src.storage(slice, tail_rows));
-        }
+        copyRows(*write, src, tail_rows);
         replacement->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     install(replacement->commit(), rows);
     private_tail_grant_ = std::move(grant);
+    mapped_pages_ = 0;
     advanceCursorEpoch();
     return true;
 }

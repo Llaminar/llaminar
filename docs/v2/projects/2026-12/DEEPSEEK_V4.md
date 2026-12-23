@@ -46,7 +46,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
 | `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported`. |
 | DSpark (`--mtp-model`) | Implemented but **not admitted** on any backend, pending a redesign: rejected at rank planning, before weights load, with `DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will load from the main GGUF (see issue #94)` (also with `--no-mtp`). Redesign: [#94](https://github.com/Llaminar/llaminar/issues/94). The official checkpoint stores the DSpark drafter under its own `mtp.*` namespace (vLLM and SGLang load target and draft from one checkpoint); the separate draft GGUF used so far is a converter artefact. The CPU and CUDA DSpark code, its model-free replays and the CUDA tiny-pair tests (which construct the runner directly) are retained; `DeepSeekV4DSparkPlanning.PublicPairIsRejectedOnEveryBackend` (preflight, device-free) pins the rejection. |
-| More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
+| More than one request per graph | CPU server: any `--parallel`, also with image prompts. Compressed rows and index keys live in the pages of the shared pool, the raw window and the compressor carry in the seat of each request. Elsewhere rejected (`exactly one request per graph`). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
 Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
@@ -319,6 +319,6 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   workaround is applied.
 - Real-weight CPU-only decode was 0.45 tok/s (UD-IQ1_M, 4K context, GB10); CPU activations at 32K were
   34.4 GB. See the CPU note.
-- Production vLLM features without an equivalent: paged per-sequence pools, 8 concurrent sequences, DSpark
+- Production vLLM features without an equivalent: paged per-sequence pools on GPU, 8 concurrent sequences on GPU, DSpark
   dynamic depth, an FP8 E4M3 block weight type rebuilt from the BF16 copy, cached-token usage reporting, and
   a row-sharded indexer under TP (`indexer_tp_shard_min_rows`).

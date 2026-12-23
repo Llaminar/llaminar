@@ -22,7 +22,7 @@ bool PooledKVAppendStage::execute(IDeviceContext *)
     const auto *v = params_.V;
     if (!params_.device_id.is_cpu() || !owner || !k || !v ||
         std::string_view(k->dtype_name()) != "FP32" || std::string_view(v->dtype_name()) != "FP32" ||
-        params_.layer_idx < 0 || params_.layer_idx >= owner->layerCount() ||
+        params_.layer_idx < 0 || static_cast<std::size_t>(params_.layer_idx) >= owner->pageLayout().sections.size() ||
         params_.row_offset < 0 || params_.live_rows <= 0)
     {
         LOG_ERROR("[PooledKVAppendStage] Expected original CPU block owner and exact FP32 projection");
@@ -41,11 +41,11 @@ bool PooledKVAppendStage::execute(IDeviceContext *)
         LOG_ERROR("[PooledKVAppendStage] Live row interval exceeds the original FP32 projection storage");
         return false;
     }
-    const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.layer_idx)};
-    owner->writeLayer(layer, {keys + first * width, rows * width}, {values + first * width, rows * width},
+    const PhysicalPagePool::FrameSection section{static_cast<std::size_t>(params_.layer_idx)};
+    owner->writeLayer(section, {keys + first * width, rows * width}, {values + first * width, rows * width},
         params_.kv_rotation, params_.turboquant_ctx);
     // Without an attention reader the written layer is complete as is.
-    if (params_.completes_layer && !owner->consumeLayer(layer, [](const CPUNativePagedKVView &) { return true; }))
+    if (params_.completes_layer && !owner->consumeLayer(section, [](const CPUNativePagedKVView &) { return true; }))
     {
         LOG_ERROR("[PooledKVAppendStage] KV-only pooled layer could not complete");
         return false;

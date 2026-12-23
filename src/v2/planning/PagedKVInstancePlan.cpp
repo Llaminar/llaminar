@@ -17,15 +17,22 @@ std::size_t PagedKVForwardWorkspacePlan::maxSuffixBlocks(int page_tokens) const
     return 1 + (static_cast<std::size_t>(max_rows) + page_tokens - 2) / page_tokens;
 }
 
-std::size_t PagedKVForwardWorkspacePlan::physicalBytes(int page_tokens, DeviceId device,
-    CPUStoragePlacement placement) const
+KVPageSection PagedKVForwardWorkspacePlan::attentionSection(KVStorageFormat format) const
 {
+    return KVNativeStorageLayout::forCPUPages(format, heads, dimension).page().section();
+}
+
+std::size_t PagedKVForwardWorkspacePlan::physicalBytes(const PageFrameLayout &page,
+    const CPUFP32PagedKVTableGeometry &table, DeviceId device, CPUStoragePlacement placement) const
+{
+    const auto with_kv = heads ? std::count(page.sections.begin(), page.sections.end(), attentionSection(table.format)) : 0;
+    const auto mapped_pages = with_kv == static_cast<std::ptrdiff_t>(page.sections.size()) ? 0 : table.page_capacity;
     static_assert(alignof(PooledKVBlockForward) <= AlignedVector<std::byte>::ALIGNMENT);
     if (!seats || seats > std::numeric_limits<std::size_t>::max() / sizeof(PooledKVBlockForward))
         throw std::invalid_argument("Paged KV forward workspace seat count is not representable");
     const auto objects = CPUStorageRoot<std::byte>(seats * sizeof(PooledKVBlockForward),
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    const auto work = PooledKVBlockForward::physicalBytes(maxSuffixBlocks(page_tokens), device, placement);
+    const auto work = PooledKVBlockForward::physicalBytes(maxSuffixBlocks(table.page_tokens), mapped_pages, device, placement);
     if (work > (std::numeric_limits<std::size_t>::max() - objects) / seats)
         throw std::overflow_error("Paged KV forward workspace BOM overflows");
     return objects + work * seats;
@@ -34,13 +41,15 @@ std::size_t PagedKVForwardWorkspacePlan::physicalBytes(int page_tokens, DeviceId
 void PagedKVForwardWorkspacePlan::validate(const PhysicalPagePoolGeometry &pool,
     const CPUFP32PagedKVTableGeometry &table, DeviceId device) const
 {
-    const auto native = KVNativeStorageLayout::forCPUPages(table.format, heads, dimension)
-        .archivePayload(table.page_tokens).totalBytes();
+    const auto &sections = pool.page.sections;
+    const bool has_kv = !heads ||
+        std::find(sections.begin(), sections.end(), attentionSection(table.format)) != sections.end();
     const auto suffix = maxSuffixBlocks(table.page_tokens);
     if (!device.is_cpu() || !seats || seats > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         seats > pool.request_records || seats > table.bank_count / 2 ||
-        suffix > pool.max_pages_per_request || suffix > table.page_capacity || native != pool.layerBytes())
-        throw std::invalid_argument("Paged KV workspace is outside the admitted native block and publication envelope");
+        suffix > pool.max_pages_per_request || suffix > table.page_capacity ||
+        pool.page.tokens != table.page_tokens || !has_kv)
+        throw std::invalid_argument("Paged KV workspace is outside the admitted page content and publication envelope");
 }
 
 std::optional<PagedKVInstancePlan> planPagedKVInstance(
@@ -53,8 +62,8 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     if (policy.page_tokens <= 0 || !policy.bank_count || !policy.readers_per_bank ||
         !policy.request_records)
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");
-    if (remaining.frame_bytes == 0 || remaining.max_pages_per_request == 0)
-        throw std::invalid_argument("Paged KV instance budget requires exact frame and per-request geometry");
+    if (remaining.max_pages_per_request == 0)
+        throw std::invalid_argument("Paged KV instance budget requires exact per-request geometry");
     auto pool_budget = remaining;
     pool_budget.request_records = policy.request_records;
     if (config.pool_cap_bytes > 0)
@@ -81,7 +90,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     if (policy.forward_workspaces)
     {
         policy.forward_workspaces->validate(pool_geometry, make_table(1), device);
-        forward_bytes = policy.forward_workspaces->physicalBytes(policy.page_tokens, device, placement);
+        forward_bytes = policy.forward_workspaces->physicalBytes(pool_geometry.page, make_table(1), device, placement);
         if (forward_bytes > remaining.remaining_budget_bytes) return std::nullopt;
     }
     const auto pool_table_budget = remaining.remaining_budget_bytes - forward_bytes;
@@ -119,9 +128,9 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const auto total = price(smallest);
     if (!total)
         throw std::logic_error("Paged KV exact seat changed after pricing");
-    if (config.diskEnabled() && !PooledPrefixStore::slotCount(config.disk_cap_bytes, pool_geometry.frame_bytes))
+    if (config.diskEnabled() && !PooledPrefixStore::slotCount(config.disk_cap_bytes, pool_geometry.page.bytes()))
         throw std::invalid_argument("--prefix-cache-disk-budget-mb gives " + std::to_string(config.disk_cap_bytes) +
-            " bytes, which cannot hold one KV page of " + std::to_string(pool_geometry.frame_bytes) +
+            " bytes, which cannot hold one KV page of " + std::to_string(pool_geometry.page.bytes()) +
             " bytes and its index");
     PagedKVInstancePlan plan;
     plan.pool_geometry = pool_geometry;
@@ -139,15 +148,15 @@ struct PackedCPUServingInputs
     const PhysicalMemoryBOM &mandatory;
     const PagedKVTierLimits &config;
     const ServingGeometry &geometry;
-    int seats, context, layers, shifted_layers, heads, dimension;
-    KVStorageFormat format;
+    int seats, context;
+    const ServingPageContent &content;
     CPUStoragePlacement placement;
 };
 
 /**
  * @brief Price the packed instance of every role within one complete budget.
  *
- * With `shifted_layers == 0` only the main instance exists. Otherwise the
+ * Without a shifted history only the main instance exists. Otherwise the
  * bound is split between the roles by their per-token frame bytes (same head
  * geometry, so in proportion to their layer counts): both roles then reach
  * the same token capacity, and neither borrows the other's frames.
@@ -156,8 +165,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
 {
     const auto device = in.mandatory.resource().device;
     if (!device.is_cpu() || in.mandatory.bytes(PhysicalMemoryOwner::KVCache) != 0 ||
-        in.seats <= 0 || in.context <= 0 || in.layers <= 0 || in.shifted_layers < 0 ||
-        in.heads <= 0 || in.dimension <= 0)
+        in.seats <= 0 || in.context <= 0 || in.content.main.empty() || in.content.heads < 0 || in.content.dimension < 0)
         throw std::invalid_argument("Packed CPU serving requires a non-KV CPU BOM and positive model/seat geometry");
     std::string refusal;
     if (!in.config.valid(&refusal)) throw std::invalid_argument(refusal);
@@ -177,13 +185,12 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             .request_records = 2 * count + 2,
             .forward_workspaces = PagedKVForwardWorkspacePlan{
                 .seats = count, .max_rows = std::min(in.context, in.geometry.chunk_tokens),
-                .heads = in.heads, .dimension = in.dimension,
+                .heads = in.content.heads, .dimension = in.content.dimension,
             },
-            .format = in.format,
+            .format = in.content.format,
             .role = role,
         };
     };
-    const auto native = KVNativeStorageLayout::forCPUPages(in.format, in.heads, in.dimension);
     const auto context_blocks = 1 + static_cast<std::size_t>(in.context - 1) / page_tokens;
     // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
     // not just its payload frames. The BOM already accounts for retained credits.
@@ -191,7 +198,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     // Every candidate must hold at least one full-context request
     // (max_pages_per_request); planPagedKVInstance returns empty otherwise.
     // The main instance owns the disk tier. Its slots hold both halves of a page.
-    const auto plan_role = [&](std::size_t limit, int layers, PagedKVPageRole role,
+    const auto plan_role = [&](std::size_t limit, PagedKVPageRole role,
                                std::optional<std::size_t> prompts = {}) -> std::optional<PagedKVInstancePlan> {
         if (!limit) return std::nullopt;
         auto bounded = in.config;
@@ -202,20 +209,21 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             bounded.disk_dir.clear();
         }
         const auto records = policy_for(role, 0).request_records;
-        const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
-            static_cast<std::size_t>(layers), records, context_blocks + 4);
+        const PagedKVPoolBudget budget{.remaining_budget_bytes = limit,
+            .page = {.tokens = page_tokens, .sections = role == PagedKVPageRole::Main ? in.content.main : in.content.shifted},
+            .request_records = records, .max_pages_per_request = context_blocks + 4};
         // An idle prompt worth keeping spans several pages. Scaling the index
         // with the pool keeps its metadata negligible in a small one.
-        const auto idle = prompts.value_or(std::min(in.config.idle_prefixes, limit / budget.frame_bytes / 8));
+        const auto idle = prompts.value_or(std::min(in.config.idle_prefixes, limit / budget.page.bytes() / 8));
         auto plan = planPagedKVInstance(bounded, budget, policy_for(role, idle), device, in.placement);
         if (plan) plan->idle_prefixes = idle;
         return plan;
     };
     const auto plan_within = [&](std::size_t limit) -> std::optional<PackedCPUServingRolePlans> {
         if (!limit) return std::nullopt;
-        if (!in.shifted_layers)
+        if (in.content.shifted.empty())
         {
-            auto main = plan_role(limit, in.layers, PagedKVPageRole::Main);
+            auto main = plan_role(limit, PagedKVPageRole::Main);
             if (!main) return std::nullopt;
             return PackedCPUServingRolePlans{.main = std::move(*main), .shifted = {}};
         }
@@ -225,20 +233,20 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
         // then never runs out before the main pool does. Fixed per-instance
         // metadata is why the split is searched rather than proportional.
         const auto split = [&](std::size_t main_limit) -> std::optional<PackedCPUServingRolePlans> {
-            auto main = plan_role(main_limit, in.layers, PagedKVPageRole::Main);
+            auto main = plan_role(main_limit, PagedKVPageRole::Main);
             if (!main || main->total_bytes > limit) return std::nullopt;
-            auto shifted = plan_role(limit - main->total_bytes, in.shifted_layers, PagedKVPageRole::Shifted, main->idle_prefixes);
+            auto shifted = plan_role(limit - main->total_bytes, PagedKVPageRole::Shifted, main->idle_prefixes);
             const auto needed = main->pool_geometry.frames + pooledShiftedSpareFrames(count + main->idle_prefixes);
             if (!shifted || shifted->pool_geometry.frames < needed) return std::nullopt;
             return PackedCPUServingRolePlans{.main = std::move(*main), .shifted = std::move(*shifted)};
         };
         // The smallest main bound that holds one full-context request.
-        if (!plan_role(limit, in.layers, PagedKVPageRole::Main)) return std::nullopt;
+        if (!plan_role(limit, PagedKVPageRole::Main)) return std::nullopt;
         std::size_t low = 0, high = limit; // main plan absent at low, present at high
         while (high - low > 1)
         {
             const auto mid = low + (high - low) / 2;
-            if (plan_role(mid, in.layers, PagedKVPageRole::Main))
+            if (plan_role(mid, PagedKVPageRole::Main))
                 high = mid;
             else
                 low = mid;
@@ -290,24 +298,26 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
 }
 } // namespace
 
-std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
-    int seats, int context, int layers, int heads, int dimension, KVStorageFormat format, CPUStoragePlacement placement)
+ServingPageContent ServingPageContent::attention(int layers, int shifted_layers, int heads, int dimension,
+    KVStorageFormat format, std::optional<KVPageSection> index)
 {
-    auto plans = planPackedCPUServingRoles({mandatory, config, geometry, seats, context, layers, 0,
-        heads, dimension, format, placement});
-    if (!plans) return std::nullopt;
-    return std::move(plans->main);
+    if (layers <= 0 || shifted_layers < 0)
+        throw std::invalid_argument("Serving pages need at least one attention layer");
+    const auto section = KVNativeStorageLayout::forCPUPages(format, heads, dimension).page().section();
+    ServingPageContent content{.shifted = std::vector(static_cast<std::size_t>(shifted_layers), section),
+        .heads = heads, .dimension = dimension, .format = format};
+    for (int layer = 0; layer < layers; ++layer)
+    {
+        content.main.push_back(section);
+        if (index) content.main.push_back(*index);
+    }
+    return content;
 }
 
-std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoleKV(
+std::optional<PackedCPUServingRolePlans> planPackedCPUServing(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
-    int seats, int context, int layers, int shifted_layers, int heads, int dimension, KVStorageFormat format,
-    CPUStoragePlacement placement)
+    int seats, int context, const ServingPageContent &content, CPUStoragePlacement placement)
 {
-    if (shifted_layers <= 0)
-        throw std::invalid_argument("Packed CPU MTP serving requires a positive shifted layer count");
-    return planPackedCPUServingRoles({mandatory, config, geometry, seats, context, layers, shifted_layers,
-        heads, dimension, format, placement});
+    return planPackedCPUServingRoles({mandatory, config, geometry, seats, context, content, placement});
 }
 } // namespace llaminar2

@@ -180,9 +180,8 @@ struct ModelCapabilities
 constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) noexcept
 {
     // These builders implement the pooled QwenGraphBase append/read contract.
-    // Sparse Qwen4exp layers and independent builders have their own storage.
     if (architecture == "qwen2" || architecture == "qwen3" ||
-        architecture == "qwen35" || architecture == "qwen35moe")
+        architecture == "qwen35" || architecture == "qwen35moe" || architecture == "qwen4exp")
         return {.packed_cpu_kv = true};
     if (architecture == kDeepSeekV4Architecture)
     {
@@ -215,6 +214,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
                               "load from the main GGUF (see issue #94)";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
+        caps.packed_cpu_kv = true;
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
@@ -224,6 +224,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
     if (architecture == kNemoChonkArchitecture)
     {
         ModelCapabilities caps;
+        caps.packed_cpu_kv = true;
         caps.chat_template = ModelChatTemplateSource::MistralV15Native;
         caps.nongated_routed_experts = true;
         // NemoChonk propagates a 3xH Hyper-Connections trunk between layers;

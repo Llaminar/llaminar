@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "execution/serving/JoinedServingSeatState.h"
 #include "DeviceGraphExecutor.h"
 #include "ForwardGraphSubmissionIntent.h"
 #include "execution/mtp/MTPSidecarCaptureLayout.h"
@@ -45,6 +46,7 @@ namespace llaminar2
 {
     class PhysicalMemoryAuthority;
     class PooledKVBlockForward;
+    class CPUServingStateBank;
     class IGDNLiveStateSource;
     // Forward declarations
     class TensorBase;
@@ -783,6 +785,14 @@ namespace llaminar2
          * All bindings must share the SAME pool and table (one PMA instance).
          */
         const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
+        /** @brief Fixed-size state of the serving seats of a model that lays it out itself, or null. */
+        CPUServingStateBank *serving_state = nullptr;
+        /** @return The seats of a serving step in row order, one per request; empty outside serving. */
+        std::vector<PooledKVBlockForward *> servingSeats() const
+        {
+            if (pooled_kv) return {pooled_kv};
+            return pooled_kv_group ? *pooled_kv_group : std::vector<PooledKVBlockForward *>{};
+        }
         /**
          * @brief Live recurrent (GDN) state when it is not owned by @p kv_cache.
          *
@@ -1162,6 +1172,9 @@ namespace llaminar2
          */
         virtual void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
         { (void)cache; (void)publicationStream; }
+
+        /** @return Fixed-size state that a serving seat keeps in the arena, beside the seat banks. */
+        virtual std::vector<ServingSeatPiece> servingSeatPieces() const { return {}; }
 
         /** @brief Admitted arena roots that receive a request's prompt-embedding replacement rows. */
         struct PromptEmbeddingBank

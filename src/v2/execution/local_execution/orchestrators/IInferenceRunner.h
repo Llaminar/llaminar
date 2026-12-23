@@ -1288,7 +1288,7 @@ namespace llaminar2
      */
     class PooledKVBlockForward;
     class IServingMTPExecutor;
-    class CPUServingRecurrentStateBank;
+    class IServingSeatState;
     class IInferenceRunner
     {
     public:
@@ -3293,19 +3293,23 @@ namespace llaminar2
         {
             (void)binding;
         }
-        /** @brief Geometry of the KV pages this runner serves from. @return False without a paged pool. */
-        virtual bool pooledKVCacheGeometry(int &kv_heads, int &head_dim,
-                                           int &layers) const
-        {
-            (void)kv_heads; (void)head_dim; (void)layers;
-            return false;
-        }
-
         /**
-         * @brief Request-owned recurrent state of the pooled serving route.
-         * @return The seat bank of a hybrid model on its packed pool, else null.
+         * @brief Size the workspace for all graphs of a serving session, once for the runner.
+         *
+         * Most models declare their graphs when the runner is built. A model whose graphs cannot
+         * exist without the pages and state of a seat declares them here, with every seat.
+         * @param shifted Seat of the MTP predictor's history, or null.
          */
-        virtual CPUServingRecurrentStateBank *servingRecurrentStateBank() { return nullptr; }
+        virtual bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+        {
+            (void)seats, (void)shifted;
+            return true;
+        }
+        /**
+         * @brief State of the serving seats that does not grow with the context.
+         * @return The bank of a runner that serves from the paged pool, or null when its model has no such state.
+         */
+        virtual IServingSeatState *servingSeatState() { return nullptr; }
 
         /**
          * @brief Seat-addressed MTP rounds of the pooled serving route.

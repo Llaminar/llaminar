@@ -791,6 +791,7 @@ namespace llaminar2
         input.pooled_kv = pooled_kv_binding_;
         if (!pooled_kv_binding_group_.empty()) input.pooled_kv_group = &pooled_kv_binding_group_;
         input.gdn_live_state = serving_recurrent_bank_.get();
+        input.serving_state = serving_state_bank_.get();
         if (input.gdn_live_state) input.gdn_live_seats = &serving_row_slots_;
 
         // This forward owns exactly the prepared prefix of the member set.

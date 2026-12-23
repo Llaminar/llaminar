@@ -11,6 +11,7 @@
 #include "planning/PhysicalPagePool.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "PhysicalPagePoolTraceData.h"
+#include "../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <bit>
@@ -92,11 +93,12 @@ public:
         else if (kind == "plan")
         {
             std::string request;
-            size_t ordinal, bytes;
+            size_t ordinal, bytes; // Of the first and only section.
             if (!(input >> name >> request >> ordinal >> bytes) || plans_.contains(name) || !requests_.contains(request)) fail();
             auto &grant = requests_.at(request);
             if (ordinal >= grant.assignedFrames().size()) fail();
-            auto plan = grant.prepareAppend(grant.assignedFrames()[ordinal], bytes);
+            auto plan = grant.prepareAppend(grant.assignedFrames()[ordinal],
+                bytes / pool_->geometry().page.sections.front().row_bytes);
             outcome = plan ? "ready" : "busy";
             if (plan) plans_.emplace(name, std::move(*plan));
         }
@@ -266,7 +268,7 @@ public:
             // Sharing converts the private publication into one immutable shared
             // reference; the original publication remains a pin until dropped.
             shareds_.emplace(name, pages_.at(page).share());
-            outcome = std::to_string(shareds_.at(name).version()) + ":" + std::to_string(shareds_.at(name).bytes());
+            outcome = std::to_string(shareds_.at(name).version()) + ":" + std::to_string(shareds_.at(name).tokens());
         }
         else if (kind == "drop-shared")
         {
@@ -368,7 +370,8 @@ void replay(std::istream &input)
     std::istringstream geometry_line(header);
     std::string version, initial, extra;
     PhysicalPagePoolGeometry geometry;
-    if (!(geometry_line >> version >> geometry.frames >> geometry.frame_bytes >> geometry.request_records >>
+    std::size_t frame_bytes = 0;
+    if (!(geometry_line >> version >> geometry.frames >> frame_bytes >> geometry.request_records >>
         geometry.max_pages_per_request >> initial) ||
         (version != "pma-private-pages-v1" && version != "pma-private-pages-v2") || initial != "empty-zero-generations")
         throw std::invalid_argument("Incompatible private-page trace initial state");
@@ -388,6 +391,8 @@ void replay(std::istream &input)
         table = parsed;
     }
     if (geometry_line >> extra) throw std::invalid_argument("Trailing page/table geometry");
+    // The pages of a table hold K and V of one head with two FP32 coordinates, other pages single bytes.
+    geometry.page = table ? test::kvPage(static_cast<int>(frame_bytes / (4 * sizeof(float))), 1, 2) : test::bytePage(frame_bytes);
     PrivatePageReplay runner(geometry, table);
     std::string line;
     bool ended = false;

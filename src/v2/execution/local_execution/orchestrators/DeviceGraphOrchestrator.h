@@ -81,6 +81,8 @@
 #include "../../mtp/MTPVerifierPolicy.h"
 #include "../../mtp/HostedDeviceGenerationLifecycle.h"
 #include "../../serving/CPUServingRecurrentStateBank.h"
+#include "../../serving/CPUServingStateBank.h"
+#include "../../serving/JoinedServingSeatState.h"
 #include "../../../interfaces/IMPITopology.h"          // For interface-based construction
 #include "../../../interfaces/ICollectiveContext.h"    // For interface-based construction
 #include "../../../config/TPDomain.h"                  // For MultiDomainTPConfig (Phase 6.3)
@@ -758,6 +760,10 @@ namespace llaminar2
          * ring cache.
          */
         std::unique_ptr<CPUServingRecurrentStateBank> serving_recurrent_bank_;
+        /** The same for a model that lays out its request state itself. */
+        std::unique_ptr<CPUServingStateBank> serving_state_bank_;
+        /** @brief The recurrent bank and what the graph keeps in its arena for every seat, if it does. */
+        std::unique_ptr<JoinedServingSeatState> serving_joined_state_;
         /** Original startup-owned packed CPU seat for this request. */
         PooledKVBlockForward *pooled_kv_binding_ = nullptr;
         /** Original seats for one compact grouped decoder forward. */
@@ -4295,8 +4301,8 @@ namespace llaminar2
             resetInferenceState(
                 InferenceStateResetRequest::requestBoundary("clear_cache"));
             // A cleared runner starts every request seat from zero recurrent state.
-            if (serving_recurrent_bank_)
-                serving_recurrent_bank_->resetAll();
+            if (auto *state = servingSeatState())
+                state->resetAll();
         }
 
         /** @copydoc IInferenceRunner::purgePrefixCache */
@@ -4760,18 +4766,6 @@ namespace llaminar2
         {
             setPooledDecodeBinding(binding);
         }
-        bool pooledKVCacheGeometry(int &kv_heads, int &head_dim,
-                                   int &layers) const override
-        {
-            if (!graph_builder_ || !packed_cpu_serving_kv_) return false;
-            kv_heads = n_kv_heads();
-            head_dim = graph_builder_->config().head_dim;
-            // The pool holds attention layers only; recurrent layers of a
-            // hybrid model live in the serving recurrent bank.
-            layers = serving_recurrent_bank_ ? serving_recurrent_bank_->attentionLayers() : n_layers();
-            return kv_heads > 0 && head_dim > 0 && layers > 0;
-        }
-
         /**
          * @brief Get cache statistics
          */
@@ -7405,8 +7399,15 @@ namespace llaminar2
 
         // ----- Pooled serving MTP (DeviceGraphOrchestratorServingMTP.cpp) -----
     public:
-        /** @copydoc IInferenceRunner::servingRecurrentStateBank */
-        CPUServingRecurrentStateBank *servingRecurrentStateBank() override { return serving_recurrent_bank_.get(); }
+        /** @copydoc IInferenceRunner::declareServingWorkspace */
+        bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted) override;
+        /** @copydoc IInferenceRunner::servingSeatState */
+        IServingSeatState *servingSeatState() override
+        {
+            if (serving_joined_state_) return serving_joined_state_.get();
+            if (serving_recurrent_bank_) return serving_recurrent_bank_.get();
+            return serving_state_bank_.get();
+        }
         /** @copydoc IInferenceRunner::servingMTPExecutor */
         IServingMTPExecutor *servingMTPExecutor() override;
         /** @copydoc IServingMTPExecutor::bindServingMTP */
@@ -7429,6 +7430,8 @@ namespace llaminar2
         bool pooledServingMTP() const;
         /** @return Most shifted rows one predictor transaction carries (condition rows and input mailbox). */
         std::size_t servingShiftedRowGroup() const;
+        /** @return RoPE position of the next shifted row of a seat. */
+        int servingShiftedPosition(const PooledKVBlockForward &seat) const;
         /**
          * @brief Drop every predictor graph bound to a pooled shifted seat.
          *

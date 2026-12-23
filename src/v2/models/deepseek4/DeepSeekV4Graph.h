@@ -168,6 +168,8 @@ public:
     std::optional<PromptEmbeddingBank> promptEmbeddingBank() const override;
 
 private:
+    /** @brief Give the stages of one layer the state of the requests that a CPU serving step computes. */
+    void bindServingState(ComputeGraph &graph, int layer, const std::string &prefix) const;
     /**
      * @brief Typed per-layer graph producer frontiers populated during construction.
      *

@@ -1892,7 +1892,9 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(),predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
+            // The serving seat of the predictor's history is one participant with all heads.
+            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+                !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer()!=GraphAttentionConsumer::Dense || batch_size!=1 || first_seq_idx!=0 ||
@@ -2067,7 +2069,9 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(), predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
+            // The serving seat of the predictor's history is one participant with all heads.
+            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+                !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer() != GraphAttentionConsumer::Dense || batch_size != 1 ||

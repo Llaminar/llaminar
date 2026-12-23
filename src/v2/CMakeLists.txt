@@ -2297,6 +2297,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorProjectionLayout.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorGlobalBindings.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.cpp
+    execution/compute_stages/stages/qwen4exp/PooledSparseAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/ServingRowHistoryStage.cpp
     execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/ImmutableLookupStage.cpp
     execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.cpp
@@ -2524,6 +2526,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/SingleRequestSession.cpp
     execution/serving/ServingMTPWindow.cpp
     execution/serving/CPUServingRecurrentStateBank.cpp
+    execution/serving/CPUServingStateBank.cpp
+    execution/serving/JoinedServingSeatState.cpp
     execution/serving/CPUServingMTPState.cpp
     execution/serving/PooledServingSlotOwner.cpp
     execution/serving/PooledRecurrentCheckpoints.cpp

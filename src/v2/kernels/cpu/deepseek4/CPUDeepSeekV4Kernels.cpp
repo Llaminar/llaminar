@@ -11,6 +11,7 @@
  * raw rows and O(ratio) compressor state persist besides the pools. The
  * only heap use is the indexer's per-row (visible blocks) score vector.
  */
+#include "kernels/cpu/attention/CPUPagedRows.h"
 #include "../../deepseek4/DeepSeekV4Kernels.h"
 #include "../../deepseek4/DeepSeekV4DSparkKernels.h"
 #include "../../deepseek4/DeepSeekV4Math.h"
@@ -444,7 +445,7 @@ public:
     void compressorPool(const CompressorPoolArgs &a, void *) const override
     {
         const auto &g = a.geometry;
-        require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool,
+        require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && (a.pool || a.pages),
                 "compressorPool requires operands");
         require(g.headDim <= kMaxHeadDim && (g.stream == CompressedStream::Indexer
                     ? PackedIndexerKeyFormat{g.headDim}.valid()
@@ -471,7 +472,7 @@ public:
             const int pos = start + r;
             if ((pos + 1) % g.ratio != 0) return;
             const int block = pos / g.ratio;
-            require(block < g.poolRows, "compressed pool capacity exceeded");
+            require(block < (a.pages ? a.pages->rows() : g.poolRows), "compressed pool capacity exceeded");
             float out[kMaxHeadDim];
             const int first = block * g.ratio;
             const int entries = g.overlap() ? 2 * g.ratio : g.ratio;
@@ -504,7 +505,8 @@ public:
             const float inv = 1.0f / sqrtf(static_cast<float>(ss / d) + a.eps);
             for (int c = 0; c < d; ++c) out[c] = out[c] * inv * a.gain[c];
             rotateTail(out, d, a.rope, block * g.ratio, false);
-            std::uint8_t *entry = a.pool + static_cast<std::size_t>(block) * entryBytes;
+            auto *entry = a.pages ? reinterpret_cast<std::uint8_t *>(a.pages->fresh(block))
+                                  : a.pool + static_cast<std::size_t>(block) * entryBytes;
             if (g.stream == CompressedStream::Attention)
                 qat::packKVEntry({d, g.ropeDim}, out, entry);
             else
@@ -533,7 +535,7 @@ public:
 
     void indexerTopK(const IndexerTopKArgs &a, void *) const override
     {
-        require(a.positions && a.query && a.weights && a.pool && a.selected && a.topK > 0 && a.format.valid(),
+        require(a.positions && a.query && a.weights && (a.pool || a.pages) && a.selected && a.topK > 0 && a.format.valid(),
                 "indexerTopK requires operands");
         const int rows = liveRows(a.extent);
         // The CPU bundle scores every row at once; an optional score publication
@@ -543,7 +545,7 @@ public:
         const int blocks = a.format.scaleCount();
         const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
         forTasks(rows, [&](int r) {
-            const int visible = std::min((a.positions[r] + 1) / a.ratio, a.poolRows);
+            const int visible = std::min((a.positions[r] + 1) / a.ratio, a.pages ? a.pages->rows() : a.poolRows);
             std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(visible));
             const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
             const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
@@ -553,7 +555,8 @@ public:
             {
                 // Decode the key once (unscaled E2M1 values + block scales);
                 // the per-head arithmetic below is qat::indexerDot's order.
-                const std::uint8_t *entry = a.pool + static_cast<std::size_t>(b) * entryBytes;
+                const auto *entry = a.pages ? reinterpret_cast<const std::uint8_t *>((*a.pages)(b))
+                                            : a.pool + static_cast<std::size_t>(b) * entryBytes;
                 for (int c = 0; c < dim; c += 2)
                 {
                     key[c] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] & 0xFu));
@@ -597,7 +600,7 @@ public:
         require(a.positions && a.query && a.chunkKV && a.rawRing && a.sinks && a.output && a.window > 0 &&
                     a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim,
                 "sparseAttention requires operands and a representable record format");
-        require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0),
+        require(a.access == CompressedAccess::None || ((a.pool || a.pages) && a.ratio > 0),
                 "compressed access requires a pool and ratio");
         require(a.access != CompressedAccess::Selected || (a.selected && a.topK > 0),
                 "selected access requires indexer output");
@@ -631,6 +634,10 @@ public:
                 decodeKVEntry(a.format, entry, decoded);
                 attend(decoded);
             };
+            const auto attendBlock = [&](int block) {
+                attendPacked(a.pages ? reinterpret_cast<const std::uint8_t *>((*a.pages)(block))
+                                     : a.pool + static_cast<std::size_t>(block) * entryBytes);
+            };
             // Image spans widen the raw window to the whole span (both
             // directions); span keys are in this chunk (spans never straddle).
             const auto span = imageSpanExtent(a.tokens, rows, r, a.imageIds);
@@ -643,13 +650,13 @@ public:
             if (a.access == CompressedAccess::All)
             {
                 const int visible = (pos + 1) / a.ratio;
-                for (int b = 0; b < visible; ++b) attendPacked(a.pool + static_cast<std::size_t>(b) * entryBytes);
+                for (int b = 0; b < visible; ++b) attendBlock(b);
             }
             else if (a.access == CompressedAccess::Selected)
             {
                 const std::int32_t *sel = a.selected + static_cast<std::size_t>(r) * a.topK;
                 for (int i = 0; i < a.topK; ++i)
-                    if (sel[i] >= 0) attendPacked(a.pool + static_cast<std::size_t>(sel[i]) * entryBytes);
+                    if (sel[i] >= 0) attendBlock(sel[i]);
             }
             for (int c = 0; c < dim; ++c) out[c] /= l;
             rotateTail(out, dim, a.rope, pos, true);

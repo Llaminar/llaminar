@@ -87,7 +87,8 @@ struct PooledSeatRequest
     int slot = -1;
     std::uint64_t request_id = 0;
     std::string_view retention;           ///< The client's prompt_cache_retention or TTL; may be empty.
-    std::span<const std::int32_t> prompt;
+    std::span<const std::int32_t> prompt; ///< What identifies the prompt, token by token.
+    std::span<const std::pair<int, int>> whole = {}; ///< Prompt ranges that one step computes together.
     int peak_rows = 0;                    ///< Most KV rows the request can reach.
 };
 
@@ -170,7 +171,7 @@ public:
      * A hit then restores pages and recurrent state at one saved boundary, and
      * prefill stops at each boundary to save it.
      */
-    void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+    void bindRecurrent(IServingSeatState &seats, std::size_t images, DeviceId device,
         std::shared_ptr<PhysicalMemoryAuthority> authority);
 
     PooledAdmission admissionVerdict(int prompt_rows, int peak_rows, std::string &reason) override;
@@ -213,6 +214,7 @@ private:
         int peak_rows = 0;
         std::uint64_t age = 0;        ///< Admission order; larger is younger.
         std::vector<int> boundaries;  ///< Recurrent states the prefill still has to save.
+        std::vector<std::pair<int, int>> whole; ///< Prompt ranges without a boundary inside.
         bool reserved = false;        ///< The cache holds few enough prompts for this one to run.
         bool from_disk = false;       ///< A part of its prefix was read for this request.
         std::shared_ptr<PooledPrefixCache::Load> load; ///< The read this seat waits for.
@@ -285,7 +287,7 @@ private:
     const int slots_;
     const std::size_t page_tokens_;
     const PooledPrefixReuse reuse_;
-    CPUServingRecurrentStateBank *recurrent_ = nullptr;
+    IServingSeatState *recurrent_ = nullptr;
     std::unique_ptr<PooledPrefixCache> cache_;
     std::uint64_t admissions_ = 0;
     std::uint64_t suspensions_ = 0;

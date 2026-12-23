@@ -605,6 +605,8 @@ namespace llaminar2::test
             return true;
         }
 
+        /** @brief Recorded traces carry no images. */
+        bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override { return !rows; }
         /** @brief Recorded traces carry no MTP rounds: replay is ordinary decode. */
         const ServingMTPBinding *servingMTP() const override { return nullptr; }
         const float *servingRowLogits(int row) const override

@@ -19,10 +19,16 @@
 #include "backends/BackendManager.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "execution/PromptEmbeddingRows.h"
 #include "kernels/kvcache/KVStorageLayout.h"
+#include "models/deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/ServingStepTrace.h"
+#include "utils/TinyModelGGUF.h"
+#ifdef LLAMINAR_TEST_QWEN4EXP_LAYERS
+#include "utils/ReducedQwen4ExpGGUF.h"
+#endif
 #include "utils/TestOrchestrationHelper.h"
 
 #include <cstddef>
@@ -37,6 +43,7 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <vector>
 
 namespace llaminar2::test
@@ -121,6 +128,8 @@ namespace llaminar2::test
             virtual std::string defaultModel() const { return "models/qwen2.5-0.5b-instruct-q4_0.gguf"; }
             virtual const char *modelOverrideVariable() const { return "LLAMINAR_CB_TEST_MODEL"; }
             virtual void adjust(OrchestrationConfig &) const {}
+            /** @brief Requests that the runner must be able to serve at the same time. */
+            virtual int capacity() const { return kCapacity; }
 
             void SetUp() override
             {
@@ -154,7 +163,7 @@ namespace llaminar2::test
                 runner_ = TestOrchestrationHelper::create(config);
                 ASSERT_NE(runner_, nullptr);
                 ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
-                ASSERT_GE(runner_->servingBatchCapacity(), kCapacity)
+                ASSERT_GE(runner_->servingBatchCapacity(), capacity())
                     << "runner does not serve continuous batches";
             }
 
@@ -191,10 +200,8 @@ namespace llaminar2::test
                             EXPECT_TRUE(runner_->submitServingRequest(request));
                     if (auto it = cancels.find(step); it != cancels.end())
                         runner_->cancelServingRequest(it->second);
-                    std::uint64_t committed = 0;
                     for (const auto &event : runner_->stepServingBatch())
                     {
-                        committed += event.tokens.size();
                         Outcome &outcome = outcomes[event.id];
                         if (!event.tokens.empty() && outcome.first_token_step < 0)
                             outcome.first_token_step = step;
@@ -302,6 +309,7 @@ namespace llaminar2::test
                 {
                     auto &outcome = outcomes[request.id];
                     runner_->setSamplingParams(request.sampling);
+                    if (request.prompt_rows) EXPECT_TRUE(runner_->setNextPromptEmbeddingRows(request.prompt_rows));
                     EXPECT_TRUE(runner_->prefill(request.prompt)) << runner_->lastError();
                     while (outcome.tokens.size() < static_cast<std::size_t>(request.max_new_tokens))
                     {
@@ -1864,6 +1872,231 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingHybridDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
     TEST_F(PooledCPUBatchingMoEDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
 
+    /** @brief A file with a tiny random model; it exists as long as the process. */
+    class TinyModelFile
+    {
+    public:
+        explicit TinyModelFile(void (*write)(const std::string &))
+        {
+            const int file = ::mkstemps(path_.data(), 5);
+            if (file < 0) throw std::runtime_error("cannot create a model file");
+            ::close(file);
+            write(path_);
+        }
+        ~TinyModelFile() { ::unlink(path_.c_str()); }
+        const std::string &path() const { return path_; }
+
+    private:
+        std::string path_ = "/tmp/llaminar-cb-model-XXXXXX.gguf";
+    };
+
+    /** @brief Pages: K, V and indexer keys of its sparse attention. Seats: the history of its gated delta products. */
+    struct NemoChonkModel
+    {
+        static constexpr const char *kName = "NemoChonk";
+        static constexpr void (*write)(const std::string &) = writeTinyNemoChonk;
+        static constexpr int kPage = 16;
+        static constexpr std::size_t kSmallPoolMB = 5;
+        static constexpr std::size_t kTightPoolBytes = 5ull << 19;
+        static constexpr int kTightPrompt = 230, kTightOutput = 14;
+    };
+    /** @brief Pages: compressed kv and indexer keys. Seats: the raw window and the rows its compressors carry. */
+    struct DeepSeekV4Model
+    {
+        static constexpr const char *kName = "DeepSeekV4";
+        static constexpr void (*write)(const std::string &) = writeTinyDeepSeekV4;
+        static constexpr int kPage = 128; ///< One row of its coarsest compressor.
+        static constexpr std::size_t kSmallPoolMB = 10;
+        static constexpr std::size_t kTightPoolBytes = 256ull << 10;
+        static constexpr int kTightPrompt = 250, kTightOutput = 140; ///< Two pages each at first, four at the end.
+    };
+#ifdef LLAMINAR_TEST_QWEN4EXP_LAYERS
+    /** @brief Pages: K, V and index keys. Seats: GDN state, the raw rows of the index and n-gram histories. */
+    struct Qwen4ExpModel
+    {
+        static constexpr const char *kName = "Qwen4Exp";
+        static constexpr void (*write)(const std::string &) = writeReducedQwen4ExpMain;
+        static constexpr int kPage = 16;
+        static constexpr std::size_t kSmallPoolMB = 160;
+        static constexpr std::size_t kTightPoolBytes = 3ull << 20;
+        static constexpr int kTightPrompt = 230, kTightOutput = 14;
+    };
+    using OwnStateModels = ::testing::Types<Qwen4ExpModel>;
+#else
+    using OwnStateModels = ::testing::Types<NemoChonkModel, DeepSeekV4Model>;
+#endif
+    struct OwnStateModelNames
+    {
+        template <class Model>
+        static std::string GetName(int) { return Model::kName; }
+    };
+
+    /** @brief A model that fixes the form of its attention state itself. No KV codec applies. */
+    template <class Model>
+    class PooledCPUBatchingOwnState : public PooledCPUBatchingHybrid
+    {
+    protected:
+        const char *codec() const override { return "auto"; }
+        std::string defaultModel() const override
+        {
+            static const TinyModelFile file(Model::write);
+            return file.path();
+        }
+        const char *modelOverrideVariable() const override { return ""; } // The pool sizes fit this file only.
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledCPUBatchingHybrid::adjust(config);
+            config.prefill_max_bucket_size = std::max(64, Model::kPage);
+        }
+    };
+    template <class Model, bool kDisk>
+    class PooledOwnStatePrefix : public PooledPrefix<PooledCPUBatchingOwnState<Model>, false, kDisk>
+    {
+    protected:
+        const char *codec() const override { return "auto"; }
+        int pageEnd() const override { return 150 / Model::kPage * Model::kPage; }
+        std::size_t smallPoolMB() const override { return Model::kSmallPoolMB; }
+    };
+    template <class Model>
+    class PooledCPUBatchingOwnStatePrefix : public PooledOwnStatePrefix<Model, false> {};
+    template <class Model>
+    class PooledCPUBatchingOwnStateDisk : public PooledOwnStatePrefix<Model, true> {};
+    template <class Model>
+    class PooledCPUBatchingOwnStateTightPool : public PooledCPUBatchingOwnState<Model>
+    {
+    protected:
+        bool prefixCache() const override { return true; }
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledCPUBatchingOwnState<Model>::adjust(config);
+            config.max_seq_len = 512;
+            config.prefix_cache.ram_budget_bytes = Model::kTightPoolBytes;
+            config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+            config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+            config.prefix_cache.disk_budget_bytes = 1ull << 30;
+        }
+    };
+    TYPED_TEST_SUITE(PooledCPUBatchingOwnState, OwnStateModels, OwnStateModelNames);
+    TYPED_TEST_SUITE(PooledCPUBatchingOwnStatePrefix, OwnStateModels, OwnStateModelNames);
+    TYPED_TEST_SUITE(PooledCPUBatchingOwnStateDisk, OwnStateModels, OwnStateModelNames);
+    TYPED_TEST_SUITE(PooledCPUBatchingOwnStateTightPool, OwnStateModels, OwnStateModelNames);
+
+    /** @test Grouped requests and a reused seat give every request the bytes of its run alone and of the
+     * scalar path, which keeps the state in banks of its own. */
+    TYPED_TEST(PooledCPUBatchingOwnState, StateInPagesAndSeatsMatchesSoloAndScalar) { this->runHybridPoolContract(); }
+    /** @brief The same runner without a page pool: requests wait for each other. */
+    class SingleRequestServing : public PooledCPUBatchingOwnState<NemoChonkModel>
+    {
+    protected:
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledCPUBatchingOwnState::adjust(config);
+            config.serve_mode = false; // Only HTTP serving takes the pool.
+            config.batch_size = 1;
+        }
+        int capacity() const override { return 1; }
+    };
+    /** @test Requests at the same time get the output of their run alone, and a session ends and opens again. */
+    TEST_F(SingleRequestServing, RunsRequestsInTurnAndEndsItsSession)
+    {
+        ASSERT_FALSE(runner_->servingBatchUnsupportedReason().empty());
+        ASSERT_EQ(runner_->servingBatchCapacity(), 1);
+        const std::vector<ServingBatchRequest> all{makeRequest(1, 9, 6, 0.0f, 1), makeRequest(2, 80, 4, 0.8f, 5),
+            makeRequest(3, 21, 5, 0.0f, 1)};
+        std::map<std::uint64_t, Outcome> alone;
+        for (const auto &request : all) alone[request.id] = run({{0, {request}}}, {}, 1).at(request.id);
+        const auto together = run({{0, all}}, {}, 1);
+        for (const auto &request : all)
+        {
+            EXPECT_EQ(together.at(request.id).finish, ServingFinishReason::Length);
+            EXPECT_EQ(together.at(request.id).tokens, alone.at(request.id).tokens) << request.id;
+        }
+    }
+
+    /** @test Restored prefixes bring pages and fixed-size state back together. */
+    TYPED_TEST(PooledCPUBatchingOwnStatePrefix, RestoredBoundariesMatchColdRequests) { this->runRamContract(); }
+    TYPED_TEST(PooledCPUBatchingOwnStateDisk, DemotedPrefixReturnsWithItsFixedState) { this->runDiskContract(); }
+    /** @test The pages of the youngest request move out and come back; its seat keeps the rest. */
+    TYPED_TEST(PooledCPUBatchingOwnStateTightPool, YoungestRequestsMoveOutAndFinishExactly)
+    {
+        constexpr int kPrompt = TypeParam::kTightPrompt, kOutput = TypeParam::kTightOutput;
+        this->checkOvercommittedPeaks({makeRequest(1, kPrompt, kOutput, 0.0f, 1), makeRequest(2, kPrompt, kOutput, 0.0f, 2),
+                                          makeRequest(3, kPrompt - 30, kOutput, 0.8f, 3)}, Yields::MovesOut);
+    }
+
+    struct DeepSeekV4VisionModel : DeepSeekV4Model
+    {
+        static constexpr void (*write)(const std::string &) = writeTinyDeepSeekV4Vision;
+    };
+    class PooledCPUBatchingImages : public PooledCPUBatchingOwnState<DeepSeekV4VisionModel>
+    {
+    protected:
+        bool prefixCache() const override { return true; }
+
+        /** @brief Text, a picture of 60 slots between its start and end marks from token @p at on, and text. */
+        static ServingBatchRequest illustrated(std::uint64_t id, int at, int length, int salt, unsigned picture)
+        {
+            using deepseek4::ImageSentinel;
+            constexpr int kWidth = 256, kSlots = 60;
+            auto request = makeRequest(id, length, 6, 0.0f, 1, salt);
+            request.record_logit_digests = true;
+            auto rows = std::make_shared<PromptEmbeddingRows>();
+            rows->width = kWidth;
+            rows->position_rows.assign(request.prompt.size(), 0);
+            std::mt19937 random(picture);
+            std::normal_distribution<float> value;
+            for (int slot = 0; slot < kSlots + 2; ++slot)
+            {
+                const auto mark = slot == 0 ? ImageSentinel::Start : slot > kSlots ? ImageSentinel::End : ImageSentinel::Image;
+                request.prompt[at + slot] = deepseek4::kImageSentinelBase + static_cast<std::int32_t>(mark);
+                rows->position_rows[at + slot] = slot + 1;
+                for (int i = 0; i < kWidth; ++i) rows->rows.push_back(value(random));
+            }
+            rows->atomic_spans = {{at, at + kSlots + 2}};
+            request.prompt_rows = std::move(rows);
+            return request;
+        }
+    };
+
+    /** @test Requests with pictures run beside others with the bytes of their run alone and of the
+     * scalar path; a prefix with a picture is reused for the same picture only. */
+    TEST_F(PooledCPUBatchingImages, PicturesMatchSoloAndScalarAndShareTheirPrefix)
+    {
+        const auto a = illustrated(1, 100, 202, 1, 7), b = illustrated(2, 100, 202, 1, 8);
+        const auto c = illustrated(3, 20, 202, 1, 7);
+        auto d = illustrated(4, 20, 230, 1, 7), e = illustrated(5, 20, 230, 1, 8);
+        for (auto *request : {&d, &e}) // The same first page as c, then other text.
+            std::copy_n(makeRequest(9, 90, 1, 0.0f, 1, 6).prompt.begin(), 90, request->prompt.begin() + 140);
+        auto text = c; // The same tokens without a picture, in one chunk on every path.
+        text.id = 6;
+        text.prompt_rows.reset();
+        const std::vector<ServingBatchRequest> all{a, b, c, d, e, text};
+        std::map<std::uint64_t, Outcome> alone;
+        for (const auto &request : all) alone[request.id] = solo(request);
+        std::set<std::vector<std::uint64_t>> different;
+        for (const auto &[id, outcome] : alone)
+        {
+            ASSERT_EQ(outcome.finish, ServingFinishReason::Length) << id;
+            ASSERT_EQ(outcome.cached_prompt_tokens, 0) << id;
+            different.insert(outcome.logit_digests);
+        }
+        EXPECT_EQ(different.size(), all.size()) << "every picture changes the output";
+
+        expectSameAs(run({{0, {a, b}}, {1, {text, c}}, {2, {d, e}}}), alone, "together");
+
+        auto again = a;
+        again.id = 7;
+        auto want = alone;
+        want[7] = alone.at(1);
+        const auto reused = run({{0, {a, c}}, {40, {b, d}}, {80, {e, text, again}}}, {}, 2);
+        expectSameAs(reused, want, "after others");
+        EXPECT_EQ(reused.at(4).cached_prompt_tokens, 128) << "the page after the same picture";
+        EXPECT_EQ(reused.at(7).cached_prompt_tokens, 202);
+        for (const auto id : {2, 5, 6}) EXPECT_EQ(reused.at(id).cached_prompt_tokens, 0) << id;
+
+        expectSameAs(scalarReference(all), alone, "scalar path");
+    }
+
     /** @test MoE fp32 on the pool: grouped, seat-reuse and maintained rows equal solo and the scalar path. */
     TEST_F(PooledCPUBatchingMoEFP32, RoutedExpertRowsMatchSoloAndScalar)
     {
@@ -2040,6 +2273,65 @@ namespace llaminar2::test
             }
         };
     } // namespace
+
+    /** @brief NemoChonk with a predictor: its own page class holds K, V and index keys. */
+    class PooledCPUBatchingMTPNemoChonk : public PooledCPUBatchingMTP
+    {
+    protected:
+        const char *codec() const override { return "auto"; }
+        int fixedDepth() const override { return 3; }
+        std::string defaultModel() const override
+        {
+            static const TinyModelFile file(writeTinyNemoChonkWithPredictor);
+            return file.path();
+        }
+        const char *modelOverrideVariable() const override { return ""; }
+    };
+    TEST_F(PooledCPUBatchingMTPNemoChonk, RoundsMatchSoloGroupedAndMTPOff) { runMTPPoolContract(); }
+    template <bool kDisk>
+    class PooledCPUBatchingMTPNemoChonkPrefix : public PooledMTPPrefix<PooledCPUBatchingMTPNemoChonk, false, kDisk>
+    {
+    protected:
+        const char *codec() const override { return "auto"; }
+        std::size_t smallPoolMB() const override { return NemoChonkModel::kSmallPoolMB + 3; } // Pages of both histories.
+    };
+    using PooledCPUBatchingMTPNemoChonkRam = PooledCPUBatchingMTPNemoChonkPrefix<false>;
+    using PooledCPUBatchingMTPNemoChonkDisk = PooledCPUBatchingMTPNemoChonkPrefix<true>;
+    /** @test Both histories, the seat state and the waiting hidden row come back from one saved boundary. */
+    TEST_F(PooledCPUBatchingMTPNemoChonkRam, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMTPNemoChonkDisk, DemotedPrefixReturnsWithBothHistories) { runDiskContract(); }
+#ifdef LLAMINAR_TEST_QWEN4EXP_LAYERS
+    /** @brief Qwen4exp with its separate predictor file. */
+    class PooledCPUBatchingMTPQwen4Exp : public PooledCPUBatchingMTPNemoChonk
+    {
+    protected:
+        std::string defaultModel() const override
+        {
+            static const TinyModelFile file(writeQuietQwen4Exp);
+            return file.path();
+        }
+        void adjust(OrchestrationConfig &config) const override
+        {
+            static const TinyModelFile predictor(writeQuietQwen4ExpPredictor);
+            PooledCPUBatchingMTPNemoChonk::adjust(config);
+            config.shared_predictor.emplace(predictor.path());
+        }
+    };
+    template <bool kDisk>
+    class PooledCPUBatchingMTPQwen4ExpPrefix : public PooledMTPPrefix<PooledCPUBatchingMTPQwen4Exp, false, kDisk>
+    {
+    protected:
+        const char *codec() const override { return "auto"; }
+        int pageEnd() const override { return 144; } // The waiting hidden row is part of the saved state.
+        std::size_t smallPoolMB() const override { return Qwen4ExpModel::kSmallPoolMB; }
+    };
+    using PooledCPUBatchingMTPQwen4ExpRam = PooledCPUBatchingMTPQwen4ExpPrefix<false>;
+    using PooledCPUBatchingMTPQwen4ExpDisk = PooledCPUBatchingMTPQwen4ExpPrefix<true>;
+    /** @test The predictor drafts from pages of its own, and accepted and rejected rows leave the same state. */
+    TEST_F(PooledCPUBatchingMTPQwen4Exp, RoundsMatchSoloGroupedAndMTPOff) { runMTPPoolContract(); }
+    TEST_F(PooledCPUBatchingMTPQwen4ExpRam, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMTPQwen4ExpDisk, DemotedPrefixReturnsWithBothHistories) { runDiskContract(); }
+#endif
 
     /** @test fp32: MTP rounds on the pool commit the serial decoder's bytes alone, grouped and in a reused seat. */
     TEST_F(PooledCPUBatchingMTPFP32, RoundsMatchSoloGroupedAndMTPOff)

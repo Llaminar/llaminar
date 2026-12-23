@@ -26,6 +26,7 @@
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
+#include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
 
 #include <bit>
@@ -72,7 +73,7 @@ public:
     {
         constexpr std::size_t available = 16u << 20;
         const PhysicalMemoryResource resource{0, cpu_, available, available};
-        const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {},
+        const auto plan = test::planServingKV(PhysicalMemoryBOMBuilder(resource).build(), {},
             {kPage, kChunk}, 1, kContext, 1, kKVHeads, kDimension, format);
         if (!plan)
             throw std::runtime_error("packed plan refused");

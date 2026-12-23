@@ -1054,8 +1054,10 @@ namespace llaminar2
         int first_seq_idx,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if (predictor_layout && (!kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
-            kv_cache->kv_head_start()!=predictor_layout->kvHeadStart() || device!=predictor_layout->device()))
+        if (predictor_layout && (device!=predictor_layout->device() || (constructsPooledKV() ?
+            predictor_layout->kvHeadStart()!=0 || predictor_layout->kvHeads()!=config_.n_kv_heads :
+            !kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
+            kv_cache->kv_head_start()!=predictor_layout->kvHeadStart())))
             throw std::invalid_argument("Predictor append must preserve its authenticated native cache projection/head/device layout");
         int total_tokens = batch_size * seq_len;
         const int kv_stage_layer = kvCacheLayerForGraphStage(
@@ -1067,11 +1069,11 @@ namespace llaminar2
             ? forward_input_construction_->pooled_kv_group : nullptr;
         if (pooled || pooled_group)
         {
-            if (!device.is_cpu() || kv_cache || predictor_layout || (pooled && pooled_group) ||
+            if (!device.is_cpu() || kv_cache || (pooled && pooled_group) ||
                 (pooled && batch_size != 1) ||
                 (pooled_group && (pooled_group->empty() || seq_len != 1 ||
                     pooled_group->size() != static_cast<std::size_t>(batch_size))))
-                throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring or predictor cache");
+                throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring cache");
 
             const std::span<PooledKVBlockForward *const> members = pooled
                 ? std::span<PooledKVBlockForward *const>(&pooled, 1)
@@ -1089,8 +1091,10 @@ namespace llaminar2
                     .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
                     .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
                     .turboquant_ctx = config_.turboquant_ctx,
-                    // A KV-only predictor graph has no attention reader of the layer.
-                    .completes_layer = mtp_kv_cache_only_graph_active_,
+                    // A KV-only predictor graph has no attention reader of the layer; sparse
+                    // attention reads the rows of the completed one.
+                    .completes_layer = mtp_kv_cache_only_graph_active_ ||
+                        (config_.flash_next && member->role() == PagedKVPageRole::Main),
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
                 graph.addDependency(node, dependency);
@@ -1260,10 +1264,11 @@ namespace llaminar2
     int QwenGraphBase::pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const
     {
         const int layer = member.role() == PagedKVPageRole::Shifted ? stage_layer : pooledKVLayer(stage_layer);
-        if (layer < 0 || layer >= member.layerCount())
+        const auto section = member.kvSection(layer).index;
+        if (layer < 0 || section >= member.pageLayout().sections.size())
             throw std::invalid_argument("Pooled " + std::string(toString(member.role())) + " history has no layer " +
                                         std::to_string(layer));
-        return layer;
+        return static_cast<int>(section);
     }
 
     bool QwenGraphBase::constructsPooledKV() const noexcept

@@ -69,6 +69,13 @@ namespace llaminar2
         virtual bool forwardServingRows(const std::vector<int> &slots,
                                         const std::vector<std::vector<int>> &rows) = 0;
 
+        /**
+         * @brief Let the next forward replace the embeddings of placeholder tokens (images).
+         * @param rows Rows of the request whose prompt chunk comes next, or null to replace nothing.
+         * @return False when they do not fit; nothing is replaced then.
+         */
+        virtual bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) = 0;
+
         /** @brief Logits (vocab floats) of row @p row's last token after the last forward. */
         virtual const float *servingRowLogits(int row) const = 0;
 

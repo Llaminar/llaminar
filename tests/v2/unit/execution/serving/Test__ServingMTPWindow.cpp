@@ -65,6 +65,7 @@ public:
         }
         return true;
     }
+    bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override { return !rows; }
     const float *servingRowLogits(int row) const override { return logits_.at(static_cast<std::size_t>(row)).data(); }
     const ServingMTPBinding *servingMTP() const override { return binding_ ? &*binding_ : nullptr; }
     IPooledServingSeats &seats() const override { return room_; }
