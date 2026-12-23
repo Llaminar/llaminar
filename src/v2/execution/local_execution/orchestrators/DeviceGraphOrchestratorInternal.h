@@ -254,15 +254,6 @@ namespace llaminar2
             return hybrid;
         }
 
-        // The export packer serializes per-layer fields as explicit uint64/uint32
-        // words (see exportSlotKV/importSlotKV) — never a struct byte copy, so
-        // no padding leaks into the manifest (deterministic replay).
-        /** @brief Append one byte span to a packed continuation. */
-        void appendBytes(std::vector<std::byte> &out, std::span<const std::byte> bytes)
-        {
-            out.insert(out.end(), bytes.begin(), bytes.end());
-        }
-
         /**
          * @brief Persistent backend event closing one calibration sample.
          *

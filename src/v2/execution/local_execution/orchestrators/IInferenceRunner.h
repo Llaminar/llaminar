@@ -3283,47 +3283,6 @@ namespace llaminar2
         }
 
         /**
-         * @brief Export the ACTUAL executor KV continuation of one serving slot.
-         * @param slot Slot index below the runner's batch capacity.
-         * @return The exact serialized KV continuation, or empty when this
-         * runner cannot export it (suspension must then refuse; the session
-         * never fabricates a continuation from host metadata).
-         *
-         * Production CPU export serializes the ring cache's native-precision
-         * logical blocks through the cache's own exportLogicalBlock API — the
-         * cache bytes are the single authority; no host shadow is created.
-         */
-        virtual std::optional<std::vector<std::byte>> exportSlotKV(int slot) const
-        {
-            (void)slot;
-            return std::nullopt;
-        }
-
-        /**
-         * @brief Import an exported KV continuation back into its slot.
-         * @param slot Slot index below the runner's batch capacity.
-         * @return True when the exact exported bytes were reinstalled through
-         * the cache's own importLogicalBlock API; false on refusal (the
-         * session then refuses restore; no fabricated continuity).
-         */
-        virtual bool importSlotKV(int slot, std::span<const std::byte> bytes)
-        {
-            (void)slot;
-            (void)bytes;
-            return false;
-        }
-
-        /**
-         * @brief Verify the imported slot KV length equals the expected value.
-         * @return True on exact match; false (hard refusal) when the runner
-         * cannot report it or the length differs (H2; no fabrication).
-         */
-        virtual bool resumedSlotKVLength(int /*slot*/, int /*expected*/) const
-        {
-            return false;
-        }
-
-        /**
          * @brief Whether this runner can initialize a benchmark request batch.
          *
          * Request-batched MTP decode requires every logical request slot to own

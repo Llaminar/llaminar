@@ -531,6 +531,55 @@ TEST(PooledPrefixStore, ListsTheMostRecentPromptsOfAnotherFile)
     EXPECT_EQ(second->shared().back()->parts.used_seconds, 3u);
 }
 
+/** @test Space that is set aside for running requests is not free for prompts. What a
+ * request writes there needs no entry, returns with its last reference, and means
+ * nothing to the next server. */
+TEST(PooledPrefixStore, ReservedSlotsAreForRunningRequests)
+{
+    TempDir dir;
+    {
+        Store store(dir.path, 6);
+        EXPECT_FALSE(store->reserve(7));
+        ASSERT_TRUE(store->reserve(4));
+        EXPECT_EQ(store->freeSlots(), 2u);
+        EXPECT_FALSE(store->allocate(3 * kSlot));
+        EXPECT_FALSE(store->allocate(5 * kSlot, /*reserved=*/true));
+        const auto page = content(kPage, 5);
+        auto extent = store->allocate(kPage, /*reserved=*/true);
+        ASSERT_TRUE(extent);
+        EXPECT_EQ(store->reserved(), 3u);
+        EXPECT_EQ(store->freeSlots(), 2u);
+        std::string error = "not finished";
+        store->write({{extent, {std::span(page).first(100), std::span(page).subspan(100)}}},
+            [&](const auto &outcome) { error = outcome.error; });
+        store.finish();
+        EXPECT_EQ(error, "");
+        Prompt whole;
+        whole.pages.push_back(page);
+        StoredPrompt parts;
+        parts.pages.push_back(extent);
+        EXPECT_EQ(store.verify(whole, parts, nullptr), "");
+        flip(store->path(), store->offsetOf(extent->slots[0]) + 99);
+        EXPECT_NE(store.verify(whole, parts, nullptr).find("damaged"), std::string::npos);
+        parts.pages.clear();
+        extent.reset();
+        EXPECT_EQ(store->freeSlots(), 3u);
+        const auto prompt = store.saveNow(makePrompt(1, 2, false)); // Three slots with its manifest.
+        EXPECT_EQ(store->reservable({}), 3u);
+        EXPECT_EQ(store->reservable(std::span(&prompt, 1)), 6u);
+        EXPECT_FALSE(store->reserve(4)) << "nothing leaves by itself";
+        store->erase(prompt);
+        EXPECT_TRUE(store->reserve(6));
+        // This one is still there when the server stops.
+        auto left = store->allocate(kPage, /*reserved=*/true);
+        store->write({{left, {std::span(page)}}}, [](const auto &) {});
+        store.finish();
+    }
+    Store next(dir.path, 6);
+    EXPECT_TRUE(next->takeFound().empty());
+    EXPECT_EQ(next->freeSlots(), 6u);
+}
+
 /**
  * @test A crash at any point leaves complete prompts only.
  *

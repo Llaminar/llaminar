@@ -214,17 +214,18 @@ explicitly, and one device-free test covers the interim refusal.
    in its seat while the others run. Entries survive a restart, and servers
    with one identity read each other's entries. Item 4 is done.
 5. **Pressure (design §9).** The completion plan decides admission, and
-   pressure ends in a wait or a refusal. At the pin the plan-based admission
-   calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from
-   serving (§5). [source]
-6. **Suspension (design §8.6)** reachable from serving. At the pin
-   `suspendServingRequest` and `restoreServingRequest` are defined on the
-   runner and nothing calls them. [source]
-7. **Queue.** The session lets only as many requests wait as it runs
-   (`OrchestrationRunner.cpp:27022` and the comment above it), not the 32 of
-   design §3. [source] At `227ab5930`, with that wiring and one running
-   request, the session accepted two requests and refused the third, while
-   the HTTP layer admits 32 as develop does. [run], at session level
+   pressure ends in a wait or a refusal. Done: `PooledServingSlotOwner` checks
+   the plan before a request starts, before each step and before each read of
+   a prefix. With a disk tier the plan also counts on moving the youngest
+   requests out, as far as disk space is set aside for them.
+6. **Suspension (design §8.6)** reachable from serving. Done for requests
+   without MTP: the seat owner suspends and returns them on its own, page by
+   page, and the session only sees rows that do not run yet. The recurrent
+   state stays in its seat. The manifest-based `suspendServingRequest` and
+   `restoreServingRequest`, the ring export behind them and
+   `AdmissionPressureGate` are deleted. MTP follows with step 4.
+7. **Queue.** Done: the session lets 32 requests wait, as design §3 says and
+   as the HTTP layer admits.
 
 Done when the gate of item 1 passes with first-logit and decision equality
 against a cold run, the pool and its metadata are priced at equal useful KV
@@ -463,17 +464,16 @@ Added by this PR as a transition:
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in `DeviceGraphOrchestrator.cpp`, `QwenGraphBase.cpp`, `AttentionComputeStage.cpp`, `OrchestrationRunner.cpp` | Case 1 against the rest | 8 |
 | 34 virtuals added to `IInferenceRunner` and `IOrchestrationRunner`, only one of them pure, so that old implementers compile unchanged (step 4 M1.a added `IInferenceRunner::servingMTPExecutor`, ledgered with the pooled runner hooks: gone by the step 2 exit) | Old implementers | 8 |
 | `PagedKVTierConfig` and the ten `--paged-kv-*` flags of §3 | Parser, planner, HTTP handler | 1 |
-| Default-bodied hooks of `IServingRowExecutor` (`pooledConfigured`, `pooledAdmit`, `pooledDemote`, `servingRowError`, `exportSlotKV`, `importSlotKV`, `resumedSlotKVLength`) and `IServingTraceRecorder` (`suspended`, `restored`); the four completion-plan hooks are already pure | Executors written before the pool hooks | 2, made pure as items 3 and 6 touch them |
+| Default-bodied hooks of `IServingRowExecutor` (`pooledConfigured`, `pooledAdmit`, `pooledDemote`, `servingRowError`); the four completion-plan hooks are already pure | Executors written before the pool hooks | 2, made pure as items 3 and 6 touch them |
 
 Added by this PR and used by no production code:
 
 | Piece | Evidence |
 |---|---|
-| `AdmissionPressureGate.*`, `ServingWindowDecodeBridge.h`, `CPUFP32PagedKVAppend.h`, `AllResourceCompletionWitness.*`, `PageTableAdmission.*` (677 lines) | No production file includes them, directly or through each other |
+| `ServingWindowDecodeBridge.h`, `CPUFP32PagedKVAppend.h`, `AllResourceCompletionWitness.*`, `PageTableAdmission.*` (677 lines) | No production file includes them, directly or through each other |
 | `ServingWindowDecode.h` (1,033 lines), `WindowGrant.h`, `RequestIntrinsicCoordinates.h` | Reached only through `IOrchestrationRunner::decodeServingWindow`, which has a base body that returns a diagnostic and no caller |
-| `suspendServingRequest`, `restoreServingRequest` | Defined on the runner; no call site |
 | `tryAdmitWithWitness` | Called only from `PageTableAdmission.cpp`, which nothing uses |
-| `extendWithWitness`, `tryAdmitTogether`, `closeReaders`, `ServingSession::setPressureProbe` | No call site |
+| `extendWithWitness`, `tryAdmitTogether`, `closeReaders` | No call site |
 | `PagedKVArchive.*`, `PagedKVSection.h`, `CPUFP32PagedKVTable::Update::attachArchivedPrefix`, `PooledKVBlockForward::exportLayer`/`importPrefix` | Only tests, since `PooledPrefixStore` moves page bytes |
 | `EffectiveUseOrdering.*` and the table's `touchEffectiveUse` family | Written by every prefix attach, read by nothing |
 

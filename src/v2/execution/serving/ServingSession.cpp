@@ -7,7 +7,6 @@
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
-#include <atomic>
 #include <random>
 
 namespace llaminar2
@@ -57,17 +56,9 @@ namespace llaminar2
         cancellations_.clear();
         pending_grants_.clear();
         pending_forced_.clear();
-        outstanding_suspensions_.clear(); // A new incarnation invalidates old manifests (D1).
         failure_.clear();
         capacity_ = capacity;
         queue_capacity_ = queue_capacity;
-        // D1: a FRESH, NON-ZERO nonce per incarnation — every begin() mints a
-        // unique session identity so a manifest from a prior incarnation (or
-        // another session) can never restore here. Deterministic and
-        // allocation-free: a process-wide atomic counter (never probable
-        // uniqueness, never throws, replay-stable).
-        static std::atomic<std::uint64_t> next_nonce{1};
-        session_nonce_ = next_nonce.fetch_add(1, std::memory_order_relaxed) + 1;
         active_ = true;
         return true;
     }
@@ -98,13 +89,9 @@ namespace llaminar2
                 return row.request.id == request.id;
             }) || std::any_of(queue_.begin(), queue_.end(), [&](const ServingBatchRequest &queued) {
                 return queued.id == request.id;
-            }) || outstanding_suspensions_.contains(request.id))
+            }))
         {
-            // E1: a SUSPENDED request still owns its original id (S record); a
-            // re-submission of the same id would let the second suspension
-            // overwrite the first record and silently lose either one. Refuse
-            // until the outstanding continuation is restored or terminated.
-            error = "Serving request id is already live (or suspended): " + std::to_string(request.id);
+            error = "Serving request id is already live: " + std::to_string(request.id);
             return ServingSubmissionOutcome::Refused;
         }
         // Bounded queue Q (design §4.1, exact-or-reject): beyond the admitted
@@ -183,7 +170,6 @@ namespace llaminar2
             return ServingFinishReason::Stop;
         }
         row.sampler.record_token(token);
-        row.sampler_decisions.push_back(token); // Exact RNG history for suspension.
         row.last_token = token;
         row.needs_feed = true;
         ++row.completion_tokens;
@@ -315,21 +301,6 @@ namespace llaminar2
 
     void ServingSession::end()
     {
-        // C2: a session end with outstanding suspensions is a DEFINED terminal
-        // outcome — every suspended request receives its Error event through
-        // pending_events_ (drained by the next step) so no response owner
-        // hangs. The continuation is never silently dropped.
-        for (const auto &[id, suspended] : outstanding_suspensions_)
-        {
-            ServingBatchEvent event;
-            event.id = id;
-            event.finish = ServingFinishReason::Error;
-            event.error = "Serving session ended with an outstanding suspension";
-            event.prompt_tokens = suspended.prompt_tokens;
-            event.completion_tokens = suspended.completion_tokens;
-            pending_events_.push_back(std::move(event));
-        }
-        outstanding_suspensions_.clear();
         // Closing retires every slot; the next begin() resets all slots again
         // and fails if any reset fails, so no stale state can be admitted.
         for (const auto &row : rows_)
@@ -386,16 +357,6 @@ namespace llaminar2
     std::vector<ServingBatchEvent> ServingSession::step()
     {
         std::vector<ServingBatchEvent> events;
-        // Drain terminal events produced outside a step (suspension seal or
-        // end() with outstanding suspensions) FIRST, even when the session is
-        // no longer active: every request must receive its terminal event.
-        if (!pending_events_.empty())
-        {
-            events.swap(pending_events_);
-            if (recorder_)
-                recorder_->stepped(events);
-            return events;
-        }
         if (!active_)
             return events;
         auto *pool = executor_.pooledSeats();
@@ -470,6 +431,8 @@ namespace llaminar2
         for (auto &row : rows_)
         {
             row.held = false;
+            if (pool && row.failure.empty())
+                row.failure = pool->failure(row.slot);
             if (!row.loading || row.cancelled)
                 continue;
             PooledServingObservation seen;
@@ -492,16 +455,6 @@ namespace llaminar2
         {
             if (slot_busy_[static_cast<std::size_t>(slot)])
                 continue;
-            // §5.1 pressure probe: promote only when the all-resource witness
-            // holds with this request added; a refused probe leaves the request
-            // QUEUED (bounded backpressure; the next free-slot boundary
-            // re-evaluates it). No request is dropped and no step is broken.
-            if (pressure_probe_ && !pressure_probe_(queue_.front()))
-            {
-                // Skip this promotion boundary; the step continues with the
-                // current cohort (never admit on a broken proof).
-                break;
-            }
             // The KV rows the head request can reach: its prompt plus its
             // output budget, bounded by the context.
             const int head_peak = static_cast<int>(std::min<std::size_t>(
@@ -531,8 +484,9 @@ namespace llaminar2
                 // running request plus it can still finish in some order.
                 // FIFO: a head that must wait blocks every later request.
                 std::string reason;
-                const auto verdict = pool->admissionVerdict(head_peak, reason);
-                const bool running = std::any_of(rows_.begin(), rows_.end(),
+                const auto verdict = pool->admissionVerdict(static_cast<int>(head.prompt.size()), head_peak, reason);
+                // Disk work of a request that has ended can still hold frames.
+                const bool running = pool->busy() || std::any_of(rows_.begin(), rows_.end(),
                     [](const Row &row) { return !row.cancelled; });
                 if (verdict == PooledAdmission::Wait && running)
                 {
@@ -903,235 +857,5 @@ namespace llaminar2
             return sealAll(reset_failure, events);
         }
         return publish();
-    }
-
-    std::optional<ServingContinuationManifest> ServingSession::suspend(std::uint64_t id, std::string &error)
-    {
-        if (!active_ || !failure_.empty())
-        {
-            error = failure_.empty() ? "Serving batch session is not open" : "Serving session failed: " + failure_;
-            return std::nullopt;
-        }
-        auto it = std::find_if(rows_.begin(), rows_.end(), [&](const Row &row) { return row.request.id == id; });
-        if (it == rows_.end())
-        {
-            error = "Serving request is not resident: " + std::to_string(id);
-            return std::nullopt;
-        }
-        Row &row = *it;
-        if (row.has_logits)
-        {
-            error = "Serving request has a pending (undecided) forward";
-            return std::nullopt;
-        }
-        // P4 prefix admission continuation: the typed admission contract IS
-        // carried in the manifest (cache_enabled/supported/block_size/
-        // fingerprint_key + cached_prompt_tokens), so a cache-enabled MISS row
-        // can suspend and restore with the SAME admission (harvest and
-        // counters identical to the uninterrupted control). A FULL HIT row
-        // still refuses: its live blocks/payload_plan referents are not in the
-        // manifest and cannot be re-materialized without the executor's import
-        // contract (documented P4 continuation boundary).
-        if (row.cached_prompt_tokens > 0 || row.prefix_admission.hit())
-        {
-            error = "Serving prefix-HIT request suspension requires the executor prefix import contract; "
-                    "refused before mutation";
-            return std::nullopt;
-        }
-        // P4: suspension must retain the ACTUAL executor KV/auxiliary referents.
-        // An executor that cannot export them means reset/erase would destroy
-        // state the session cannot restore: REFUSE BEFORE ANY MUTATION.
-        auto kv = executor_.exportSlotKV(row.slot);
-        if (!kv)
-        {
-            error = "Serving executor cannot export slot KV; suspension refused before mutation";
-            return std::nullopt;
-        }
-        // Capture the complete continuation including the exact RNG history.
-        ServingContinuationManifest manifest;
-        std::vector<int32_t> forced(row.forced.begin(), row.forced.end());
-        row.sampler_state = row.sampler.exportState(); // Exact state for the manifest.
-        // The ORIGINAL request policy (prompt tokens and output budget) is part
-        // of the continuation AT MINT: restore must never invent a cap or lose
-        // prefill, and a sealed manifest exposes no post-capture mutation.
-        if (!manifest.capture(session_nonce_, row.request.id, row.slot,
-                row.request.sampling,
-                row.request.prompt, row.request.max_new_tokens,
-                row.prompt_consumed, row.cached_tokens, row.completion_tokens,
-                row.last_token, row.needs_feed, row.has_logits, row.grant,
-                forced, row.cancelled, row.cached_prompt_tokens,
-                row.prefix_admission.cache_enabled,
-                row.prefix_admission.supported,
-                row.prefix_admission.block_size,
-                row.prefix_admission.fingerprint_key,
-                row.sampler_decisions, *kv, &row.sampler_state, &error,
-                row.request.paced, row.request.stop_tokens))
-            return std::nullopt;
-        // Retire the slot: reset the executor row and release the resident
-        // record (the request keeps its original S record/response lease
-        // semantics through the manifest; no new Q credit is consumed). A
-        // failed reset leaves the executor slot in an AMBIGUOUS state (export
-        // already happened, KV may be partially retained): a recoverable
-        // error would resume with wrong state, so SEAL the session (R15
-        // custody): no further admission, the row is failed and retired.
-        if (!executor_.resetServingRow(row.slot))
-        {
-            const std::string reset_error =
-                "Serving slot reset failed during suspension; session sealed";
-            // C1: every resident and queued request must receive its terminal
-            // event EXACTLY once through the normal channel. sealAll fails and
-            // resets every row (including the still-resident suspended one) and
-            // returns the complete event vector; nothing is discarded. The
-            // failed row is NOT pre-failed here (sealAll owns that), so no
-            // duplicate event and no double reset exist.
-            error = reset_error; // The caller sees the sealing diagnostic.
-            auto sealed = sealAll(reset_error, {});
-            pending_events_.insert(pending_events_.end(), sealed.begin(), sealed.end());
-            return std::nullopt;
-        }
-        slot_busy_[static_cast<std::size_t>(row.slot)] = false;
-        const int suspended_slot = row.slot;
-        const int suspended_cached = row.cached_tokens;
-        rows_.erase(it);
-        outstanding_suspensions_[id] = {static_cast<int>(row.request.prompt.size()),
-            row.completion_tokens};
-        if (recorder_)
-            recorder_->suspended(id, suspended_slot, suspended_cached);
-        return manifest;
-    }
-
-    bool ServingSession::restore(ServingContinuationManifest &&manifest, std::string &error)
-    {
-        if (!active_ || !failure_.empty())
-        {
-            error = failure_.empty() ? "Serving batch session is not open" : "Serving session failed: " + failure_;
-            return false;
-        }
-        if (!manifest.valid(&error))
-            return false;
-        // C2: the continuation is bound to the ISSUING session: a manifest
-        // minted by another session (different nonce/executor/model) refuses
-        // before any mutation — the caller keeps the capability.
-        if (manifest.content().issuer_session_nonce != session_nonce_)
-        {
-            error = "Serving continuation was issued by another session; restore refused";
-            return false;
-        }
-        if (!outstanding_suspensions_.contains(manifest.content().request_id))
-        {
-            error = "Serving continuation is not an outstanding suspension of this session";
-            return false;
-        }
-        // The request identity keeps its original S record; the PHYSICAL slot
-        // may have been reused while suspended, so the session restores into
-        // any free slot (preferring the original identity) rather than failing
-        // on a busy physical address.
-        const auto &content = manifest.content();
-        int target = content.slot;
-        if (target < 0 || static_cast<std::size_t>(target) >= slot_busy_.size() ||
-            slot_busy_[static_cast<std::size_t>(target)])
-        {
-            target = -1;
-            for (std::size_t s = 0; s < slot_busy_.size(); ++s)
-                if (!slot_busy_[s]) { target = static_cast<int>(s); break; }
-        }
-        if (target < 0)
-        {
-            error = "Serving continuation has no free slot";
-            return false;
-        }
-        if (std::any_of(rows_.begin(), rows_.end(), [&](const Row &row) {
-                return row.request.id == content.request_id; }))
-        {
-            error = "Serving continuation id is already resident";
-            return false;
-        }
-        // The exported KV payload is the ONLY continuation proof the session
-        // has: without it the executor cannot be restored and the request's
-        // KV would be lost (refuse BEFORE touching the slot).
-        if (content.kv_payload.empty())
-        {
-            error = "Serving continuation has no executor KV payload; restore refused";
-            return false;
-        }
-        // TYPED FAILURE-ATOMIC RESTORE: construct the COMPLETE row locally
-        // (all validation, allocations and sampler restoration below happen
-        // BEFORE the executor sees a single byte) and reserve the row storage
-        // so the final push_back cannot throw. Only then is the KV imported,
-        // and the row + busy state are committed together as one transaction:
-        // a failed import leaves slot_busy_ and rows_ untouched, and no later
-        // failure can strand an imported KV without an owning row.
-        Row row;
-        row.request.id = content.request_id;
-        row.request.sampling = content.sampling;
-        row.request.max_new_tokens = content.max_new_tokens;
-        // ORIGINAL prompt reattachment (R14 blocker 1): step() and
-        // prefix/harvest resume from row.request.prompt. Without it a
-        // partial-prefill suspension would restore with an empty prompt and
-        // silently lose the remaining prompt tokens.
-        row.request.prompt = content.prompt;
-        // R56 (finding 8): the ORIGINAL pacing law and stop tokens travel in
-        // the manifest — restore exactly, never a default (a lost 'paced'
-        // would grant unlimited tokens; lost stops would change termination).
-        row.request.paced = content.paced;
-        row.request.stop_tokens = content.stop_tokens;
-        row.slot = content.slot;
-        row.sampler = manifest.restoreSampler();
-        row.sampler_state = content.sampler_state;
-        row.prompt_consumed = content.prompt_consumed;
-        row.cached_tokens = content.cached_tokens;
-        row.completion_tokens = content.completion_tokens;
-        row.last_token = content.last_token;
-        // The captured state had a pending deterministic feed after its settled
-        // decision (needs_feed=true); re-advertise exactly that so the next
-        // step feeds the same token before publishing the next logits.
-        row.needs_feed = content.needs_feed;
-        row.has_logits = false;
-        row.grant = content.grant;
-        row.forced.assign(content.forced.begin(), content.forced.end());
-        row.cancelled = content.cancelled;
-        row.cached_prompt_tokens = content.cached_prompt_tokens;
-        // P4 prefix admission continuation: the TYPED admission travels in the
-        // manifest (captured at suspend for cache-enabled MISS rows), so the
-        // restored row drives harvest/counters with the SAME contract as the
-        // uninterrupted control — never a silently defaulted admission.
-        row.prefix_admission.supported = content.prefix_supported;
-        row.prefix_admission.cache_enabled = content.prefix_cache_enabled;
-        row.prefix_admission.block_size = content.prefix_block_size;
-        row.prefix_admission.fingerprint_key = content.prefix_fingerprint_key;
-        row.prefix_admission.cached_tokens = content.cached_prompt_tokens;
-        row.sampler_decisions = content.sampler_decisions;
-        row.slot = target;
-        // Reserve BEFORE the executor import: push_back below is noexcept
-        // once the capacity is present (Row is fully move-constructed above).
-        rows_.reserve(rows_.size() + 1);
-        if (!executor_.importSlotKV(target, content.kv_payload))
-        {
-            error = "Serving executor rejected the continuation KV import";
-            return false; // No mutation: slot free, rows_ unchanged.
-        }
-        // H2: the imported KV length must equal the manifest's cached_tokens.
-        // The executor owns the slot KV, but the session resumes from the
-        // manifest's advertised length — a mismatch would silently diverge
-        // the row's next forward (and the continuation identity).
-        if (!executor_.resumedSlotKVLength(target, content.cached_tokens))
-        {
-            error = "Serving executor imported a KV length inconsistent with the continuation";
-            // Roll back the import (the slot must stay empty; no partial state).
-            (void)executor_.resetServingRow(target);
-            return false;
-        }
-        // COMMIT: busy state and the row enter as one typed transaction; the
-        // single-use seal is consumed ONLY on success, so a retained object
-        // can never restore twice or after the original finished.
-        slot_busy_[static_cast<std::size_t>(target)] = true;
-        const std::uint64_t restored_id = row.request.id;
-        const int restored_cached = row.cached_tokens;
-        rows_.push_back(std::move(row));
-        manifest.consume();
-        outstanding_suspensions_.erase(restored_id);
-        if (recorder_)
-            recorder_->restored(restored_id, target, restored_cached);
-        return true;
     }
 } // namespace llaminar2

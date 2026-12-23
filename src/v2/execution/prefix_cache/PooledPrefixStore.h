@@ -159,8 +159,18 @@ public:
     /** @return Bytes of a manifest with these counts; @p slots is the total over its extents. */
     static std::size_t manifestBytes(std::size_t tokens, std::size_t checkpoints, std::size_t extents,
         std::size_t slots) noexcept;
-    /** @return Slots for new content, or empty when they are not free. */
-    std::shared_ptr<StoredExtent> allocate(std::size_t bytes);
+    /**
+     * @brief Set @p slots free slots aside for running requests, instead of the earlier number.
+     * @return False, with nothing changed, when so many are not free.
+     */
+    bool reserve(std::size_t slots);
+    /** @return Slots that are set aside and not used yet. */
+    std::size_t reserved() const noexcept { return reserved_; }
+    /** @return Most slots reserve() can set aside when @p entries are erased and abandoned files go. */
+    std::size_t reservable(std::span<const std::uint32_t> entries) const { return free_slots_->size() + slotsFreedBy(entries); }
+    /** @return Slots for new content, or empty when they are not free.
+     * @param reserved Take them from those that reserve() has set aside. */
+    std::shared_ptr<StoredExtent> allocate(std::size_t bytes, bool reserved = false);
     /**
      * @brief Write new extents, then make the prompt that uses them visible.
      *
@@ -171,6 +181,8 @@ public:
      *         manifest is free.
      */
     std::optional<std::uint32_t> write(std::vector<Write> writes, StoredPrompt prompt, Done done);
+    /** @brief Write new extents that belong to a running request. They last as long as their references. */
+    void write(std::vector<Write> writes, Done done);
     /** @return What a visible prompt has on disk. Its tokens are not kept here. */
     const StoredPrompt &prompt(std::uint32_t entry) const { return published_.at(entry).prompt; }
     /** @return Slots that return when exactly these prompts are erased. */
@@ -206,8 +218,11 @@ public:
     void wait() const;
 
     std::size_t slots() const noexcept { return slots_; }
-    /** @return Slots that may be written now. Space of abandoned files is not free. */
-    std::size_t freeSlots() const noexcept { return free_slots_->size() - std::min(free_slots_->size(), abandonedSlots()); }
+    /** @return Slots that prompts may use now. Space of abandoned files is not free. */
+    std::size_t freeSlots() const noexcept
+    {
+        return free_slots_->size() - std::min(free_slots_->size(), abandonedSlots() + reserved_);
+    }
     std::size_t usedBytes() const noexcept { return (slots_ - free_slots_->size()) * slot_bytes_; }
     std::size_t slotBytes() const noexcept { return slot_bytes_; }
     const std::string &path() const noexcept { return path_; }
@@ -244,6 +259,8 @@ private:
 
     void submit(std::unique_ptr<Job> job);
     void run();
+    bool put(const StoredExtent &extent, const std::vector<std::span<const std::byte>> &parts) const;
+    std::string writeExtents(Job &job);
     std::string writePrompt(Job &job);
     void readExtents(Job &job) const;
     void removeAbandoned(const std::string &path);
@@ -260,6 +277,7 @@ private:
     File file_;
     /** @brief Shared with every extent, so an extent may outlive the store. */
     std::shared_ptr<std::vector<std::uint32_t>> free_slots_;
+    std::size_t reserved_ = 0;
     std::vector<std::uint32_t> free_entries_;
     std::vector<Found> found_;
     const std::function<void()> wakeup_;

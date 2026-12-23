@@ -110,6 +110,35 @@ public:
     };
 
     /**
+     * @brief The rows of a suspended request.
+     *
+     * Its pages count as idle, but they leave RAM after every cached prompt,
+     * last page first, and each only after it has a copy in the disk space that
+     * reserveDisk() has set aside. Nothing else removes them until the request
+     * continues or ends.
+     */
+    struct Suspended
+    {
+        std::uint64_t age = 0;                     ///< Admission order. The youngest yields first.
+        int rows = 0;
+        int page_tokens = 0;
+        std::shared_ptr<const ResidentPrefix> ram; ///< All rows, or whole leading pages; null when all left.
+        std::vector<StoredExtentRef> copies;       ///< By page; null where none exists.
+        std::size_t saving = 0;                    ///< Pages whose write is in flight. They have their place already.
+        bool returning = false;                    ///< The request gets its pages back, so they are held.
+        std::shared_ptr<Load> load;                ///< The read that completes `ram`, until the request attaches it.
+        std::string error;                         ///< Why the request cannot continue; empty while it can.
+
+        std::size_t residentPages() const noexcept { return ram ? ram->framePages() : 0; }
+        std::size_t missingPages() const noexcept { return copies.size() - residentPages(); }
+        /** @return Pages that still need a place on disk before they can leave. */
+        std::size_t unsavedPages() const noexcept
+        {
+            return static_cast<std::size_t>(std::count(copies.begin(), copies.end(), nullptr)) - saving;
+        }
+    };
+
+    /**
      * @param instance Pool and table that hold the pages; must outlive the cache.
      * @param capacity Admitted number of prompts, running and cached together.
      */
@@ -186,8 +215,11 @@ public:
 
     // ----- Movement -----
 
-    /** @brief Give idle pages back until the pool has @p frames free frames. */
-    Room makeRoom(std::size_t frames);
+    /**
+     * @brief Give idle pages back until the pool has @p frames free frames.
+     * @param suspended Whether suspended requests yield too when the cached prompts are not enough.
+     */
+    Room makeRoom(std::size_t frames, bool suspended = true);
     /** @return Frames that makeRoom() could give back in total. */
     std::size_t idleFrames() const;
     /** @brief Make the recurrent image free that load() needs for @p match, if it needs one. */
@@ -199,6 +231,28 @@ public:
      * @return Null when a frame or an image is not free after all.
      */
     std::shared_ptr<Load> load(Entry &entry, PrefixMatch match);
+
+    // ----- Suspended requests -----
+
+    /**
+     * @brief Take over the rows of a request that stops for now.
+     * @param age Its admission order.
+     * @param copies Disk copies of its first full pages that are still valid; may be empty.
+     */
+    std::shared_ptr<Suspended> suspend(ResidentPrefix rows, std::uint64_t age, std::vector<StoredExtentRef> copies);
+    /** @return The suspended requests, youngest first. */
+    std::vector<std::shared_ptr<Suspended>> suspended() const;
+    /** @brief Read the missing pages of a returning request. Its `load` ends when all rows are in RAM.
+     * @return False when the frames are not free after all. */
+    bool load(const std::shared_ptr<Suspended> &request);
+    /** @brief Use pages that are in RAM for somebody else instead of reading them again. */
+    void shareResident(Suspended &request) const;
+    /** @return Frames the request takes from those that are free or idle now, to have all rows in RAM. */
+    std::size_t framesToReturn(const Suspended &request) const;
+    /** @return Whether running requests could move @p pages pages to disk, at the cost of cached prompts. */
+    bool canReserveDisk(std::size_t pages);
+    /** @brief Set that space aside instead of the earlier amount. @return False when it does not exist. */
+    bool reserveDisk(std::size_t pages);
 
     /** @brief Install finished disk work. @return Whether there was any. */
     bool poll();
@@ -241,8 +295,11 @@ private:
 
     /** @brief Start writing a complete entry. @return False when the disk tier has no place for it. */
     bool save(Entry &entry);
-    /** @brief Evict stored prompts that rank below @p entry until @p slots are free, or none at all. */
-    bool makeDiskRoom(std::size_t slots, const Entry &entry);
+    /** @brief Evict stored prompts until @p slots are free, or none at all.
+     * @param entry Only those that rank below it; null for any. */
+    bool makeDiskRoom(std::size_t slots, const Entry *entry);
+    /** @brief See that the pages from @p first on get a copy. @return False when all have one already. */
+    bool save(const std::shared_ptr<Suspended> &request, std::size_t first);
     void adopt(PooledPrefixStore::Found found);
     /** @return Whether pages, logits and states have the sizes this server uses. */
     bool fits(std::size_t tokens, const StoredPrompt &prompt) const;
@@ -290,6 +347,7 @@ private:
     AlignedVector<float> terminal_rows_;
     std::vector<std::size_t> free_terminal_rows_;
     std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
+    std::vector<std::weak_ptr<Suspended>> suspended_; ///< Each belongs only to the seat of its request.
     std::map<std::uint64_t, Entry> entries_;
     std::uint64_t shared_revision_ = 0;
     std::unique_ptr<PooledPrefixStore> store_; ///< Destroyed first: its transfers hold rows, images and pages.

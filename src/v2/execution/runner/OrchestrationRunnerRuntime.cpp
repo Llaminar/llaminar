@@ -2522,30 +2522,7 @@ namespace llaminar2
                 if (mtp_rounds_ && !mtp_rounds_->error().empty()) return mtp_rounds_->error();
                 return runner_.servingRowError();
             }
-            // R56 (architecture-review finding 8): the production continuation
-            // seam. The RING path forwards to the DGO's ring exporter (the
-            // cache is the single byte authority — no host shadow); the
-            // POOLED path refuses precisely: the pooled table owns the KV and
-            // its continuation binder is a distinct contract (never export the
-            // wrong owner, never fabricate continuity).
-            std::optional<std::vector<std::byte>> exportSlotKV(int slot) const override
-            {
-                if (pooled_ != nullptr)
-                    return std::nullopt; // Pooled KV: different owner.
-                return runner_.exportSlotKV(slot);
-            }
-            bool importSlotKV(int slot, std::span<const std::byte> bytes) override
-            {
-                if (pooled_ != nullptr)
-                    return false; // Pooled KV: different owner.
-                return runner_.importSlotKV(slot, bytes);
-            }
-            bool resumedSlotKVLength(int slot, int expected) const override
-            {
-                if (pooled_ != nullptr)
-                    return false; // Pooled KV: different owner.
-                return runner_.resumedSlotKVLength(slot, expected);
-            }
+
         private:
             IInferenceRunner &runner_;
             PooledServingSlotOwner *pooled_;
@@ -2749,28 +2726,6 @@ namespace llaminar2
     bool OrchestrationRunner::servingBatchHasRunnableWork() const
     {
         return serving_session_ && serving_session_->hasRunnableWork();
-    }
-
-    std::optional<ServingContinuationManifest> OrchestrationRunner::suspendServingRequest(
-        std::uint64_t id, std::string &error)
-    {
-        if (!serving_session_)
-        {
-            error = "Serving batch session is not open";
-            return std::nullopt;
-        }
-        return serving_session_->suspend(id, error);
-    }
-
-    bool OrchestrationRunner::restoreServingRequest(
-        ServingContinuationManifest &&manifest, std::string &error)
-    {
-        if (!serving_session_)
-        {
-            error = "Serving batch session is not open";
-            return false;
-        }
-        return serving_session_->restore(std::move(manifest), error);
     }
 
     void OrchestrationRunner::endServingBatch()

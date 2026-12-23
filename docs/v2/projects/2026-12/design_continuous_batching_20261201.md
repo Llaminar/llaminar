@@ -859,9 +859,11 @@ rebaselined silently.
 
 ### 8.6 Suspending and restoring a request
 
-Suspension moves a running request's state to a lower tier and frees its
-frames. It still counts as one of the N running requests, keeps its record
-and its response lease, and it is not a new admission.
+Suspension stops a running request and moves its state to a lower tier as far
+as others need the frames. It still counts as one of the N running requests,
+keeps its record and its response lease, and it is not a new admission. State
+that does not compete for frames, such as the sampler, the logits row and the
+recurrent state of a seat, stays where it is.
 
 - It starts only between complete steps, with no speculative work unresolved.
 - Its manifest holds everything needed to continue: committed KV and auxiliary
@@ -944,13 +946,17 @@ Idle state gives way first, running requests last.
    lower tier is enabled and are dropped otherwise. A page that already has a
    valid copy below is simply released.
 2. Only when that is not enough is a running request suspended (§8.6), and
-   only if a lower tier can hold it.
+   only if a lower tier can hold it. Its pages leave as those of an idle
+   prompt do: the missing ones only, last page first.
 
-Which request is suspended depends on what suspending it really frees after
-sharing, what preserving and restoring it costs, how much it has left, its
-age, and how often it was suspended before. A request chosen to make progress
-is protected until it has made it, so the same request is not moved back and
-forth.
+The youngest request yields, and the oldest suspended one returns first, before
+any new request starts. The oldest running request never yields, so there is
+always one that finishes. A suspended request returns when its rows and the
+next pages of every running request fit, or when it is the oldest. Space in the
+lower tier is set aside before the plan counts on it, for the pages the younger
+requests hold at that moment. Cached prompts give it up. Pages that a running
+request still reads stay where they are, and a request that returns shares
+again what is in the faster tier.
 
 With no lower tier, or with every tier full, new requests wait or are refused
 before the pool is exhausted, and the running ones keep their plan. Normal

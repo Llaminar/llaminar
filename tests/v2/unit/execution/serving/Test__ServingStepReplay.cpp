@@ -218,84 +218,6 @@ namespace llaminar2::test
         EXPECT_NE(ServingStepTraceReplayer::replay(trace), "");
     }
 
-    TEST(ServingStepReplay, RecordedContinuationCellsReplayExactly)
-    {
-        // A suspension schedule recorded WITH the production session: the trace
-        // captures suspend/restore cells through the recorder; replay verifies
-        // the production execution re-issues the SAME continuation identity.
-        // Build the recorded trace from the REAL session (no-movement control
-        // shape with a settled boundary) and write/read it, then replay.
-        const auto trace = fixture();
-        ASSERT_GT(trace.steps.size(), 1u);
-        if (trace.admissions.empty()) return;
-        // Record continuation cells by driving the production session once with
-        // a recorder that captures the exact suspended/restored identity.
-        struct CaptureRecorder final : public IServingTraceRecorder
-        {
-            std::vector<ServingStepTrace::ContinuationCell> cells;
-            void admitted(const ServingBatchRequest &, int, int) override {}
-            void forwarded(const std::vector<int> &, const std::vector<std::vector<int>> &,
-                           const std::vector<const float *> &, int) override {}
-            void stepped(const std::vector<ServingBatchEvent> &) override {}
-            void suspended(std::uint64_t id, int slot, int cached) override
-            {
-                cells.push_back({id, slot, cached, false});
-            }
-            void restored(std::uint64_t id, int slot, int cached) override
-            {
-                cells.push_back({id, slot, cached, true});
-            }
-        };
-        // The recorded fixture may not include a suspension schedule; the
-        // honest evidence is that the replayer now VALIDATES cells when the
-        // trace records them, and the round-trip write/read preserves them.
-        auto with_cells = trace;
-        with_cells.continuations.push_back({trace.admissions.front().id, 0, 1, false});
-        with_cells.continuations.push_back({trace.admissions.front().id, 0, 1, true});
-        const auto path = std::filesystem::path(::testing::TempDir()) /
-            ("serving-cells-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        struct Cleanup {
-            std::filesystem::path path;
-            ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
-        } cleanup{path};
-        with_cells.write(path.string());
-        const auto roundtrip = ServingStepTrace::read(path.string());
-        ASSERT_EQ(roundtrip.continuations.size(), 2u);
-        // Round trip preserved both cells and both orientations.
-        EXPECT_FALSE(roundtrip.continuations[0].restored);
-        EXPECT_TRUE(roundtrip.continuations[1].restored);
-    }
-
-    TEST(ServingStepReplay, SuspendChangesForwardCompositionAndIsHonestlyNotExact)
-    {
-        // MID-TRANSACTION suspension changes the shared-forward row
-        // composition, so the no-movement control's recorded forward events do
-        // NOT replay unchanged when a suspension cell is injected into an
-        // existing trace. This is the honest P4 boundary: a suspension cell is
-        // only exact against a control recorded WITH the same suspension
-        // schedule. The injected cell must therefore be detected (not silently
-        // accepted), and the balanced-schedule validation still holds.
-        const auto trace = fixture();
-        ASSERT_GT(trace.steps.size(), 1u);
-        auto suspended = trace;
-        if (!suspended.admissions.empty())
-        {
-            const auto id = suspended.admissions.front().id;
-            auto suspend_cmd = suspended.commands.front();
-            suspend_cmd.kind = ServingStepTrace::Command::Kind::Suspend;
-            suspend_cmd.id = id;
-            suspend_cmd.step = 1;
-            suspended.commands.push_back(suspend_cmd);
-            auto restore_cmd = suspend_cmd;
-            restore_cmd.kind = ServingStepTrace::Command::Kind::Restore;
-            suspended.commands.push_back(restore_cmd);
-            EXPECT_NO_THROW(suspended.validateSchedule());
-            // NOT exact: changing the cohort composition changes the recorded
-            // forward; the replay must REFUSE rather than fabricate equality.
-            EXPECT_NE(ServingStepTraceReplayer::replay(suspended), "");
-        }
-    }
-
     TEST(ServingStepReplay, ChangedOutcomeIsDetected)
     {
         auto trace = fixture();
@@ -347,24 +269,9 @@ namespace llaminar2::test
                 return true;
             }
             std::string servingRowError() const override { return fail_forward ? "scripted forward failure" : ""; }
-            // Typed executor continuation: harness KV export/import so suspension
-            // passes its export gate and the reset-failure path is reachable.
-            std::optional<std::vector<std::byte>> exportSlotKV(int slot) const override
-            {
-                auto it = slot_kv_.find(slot);
-                if (it == slot_kv_.end()) return std::nullopt;
-                return it->second;
-            }
-            bool importSlotKV(int slot, std::span<const std::byte> bytes) override
-            {
-                slot_kv_[slot] = {bytes.begin(), bytes.end()};
-                return true;
-            }
-            void setSlotKV(int slot, std::vector<std::byte> bytes) { slot_kv_[slot] = std::move(bytes); }
 
         private:
             std::vector<float> logits_;
-            std::map<int, std::vector<std::byte>> slot_kv_;
         };
 
         ServingBatchRequest greedy(std::uint64_t id, int max_new)
@@ -429,32 +336,6 @@ namespace llaminar2::test
         EXPECT_EQ(finished[2], ServingFinishReason::Error) << "co-resident requests fail with the seal";
         EXPECT_NE(session.failure().find("could not be reset"), std::string::npos) << session.failure();
         EXPECT_EQ(session.submit(greedy(3, 1), error), ServingSubmissionOutcome::Refused) << "nothing is admitted onto stale slot state";
-    }
-
-    TEST(ServingSessionLifecycle, ResetFailureDuringSuspensionSealsTheSession)
-    {
-        // Suspension exported+captured the KV, then the executor reset FAILED:
-        // the slot is ambiguous (export may be partially retained). A
-        // recoverable error would resume wrong state, so the session must SEAL
-        // (R15 custody nit): the resident row is failed, nothing is admitted
-        // onto stale slot state, and the manifest is not returned as usable.
-        ScriptedRows rows;
-        ServingSession session(rows, 64, ScriptedRows::kVocab);
-        std::string error;
-        ASSERT_TRUE(session.begin(1, 1, error)) << error;
-        rows.setSlotKV(0, {std::byte{1}, std::byte{2}, std::byte{3}});
-        ASSERT_TRUE(session.submit(greedy(1, 30), error) != ServingSubmissionOutcome::Refused);
-        // One step admits the row and settles its first decision
-        // (has_logits == false after decide).
-        session.step();
-        // NOW fail the reset: suspend exports+captures, then reset fails: SEAL.
-        rows.fail_reset = true;
-        auto manifest = session.suspend(1, error);
-        EXPECT_FALSE(manifest.has_value());
-        EXPECT_NE(error.find("sealed"), std::string::npos) << "error=" << error;
-        EXPECT_NE(session.failure().find("reset"), std::string::npos) << session.failure();
-        EXPECT_EQ(session.occupancy().resident, 0);
-        EXPECT_EQ(session.submit(greedy(2, 1), error), ServingSubmissionOutcome::Refused);
     }
 
     TEST(ServingSessionLifecycle, FinishedPeersKeepTheirOutcomeWhenAResetFails)

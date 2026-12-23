@@ -504,6 +504,15 @@ Disk work runs beside the requests: only a request that needs those pages
 waits. If the disk fails, requests continue, and prompts stay cached in RAM as
 long as there is room.
 
+Requests whose longest possible answers do not fit in RAM together can still
+run together when there is a disk tier. That is the normal case for clients
+that send no `max_tokens`. If an older request then really needs memory and no
+cached prompt can yield, the youngest request pauses and its last pages move to
+disk, only as many as are missing. It continues with exactly the same result
+once there is room, before any new request starts. The oldest request is never
+paused. Without a disk tier, or when its budget is full, requests wait for each
+other instead.
+
 Prompts on disk survive a restart, including a crash. A server adopts only
 complete entries written by the same build on the same CPU instruction set, so
 an upgrade starts with an empty disk cache. If the disk budget was lowered, the

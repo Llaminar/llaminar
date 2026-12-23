@@ -650,6 +650,18 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
     return result;
 }
 
+PooledKVBlockForward::ResidentPrefix PooledKVBlockForward::detach()
+{
+    if (!current_.live() || update_ || speculation_.open)
+        throw std::logic_error("Only the committed rows of an idle seat can be detached");
+    ResidentPrefix rows(*this, std::move(current_.snapshot), position_, current_.ref);
+    current_ = Publication{};
+    const auto request = request_;
+    clear();
+    open(request);
+    return rows;
+}
+
 std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
 {
     // Archive sections carry no page class yet: only main history leaves the pool.

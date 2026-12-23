@@ -19,6 +19,8 @@ namespace
 /** @brief One frame of the pool: index and incarnation. */
 using FrameKey = std::pair<std::size_t, std::uint64_t>;
 
+FrameKey keyOf(PhysicalPagePool::FrameHandle frame) { return {frame.index, frame.generation}; }
+
 std::vector<FrameKey> seatFrames(const PooledKVBlockForward &seat)
 {
     std::vector<FrameKey> frames;
@@ -26,10 +28,7 @@ std::vector<FrameKey> seatFrames(const PooledKVBlockForward &seat)
     if (!seat.publication().live() || !snapshot.valid()) return frames;
     frames.reserve(snapshot.pageCount());
     for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
-    {
-        const auto handle = snapshot.pageAt(page)->frameIdentity();
-        frames.emplace_back(handle.index, handle.generation);
-    }
+        frames.push_back(keyOf(snapshot.pageAt(page)->frameIdentity()));
     std::sort(frames.begin(), frames.end());
     frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
     return frames;
@@ -91,61 +90,151 @@ PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const 
 // Completion plan
 // ---------------------------------------------------------------------------
 
-PooledServingSlotOwner::PlanState PooledServingSlotOwner::planState() const
+/** @return Frames that a returning request needs besides its pages: a partly used last page is copied. */
+static std::size_t copiesLastPage(const PooledPrefixCache::Suspended &request)
 {
-    PlanState state;
-    // A frame returns with a request only when no other running request reads it.
-    std::vector<std::vector<FrameKey>> frames(static_cast<std::size_t>(slots_));
-    std::map<FrameKey, int> readers;
-    for (int slot = 0; slot < slots_; ++slot)
-        if (const auto *binding = bindingFor(slot); binding && seats_[static_cast<std::size_t>(slot)].peak_rows > 0)
-        {
-            frames[static_cast<std::size_t>(slot)] = seatFrames(*binding);
-            for (const auto &frame : frames[static_cast<std::size_t>(slot)]) ++readers[frame];
-        }
+    return request.copies.size() * static_cast<std::size_t>(request.page_tokens) != static_cast<std::size_t>(request.rows);
+}
+
+PooledServingSlotOwner::PoolState PooledServingSlotOwner::poolState() const
+{
+    PoolState state;
     for (int slot = 0; slot < slots_; ++slot)
     {
         const auto *binding = bindingFor(slot);
         const auto &seat = seats_[static_cast<std::size_t>(slot)];
         if (!binding || seat.peak_rows <= 0) continue;
-        PooledPlanEntry entry;
-        entry.slot = slot;
-        entry.growth = binding->growthFramesTo(seat.peak_rows);
-        // A prefix that is being read already has its frames.
-        entry.growth -= std::min(entry.growth, seat.loading_pages);
-        entry.release = seat.loading_frames;
-        for (const auto &frame : frames[static_cast<std::size_t>(slot)])
-            if (readers[frame] == 1) ++entry.release;
-        state.entries.push_back(entry);
+        const auto &suspended = seat.suspended;
+        if (suspended && !suspended->returning)
+        {
+            if (suspended->error.empty()) state.unsaved += suspended->unsavedPages();
+            continue; // It holds nothing that cannot be given back, or it is about to end.
+        }
+        Running request{.slot = slot, .age = seat.age, .growth = binding->growthFramesTo(seat.peak_rows)};
+        if (suspended)
+        {
+            request.arriving = suspended->load ? suspended->missingPages() : 0;
+            request.growth -= std::min(request.growth, suspended->residentPages() + request.arriving);
+            request.growth += copiesLastPage(*suspended);
+            request.unsaved = suspended->unsavedPages();
+            for (std::size_t page = 0; page < suspended->residentPages(); ++page)
+                request.frames.push_back(keyOf(suspended->ram->frame(page)));
+        }
+        else
+        {
+            // A prefix that is being read already has its frames.
+            request.arriving = seat.loading_frames;
+            request.growth -= std::min(request.growth, seat.loading_pages);
+            request.frames = seatFrames(*binding);
+            const auto saved = seat.copies.size() - static_cast<std::size_t>(std::count(seat.copies.begin(), seat.copies.end(), nullptr));
+            request.unsaved = request.frames.size() + seat.loading_pages - saved;
+        }
+        for (const auto &frame : request.frames) ++state.readers[frame];
+        state.running.push_back(std::move(request));
     }
-    state.available = instance_.pool().unprotectedFrames();
+    std::sort(state.running.begin(), state.running.end(), [](const auto &a, const auto &b) { return a.age < b.age; });
+    state.available = instance_.pool().unprotectedFrames() + cache_->idleFrames();
     return state;
 }
 
-bool PooledServingSlotOwner::planAllows(int slot, std::size_t taken, std::size_t covered) const
+std::optional<PooledServingSlotOwner::CompletionPlan> PooledServingSlotOwner::completionPlan(const PoolState &state,
+    std::span<const Take> takes) const
 {
-    auto state = planState();
-    state.available += cache_->idleFrames();
-    if (taken > state.available) return false;
-    for (auto &entry : state.entries)
-        if (entry.slot == slot)
-        {
-            entry.growth -= std::min(entry.growth, covered);
-            entry.release += taken;
-        }
-    return pooledPlanRequiredFrames(state.entries) <= state.available - taken;
+    auto readers = state.readers;
+    auto available = state.available;
+    CompletionPlan plan{.disk_pages = state.unsaved};
+    std::vector<PooledPlanEntry> entries;
+    std::vector<Take> taken(state.running.size());
+    std::size_t taking = 0;
+    for (std::size_t i = 0; i < state.running.size(); ++i)
+    {
+        const auto &request = state.running[i];
+        for (const auto &take : takes)
+            if (take.slot == request.slot)
+            {
+                taken[i].frames += take.frames;
+                taken[i].covered += take.covered;
+                taken[i].unsaved += take.unsaved;
+            }
+        taking += taken[i].frames;
+        // A frame returns with a request only when no other running request reads it.
+        const auto own = std::count_if(request.frames.begin(), request.frames.end(),
+            [&](const Frame &frame) { return readers.at(frame) == 1; });
+        entries.push_back({request.slot, request.growth - std::min(request.growth, taken[i].covered),
+            static_cast<std::size_t>(own) + request.arriving + taken[i].frames});
+    }
+    const auto finishes = [&] {
+        auto order = entries;
+        return taking + pooledPlanRequiredFrames(order) <= available;
+    };
+    if (finishes()) return plan;
+    if (!cache_->disk() || shifted_) return std::nullopt;
+    // The youngest requests can move out, one after another, as far as the disk
+    // has room for them. They continue when the older ones have finished. The
+    // oldest never moves, so that there is always one that finishes.
+    while (entries.size() > 1)
+    {
+        const auto i = entries.size() - 1;
+        for (const auto &frame : state.running[i].frames) available += --readers.at(frame) == 0;
+        available += state.running[i].arriving + taken[i].frames;
+        plan.disk_pages += state.running[i].unsaved + taken[i].unsaved;
+        ++plan.suspends;
+        entries.pop_back();
+        if (!cache_->canReserveDisk(plan.disk_pages)) return std::nullopt;
+        if (finishes()) return plan;
+    }
+    return std::nullopt;
 }
 
-PooledAdmission PooledServingSlotOwner::admissionVerdict(int peak_rows, std::string &reason) const
+bool PooledServingSlotOwner::mayTake(const Take &take)
+{
+    const auto plan = completionPlan(poolState(), std::span(&take, 1));
+    return plan && (!cache_->disk() || cache_->reserveDisk(plan->disk_pages));
+}
+
+std::size_t PooledServingSlotOwner::nextFrames(int slot) const
+{
+    const auto *binding = bindingFor(slot);
+    const auto &seat = seats_[static_cast<std::size_t>(slot)];
+    const auto have = seat.suspended ? seat.suspended->copies.size() : seat.loading_pages;
+    const auto prompt = binding->growthFramesTo(static_cast<int>(seat.content.tokens.size()));
+    return std::min(prompt - std::min(prompt, have) + 1, binding->growthFramesTo(seat.peak_rows));
+}
+
+bool PooledServingSlotOwner::holdsPages(int slot) const
+{
+    const auto *binding = bindingFor(slot);
+    const auto &seat = seats_[static_cast<std::size_t>(slot)];
+    return binding && (binding->position() || seat.loading_pages || (seat.suspended && seat.suspended->returning));
+}
+
+int PooledServingSlotOwner::oldestSuspended() const
+{
+    int oldest = -1;
+    for (int slot = 0; slot < slots_; ++slot)
+        if (const auto &seat = seats_[static_cast<std::size_t>(slot)];
+            seat.suspended && (oldest < 0 || seat.age < seats_[static_cast<std::size_t>(oldest)].age))
+            oldest = slot;
+    return oldest;
+}
+
+bool PooledServingSlotOwner::waitsBehindSuspended(int slot) const
+{
+    const int first = oldestSuspended();
+    return first >= 0 && seats_[static_cast<std::size_t>(first)].age < seats_[static_cast<std::size_t>(slot)].age;
+}
+
+PooledAdmission PooledServingSlotOwner::admissionVerdict(int prompt_rows, int peak_rows, std::string &reason)
 {
     reason.clear();
-    if (peak_rows <= 0)
+    if (prompt_rows <= 0 || peak_rows < prompt_rows)
     {
-        reason = "pooled admission requires a positive peak";
+        reason = "pooled admission requires a prompt and a peak that covers it";
         return PooledAdmission::Refuse;
     }
-    // Every page of the peak, and one private copy of a partly used page after a prefix hit.
-    const auto growth = (static_cast<std::size_t>(peak_rows) + page_tokens_ - 1) / page_tokens_ + 1;
+    // One private copy of a partly used page can follow a prefix hit.
+    const auto pages = [&](int rows) { return (static_cast<std::size_t>(rows) + page_tokens_ - 1) / page_tokens_; };
+    const auto growth = pages(peak_rows) + 1;
     const auto frames = instance_.pool().geometry().frames;
     if (growth > frames)
     {
@@ -153,53 +242,164 @@ PooledAdmission PooledServingSlotOwner::admissionVerdict(int peak_rows, std::str
             " pages), more than the whole pool of " + std::to_string(frames) + " pages";
         return PooledAdmission::Refuse;
     }
-    auto state = planState();
-    state.entries.push_back({-1, growth, 0});
-    const auto required = pooledPlanRequiredFrames(state.entries);
-    if (required <= state.available) return PooledAdmission::Admit;
-    state.available += cache_->idleFrames();
-    if (required <= state.available) return PooledAdmission::Admit;
-    reason = "the pool cannot finish every running request with this one added: it needs " + std::to_string(required) +
-        " pages available and has " + std::to_string(state.available);
+    if (oldestSuspended() >= 0)
+    {
+        reason = "a suspended request continues first";
+        return PooledAdmission::Wait;
+    }
+    auto state = poolState();
+    state.running.push_back({.age = admissions_ + 1, .growth = growth});
+    const auto prompt = std::min(pages(prompt_rows) + 1, growth);
+    const Take take{-1, prompt, prompt, prompt};
+    if (const auto plan = completionPlan(state, {}); plan && !plan->suspends) return PooledAdmission::Admit;
+    if (completionPlan(state, std::span(&take, 1)))
+    {
+        // It only runs beside the others while some of them can move out. Start
+        // it when that is not needed at once.
+        auto soon = prompt;
+        for (int slot = 0; slot < slots_; ++slot)
+            if (bindingFor(slot)) soon += nextFrames(slot);
+        if (soon <= state.available) return PooledAdmission::Admit;
+    }
+    reason = "the pool cannot finish every running request with this one added: it can reach " + std::to_string(growth) +
+        " pages, and " + std::to_string(state.available) + " of " + std::to_string(frames) + " are available";
     return PooledAdmission::Wait;
+}
+
+PooledPrefixCache::Room PooledServingSlotOwner::makeRoom(std::size_t frames, int slot)
+{
+    using Room = PooledPrefixCache::Room;
+    for (;;)
+    {
+        const auto room = cache_->makeRoom(frames);
+        if (room != Room::None) return room;
+        // Everything idle is not enough. The youngest request yields to an older one.
+        int youngest = -1;
+        for (int other = 0; other < slots_; ++other)
+            if (holdsPages(other) && (youngest < 0 ||
+                    seats_[static_cast<std::size_t>(other)].age > seats_[static_cast<std::size_t>(youngest)].age))
+                youngest = other;
+        if (youngest < 0 || seats_[static_cast<std::size_t>(youngest)].age <= seats_[static_cast<std::size_t>(slot)].age)
+        {
+            count("pooled_reclaim_shortfalls");
+            return Room::None;
+        }
+        auto &seat = seats_[static_cast<std::size_t>(youngest)];
+        if (seat.loading_pages || (seat.suspended && seat.suspended->load && !seat.suspended->load->finished))
+            return Room::Waiting; // Its read has to end first.
+        if (seat.suspended)
+        {
+            seat.suspended->returning = false;
+            seat.suspended->load.reset();
+        }
+        else suspend(youngest);
+    }
+}
+
+void PooledServingSlotOwner::suspend(int slot)
+{
+    auto &seat = seats_[static_cast<std::size_t>(slot)];
+    seat.suspended = cache_->suspend(instance_.forwardSeat(static_cast<std::size_t>(slot)).detach(), seat.age,
+        std::exchange(seat.copies, {}));
+    count("pooled_suspensions");
+}
+
+bool PooledServingSlotOwner::dropCopies()
+{
+    bool dropped = false;
+    for (auto &seat : seats_)
+    {
+        dropped |= std::any_of(seat.copies.begin(), seat.copies.end(), [](const auto &copy) { return copy != nullptr; });
+        seat.copies.clear();
+    }
+    return dropped;
+}
+
+void PooledServingSlotOwner::returnSuspended()
+{
+    for (int slot; (slot = oldestSuspended()) >= 0;)
+    {
+        auto &seat = seats_[static_cast<std::size_t>(slot)];
+        auto &request = *seat.suspended;
+        const auto copied = copiesLastPage(request);
+        if (!request.error.empty()) return; // The session ends it.
+        if (!request.returning) cache_->shareResident(request);
+        const auto missing = request.missingPages();
+        if (!request.returning)
+        {
+            // Beside older requests it returns only when all of them can go on
+            // for a while. Otherwise it would soon have to leave again.
+            auto needed = cache_->framesToReturn(request) + copied;
+            bool beside = false;
+            for (int other = 0; other < slots_; ++other)
+                if (other != slot && holdsPages(other))
+                {
+                    needed += nextFrames(other);
+                    beside = true;
+                }
+            if (beside) needed += nextFrames(slot);
+            if (needed > instance_.pool().unprotectedFrames() + cache_->idleFrames()) return;
+            request.returning = true;
+            if (!mayTake({slot, missing, missing, 0}))
+            {
+                request.returning = false;
+                return;
+            }
+        }
+        // Its pages stay held while the frames for the others are on their way.
+        if (!request.load &&
+            (cache_->makeRoom(missing + copied) != PooledPrefixCache::Room::Ready || !cache_->load(seat.suspended)))
+            return;
+        if (!request.load->finished || !request.error.empty()) return;
+        if (cache_->makeRoom(copied) != PooledPrefixCache::Room::Ready) return;
+        if (!instance_.forwardSeat(static_cast<std::size_t>(slot)).attachPrefix(*request.ram, request.rows))
+            throw std::logic_error("A suspended request does not fit its seat");
+        // Full pages never change again. Their copies stay valid for the next time.
+        seat.copies = std::move(request.copies);
+        seat.copies.resize(static_cast<std::size_t>(request.rows) / page_tokens_);
+        seat.suspended.reset();
+        count("pooled_returns");
+    }
 }
 
 std::vector<std::size_t> PooledServingSlotOwner::planStep(const std::vector<int> &slots,
     const std::vector<std::vector<int>> &rows)
 {
-    std::vector<std::size_t> run(slots.size());
-    for (std::size_t i = 0; i < run.size(); ++i) run[i] = i;
-    if (slots.size() != rows.size()) return run; // The forward refuses the malformed step itself.
+    std::vector<std::size_t> run;
     std::vector<std::size_t> fresh(slots.size());
+    if (slots.size() == rows.size()) returnSuspended();
     for (std::size_t i = 0; i < slots.size(); ++i)
-        if (const auto *binding = bindingFor(slots[i]); binding && !rows[i].empty())
-            fresh[i] = binding->freshFramesFor(static_cast<int>(rows[i].size()));
-
-    auto state = planState();
-    // After a set of rows has run, their frames have left the pool, count as
-    // held instead of as growth, and return when their requests finish.
-    const auto feasible = [&](const std::vector<std::size_t> &chosen) {
-        auto entries = state.entries;
-        std::size_t used = 0;
-        for (const auto index : chosen)
+    {
+        const auto *binding = bindingFor(slots[i]);
+        if (binding && slots.size() == rows.size())
         {
-            used += fresh[index];
-            for (auto &entry : entries)
-                if (entry.slot == slots[index])
-                {
-                    entry.growth -= std::min(entry.growth, fresh[index]);
-                    entry.release += fresh[index];
-                }
+            if (seats_[static_cast<std::size_t>(slots[i])].suspended || waitsBehindSuspended(slots[i])) continue;
+            if (!rows[i].empty()) fresh[i] = binding->freshFramesFor(static_cast<int>(rows[i].size()));
         }
-        return used <= state.available && pooledPlanRequiredFrames(entries) <= state.available - used;
+        run.push_back(i); // The forward refuses a malformed step itself.
+    }
+    if (std::all_of(run.begin(), run.end(), [&](std::size_t index) { return !fresh[index]; })) return run;
+
+    auto state = poolState();
+    CompletionPlan plan;
+    const auto feasible = [&](const std::vector<std::size_t> &chosen) {
+        std::vector<Take> takes;
+        for (const auto index : chosen) takes.push_back({slots[index], fresh[index], fresh[index], fresh[index]});
+        const auto found = completionPlan(state, takes);
+        if (found) plan = *found;
+        return found.has_value();
     };
-    if (feasible(run)) return run; // The free frames are enough, whatever the cache holds.
-    state.available += cache_->idleFrames();
-    if (!feasible(run))
+    bool all = feasible(run);
+    if (!all && dropCopies())
+    {
+        state = poolState(); // Those copies took disk space from requests that need it more.
+        all = feasible(run);
+    }
+    if (!all)
     {
         const auto growthOf = [&](std::size_t index) {
-            for (const auto &entry : state.entries)
-                if (entry.slot == slots[index]) return entry.growth;
+            for (const auto &request : state.running)
+                if (request.slot == slots[index]) return request.growth;
             return std::size_t{0};
         };
         auto order = std::exchange(run, {});
@@ -210,22 +410,33 @@ std::vector<std::size_t> PooledServingSlotOwner::planStep(const std::vector<int>
             run.push_back(index);
             if (!feasible(run)) run.pop_back();
         }
-        count("pooled_plan_held_rows", slots.size() - run.size());
+        count("pooled_plan_held_rows", order.size() - run.size());
+        if (run.empty() || !feasible(run)) return {};
     }
+    if (cache_->disk() && !cache_->reserveDisk(plan.disk_pages)) return {}; // Prompts are still moving there.
+    if (!plan.suspends) (void)dropCopies(); // Cached prompts can use the space.
+
+    // Older requests go first. What one of them waits for is not given to a younger one.
+    std::sort(run.begin(), run.end(), [&](std::size_t a, std::size_t b) {
+        const auto age = [&](std::size_t index) { return bindingFor(slots[index]) ? seats_[static_cast<std::size_t>(slots[index])].age : 0; };
+        return age(a) < age(b);
+    });
+    std::vector<std::size_t> ready;
     std::size_t needed = 0;
-    for (const auto index : run) needed += fresh[index];
-    if (cache_->makeRoom(needed) != PooledPrefixCache::Room::Ready)
+    bool waiting = false;
+    for (const auto index : run)
     {
-        // Some frames are still on their way back. Rows that need none of them go ahead.
-        auto free = instance_.pool().unprotectedFrames();
-        std::erase_if(run, [&](std::size_t index) {
-            if (fresh[index] > free) return true;
-            free -= fresh[index];
-            return false;
-        });
+        if (bindingFor(slots[index]) && suspended(slots[index])) continue; // It has just made room for an older one.
+        if (fresh[index])
+        {
+            waiting = waiting || makeRoom(needed + fresh[index], slots[index]) != PooledPrefixCache::Room::Ready;
+            if (waiting) continue;
+            needed += fresh[index];
+        }
+        ready.push_back(index);
     }
-    std::sort(run.begin(), run.end());
-    return run;
+    std::sort(ready.begin(), ready.end());
+    return ready;
 }
 
 bool PooledServingSlotOwner::hasRoom(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows,
@@ -257,6 +468,9 @@ void PooledServingSlotOwner::close(int slot) noexcept
     instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
     if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
     seat = {};
+    for (int other = 0; other < slots_; ++other)
+        if (bindingFor(other)) return;
+    (void)cache_->reserveDisk(0); // Nobody is left who could need it.
 }
 
 PooledSeatState PooledServingSlotOwner::open(const PooledSeatRequest &request, PooledServingObservation &seen,
@@ -284,6 +498,7 @@ PooledSeatState PooledServingSlotOwner::open(const PooledSeatRequest &request, P
     seat.content.intent = *intent;
     seat.content.used_seconds = cache_->now();
     seat.peak_rows = request.peak_rows;
+    seat.age = ++admissions_;
     instance_.forwardSeat(slot).open(request.request_id);
     if (shifted_) shifted_->forwardSeat(slot).open(request.request_id);
     return reuse_ == PooledPrefixReuse::Enabled ? attach(request.slot, seen, error) : PooledSeatState::Ready;
@@ -293,7 +508,7 @@ PooledSeatState PooledServingSlotOwner::resume(int slot, PooledServingObservatio
 {
     seen = {};
     error.clear();
-    if (!bindingFor(slot) || bindingFor(slot)->position())
+    if (!bindingFor(slot) || bindingFor(slot)->position() || seats_[static_cast<std::size_t>(slot)].suspended)
     {
         error = "pooled slot " + std::to_string(slot) + " is not waiting for a prefix";
         return PooledSeatState::Refused;
@@ -330,6 +545,11 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
         ~Unpin() { if (source) cache.unpin(std::exchange(source, 0)); }
     };
 
+    if (waitsBehindSuspended(slot))
+    {
+        const Unpin unpin{*cache_, seat.source};
+        return PooledSeatState::Waiting;
+    }
     if (!seat.reserved)
     {
         std::size_t running = 0;
@@ -372,7 +592,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
             // The seat copies a partly used last page, so that takes one more.
             const auto taken = missing + (best.rows % page_tokens_ != 0);
             const auto pages = (best.rows + page_tokens_ - 1) / page_tokens_;
-            room = planAllows(slot, taken, pages) ? cache_->makeRoom(taken) : Room::Waiting;
+            room = mayTake({slot, taken, pages, pages}) ? makeRoom(taken, slot) : Room::Waiting;
             if (room == Room::None) room = Room::Waiting; // The plan allows it, so the frames will come.
             if (room == Room::Ready) room = cache_->imageRoom(*entry, best);
             if (room == Room::Ready)
@@ -400,7 +620,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
         // are computed. A hybrid boundary before it can again be inside a page.
         const auto pages = (best.rows + page_tokens_ - 1) / page_tokens_;
         if (peer < 0) cache_->pin(*entry);
-        const bool room = planAllows(slot, 1, pages) && cache_->makeRoom(1) == Room::Ready;
+        const bool room = mayTake({slot, 1, pages, pages}) && cache_->makeRoom(1) == Room::Ready;
         if (peer < 0) cache_->unpin(entry->id);
         while (!room && best.rows % page_tokens_)
             best = cache_->match(source, best.rows / page_tokens_ * page_tokens_, false, prompt, true);
@@ -408,6 +628,13 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     const int rows = static_cast<int>(best.rows);
     if (rows)
     {
+        // A request that may have to be suspended needs disk space for the
+        // pages it shares, because the others may give them up.
+        const auto pages = static_cast<std::size_t>(seen.matched_blocks = (rows - 1) / static_cast<int>(page_tokens_) + 1);
+        if (peer < 0) cache_->pin(*entry);
+        const bool allowed = mayTake({slot, rows % static_cast<int>(page_tokens_) != 0, pages, pages});
+        if (peer < 0) cache_->unpin(entry->id);
+        if (!allowed) return PooledSeatState::Waiting;
         if (!(peer >= 0 ? binding.attachPrefix(instance_.forwardSeat(static_cast<std::size_t>(peer)), rows)
                         : binding.attachPrefix(*entry->ram, rows)))
         {
@@ -447,7 +674,6 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     }
     seen.hit = rows > 0;
     seen.restored_rows = rows;
-    seen.matched_blocks = static_cast<int>((best.rows + page_tokens_ - 1) / page_tokens_);
     seen.recurrent_restored = rows && recurrent_;
     if (rows) seen.source_tier = seat.from_disk ? "disk" : "ram";
     if (best.exact) seen.terminal_logits = cache_->terminalRow(seat.content.terminal);
@@ -488,6 +714,11 @@ bool PooledServingSlotOwner::retire(int slot, std::string &error)
     error.clear();
     const auto *binding = bindingFor(slot);
     if (!binding) return true;
+    if (seats_[static_cast<std::size_t>(slot)].suspended)
+    {
+        releaseSlot(slot); // It can end on a token it already has. Its prompt is not worth a read.
+        return true;
+    }
     auto &content = seats_[static_cast<std::size_t>(slot)].content;
     if (content.tokens.size() > static_cast<std::size_t>(binding->position()))
     {
@@ -499,6 +730,12 @@ bool PooledServingSlotOwner::retire(int slot, std::string &error)
     close(slot);
     cache_->publishOccupancy();
     return true;
+}
+
+std::string PooledServingSlotOwner::failure(int slot) const
+{
+    const auto &suspended = seats_.at(static_cast<std::size_t>(slot)).suspended;
+    return suspended ? suspended->error : std::string{};
 }
 
 void PooledServingSlotOwner::releaseSlot(int slot)

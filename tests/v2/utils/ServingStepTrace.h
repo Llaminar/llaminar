@@ -52,7 +52,7 @@ namespace llaminar2::test
 
         struct Command
         {
-            enum class Kind { Submit, Grant, Force, Cancel, Suspend, Restore } kind = Kind::Submit;
+            enum class Kind { Submit, Grant, Force, Cancel } kind = Kind::Submit;
             int step = 0; ///< Issued before this step.
             ServingBatchRequest request; ///< Submit only.
             std::uint64_t id = 0;
@@ -64,14 +64,6 @@ namespace llaminar2::test
             int slot = -1;
             unsigned int seed = 0;
             int restored = 0;
-        };
-        /** @brief One suspended/restored continuation cell (P4). */
-        struct ContinuationCell
-        {
-            std::uint64_t id = 0;
-            int slot = -1;
-            int cached_tokens = 0;
-            bool restored = false;
         };
         struct Forward
         {
@@ -91,7 +83,6 @@ namespace llaminar2::test
         int chunk = 0;
         std::vector<Command> commands;
         std::vector<Admission> admissions;
-        std::vector<ContinuationCell> continuations;
         std::vector<Forward> forwards;
         std::vector<Step> steps;
 
@@ -198,15 +189,10 @@ namespace llaminar2::test
                 case Command::Kind::Grant: out << "grant " << c.step << ' ' << c.id << ' ' << c.value << '\n'; break;
                 case Command::Kind::Force: out << "force " << c.step << ' ' << c.id << ' ' << c.value << '\n'; break;
                 case Command::Kind::Cancel: out << "cancel " << c.step << ' ' << c.id << '\n'; break;
-                case Command::Kind::Suspend: out << "suspend " << c.step << ' ' << c.id << '\n'; break;
-                case Command::Kind::Restore: out << "restore " << c.step << ' ' << c.id << '\n'; break;
                 }
             }
             for (const auto &a : admissions)
                 out << "admit " << a.id << ' ' << a.slot << ' ' << a.seed << ' ' << a.restored << '\n';
-            for (const auto &c : continuations)
-                out << (c.restored ? "restore-cell " : "suspend-cell ") << c.id
-                    << ' ' << c.slot << ' ' << c.cached_tokens << '\n';
             for (const auto &f : forwards)
             {
                 out << "forward " << f.slots.size();
@@ -258,30 +244,10 @@ namespace llaminar2::test
                 case Command::Kind::Grant:
                 case Command::Kind::Force:
                 case Command::Kind::Cancel:
-                case Command::Kind::Suspend:
-                case Command::Kind::Restore:
                     break;
                 default: throw std::runtime_error("unknown recorded command kind");
                 }
             }
-            // Balanced suspension schedule: every suspend has a matching restore
-            // (one manifest per request identity at a time).
-            std::set<std::uint64_t> suspended;
-            for (const auto &command : commands)
-            {
-                if (command.kind == Command::Kind::Suspend)
-                {
-                    if (!suspended.insert(command.id).second)
-                        throw std::runtime_error("recorded double suspension of one request");
-                }
-                else if (command.kind == Command::Kind::Restore)
-                {
-                    if (suspended.erase(command.id) != 1)
-                        throw std::runtime_error("recorded restore without a matching suspend");
-                }
-            }
-            if (!suspended.empty())
-                throw std::runtime_error("recorded suspension without a matching restore");
             std::set<std::uint64_t> admitted_ids;
             for (const auto &admission : admissions)
             {
@@ -447,15 +413,12 @@ namespace llaminar2::test
                     ++laws;
                     needs_law = false;
                 }
-                else if (kind == "grant" || kind == "force" || kind == "cancel" ||
-                         kind == "suspend" || kind == "restore")
+                else if (kind == "grant" || kind == "force" || kind == "cancel")
                 {
                     Command c;
                     c.kind = kind == "grant" ? Command::Kind::Grant
                              : kind == "force" ? Command::Kind::Force
-                             : kind == "cancel" ? Command::Kind::Cancel
-                             : kind == "suspend" ? Command::Kind::Suspend
-                                                  : Command::Kind::Restore;
+                                               : Command::Kind::Cancel;
                     s >> c.step >> c.id;
                     if (c.kind == Command::Kind::Grant || c.kind == Command::Kind::Force)
                         s >> c.value;
@@ -466,13 +429,6 @@ namespace llaminar2::test
                     Admission a;
                     s >> a.id >> a.slot >> a.seed >> a.restored;
                     trace.admissions.push_back(a);
-                }
-                else if (kind == "suspend-cell" || kind == "restore-cell")
-                {
-                    ContinuationCell cell;
-                    s >> cell.id >> cell.slot >> cell.cached_tokens;
-                    cell.restored = kind == "restore-cell";
-                    trace.continuations.push_back(cell);
                 }
                 else if (kind == "forward")
                 {
@@ -658,25 +614,6 @@ namespace llaminar2::test
                 request.sampling.seed != expected.seed || restored != expected.restored)
                 throw std::runtime_error("production admission differs from recorded identity");
         }
-        /** @brief Continuation cells must match the recorded suspension schedule. */
-        void suspended(std::uint64_t id, int slot, int cached_tokens) override
-        {
-            if (observed_continuations_ >= trace_.continuations.size())
-                throw std::runtime_error("unrecorded production suspension");
-            const auto &cell = trace_.continuations[observed_continuations_];
-            if (cell.restored || cell.id != id || cell.slot != slot ||
-                cell.cached_tokens != cached_tokens)
-                throw std::runtime_error("production suspension differs from recorded cell");
-        }
-        void restored(std::uint64_t id, int slot, int cached_tokens) override
-        {
-            if (observed_continuations_ >= trace_.continuations.size())
-                throw std::runtime_error("unrecorded production restore");
-            const auto &cell = trace_.continuations[observed_continuations_];
-            if (!cell.restored || cell.id != id || cell.slot != slot ||
-                cell.cached_tokens != cached_tokens)
-                throw std::runtime_error("production restore differs from recorded cell");
-        }
         /** @brief Forwards are checked by the executor before publishing logits. */
         void forwarded(const std::vector<int> &, const std::vector<std::vector<int>> &,
                        const std::vector<const float *> &, int) override {}
@@ -716,7 +653,6 @@ namespace llaminar2::test
             auto executor = std::make_shared<ServingStepTraceReplayer>(trace);
             ServingSession session(*executor, trace.context, trace.vocab, trace.chunk);
             session.setTraceRecorder(executor);
-            std::map<std::uint64_t, ServingContinuationManifest> suspended;
             std::string error;
             // The replay preserves the recorded admission order; the queue
             // bound is the recorded capacity, so any accepted request in the
@@ -750,26 +686,6 @@ namespace llaminar2::test
                         case ServingStepTrace::Command::Kind::Grant: session.grant(c.id, c.value); break;
                         case ServingStepTrace::Command::Kind::Force: session.force(c.id, c.value); break;
                         case ServingStepTrace::Command::Kind::Cancel: session.cancel(c.id); break;
-                        case ServingStepTrace::Command::Kind::Suspend:
-                        {
-                            auto manifest = session.suspend(c.id, error);
-                            if (!manifest)
-                                return "suspend failed: " + error;
-                            suspended.emplace(c.id, std::move(*manifest));
-                            break;
-                        }
-                        case ServingStepTrace::Command::Kind::Restore:
-                        {
-                            auto it = suspended.find(c.id);
-                            if (it == suspended.end())
-                                return "restore failed: no suspended manifest for " +
-                                    std::to_string(c.id);
-                            auto manifest = std::move(it->second);
-                            suspended.erase(it);
-                            if (!session.restore(std::move(manifest), error))
-                                return "restore failed: " + error;
-                            break;
-                        }
                         }
                     }
                     const auto events = session.step();
@@ -802,8 +718,6 @@ namespace llaminar2::test
             if (executor->admissionsConsumed() != trace.admissions.size())
                 return "replay admitted " + std::to_string(executor->admissionsConsumed()) + " of " +
                        std::to_string(trace.admissions.size()) + " recorded requests";
-            if (executor->observed_continuations_ != trace.continuations.size())
-                return "replay did not observe every recorded continuation cell";
             return {};
         }
 
@@ -812,7 +726,6 @@ namespace llaminar2::test
         std::size_t next_forward_ = 0;
         std::size_t next_admission_ = 0;
         std::size_t observed_admissions_ = 0;
-        std::size_t observed_continuations_ = 0;
         std::vector<std::vector<float>> dense_;
     };
 } // namespace llaminar2::test

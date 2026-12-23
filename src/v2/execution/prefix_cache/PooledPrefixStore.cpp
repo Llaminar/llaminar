@@ -343,7 +343,9 @@ struct PooledPrefixStore::FileEntry
 
 struct PooledPrefixStore::Job
 {
-    enum class Kind { Write, Read, Erase, Touch, Look, Drop } kind = Kind::Erase;
+    enum class Kind { Write, Suspend, Read, Erase, Touch, Look, Drop } kind = Kind::Erase;
+    /** @return Whether poll() runs a handler for it. */
+    bool transfers() const noexcept { return kind == Kind::Write || kind == Kind::Suspend || kind == Kind::Read; }
     std::uint32_t entry = 0;
     StoredPrompt prompt; ///< Write: complete. Touch: only the retention fields.
     StoredExtentRef manifest;
@@ -597,10 +599,18 @@ std::vector<std::byte> PooledPrefixStore::serialize(const StoredPrompt &prompt) 
     return out;
 }
 
-std::shared_ptr<StoredExtent> PooledPrefixStore::allocate(std::size_t bytes)
+bool PooledPrefixStore::reserve(std::size_t slots)
+{
+    if (slots > freeSlots() + reserved_) return false;
+    reserved_ = slots;
+    return true;
+}
+
+std::shared_ptr<StoredExtent> PooledPrefixStore::allocate(std::size_t bytes, bool reserved)
 {
     const auto count = slotsFor(bytes);
-    if (!count || count > freeSlots()) return {};
+    if (!count || count > (reserved ? reserved_ : freeSlots())) return {};
+    if (reserved) reserved_ -= count;
     auto extent = std::make_unique<StoredExtent>();
     extent->bytes = bytes;
     extent->slots.assign(free_slots_->rbegin(), free_slots_->rbegin() + static_cast<std::ptrdiff_t>(count));
@@ -611,7 +621,8 @@ std::shared_ptr<StoredExtent> PooledPrefixStore::allocate(std::size_t bytes)
     }};
 }
 
-std::optional<std::uint32_t> PooledPrefixStore::write(std::vector<Write> writes, StoredPrompt prompt, Done done)
+/** @brief Refuse a write that does not fill its extents. */
+static void requireComplete(const std::vector<PooledPrefixStore::Write> &writes)
 {
     for (const auto &write : writes)
     {
@@ -620,6 +631,21 @@ std::optional<std::uint32_t> PooledPrefixStore::write(std::vector<Write> writes,
         if (!write.extent || bytes != write.extent->bytes)
             throw std::invalid_argument("A stored extent must be written completely");
     }
+}
+
+void PooledPrefixStore::write(std::vector<Write> writes, Done done)
+{
+    requireComplete(writes);
+    auto job = std::make_unique<Job>();
+    job->kind = Job::Kind::Suspend;
+    job->writes = std::move(writes);
+    job->done = std::move(done);
+    submit(std::move(job));
+}
+
+std::optional<std::uint32_t> PooledPrefixStore::write(std::vector<Write> writes, StoredPrompt prompt, Done done)
+{
+    requireComplete(writes);
     std::size_t extents = 0, slots = 0;
     const auto list = [&](const StoredExtentRef &extent) {
         if (!extent) throw std::invalid_argument("A stored prompt names an extent it does not have");
@@ -708,7 +734,7 @@ void PooledPrefixStore::submit(std::unique_ptr<Job> job)
 {
     {
         std::lock_guard lock(mutex_);
-        in_flight_ += job->kind == Job::Kind::Write || job->kind == Job::Kind::Read;
+        in_flight_ += job->transfers();
         (job->kind == Job::Kind::Read ? reads_ : writes_).push_back(std::move(job));
     }
     changed_.notify_all();
@@ -823,6 +849,7 @@ void PooledPrefixStore::run()
             switch (job->kind)
             {
                 case Job::Kind::Write: job->outcome.error = writePrompt(*job); break;
+                case Job::Kind::Suspend: job->outcome.error = writeExtents(*job); break;
                 case Job::Kind::Read: readExtents(*job); break;
                 case Job::Kind::Look: inspectNeighbours(); break;
                 case Job::Kind::Drop: removeAbandoned(job->path); break;
@@ -848,7 +875,7 @@ void PooledPrefixStore::run()
         {
             job->outcome.error = error.what();
         }
-        if (job->kind != Job::Kind::Write && job->kind != Job::Kind::Read)
+        if (!job->transfers())
         {
             std::lock_guard lock(mutex_);
             look_finished_ |= job->kind == Job::Kind::Look;
@@ -894,15 +921,17 @@ bool PooledPrefixStore::transfer(const StoredExtent &extent, const std::vector<s
     return true;
 }
 
-std::string PooledPrefixStore::writePrompt(Job &job)
+bool PooledPrefixStore::put(const StoredExtent &extent, const std::vector<std::span<const std::byte>> &parts) const
+{
+    return transfer(extent, parts,
+        [&](std::span<const std::byte> part, std::uint64_t offset) { return writeAt(file_->fd, part, offset); });
+}
+
+std::string PooledPrefixStore::writeExtents(Job &job)
 {
     // A slot may still belong to a cleared entry. That must be durable first,
     // or a crash could leave the old prompt with the new bytes.
     if (unsynced_removal_ && !sync()) return failure("cannot sync", path_);
-    const auto put = [&](const StoredExtent &extent, const std::vector<std::span<const std::byte>> &parts) {
-        return transfer(extent, parts,
-            [&](std::span<const std::byte> part, std::uint64_t offset) { return writeAt(file_->fd, part, offset); });
-    };
     for (auto &write : job.writes)
     {
         if (!put(*write.extent, write.source)) return failure("cannot write", path_);
@@ -910,6 +939,12 @@ std::string PooledPrefixStore::writePrompt(Job &job)
         for (const auto &part : write.source) digest.update(part);
         write.extent->digest = digest.finish();
     }
+    return {};
+}
+
+std::string PooledPrefixStore::writePrompt(Job &job)
+{
+    if (auto error = writeExtents(job); !error.empty()) return error;
     const auto manifest = serialize(job.prompt); // Needs the digests above.
     if (manifest.size() != job.manifest->bytes) return "a manifest does not have its reserved size";
     if (!put(*job.manifest, {std::span(manifest)}) || !sync()) return failure("cannot write", path_);

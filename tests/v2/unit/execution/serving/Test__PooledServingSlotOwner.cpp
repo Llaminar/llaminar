@@ -215,7 +215,7 @@ public:
     /** @param output Tokens the request may generate after its prompt. */
     State open(int slot, const Tokens &tokens, std::string_view ttl = "", int output = 1)
     {
-        running_[static_cast<std::size_t>(slot)] = {tokens, tokens.size(), false};
+        running_[static_cast<std::size_t>(slot)] = {tokens, tokens.size()};
         const auto state = owner_->open({.slot = slot, .request_id = ++requests_, .retention = ttl, .prompt = tokens,
             .peak_rows = static_cast<int>(tokens.size()) + output - 1}, seen_, error_);
         return admitted(slot, state);
@@ -248,7 +248,8 @@ public:
     {
         auto &request = running_[static_cast<std::size_t>(slot)];
         auto &binding = seat(slot);
-        const auto from = static_cast<std::size_t>(binding.position());
+        const auto from = std::exchange(request.rows, request.rows + static_cast<std::size_t>(rows));
+        ASSERT_EQ(static_cast<std::size_t>(binding.position()), from) << "a request runs only with all its rows";
         while (request.tokens.size() < from + static_cast<std::size_t>(rows))
             request.tokens.push_back(static_cast<std::int32_t>(historyHash(request.tokens) % 5000)); // Generated.
         ASSERT_TRUE(binding.prepare(rows)) << "a planned step never meets pool pressure";
@@ -275,7 +276,7 @@ public:
     /** @brief Width of the next prefill step, or zero when the prompt is complete. */
     int chunk(int slot, int limit = 16)
     {
-        const auto at = static_cast<std::size_t>(seat(slot).position()), size = running_[static_cast<std::size_t>(slot)].prompt;
+        const auto [tokens, size, at] = running_[static_cast<std::size_t>(slot)];
         return at >= size ? 0 : static_cast<int>(owner_->prefillChunk(slot, at, std::min<std::size_t>(static_cast<std::size_t>(limit), size - at)));
     }
     /** @brief Finish the prompt, waiting for the disk whenever the pool does. @return The step widths. */
@@ -287,6 +288,14 @@ public:
             else if (owner_->busy() && ++stalls < 100) { owner_->wait(); owner_->poll(); }
             else { ADD_FAILURE() << "the pool never made room for slot " << slot; break; }
         return widths;
+    }
+    /** @brief Run a request for @p rows more tokens, waiting for the disk whenever the pool does. */
+    void grow(int slot, int rows)
+    {
+        for (int stalls = 0; rows > 0;)
+            if (step(slot, 1)) --rows;
+            else if (owner_->busy() && ++stalls < 1000) { owner_->wait(); owner_->poll(); }
+            else FAIL() << "the pool never made room for slot " << slot;
     }
     void retire(int slot)
     {
@@ -393,7 +402,7 @@ private:
     {
         Tokens tokens; ///< Prompt, then what was generated.
         std::size_t prompt = 0;
-        bool ready = false;
+        std::size_t rows = 0; ///< Rows it has, also while it is suspended.
     };
     State admitted(int slot, State state)
     {
@@ -401,6 +410,7 @@ private:
         EXPECT_EQ(owner_->bindingFor(slot) == nullptr, state == State::Refused);
         EXPECT_EQ(error_.empty(), state != State::Refused);
         if (state != State::Ready) return state;
+        running_[static_cast<std::size_t>(slot)].rows = static_cast<std::size_t>(seen_.restored_rows);
         EXPECT_EQ(seat(slot).position(), seen_.restored_rows);
         EXPECT_EQ(seen_.hit, seen_.restored_rows > 0);
         EXPECT_EQ(seen_.source_tier == "-", !seen_.hit);
@@ -1260,7 +1270,7 @@ TEST(PooledServingSlotOwner, PlanHoldsRowsToKeepACompletionOrder)
     std::string reason;
     for (const int slot : {0, 1})
     {
-        ASSERT_EQ(server.owner().admissionVerdict(128, reason), PooledAdmission::Admit) << reason;
+        ASSERT_EQ(server.owner().admissionVerdict(16, 128, reason), PooledAdmission::Admit) << reason;
         ASSERT_EQ(server.open(slot, prompt(16, slot), "", 113), State::Ready);
     }
     bool held = false;
@@ -1289,20 +1299,274 @@ TEST(PooledServingSlotOwner, AdmissionCountsWhatCanBeReleased)
 {
     Server server({.frames = 20, .disk_slots = 100});
     std::string reason;
-    EXPECT_EQ(server.owner().admissionVerdict(160, reason), PooledAdmission::Refuse);
+    EXPECT_EQ(server.owner().admissionVerdict(160, 160, reason), PooledAdmission::Refuse);
     EXPECT_NE(reason.find("more than the whole pool"), std::string::npos) << reason;
     (void)server.run(prompt(64, 1));
     (void)server.run(prompt(64, 2));
-    EXPECT_EQ(server.owner().admissionVerdict(144, reason), PooledAdmission::Admit) << reason;
+    EXPECT_EQ(server.owner().admissionVerdict(144, 144, reason), PooledAdmission::Admit) << reason;
     auto outside = server.pool().tryAdmit(4); // Frames that no request will give back.
     ASSERT_TRUE(outside);
-    EXPECT_EQ(server.owner().admissionVerdict(144, reason), PooledAdmission::Wait);
+    EXPECT_EQ(server.owner().admissionVerdict(144, 144, reason), PooledAdmission::Wait);
     EXPECT_NE(reason.find("cannot finish every running request"), std::string::npos) << reason;
     outside.reset();
     ASSERT_EQ(server.open(0, prompt(48, 3), "", 17), State::Ready);
     (void)server.prefill(0);
     // Both can finish, one after the other, although their peaks exceed the pool.
-    EXPECT_EQ(server.owner().admissionVerdict(152, reason), PooledAdmission::Admit) << reason;
+    EXPECT_EQ(server.owner().admissionVerdict(8, 152, reason), PooledAdmission::Admit) << reason;
+}
+
+// ===========================================================================
+// Suspension
+// ===========================================================================
+
+/** @test With a disk tier, requests run together although their longest answers do not
+ * fit together. When the older one needs a page, the younger stops and exactly the
+ * missing pages move, last page first. It comes back with every byte it had. */
+TEST(PooledServingSlotOwner, TheYoungestRequestYieldsExactlyWhatIsMissing)
+{
+    for (const bool hybrid : {false, true})
+    {
+        SCOPED_TRACE(hybrid);
+        const std::optional<std::size_t> images = hybrid ? std::optional<std::size_t>(4) : std::nullopt;
+        std::string reason;
+        {
+            // Without a disk the second one stops in its prompt: the first may need the rest.
+            Server ram({.frames = 12, .images = images});
+            ASSERT_EQ(ram.open(0, prompt(33, 1), "", 48), State::Ready); // Ten pages at its peak.
+            (void)ram.prefill(0);
+            ASSERT_EQ(ram.open(1, prompt(33, 2), "", 48), State::Ready);
+            EXPECT_TRUE(ram.step(1, 16));
+            EXPECT_FALSE(ram.step(1, 16));
+        }
+        Server server({.frames = 12, .disk_slots = 40, .images = images});
+        ASSERT_EQ(server.owner().admissionVerdict(33, 80, reason), PooledAdmission::Admit) << reason;
+        ASSERT_EQ(server.open(0, prompt(33, 1), "", 48), State::Ready);
+        (void)server.prefill(0);
+        ASSERT_EQ(server.owner().admissionVerdict(33, 80, reason), PooledAdmission::Admit) << reason;
+        ASSERT_EQ(server.open(1, prompt(33, 2), "", 48), State::Ready);
+        (void)server.prefill(1);
+        server.grow(1, 7); // Five full pages.
+        ASSERT_EQ(server.pool().unprotectedFrames(), 2u);
+        server.grow(0, 23); // Seven full pages: the last two frames are gone.
+        EXPECT_FALSE(server.owner().suspended(1));
+        EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), 0u) << "nothing moves without a deficit";
+
+        server.grow(0, 1);
+        EXPECT_TRUE(server.owner().suspended(1));
+        EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), kFrameBytes) << "one page was missing";
+        EXPECT_FALSE(server.step(1, 1)) << "it cannot run without its last page";
+        EXPECT_EQ(server.owner().admissionVerdict(8, 8, reason), PooledAdmission::Wait);
+        EXPECT_NE(reason.find("suspended"), std::string::npos) << reason;
+        server.grow(0, 23); // Its peak, ten pages.
+        EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), 3 * kFrameBytes);
+        server.expectSeat(0);
+        EXPECT_EQ(server.bytes(true, PrefixTierEvent::Read), 0u);
+
+        server.retire(0);
+        server.grow(1, 40);
+        EXPECT_FALSE(server.owner().suspended(1));
+        EXPECT_EQ(server.bytes(true, PrefixTierEvent::Read), 3 * kFrameBytes) << "only what had left";
+        server.expectSeat(1);
+        server.retire(1);
+        while (server.owner().busy()) { server.owner().wait(); server.owner().poll(); }
+        EXPECT_EQ(server.pool().unprotectedFrames() + server.cachedFrames(), 12u);
+    }
+}
+
+/** @test Pages that a running request still reads do not move with a suspended one, and
+ * a request that comes back shares them again. */
+TEST(PooledServingSlotOwner, SharedPagesStayWhenARequestIsSuspended)
+{
+    Server server({.frames = 13, .disk_slots = 60, .prompts = 4});
+    ASSERT_EQ(server.open(0, prompt(48, 1), "", 48), State::Ready); // Six pages, twelve at its peak.
+    (void)server.prefill(0);
+    auto branch = prompt(64, 1);
+    for (std::size_t i = 48; i < branch.size(); ++i) branch[i] += 1000;
+    ASSERT_EQ(server.open(1, branch, "", 32), State::Ready); // Two pages of its own.
+    ASSERT_EQ(server.seen().restored_rows, 48);
+    (void)server.prefill(1);
+    ASSERT_EQ(server.pool().unprotectedFrames(), 5u);
+    server.grow(0, 47);
+    EXPECT_TRUE(server.owner().suspended(1));
+    EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), kFrameBytes) << "only its own last page";
+    server.expectSeat(0);
+    server.retire(0);
+    ASSERT_TRUE(server.step(1, 1) || (server.owner().wait(), server.owner().poll(), server.step(1, 1)));
+    server.expectSeat(1);
+    EXPECT_EQ(server.cachedFrames(), 6u);
+    EXPECT_EQ(server.pool().unprotectedFrames(), 13u - 9u) << "the prompt in the cache and this request share six pages";
+}
+
+/** @test Two suspended requests that share pages write them once. */
+TEST(PooledServingSlotOwner, SuspendedRequestsShareTheirDiskCopies)
+{
+    Server server({.frames = 17, .seats = 3, .disk_slots = 60});
+    ASSERT_EQ(server.open(0, prompt(8, 1), "", 121), State::Ready); // Sixteen pages at its peak.
+    (void)server.prefill(0);
+    const auto common = prompt(40, 2);
+    for (const int slot : {1, 2})
+    {
+        auto tokens = common;
+        for (int i = 0; i < 9; ++i) tokens.push_back(1000 * slot + i);
+        ASSERT_EQ(server.open(slot, tokens, "", 40), State::Ready);
+        EXPECT_EQ(server.seen().restored_rows, slot == 2 ? 40 : 0);
+        (void)server.prefill(slot);
+    }
+    ASSERT_EQ(server.pool().unprotectedFrames(), 17u - 1 - 7 - 2);
+    server.grow(0, 120);
+    EXPECT_TRUE(server.owner().suspended(1) && server.owner().suspended(2));
+    server.expectSeat(0);
+    // Five shared pages once, one full page and a single row for each. One page may stay.
+    const auto all = 7 * kFrameBytes + 2 * kFrameBytes / kPage;
+    EXPECT_LE(server.bytes(true, PrefixTierEvent::Write), all);
+    EXPECT_GE(server.bytes(true, PrefixTierEvent::Write), all - kFrameBytes);
+    server.cancel(0);
+    server.grow(1, 30);
+    server.grow(2, 30);
+    EXPECT_FALSE(server.owner().suspended(1) || server.owner().suspended(2)) << "they run together again";
+    server.expectSeat(1);
+    server.expectSeat(2);
+    EXPECT_EQ(server.pool().unprotectedFrames(), 17u - 15u) << "ten pages each, five of them shared";
+    EXPECT_LE(server.bytes(true, PrefixTierEvent::Read), all);
+}
+
+/** @test Without room on the disk for the pages of the younger request, the plan falls
+ * back to RAM: requests wait for each other and nothing is suspended. */
+TEST(PooledServingSlotOwner, SuspensionNeedsReservedDiskSpace)
+{
+    Server server({.frames = 12, .disk_slots = 3});
+    std::string reason;
+    ASSERT_EQ(server.open(0, prompt(33, 1), "", 48), State::Ready);
+    (void)server.prefill(0);
+    ASSERT_EQ(server.owner().admissionVerdict(9, 80, reason), PooledAdmission::Admit) << reason;
+    ASSERT_EQ(server.open(1, prompt(9, 2), "", 72), State::Ready);
+    (void)server.prefill(1);
+    server.grow(1, 14); // Three pages are three slots.
+    EXPECT_FALSE(server.step(1, 2)) << "a fourth page has no place on the disk";
+    server.grow(0, 47); // The older request reaches its peak all the same.
+    server.expectSeat(0);
+    server.retire(0);
+    server.grow(1, 57);
+    server.expectSeat(1);
+}
+
+/** @test Running requests come before cached prompts, on the disk as in RAM. */
+TEST(PooledServingSlotOwner, ReservedDiskSpaceEvictsCachedPrompts)
+{
+    Server server({.frames = 12, .disk_slots = 12});
+    (void)server.run(prompt(40, 7));
+    server.moveToDisk(); // Five pages and a manifest.
+    ASSERT_TRUE(server.entry(prompt(40, 7)));
+    ASSERT_EQ(server.open(0, prompt(33, 1), "", 48), State::Ready);
+    (void)server.prefill(0);
+    ASSERT_EQ(server.open(1, prompt(33, 2), "", 48), State::Ready);
+    (void)server.prefill(1);
+    EXPECT_TRUE(server.entry(prompt(40, 7))) << "six free slots are enough";
+    server.grow(1, 16);
+    EXPECT_FALSE(server.entry(prompt(40, 7)));
+    EXPECT_EQ(server.cache().disk()->reserved(), 7u);
+    server.grow(0, 47);
+    server.expectSeat(0);
+    server.retire(0);
+    server.grow(1, 10);
+    server.expectSeat(1);
+}
+
+/** @test A request that cannot move out or come back ends with the reason. The others
+ * keep running, and nothing leaks when a request ends while its pages move. */
+TEST(PooledServingSlotOwner, DiskErrorsEndOnlyTheSuspendedRequest)
+{
+    enum class Fault { Write, Read, Damage, CancelDuringWrite, CancelDuringRead };
+    for (const auto fault : {Fault::Write, Fault::Read, Fault::Damage, Fault::CancelDuringWrite, Fault::CancelDuringRead})
+    {
+        SCOPED_TRACE(static_cast<int>(fault));
+        Server server({.frames = 12, .disk_slots = 40});
+        ASSERT_EQ(server.open(0, prompt(33, 1), "", 48), State::Ready);
+        (void)server.prefill(0);
+        ASSERT_EQ(server.open(1, prompt(33, 2), "", 48), State::Ready);
+        (void)server.prefill(1);
+        server.grow(0, 23);
+        const auto settle = [&] { while (server.owner().busy()) { server.owner().wait(); server.owner().poll(); } };
+        if (fault == Fault::Write)
+        {
+            const ScopedPrefixDiskHooks hooks([](auto, auto) { return EIO; }, {}, {});
+            EXPECT_FALSE(server.step(0, 1));
+            settle();
+            EXPECT_NE(server.owner().failure(1).find("could not move to disk"), std::string::npos) << server.owner().failure(1);
+            EXPECT_FALSE(server.step(0, 1)) << "the frames come back when the session ends that request";
+            EXPECT_FALSE(server.owner().busy());
+        }
+        else if (fault == Fault::CancelDuringWrite)
+        {
+            EXPECT_FALSE(server.step(0, 1));
+            EXPECT_TRUE(server.owner().busy());
+        }
+        else
+        {
+            server.grow(0, 24);
+            ASSERT_TRUE(server.owner().suspended(1));
+            server.expectSeat(0);
+            if (fault == Fault::Damage)
+            {
+                std::fstream file(server.cache().disk()->path(), std::ios::in | std::ios::out | std::ios::binary);
+                file.seekp(static_cast<std::streamoff>(server.cache().disk()->offsetOf(0) + 9));
+                file.put('x');
+            }
+            const ScopedPrefixDiskHooks hooks({}, [&](auto) { return fault == Fault::Read ? EIO : 0; }, {});
+            server.retire(0);
+            EXPECT_FALSE(server.step(1, 1)) << "its pages are on the way";
+            EXPECT_TRUE(server.owner().busy());
+            if (fault != Fault::CancelDuringRead)
+            {
+                settle();
+                EXPECT_FALSE(server.step(1, 1));
+                const auto why = server.owner().failure(1);
+                EXPECT_NE(why.find("lost its pages on disk"), std::string::npos) << why;
+                EXPECT_NE(why.find(fault == Fault::Read ? "cannot read" : "damaged"), std::string::npos) << why;
+            }
+        }
+        server.cancel(1);
+        EXPECT_EQ(server.owner().failure(1), "");
+        settle();
+        if (server.owner().bindingFor(0))
+        {
+            server.grow(0, 24 - (fault == Fault::Write || fault == Fault::CancelDuringWrite ? 0 : 24));
+            server.expectSeat(0);
+            server.retire(0);
+        }
+        settle();
+        EXPECT_EQ(server.pool().unprotectedFrames() + server.cachedFrames(), 12u) << server.resources();
+        server.moveToDisk();
+        EXPECT_EQ(server.run(prompt(90, 9)).restored_rows, 0);
+    }
+}
+
+/** @test A full page that has a copy from an earlier suspension is not written again. */
+TEST(PooledServingSlotOwner, RepeatedSuspensionWritesOnlyNewPages)
+{
+    Server server({.frames = 13, .seats = 3, .disk_slots = 60});
+    ASSERT_EQ(server.open(0, prompt(33, 1), "", 24), State::Ready); // Seven pages at its peak.
+    (void)server.prefill(0);
+    ASSERT_EQ(server.open(1, prompt(17, 2), "", 72), State::Ready); // Eleven.
+    (void)server.prefill(1);
+    ASSERT_EQ(server.open(2, prompt(33, 3), "", 64), State::Ready); // Twelve.
+    (void)server.prefill(2);
+    server.grow(2, 7); // Every frame is in use, and all its pages are full.
+    ASSERT_EQ(server.pool().unprotectedFrames(), 0u);
+    server.grow(0, 23);
+    ASSERT_TRUE(server.owner().suspended(2));
+    EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), 2 * kFrameBytes);
+    server.cancel(0); // Its prompt does not enter the cache.
+    server.grow(2, 1);
+    ASSERT_FALSE(server.owner().suspended(2));
+    server.expectSeat(2);
+    server.grow(1, 71); // Eleven pages, so four of the six leave.
+    ASSERT_TRUE(server.owner().suspended(2));
+    // Two of them still have a copy. The last one holds a single row.
+    EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), 3 * kFrameBytes + kFrameBytes / kPage);
+    server.retire(1);
+    server.grow(2, 20);
+    server.expectSeat(2);
 }
 
 /** @test A full pool is the normal state of a cache. A hit inside a page needs one
@@ -1386,13 +1650,16 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
 {
     const char *more = std::getenv("LLAMINAR_SEAT_TRAFFIC_SEEDS");
     const unsigned seeds = more ? static_cast<unsigned>(std::atoi(more)) : 4;
-    std::size_t total_disk_hits = 0;
-    struct Case { const char *name; Options options; };
+    std::size_t total_disk_hits = 0, suspensions = 0;
+    struct Case { std::string_view name; Options options; };
     for (const auto &[name, options] : std::vector<Case>{
              {"ram", {.frames = 24, .seats = 4, .prompts = 9, .rows = 5}},
              {"disk", {.frames = 24, .seats = 4, .disk_slots = 60, .prompts = 9, .rows = 5}},
              {"hybrid ram", {.frames = 24, .seats = 4, .prompts = 9, .rows = 5, .images = 5}},
-             {"hybrid disk", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5}}})
+             {"hybrid disk", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5}},
+             {"long answers", {.frames = 24, .seats = 4, .disk_slots = 60, .prompts = 9, .rows = 5}},
+             {"long answers, small disk", {.frames = 24, .seats = 4, .disk_slots = 16, .prompts = 9, .rows = 5}},
+             {"long hybrid answers", {.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5, .images = 5}}})
         for (unsigned seed = 1; seed <= seeds; ++seed)
         {
             SCOPED_TRACE(std::string(name) + " seed " + std::to_string(seed));
@@ -1400,9 +1667,11 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
             std::mt19937 random(seed);
             const auto pick = [&](int count) { return static_cast<int>(random() % static_cast<unsigned>(count)); };
             Server server(options);
+            const bool long_answers = name.starts_with("long");
             struct Running { State state; int generate; };
             std::map<int, Running> running;
-            std::size_t finished = 0, hits = 0, disk_hits = 0, idle = 0;
+            std::size_t finished = 0, hits = 0, disk_hits = 0, idle = 0, suspended = 0;
+            std::set<int> away;
             const auto finishDisk = [&] {
                 while (server.owner().busy()) { server.owner().wait(); server.owner().poll(); }
             };
@@ -1434,9 +1703,9 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
                     auto tokens = prompt(4 + pick(76), 0, 0);
                     if (pick(2)) for (std::size_t i = 24; i < tokens.size(); ++i) tokens[i] += 100000;
                     if (pick(3) == 0) for (std::size_t i = 45; i < tokens.size(); ++i) tokens[i] += 200000 * (1 + pick(3));
-                    const int generate = pick(12);
+                    const int generate = long_answers ? pick(90) : pick(12);
                     std::string reason;
-                    if (server.owner().admissionVerdict(static_cast<int>(tokens.size()) + generate, reason) == PooledAdmission::Admit)
+                    if (server.owner().admissionVerdict(static_cast<int>(tokens.size()), static_cast<int>(tokens.size()) + generate, reason) == PooledAdmission::Admit)
                     {
                         const char *ttl[] = {"", "30m", "24h", "in_memory"};
                         running[slot] = {State::Waiting, generate};
@@ -1466,6 +1735,7 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
                 for (const auto index : server.owner().planStep(slots, rows))
                 {
                     const int at = slots[index];
+                    ASSERT_EQ(server.owner().failure(at), "");
                     const bool decode = !server.chunk(at);
                     if (decode && running[at].generate-- <= 0)
                     {
@@ -1477,15 +1747,27 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
                     else ASSERT_NO_FATAL_FAILURE(server.forward(at, static_cast<int>(rows[index].size())));
                     progress = true;
                 }
+                if (const auto *disk = server.cache().disk())
+                {
+                    std::size_t unsaved = 0;
+                    for (const auto &request : server.cache().suspended())
+                        if (!request->returning) unsaved += request->unsavedPages(); // A returning one holds its pages.
+                    ASSERT_LE(unsaved, disk->reserved()) << "every page of a suspended request has a place on disk";
+                    ASSERT_LE(disk->freeSlots() + disk->reserved(), disk->slots());
+                }
+                for (int at = 0; at < options.seats; ++at)
+                    if (!running.contains(at) || !server.owner().suspended(at)) away.erase(at);
+                    else suspended += away.insert(at).second;
                 if (progress) { idle = 0; continue; }
                 finishDisk();
                 // Nothing moved and no disk work can change that: the free slots
                 // may just have drawn requests that do not fit now.
                 ASSERT_LT(++idle, 200u) << "every request is stuck";
             }
-            EXPECT_GT(finished, 25u);
+            EXPECT_GT(finished, long_answers ? 4u : 25u);
             EXPECT_GT(hits, finished / 4);
             total_disk_hits += disk_hits;
+            suspensions += suspended;
             for (const auto &[slot, request] : running) server.cancel(slot);
             finishDisk();
             EXPECT_EQ(server.pool().unprotectedFrames() + server.cachedFrames(), options.frames) << "every frame is free or cached";
@@ -1497,6 +1779,7 @@ TEST(PooledServingSlotOwner, RandomTrafficStaysExactAndNeverStops)
             EXPECT_EQ(server.makeRoom(options.frames), Room::Ready);
         }
     EXPECT_GT(total_disk_hits, 10u * seeds);
+    EXPECT_GT(suspensions, 2u * seeds);
 }
 
 // ===========================================================================
@@ -1515,6 +1798,7 @@ public:
     std::function<std::vector<std::size_t>(const std::vector<int> &)> on_plan;
     std::function<bool(const std::vector<int> &)> refuse_step; ///< True refuses before submission.
     std::string retire_error;
+    std::map<int, std::string> failures;
     int wait_above = 1 << 30; ///< Admission waits for peaks above this.
     bool disk_busy = false, disk_ready = false;
     std::vector<std::uint64_t> opened;
@@ -1522,7 +1806,7 @@ public:
     int retired = 0, ring_calls = 0, waits = 0;
 
     // Seats
-    PooledAdmission admissionVerdict(int peak_rows, std::string &reason) const override
+    PooledAdmission admissionVerdict(int, int peak_rows, std::string &reason) override
     {
         reason = peak_rows > wait_above ? "scripted wait" : "";
         return peak_rows > wait_above ? PooledAdmission::Wait : PooledAdmission::Admit;
@@ -1553,6 +1837,7 @@ public:
         error = retire_error;
         return retire_error.empty();
     }
+    std::string failure(int slot) const override { return failures.contains(slot) ? failures.at(slot) : ""; }
     void poll() override { if (std::exchange(disk_ready, false)) disk_busy = false; }
     bool ready() const override { return disk_ready; }
     bool busy() const override { return disk_busy; }
@@ -1693,6 +1978,50 @@ TEST(PooledServingSession, RefusalsAndContradictionsArePrecise)
         EXPECT_NE(s.ended.at(91).error.find(malformed ? "terminal logits mismatch" : s.pool.retire_error), std::string::npos);
         EXPECT_EQ(s.pool.retired, malformed ? 0 : 1);
         EXPECT_EQ(s.session.submit(request(92, 5, 1), s.error), ServingSubmissionOutcome::Refused);
+    }
+}
+
+/** @test A suspended request that the pool cannot bring back ends with the pool's
+ * reason. The others go on. */
+TEST(PooledServingSession, APoolFailureEndsOnlyItsRequest)
+{
+    Session s(2);
+    s.submit(request(1, 5, 10));
+    s.submit(request(2, 5, 10));
+    s.step(4);
+    ASSERT_TRUE(s.ended.empty());
+    s.pool.failures[1] = "scripted damage";
+    s.step();
+    ASSERT_EQ(s.ended.size(), 1u);
+    EXPECT_EQ(s.ended.at(2).finish, ServingFinishReason::Error);
+    EXPECT_EQ(s.ended.at(2).error, "scripted damage");
+    s.runWhileRunnable();
+    EXPECT_EQ(s.ended.at(1).finish, ServingFinishReason::Length);
+    EXPECT_EQ(s.tokens.at(1), 10u);
+}
+
+/** @test Disk work can hold frames after the last request has ended. A request that
+ * waits for them is not refused; without disk work nothing can free them. */
+TEST(PooledServingSession, AdmissionWaitsForDiskWorkEvenWhenNothingRuns)
+{
+    for (const bool busy : {true, false})
+    {
+        SCOPED_TRACE(busy);
+        Session s(1);
+        s.pool.wait_above = 4;
+        s.pool.disk_busy = busy;
+        s.submit(request(1, 5, 2));
+        s.runWhileRunnable();
+        ASSERT_EQ(s.ended.empty(), busy);
+        if (!busy)
+        {
+            EXPECT_NE(s.ended.at(1).error.find("scripted wait"), std::string::npos) << s.ended.at(1).error;
+            continue;
+        }
+        s.pool.wait_above = 1 << 30;
+        s.pool.disk_ready = true;
+        s.runWhileRunnable();
+        EXPECT_EQ(s.ended.at(1).finish, ServingFinishReason::Length);
     }
 }
 

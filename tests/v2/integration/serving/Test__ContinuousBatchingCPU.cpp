@@ -82,6 +82,26 @@ namespace llaminar2::test
             std::string pooled_source_tier;
         };
 
+        /** @brief Sum of one PerfStats counter of @p category since the last reset. */
+        double perfCounter(const char *category, const char *name)
+        {
+            double total = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({category}))
+                if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
+                    total += record.value;
+            return total;
+        }
+
+        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
+        double prefixKVCounter(const char *name) { return perfCounter("prefix_kv", name); }
+
+        /** @brief What a request does when an older one needs the rest of the pool. */
+        enum class Yields
+        {
+            Waits,    ///< It stops growing early enough. Without a disk tier.
+            MovesOut, ///< Its pages move to disk when they are really needed.
+        };
+
         class ContinuousBatchingCPU : public ::testing::Test
         {
         protected:
@@ -181,6 +201,52 @@ namespace llaminar2::test
             Outcome solo(const ServingBatchRequest &request)
             {
                 return run({{0, {request}}}).at(request.id);
+            }
+
+            /**
+             * Requests whose peaks together exceed the pool start together, all
+             * finish, and each has exactly the logits and tokens of its solo run.
+             */
+            void checkOvercommittedPeaks(std::vector<ServingBatchRequest> requests, Yields expected)
+            {
+                std::map<std::uint64_t, Outcome> alone;
+                for (auto &request : requests)
+                {
+                    request.record_logit_digests = true;
+                    alone[request.id] = solo(request);
+                }
+                setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+                setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv,serving", 1);
+                PerfStatsCollector::reset();
+                const auto together = run({{0, requests}});
+                ASSERT_EQ(together.size(), requests.size());
+                for (const auto &request : requests)
+                {
+                    const auto &outcome = together.at(request.id), &expected_outcome = alone.at(request.id);
+                    EXPECT_EQ(outcome.finish, ServingFinishReason::Length) << "request " << request.id;
+                    EXPECT_EQ(outcome.tokens.size(), static_cast<std::size_t>(request.max_new_tokens)) << "request " << request.id;
+                    EXPECT_EQ(outcome.tokens, expected_outcome.tokens) << "request " << request.id;
+                    EXPECT_EQ(outcome.logit_digests, expected_outcome.logit_digests) << "request " << request.id;
+                }
+                EXPECT_EQ(perfCounter("serving", "pool_admission_waits"), 0.0) << "all of them start at once";
+                EXPECT_EQ(perfCounter("serving", "pool_admission_refusals"), 0.0);
+                EXPECT_EQ(perfCounter("serving", "pool_step_refusals"), 0.0);
+                const auto suspensions = prefixKVCounter("pooled_suspensions");
+                EXPECT_EQ(prefixKVCounter("pooled_returns"), suspensions);
+                if (expected == Yields::MovesOut)
+                {
+                    EXPECT_GT(suspensions, 0.0);
+                    EXPECT_GT(prefixKVCounter("pooled_suspended_frames_demoted"), 0.0);
+                }
+                else
+                {
+                    EXPECT_EQ(suspensions, 0.0);
+                    EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+                    EXPECT_GT(prefixKVCounter("pooled_plan_held_rows"), 0.0) << "they cannot all grow in lockstep";
+                }
+                unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+                unsetenv("LLAMINAR_PERF_STATS_FILTER");
+                PerfStatsCollector::reset();
             }
 
             std::unique_ptr<IOrchestrationRunner> runner_;
@@ -402,60 +468,32 @@ namespace llaminar2::test
             }
         };
 
-        /** @brief Sum of one PerfStats counter of @p category since the last reset. */
-        double perfCounter(const char *category, const char *name)
+        /** @brief Requests of 53 pages each at their peak. The last one samples, so its random position counts too. */
+        std::vector<ServingBatchRequest> longRequests(int count)
         {
-            double total = 0;
-            for (const auto &record : PerfStatsCollector::snapshot({category}))
-                if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
-                    total += record.value;
-            return total;
+            std::vector<ServingBatchRequest> requests;
+            for (int i = 0; i < count; ++i)
+                requests.push_back(makeRequest(11 + static_cast<std::uint64_t>(i), 360, 60, i + 1 == count ? 0.8f : 0.0f, 42, 31 + i));
+            return requests;
         }
 
-        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
-        double prefixKVCounter(const char *name) { return perfCounter("prefix_kv", name); }
-
-        /**
-         * The pool's completion plan admits requests whose peaks together
-         * exceed the pool, because it overcommits only future growth: three
-         * requests of 200 prompt plus 200 output rows (51 pages each, 153 in
-         * all) start at once in a 148-page pool. The plan holds rows when
-         * lockstep growth would leave no completion order, so no step ever
-         * meets a shortfall, no request fails, and every request's tokens
-         * equal its solo run.
-         */
-        TEST_F(PooledCPUBatchingTightPool, AdmitsOvercommittedPeaksAndFinishesEveryRequest)
+        TEST_F(PooledCPUBatchingTightPool, YoungestRequestsMoveOutAndFinishExactly)
         {
-            const std::vector<ServingBatchRequest> requests{
-                makeRequest(11, 200, 200, 0.0f, 42, 31),
-                makeRequest(12, 200, 200, 0.0f, 42, 32),
-                makeRequest(13, 200, 200, 0.0f, 42, 33),
-            };
-            std::map<std::uint64_t, Outcome> alone;
-            for (const auto &request : requests)
-                alone[request.id] = solo(request);
-            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
-            setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv,serving", 1);
-            PerfStatsCollector::reset();
-            const auto together = run({{0, requests}});
-            for (const auto &request : requests)
+            checkOvercommittedPeaks(longRequests(4), Yields::MovesOut);
+        }
+
+        class PooledCPUBatchingTightPoolRamOnly : public PooledCPUBatchingTightPool
+        {
+            void adjust(OrchestrationConfig &config) const override
             {
-                ASSERT_TRUE(together.count(request.id));
-                const auto &outcome = together.at(request.id);
-                EXPECT_EQ(outcome.finish, ServingFinishReason::Length) << "request " << request.id;
-                EXPECT_EQ(outcome.tokens.size(), 200u) << "request " << request.id;
-                EXPECT_EQ(outcome.tokens, alone.at(request.id).tokens) << "request " << request.id;
+                PooledCPUBatchingTightPool::adjust(config);
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
             }
-            EXPECT_EQ(perfCounter("serving", "pool_admission_waits"), 0.0)
-                << "all three are admitted at once: the plan overcommits growth";
-            EXPECT_EQ(perfCounter("serving", "pool_admission_refusals"), 0.0);
-            EXPECT_EQ(perfCounter("serving", "pool_step_refusals"), 0.0);
-            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
-            EXPECT_GT(prefixKVCounter("pooled_plan_held_rows"), 0.0)
-                << "153 pages of peaks in 148 cannot all grow in lockstep";
-            unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
-            unsetenv("LLAMINAR_PERF_STATS_FILTER");
-            PerfStatsCollector::reset();
+        };
+
+        TEST_F(PooledCPUBatchingTightPoolRamOnly, RequestsWaitForEachOtherAndFinishExactly)
+        {
+            checkOvercommittedPeaks(longRequests(3), Yields::Waits);
         }
 
         /**
@@ -562,6 +600,11 @@ namespace llaminar2::test
                 config.prefix_cache.ram_budget_bytes = (15ull << 20) + kCapacity * 151936u * sizeof(float);
             }
         };
+
+        TEST_F(PooledCPUBatchingTightPoolQ16, YoungestRequestsMoveOutAndFinishExactly)
+        {
+            checkOvercommittedPeaks(longRequests(4), Yields::MovesOut);
+        }
 
         TEST_F(PooledCPUBatchingTightPoolQ16, IdlePrefixesYieldFramesToRunningRequests)
         {
@@ -791,70 +834,6 @@ namespace llaminar2::test
         TEST_F(PooledCPUBatchingTerminalOff, KVOnlyHitForwardsExactlyOnePromptRow)
         {
             checkTerminalBoundary(false);
-        }
-
-        /** @test P4: production suspend/restore matches an uninterrupted control. */
-        TEST_F(ContinuousBatchingCPU, ProductionSuspendRestoreMatchesControl)
-        {
-            // CONTROL: one stochastic request completes uninterrupted (its own
-            // session, same law/seed as the suspended run).
-            const auto control_request = makeRequest(7, 20, 24, 0.8f, 4242);
-            const auto control = solo(control_request);
-            ASSERT_GT(control.tokens.size(), 0u);
-            ASSERT_EQ(control.finish, ServingFinishReason::Length);
-
-            // SUSPENDED: the same request, suspended at a settled boundary
-            // after its first decode decision, then restored into the SAME
-            // slot, continuing under the same law/seed.
-            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
-            ASSERT_TRUE(runner_->submitServingRequest(control_request));
-            std::size_t suspended_at = 0;
-            std::optional<ServingContinuationManifest> manifest;
-            std::string error;
-            std::vector<int32_t> before_suspend;
-            for (int step = 0; step < 40 && !manifest; ++step)
-            {
-                for (const auto &event : runner_->stepServingBatch())
-                {
-                    if (event.finished())
-                        ASSERT_TRUE(false) << "request finished before the suspension boundary";
-                    // ACCUMULATE every token emitted before the suspension (the
-                    // control stream is the full uninterrupted one; the restored
-                    // stream is composed of before_suspend + after_restore and
-                    // must equal it exactly).
-                    before_suspend.insert(before_suspend.end(),
-                        event.tokens.begin(), event.tokens.end());
-                }
-                suspended_at = step;
-                manifest = runner_->suspendServingRequest(7, error);
-                if (!manifest && error.find("pending (undecided)") != std::string::npos)
-                    continue; // Settle to the decision boundary first.
-            }
-            ASSERT_TRUE(manifest.has_value()) << error;
-            // Restore into the SAME free slot (its physical slot was retired by
-            // the suspension; the session restores into any free slot).
-            ASSERT_TRUE(runner_->restoreServingRequest(std::move(*manifest), error)) << error;
-            std::vector<int32_t> suspended_tokens;
-            for (int step = 0; step < 400 && !runner_->servingBatchIdle(); ++step)
-                for (const auto &event : runner_->stepServingBatch())
-                {
-                    suspended_tokens.insert(suspended_tokens.end(),
-                        event.tokens.begin(), event.tokens.end());
-                    if (event.finished())
-                        EXPECT_EQ(event.finish, ServingFinishReason::Length);
-                }
-            runner_->endServingBatch();
-            // The restored run's COMPLETE stream (before + after) equals the
-            // uninterrupted control (J1: nothing discarded).
-            std::vector<int32_t> full_suspended = before_suspend;
-            full_suspended.insert(full_suspended.end(),
-                suspended_tokens.begin(), suspended_tokens.end());
-            EXPECT_EQ(full_suspended, control.tokens);
-            // Fable §I/C2: a suspension at step 0 (before any decode token,
-            // an unpaced short prompt decides in its FIRST step) is legal —
-            // the restored stream equality above is the real proof; only the
-            // boundary cap matters.
-            EXPECT_LT(suspended_at, 40u) << "the suspension must settle within the loop boundary";
         }
 
         /** Hybrid recurrent (GDN) model: per-slot recurrent and conv state. */
@@ -1806,6 +1785,29 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingHybridQ16, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
     {
         runHybridPoolContract();
+    }
+
+    /** @brief Room for one full context of 512 tokens and little more. */
+    class PooledCPUBatchingHybridTightPool : public PooledCPUBatchingHybridQ16
+    {
+        bool prefixCache() const override { return true; }
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledCPUBatchingHybridQ16::adjust(config);
+            config.max_seq_len = 512;
+            config.prefix_cache.ram_budget_bytes = 20ull << 20; // 32 pages are one context.
+            config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+            config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+            config.prefix_cache.disk_budget_bytes = 2ull << 30;
+        }
+    };
+
+    /** @test The attention pages of the youngest request move out and come back. Its
+     * recurrent state stays in its seat, and both still belong together. */
+    TEST_F(PooledCPUBatchingHybridTightPool, YoungestRequestsMoveOutAndFinishExactly)
+    {
+        checkOvercommittedPeaks({makeRequest(1, 230, 14, 0.0f, 1), makeRequest(2, 230, 14, 0.0f, 2),
+                                    makeRequest(3, 200, 14, 0.8f, 3)}, Yields::MovesOut);
     }
 
     /** @brief First-decision logits of one prompt for each session chunk width, cache off. */

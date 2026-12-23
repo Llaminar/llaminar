@@ -331,6 +331,13 @@ public:
      */
     std::optional<ResidentPrefix> retainResidentPrefix(int rows) const;
     /**
+     * @brief Move all committed rows out of the seat. The request stays open, with no rows.
+     *
+     * No frame is copied, not even a partly used last page.
+     * @throws std::logic_error Without committed rows, or while a transaction or speculation is open.
+     */
+    ResidentPrefix detach();
+    /**
      * @brief Attach a proven resident extent to an empty seat, with private COW for a clipped block.
      * @param source Original cache-owned backing, which may outlive the producer.
      * @param rows Requested positive prefix extent, not greater than the backing boundary.

@@ -26,15 +26,15 @@
  *
  * Disk work of the prefix cache runs beside the steps. A request whose cached
  * pages are still being read, or whose next page is still being freed, skips
- * steps while the others continue. When nobody can continue, the session has no
- * runnable work until that disk work finishes.
+ * steps while the others continue. So does a request whose pages the pool has
+ * moved out for an older one; everything else about it stays here. When nobody
+ * can continue, the session has no runnable work until that disk work finishes.
  */
 #pragma once
 
 #include "execution/prefix_cache/PrefixStateSnapshot.h"
 #include "execution/serving/ServingBatch.h"
 #include "execution/serving/PooledServingSlotOwner.h"
-#include "execution/serving/ServingContinuationManifest.h"
 #include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/MTPDepthController.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -108,47 +108,6 @@ namespace llaminar2
 
         /** @brief Diagnostic of the last failed forward (may be empty). */
         virtual std::string servingRowError() const { return {}; }
-
-        /**
-         * @brief Export the complete KV continuation of one resident slot.
-         *
-         * plan P4: suspension must retain the ACTUAL executor KV/auxiliary
-         * referents, not host metadata. An executor that cannot export the
-         * exact slot state returns empty; the session then refuses suspension
-         * with a precise pre-mutation diagnostic (never resets/erases state
-         * it cannot restore).
-         */
-        virtual std::optional<std::vector<std::byte>> exportSlotKV(int slot) const
-        {
-            return std::nullopt; // Unsupported: refuse suspension, never lose state.
-        }
-
-        /**
-         * @brief Import an exported KV continuation into its slot.
-         * @return True when the exact exported bytes were reinstalled at the
-         * slot's post-reset position; false when the import is unsupported or
-         * the export identity does not match (restore then refuses, never
-         * fabricates continuity).
-         */
-        virtual bool importSlotKV(int slot, std::span<const std::byte> bytes)
-        {
-            (void)slot; (void)bytes;
-            return false; // Unsupported: restore refuses pre-mutation.
-        }
-
-        /**
-         * @brief Verify the imported slot KV length equals the advertised
-         *        continuation length (H2: the session resumes from the
-         *        manifest's cached_tokens; a mismatch would silently diverge
-         *        the next forward).
-         * @return True when the imported slot's KV length is exactly
-         *         @p expected (or the executor cannot report it, which is a
-         *         hard refusal — never an optimistic assumption).
-         */
-        virtual bool resumedSlotKVLength(int /*slot*/, int /*expected*/) const
-        {
-            return false; // Unsupported: restore refuses (no fabrication).
-        }
     };
 
     /**
@@ -164,22 +123,6 @@ namespace llaminar2
 
         /** @brief A request entered slot @p slot with its resolved (nonzero) seed. */
         virtual void admitted(const ServingBatchRequest &request, int slot, int restored_prompt_tokens) = 0;
-
-        /**
-         * @brief A RESIDENT request was suspended at a transaction boundary.
-         * @param id The request whose complete continuation was captured.
-         * @param slot The physical slot retired for reuse.
-         * @param cached_tokens KV length at the settlement boundary.
-         */
-        virtual void suspended(std::uint64_t id, int slot, int cached_tokens) {}
-
-        /**
-         * @brief A suspended request was restored with its complete continuation.
-         * @param id The restored request identity (original S record).
-         * @param slot The physical slot the continuation now occupies.
-         * @param cached_tokens KV length advertised at restore.
-         */
-        virtual void restored(std::uint64_t id, int slot, int cached_tokens) {}
 
         /** @brief Observe the restored first decision without fabricating a forward. */
         virtual void restoredTerminal(int, std::span<const float>) {}
@@ -242,8 +185,6 @@ namespace llaminar2
                    std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage = nullptr,
                    int queue_capacity = 0);
         bool active() const noexcept { return active_; }
-        /** @brief Fresh per-session issue nonce (C2: manifest session binding). */
-        std::uint64_t sessionNonce() const noexcept { return session_nonce_; }
 
         /**
          * @brief Submit one immutable request with the TYPED outcome.
@@ -261,31 +202,6 @@ namespace llaminar2
 
         /** @brief One shared execution step (see file comment). */
         std::vector<ServingBatchEvent> step();
-
-        /**
-         * @brief Suspend one resident request at a transaction boundary.
-         *
-         * The row's complete continuation (identity, law, prompt/KV progress,
-         * output credit, forced instructions, cancellation and sampler/RNG
-         * history) is captured into a manifest, the slot is reset and retired
-         * for reuse, and the request keeps its original S record/response
-         * lease semantics (no new Q credit is consumed).
-         * @return The manifest on success; empty with @p error when the id is
-         * not resident, the session is inactive, or the row is mid-forward.
-         */
-        std::optional<ServingContinuationManifest> suspend(std::uint64_t id, std::string &error);
-
-        /**
-         * @brief Restore one suspended request into its original request state.
-         * @param manifest Continuation captured by suspend() (rvalue; C2).
-         * @return True when the row was restored (its next decision is the
-         * exact no-movement continuation); false with @p error when the
-         * manifest is incomplete, foreign, the slot is busy, or the session is
-         * sealed. On ANY refusal the manifest is NOT consumed (the caller
-         * keeps the continuation; no silent loss), and the request stays
-         * tracked as an outstanding suspension until a defined terminal.
-         */
-        bool restore(ServingContinuationManifest &&manifest, std::string &error);
 
         bool idle() const noexcept { return rows_.empty() && queue_.empty(); }
         /**
@@ -306,19 +222,6 @@ namespace llaminar2
         void end();
 
         void setTraceRecorder(std::shared_ptr<IServingTraceRecorder> recorder) { recorder_ = std::move(recorder); }
-
-        /**
-         * @brief Pressure hook consulted before a queued request is promoted.
-         *
-         * @param request The queued request about to occupy a free slot.
-         * @return True to promote, false to KEEP it queued (bounded
-         * backpressure) so the step continues with the current cohort. The
-         * default admits (no instance); production wiring supplies the
-         * all-resource witness check (design §5.1). No request is dropped.
-         */
-        using PressureProbe =
-            std::function<bool(const ServingBatchRequest &)>;
-        void setPressureProbe(PressureProbe probe) { pressure_probe_ = std::move(probe); }
 
     private:
         /**
@@ -352,8 +255,6 @@ namespace llaminar2
             bool recurrent_restored = false; ///< The hit restored recurrent state too.
             std::string pooled_source_tier;  ///< "ram", "disk" or "-".
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
-            std::vector<int32_t> sampler_decisions; ///< Every committed decision (RNG history).
-            Sampler::State sampler_state;           ///< Exact RNG/penalty/DRY state (P4).
             /// Per-request MTP state: seed authorship from admission, law and learner from the first round.
             MTPRequestState mtp;
         };
@@ -394,17 +295,9 @@ namespace llaminar2
         /**
          * @brief Fail all resident and queued requests, seal, and return @p events.
          *
-         * The returned vector is the NORMAL terminal channel: every resident
-         * and queued request receives exactly one Error event. Callers that
-         * seal from outside a step (suspension reset failure) must PUBLISH
-         * this vector through pending_events_ (drained by the next step),
-         * never discard it — a dropped vector leaves response owners without
-         * their terminal event.
+         * Every one of them gets exactly one Error event.
          */
         std::vector<ServingBatchEvent> sealAll(const std::string &reason, std::vector<ServingBatchEvent> events);
-        /** @brief Terminal events produced outside a step (suspension seal), drained once by step(). */
-        std::vector<ServingBatchEvent> pending_events_;
-
         float *decisionLogits(int slot)
         {
             return decision_logits_.data() + static_cast<std::size_t>(slot) * static_cast<std::size_t>(vocab_);
@@ -438,19 +331,9 @@ namespace llaminar2
         IServingRowExecutor &executor_;
         const int context_;
         const int vocab_;
-        PressureProbe pressure_probe_; ///< Optional §5.1 all-resource witness probe.
         int capacity_ = 0;
         int queue_capacity_ = 0; ///< Admitted bounded queue depth Q (design §4.1).
         bool active_ = false;
-        std::uint64_t session_nonce_ = 0;       ///< Fresh per-session issue nonce (C2).
-        /** @brief Terminal metadata of one outstanding suspension (C2). */
-        struct OutstandingSuspension
-        {
-            int prompt_tokens = 0;
-            int completion_tokens = 0;
-        };
-        /** @brief Outstanding suspended requests NOT yet restored (C2). */
-        std::map<std::uint64_t, OutstandingSuspension> outstanding_suspensions_;
         std::vector<Row> rows_;                 ///< Resident requests (any order).
         std::vector<bool> slot_busy_;
         std::deque<ServingBatchRequest> queue_; ///< Waiting for a free slot (FIFO).

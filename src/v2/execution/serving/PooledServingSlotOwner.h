@@ -18,6 +18,16 @@
  * (PooledCompletionPlan). Idle cached pages count as available, because the
  * cache gives them back on demand. A waiting seat holds no frames, so waiting
  * requests can never block each other.
+ *
+ * Suspension. With a disk tier the plan may also count on moving requests out:
+ * the youngest ones, never the oldest, and only as far as disk space is set
+ * aside for their pages. That lets requests run together whose longest possible
+ * answers would not fit in the pool together. When an older request really
+ * needs a page and no cached prompt can yield, the youngest request stops and
+ * its last pages move to disk, exactly as many as are missing. It keeps its
+ * seat, its recurrent state and everything the session knows about it. The
+ * oldest suspended request continues first, once its rows and the next pages of
+ * all running requests fit. Until then no later request takes a frame.
  */
 #pragma once
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
@@ -26,7 +36,9 @@
 #include "planning/PagedKVInstance.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -86,13 +98,15 @@ public:
     virtual ~IPooledServingSeats() = default;
 
     /**
-     * @brief Decide whether a queued request that can reach @p peak_rows rows may start.
+     * @brief Decide whether a queued request may start.
      *
      * Its whole peak counts as growth; a prefix hit only lowers it. Nothing is
      * reserved: running requests protect only what their next step needs.
+     * @param prompt_rows Rows it needs before it answers.
+     * @param peak_rows Most rows it can reach.
      * @param reason Set for Wait and Refuse.
      */
-    virtual PooledAdmission admissionVerdict(int peak_rows, std::string &reason) const = 0;
+    virtual PooledAdmission admissionVerdict(int prompt_rows, int peak_rows, std::string &reason) = 0;
     /** @brief Open a seat and give it the longest reusable prefix. */
     virtual PooledSeatState open(const PooledSeatRequest &request, PooledServingObservation &seen, std::string &error) = 0;
     /** @brief Continue a waiting seat after the pool or the disk has moved on. */
@@ -100,9 +114,10 @@ public:
     /**
      * @brief Choose the rows of a step that may run now, and make room for them.
      *
-     * Rows are left out while they would break the completion plan, or while
-     * their frames are still being freed. The plan lets the request with the
-     * least remaining growth go first.
+     * Rows are left out while they would break the completion plan, while
+     * their frames are still being freed, and while their request is
+     * suspended. The plan lets the request with the least remaining growth go
+     * first.
      * @return Indices into @p slots, in input order.
      */
     virtual std::vector<std::size_t> planStep(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) = 0;
@@ -112,6 +127,8 @@ public:
     virtual void publishTerminal(int slot, std::span<const float> logits) = 0;
     /** @brief Cache the prompt of a completed request and close its seat. */
     virtual bool retire(int slot, std::string &error) = 0;
+    /** @return Why the request in a seat cannot continue; empty while it can. */
+    virtual std::string failure(int slot) const = 0;
 
     /** @brief Install finished disk work. */
     virtual void poll() = 0;
@@ -147,13 +164,14 @@ public:
     void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
         std::shared_ptr<PhysicalMemoryAuthority> authority);
 
-    PooledAdmission admissionVerdict(int peak_rows, std::string &reason) const override;
+    PooledAdmission admissionVerdict(int prompt_rows, int peak_rows, std::string &reason) override;
     PooledSeatState open(const PooledSeatRequest &request, PooledServingObservation &seen, std::string &error) override;
     PooledSeatState resume(int slot, PooledServingObservation &seen, std::string &error) override;
     std::vector<std::size_t> planStep(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override;
     std::size_t prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const override;
     void publishTerminal(int slot, std::span<const float> logits) override;
     bool retire(int slot, std::string &error) override;
+    std::string failure(int slot) const override;
     void poll() override { (void)cache_->poll(); }
     bool ready() const override { return cache_->ready(); }
     bool busy() const override { return cache_->busy(); }
@@ -170,6 +188,8 @@ public:
     int slots() const noexcept { return slots_; }
     /** @return The slot's open seat, else null. */
     PooledKVBlockForward *bindingFor(int slot) const noexcept;
+    /** @return Whether the request in a seat is suspended. */
+    bool suspended(int slot) const { return seats_.at(static_cast<std::size_t>(slot)).suspended != nullptr; }
     /** @return The slot's open MTP-shifted seat, else null. */
     PooledKVBlockForward *shiftedBindingFor(int slot) const noexcept;
     PooledPrefixCache &cache() noexcept { return *cache_; }
@@ -181,6 +201,7 @@ private:
     {
         PrefixContent content;        ///< The prompt, and what later requests can reuse of it.
         int peak_rows = 0;
+        std::uint64_t age = 0;        ///< Admission order; larger is younger.
         std::vector<int> boundaries;  ///< Recurrent states the prefill still has to save.
         bool reserved = false;        ///< The cache holds few enough prompts for this one to run.
         bool from_disk = false;       ///< A part of its prefix was read for this request.
@@ -188,20 +209,61 @@ private:
         std::uint64_t source = 0;     ///< The entry it pins meanwhile.
         std::size_t loading_pages = 0; ///< Pages the seat will share once the read has finished.
         std::size_t loading_frames = 0; ///< Those of them that this seat's read took from the pool.
+        std::shared_ptr<PooledPrefixCache::Suspended> suspended; ///< Its rows while it is suspended.
+        std::vector<StoredExtentRef> copies; ///< By full page, what is on disk since its last suspension; may be null.
     };
-    /** @brief Plan entries of the running seats, and the frames that are free without the cache. */
-    struct PlanState
+    using Frame = std::pair<std::size_t, std::uint64_t>; ///< Index and incarnation of a pool frame.
+    /** @brief A request that holds or will hold frames. */
+    struct Running
     {
-        std::vector<PooledPlanEntry> entries;
-        std::size_t available = 0;
+        int slot = -1;
+        std::uint64_t age = 0;
+        std::size_t growth = 0;    ///< Frames it still needs to reach its peak.
+        std::size_t arriving = 0;  ///< Frames that a read is filling for it.
+        std::size_t unsaved = 0;   ///< Pages that need a place on disk before it can be suspended.
+        std::vector<Frame> frames; ///< Frames it reads now.
     };
-    PlanState planState() const;
-    /**
-     * @brief Whether every request can still finish after @p slot takes frames for a prefix.
-     * @param taken Frames that leave the pool now.
-     * @param covered Pages of the request the prefix then covers.
-     */
-    bool planAllows(int slot, std::size_t taken, std::size_t covered) const;
+    /** @brief The pool as the completion plan sees it. */
+    struct PoolState
+    {
+        std::vector<Running> running;  ///< Oldest first.
+        std::map<Frame, int> readers;  ///< Running requests per frame.
+        std::size_t available = 0;     ///< Frames that are free, or idle and can be given back.
+        std::size_t unsaved = 0;       ///< Pages of suspended requests that still need a place on disk.
+    };
+    /** @brief What a request takes next. */
+    struct Take
+    {
+        int slot = -1;
+        std::size_t frames = 0;  ///< Frames that leave the pool.
+        std::size_t covered = 0; ///< Pages of its growth that this covers.
+        std::size_t unsaved = 0; ///< Pages it holds then in addition that have no disk copy.
+    };
+    struct CompletionPlan
+    {
+        std::size_t suspends = 0;   ///< Youngest requests that may have to be suspended.
+        std::size_t disk_pages = 0; ///< Disk space to set aside for them.
+    };
+    PoolState poolState() const;
+    /** @return A way in which every request can still finish after @p takes, or empty without one. */
+    std::optional<CompletionPlan> completionPlan(const PoolState &state, std::span<const Take> takes) const;
+    /** @brief Set the disk space aside that a request needs before it takes @p take. @return False when it has to wait. */
+    bool mayTake(const Take &take);
+    /** @brief Free frames for a request. Suspends younger ones, as its completion plan allows. */
+    PooledPrefixCache::Room makeRoom(std::size_t frames, int slot);
+    /** @return Frames a request needs to finish its prompt and for its next page. */
+    std::size_t nextFrames(int slot) const;
+    /** @return Whether a seat holds pages, or gets some from a read. */
+    bool holdsPages(int slot) const;
+    /** @return The suspended request that was admitted first, or -1. */
+    int oldestSuspended() const;
+    /** @return Whether an earlier request is suspended. It gets its pages back first. */
+    bool waitsBehindSuspended(int slot) const;
+    void suspend(int slot);
+    /** @brief Give up the disk copies that running requests kept. @return Whether there were any. */
+    bool dropCopies();
+    /** @brief Bring suspended requests back, oldest first, as far as there is room. */
+    void returnSuspended();
     PooledSeatState attach(int slot, PooledServingObservation &seen, std::string &error);
     PooledCheckpointPolicy checkpointPolicy() const noexcept;
     void close(int slot) noexcept;
@@ -213,6 +275,7 @@ private:
     const PooledPrefixReuse reuse_;
     CPUServingRecurrentStateBank *recurrent_ = nullptr;
     std::unique_ptr<PooledPrefixCache> cache_;
+    std::uint64_t admissions_ = 0;
     std::vector<Seat> seats_; ///< Destroyed before the cache that owns their rows and images.
 };
 } // namespace llaminar2
