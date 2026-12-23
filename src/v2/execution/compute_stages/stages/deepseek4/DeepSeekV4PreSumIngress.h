@@ -7,6 +7,9 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
+#include <array>
+#include <memory>
 #include <optional>
 namespace llaminar2::deepseek4
 {
@@ -17,6 +20,8 @@ namespace llaminar2::deepseek4
         virtual const cuda::DecodeIngressBinding &operands(void *) const = 0;
         /** @return DSpark observation of the trunk that the absorbed FFN completes, if this layer follows a tap. */
         virtual std::optional<cuda::DSparkHCTape> priorTape(void *) const = 0;
+        /** @return FP8 planes of query A, the raw row, query B and the index query. The last one is absent in layers without a shortlist. */
+        virtual std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 4> exactPlanes() const = 0;
         virtual void requireInputs(const StageGPUExecution &) const = 0;
         virtual void publishOutputs(const StageGPUExecution &) const = 0;
     };

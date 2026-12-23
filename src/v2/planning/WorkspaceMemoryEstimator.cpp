@@ -2862,7 +2862,7 @@ size_t WorkspaceMemoryEstimator::estimate(
         (profile.deepseek_v4->csa_layers || deepseek4::kDeepSeekV4HopperSplitCompiled))
     {
         const auto &local = cudaHardwareMetadata().at(geometry.device.ordinal);
-        hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor};
+        hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor, local.sm_count};
     }
     if (denseCUDA && profile.deepseek_v4->csa_layers)
     {

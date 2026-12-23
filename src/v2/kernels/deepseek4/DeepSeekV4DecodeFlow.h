@@ -218,6 +218,13 @@ namespace llaminar2::deepseek4::decode_flow
         DSV4_FLOW_HD unsigned holder(unsigned b) const noexcept { return query + (b ? b - 1u : 0u); }
     };
 
+    /** @return Whether a CUDA device can run the pre-attention flow with and without a shortlist. Layout, loader and admission ask the same question. */
+    DSV4_FLOW_HD bool admitsDevice(int major, int minor, int multiprocessors) noexcept
+    {
+        const unsigned grid = multiprocessors > 0 ? kResidents * static_cast<unsigned>(multiprocessors) : 0u;
+        return major == 9 && minor == 0 && PreAttentionSchedule::of(grid, 0u, 1024u).admits(32u) && PreAttentionSchedule::of(grid, 64u, 1024u).admits(32u);
+    }
+
     /**
      * @brief Fixed blocks of the post-attention flow for 256 experts and six routes.
      * The first blocks have no half tile of the routed experts. Every other block computes Gate or Up of 32 columns of one expert.

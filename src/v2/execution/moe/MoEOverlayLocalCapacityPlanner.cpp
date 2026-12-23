@@ -750,7 +750,7 @@ namespace llaminar2
                     config.device_compute_units = gpu.compute_units;
                     if (profile.deepseek_v4 && device.is_cuda() && total_shards > 1)
                         config.observed_cuda = ObservedCUDAArchitecture{device,
-                            gpu.compute_capability_major, gpu.compute_capability_minor};
+                            gpu.compute_capability_major, gpu.compute_capability_minor, gpu.compute_units};
                 }
                 // Overlay pricing needs exact dispatch geometry, including for a
                 // remote original rank whose architecture is supplied above.

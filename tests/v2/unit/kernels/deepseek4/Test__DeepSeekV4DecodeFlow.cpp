@@ -7,6 +7,7 @@
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include <algorithm>
 #include <gtest/gtest.h>
+#include <utility>
 #include <vector>
 
 namespace llaminar2::deepseek4::decode_flow
@@ -73,6 +74,100 @@ TEST(DeepSeekV4DecodeFlow, PreAttentionRangesCoverTheGrid)
         EXPECT_FALSE(Schedule::of(3u * 114u, indexHeads, 1024u).admits(32u)) << "114 SMs use the general program";
         EXPECT_TRUE(Schedule::of(3u * 132u, indexHeads, 1024u).admits(32u));
     }
+}
+
+/** @test Neighbouring shares cover every column once, whatever the numbers, and differ by one column at most. */
+TEST(DeepSeekV4DecodeFlow, OwnersShareColumnsEvenly)
+{
+    for (const auto &[owners, columns] : {std::pair{256u, 1024u}, {256u, 64u}, {792u, 4096u}, {2128u, 16384u}, {1616u, 8192u}, {1616u, 16384u}, {7u, 3u}})
+    {
+        unsigned next = 0, least = ~0u, most = 0;
+        for (unsigned owner = 0; owner < owners; ++owner)
+        {
+            const ColumnRange own = ownColumns(owner, owners, columns);
+            ASSERT_EQ(own.first, next);
+            next += own.count;
+            least = std::min(least, own.count);
+            most = std::max(most, own.count);
+        }
+        EXPECT_EQ(next, columns);
+        EXPECT_LE(most - least, 1u);
+    }
+}
+
+/** Matrices of the normalized row in the order of the flow. Exact ones take one unit of 4 KB per column, the others two. */
+struct RowList
+{
+    struct Entry { unsigned columns; bool exact; unsigned group; };
+    std::vector<Entry> entries;
+    unsigned count() const { return unsigned(entries.size()); }
+    unsigned columns(unsigned m) const { return entries[m].columns; }
+    bool isExact(unsigned m) const { return entries[m].exact; }
+    unsigned group(unsigned m) const { return entries[m].group; }
+};
+
+/** @test The lists of all teams name every column and every unit of its weights exactly once, in order, and fit the shared memory of a block. */
+TEST(DeepSeekV4DecodeFlow, TeamsProjectEveryColumnOnce)
+{
+    const RowList window{{{1024, true, 0}, {512, true, 2}}};
+    const RowList exhaustive{{{1024, true, 0}, {512, true, 2}, {512, false, 3}, {512, false, 3}}};
+    const RowList selected{{{1024, true, 0}, {256, false, 1}, {256, false, 1}, {64, false, 1}, {512, true, 2}, {1024, false, 3}, {1024, false, 3}}};
+    const RowList output{{{4096, true, 0}}};
+    for (const auto &[list, owners] : {std::pair{&window, 256u}, {&exhaustive, 256u}, {&selected, 256u}, {&output, 2u * 396u}, {&output, 2u * 387u}})
+    {
+        std::vector<std::vector<unsigned>> columns(list->count()), units(list->count());
+        for (unsigned m = 0; m < list->count(); ++m)
+        {
+            columns[m].resize(list->columns(m));
+            units[m].resize(std::size_t(list->columns(m)) * 2u);
+        }
+        for (unsigned owner = 0; owner < owners; ++owner)
+        {
+            unsigned column = 0, unit = 0;
+            for (unsigned at = 0; at < 128u; ++at)
+            {
+                const TeamEntry e = TeamEntry::of(*list, owner, owners, at);
+                ASSERT_TRUE(e.fits);
+                if (e.column != TeamEntry::kNone)
+                {
+                    ASSERT_EQ(at, column++) << "a gap in the list";
+                    const unsigned m = e.column & 15u, first = e.column >> 4 & 31u;
+                    ++columns[m][e.column >> 16];
+                    // The units of a column follow each other and name the same column.
+                    for (unsigned h = 0; h < (list->isExact(m) ? 1u : 2u); ++h)
+                        ASSERT_EQ(TeamEntry::of(*list, owner, owners, first + h).unit, m | h << 4 | (e.column >> 16) << 8);
+                }
+                if (e.unit != TeamEntry::kNone)
+                {
+                    ASSERT_EQ(at, unit++) << "a gap in the units";
+                    ++units[e.unit & 15u][(e.unit >> 8) * 2u + (e.unit >> 4 & 1u)];
+                }
+            }
+            // A group ends behind its last column. Empty groups end where the one before them does.
+            unsigned end = 0;
+            for (unsigned g = 0; g < TeamEntry::kGroups; ++g)
+            {
+                for (unsigned m = 0; m < list->count(); ++m)
+                    if (list->group(m) == g) end += ownColumns(owner, owners, list->columns(m)).count;
+                ASSERT_EQ(TeamEntry::of(*list, owner, owners, g).end, end);
+            }
+            ASSERT_EQ(end, column);
+        }
+        for (unsigned m = 0; m < list->count(); ++m)
+        {
+            EXPECT_TRUE(std::all_of(columns[m].begin(), columns[m].end(), [](unsigned n) { return n == 1u; })) << "matrix " << m;
+            for (std::size_t u = 0; u < units[m].size(); ++u) ASSERT_EQ(units[m][u], list->isExact(m) && u % 2u ? 0u : 1u) << "matrix " << m << " unit " << u;
+        }
+    }
+}
+
+/** @test Loader, admission and graph ask the same question: SM90 with a block for every job. */
+TEST(DeepSeekV4DecodeFlow, AdmitsDevicesWithEnoughProcessors)
+{
+    for (int sms : {-1, 0, 1, 114, 128}) EXPECT_FALSE(admitsDevice(9, 0, sms)) << sms;
+    for (int sms : {129, 132, 148}) EXPECT_TRUE(admitsDevice(9, 0, sms)) << sms;
+    for (int major : {8, 10, 12}) EXPECT_FALSE(admitsDevice(major, 0, 132));
+    EXPECT_FALSE(admitsDevice(9, 1, 132));
 }
 
 /** @test Holder numbers are unique: two blocks with the same number would project the same columns and leave others out. */

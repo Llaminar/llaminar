@@ -6,7 +6,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cuh"
 #include <cuda.h>
-#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include <cstdint>
 #include <span>
 

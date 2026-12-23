@@ -9,7 +9,7 @@
  */
 #include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
-#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -55,6 +55,20 @@ namespace llaminar2
         observed_cuda->require(device);
         return deepseek4::resolveSharedArithmetic(device, profile.architecture, deepseek_v4_family,
             observed_cuda->sm_major, observed_cuda->sm_minor);
+    }
+
+    bool PlanningWeightSourcePolicy::loadsDecodePlanes(DeviceId device, const ModelMemoryProfile &profile) const
+    {
+        if (sharedArithmetic(device, profile) != deepseek4::SharedArithmetic::HopperFP8K128V2) return false;
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+        if (!observed_cuda)
+        {
+            const auto &local = cudaHardwareMetadata().at(device.ordinal);
+            return deepseek4::decode_flow::admitsDevice(local.sm_major, local.sm_minor, local.sm_count);
+        }
+#endif
+        return !observed_cuda || !observed_cuda->sm_count ||
+            deepseek4::decode_flow::admitsDevice(observed_cuda->sm_major, observed_cuda->sm_minor, observed_cuda->sm_count);
     }
 
     PlanningWeightSourcePolicy PlanningWeightSourcePolicy::current() {
@@ -457,6 +471,7 @@ namespace llaminar2
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
         const auto shared_arithmetic = source_policy.sharedArithmetic(device, profile);
+        const bool decode_planes = source_policy.loadsDecodePlanes(device, profile);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;
@@ -761,18 +776,21 @@ namespace llaminar2
             }
             if (isLMHeadTensor(t.name))
                 est.lm_head_bytes += device_size;
-            // Decode still consumes the original BF16 weight. The counted query
-            // wave additionally owns a packed plane in the same persistent pool.
-            // Price it only after physical aliases have been removed.
-            if (shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2 &&
-                deepseek4::QueryFP8Identity::parse(t.name))
+            // The original BF16 weight stays the operand of every other program.
+            // The counted query wave and the decode dataflow own exact FP8 planes
+            // in the same persistent pool. Price them only after physical aliases
+            // have been removed.
+            const auto exact_projection = shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2
+                ? deepseek4::ProjectionFP8Identity::parse(t.name) : std::nullopt;
+            if (exact_projection && (!deepseek4::servesDecodeOnly(exact_projection->role) ||
+                (decode_planes && tensorTypeFromName(t.quant_type) == TensorType::BF16)))
             {
                 const auto &matrix = geometry.matrix();
                 if (!matrix || matrix->instances != 1 || tensorTypeFromName(t.quant_type) != TensorType::BF16)
-                    throw std::invalid_argument("DeepSeek-V4 FP8 query requires a local BF16 matrix: " + t.name);
-                const deepseek4::QueryFP8Layout layout(matrix->rows, matrix->columns);
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection requires a local BF16 matrix: " + t.name);
+                const deepseek4::ProjectionFP8Layout layout(matrix->rows, matrix->columns);
                 if (selected_elements != layout.plane().codes || native != selected_elements * sizeof(std::uint16_t))
-                    throw std::invalid_argument("DeepSeek-V4 FP8 query lost its original BF16 extent: " + t.name);
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection lost its original BF16 extent: " + t.name);
                 device_size += alignUp(layout.plane().bytes(), kWeightPoolAlignment);
             }
             est.device_bytes += device_size;

@@ -372,6 +372,12 @@ namespace
             verify(stream);
             return tapeBinding();
         }
+        std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 4> exactPlanes() const override
+        {
+            using Role = ProjectionFP8Role;
+            return {exactPlane(decl_.queryA, Role::QueryA), exactPlane(decl_.rawKV, Role::RawKV), exactPlane(decl_.queryB, Role::QueryB),
+                decl_.indexer ? exactPlane(decl_.indexer->query, Role::IndexQueryB) : nullptr};
+        }
         const cuda::DecodeIngressBinding &operands(void *stream) const override
         {
             verify(stream);
@@ -535,8 +541,8 @@ namespace
                     {
                         require(HopperIngressPlan::resolve(ingressSources(decl_).formats()).kernel() == HopperIngressKernel::HotBF16,
                             "DeepSeek-V4 grouped prefill requires the prepared BF16 projection roster");
-                        queryWeights_[0] = preparedQuery(decl_.queryB, QueryFP8Role::Main);
-                        if (decl_.indexer) queryWeights_[1] = preparedQuery(decl_.indexer->query, QueryFP8Role::Indexer);
+                        queryWeights_[0] = exactPlane(decl_.queryB, ProjectionFP8Role::QueryB);
+                        if (decl_.indexer) queryWeights_[1] = exactPlane(decl_.indexer->query, ProjectionFP8Role::IndexQueryB);
                         binding.queryWeights = queryWeights_;
                     }
                     split_ = workspace_->retainBuffer(kPrefillIngressSplitBank, 0u, bytes);
@@ -905,12 +911,12 @@ namespace
             return {extent(), h.heads, h.headDim, h.normalize, h.eps, h.gain ? weight(*h.gain) : nullptr,
                 h.rope, h.inverse, h.quant, h.positions ? positions() : nullptr, ptr(h.data)};
         }
-        /** @brief Reject a foreign prepared payload before committing a query map. */
-        std::shared_ptr<const QueryFP8PreparedOwner> preparedQuery(const Projection &p, QueryFP8Role role) const
+        /** @brief Reject a foreign prepared payload before a kernel embeds its address. */
+        std::shared_ptr<const ProjectionFP8PreparedOwner> exactPlane(const Projection &p, ProjectionFP8Role role) const
         {
-            const auto plane = p.prepared_store->queryFP8Lifetime(*p.prepared_ref);
+            const auto plane = p.prepared_store->projectionFP8Lifetime(*p.prepared_ref);
             const auto binding = p.prepared_store->binding(*p.prepared_ref);
-            require(plane && binding, "DeepSeek-V4 prefill lost the prepared query owner");
+            require(plane && binding, "DeepSeek-V4 ingress lost the FP8 plane of a projection");
             plane->requireBinding({binding->identity.layer,role}, device().ordinal, p.n, p.k);
             return plane;
         }
@@ -928,7 +934,7 @@ namespace
             if (queryWeights_[0])
             {
                 const auto same = [](const Projection &p, const auto &owner) {
-                    return p.prepared_store->queryFP8Lifetime(*p.prepared_ref) == owner;
+                    return p.prepared_store->projectionFP8Lifetime(*p.prepared_ref) == owner;
                 };
                 require(same(decl_.queryB, queryWeights_[0]) &&
                     (!decl_.indexer || same(decl_.indexer->query, queryWeights_[1])),

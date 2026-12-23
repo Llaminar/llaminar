@@ -39,6 +39,8 @@ namespace llaminar2
         std::optional<ObservedCUDAArchitecture> observed_cuda;
         /** @return The same shared encoding for physical weight storage and cold staging. */
         deepseek4::SharedArithmetic sharedArithmetic(DeviceId device, const ModelMemoryProfile &profile) const;
+        /** @return Whether the loader adds the FP8 planes that only the decode dataflow reads. An observation without the number of SMs counts as yes. */
+        bool loadsDecodePlanes(DeviceId device, const ModelMemoryProfile &profile) const;
         /** @return Current original arithmetic selectors, captured once per quote boundary. */
         static PlanningWeightSourcePolicy current();
         bool operator==(const PlanningWeightSourcePolicy &) const = default;

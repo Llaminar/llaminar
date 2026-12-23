@@ -86,10 +86,10 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         for (auto &x : words) x = static_cast<std::uint16_t>((rng() & 0x8000u) | 0x3c80u);
         stage(*w, words);
     }
-    const auto prepareQuery = [&](const QueryFP8Job &job) {
+    const auto prepareQuery = [&](const ProjectionFP8Job &job) {
         std::vector<std::uint8_t> bytes(job.layout.plane().bytes());
-        std::vector<std::uint16_t> scratch(QueryFP8Layout::packRows * rank);
-        packQueryFP8(job.layout, scratch, bytes, [&](std::size_t offset, std::span<std::byte> destination) {
+        std::vector<std::uint16_t> scratch(ProjectionFP8Layout::packCells);
+        packProjectionFP8(job.layout, scratch, bytes, [&](std::size_t offset, std::span<std::byte> destination) {
             std::memcpy(destination.data(), reinterpret_cast<const std::byte *>(words.data()) + offset, destination.size());
         });
         auto owner = std::make_shared<ll::LoadOrchestrator>(ll::getBackendFor(device), ll::kTestOnlyUnadmittedGPUAllocation);
@@ -107,7 +107,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         owner->load();
         return job.bind(owner, ordinal);
     };
-    const QueryFP8Job job{{3, QueryFP8Role::Main}, QueryFP8Layout(heads * dim, rank), "main.query"};
+    const ProjectionFP8Job job{{3, ProjectionFP8Role::QueryB}, ProjectionFP8Layout(heads * dim, rank), "main.query"};
     const auto matrix = [](auto &w, int n, int k, auto &out) {
         return backend::DecodeProjectionOutput{Projection{Projection::Encoding::BF16, w.data, n, k}, out.data, n};
     };
@@ -181,8 +181,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             for (auto &x : words) x = static_cast<std::uint16_t>((rng() & 0x8000u) | 0x3c80u);
             stage(*w, words);
         }
-        if (!exact) source.queryWeights[1] = prepareQuery({{3, QueryFP8Role::Indexer},
-            QueryFP8Layout(indexHeads * indexDim, rank), "index.query"});
+        if (!exact) source.queryWeights[1] = prepareQuery({{3, ProjectionFP8Role::IndexQueryB},
+            ProjectionFP8Layout(indexHeads * indexDim, rank), "index.query"});
         source.indexerArithmetic = prefillIndexerArithmetic(family);
         source.operators.indexer = backend::DecodeIndexerInputs{
             {matrix(ixKVWeight, ix.projectionWidth(), hidden, ixKV), matrix(ixGateWeight, ix.projectionWidth(), hidden, ixGate)},

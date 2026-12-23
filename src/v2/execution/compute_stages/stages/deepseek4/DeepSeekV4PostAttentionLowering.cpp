@@ -492,6 +492,18 @@ namespace
         }
         std::array<TensorBase *, 3> fusedOutputRoots() const noexcept override
         { return {grouped_.output.tensor, output_, raw_ ? raw_->ring.tensor : nullptr}; }
+        std::array<std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>, 2> exactPlanes() const override
+        {
+            using Role = deepseek4::ProjectionFP8Role;
+            requirePost(prepared_.valid(), "DeepSeek-V4 output projection lost its prepared weight");
+            const auto high = prepared_.store->projectionFP8Lifetime(*prepared_.ref), low = prepared_.store->lowRankFP8Lifetime(*prepared_.ref);
+            const auto binding = prepared_.store->binding(*prepared_.ref);
+            requirePost(high && low && binding, "DeepSeek-V4 decode dataflow requires the FP8 planes of both output projections");
+            high->requireBinding({binding->identity.layer, Role::OutputB}, device().ordinal, prepared_.n, prepared_.k);
+            low->requireBinding({binding->identity.layer, Role::OutputA}, device().ordinal,
+                static_cast<std::size_t>(grouped_.groups) * grouped_.rank, grouped_.groupWidth);
+            return {low, high};
+        }
 
         /** @brief Publish both stage-owned arena writes on the same captured stream. */
         bool execute(IDeviceContext *ctx) override

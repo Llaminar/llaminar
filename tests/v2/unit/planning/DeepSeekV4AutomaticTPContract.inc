@@ -83,10 +83,17 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDAQuotesOriginalArchitecture)
     else
         EXPECT_THROW(policy.sharedArithmetic(device, model.memoryProfile()), std::invalid_argument);
     EXPECT_THROW(policy.sharedArithmetic(DeviceId::cuda(0), model.memoryProfile()), std::invalid_argument);
+    // The FP8 planes of the decode dataflow follow the observed member, too. Without its number of SMs admission pays for them.
+    for (const auto &[processors, planes] : {std::pair{0, true}, {114, false}, {128, false}, {132, true}})
+    {
+        policy.observed_cuda = ObservedCUDAArchitecture{device, 9, 0, processors};
+        if (deepseek4::kDeepSeekV4HopperSplitCompiled) EXPECT_EQ(policy.loadsDecodePlanes(device, model.memoryProfile()), planes) << processors;
+    }
     policy.observed_cuda = ObservedCUDAArchitecture{device, 8, 6};
     EXPECT_THROW(policy.sharedArithmetic(device, model.memoryProfile()), std::invalid_argument);
     policy.deepseek_v4_family = deepseek4::CountedRoutedArithmetic::ExactQ8;
     EXPECT_EQ(policy.sharedArithmetic(device, model.memoryProfile()), deepseek4::SharedArithmetic::Original);
+    EXPECT_FALSE(policy.loadsDecodePlanes(device, model.memoryProfile()));
 }
 
 /** @test Replay the exact original capacity decision on a non-contiguous
