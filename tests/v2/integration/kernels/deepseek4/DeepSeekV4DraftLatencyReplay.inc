@@ -79,6 +79,7 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr); // Admits the physical metadata that prepare() reads.
     using Projection = llaminar2::cuda::FloatingDecodeProjection;
     for (const bool bf16 : {true, false})
     {
