@@ -3647,8 +3647,13 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] reject prefix=" << layer_prefix << " reason=" << reason);
         return false;
     };
-    if (requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
-        return reject("heterogeneous_ticket_envelope");
+    const auto waveAbsorbable = [](const ComputeNode *n) -> bool {
+        if (!n || n->heterogeneous_ticket_unit_contract)
+            return false;
+        if (!n->graph_capture_wave)
+            return true;
+        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
+    };
 
     auto parseLayerIdx = [](const std::string &prefix) -> int {
         if (prefix.rfind("layer", 0) == 0 && prefix.size() > 6 && prefix.back() == '_')
@@ -3666,13 +3671,22 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     };
 
     const std::string ordered_name = layer_prefix + "moe_overlay_continuation_routes_ordered_reduce";
-    const auto *ordered_node = graph.getNode(ordered_name);
+    auto *ordered_node = graph.getNode(ordered_name);
     const auto *ordered_stage = ordered_node
         ? dynamic_cast<const MoECanonicalRouteReduceStage *>(ordered_node->stage.get())
         : nullptr;
     if (!ordered_node || !ordered_node->device.is_cuda() || !ordered_stage ||
         ordered_stage->params().reduction_role != MoECanonicalRouteReductionRole::RootOwner)
     {
+        const bool can_lower_peer_pub =
+            ordered_node && ordered_node->device.is_cuda() && ordered_stage &&
+            ordered_stage->params().reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant &&
+            ordered_stage->params().node_local_route_exchange != nullptr &&
+            ordered_stage->params().canonical_route_contributions != nullptr &&
+            ordered_stage->params().canonical_route_layout ==
+                MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots &&
+            waveAbsorbable(ordered_node);
+
         const std::string bcast_name = layer_prefix + "moe_overlay_combined_broadcast";
         const std::string gate_name = layer_prefix + "shared_expert_gate";
         const auto *b_node = graph.getNode(bcast_name);
@@ -3683,61 +3697,144 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         const auto *g_stage = g_node
             ? dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get())
             : nullptr;
-        if (!b_node || !b_node->device.is_cuda() || b_node->graph_capture_wave.has_value() ||
-            !b_stage || !g_node || g_node->device != b_node->device || !g_stage ||
-            !depends(*b_node, gate_name))
-            return reject("missing_ordered_reduce");
+        const bool can_lower_peer_recv =
+            b_node && b_node->device.is_cuda() && waveAbsorbable(b_node) &&
+            b_stage && g_node && g_node->device == b_node->device && g_stage &&
+            waveAbsorbable(g_node) && depends(*b_node, gate_name) &&
+            b_stage->params().direct_p2p_overlapped_exchange != nullptr &&
+            b_stage->params().mapped_dense_publication_exchange == nullptr &&
+            b_stage->params().sideband_workspace_bindings.empty() &&
+            b_stage->params().operation == TPLocalRootedCollectiveOperation::Broadcast &&
+            b_stage->params().participant_device_index != b_stage->params().root_device_index &&
+            b_stage->params().dtype == CollectiveDataType::FLOAT32 &&
+            b_stage->params().tensor != nullptr &&
+            b_stage->params().tensor->native_type() == TensorType::FP32 &&
+            b_stage->params().tensor_buffer_id.has_value() &&
+            g_stage->declaration().execution_role == SharedExpertGateStage::ExecutionRole::NonRootObserver &&
+            g_stage->declaration().seq_len > 0 && g_stage->declaration().d_model > 0 &&
+            static_cast<std::size_t>(g_stage->declaration().seq_len) *
+                static_cast<std::size_t>(g_stage->declaration().d_model) == b_stage->params().count;
 
-        const auto &bp = b_stage->params();
-        const auto &gp = g_stage->declaration();
-        if (bp.direct_p2p_overlapped_exchange == nullptr ||
-            bp.mapped_dense_publication_exchange != nullptr ||
-            !bp.sideband_workspace_bindings.empty() ||
-            bp.operation != TPLocalRootedCollectiveOperation::Broadcast ||
-            bp.participant_device_index == bp.root_device_index ||
-            bp.dtype != CollectiveDataType::FLOAT32 ||
-            !bp.tensor || bp.tensor->native_type() != TensorType::FP32 ||
-            !bp.tensor_buffer_id.has_value() ||
-            gp.execution_role != SharedExpertGateStage::ExecutionRole::NonRootObserver ||
-            gp.seq_len <= 0 || gp.d_model <= 0 ||
-            static_cast<std::size_t>(gp.seq_len) * static_cast<std::size_t>(gp.d_model) != bp.count)
-            return reject("invalid_peer_direct_p2p_broadcast");
+        if (can_lower_peer_recv)
+        {
+            const auto &bp = b_stage->params();
+            const auto &gp = g_stage->declaration();
+            const DeviceId peer_dev = b_node->device;
+            const int peer_layer_idx = parseLayerIdx(layer_prefix);
+            const bool fuse_pub_into_recv =
+                can_lower_peer_pub && ordered_node->device == peer_dev &&
+                (depends(*g_node, ordered_name) || depends(*b_node, ordered_name));
 
-        const DeviceId peer_dev = b_node->device;
-        const int peer_layer_idx = parseLayerIdx(layer_prefix);
-        CUDAMappedOverlayPeerReceiveCombinedDeclaration pdecl{
-            .device = peer_dev,
-            .layer_idx = peer_layer_idx,
-            .row_capacity = gp.seq_len,
-            .d_model = gp.d_model,
-            .live_rows = gp.active_row_count_device,
-            .combined_output = bp.tensor,
-            .combined_output_buffer_id = *bp.tensor_buffer_id,
-            .exchange = bp.direct_p2p_overlapped_exchange,
-            .use_fp16 = b_stage->usesFP16BroadcastTransport(),
-            .terminal_name = bcast_name,
-        };
-        GraphComposer composer(graph);
-        try
-        {
-            (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
-                .members = {composer.ref(gate_name), composer.ref(bcast_name)},
-                .terminal = composer.ref(bcast_name),
-                .replacement = std::make_unique<CUDAMappedOverlayPeerReceiveCombinedStage>(std::move(pdecl)),
-                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
-            });
+            GraphComposer composer(graph);
+            bool fused_ok = false;
+            if (fuse_pub_into_recv)
+            {
+                CUDAMappedOverlayPeerReceiveCombinedDeclaration pdecl{
+                    .device = peer_dev,
+                    .layer_idx = peer_layer_idx,
+                    .row_capacity = gp.seq_len,
+                    .d_model = gp.d_model,
+                    .live_rows = gp.active_row_count_device,
+                    .combined_output = bp.tensor,
+                    .combined_output_buffer_id = *bp.tensor_buffer_id,
+                    .exchange = bp.direct_p2p_overlapped_exchange,
+                    .use_fp16 = b_stage->usesFP16BroadcastTransport(),
+                    .peer_publish = ordered_stage->params(),
+                    .terminal_name = bcast_name,
+                };
+                try
+                {
+                    (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                        .members = {composer.ref(ordered_name), composer.ref(gate_name), composer.ref(bcast_name)},
+                        .terminal = composer.ref(bcast_name),
+                        .replacement = std::make_unique<CUDAMappedOverlayPeerReceiveCombinedStage>(std::move(pdecl)),
+                        .capture_policy = graph.defaultLocalRegionCapturePolicy(),
+                    });
+                    fused_ok = true;
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] fused peer pub+recv failed: " << e.what());
+                }
+            }
+            if (fused_ok)
+            {
+                PerfStatsCollector::addCounter("forward_graph",
+                    "qfn_cuda_mapped_overlay_peer_publish_and_receive_lowered", 1.0,
+                    "setup", peer_dev.toString(),
+                    {{"prefix", layer_prefix},
+                     {"rows", std::to_string(gp.seq_len)},
+                     {"terminal", bcast_name}});
+                return true;
+            }
+            if (can_lower_peer_pub)
+            {
+                try
+                {
+                    ordered_node->stage = std::make_unique<CUDAMappedOverlayPeerPublishStage>(
+                        ordered_stage->params(), ordered_name);
+                    PerfStatsCollector::addCounter("forward_graph",
+                        "qfn_cuda_mapped_overlay_peer_publish_lowered", 1.0,
+                        "setup", ordered_node->device.toString(),
+                        {{"prefix", layer_prefix}, {"node", ordered_name}});
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] peer publish lower failed: " << e.what());
+                }
+            }
+            CUDAMappedOverlayPeerReceiveCombinedDeclaration pdecl{
+                .device = peer_dev,
+                .layer_idx = peer_layer_idx,
+                .row_capacity = gp.seq_len,
+                .d_model = gp.d_model,
+                .live_rows = gp.active_row_count_device,
+                .combined_output = bp.tensor,
+                .combined_output_buffer_id = *bp.tensor_buffer_id,
+                .exchange = bp.direct_p2p_overlapped_exchange,
+                .use_fp16 = b_stage->usesFP16BroadcastTransport(),
+                .terminal_name = bcast_name,
+            };
+            try
+            {
+                (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                    .members = {composer.ref(gate_name), composer.ref(bcast_name)},
+                    .terminal = composer.ref(bcast_name),
+                    .replacement = std::make_unique<CUDAMappedOverlayPeerReceiveCombinedStage>(std::move(pdecl)),
+                    .capture_policy = graph.defaultLocalRegionCapturePolicy(),
+                });
+            }
+            catch (const std::exception &e)
+            {
+                return reject(e.what());
+            }
+            PerfStatsCollector::addCounter("forward_graph",
+                "qfn_cuda_mapped_overlay_peer_receive_combined_lowered", 1.0,
+                "setup", peer_dev.toString(),
+                {{"prefix", layer_prefix},
+                 {"rows", std::to_string(gp.seq_len)},
+                 {"terminal", bcast_name}});
+            return true;
         }
-        catch (const std::exception &e)
+        if (can_lower_peer_pub)
         {
-            return reject(e.what());
+            const DeviceId peer_dev = ordered_node->device;
+            try
+            {
+                ordered_node->stage = std::make_unique<CUDAMappedOverlayPeerPublishStage>(
+                    ordered_stage->params(), ordered_name);
+                PerfStatsCollector::addCounter("forward_graph",
+                    "qfn_cuda_mapped_overlay_peer_publish_lowered", 1.0,
+                    "setup", peer_dev.toString(),
+                    {{"prefix", layer_prefix}, {"node", ordered_name}});
+                return true;
+            }
+            catch (const std::exception &e)
+            {
+                LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] peer publish lower failed: " << e.what());
+            }
         }
-        PerfStatsCollector::addCounter("forward_graph",
-            "qfn_cuda_mapped_overlay_peer_receive_combined_lowered", 1.0,
-            "setup", peer_dev.toString(),
-            {{"prefix", layer_prefix},
-             {"rows", std::to_string(gp.seq_len)},
-             {"terminal", bcast_name}});
-        return true;
+        return reject("missing_ordered_reduce");
     }
 
     const auto &rr = ordered_stage->params();
@@ -3746,39 +3843,45 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         return reject("ordered_reduce_not_root_dense");
 
     const DeviceId dev = ordered_node->device;
+    if (!waveAbsorbable(ordered_node))
+        return reject("ordered_reduce_not_wave_absorbable");
     const auto order = graph.getExecutionOrder();
 
-    std::string stage_sparse_name;
-    const std::string candidate_stage_sparse = layer_prefix + "moe_overlay_continuation_routes_stage_sparse";
-    if (const auto *ss_node = graph.getNode(candidate_stage_sparse))
-    {
-        const auto *ss_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ss_node->stage.get());
-        if (!ss_stage || ss_node->device != dev ||
-            ss_stage->params().node_local_sparse_phase != MoENodeLocalSparsePhase::StageOnly)
-            return reject("invalid_stage_sparse");
-        stage_sparse_name = candidate_stage_sparse;
-    }
-
+    std::vector<std::string> upstream_members;
     std::optional<CUDAMappedOverlayAbsorbedReturnLanes> absorbed_return;
-    std::vector<std::string> return_member_names;
     bool saw_return_batch = false;
-    for (const auto &name : order)
+    std::unordered_set<std::string> single_return_names;
+    std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
+
+    // Walk direct upstream Region-2 ingress chain (`stage_sparse`, `return_consume[_batch]`, `canonical_ticket_consume_*`).
+    std::unordered_set<std::string> visited;
+    std::vector<std::string> worklist(ordered_node->dependencies.begin(), ordered_node->dependencies.end());
+    while (!worklist.empty())
     {
-        if (name.rfind(layer_prefix, 0) != 0)
-            continue;
-        const auto &node = *graph.getNode(name);
-        if (node.device != dev || !node.stage)
-            continue;
-        if (node.stage->type() == ComputeStageType::MOE_OVERLAY_ACTIVATION_RETURN_CONSUME)
+        const std::string cur = std::move(worklist.back());
+        worklist.pop_back();
+        if (!visited.insert(cur).second) continue;
+        const auto *n = graph.getNode(cur);
+        if (!n || n->device != dev || !waveAbsorbable(n)) continue;
+        if (cur.rfind(layer_prefix, 0u) != 0u) continue;
+
+        if (const auto *ss = dynamic_cast<const MoECanonicalRouteReduceStage *>(n->stage.get()))
         {
-            if (const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(node.stage.get()))
+            if (ss->params().node_local_sparse_phase == MoENodeLocalSparsePhase::StageOnly &&
+                ss->params().canonical_route_contributions == rr.canonical_route_contributions)
             {
-                if (absorbed_return || !depends(*ordered_node, name))
-                    return reject("unsupported_or_multiple_return_consume");
-                const auto &rbp = rb->getParams();
-                if (rbp.canonical_route_contributions != rr.canonical_route_contributions ||
-                    !rbp.transaction || rbp.transaction->physicalRows() != rr.seq_len)
-                    return reject("return_consume_buffer_mismatch");
+                upstream_members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
+            }
+        }
+        else if (const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(n->stage.get()))
+        {
+            const auto &rbp = rb->getParams();
+            if (!absorbed_return && single_return_names.empty() && rbp.transaction != nullptr &&
+                !rbp.transaction->lanes().empty() &&
+                rbp.canonical_route_contributions == rr.canonical_route_contributions &&
+                rbp.transaction->physicalRows() == rr.seq_len)
+            {
                 absorbed_return = CUDAMappedOverlayAbsorbedReturnLanes{
                     .lanes = rbp.transaction->lanes(),
                     .canonical_route_contributions = rbp.canonical_route_contributions,
@@ -3787,54 +3890,72 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
                     .stage_ordinal = rbp.transaction->stageOrdinal(),
                     .model_layer_index = rbp.transaction->modelLayerIndex(),
                 };
-                return_member_names.push_back(name);
                 saw_return_batch = true;
+                upstream_members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
             }
-            else if (const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(node.stage.get()))
+        }
+        else if (const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(n->stage.get()))
+        {
+            const auto &rsp = rs->getParams();
+            if (!saw_return_batch && rsp.lane.valid() &&
+                rsp.physical_rows == rr.seq_len &&
+                rsp.canonical_route_contributions == rr.canonical_route_contributions)
             {
-                if (saw_return_batch)
-                    return reject("mixed_batch_and_single_return_consume");
-                const auto &rsp = rs->getParams();
-                if (rsp.canonical_route_contributions != rr.canonical_route_contributions ||
-                    rsp.physical_rows != rr.seq_len)
-                    return reject("return_single_buffer_mismatch");
-                if (!absorbed_return)
-                {
-                    absorbed_return = CUDAMappedOverlayAbsorbedReturnLanes{
-                        .lanes = {rsp.lane},
-                        .canonical_route_contributions = rsp.canonical_route_contributions,
-                        .canonical_route_contributions_buffer_id = rsp.canonical_route_contributions_buffer_id,
-                        .physical_rows = rsp.physical_rows,
-                        .stage_ordinal = rsp.stage_ordinal,
-                        .model_layer_index = rsp.model_layer_index,
-                    };
-                }
-                else
-                {
-                    if (rsp.stage_ordinal != absorbed_return->stage_ordinal ||
-                        rsp.model_layer_index != absorbed_return->model_layer_index ||
-                        rsp.canonical_route_contributions_buffer_id !=
-                            absorbed_return->canonical_route_contributions_buffer_id)
-                        return reject("return_single_chain_mismatch");
-                    absorbed_return->lanes.push_back(rsp.lane);
-                }
-                return_member_names.push_back(name);
+                single_return_names.insert(cur);
+                upstream_members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
             }
-            else
+        }
+        else if (const auto *tc = dynamic_cast<const MoEOverlayTicketConsumeStage *>(n->stage.get()))
+        {
+            if (tc->params().canonical_route_ticket_storage != nullptr &&
+                canonical_tickets.size() < cuda_return_fold_gate::kMaxInlineCanonicalTickets &&
+                (!tc->params().output || tc->params().output == rr.canonical_route_contributions))
             {
-                return reject("unknown_return_consume_stage");
+                canonical_tickets.push_back(tc->params());
+                upstream_members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
             }
         }
     }
-    if (!return_member_names.empty() && !saw_return_batch)
+
+    // Reorder absorbed upstream members in topological order.
+    std::unordered_set<std::string> upstream_set(upstream_members.begin(), upstream_members.end());
+    upstream_members.clear();
+    for (const auto &name : order)
     {
-        // Ensure every single-lane return consume node feeds either `ordered_node`
-        // or the next single-lane return consume node in the absorbed chain.
-        const bool feeds_ordered = std::any_of(
-            return_member_names.begin(), return_member_names.end(),
-            [&](const std::string &rn) { return depends(*ordered_node, rn); });
-        if (!feeds_ordered)
-            return reject("return_single_not_feeding_ordered_reduce");
+        if (!upstream_set.contains(name))
+            continue;
+        upstream_members.push_back(name);
+        if (single_return_names.contains(name))
+        {
+            const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(
+                graph.getNode(name)->stage.get());
+            const auto &rsp = rs->getParams();
+            if (!absorbed_return)
+            {
+                absorbed_return = CUDAMappedOverlayAbsorbedReturnLanes{
+                    .lanes = {rsp.lane},
+                    .canonical_route_contributions = rsp.canonical_route_contributions,
+                    .canonical_route_contributions_buffer_id = rsp.canonical_route_contributions_buffer_id,
+                    .physical_rows = rsp.physical_rows,
+                    .stage_ordinal = rsp.stage_ordinal,
+                    .model_layer_index = rsp.model_layer_index,
+                };
+            }
+            else if (rsp.stage_ordinal == absorbed_return->stage_ordinal &&
+                     rsp.model_layer_index == absorbed_return->model_layer_index &&
+                     rsp.canonical_route_contributions_buffer_id ==
+                         absorbed_return->canonical_route_contributions_buffer_id)
+            {
+                absorbed_return->lanes.push_back(rsp.lane);
+            }
+            else
+            {
+                return reject("return_single_chain_mismatch");
+            }
+        }
     }
 
     const SharedExpertGateStage *gate_stage = nullptr;
@@ -3874,7 +3995,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         if (const auto *b_node = graph.getNode(candidate_bcast))
         {
             const auto *b_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get());
-            if (b_stage && b_node->device == dev && !b_node->graph_capture_wave.has_value() &&
+            if (b_stage && b_node->device == dev && waveAbsorbable(b_node) &&
                 depends(*b_node, gate_name))
             {
                 const auto &bp = b_stage->params();
@@ -3897,11 +4018,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
     }
 
-    std::vector<std::string> member_names;
-    if (!stage_sparse_name.empty())
-        member_names.push_back(stage_sparse_name);
-    for (const auto &rn : return_member_names)
-        member_names.push_back(rn);
+    std::vector<std::string> member_names = std::move(upstream_members);
     member_names.push_back(ordered_name);
     if (!gate_name.empty())
         member_names.push_back(gate_name);
@@ -3935,6 +4052,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         .d_model = rr.d_model,
         .live_rows = live_rows,
         .return_lanes = std::move(absorbed_return),
+        .canonical_tickets = std::move(canonical_tickets),
         .route_reduce = std::move(route_params),
         .shared_gate = gate_stage
             ? std::optional<SharedExpertGateStage::Params>(gate_stage->declaration())
@@ -3980,8 +4098,13 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         LOG_DEBUG("[lowerCUDAMappedOverlayPrefillHCFFN] reject boundary=" << previous_write_node << " reason=" << reason);
         return false;
     };
-    if (requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
-        return reject("heterogeneous_ticket_envelope");
+    const auto waveAbsorbable = [](const ComputeNode *n) -> bool {
+        if (!n || n->heterogeneous_ticket_unit_contract)
+            return false;
+        if (!n->graph_capture_wave)
+            return true;
+        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
+    };
 
     using HC = Qwen4ExpPrimitiveStage;
     const auto *boundary = graph.getNode(previous_write_node);
@@ -4042,13 +4165,30 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
     }
     if (!router_stage || !shared_stage) return reject("missing_router_or_shared");
 
+    std::shared_ptr<Binding> shard_binding;
     const MoEExpertComputeStage *compute_stage = nullptr;
     std::string compute_name;
     for (const auto &name : order)
     {
         const auto &node = *graph.getNode(name);
         if (node.device != read_node->device || !depends(node, router_name)) continue;
-        if (const auto *comp = dynamic_cast<const MoEExpertComputeStage *>(node.stage.get());
+        if (const auto *s = dynamic_cast<const Stage *>(node.stage.get()))
+        {
+            if (s->phase() == Phase::Compute &&
+                s->binding()->local_result == LocalResult::RouteSlots &&
+                s->binding()->route_authority == RouteAuthority::OriginalRouter &&
+                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
+                s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
+                s->binding()->params.rows > 1 &&
+                s->binding()->params.router_node == router_name)
+            {
+                if (shard_binding || compute_stage) return reject("multiple_compute_stages");
+                shard_binding = s->binding();
+                compute_name = name;
+            }
+        }
+        else if (const auto *comp = dynamic_cast<const MoEExpertComputeStage *>(node.stage.get());
             comp && !comp->isCollectiveStage() &&
             comp->declaration().input == mixed.tensor &&
             comp->declaration().input_buffer_id == mixed.buffer &&
@@ -4058,83 +4198,185 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
             (comp->declaration().weight_descriptor_source == MoEDecodeDescriptorSource::RuntimePlacementTable ||
              comp->declaration().weight_descriptor_source == MoEDecodeDescriptorSource::StaticDescriptorTable))
         {
-            if (compute_stage) return reject("multiple_compute_stages");
+            if (shard_binding || compute_stage) return reject("multiple_compute_stages");
             compute_stage = comp;
             compute_name = name;
         }
     }
-    if (!compute_stage) return reject("missing_apportioned_compute");
+    if (!shard_binding && !compute_stage) return reject("missing_overlay_compute");
 
-    const auto &c = compute_stage->declaration();
     const auto &r = router_stage->declaration();
     const auto &sh = shared_stage->declaration();
-    const int H = c.d_model;
-    const int Fr = c.expert_intermediate;
-    if (c.seq_len <= 0 || (H % 64) != 0 || Fr <= 0 || (Fr % 32) != 0 ||
+    const int seq_len = shard_binding ? shard_binding->params.rows : compute_stage->declaration().seq_len;
+    const int layer_idx = shard_binding ? shard_binding->layer : compute_stage->declaration().layer_idx;
+    const int H = shard_binding
+        ? static_cast<int>(shard_binding->original.modelColumns())
+        : compute_stage->declaration().d_model;
+    const int Fr = shard_binding
+        ? static_cast<int>(shard_binding->original.localIntermediateColumns())
+        : compute_stage->declaration().expert_intermediate;
+    const int comp_top_k = shard_binding ? shard_binding->params.top_k : compute_stage->declaration().top_k;
+    const TensorBase *comp_input = shard_binding
+        ? dynamic_cast<const TensorBase *>(shard_binding->params.hidden.tensor)
+        : compute_stage->declaration().input;
+    const TensorBase *comp_partials = shard_binding
+        ? dynamic_cast<const TensorBase *>(shard_binding->params.route_partials.tensor)
+        : compute_stage->declaration().canonical_route_contributions;
+    if (seq_len <= 0 || layer_idx < 0 || !comp_input || !comp_partials ||
+        (H % 64) != 0 || Fr <= 0 || (Fr % 32) != 0 ||
         sh.intermediate <= 0 || (sh.intermediate % 32) != 0 ||
         r.num_experts <= 0 || r.num_experts > kDeviceMoEMaxExperts ||
-        r.top_k <= 0 || r.top_k > kDeviceMoEMaxTopK || r.top_k != c.top_k ||
+        r.top_k <= 0 || r.top_k > kDeviceMoEMaxTopK || r.top_k != comp_top_k ||
         r.owned_rows.has_value() || r.force_decode_equivalent_verifier_prefill ||
         r.device_rebalance_route_apply || !r.gate_weights ||
         (r.gate_weights->native_type() != TensorType::FP32 &&
          r.gate_weights->native_type() != TensorType::FP16 &&
          r.gate_weights->native_type() != TensorType::BF16) ||
-        sh.input != c.input || sh.output == nullptr ||
+        sh.input != comp_input || sh.output == nullptr ||
         !sh.prepared_store || !sh.prepared_ref_gate || !sh.prepared_ref_up || !sh.prepared_ref_down)
         return reject("params_mismatch");
 
-    // Verify all prepared routed experts are NativeQuantised.
-    for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
+    if (compute_stage)
     {
-        if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
-            continue;
-        DeviceMoEExpertDescriptor desc{};
-        if (!exportDeviceMoEExpertWeightDescriptors(
-                c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                H, Fr, desc) ||
-            desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
-            return reject("non_native_quantised_expert");
+        // Verify all prepared routed experts are NativeQuantised.
+        const auto &c = compute_stage->declaration();
+        for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
+        {
+            if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
+                continue;
+            DeviceMoEExpertDescriptor desc{};
+            if (!exportDeviceMoEExpertWeightDescriptors(
+                    c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
+                    H, Fr, desc) ||
+                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                return reject("non_native_quantised_expert");
+        }
     }
 
-    // Optional single mapped dispatch pack batch (CUDA:0 root) depending on router.
-    const MoEOverlayActivationDispatchPackBatchStage *dispatch_stage = nullptr;
-    std::string dispatch_name;
+    // Optional colocated CPU ticket publish + mapped remote dispatch pack (batch OR chained single-lane) on CUDA:0 root.
+    std::optional<MoEOverlayTicketPublishStage::Params> absorbed_ticket;
+    std::string ticket_publish_name;
+    std::optional<CUDAMappedAbsorbedDispatchLanes> absorbed_dispatch;
+    std::vector<std::string> dispatch_names;
+    bool absorbed_dispatch_was_batch = false;
+    std::string last_single_dispatch_name;
     for (const auto &name : order)
     {
         const auto &node = *graph.getNode(name);
-        if (!node.stage || !depends(node, router_name)) continue;
-        const auto stype = node.stage->type();
-        if (stype == ComputeStageType::MOE_OVERLAY_TICKET_PUBLISH)
-            return reject("unexpected_cpu_ticket_publish");
-        if (stype == ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK)
+        if (!node.stage || node.device != read_node->device) continue;
+        const bool feeds_from_router_or_chain =
+            depends(node, router_name) ||
+            (!ticket_publish_name.empty() && depends(node, ticket_publish_name)) ||
+            (!last_single_dispatch_name.empty() && depends(node, last_single_dispatch_name));
+        if (!feeds_from_router_or_chain) continue;
+        if (!waveAbsorbable(&node))
+            continue;
+        if (node.stage->type() == ComputeStageType::MOE_OVERLAY_TICKET_PUBLISH)
         {
-            const auto *batch = dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(node.stage.get());
-            if (!batch || dispatch_stage || node.device != read_node->device ||
-                !batch->getParams().transaction ||
+            const auto *tp = dynamic_cast<const MoEOverlayTicketPublishStage *>(node.stage.get());
+            if (!tp || absorbed_ticket || tp->params().retained_hosted_dispatch.has_value() ||
+                !tp->params().ticket_storage ||
+                tp->params().hidden != mixed.tensor ||
+                tp->params().routing_indices != r.output_indices ||
+                tp->params().routing_weights != r.output_weights)
+                return reject("unsupported_ticket_publish");
+            absorbed_ticket = tp->params();
+            ticket_publish_name = name;
+            continue;
+        }
+        if (node.stage->type() != ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK)
+            continue;
+        if (const auto *batch = dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(node.stage.get()))
+        {
+            if (absorbed_dispatch || !batch->getParams().transaction ||
+                batch->getParams().transaction->lanes().empty() ||
                 batch->getParams().hidden != mixed.tensor ||
                 batch->getParams().routing_indices != r.output_indices ||
                 batch->getParams().routing_weights != r.output_weights)
                 return reject("unsupported_dispatch_pack");
-            dispatch_stage = batch;
-            dispatch_name = name;
+            const auto &bp = batch->getParams();
+            absorbed_dispatch = CUDAMappedAbsorbedDispatchLanes{
+                .lanes = bp.transaction->lanes(),
+                .hidden = bp.hidden,
+                .routing_indices = bp.routing_indices,
+                .routing_weights = bp.routing_weights,
+                .placement = bp.placement,
+                .joint_route_targets = bp.joint_route_targets,
+                .active_row_count_device = bp.active_row_count_device,
+                .physical_rows = bp.transaction->physicalRows(),
+                .stage_ordinal = bp.transaction->stageOrdinal(),
+                .model_layer_index = bp.transaction->modelLayerIndex(),
+                .transaction = bp.transaction,
+            };
+            dispatch_names.push_back(name);
+            absorbed_dispatch_was_batch = true;
+        }
+        else if (const auto *single = dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(node.stage.get()))
+        {
+            if (absorbed_dispatch_was_batch)
+                return reject("mixed_batch_and_single_dispatch_pack");
+            const auto &sp = single->getParams();
+            if (!sp.lane.valid() || sp.physical_rows != seq_len ||
+                sp.hidden != mixed.tensor ||
+                sp.routing_indices != r.output_indices ||
+                sp.routing_weights != r.output_weights)
+                return reject("unsupported_single_dispatch_pack");
+            if (!absorbed_dispatch)
+            {
+                absorbed_dispatch = CUDAMappedAbsorbedDispatchLanes{
+                    .lanes = {sp.lane},
+                    .hidden = sp.hidden,
+                    .routing_indices = sp.routing_indices,
+                    .routing_weights = sp.routing_weights,
+                    .placement = sp.placement,
+                    .joint_route_targets = {sp.joint_route_target},
+                    .active_row_count_device = sp.active_row_count_device,
+                    .physical_rows = sp.physical_rows,
+                    .stage_ordinal = sp.stage_ordinal,
+                    .model_layer_index = sp.model_layer_index,
+                    .transaction = nullptr,
+                };
+            }
+            else
+            {
+                if (sp.stage_ordinal != absorbed_dispatch->stage_ordinal ||
+                    sp.model_layer_index != absorbed_dispatch->model_layer_index ||
+                    sp.active_row_count_device != absorbed_dispatch->active_row_count_device)
+                    return reject("single_dispatch_chain_mismatch");
+                absorbed_dispatch->lanes.push_back(sp.lane);
+                absorbed_dispatch->joint_route_targets.push_back(sp.joint_route_target);
+            }
+            dispatch_names.push_back(name);
+            last_single_dispatch_name = name;
+        }
+        else
+        {
+            return reject("unknown_dispatch_pack_stage");
         }
     }
 
     // Optional non-root peer sparse publish (CUDA:1 peer) depending on compute_name.
+    // When compute_name carries a BeforeManualBoundary ticket cutpoint (heterogeneous GPU+CPU),
+    // keep compute_name as the retained Region-1 sink so the ticket-unit cutpoint stays intact.
+    const ComputeNode *compute_node = graph.getNode(compute_name);
     const MoECanonicalRouteReduceStage *peer_publish_stage = nullptr;
     std::string peer_publish_name;
-    for (const auto &name : order)
+    if (compute_node && !compute_node->heterogeneous_ticket_unit_contract)
     {
-        const auto &node = *graph.getNode(name);
-        if (node.device != read_node->device || !depends(node, compute_name)) continue;
-        if (const auto *rr = dynamic_cast<const MoECanonicalRouteReduceStage *>(node.stage.get());
-            rr && rr->params().reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant &&
-            rr->params().node_local_route_exchange != nullptr &&
-            rr->params().canonical_route_contributions == c.canonical_route_contributions)
+        for (const auto &name : order)
         {
-            if (peer_publish_stage) return reject("multiple_peer_publish");
-            peer_publish_stage = rr;
-            peer_publish_name = name;
+            const auto &node = *graph.getNode(name);
+            if (node.device != read_node->device || !depends(node, compute_name)) continue;
+            if (const auto *rr = dynamic_cast<const MoECanonicalRouteReduceStage *>(node.stage.get());
+                rr && rr->params().reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant &&
+                rr->params().node_local_route_exchange != nullptr &&
+                rr->params().canonical_route_contributions == comp_partials &&
+                waveAbsorbable(&node))
+            {
+                if (peer_publish_stage) return reject("multiple_peer_publish");
+                peer_publish_stage = rr;
+                peer_publish_name = name;
+            }
         }
     }
 
@@ -4165,11 +4407,11 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
-    if (norm_prim->getParams().rows.capacity != c.seq_len ||
-        boundary_prim->getParams().rows.capacity != c.seq_len ||
+    if (norm_prim->getParams().rows.capacity != seq_len ||
+        boundary_prim->getParams().rows.capacity != seq_len ||
         up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
         !up.hc_residual_down.has_value() ||
-        dp.m != c.seq_len || up.m != c.seq_len || dp.n <= 0 || (dp.n % 32) != 0 ||
+        dp.m != seq_len || up.m != seq_len || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
         !dp.prepared_store || !dp.prepared_ref || !up.prepared_store || !up.prepared_ref ||
@@ -4202,7 +4444,7 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         if (inj_stage)
         {
             const auto &ip = inj_stage->getParams();
-            if (ip.device_id == read_node->device && ip.m == c.seq_len && ip.n == 4 && ip.k == 4 * H &&
+            if (ip.device_id == read_node->device && ip.m == seq_len && ip.n == 4 && ip.k == 4 * H &&
                 ip.A == norm_op->output.tensor && ip.C && ip.c_buffer_id &&
                 !ip.bias && !ip.bias_tensor && ip.alpha == 1.0f && ip.beta == 0.0f &&
                 checkEngine(ip.prepared_store, ip.prepared_ref, 4, 4 * H, true))
@@ -4226,7 +4468,7 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
 
     const std::string terminal_name = !peer_publish_name.empty() ? peer_publish_name : compute_name;
     CUDAPrefillHCFFNDeclaration decl{
-        .binding = nullptr,
+        .binding = shard_binding,
         .router = r,
         .shared = sh,
         .gate = {},
@@ -4240,10 +4482,11 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         .hc_up = up,
         .read = *read_op,
         .terminal_name = terminal_name,
-        .apportioned_compute = c,
-        .mapped_dispatch = dispatch_stage
-            ? std::optional<MoEOverlayActivationDispatchPackBatchStage::Params>(dispatch_stage->getParams())
+        .apportioned_compute = compute_stage
+            ? std::optional<MoEExpertComputeStage::Params>(compute_stage->declaration())
             : std::nullopt,
+        .ticket_publish = std::move(absorbed_ticket),
+        .mapped_dispatch = std::move(absorbed_dispatch),
         .peer_route_publish = peer_publish_stage
             ? std::optional<MoECanonicalRouteReduceStage::Params>(peer_publish_stage->params())
             : std::nullopt,
@@ -4254,8 +4497,10 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         router_name, shared_name, compute_name};
     if (!region.injection.empty())
         member_names.push_back(region.injection);
-    if (!dispatch_name.empty())
-        member_names.push_back(dispatch_name);
+    if (!ticket_publish_name.empty())
+        member_names.push_back(ticket_publish_name);
+    for (const auto &dn : dispatch_names)
+        member_names.push_back(dn);
     if (!peer_publish_name.empty())
         member_names.push_back(peer_publish_name);
 
@@ -4283,11 +4528,12 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
     PerfStatsCollector::addCounter("forward_graph",
         "qfn_cuda_mapped_overlay_prefill_hc_ffn_lowered", 1.0,
         "setup", device_label,
-        {{"layer", std::to_string(c.layer_idx)},
-         {"rows", std::to_string(c.seq_len)},
+        {{"layer", std::to_string(layer_idx)},
+         {"rows", std::to_string(seq_len)},
+         {"intermediate_shard", shard_binding ? "1" : "0"},
          {"terminal", terminal_name}});
 
-    const std::string layer_prefix = "layer" + std::to_string(c.layer_idx) + "_";
+    const std::string layer_prefix = "layer" + std::to_string(layer_idx) + "_";
     (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix);
     return true;
 }
@@ -4322,5 +4568,36 @@ bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
     (void)graph; (void)layer_prefix; return false;
 #endif
 }
+
+#ifdef HAVE_CUDA
+std::optional<MoEIntermediateShardRouteSlotStageInfo>
+inspectMoEIntermediateShardRouteSlotStage(const IComputeStage *stage)
+{
+    const auto *s = dynamic_cast<const Stage *>(stage);
+    if (!s || s->phase() != Phase::Compute ||
+        !s->binding() ||
+        s->binding()->local_result != LocalResult::RouteSlots ||
+        s->binding()->route_authority != RouteAuthority::OriginalRouter)
+        return std::nullopt;
+    const auto &b = *s->binding();
+    std::uint64_t gu_mask = 0u, dn_mask = 0u;
+    for (const auto &desc : b.descriptors)
+    {
+        if (desc.gate.valid()) gu_mask |= (1ULL << desc.gate.codebook_id);
+        if (desc.up.valid()) gu_mask |= (1ULL << desc.up.codebook_id);
+        if (desc.down.valid()) dn_mask |= (1ULL << desc.down.codebook_id);
+    }
+    return MoEIntermediateShardRouteSlotStageInfo{
+        .params = &b.params,
+        .layer = b.layer,
+        .d_model = static_cast<int>(b.original.modelColumns()),
+        .local_intermediate = static_cast<int>(b.original.localIntermediateColumns()),
+        .weight_format = b.format,
+        .signature = b.signature,
+        .routed_gate_up_codebook_mask = gu_mask,
+        .routed_down_codebook_mask = dn_mask,
+    };
+}
+#endif
 
 }

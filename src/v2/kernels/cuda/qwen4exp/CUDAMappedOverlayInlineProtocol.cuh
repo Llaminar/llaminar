@@ -1573,15 +1573,20 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         bool has_begin_original,
         bool uses_shared_physical_hidden) noexcept
     {
-        if (has_begin_original || !uses_shared_physical_hidden ||
+        if (has_begin_original ||
             lanes == nullptr || lane_count == 0u || lane_count > 16u || live_rows <= 0)
             return false;
         if (gridDim.x < lane_count + static_cast<std::uint32_t>(live_rows))
             return false;
         const auto &l0 = lanes[0];
-        if (l0.uses_shared_physical_hidden == 0u || l0.publishes_shared_hidden == 0u ||
-            l0.packet.shared_row_target_count != lane_count)
-            return false;
+        const bool single_lane_m1 = (lane_count == 1u && live_rows == 1);
+        if (!single_lane_m1)
+        {
+            if (!uses_shared_physical_hidden ||
+                l0.uses_shared_physical_hidden == 0u || l0.publishes_shared_hidden == 0u ||
+                l0.packet.shared_row_target_count != lane_count)
+                return false;
+        }
         for (std::uint32_t li = 0u; li < lane_count; ++li)
         {
             if (lanes[li].has_admission_wait != 0u || lanes[li].packet.stage_ordinal == 0u)
@@ -1642,8 +1647,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                     sm.src_row = launch.hidden_rows_fp32 + row_base;
                     sm.dst_row = launch.packet.hidden_rows_fp32 + row_base;
                     sm.width = width;
-                    sm.shared_bytes_out =
-                        reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes);
+                    sm.shared_bytes_out = (lanes[0].uses_shared_physical_hidden != 0u)
+                        ? reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes)
+                        : nullptr;
                     sm.use_q8 = moeOverlayUsesExactQ8DispatchWire(
                         launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows) ? 1u : 0u;
                     sm.active = 1u;
@@ -1669,7 +1675,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         __syncthreads();
         if (threadIdx.x == 0u)
         {
-            atomicAdd(sm.shared_bytes_out, static_cast<unsigned long long>(wire_bytes));
+            if (sm.shared_bytes_out != nullptr)
+                atomicAdd(sm.shared_bytes_out, static_cast<unsigned long long>(wire_bytes));
             __threadfence_system();
         }
     }
@@ -1685,15 +1692,20 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         bool has_begin_original,
         bool uses_shared_physical_hidden) noexcept
     {
-        if (has_begin_original || !uses_shared_physical_hidden ||
+        if (has_begin_original ||
             lanes == nullptr || lane_count == 0u || lane_count > 16u || live_rows <= 0)
             return false;
         if (gridDim.x < lane_count + static_cast<std::uint32_t>(live_rows))
             return false;
         const auto &l0 = lanes[0];
-        if (l0.uses_shared_physical_hidden == 0u || l0.publishes_shared_hidden == 0u ||
-            l0.packet.shared_row_target_count != lane_count)
-            return false;
+        const bool single_lane_m1 = (lane_count == 1u && live_rows == 1);
+        if (!single_lane_m1)
+        {
+            if (!uses_shared_physical_hidden ||
+                l0.uses_shared_physical_hidden == 0u || l0.publishes_shared_hidden == 0u ||
+                l0.packet.shared_row_target_count != lane_count)
+                return false;
+        }
         for (std::uint32_t li = 0u; li < lane_count; ++li)
         {
             if (lanes[li].has_admission_wait != 0u || lanes[li].packet.stage_ordinal == 0u)
@@ -1765,8 +1777,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 {
                     sm.src_row = src_row;
                     sm.dst_row = dst_row;
-                    sm.shared_bytes_out =
-                        reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes);
+                    sm.shared_bytes_out = (lanes[0].uses_shared_physical_hidden != 0u)
+                        ? reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes)
+                        : nullptr;
                     sm.width = width;
                     sm.prepacked = 1u;
                 }
@@ -1868,9 +1881,12 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 __syncthreads();
                 if (tid == 0u)
                 {
-                    atomicAdd(
-                        sm.shared_bytes_out,
-                        static_cast<unsigned long long>(exactQ8DispatchWireBytes(sm.width)));
+                    if (sm.shared_bytes_out != nullptr)
+                    {
+                        atomicAdd(
+                            sm.shared_bytes_out,
+                            static_cast<unsigned long long>(exactQ8DispatchWireBytes(sm.width)));
+                    }
                     __threadfence_system();
                 }
             }
@@ -2553,6 +2569,155 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                         dst[c] = __fmul_rn(rw, dst[c]);
                 }
             }
+        }
+    }
+
+    /**
+     * @brief Single-CTA leaf ticket publish (M=1..16 decode/verifier / empty bucket).
+     *
+     * Kept as an internal `static __device__ __noinline__` helper (rather than an
+     * `extern __device__` cross-TU ABI call) so `ptxas` knows its exact register
+     * footprint and preserves `0 B` register spills across `sm_80;86;89;90` inside
+     * the 128-reg `__launch_bounds__(256, 2)` persistent megakernel shards.
+     */
+    static __device__ __noinline__ void phaseMappedTicketPublishSingleCta(
+        const mapped_overlay::MappedTicketPublishBinding *tp,
+        int live_rows) noexcept
+    {
+        if (!tp || !tp->valid())
+            return;
+        const int clamped_rows =
+            live_rows < 0 ? 0 : (live_rows > tp->bucket_rows ? tp->bucket_rows : live_rows);
+        const bool use_exact_q8 =
+            (tp->hidden_wire_encoding_dst != nullptr) &&
+            (clamped_rows > 0) &&
+            ((tp->d_model & 31) == 0);
+        if (threadIdx.x == 0u)
+        {
+            if (tp->logical_row_count_dst != nullptr)
+            {
+                const std::int32_t published_rows = tp->logical_row_count_src != nullptr
+                    ? *tp->logical_row_count_src
+                    : static_cast<std::int32_t>(clamped_rows);
+                *tp->logical_row_count_dst = published_rows;
+            }
+            if (tp->residency_epoch_dst != nullptr && tp->residency_epoch_src != nullptr)
+                *tp->residency_epoch_dst = *tp->residency_epoch_src;
+            if (tp->hidden_wire_encoding_dst != nullptr)
+                *tp->hidden_wire_encoding_dst = use_exact_q8 ? 1u : 0u;
+        }
+        const std::size_t route_elems =
+            static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(tp->top_k);
+        if (tp->routing_indices_src != nullptr && tp->routing_weights_src != nullptr)
+        {
+#pragma unroll 1
+            for (std::size_t i = threadIdx.x; i < route_elems; i += blockDim.x)
+            {
+                tp->routing_indices_dst[i] = tp->routing_indices_src[i];
+                tp->routing_weights_dst[i] = tp->routing_weights_src[i];
+            }
+        }
+        if (use_exact_q8)
+        {
+            // Zero-SMEM, zero-shuffle, zero-division, 0-ULP ExactQ8 wire packer matching
+            // DeviceQ8ActivationNumericalContract identically across M=1 and M=2..16.
+            // Eliminates CPU:0 FP32->Q8 re-quantization AND cuts PCIe hidden traffic 3.56x.
+            const std::uint32_t width = static_cast<std::uint32_t>(tp->d_model);
+            const std::uint32_t num_blocks = width >> 5u;
+            const std::uint32_t urows = static_cast<std::uint32_t>(clamped_rows);
+            const std::uint32_t stride = blockDim.x;
+            auto pack4q = [](float4 t, float inv_s) __attribute__((always_inline)) -> std::uint32_t {
+                const std::uint32_t b0 = static_cast<std::uint32_t>(
+                    static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                        device_q8_activation_contract::quantizePreparedInverse(t.x, inv_s))));
+                const std::uint32_t b1 = static_cast<std::uint32_t>(
+                    static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                        device_q8_activation_contract::quantizePreparedInverse(t.y, inv_s))));
+                const std::uint32_t b2 = static_cast<std::uint32_t>(
+                    static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                        device_q8_activation_contract::quantizePreparedInverse(t.z, inv_s))));
+                const std::uint32_t b3 = static_cast<std::uint32_t>(
+                    static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                        device_q8_activation_contract::quantizePreparedInverse(t.w, inv_s))));
+                return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            };
+            std::uint32_t r = 0u;
+            std::uint32_t b = threadIdx.x;
+#pragma unroll 1
+            while (b >= num_blocks && r < urows)
+            {
+                b -= num_blocks;
+                ++r;
+            }
+#pragma unroll 1
+            while (r < urows)
+            {
+                const float *src_row = tp->hidden_rows_src + static_cast<std::size_t>(r) * width;
+                float *dst_row = tp->hidden_rows_dst + static_cast<std::size_t>(r) * width;
+                const float4 *bsrc = reinterpret_cast<const float4 *>(src_row) + (b << 3u);
+                float abs_v = 0.0f;
+#pragma unroll 1
+                for (std::uint32_t v = 0u; v < 8u; ++v)
+                {
+                    const float4 t = __ldg(bsrc + v);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.x);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.y);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.z);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.w);
+                }
+                const float s = device_q8_activation_contract::scale(abs_v);
+                const float inv_s = device_fp32_contract::reciprocalPositive(s);
+                reinterpret_cast<float *>(
+                    reinterpret_cast<std::uint8_t *>(dst_row) + width)[b] = s;
+                auto *dst_u4 = reinterpret_cast<uint4 *>(dst_row) + (b << 1u);
+#pragma unroll 1
+                for (std::uint32_t h = 0u; h < 2u; ++h)
+                {
+                    const std::uint32_t v0 = h << 2u;
+                    dst_u4[h] = make_uint4(
+                        pack4q(__ldg(bsrc + v0 + 0u), inv_s),
+                        pack4q(__ldg(bsrc + v0 + 1u), inv_s),
+                        pack4q(__ldg(bsrc + v0 + 2u), inv_s),
+                        pack4q(__ldg(bsrc + v0 + 3u), inv_s));
+                }
+                b += stride;
+#pragma unroll 1
+                while (b >= num_blocks && r < urows)
+                {
+                    b -= num_blocks;
+                    ++r;
+                }
+            }
+        }
+        else
+        {
+            const std::size_t hidden_elems =
+                static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(tp->d_model);
+            const bool vec4_ok =
+                ((tp->d_model & 3) == 0) &&
+                (((reinterpret_cast<std::uintptr_t>(tp->hidden_rows_src) |
+                   reinterpret_cast<std::uintptr_t>(tp->hidden_rows_dst)) & 15u) == 0u);
+            if (vec4_ok)
+            {
+                const auto *src4 = reinterpret_cast<const float4 *>(tp->hidden_rows_src);
+                auto *dst4 = reinterpret_cast<float4 *>(tp->hidden_rows_dst);
+                const std::size_t vecs = hidden_elems >> 2u;
+#pragma unroll 1
+                for (std::size_t i = threadIdx.x; i < vecs; i += blockDim.x)
+                    dst4[i] = src4[i];
+            }
+            else
+            {
+#pragma unroll 1
+                for (std::size_t i = threadIdx.x; i < hidden_elems; i += blockDim.x)
+                    tp->hidden_rows_dst[i] = tp->hidden_rows_src[i];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            __threadfence_system();
+            stSysRel64(tp->publication_signal_dst, std::uint64_t{1u});
         }
     }
 } // namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol

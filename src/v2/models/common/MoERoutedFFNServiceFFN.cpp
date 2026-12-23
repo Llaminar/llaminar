@@ -182,12 +182,10 @@ namespace llaminar2
             useQwen4ExpRetainedM1HCFFN(qfnCUDAMappedRetainedM1HCFFNCandidate(),
                 core_.activeForwardInputConstruction()->execution_phase, core_.activeForwardInputConstruction()->execution_role,
                 total_tokens, batch_size);
-        const bool mapped_cuda_retained_m1 = cuda_apportioned_retained_m1 || (core_.config().flash_next &&
-            mapped_intermediate_shards && !mapped_shard_grouped && !mtp_sidecar_context &&
-            core_.activeForwardInputConstruction() &&
-            device.is_cuda() && useQwen4ExpRetainedM1HCFFN(qfnCUDAMappedRetainedM1HCFFNCandidate(),
-                core_.activeForwardInputConstruction()->execution_phase, core_.activeForwardInputConstruction()->execution_role,
-                total_tokens, batch_size));
+        // Mapped GPU+CPU IntermediateShard M=1 decode now lowers through the unified
+        // persistent `CUDAMappedGroupedVerifierHCFFN` (`M1` super-kernel) + `ReturnFoldGate`
+        // path (retiring the legacy fragmented-Region-2 `lowerCUDAMappedRetainedM1HCFFN` path).
+        const bool mapped_cuda_retained_m1 = cuda_apportioned_retained_m1;
         const bool mapped_decode_shared_overlap = [&] {
             if (!core_.config().flash_next || !mapped_intermediate_shards || mapped_shard_grouped || mapped_cuda_retained_m1)
                 return false;

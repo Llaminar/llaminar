@@ -140,7 +140,8 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
         if (device.is_cuda() && config_.moe.routed_expert_plan &&
-            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan)))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
         return graph;
@@ -214,23 +215,26 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #endif
 #ifdef HAVE_CUDA
     bool lowered_mapped_ffn = false;
-    if (device.is_cuda() && input.seq_len >= 1 && input.seq_len <= 16)
+    if (device.is_cuda())
     {
         const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
-            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan) &&
-            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
-            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
         if (mapped_cuda_overlay)
         {
-            if (lowerCUDAMappedGroupedVerifierHCFFN(graph, attention_ready))
-            {
-                lowered_mapped_ffn = true;
+            if (input.seq_len >= 1 && input.seq_len <= 16)
+                lowered_mapped_ffn = lowerCUDAMappedGroupedVerifierHCFFN(graph, attention_ready);
+            else if (input.seq_len > 16)
+                lowered_mapped_ffn = lowerCUDARetainedPrefillHCFFN(graph, attention_ready);
+            if (lowered_mapped_ffn)
                 (void)lowerCUDAMappedOverlayReturnFoldGate(graph, source.prefix());
-            }
         }
-        else
+        else if (input.seq_len >= 1 && input.seq_len <= 16)
         {
             (void)lowerCUDARetainedGroupedVerifierHCFFN(graph, attention_ready);
+        }
+        else if (input.seq_len > 16)
+        {
+            (void)lowerCUDARetainedPrefillHCFFN(graph, attention_ready);
         }
         if (const auto *ord_node = graph.getNode(source.prefix() + "moe_overlay_continuation_routes_ordered_reduce"))
         {
@@ -464,7 +468,9 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
     if (device.is_cuda() && config_.moe.routed_expert_plan &&
-        (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_ffn))
+        (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) ||
+         lowered_mapped_ffn))
         graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
     return graph;

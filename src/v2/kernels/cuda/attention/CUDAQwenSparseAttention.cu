@@ -786,6 +786,47 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
         return;
     }
     const auto queryWork = qwenSparseIndexerQueryWork(p).repeatEachRow(4);
+    // Prefill screening path (M > 16, pooled_keys_q8 + query_q8_meta active): fuse
+    // preparePools + prepareQueries + prepareQueryQ8Kernel into ONE launch per QSA layer
+    // (-24 native graph nodes across 12 QSA layers, 0-ULP bit-identical).
+    const bool use_fused_prefill_prep_q8 =
+        !p.terminal_row_only &&
+        p.pooled_keys_q8 != nullptr &&
+        p.query_q8_meta != nullptr &&
+        p.block_capacity > QwenSparseBlocks &&
+        p.row_capacity > 16;
+    if (use_fused_prefill_prep_q8)
+    {
+        constexpr int KChunk = 256;
+        const int select_rows = p.row_capacity;
+        const int fused_blocks = preparation.pool_blocks + select_rows;
+        const dim3 grid((select_rows + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
+        if (currentDeviceSupportsSm80())
+        {
+            if (p.query_demand == QwenSparseQueryDemand::RankingOnly)
+                cuda_sparse_detail::preparePoolsAndQueriesFusedQ8Kernel<true, 2, true><<<fused_blocks, 128, 0, stream>>>(p, queryWork);
+            else
+                cuda_sparse_detail::preparePoolsAndQueriesFusedQ8Kernel<false, 2, true><<<fused_blocks, 128, 0, stream>>>(p, queryWork);
+            checkLaunch();
+            ensureMaxSharedCarveout<cuda_sparse_detail::screenPools2QImma32x64BF16_PrePack<KChunk>>();
+            cuda_sparse_detail::screenPools2QImma32x64BF16_PrePack<KChunk><<<grid, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
+        else
+        {
+            if (p.query_demand == QwenSparseQueryDemand::RankingOnly)
+                cuda_sparse_detail::preparePoolsAndQueriesFusedQ8Kernel<true, 0, false><<<fused_blocks, 128, 0, stream>>>(p, queryWork);
+            else
+                cuda_sparse_detail::preparePoolsAndQueriesFusedQ8Kernel<false, 0, false><<<fused_blocks, 128, 0, stream>>>(p, queryWork);
+            checkLaunch();
+            cuda_sparse_detail::screenPoolsQ8Imma32x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
+        ensureMaxSharedCarveout<cuda_sparse_detail::refineAndSelectSingleCTAKernel>();
+        cuda_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
+        checkLaunch();
+        return;
+    }
     // Geometry is immutable before capture: grouped decode retains one fused
     // dispatch; prefill retains its independently scheduled original programs.
     if (!p.terminal_row_only && preparation.program == QwenSparsePreparationProgram::FusedGrouped)
