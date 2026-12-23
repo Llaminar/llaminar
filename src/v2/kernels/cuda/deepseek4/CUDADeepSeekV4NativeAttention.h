@@ -9,6 +9,8 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
+#include <cstddef>
+#include <span>
 #include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
@@ -111,12 +113,43 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] NativeAttentionDecodeMode decodeMode() const noexcept;
     private:
         friend class DenseTPPrefillGridControl;
+        friend class NativeAttentionRowsProgram; ///< Reads the sealed argument images of its rows.
         struct Impl;
         struct PreSumCut;
         static NativeAttentionProgram prepareRegion(DeviceId, const NativeAttentionBinding &, std::uint64_t,
             NativeCoResidencyReservation, const PreSumCut *);
         /** @brief Retain the immutable native arguments and exact observed program resources. */
         explicit NativeAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+
+    /**
+     * @brief The pre-attention dataflow for the rows of one grouped target forward, see CUDADeepSeekV4PreAttentionRows.inc.
+     *
+     * Every row is sealed with NativeAttentionProgram::preparePreSum() for DecodeAttentionLayout::HopperFlow first, so all checks of the one-row
+     * dataflow apply to every row. The rows then run in order inside one cooperative launch, each with the bits of serial decode. They write
+     * the committed state of the layer directly: the caller saves what rows after the first one replace and restores it for rejected rows.
+     */
+    class NativeAttentionRowsProgram final
+    {
+    public:
+        /** @return Bytes of device memory that hold the argument images of @p rows rows. */
+        [[nodiscard]] static std::size_t tableBytes(unsigned rows) noexcept;
+        /**
+         * @param rows One sealed one-row dataflow per row, in the order of their positions. Each names its own bank, and the banks follow each
+         *             other in memory. The rows share the weights and the committed state of one layer.
+         * @param table Persistent device memory of tableBytes(rows.size()), aligned to 16 bytes. The images are stored on @p stream here.
+         * @throws std::invalid_argument For rows that are no dataflow, belong to different layers or exceed the schedule, and for foreign memory.
+         */
+        [[nodiscard]] static NativeAttentionRowsProgram prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
+            std::span<std::byte> table, void *stream, std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /** @brief Record exactly one native cooperative compute definition for all rows. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+        [[nodiscard]] unsigned rows() const noexcept;
+    private:
+        struct Impl;
+        explicit NativeAttentionRowsProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;
     };
 }

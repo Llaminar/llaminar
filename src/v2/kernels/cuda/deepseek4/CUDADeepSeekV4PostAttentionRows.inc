@@ -17,27 +17,14 @@ extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept
 }
 } // namespace llaminar2::deepseek4::cuda
 #else
-#include <cstring>
+#include "CUDADeepSeekV4RowArguments.cuh"
 #include <vector>
 namespace llaminar2::deepseek4::cuda
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
 #endif
-namespace
-{
-    /** @brief A piece of an argument image, small enough for the parameters of a launch. */
-    struct PostRowArgumentWords
-    {
-        std::uint64_t word[64];
-    };
-    /** @brief Store one piece of a row's argument image. Runs once per piece when the program is prepared, never in a captured graph. */
-    __global__ void storePostRowArguments(PostRowArgumentWords words, std::uint64_t *to, unsigned count)
-    {
-        for (unsigned i = threadIdx.x; i < count; i += blockDim.x) to[i] = words.word[i];
-    }
-    static_assert(sizeof(PackedDecodePostArguments) % sizeof(std::uint64_t) == 0 && std::is_trivially_copyable_v<PackedDecodePostArguments>);
-} // namespace
+static_assert(sizeof(PackedDecodePostArguments) % sizeof(std::uint64_t) == 0 && std::is_trivially_copyable_v<PackedDecodePostArguments>);
 
 struct PackedDecodePostAttentionRowsProgram::Impl
 {
@@ -74,20 +61,7 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     if (!S::admits(admitted.maximumGrid(), count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
     auto *const images = reinterpret_cast<PackedDecodePostArguments *>(table.data());
-    for (unsigned r = 0; r < count; ++r)
-    {
-        const auto &args = sealed[r].impl_->args;
-        for (std::size_t offset = 0; offset < sizeof(args); offset += sizeof(PostRowArgumentWords))
-        {
-            PostRowArgumentWords words{};
-            const auto bytes = std::min(sizeof(PostRowArgumentWords), sizeof(args) - offset);
-            std::memcpy(&words, reinterpret_cast<const char *>(&args) + offset, bytes);
-            storePostRowArguments<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(words,
-                reinterpret_cast<std::uint64_t *>(images + r) + offset / sizeof(std::uint64_t), static_cast<unsigned>(bytes / sizeof(std::uint64_t)));
-            if (cudaGetLastError() != cudaSuccess)
-                throw std::runtime_error("DeepSeek-V4 post-attention rows: an argument image could not be stored");
-        }
-    }
+    for (unsigned r = 0; r < count; ++r) row_arguments::store(sealed[r].impl_->args, images + r, stream);
     return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, images, rows[0].flow, count, std::move(sealed)}));
 #else
     (void)device, (void)rows, (void)table, (void)stream, (void)workspaceGeneration, (void)reserve;

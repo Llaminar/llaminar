@@ -55,5 +55,11 @@ namespace llaminar2::deepseek4::decode_flow
             return worker < jobs ? (jobs - worker + kWorkers - 1u) / kWorkers : 0u;
         }
     };
+
+    /** @brief The pre-attention dataflow runs its rows in order on the grid of the one-row program, see CUDADeepSeekV4PreAttentionRows.inc. */
+    struct PreAttentionRowsSchedule
+    {
+        static constexpr unsigned kMaxRows = PostAttentionRowsSchedule::kMaxRows;
+    };
 }
 #undef DSV4_ROWS_HD

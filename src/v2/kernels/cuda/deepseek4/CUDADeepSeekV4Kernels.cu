@@ -13,6 +13,7 @@
 #include "CUDADeepSeekV4DecodeIngress.inc"
 #include "CUDADeepSeekV4PrefillIngress.inc"
 #include "CUDADeepSeekV4NativeAttention.inc"
+#include "CUDADeepSeekV4PreAttentionRows.inc"
 #include "CUDADeepSeekV4PrefillPostAttentionProgram.inc"
 #include "CUDADeepSeekV4VerifierPreSum.inc"
 #include "CUDADeepSeekV4DraftPostAttention.inc"
