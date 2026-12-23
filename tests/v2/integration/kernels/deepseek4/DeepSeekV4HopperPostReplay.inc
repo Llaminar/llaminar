@@ -8,6 +8,8 @@
  */
 #if CUDART_VERSION >= 13000 && defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include <chrono>
+#include <cstdio>
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
 #include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
 #include "kernels/common/MoEIntermediateShardRowExecution.h"
@@ -309,6 +311,276 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
                 }
                 if (HasFatalFailure() || HasNonfatalFailure()) return;
             }
+        }
+    }
+}
+
+/**
+ * @test The dataflow for several rows against the one-row dataflow: every row must repeat each word that its own one-row launch writes.
+ *
+ * Dense random operands as above, on one card with complete streams. Rows differ in their streams, attention outputs, stream coefficients and
+ * input tokens, so they choose different experts. The row counts cover one row, a partial set of stream blocks and the widest forward.
+ * The test ends with the mean time of a launch per row count. That number is a diagnostic of this build, not a Release timing.
+ */
+TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    using G = SharedFP8Geometry;
+    using Post = backend::PackedDecodePostAttentionProgram;
+    using Rows = backend::PackedDecodePostAttentionRowsProgram;
+    using Floating = backend::FloatingDecodeProjection;
+    using Desc = llaminar2::DeviceNativeQuantisedMatrixDesc;
+    using Runtime = llaminar2::DeviceMoELayerRuntime;
+    using Bank = decode_flow::PostAttentionBank;
+    constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 8;
+    constexpr unsigned most = decode_flow::PostAttentionRowsSchedule::kMaxRows;
+    constexpr float limit = 10.f, poison = -1799.125f;
+    constexpr std::uint64_t generation = 112;
+    constexpr RowExtent extent{1, nullptr};
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires the Hopper split post";
+    if (!decode_flow::PostAttentionRowsSchedule::admits(decode_flow::kResidents * unsigned(hardware.multiProcessorCount), most))
+        GTEST_SKIP() << "The dataflow needs more SMs than this device has";
+    llaminar2::initializeCUDAHardwareMetadata();
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+
+    std::mt19937 random(9101);
+    constexpr auto paired = G::pairedGateUpPlane(), downPlane = G::weightPlane(width, f);
+    DeviceBuffer<unsigned char> packed(G::packedTripletBytes());
+    {
+        std::vector<unsigned char> plane(packed.count);
+        for (auto &code : plane)
+        {
+            code = static_cast<unsigned char>(random());
+            if ((code & 127u) == 127u) --code;
+        }
+        const auto factors = [&](std::size_t at, std::size_t count) {
+            for (std::size_t i = 0; i < count; ++i) plane[at + i] = static_cast<unsigned char>(114u + random() % 4u);
+        };
+        factors(paired.codes, paired.scales);
+        factors(paired.bytes() + downPlane.codes, downPlane.scales);
+        upload(packed, plane);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    const auto owner = std::make_shared<SharedFP8PreparedOwner>(
+        SharedFP8PreparedOwner{SharedFP8PreparedPlanes::fromTriplet(std::span<unsigned char>{packed.data, packed.count}), {}});
+    constexpr std::size_t payloadBytes = std::size_t(width) * f / 2u, exponentBytes = std::size_t(width) * f / 32u;
+    DeviceBuffer<std::uint8_t> payload(payloadBytes * 3u * matrices), exponents(exponentBytes * 3u * matrices);
+    {
+        std::vector<std::uint8_t> nibbles(payload.count), scales(exponents.count);
+        for (auto &v : nibbles) v = static_cast<std::uint8_t>(random());
+        for (auto &v : scales) v = static_cast<std::uint8_t>(119u + random() % 4u);
+        upload(payload, nibbles);
+        upload(exponents, scales);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    const auto matrix = [&](int expert, int role) {
+        const std::size_t at = 3u * unsigned(expert % matrices) + unsigned(role);
+        Desc d{};
+        d.payload = payload.data + at * payloadBytes;
+        d.scales = exponents.data + at * exponentBytes;
+        d.n = role == 2 ? width : f;
+        d.k = role == 2 ? f : width;
+        d.blocks_per_row = static_cast<std::uint32_t>(d.k) / 32u;
+        d.codebook_id = llaminar2::kNativeQuantisedMXFP4Codebook;
+        d.allocation_payload_bytes_per_block = 16;
+        return d;
+    };
+
+    // Operands and results of all rows, row after row. The weights exist once.
+    DeviceBuffer<float> trunk(most * hc * width), residual(most * hc * width), wo(most * width), post(most * hc), comb(most * hc * hc), mixer(mix * hc * width),
+        mixes(most * mix), mixScale(3), base(mix), gain(width), normalized(most * width), ffnPost(most * hc), ffnComb(most * hc * hc), gateScratch(most * f),
+        upScratch(most * f), shared(most * width), routed(most * width), combined(most * width), hiddenScales(most * width / 32), bias(experts),
+        logits(most * experts), ids(most * topK), weights(most * topK), scales(most * topK * f / 32);
+    DeviceBuffer<std::int8_t> hiddenCodes(most * width), codes(most * topK * f);
+    DeviceBuffer<std::uint16_t> router(experts * width);
+    DeviceBuffer<int> owners(topK), visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
+    DeviceBuffer<Runtime> runtime(1);
+    DeviceBuffer<std::uint8_t> single(sizeof(Bank)), banks(most * sizeof(Bank));
+    DeviceBuffer<std::uint8_t> table(Rows::tableBytes(most));
+    upload(mixer, randomVector(mixer.count, 9103, 0.01f));
+    upload(mixScale, std::vector<float>{0.7f, 1.3f, 0.9f});
+    upload(base, randomVector(mix, 9104, 0.5f));
+    upload(gain, randomVector(width, 9105, 1.f));
+    {
+        const auto rows = randomVector(router.count, 9107, 0.02f);
+        std::vector<std::uint16_t> gate(rows.size());
+        std::transform(rows.begin(), rows.end(), gate.begin(), [](float v) { return qat::encodeBF16(v); });
+        upload(router, gate);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    std::vector<Runtime> initial(1);
+    auto &r = initial.front();
+    r.active_epoch = r.banks[0].epoch = 1;
+    r.expert_count = r.banks[0].expert_count = experts;
+    r.top_k = r.prefill_route_capacity = topK;
+    r.route_participant_ids = owners.data;
+    for (int i = 0; i < experts; ++i)
+    {
+        r.banks[0].local_compute_mask[i] = r.banks[0].resident_participant_mask[i] = 1;
+        r.banks[0].experts[i] = {.gate = matrix(i, 0), .up = matrix(i, 1), .down = matrix(i, 2), .logical_expert_id = i, .owner_participant = 0, .local_slot = i};
+    }
+    r.banks[1] = r.banks[0];
+    for (int i = 0; i < experts; ++i)
+    {
+        auto &moved = r.banks[1].experts[i];
+        moved.gate = matrix(i + 3, 0);
+        moved.up = matrix(i + 3, 1);
+        moved.down = matrix(i + 3, 2);
+    }
+    constexpr int vocabulary = 97;
+    DeviceBuffer<std::int32_t> hashes(vocabulary * topK), token(most);
+    {
+        std::vector<std::int32_t> names(hashes.count);
+        for (int t = 0; t < vocabulary; ++t)
+            for (int k = 0; k < topK; ++k) names[t * topK + k] = (t * 29 + k * 43) % experts;
+        upload(hashes, names);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    const auto activation = llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(limit);
+    const auto part = []<class T>(DeviceBuffer<T> &b, unsigned row, std::size_t count) { return std::span<T>{b.data + row * count, count}; };
+
+    for (const bool hashed : {false, true})
+    {
+        SCOPED_TRACE(hashed);
+        const auto bind = [&](unsigned row, Bank *bank) {
+            const HCWriteArgs attention{extent, hc, width, wo.data + row * width, post.data + row * hc, comb.data + row * hc * hc,
+                residual.data + row * hc * width, trunk.data + row * hc * width};
+            const HCReadArgs read{.extent = extent, .hc = hc, .hidden = width, .trunk = trunk.data + row * hc * width, .mixes = mixes.data + row * mix,
+                .scale = mixScale.data, .base = base.data, .gain = gain.data, .output = normalized.data + row * width, .post = ffnPost.data + row * hc,
+                .comb = ffnComb.data + row * hc * hc};
+            const backend::FloatingDecodeSharedExpertBinding spec{{nullptr, f, width}, {nullptr, f, width}, {nullptr, width, f},
+                llaminar2::DeviceMoEWeightFormat::BF16, activation, part(gateScratch, row, f), part(upScratch, row, f), part(shared, row, width), owner};
+            const HCWriteArgs terminal{extent, hc, width, combined.data + row * width, ffnPost.data + row * hc, ffnComb.data + row * hc * hc,
+                trunk.data + row * hc * width, trunk.data + row * hc * width};
+            return backend::PackedDecodePostAttentionBinding{
+                .attention = backend::ReducedAttentionHCBinding{attention, {}, {}},
+                .ffnMix = {Floating{Floating::Encoding::FP32, mixer.data, mix, hc * width}, mixes.data + row * mix, mix},
+                .ffnRead = read,
+                .router = {.gate = std::span<std::uint16_t>{router.data, router.count}, .experts = experts, .topK = topK, .selectionBias = bias.data,
+                    .hashTable = hashed ? hashes.data : nullptr, .tokenIDs = hashed ? token.data + row : nullptr, .hashVocabulary = hashed ? vocabulary : 0,
+                    .routeScale = 1.125f, .logits = part(logits, row, experts), .ids = part(ids, row, topK), .weights = part(weights, row, topK)},
+                .runtime = runtime.data,
+                .localOwnership = llaminar2::RoutedExpertRowExecutionPolicy::FullyReplicatedLocal,
+                .demand = backend::DecodeDemandPublication::None,
+                .hiddenCodes = part(hiddenCodes, row, width), .hiddenScales = part(hiddenScales, row, width / 32),
+                .routedScratch = backend::PackedDecodeExpertWorkspace{part(codes, row, topK * f), part(scales, row, topK * f / 32), f, activation},
+                .shared = spec, .routed = part(routed, row, width), .combined = part(combined, row, width), .terminal = terminal,
+                .boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::CompleteReplica},
+                .visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1},
+                .flow = bank};
+        };
+        std::vector<Post> oneRow;
+        for (unsigned row = 0; row < most; ++row) oneRow.push_back(Post::prepare(device, bind(row, reinterpret_cast<Bank *>(single.data)), generation));
+        upload(single, std::vector<std::uint8_t>(single.count, 0u));
+        for (const unsigned count : {1u, 2u, 5u, most})
+        {
+            SCOPED_TRACE(count);
+            std::vector<backend::PackedDecodePostAttentionBinding> bindings;
+            for (unsigned row = 0; row < count; ++row) bindings.push_back(bind(row, reinterpret_cast<Bank *>(banks.data) + row));
+            upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto program = Rows::prepare(device, bindings, std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count}, stream_, generation);
+            ASSERT_EQ(program.rows(), count);
+            llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
+            ASSERT_TRUE(grouped.beginCapture());
+            program.record(stream_, generation);
+            ASSERT_TRUE(grouped.endCapture());
+            ASSERT_EQ(grouped.computeNodeCount(), 1u);
+            ASSERT_TRUE(grouped.instantiate());
+            for (unsigned launch = 0; launch < 3u; ++launch)
+            {
+                SCOPED_TRACE(launch);
+                r.active_bank = launch & 1u;
+                r.banks[r.active_bank].epoch = ++r.active_epoch;
+                upload(residual, randomVector(residual.count, 9200 + 16 * launch + count, 0.7f));
+                upload(wo, randomVector(wo.count, 9300 + 16 * launch + count, 0.4f));
+                upload(bias, randomVector(experts, 9400 + launch, 0.5f));
+                {
+                    auto positive = randomVector(post.count + comb.count, 9500 + 16 * launch + count, 0.2f);
+                    for (auto &v : positive) v = std::fabs(v) + 0.05f;
+                    upload(post, std::vector<float>(positive.begin(), positive.begin() + post.count));
+                    upload(comb, std::vector<float>(positive.begin() + post.count, positive.end()));
+                    std::vector<std::int32_t> tokens(most);
+                    for (unsigned row = 0; row < most; ++row) tokens[row] = std::int32_t((launch * 31u + row * 17u) % vocabulary);
+                    upload(token, tokens);
+                }
+                std::vector<std::pair<const char *, std::vector<std::uint8_t>>> expected;
+                for (const bool together : {false, true})
+                {
+                    upload(runtime, initial);
+                    upload(owners, std::vector<int>(topK, -919));
+                    for (auto *b : {&trunk, &mixes, &normalized, &ffnPost, &ffnComb, &gateScratch, &upScratch, &shared, &routed, &combined, &scales, &hiddenScales,
+                                    &logits, &ids, &weights})
+                        upload(*b, std::vector<float>(b->count, poison));
+                    for (auto *b : {&codes, &hiddenCodes}) upload(*b, std::vector<std::int8_t>(b->count, -128));
+                    seedDecodePost(visits);
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    if (together) ASSERT_TRUE(grouped.launch());
+                    else
+                        for (unsigned row = 0; row < count; ++row)
+                        {
+                            llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+                            ASSERT_TRUE(graph.beginCapture());
+                            oneRow[row].record(stream_, generation);
+                            ASSERT_TRUE(graph.endCapture());
+                            ASSERT_TRUE(graph.instantiate());
+                            ASSERT_TRUE(graph.launch());
+                            CUDA_OK(cudaStreamSynchronize(stream_));
+                        }
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    std::vector<std::pair<const char *, std::vector<std::uint8_t>>> words;
+                    const auto keep = [&](const char *role, const auto &buffer, std::size_t perRow) {
+                        const auto values = download(buffer);
+                        const auto *const bytes = reinterpret_cast<const std::uint8_t *>(values.data());
+                        words.emplace_back(role, std::vector<std::uint8_t>(bytes, bytes + count * perRow * sizeof(values.front())));
+                    };
+                    keep("streams", trunk, hc * width);
+                    keep("mixer results", mixes, mix);
+                    keep("normalized row", normalized, width);
+                    keep("stream weights", ffnPost, hc);
+                    keep("stream combination", ffnComb, hc * hc);
+                    keep("hidden codes", hiddenCodes, width);
+                    keep("hidden scales", hiddenScales, width / 32);
+                    keep("router logits", logits, experts);
+                    keep("expert ids", ids, topK);
+                    keep("expert weights", weights, topK);
+                    keep("shared gate", gateScratch, f);
+                    keep("shared up", upScratch, f);
+                    keep("shared output", shared, width);
+                    keep("activations of the experts", codes, topK * f);
+                    keep("factors of the experts", scales, topK * f / 32);
+                    keep("routed output", routed, width);
+                    keep("combined output", combined, width);
+                    if (!together)
+                    {
+                        expected = std::move(words);
+                        const auto row = download(combined);
+                        ASSERT_TRUE(std::all_of(row.begin(), row.begin() + count * width, [](float v) { return std::isfinite(v) && v != poison; }));
+                        if (count > 1u) ASSERT_NE(std::memcmp(row.data(), row.data() + width, width * sizeof(float)), 0) << "the rows must differ";
+                        continue;
+                    }
+                    ASSERT_EQ(words.size(), expected.size());
+                    for (std::size_t i = 0; i < words.size(); ++i)
+                    {
+                        ASSERT_EQ(words[i].second.size(), expected[i].second.size());
+                        const auto [x, y] = std::mismatch(words[i].second.begin(), words[i].second.end(), expected[i].second.begin());
+                        EXPECT_TRUE(x == words[i].second.end()) << words[i].first << " differs first in byte " << (x - words[i].second.begin());
+                    }
+                    if (HasFatalFailure() || HasNonfatalFailure()) return;
+                }
+            }
+            // Mean time of a launch with the operands of the last replay. Every launch repeats the same work.
+            constexpr unsigned repeats = 200;
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto begin = std::chrono::steady_clock::now();
+            for (unsigned i = 0; i < repeats; ++i) ASSERT_TRUE(grouped.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const double micro = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats;
+            std::printf("POST_ROWS_FLOW rows=%u hashed=%d mean_us_per_launch=%.1f\n", count, int(hashed), micro);
         }
     }
 }

@@ -18,5 +18,6 @@
 #include "CUDADeepSeekV4DraftPostAttention.inc"
 #include "CUDADeepSeekV4PrefillGridControl.inc"
 #include "CUDADeepSeekV4PackedDecodePostAttention.inc"
+#include "CUDADeepSeekV4PostAttentionRows.inc"
 #include "CUDADeepSeekV4DSparkCommittedSuffix.inc"
 #include "CUDADeepSeekV4NextNContext.inc"

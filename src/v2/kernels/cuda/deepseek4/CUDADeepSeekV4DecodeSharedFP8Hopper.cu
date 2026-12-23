@@ -14,3 +14,4 @@ void require(bool condition, const char *message);
 #include "CUDADeepSeekV4DecodeOutput.inc"
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
 #include "CUDADeepSeekV4PackedDecodePostAttention.inc"
+#include "CUDADeepSeekV4PostAttentionRows.inc"
