@@ -2016,7 +2016,7 @@ namespace llaminar2::cpu::native_quantised
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const __m512i ub1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
                         const __m512i ub2 = _mm512_set1_epi32(static_cast<int32_t>(a2.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
@@ -2090,7 +2090,7 @@ namespace llaminar2::cpu::native_quantised
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const __m512i ub1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const __m512 s0 = loadScales512(packed, sc_ptr + 0);
@@ -2140,7 +2140,7 @@ namespace llaminar2::cpu::native_quantised
                             i03 = _mm512_dpbusd_epi32(i03, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a0_bc);
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), loadScales512(packed, sc_ptr + 0), d0, Policy);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), loadScales512(packed, sc_ptr + 16), d0, Policy);
@@ -2220,7 +2220,7 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
-                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride) + zbase * 16;
                     const __m512 sc0 = loadScales512(packed, sc_ptr);
                     const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
@@ -2363,7 +2363,7 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
-                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride) + zbase * 16;
                     const __m512 sc0 = loadScales512(packed, sc_ptr);
                     const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);

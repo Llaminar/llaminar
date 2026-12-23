@@ -305,7 +305,7 @@ namespace
                 const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                 const __m512i ub1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
                 const __m512i ub2 = _mm512_set1_epi32(static_cast<int32_t>(a2.sum_qs) * 128);
-                const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                 const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                 const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
@@ -434,7 +434,7 @@ namespace
                         iacc = _mm512_dpbusd_epi32(iacc, b, a_bc);
                     }
                     const __m512i ub = _mm512_set1_epi32(static_cast<int32_t>(a.sum_qs) * 128);
-                    const __m512 sc = loadScales512(packed, packed.chunkScales(chunk, kb) + z_col_off);
+                    const __m512 sc = loadScales512(packed, packed.admittedChunkScales(chunk, kb) + z_col_off);
                     const float d = nativeQuantisedFP16ScaleToFP32(a.d);
                     fp = accumulateSingleScaleBlockAVX512(fp, _mm512_sub_epi32(iacc, ub), sc, d, Policy);
                 }
@@ -629,7 +629,7 @@ namespace
                     const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
-                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride) + zbase * 16;
                     const __m512 sc0 = loadScales512(packed, sc_ptr);
                     const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
@@ -1174,11 +1174,12 @@ namespace
                                 packed, in, out, chunk, 0, k_blocks, m.lut512, false, k_tiles, bpt);
                     }
                 };
-                // Single-pass 4z (4-row / 3-row / 2-row) AVX-512 tiles stream each 64-col
+                // Single-pass 4z (4-row / 3-row / 2-row / 1-row) AVX-512 tiles stream each 64-col
                 // Q4_K / IQ4_XS chunk linearly once per K partition with zero ZMM spills.
                 runNibbleWide.template operator()<4>();
                 runNibbleWide.template operator()<3>();
                 runNibbleWide.template operator()<2>();
+                runNibbleWide.template operator()<1>();
                 if (row_offset == strip_rows)
                 {
                     (void)bounded;
@@ -1924,6 +1925,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         const bool fuse_local_swiglu_in_phase2 =
             (route_rows <= 10 && num_experts <= 10 && max_expert_rows <= 4 && activation_blocks_per_row <= 64);
 
+        // Sort experts descending by (rows * prepared_bytes) so heavy multi-row / Q8_0
+        // shared experts are spread evenly across all workers via `schedule(static, 1)`
+        // instead of stranding one thread with an entire 6-row Q8_0 shared expert!
+        std::array<int, 64> expert_order{};
+        for (size_t e = 0; e < num_experts; ++e)
+            expert_order[e] = static_cast<int>(e);
+        if (!fuse_local_swiglu_in_phase2 && num_experts > 1)
+        {
+            std::stable_sort(expert_order.begin(), expert_order.begin() + static_cast<std::ptrdiff_t>(num_experts),
+                [&](int a, int b) {
+                    const uint64_t wa = static_cast<uint64_t>(down_desc_ptr[a].rows) *
+                        static_cast<uint64_t>(down_info_ptr[a].packed ? down_info_ptr[a].packed->preparedBytes() : 1u);
+                    const uint64_t wb = static_cast<uint64_t>(down_desc_ptr[b].rows) *
+                        static_cast<uint64_t>(down_info_ptr[b].packed ? down_info_ptr[b].packed->preparedBytes() : 1u);
+                    return wa > wb;
+                });
+        }
+        const int *const expert_order_ptr = expert_order.data();
+
         auto run_decode_balanced = [=]()
         {
             // Phase 1a: Independent Gate & Up GEMVs across all workers (16-col ZMM sub-chunks when
@@ -1938,7 +1958,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     const size_t base_t = t >> 2u;
                     const bool is_up = (base_t & 1u) != 0u;
                     const size_t ec = base_t >> 1u;
-                    const int e = static_cast<int>(ec / static_cast<size_t>(gate_n_chunks));
+                    const int e = expert_order_ptr[ec / static_cast<size_t>(gate_n_chunks)];
                     const int chunk = static_cast<int>(ec % static_cast<size_t>(gate_n_chunks));
                     const int col_offset = chunk * kChunkCols + z_sub * 16;
                     if (col_offset >= intermediate)
@@ -1969,12 +1989,10 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             else
 #endif
             {
-#pragma omp for schedule(static)
-            for (size_t t = 0; t < n_gu_tasks; ++t)
-            {
+            auto run_gu_task = [&](size_t t) noexcept {
                 const bool is_up = (t & 1u) != 0u;
                 const size_t ec = t >> 1u;
-                const int e = static_cast<int>(ec / static_cast<size_t>(gate_n_chunks));
+                const int e = expert_order_ptr[ec / static_cast<size_t>(gate_n_chunks)];
                 const int chunk = static_cast<int>(ec % static_cast<size_t>(gate_n_chunks));
                 const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
                 const int base_route = expert_begins_ptr[static_cast<size_t>(e)];
@@ -1998,6 +2016,18 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         tmp_buf[r],
                         static_cast<size_t>(cols) * sizeof(float));
                 }
+            };
+            if (!fuse_local_swiglu_in_phase2)
+            {
+#pragma omp for schedule(static, 1)
+                for (size_t t = 0; t < n_gu_tasks; ++t)
+                    run_gu_task(t);
+            }
+            else
+            {
+#pragma omp for schedule(static)
+                for (size_t t = 0; t < n_gu_tasks; ++t)
+                    run_gu_task(t);
             }
             }
             // Implicit barrier publishes all Gate/Up scratch chunks.
@@ -2113,10 +2143,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             else
 #endif
             {
-#pragma omp for schedule(static) nowait
-            for (size_t t = 0; t < n_down_tasks; ++t)
-            {
-                const int e = static_cast<int>(t / static_cast<size_t>(down_n_chunks));
+            auto run_down_task = [&](size_t t) noexcept {
+                const int e = expert_order_ptr[t / static_cast<size_t>(down_n_chunks)];
                 const int chunk = static_cast<int>(t % static_cast<size_t>(down_n_chunks));
                 const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
                 const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
@@ -2141,6 +2169,18 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                  col_offset;
                     std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
                 }
+            };
+            if (!fuse_local_swiglu_in_phase2)
+            {
+#pragma omp for schedule(static, 1) nowait
+                for (size_t t = 0; t < n_down_tasks; ++t)
+                    run_down_task(t);
+            }
+            else
+            {
+#pragma omp for schedule(static) nowait
+                for (size_t t = 0; t < n_down_tasks; ++t)
+                    run_down_task(t);
             }
             }
         };
@@ -2434,7 +2474,7 @@ bool CPUNativeQuantisedGemmKernel::prepare_moe_grouped_verifier_plan(
     const int down_n_chunks = (hidden_width + kChunkCols - 1) / kChunkCols;
     const size_t fused_p1_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
     const bool use_fused_phase1 =
-        (fused_p1_tasks >= static_cast<size_t>(eff_workers * 2)) ||
+        (fused_p1_tasks >= static_cast<size_t>(eff_workers * 4)) ||
         (scratch.gate_scratch.size() < static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate)) ||
         (scratch.up_scratch.size() < static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate));
 
@@ -2486,11 +2526,41 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
     const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
     const int *const row_idx_ptr = router_row_indices.data();
 
+    // Stage compact unique router Q8 activations into thread-private stack L1d in staggered
+    // order (up to M=8 at K=2048 -> 512 blocks = 18.4 KiB) to prevent 28-core L3 HitM snoop
+    // stalls immediately after quantization.
+    alignas(64) Q8_1Block local_router_q8[512];
+    const Q8_1Block *router_q8_ptr = unique_router_q8;
+    int max_unique_row = -1;
+    for (int idx : router_row_indices)
+        if (idx > max_unique_row)
+            max_unique_row = idx;
+    const int total_router_blocks =
+        (max_unique_row >= 0 && router_q8_blocks_per_row > 0)
+            ? (max_unique_row + 1) * router_q8_blocks_per_row
+            : 0;
+    if (total_router_blocks > 0 && total_router_blocks <= 512)
+    {
+        const int tid = omp_get_thread_num();
+        const int nt = std::max(1, omp_get_num_threads());
+        const int start = (tid * total_router_blocks) / nt;
+        const int tail = total_router_blocks - start;
+        if (tail > 0)
+            std::memcpy(local_router_q8 + start, unique_router_q8 + start,
+                        static_cast<size_t>(tail) * sizeof(Q8_1Block));
+        if (start > 0)
+            std::memcpy(local_router_q8, unique_router_q8,
+                        static_cast<size_t>(start) * sizeof(Q8_1Block));
+        router_q8_ptr = local_router_q8;
+    }
+
     if (scratch.prepared_use_fused_phase1)
     {
         // Phase 1: Fused Gate + Up -> SwiGLU -> Q8_1 directly in L1d (1 barrier total!).
+        // Zero-atomic cyclic static(1) across LPT-sorted experts distributes heavy sr=3/2/1
+        // experts evenly across all workers without shared-counter lock contention.
         const size_t n_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(static, 1)
         for (size_t t = 0; t < n_tasks; ++t)
         {
             const int ord_e = static_cast<int>(t / static_cast<size_t>(gate_n_chunks));
@@ -2500,7 +2570,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
             const int base_route = expert_begins_ptr[e];
             const int sr = down_desc_ptr[e].rows;
             const auto purpose = down_desc_ptr[e].purpose;
-            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : unique_router_q8;
+            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : router_q8_ptr;
             const auto e_swiglu_pol = expert_swiglu_pol_ptr[e];
 
             const Q8_1Block *in_rows[kStripMaxRows];
@@ -2535,7 +2605,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
         const size_t n_gu_tasks = 2u * num_experts * static_cast<size_t>(gate_n_chunks);
         const size_t n_swiglu_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
 
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(static, 1)
         for (size_t t = 0; t < n_gu_tasks; ++t)
         {
             const bool is_up = (t & 1u) != 0u;
@@ -2546,7 +2616,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
             const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
             const int base_route = expert_begins_ptr[e];
             const int sr = down_desc_ptr[e].rows;
-            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : unique_router_q8;
+            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : router_q8_ptr;
             const Q8_1Block *in_rows[kStripMaxRows];
             for (int r = 0; r < sr; ++r)
             {
@@ -2594,17 +2664,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
     // Implicit barrier above publishes activation_q8 across all workers.
 
     // Phase 2: Weight-stationary Down directly into caller's destination route bank.
-    // Keep chunk_group=2 at M=2..4 (total chunks < 32*workers) so heavy multi-row experts
-    // (e.g. fused shared expert) never cause late-tail straggler stalls across 28 cores.
+    // Cyclic static(1) across LPT-sorted experts distributes every multi-row expert's
+    // chunks evenly across workers with zero atomic queue contention.
     const size_t total_down_chunks = num_experts * static_cast<size_t>(down_n_chunks);
     const int chunk_group = (total_down_chunks >= static_cast<size_t>(scratch.prepared_workers * 32))
-                                ? 4
-                                : ((total_down_chunks >= static_cast<size_t>(scratch.prepared_workers * 8))
-                                       ? 2
-                                       : 1);
+                                ? 2
+                                : 1;
     const int groups_per_expert = (down_n_chunks + chunk_group - 1) / chunk_group;
     const size_t n_down_tasks = num_experts * static_cast<size_t>(groups_per_expert);
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(static, 1)
     for (size_t t = 0; t < n_down_tasks; ++t)
     {
         const int ord_e = static_cast<int>(t / static_cast<size_t>(groups_per_expert));

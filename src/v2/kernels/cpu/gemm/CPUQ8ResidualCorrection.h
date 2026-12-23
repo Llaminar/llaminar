@@ -204,27 +204,29 @@ __attribute__((noinline))
 #endif
 inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeights&packed,
  float*output,int live,std::span<const Q8_1Block>primary,std::span<const Q8_1Block>residual,CPUQ8ResidualISA avx512,
- int reserve_last_worker = 0, bool no_barrier = false) {
+ int reserve_last_worker = 0, bool no_barrier = false, bool already_private = false) {
  const int n=packed.N,bpr=packed.blocks_per_row;
  const std::int64_t tiles=(static_cast<std::int64_t>(live)+1)/2,chunks=(static_cast<std::int64_t>(n)+63)/64;
- // For single-row M=1 projections (e.g. HC up with bpr=10 = 360B/bank), copy
- // the freshly published Q8 banks once into thread-private stack storage in
- // staggered order so all workers read from private L1d instead of contending
- // on writer-private Modified cache lines across the non-inclusive L3 mesh.
- constexpr int kMaxLocalBlocks = 64;
- alignas(64) Q8_1Block local_primary[kMaxLocalBlocks];
- alignas(64) Q8_1Block local_residual[kMaxLocalBlocks];
+ // Stage freshly published Q8 banks (<= 256 blocks = 9.2 KiB/bank, covering M=1..4
+ // gdn_qkv and M=1..16 hc_up) into compact thread-private stack storage in staggered order so
+ // primary and residual sit back-to-back in L1d (4.6 KiB contiguous for M=1).
+ constexpr int kMaxLocalBlocks = 256;
+ alignas(64) Q8_1Block local_storage[2 * kMaxLocalBlocks];
  const Q8_1Block *primary_base = primary.data();
  const Q8_1Block *residual_base = residual.data();
  const int team_nt = std::max(1, omp_get_num_threads());
  const int tid_self = omp_get_thread_num();
  const bool use_reserved = (live == 1 && reserve_last_worker > 0 && team_nt > 1);
  const int eff_nt = use_reserved ? (team_nt - 1) : team_nt;
- if (live == 1 && bpr > 0 && bpr <= kMaxLocalBlocks && team_nt > 1 && (!use_reserved || tid_self < eff_nt)) {
-  const int start = (tid_self * bpr) / eff_nt;
-  for (int step = 0; step < bpr; ++step) {
+ const int total_act_blks = live * bpr;
+ if (!already_private && live >= 1 && total_act_blks > 0 && total_act_blks <= kMaxLocalBlocks &&
+     team_nt > 1 && (!use_reserved || tid_self < eff_nt)) {
+  Q8_1Block *local_primary = local_storage;
+  Q8_1Block *local_residual = local_storage + total_act_blks;
+  const int start = (tid_self * total_act_blks) / eff_nt;
+  for (int step = 0; step < total_act_blks; ++step) {
    int idx = start + step;
-   if (idx >= bpr) idx -= bpr;
+   if (idx >= total_act_blks) idx -= total_act_blks;
    local_primary[idx] = primary_base[idx];
    local_residual[idx] = residual_base[idx];
   }
@@ -354,11 +356,16 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
   {
    const int chunk = static_cast<int>(task / 4);
    const int z = static_cast<int>(task % 4);
-   for (int r = 0; r < live; ++r)
+   float *d0 = output + chunk * 64;
+   gemm_4row_q8_subchunk_avx512<true>(
+       packed, primary_base + 0 * bpr, residual_base + 0 * bpr,
+       primary_base + 1 * bpr, residual_base + 1 * bpr,
+       d0, nullptr, d0 + n, nullptr, chunk, z, 0, bpr, false);
+   if (live == 3)
    {
     gemm_2row_q8_subchunk_avx512<true>(
-        packed, primary_base + r * bpr, residual_base + r * bpr,
-        output + static_cast<std::int64_t>(r) * n + chunk * 64, nullptr,
+        packed, primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0 + static_cast<std::int64_t>(2) * n, nullptr,
         chunk, z, 0, bpr, false);
    }
   }
@@ -509,20 +516,22 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
   return b * branch_chunks + chunk_offset + c;
  };
 
- constexpr int kMaxLocalBlocks = 64;
- alignas(64) Q8_1Block local_primary[kMaxLocalBlocks];
- alignas(64) Q8_1Block local_residual[kMaxLocalBlocks];
+ constexpr int kMaxLocalBlocks = 256;
+ alignas(64) Q8_1Block local_storage[2 * kMaxLocalBlocks];
  const Q8_1Block *primary_base = primary.data();
  const Q8_1Block *residual_base = residual.data();
  const int team_nt = std::max(1, omp_get_num_threads());
  const int tid_self = omp_get_thread_num();
- if (!already_private && live == 1 && bpr > 0 && bpr <= kMaxLocalBlocks && team_nt > 1)
+ const int total_act_blks = live * bpr;
+ if (!already_private && live >= 1 && total_act_blks > 0 && total_act_blks <= kMaxLocalBlocks && team_nt > 1)
  {
-  const int start = (tid_self * bpr) / team_nt;
-  for (int step = 0; step < bpr; ++step)
+  Q8_1Block *local_primary = local_storage;
+  Q8_1Block *local_residual = local_storage + total_act_blks;
+  const int start = (tid_self * total_act_blks) / team_nt;
+  for (int step = 0; step < total_act_blks; ++step)
   {
    int idx = start + step;
-   if (idx >= bpr) idx -= bpr;
+   if (idx >= total_act_blks) idx -= total_act_blks;
    local_primary[idx] = primary_base[idx];
    local_residual[idx] = residual_base[idx];
   }
@@ -633,11 +642,16 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
   {
    const int chunk = mapChunk(task / 4);
    const int z = static_cast<int>(task % 4);
-   for (int r = 0; r < live; ++r)
+   float *d0 = output + chunk * 64;
+   gemm_4row_q8_subchunk_avx512<true>(
+       packed, primary_base + 0 * bpr, residual_base + 0 * bpr,
+       primary_base + 1 * bpr, residual_base + 1 * bpr,
+       d0, nullptr, d0 + n, nullptr, chunk, z, 0, bpr, false);
+   if (live == 3)
    {
     gemm_2row_q8_subchunk_avx512<true>(
-        packed, primary_base + r * bpr, residual_base + r * bpr,
-        output + static_cast<std::int64_t>(r) * n + chunk * 64, nullptr,
+        packed, primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0 + static_cast<std::int64_t>(2) * n, nullptr,
         chunk, z, 0, bpr, false);
    }
   }

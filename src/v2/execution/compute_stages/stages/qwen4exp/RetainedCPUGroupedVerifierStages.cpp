@@ -435,9 +435,28 @@ namespace
         const int workers = std::max(1, omp_get_num_threads());
         const auto &cache = CPUExecutionGeometry::local().cache;
         const int bpr = descs[0].packed->blocks_per_row;
+        constexpr int kMaxPrivateVerifierBlocks = 256;
+        alignas(64) Q8_1Block local_q8[kMaxPrivateVerifierBlocks];
         const Q8_1Block *row_ptrs[kMaxVerifierRows];
-        for (int r = 0; r < live_rows; ++r)
-            row_ptrs[r] = q8_rows + static_cast<size_t>(r) * static_cast<size_t>(bpr);
+        const int total_act_blks = live_rows * bpr;
+        if (workers > 1 && total_act_blks > 0 && total_act_blks <= kMaxPrivateVerifierBlocks)
+        {
+            const int tid = omp_get_thread_num();
+            const int start = (tid * total_act_blks) / workers;
+            for (int step = 0; step < total_act_blks; ++step)
+            {
+                int idx = start + step;
+                if (idx >= total_act_blks) idx -= total_act_blks;
+                local_q8[idx] = q8_rows[idx];
+            }
+            for (int r = 0; r < live_rows; ++r)
+                row_ptrs[r] = local_q8 + static_cast<size_t>(r) * static_cast<size_t>(bpr);
+        }
+        else
+        {
+            for (int r = 0; r < live_rows; ++r)
+                row_ptrs[r] = q8_rows + static_cast<size_t>(r) * static_cast<size_t>(bpr);
+        }
 
         std::array<int, 8> chunk_ends{};
         std::array<int, 8> k_tiles{};
@@ -465,11 +484,11 @@ namespace
         }
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        // For M=2..6 symmetric Q8_0 projections whose 64-col chunk count leaves a worker
+        // For M=2..4 symmetric Q8_0 projections whose 64-col chunk count leaves a worker
         // wave tail (e.g. ssm_out 32 chunks, wo 32 chunks, Z 32 chunks on 28 cores -> 2 full
         // waves!), run floor(total_chunks/workers) aligned 64-col chunks linearly and split
-        // ONLY the trailing (total_chunks % workers) chunks into 16-col 1-ZMM subchunks.
-        bool all_q8_subchunkable = (isa >= ISALevel::AVX512 && workers > 1 && live_rows <= 6 &&
+        // ONLY the trailing (total_chunks % workers) chunks into paired 2-row 16-col subchunks.
+        bool all_q8_subchunkable = (isa >= ISALevel::AVX512 && workers > 1 && live_rows <= 4 &&
                                     total_chunks > 0 && total_chunks < 4 * workers &&
                                     (total_chunks % workers) != 0);
         for (int p = 0; p < num_descs && all_q8_subchunkable; ++p)
@@ -522,7 +541,42 @@ namespace
                 const int kt_count = k_tiles[static_cast<size_t>(p)];
                 const int bpt_p = bpts[static_cast<size_t>(p)];
                 const bool gpu_ord = d.packed->numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert;
-                for (int r = 0; r < live_rows; ++r)
+                int r = 0;
+                for (; r + 1 < live_rows; r += 2)
+                {
+                    float *dst0_chunk = d.output + static_cast<size_t>(r) * static_cast<size_t>(d.n) + local_chunk * 64;
+                    float *dst1_chunk = d.output + static_cast<size_t>(r + 1) * static_cast<size_t>(d.n) + local_chunk * 64;
+                    if (kt_count <= 1)
+                    {
+                        cpu::native_quantised::gemm_2row_q8_subchunk_avx512<false>(
+                            *d.packed, row_ptrs[r], row_ptrs[r + 1], dst0_chunk, dst1_chunk,
+                            local_chunk, z, 0, bpr, false);
+                    }
+                    else
+                    {
+                        alignas(64) float tmp0[64], tmp1[64];
+                        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+                        for (int kt = 0; kt < kt_count; ++kt)
+                        {
+                            const int kb0 = kt * bpt_p;
+                            const int kb1 = std::min(kb0 + bpt_p, bpr);
+                            cpu::native_quantised::gemm_2row_q8_subchunk_avx512<false>(
+                                *d.packed, row_ptrs[r], row_ptrs[r + 1], tmp0, tmp1,
+                                local_chunk, z, kb0, kb1, false);
+                            const __m512 v0 = _mm512_load_ps(tmp0 + z * 16);
+                            const __m512 v1 = _mm512_load_ps(tmp1 + z * 16);
+                            acc0 = (kt == 0) ? v0
+                                             : (gpu_ord ? cpu::native_quantised::addOrderedAVX512(acc0, v0)
+                                                        : _mm512_add_ps(acc0, v0));
+                            acc1 = (kt == 0) ? v1
+                                             : (gpu_ord ? cpu::native_quantised::addOrderedAVX512(acc1, v1)
+                                                        : _mm512_add_ps(acc1, v1));
+                        }
+                        _mm512_storeu_ps(dst0_chunk + z * 16, acc0);
+                        _mm512_storeu_ps(dst1_chunk + z * 16, acc1);
+                    }
+                }
+                for (; r < live_rows; ++r)
                 {
                     float *dst = d.output + static_cast<size_t>(r) * static_cast<size_t>(d.n) +
                                  local_chunk * 64 + z * 16;
@@ -667,6 +721,38 @@ namespace
                 }
                 if (proj.fp_weight_type == TensorType::BF16)
                 {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
+                    {
+                        const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                        for (int q = 0; q < n_quads; ++q)
+                        {
+                            const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
+                            int r = 0;
+                            for (; r + 4 <= live_rows; r += 4)
+                            {
+                                alignas(64) float out44[4][4];
+                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::BF16, false, false>(
+                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out44);
+                                for (int rr = 0; rr < 4; ++rr)
+                                    std::memcpy(output_ptr + static_cast<size_t>(r + rr) * static_cast<size_t>(N) + q * 4,
+                                                out44[rr], 4u * sizeof(float));
+                            }
+                            for (; r < live_rows; ++r)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out4);
+                                std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
+                                            out4, 4u * sizeof(float));
+                            }
+                        }
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static)
                     for (int col = 0; col < N; ++col)
                     {
@@ -683,6 +769,38 @@ namespace
                 }
                 if (proj.fp_weight_type == TensorType::FP16)
                 {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
+                    {
+                        const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                        for (int q = 0; q < n_quads; ++q)
+                        {
+                            const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
+                            int r = 0;
+                            for (; r + 4 <= live_rows; r += 4)
+                            {
+                                alignas(64) float out44[4][4];
+                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::FP16, false, false>(
+                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out44);
+                                for (int rr = 0; rr < 4; ++rr)
+                                    std::memcpy(output_ptr + static_cast<size_t>(r + rr) * static_cast<size_t>(N) + q * 4,
+                                                out44[rr], 4u * sizeof(float));
+                            }
+                            for (; r < live_rows; ++r)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
+                                    input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out4);
+                                std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
+                                            out4, 4u * sizeof(float));
+                            }
+                        }
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static)
                     for (int col = 0; col < N; ++col)
                     {
@@ -761,6 +879,51 @@ namespace
         if (p0.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
             p0.fp_operand_precision == FloatingActivationOperandPrecision::FP32)
         {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N0 % 4) == 0 && (N1 % 4) == 0 &&
+                (p0.fp_weight_type == TensorType::BF16 || p0.fp_weight_type == TensorType::FP16))
+            {
+                const int q0 = N0 / 4;
+                const int total_q = total_n / 4;
+                auto run_paired_4 = [&]<TensorType WT>() {
+#pragma omp for schedule(static)
+                    for (int q = 0; q < total_q; ++q)
+                    {
+                        const bool is1 = (q >= q0);
+                        const int c = is1 ? (q - q0) * 4 : q * 4;
+                        const void *w = is1 ? p1.fp_weight_data : p0.fp_weight_data;
+                        float *dst = is1 ? out1 : out0;
+                        const int ld = is1 ? N1 : N0;
+                        const size_t w_off = static_cast<size_t>(c) * static_cast<size_t>(K);
+                        int r = 0;
+                        for (; r + 4 <= live_rows; r += 4)
+                        {
+                            alignas(64) float out44[4][4];
+                            gemm::dot_gpu_aligned_expert_4x4_avx512<WT, false, false>(
+                                input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                w, w_off, K, out44);
+                            for (int rr = 0; rr < 4; ++rr)
+                                std::memcpy(dst + static_cast<size_t>(r + rr) * static_cast<size_t>(ld) + c,
+                                            out44[rr], 4u * sizeof(float));
+                        }
+                        for (; r < live_rows; ++r)
+                        {
+                            float out4[4];
+                            gemm::dot_gpu_aligned_expert_1x4_avx512<WT, false, false>(
+                                input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                w, w_off, K, out4);
+                            std::memcpy(dst + static_cast<size_t>(r) * static_cast<size_t>(ld) + c,
+                                        out4, 4u * sizeof(float));
+                        }
+                    }
+                };
+                if (p0.fp_weight_type == TensorType::BF16)
+                    run_paired_4.template operator()<TensorType::BF16>();
+                else
+                    run_paired_4.template operator()<TensorType::FP16>();
+                return true;
+            }
+#endif
             if (p0.fp_weight_type == TensorType::FP32 ||
                 p0.fp_weight_type == TensorType::BF16 ||
                 p0.fp_weight_type == TensorType::FP16)
@@ -1365,8 +1528,98 @@ namespace
                         // Reduce K-tile partials -> ResidualDown -> [allgather] -> TwoTermQ8.
                         const int up_bpr = up_packed.blocks_per_row;
                         const int local_down_n = local_down_chunks * 64;
+                        constexpr int kMaxPrivateUpBlocks = 64;
+                        alignas(64) Q8_1Block local_up_p[kMaxPrivateUpBlocks];
+                        alignas(64) Q8_1Block local_up_r[kMaxPrivateUpBlocks];
+                        const Q8_1Block *up_p_ptr = up_primary_q8_.data();
+                        const Q8_1Block *up_r_ptr = up_residual_q8_.data();
+                        const size_t total_up_blks = static_cast<size_t>(live_rows) * static_cast<size_t>(up_bpr);
                         if (tp_sharded_down_)
                         {
+                            if (live_rows <= 4 && static_cast<int>(total_up_blks) <= kMaxPrivateUpBlocks)
+                            {
+                                // Zero-barrier master bridge + private L1d TwoTermQ8 quantization:
+                                // eliminates 2 full 28-core barriers x 80 HC sites = 160 barriers/txn!
+                                if (omp_get_thread_num() == 0)
+                                {
+                                    for (int r = 0; r < live_rows; ++r)
+                                    {
+                                        float *d_row = ptrs.down_out + static_cast<size_t>(r) * static_cast<size_t>(down_n);
+                                        float *a_row = ptrs.activated_out + static_cast<size_t>(r) * static_cast<size_t>(down_n);
+                                        for (int lc = 0; lc < local_down_chunks; ++lc)
+                                        {
+                                            const int chunk_idx = down_chunk_start + lc;
+                                            const int col_base = chunk_idx * 64;
+                                            const float *base = down_partials_.data() +
+                                                static_cast<size_t>(lc * live_rows + r) * static_cast<size_t>(eff_down_k_tiles) * 64u;
+                                            cpu::native_quantised::reduceNativeQuantisedKTilePartialsExact(
+                                                base, d_row + col_base, 64, eff_down_k_tiles,
+                                                use_avx512, down_packed.numerical_policy);
+                                            qwen4exp::cpu_detail::residualDownChannels(
+                                                d_row, a_row, col_base, col_base + 64, vectorWidth);
+                                            std::memcpy(
+                                                local_hc_act_.data() + static_cast<size_t>(r) * static_cast<size_t>(local_down_n) +
+                                                    static_cast<size_t>(lc) * 64u,
+                                                a_row + col_base, 64u * sizeof(float));
+                                        }
+                                    }
+                                }
+                                if (!tp_ctx_->allgatherFloats(
+                                        local_hc_act_.data(), gathered_hc_act_.data(),
+                                        static_cast<size_t>(live_rows * local_down_n)))
+                                    return false;
+                                const int tid_q = omp_get_thread_num();
+                                const int nt_q = std::max(1, omp_get_num_threads());
+                                const int total_blks_i = static_cast<int>(total_up_blks);
+                                const int start_b = (tid_q * total_blks_i) / nt_q;
+                                bool local_failed = false;
+                                for (int step = 0; step < total_blks_i; ++step)
+                                {
+                                    int bi = start_b + step;
+                                    if (bi >= total_blks_i)
+                                        bi -= total_blks_i;
+                                    const int r = bi / up_bpr;
+                                    const int blk = bi % up_bpr;
+                                    const int chunk_idx = blk / 2;
+                                    const int src_rank = chunk_idx / local_down_chunks;
+                                    const int lc = chunk_idx % local_down_chunks;
+                                    const float *src = gathered_hc_act_.data() +
+                                        (static_cast<size_t>(src_rank * live_rows + r) * static_cast<size_t>(local_down_n) +
+                                         static_cast<size_t>(lc) * 64u + static_cast<size_t>(blk & 1) * 32u);
+                                    if (!cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                                            src, local_up_p[bi], local_up_r[bi],
+                                            up_packed.numerical_policy, use_avx512))
+                                    {
+                                        local_failed = true;
+                                    }
+                                }
+                                // Keep `ptrs.activated_out` bit-exact without adding a barrier
+                                // (published by `hc_up`'s exit barrier).
+                                const int q_tasks = live_rows * tp_degree_ * local_down_chunks;
+                                for (int t = tid_q; t < q_tasks; t += nt_q)
+                                {
+                                    const int r = t / (tp_degree_ * local_down_chunks);
+                                    const int rem = t % (tp_degree_ * local_down_chunks);
+                                    const int src_rank = rem / local_down_chunks;
+                                    if (src_rank == tp_rank_)
+                                        continue;
+                                    const int lc = rem % local_down_chunks;
+                                    const int chunk_idx = src_rank * local_down_chunks + lc;
+                                    const float *src = gathered_hc_act_.data() +
+                                        (static_cast<size_t>(src_rank * live_rows + r) * static_cast<size_t>(local_down_n) +
+                                         static_cast<size_t>(lc) * 64u);
+                                    float *dst_act = ptrs.activated_out +
+                                        static_cast<size_t>(r) * static_cast<size_t>(down_n) +
+                                        static_cast<size_t>(chunk_idx) * 64u;
+                                    std::memcpy(dst_act, src, 64u * sizeof(float));
+                                }
+                                if (local_failed)
+                                    return false;
+                                up_p_ptr = local_up_p;
+                                up_r_ptr = local_up_r;
+                            }
+                            else
+                            {
                             const int red_tasks = live_rows * local_down_chunks;
 #pragma omp for schedule(static)
                             for (int t = 0; t < red_tasks; ++t)
@@ -1425,6 +1678,7 @@ namespace
                             }
                             if (fused_hc_failed_.load(std::memory_order_relaxed))
                                 return false;
+                            }
                         }
                         else
                         {
@@ -1461,15 +1715,14 @@ namespace
                                 return false;
                         }
 
-                        const size_t total_up_blks = static_cast<size_t>(live_rows) * static_cast<size_t>(up_bpr);
                         if (tp_sharded_up_)
                         {
                             const int branch_chunks = hidden / 64;
                             const int local_chunks_per_branch = branch_chunks / tp_degree_;
                             cpu::native_quantised::cpuQ8ResidualProjectionBranchSliceWorkshare(
                                 up_packed, ptrs.up_out, live_rows,
-                                std::span<const Q8_1Block>(up_primary_q8_.data(), total_up_blks),
-                                std::span<const Q8_1Block>(up_residual_q8_.data(), total_up_blks),
+                                std::span<const Q8_1Block>(up_p_ptr, total_up_blks),
+                                std::span<const Q8_1Block>(up_r_ptr, total_up_blks),
                                 q8_isa, 4, branch_chunks,
                                 tp_rank_ * local_chunks_per_branch, local_chunks_per_branch, false);
                             used_tp_sharded_up = true;
@@ -1478,8 +1731,8 @@ namespace
                         {
                             cpu::native_quantised::cpuQ8ResidualProjectionWorkshare(
                                 up_packed, ptrs.up_out, live_rows,
-                                std::span<const Q8_1Block>(up_primary_q8_.data(), total_up_blks),
-                                std::span<const Q8_1Block>(up_residual_q8_.data(), total_up_blks),
+                                std::span<const Q8_1Block>(up_p_ptr, total_up_blks),
+                                std::span<const Q8_1Block>(up_r_ptr, total_up_blks),
                                 q8_isa);
                         }
                         fused_middle_done = true;
@@ -3024,18 +3277,7 @@ namespace
                 // Phase 5: RetainCandidates + Indexer + SelectedAttention + optional CommitPartial.
                 if (ok.load(std::memory_order_relaxed))
                 {
-                    if (r.has_retain)
-                    {
-                        OMP_SINGLE([&]() {
-                            qsa_kernels_->retainCandidates(
-                                {r.ret_raw_key, r.ret_dst_key, &r.ret_replay_ptr->live_rows,
-                                 r.ret_copied_bytes, decl_.retain_stage->rowCapacity, r.ret_counters},
-                                nullptr);
-                        });
-                    }
-                    qsa_kernels_->indexer(r.indexer_args, nullptr);
-
-                    OMP_SINGLE([&]() {
+                    auto acquire_kv_view = [&]() {
                         team_kv_view_ = sel.native.cache.acquireSparseAttentionNativeView(
                             sel.native.layer, sel.native.sequence, nullptr, sel.native.keyPolicy, nullptr);
                         team_kv_view_.key_rotary_source = sel.keyRotarySource;
@@ -3047,7 +3289,23 @@ namespace
                             team_kv_view_.key_sine = sel.keySine->tensor->data();
                             team_kv_view_.key_position_capacity = sel.keyPositionCapacity;
                         }
-                    });
+                    };
+                    if (r.has_retain)
+                    {
+                        OMP_SINGLE([&]() {
+                            qsa_kernels_->retainCandidates(
+                                {r.ret_raw_key, r.ret_dst_key, &r.ret_replay_ptr->live_rows,
+                                 r.ret_copied_bytes, decl_.retain_stage->rowCapacity, r.ret_counters},
+                                nullptr);
+                            acquire_kv_view();
+                        });
+                    }
+                    qsa_kernels_->indexer(r.indexer_args, nullptr);
+
+                    if (!r.has_retain)
+                    {
+                        OMP_SINGLE(acquire_kv_view);
+                    }
 
                     const qwen4exp::QwenSparseAttention attn_args{
                         .replay = r.attn_replay_ptr,
@@ -4660,6 +4918,39 @@ namespace
                 const int K = proj.k;
                 if (proj.fp_weight_type == TensorType::BF16)
                 {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (r.isa >= ISALevel::AVX512 && (K % 256) == 0 && (col_count % 4) == 0)
+                    {
+                        const int n_quads = col_count / 4;
+#pragma omp for schedule(static) nowait
+                        for (int q = 0; q < n_quads; ++q)
+                        {
+                            const int col = col_begin + q * 4;
+                            const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                            int row = 0;
+                            for (; row + 4 <= live; row += 4)
+                            {
+                                alignas(64) float out44[4][4];
+                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::BF16, false, false>(
+                                    r.emb_ptr + static_cast<size_t>(row) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out44);
+                                for (int rr = 0; rr < 4; ++rr)
+                                    std::memcpy(dst + static_cast<size_t>(row + rr) * static_cast<size_t>(dst_stride) + dst_col_off + q * 4,
+                                                out44[rr], 4u * sizeof(float));
+                            }
+                            for (; row < live; ++row)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    r.emb_ptr + static_cast<size_t>(row) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out4);
+                                std::memcpy(dst + static_cast<size_t>(row) * static_cast<size_t>(dst_stride) + dst_col_off + q * 4,
+                                            out4, 4u * sizeof(float));
+                            }
+                        }
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static) nowait
                     for (int i = 0; i < col_count; ++i)
                     {
@@ -4677,6 +4968,39 @@ namespace
                 }
                 if (proj.fp_weight_type == TensorType::FP16)
                 {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (r.isa >= ISALevel::AVX512 && (K % 256) == 0 && (col_count % 4) == 0)
+                    {
+                        const int n_quads = col_count / 4;
+#pragma omp for schedule(static) nowait
+                        for (int q = 0; q < n_quads; ++q)
+                        {
+                            const int col = col_begin + q * 4;
+                            const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                            int row = 0;
+                            for (; row + 4 <= live; row += 4)
+                            {
+                                alignas(64) float out44[4][4];
+                                gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::FP16, false, false>(
+                                    r.emb_ptr + static_cast<size_t>(row) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out44);
+                                for (int rr = 0; rr < 4; ++rr)
+                                    std::memcpy(dst + static_cast<size_t>(row + rr) * static_cast<size_t>(dst_stride) + dst_col_off + q * 4,
+                                                out44[rr], 4u * sizeof(float));
+                            }
+                            for (; row < live; ++row)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
+                                    r.emb_ptr + static_cast<size_t>(row) * static_cast<size_t>(K),
+                                    proj.fp_weight_data, w_off, K, out4);
+                                std::memcpy(dst + static_cast<size_t>(row) * static_cast<size_t>(dst_stride) + dst_col_off + q * 4,
+                                            out4, 4u * sizeof(float));
+                            }
+                        }
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static) nowait
                     for (int i = 0; i < col_count; ++i)
                     {

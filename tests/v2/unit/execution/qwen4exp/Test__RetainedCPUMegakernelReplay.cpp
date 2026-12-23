@@ -1608,16 +1608,18 @@ TEST(RetainedCPUMegakernelReplay, StageRunnerRegistryMTPDelegationContract)
     EXPECT_FALSE(mixed_reg.supportsMTPSpecStatePublicationAll());
 }
 
-/** @test Single-row CPU FP32 RMSNorm opts into RetainedTeam MasterSingle lane while M>1 stays None (ON14). */
+/** @test Small-batch CPU FP32 RMSNorm (M<=16) opts into RetainedTeam MasterSingle lane while M>16 stays None. */
 TEST(RetainedCPUMegakernelReplay, CPURetainedTeamModeStageContract)
 {
     constexpr size_t hidden = 256;
-    const auto vals = makeDeterministicFloats(4u * hidden, 61);
+    const auto vals = makeDeterministicFloats(17u * hidden, 61);
     const auto gamma_vals = makeDeterministicFloats(hidden, 62);
-    auto in1 = makeFP32Tensor(1u, hidden, vals);
+    auto in1 = makeFP32Tensor(1u, hidden, std::vector<float>(vals.begin(), vals.begin() + hidden));
     auto out1 = makeFP32Tensor(1u, hidden, std::vector<float>(hidden, 0.0f));
-    auto in4 = makeFP32Tensor(4u, hidden, vals);
+    auto in4 = makeFP32Tensor(4u, hidden, std::vector<float>(vals.begin(), vals.begin() + 4u * hidden));
     auto out4 = makeFP32Tensor(4u, hidden, std::vector<float>(4u * hidden, 0.0f));
+    auto in17 = makeFP32Tensor(17u, hidden, vals);
+    auto out17 = makeFP32Tensor(17u, hidden, std::vector<float>(17u * hidden, 0.0f));
     auto gamma = makeFP32Tensor(1u, hidden, gamma_vals);
 
     RMSNormStage::Params p_m1;
@@ -1635,27 +1637,38 @@ TEST(RetainedCPUMegakernelReplay, CPURetainedTeamModeStageContract)
     p_m4.output = out4.get();
     p_m4.seq_len = 4;
     RMSNormStage stage_m4(p_m4);
-    EXPECT_EQ(stage_m4.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None);
+    EXPECT_EQ(stage_m4.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::MasterSingle);
 
-    // Prepare & execute inside a single retained OpenMP team and verify exact match to standalone execute().
-    std::vector<float> ref_out(hidden, -99.0f);
+    RMSNormStage::Params p_m17 = p_m1;
+    p_m17.input = in17.get();
+    p_m17.output = out17.get();
+    p_m17.seq_len = 17;
+    RMSNormStage stage_m17(p_m17);
+    EXPECT_EQ(stage_m17.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None);
+
+    // Prepare & execute inside a single retained OpenMP team for M=1 and M=4 and verify bit-exact match.
+    std::vector<float> ref_out(4u * hidden, -99.0f);
     std::vector<float> eff_gamma(hidden);
     for (size_t i = 0; i < hidden; ++i) eff_gamma[i] = 1.0f + gamma_vals[i];
-    primitives::rmsnorm_fused_vectorized_row(in1->data(), eff_gamma.data(), ref_out.data(), hidden, 1e-6f);
+    for (size_t r = 0; r < 4u; ++r)
+        primitives::rmsnorm_fused_vectorized_row(
+            in4->data() + r * hidden, eff_gamma.data(), ref_out.data() + r * hidden, hidden, 1e-6f);
 
     llaminar::v2::ThreadCountGuard team(4);
     stage_m1.prepareForRetainedTeam(nullptr);
+    stage_m4.prepareForRetainedTeam(nullptr);
     std::atomic<bool> ok{true};
     auto body = [&]() {
         if (omp_get_thread_num() == 0)
         {
-            if (!stage_m1.execute(nullptr))
+            if (!stage_m1.execute(nullptr) || !stage_m4.execute(nullptr))
                 ok.store(false, std::memory_order_relaxed);
         }
     };
     OMP_LAYER_PARALLEL(body(););
     ASSERT_TRUE(ok.load());
     EXPECT_EQ(std::memcmp(out1->data(), ref_out.data(), hidden * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(out4->data(), ref_out.data(), 4u * hidden * sizeof(float)), 0);
 }
 
 /**
@@ -2109,6 +2122,17 @@ TEST(RetainedCPUMegakernelReplay, Qwen4CoalescedQ8HalfchunkAndSixRowDirectReplay
             llaminar::v2::ThreadCountGuard team(threads);
             std::vector<float> got_out(static_cast<size_t>(m * n), -5.0f);
             NativeQuantisedTestPartialStorage partials(packed, m);
+            if (activeISALevel() == ISALevel::Scalar)
+            {
+                EXPECT_THROW(
+                    cpu::native_quantised::gemm_native_quantised_preq(
+                        packed, x_q8.data(), got_out.data(), partials.span(), m, n,
+                        cpu::native_quantised::ISAPath::AUTO,
+                        cpu::native_quantised::VerifierRowsPolicy::Auto,
+                        cpu::native_quantised::PrefillSchedulePolicy::TwoRowPairGrid),
+                    std::runtime_error);
+                continue;
+            }
             cpu::native_quantised::gemm_native_quantised_preq(
                 packed, x_q8.data(), got_out.data(), partials.span(), m, n);
             EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), static_cast<size_t>(m * n) * sizeof(float)), 0)

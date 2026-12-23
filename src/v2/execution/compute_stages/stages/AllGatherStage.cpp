@@ -116,7 +116,7 @@ namespace llaminar2
             return executeViaCollectiveContext();
         }
 
-        // Fast native TP allgather for contiguous single-row CPU vocabulary gathers (e.g. ShmemSpin)
+        // Fast native TP allgather for CPU vocabulary gathers (M=1 decode & M=2..16 MTP verifier)
         if (params_.tp_ctx && params_.tp_ctx->degree() > 1 &&
             params_.local_input->native_type() == TensorType::FP32 &&
             params_.full_output->native_type() == TensorType::FP32)
@@ -128,15 +128,45 @@ namespace llaminar2
                 const size_t seq_len = params_.actual_seq_len > 0 ? params_.actual_seq_len : local_shape[0];
                 const size_t vocab_local = local_shape[1];
                 const size_t vocab_full = full_shape[0] == local_shape[0] ? full_shape[1] : full_shape[0];
-                if (seq_len == 1 && vocab_full == vocab_local * static_cast<size_t>(params_.tp_ctx->degree()))
+                const bool matching_rows = (seq_len == 1) || (full_shape[0] == local_shape[0]);
+                if (seq_len >= 1 && seq_len <= 16 && matching_rows &&
+                    vocab_full == vocab_local * static_cast<size_t>(params_.tp_ctx->degree()))
                 {
                     auto *input_fp32 = dynamic_cast<FP32Tensor *>(params_.local_input);
                     auto *output_fp32 = dynamic_cast<FP32Tensor *>(params_.full_output);
                     if (input_fp32 && output_fp32)
                     {
                         KERNEL_PROFILE_SCOPE(KernelType::ALLGATHER);
-                        return params_.tp_ctx->allgatherFloats(
-                            input_fp32->data(), output_fp32->mutable_data(), vocab_local);
+                        const float *in_ptr = input_fp32->data();
+                        float *out_ptr = output_fp32->mutable_data();
+                        if (params_.tp_ctx->hasFastInTeamShmemAllgather())
+                        {
+                            bool ok = true;
+                            auto run_ag = [&]() {
+                                for (size_t r = 0; r < seq_len; ++r)
+                                {
+                                    if (!params_.tp_ctx->allgatherFloats(
+                                            in_ptr + r * vocab_local,
+                                            out_ptr + r * vocab_full,
+                                            vocab_local))
+                                    {
+                                        ok = false;
+                                        return;
+                                    }
+                                }
+                            };
+                            OMP_WORKSHARE_REGION(run_ag);
+                            return ok;
+                        }
+                        for (size_t r = 0; r < seq_len; ++r)
+                        {
+                            if (!params_.tp_ctx->allgatherFloats(
+                                    in_ptr + r * vocab_local,
+                                    out_ptr + r * vocab_full,
+                                    vocab_local))
+                                return false;
+                        }
+                        return true;
                     }
                 }
             }

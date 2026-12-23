@@ -356,9 +356,9 @@ namespace llaminar2::cpu::native_quantised
 
             if constexpr (Rows == 1 && ZSpan == 4)
             {
-                // Fast M=1 Q6_K linear-streaming superblock specialization:
-                // hoists all 4 strips' FP16->FP32 superblock bases once per 8-block superblock
-                // and broadcasts each activation word once across all 4 strips (0-ULP identical).
+                // Fast zero-spill M=1 Q6_K linear-streaming superblock specialization:
+                // keeps v16/v32 in ZMM registers across the compact group loop (zero %rsp
+                // reloads) while streaming 1664B blocks with 1-block-ahead L1/L2 prefetch.
                 __m512 fp0 = accumulate ? _mm512_loadu_ps(outputs[0]) : _mm512_setzero_ps();
                 __m512 fp1 = accumulate ? _mm512_loadu_ps(outputs[0] + 16) : _mm512_setzero_ps();
                 __m512 fp2 = accumulate ? _mm512_loadu_ps(outputs[0] + 32) : _mm512_setzero_ps();
@@ -371,7 +371,9 @@ namespace llaminar2::cpu::native_quantised
                 {
                     const int sb_end = std::min(kb_end, static_cast<int>(geometry.superblockEnd(kb)));
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, kb));
-                    const __m512 base0 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases)));
+                    // Hoist the 4 constant FP16 superblock base conversions once per 8-block superblock
+                    // (eliminates 28 redundant memory loads + vcvtph2ps conversions per superblock).
+                    const __m512 base0 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 0)));
                     const __m512 base1 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 16)));
                     const __m512 base2 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 32)));
                     const __m512 base3 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 48)));
@@ -379,20 +381,28 @@ namespace llaminar2::cpu::native_quantised
                     for (; kb < sb_end; ++kb)
                     {
                         const auto *unit = data + geometry.blockOffset(0, kb);
+                        const int pf_kb = (kb + 1 < kb_end) ? (kb + 1) : kb;
+                        const char *next_u = reinterpret_cast<const char *>(data + geometry.blockOffset(0, pf_kb));
                         const Q8_1Block &activation = act0[kb];
                         __m512i dl0 = _mm512_setzero_si512(), dl1 = _mm512_setzero_si512();
                         __m512i dl2 = _mm512_setzero_si512(), dl3 = _mm512_setzero_si512();
                         __m512i dh0 = _mm512_setzero_si512(), dh1 = _mm512_setzero_si512();
                         __m512i dh2 = _mm512_setzero_si512(), dh3 = _mm512_setzero_si512();
 
-                        auto decode_merge = [&](const uint8_t *hi_src, __m512i nib) noexcept -> __m512i {
-                            uint64_t m0, m1;
-                            std::memcpy(&m0, hi_src, sizeof(m0));
-                            std::memcpy(&m1, hi_src + 8, sizeof(m1));
-                            nib = _mm512_mask_add_epi8(nib, static_cast<__mmask64>(m0), nib, v16);
-                            return _mm512_mask_add_epi8(nib, static_cast<__mmask64>(m1), nib, v32);
-                        };
-                        auto run_group = [&](int group) noexcept {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (int group = 0; group < 4; ++group)
+                        {
+                            // Distribute 128B-strided next-block prefetches across the 4 groups
+                            // (nibble planes + high-bit planes; L2 spatial prefetcher pulls the
+                            // paired +64B lines) so all 26 lines of the 1664B block arrive in L1
+                            // without bursting Cascade Lake's 10-entry L1 Fill Buffer.
+                            _mm_prefetch(next_u + group * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(next_u + group * 256 + 128, _MM_HINT_T0);
+                            _mm_prefetch(next_u + 1024 + group * 128, _MM_HINT_T0);
                             const __m512i a_lo = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4));
                             const __m512i a_hi = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4 + 16));
                             const uint8_t *n_ptr = unit + group * 256;
@@ -401,20 +411,26 @@ namespace llaminar2::cpu::native_quantised
 
                             auto step = [&](int z, __m512i &dl, __m512i &dh) noexcept {
                                 const __m512i raw = _mm512_load_si512(n_ptr + z * 64);
-                                const __m512i wl = decode_merge(hl_ptr + z * 16, _mm512_and_si512(raw, nibble_mask));
-                                const __m512i wh = decode_merge(hh_ptr + z * 16, _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask));
+                                uint64_t m0, m1, m2, m3;
+                                std::memcpy(&m0, hl_ptr + z * 16, sizeof(m0));
+                                std::memcpy(&m1, hl_ptr + z * 16 + 8, sizeof(m1));
+                                __m512i wl = _mm512_and_si512(raw, nibble_mask);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m0), wl, v16);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m1), wl, v32);
                                 dl = _mm512_dpbusd_epi32(dl, wl, a_lo);
+
+                                std::memcpy(&m2, hh_ptr + z * 16, sizeof(m2));
+                                std::memcpy(&m3, hh_ptr + z * 16 + 8, sizeof(m3));
+                                __m512i wh = _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m2), wh, v16);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m3), wh, v32);
                                 dh = _mm512_dpbusd_epi32(dh, wh, a_hi);
                             };
                             step(0, dl0, dh0);
                             step(1, dl1, dh1);
                             step(2, dl2, dh2);
                             step(3, dl3, dh3);
-                        };
-                        run_group(0);
-                        run_group(1);
-                        run_group(2);
-                        run_group(3);
+                        }
 
                         const int low_sum = activationLowHalfSum(activation);
                         const int high_sum = static_cast<int>(activation.sum_qs) - low_sum;
@@ -422,8 +438,9 @@ namespace llaminar2::cpu::native_quantised
                         const __m512i high_center = _mm512_slli_epi32(_mm512_set1_epi32(high_sum), 5);
                         const __m512 act_scale = _mm512_set1_ps(nativeQuantisedFP16ScaleToFP32(activation.d));
                         const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
+                        _mm_prefetch(next_u + 1536, _MM_HINT_T0);
 
-                        auto finish = [&](int z, __m512 &fp, __m512 base, __m512i dl, __m512i dh) noexcept {
+                        auto finish = [&](int z, __m512 base, __m512 &fp, __m512i dl, __m512i dh) noexcept {
                             const __m512i words = _mm512_cvtepu16_epi32(_mm256_load_si256(
                                 reinterpret_cast<const __m256i *>(coefficients + z * 16)));
                             const __m512 sl = _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 24), 24)));
@@ -433,10 +450,10 @@ namespace llaminar2::cpu::native_quantised
                             const __m512 contribution = _mm512_mul_ps(act_scale, _mm512_add_ps(low_term, high_term));
                             fp = accumulateQ6AVX512<Ordered>(fp, contribution);
                         };
-                        finish(0, fp0, base0, dl0, dh0);
-                        finish(1, fp1, base1, dl1, dh1);
-                        finish(2, fp2, base2, dl2, dh2);
-                        finish(3, fp3, base3, dl3, dh3);
+                        finish(0, base0, fp0, dl0, dh0);
+                        finish(1, base1, fp1, dl1, dh1);
+                        finish(2, base2, fp2, dl2, dh2);
+                        finish(3, base3, fp3, dl3, dh3);
                     }
                 }
                 _mm512_storeu_ps(outputs[0], fp0);

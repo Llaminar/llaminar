@@ -365,10 +365,10 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
      * @param blocks_per_partition Consecutive K blocks per ordered partition; unused for Contiguous.
      */
     template <int Codebook, int Lanes, std::size_t Rows, Reduction Tree, CPUProjectionNumericalPolicy Policy,
-              typename Packed>
+              typename Packed, bool SingleSubchunk = false>
     LLAMINAR_MULTISCALE_EXACT inline void singleScalePolicy(const Packed &packed,
         const std::array<const Q8_1Block *, Rows> &activation, const std::array<float *, Rows> &output, int chunk,
-        int begin, int end, bool accumulate, int partitions, int blocks_per_partition)
+        int begin, int end, bool accumulate, int partitions, int blocks_per_partition, int subchunk = 0)
     {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -380,7 +380,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         using I = typename Ops::I;
         using F = typename Ops::F;
         using L = coded_metadata::Lanes<Ops>;
-        constexpr int strips = kSingleScaleStrips<Codebook, Lanes, Rows>;
+        constexpr int strips = SingleSubchunk ? 1 : kSingleScaleStrips<Codebook, Lanes, Rows>;
         constexpr auto encoding = Layout::encoding;
         constexpr std::size_t data_stride = preparedDataStride(encoding, Codebook);
         constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, Layout::affine, Codebook);
@@ -394,7 +394,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         // plan's int arithmetic.
         requireSuperblockWalk(begin, end, geometry.blocks_per_row, geometry.phase);
         const std::uint8_t *const row_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
-        for (int pass = 0; pass < 64; pass += Lanes * strips)
+        const int pass_begin = SingleSubchunk ? (subchunk * Lanes) : 0;
+        const int pass_end = SingleSubchunk ? (pass_begin + Lanes) : 64;
+        for (int pass = pass_begin; pass < pass_end; pass += Lanes * strips)
         {
             F reduced[Rows][strips];
             // Ordered trees start every partition at positive zero and fold it
@@ -409,7 +411,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
 #pragma GCC unroll 4
                     for (int strip = 0; strip < strips; ++strip)
                         acc[row][strip] = Tree == Reduction::Contiguous && accumulate
-                            ? load<F>(output[row] + pass + strip * Lanes) : F{};
+                            ? load<F>(output[row] + (SingleSubchunk ? 0 : (pass + strip * Lanes))) : F{};
                 const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
                 const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
                 for (int kb = first; kb < last;)
@@ -439,9 +441,15 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         const __m512i z16 = _mm512_set1_epi8(16);
                         for (; kb < superblock_end; ++kb, unit += block_stride)
                         {
+                            const int pf_kb = (kb + 1 < last) ? (kb + 1) : kb;
+                            const char *const pf = reinterpret_cast<const char *>(row_base + geometry.blockOffset(0, pf_kb));
                             const Q8_1Block &a = activation[0][kb];
                             I dots[4]{};
                             const auto dot_pair = [&]<int G>() {
+                                _mm_prefetch(pf + G * 256 + 0, _MM_HINT_T0);
+                                _mm_prefetch(pf + G * 256 + 128, _MM_HINT_T0);
+                                if constexpr (G < 2)
+                                    _mm_prefetch(pf + 1024 + G * 128, _MM_HINT_T0);
                                 const I a_lo = activationWord<I>(a, G);
                                 const I a_hi = activationWord<I>(a, G + 4);
                                 const std::uint8_t *const nib_base = unit + G * 256;
@@ -467,6 +475,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             dot_pair.template operator()<1>();
                             dot_pair.template operator()<2>();
                             dot_pair.template operator()<3>();
+                            _mm_prefetch(pf + data_stride, _MM_HINT_T0);
                             const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
 #pragma GCC unroll 4
                             for (int strip = 0; strip < 4; ++strip)
@@ -571,7 +580,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
             for (std::size_t row = 0; row < Rows; ++row)
 #pragma GCC unroll 4
                 for (int strip = 0; strip < strips; ++strip)
-                    std::memcpy(output[row] + pass + strip * Lanes, &reduced[row][strip], sizeof(F));
+                    std::memcpy(output[row] + (SingleSubchunk ? 0 : (pass + strip * Lanes)), &reduced[row][strip], sizeof(F));
         }
     }
 
@@ -680,9 +689,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         const __m512i mask0f = _mm512_set1_epi8(0x0F);
                         for (int k = kb; k < superblock_end; ++k, unit += block_stride)
                         {
+                            const int pf_k = (k + 1 < last) ? (k + 1) : k;
+                            const char *const pf = reinterpret_cast<const char *>(row_base + geometry.blockOffset(0, pf_k));
                             const Q8_1Block &a = activation[0][k];
                             I dots[4]{};
                             const auto dot_pair = [&]<int G>() {
+                                _mm_prefetch(pf + G * 256 + 0, _MM_HINT_T0);
+                                _mm_prefetch(pf + G * 256 + 128, _MM_HINT_T0);
                                 const I a_lo = activationWord<I>(a, G);
                                 const I a_hi = activationWord<I>(a, G + 4);
                                 const std::uint8_t *const nib_base = unit + G * 256;
@@ -701,6 +714,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             dot_pair.template operator()<1>();
                             dot_pair.template operator()<2>();
                             dot_pair.template operator()<3>();
+                            _mm_prefetch(pf + data_stride, _MM_HINT_T0);
                             const std::uint8_t *const planes = unit + data_stride;
                             const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
 #pragma GCC unroll 4
@@ -910,6 +924,29 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         return singleScalePolicy<Codebook, Lanes, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
             packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition);
     }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    /**
+     * @brief Single 16-column AVX-512 subchunk (`z_sub` in [0,3]) for Q5_K (7) or IQ3_S (11).
+     * Writes 16 FP32 values directly to `output[row][0..15]` with 0-ULP identical arithmetic to singleScaleRows.
+     */
+    template <int Codebook, std::size_t Rows, Reduction Tree = Reduction::Contiguous, typename Packed>
+    inline void singleScaleSubchunk16(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
+                                      const std::array<float *, Rows> &output, int chunk, int z_sub, int begin,
+                                      int end, bool accumulate, int partitions = 1, int blocks_per_partition = 0)
+    {
+        static_assert(Codebook == 7 || Codebook == 11);
+        static_assert(Rows >= 1 && Rows <= 4);
+        if (z_sub < 0 || z_sub >= 4)
+            throw std::invalid_argument("x86 single-scale subchunk16 requires z_sub in [0, 3]");
+        requireSingleScaleTile<Tree>(packed, chunk, begin, end, partitions, blocks_per_partition);
+        if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            return singleScalePolicy<Codebook, 16, Rows, Tree, CPUProjectionNumericalPolicy::GPUAlignedExpert, Packed, true>(
+                packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, z_sub);
+        return singleScalePolicy<Codebook, 16, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative, Packed, true>(
+            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, z_sub);
+    }
+#endif
 }
 
 #endif // __AVX2__
