@@ -661,7 +661,9 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
             if (seat.content.intent.priority_seconds > shared.intent.priority_seconds) shared.intent = seat.content.intent;
             shared.used_seconds = std::max(shared.used_seconds, seat.content.used_seconds);
         }
-        count(seat.from_disk ? "pooled_hits_disk" : "pooled_hits_ram");
+        PerfStatsCollector::addCounter("prefix_cache", "populate_restores", 1.0, "restore", "cpu",
+            {{"includes_hybrid_state", recurrent_ ? "true" : "false"}, {"includes_mtp_state", "false"},
+             {"terminal_logits", best.exact ? "true" : "false"}, {"storage_tier", seat.from_disk ? "disk" : "ram"}});
     }
     if (recurrent_ && cache_->recurrent()->capacity())
     {

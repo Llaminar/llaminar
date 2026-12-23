@@ -2730,10 +2730,13 @@ namespace llaminar2
 
     void OrchestrationRunner::endServingBatch()
     {
+        const bool healthy = serving_session_ && serving_session_->failure().empty();
         if (serving_session_)
             serving_session_->end();
         serving_session_.reset();
         serving_rows_adapter_.reset();
+        if (healthy && pooled_slots_)
+            pooled_slots_->cache().persist();
         releasePooledServing();
     }
 

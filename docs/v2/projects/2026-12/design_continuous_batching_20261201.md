@@ -762,7 +762,9 @@ is pinned permanently.
   read checks the digest of what it returns. The store never carries instance
   state such as expert placement.
 - Entries on disk survive a restart and are usable again by an instance with
-  the same identity (§7.1). Running requests are not continued after a restart.
+  the same identity (§7.1). A normal shutdown first writes the entries that are
+  only in RAM, highest rank first. Running requests are not continued after a
+  restart.
 - Disk I/O does not run on the thread that executes model work. It moves bytes
   directly between page frames and the file, so it needs no staging memory.
 - A failed read or write is reported as a failure. It is never presented as a

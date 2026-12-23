@@ -232,6 +232,14 @@ public:
      */
     std::shared_ptr<Load> load(Entry &entry, PrefixMatch match);
 
+    /**
+     * @brief Write the prompts that are only in RAM, because the server ends normally.
+     *
+     * Blocks until that is done. The highest-ranked prompts go first, so none
+     * of them takes the place of a stored one that ranks higher.
+     */
+    void persist();
+
     // ----- Suspended requests -----
 
     /**
@@ -293,8 +301,11 @@ private:
     void syncShared();
     void remove(Entry &entry);
 
-    /** @brief Start writing a complete entry. @return False when the disk tier has no place for it. */
+    /** @brief Start writing a complete entry, or wait for a write that brings some of its pages.
+     * @return False when the disk tier has no place for it. */
     bool save(Entry &entry);
+    /** @return Whether somebody besides @p self is writing the page in this frame now. */
+    bool beingWritten(PhysicalPagePool::FrameHandle frame, std::size_t page, const Suspended *self) const;
     /** @brief Evict stored prompts until @p slots are free, or none at all.
      * @param entry Only those that rank below it; null for any. */
     bool makeDiskRoom(std::size_t slots, const Entry *entry);

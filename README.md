@@ -516,9 +516,10 @@ other instead.
 Prompts on disk survive a restart, including a crash. A server adopts only
 complete entries written by the same build on the same CPU instruction set, so
 an upgrade starts with an empty disk cache. If the disk budget was lowered, the
-prompts that no longer fit are dropped. Prompts that were only in RAM are lost.
-A damaged entry fails the one request that needed it, with the reason, and is
-then forgotten.
+prompts that no longer fit are dropped. A normal shutdown first writes the
+prompts that are only in RAM, the most useful ones first, as far as the disk
+budget goes; a crash loses them. A damaged entry fails the one request that
+needed it, with the reason, and is then forgotten.
 
 Each running server writes its entries to one file that never grows beyond the
 budget. Servers with the same model and settings also read each other's files:

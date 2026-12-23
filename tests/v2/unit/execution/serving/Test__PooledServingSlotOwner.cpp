@@ -728,6 +728,49 @@ TEST(PooledServingSlotOwner, SharedPagesMoveOnce)
     EXPECT_EQ(server.run(other).restored_rows, 32);
 }
 
+/** @test A normal end writes the prompts that are only in RAM, the highest rank first and as
+ * far as the quota goes. The next server has them. */
+TEST(PooledServingSlotOwner, PromptsInRAMSurviveANormalEnd)
+{
+    TempDir directory;
+    const Options options{.frames = 40, .disk_slots = 18, .directory = directory.path};
+    {
+        Server server(options);
+        for (const auto &[salt, ttl] : std::vector<std::pair<int, const char *>>{{1, "24h"}, {2, ""}, {3, ""}, {4, "24h"}})
+            (void)server.run(prompt(32, salt), ttl);
+        EXPECT_EQ(server.cache().disk()->usedBytes(), 0u) << "nothing moves while there is room";
+        server.cache().persist();
+        EXPECT_FALSE(server.owner().busy());
+    }
+    Server restarted(options);
+    EXPECT_EQ(restarted.cache().size(), 3u) << "four pages, logits and manifest each";
+    EXPECT_FALSE(restarted.entry(prompt(32, 2)));
+    for (const int salt : {1, 3, 4})
+    {
+        const auto seen = restarted.run(prompt(32, salt));
+        EXPECT_EQ(seen.restored_rows, 32);
+        EXPECT_EQ(seen.source_tier, "disk");
+    }
+}
+
+/** @test Prompts with a common start leave RAM together. Their common pages are written once,
+ * although neither was on disk before. */
+TEST(PooledServingSlotOwner, CommonPagesAreWrittenOnce)
+{
+    Server server({.frames = 40, .seats = 1, .disk_slots = 100});
+    std::vector<Tokens> branches;
+    for (int i = 0; i < 4; ++i)
+    {
+        branches.push_back(prompt(48));
+        for (std::size_t at = 32; at < 48; ++at) branches.back()[at] += 1000 * i;
+        (void)server.run(branches.back());
+    }
+    ASSERT_EQ(server.cachedFrames(), 4u + 4u * 2u);
+    server.moveToDisk();
+    EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), (4 + 4 * 2) * kFrameBytes + 4 * kVocab * sizeof(float));
+    for (const auto &tokens : branches) EXPECT_EQ(server.run(tokens).restored_rows, 48);
+}
+
 /** @test A page that came back from disk has a copy there. It leaves again, and a
  * prompt that extends it is written, without writing that page again. */
 TEST(PooledServingSlotOwner, PagesFromDiskAreNotWrittenAgain)

@@ -102,6 +102,13 @@ namespace llaminar2::test
             MovesOut, ///< Its pages move to disk when they are really needed.
         };
 
+        /** @brief What a session finds on disk. */
+        enum class Store
+        {
+            Empty,
+            Kept, ///< The prompts of earlier sessions, as after a restart.
+        };
+
         class ContinuousBatchingCPU : public ::testing::Test
         {
         protected:
@@ -144,11 +151,20 @@ namespace llaminar2::test
                     << "runner does not serve continuous batches";
             }
 
-            /** Run requests through the session; `entries[step]` submits at that step. */
+            /** @brief Remove the prompts that earlier sessions left on disk. */
+            void clearStore()
+            {
+                if (const auto &directory = runner_->config().prefix_cache.disk_dir; prefixCache())
+                    std::filesystem::remove_all(directory);
+            }
+
+            /** Run requests through a session of their own; `entries[step]` submits at that step.
+             * @param store Whether it finds what earlier sessions left on disk. */
             std::map<std::uint64_t, Outcome> run(
                 const std::map<int, std::vector<ServingBatchRequest>> &entries,
-                const std::map<int, std::uint64_t> &cancels = {}, int capacity = kCapacity)
+                const std::map<int, std::uint64_t> &cancels = {}, int capacity = kCapacity, Store store = Store::Empty)
             {
+                if (store == Store::Empty) clearStore();
                 std::map<std::uint64_t, Outcome> outcomes;
                 EXPECT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
                 for (int step = 0; step < 400; ++step)
@@ -343,6 +359,21 @@ namespace llaminar2::test
                 EXPECT_EQ(warm.at(id).tokens, cold.tokens);
                 EXPECT_EQ(warm.at(id).finish, cold.finish);
             }
+        }
+
+        /** @test A prompt that was only in RAM is on disk after a normal end. The next
+         * session starts from it and computes nothing. */
+        TEST_F(PooledCPUBatching, PromptsSurviveANormalEnd)
+        {
+            auto request = makeRequest(1, 143, 4, 0.0f, 42);
+            request.record_logit_digests = true;
+            const auto cold = solo(request);
+            ASSERT_EQ(cold.cached_prompt_tokens, 0);
+            const auto warm = run({{0, {request}}}, {}, kCapacity, Store::Kept).at(1);
+            EXPECT_EQ(warm.cached_prompt_tokens, 143);
+            EXPECT_EQ(warm.pooled_source_tier, "disk");
+            EXPECT_EQ(warm.logit_digests, cold.logit_digests);
+            EXPECT_EQ(warm.tokens, cold.tokens);
         }
 
         /** @test One seat keeps many conversations: the index is bounded by the
@@ -748,6 +779,7 @@ namespace llaminar2::test
                 };
                 auto serial_trace = std::make_shared<PackedBoundaryRecorder>();
                 runner_->setServingTraceRecorder(serial_trace);
+                clearStore();
                 ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
                 std::map<std::uint64_t, Outcome> cold_results;
                 ASSERT_NO_FATAL_FAILURE(run(cold, false, cold_results, *serial_trace));
@@ -761,6 +793,7 @@ namespace llaminar2::test
                     // with unrelated live peers under the same sampler law.
                     auto warm_trace = std::make_shared<PackedBoundaryRecorder>();
                     runner_->setServingTraceRecorder(warm_trace);
+                    clearStore();
                     ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
                     std::vector<ServingBatchRequest> replacements;
                     for (int peer = 0; peer <= capacity; ++peer)
@@ -1748,17 +1781,12 @@ namespace llaminar2::test
                 EXPECT_EQ(got.at(4).cached_prompt_tokens, 144);
 
                 // A new session opens the store as a restarted server does.
-                const auto again = this->run({{0, {question}}});
+                const auto again = this->run({{0, {question}}}, {}, kCapacity, Store::Kept);
                 EXPECT_EQ(again.at(4).pooled_source_tier, "disk");
                 EXPECT_GE(again.at(4).cached_prompt_tokens, 144);
                 EXPECT_EQ(again.at(4).logit_digests, got.at(4).logit_digests);
 
-                for (const auto &request : {a, b, c, question})
-                {
-                    // Cold means an empty store too.
-                    std::filesystem::remove_all(this->runner_->config().prefix_cache.disk_dir);
-                    expectCold(got, {request});
-                }
+                expectCold(got, {a, b, c, question});
             }
         };
 
