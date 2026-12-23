@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
