@@ -68,8 +68,8 @@ namespace llaminar2::deepseek4::cuda
          *
          * bindPreSum() has checked roles, shapes and the transient attention banks. In the program with phases a barrier also separates every
          * writer from the readers of the phase before it, so an overlay of two finished rows would be harmless there. Here it is not.
-         * Declared reuse is ordered by events inside the kernel: heads are finished in place, the fold of a completed interval borrows the start
-         * of query B, and the attention output and the low-rank row hold the key products before they receive their results.
+         * Declared reuse is ordered by events inside the kernel: heads are finished in place, and the attention output and the low-rank row hold
+         * the key products before they receive their results.
          */
         void validatePreAttentionFlow(const PreSumArguments &bound, const NativeAttentionBinding &binding, const AttentionOutputPartialBinding &last)
         {

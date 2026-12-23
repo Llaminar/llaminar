@@ -73,18 +73,27 @@ namespace
             // The scores arrive one by one, and lanes that leave a polling loop separately keep running in separate groups.
             // Bring every warp back together first: the reductions below otherwise take four times as long.
             __syncthreads();
-            pa::decode256::choose(s, pa::decode256::ordered(score + bias));
-            bool keep = false;
-#pragma unroll
-            for (int i = 0; i < 6; ++i)
-                keep |= s.pick[i] == t;
-            const float v = keep ? logf(score) : -1.e30f;
-            // Six scores survive. Rank them among themselves; the full second tournament is needed only when one of them has
-            // underflowed below the finite mask, because a masked expert can win then.
-            s.value[t] = v;
-            if (!__syncthreads_or(int(keep && !(v > -1.e30f))))
+            float v = score + bias;
+            bool ranked = true;
+#pragma unroll 1
+            for (;;)
             {
-                found();
+                pa::decode256::choose(s, pa::decode256::ordered(v));
+                if (!ranked) break;
+                bool keep = false;
+#pragma unroll
+                for (int i = 0; i < 6; ++i)
+                    keep |= s.pick[i] == t;
+                v = keep ? logf(score) : -1.e30f;
+                // Six scores survive. Rank them among themselves; a second tournament of all is needed only when one of them has
+                // underflowed below the finite mask, because a masked expert can win then.
+                s.value[t] = v;
+                if (!__syncthreads_or(int(keep && !(v > -1.e30f)))) break;
+                ranked = false;
+            }
+            found();
+            if (ranked)
+            {
                 if (t < 6u)
                 {
                     const unsigned id = s.pick[t], key = pa::decode256::ordered(s.value[id]);
@@ -106,12 +115,7 @@ namespace
                 }
                 __syncthreads();
             }
-            else
-            {
-                pa::decode256::choose(s, pa::decode256::ordered(v));
-                if (t < 6u) s.slot[t] = t;
-                found();
-            }
+            else if (t < 6u) s.slot[t] = t;
             if (s.pick[0] == t) s.top = v;
             __syncthreads();
             const float value = expf(v - s.top);
@@ -268,11 +272,13 @@ namespace
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
             {
-                const unsigned at = group * 128u + i * 32u;
-                ::llaminar2::cuda::moe::publishExpertK32(value[i], a.experts.hiddenCodes + at, a.experts.hiddenScales + group * 4u + i, lane);
+                s.fold[i][threadIdx.x] = value[i];
                 x[i] = __bfloat162float(__float2bfloat16_rn(value[i]));
                 peak = fmaxf(peak, fabsf(x[i]));
             }
+#pragma unroll 1 // One copy of a long function.
+            for (unsigned i = 0; i < 4; ++i)
+                ::llaminar2::cuda::moe::publishExpertK32(s.fold[i][threadIdx.x], a.experts.hiddenCodes + group * 128u + i * 32u, a.experts.hiddenScales + group * 4u + i, lane);
             if (__any_sync(0xffffffffu, !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) || !isfinite(x[3]))) __trap();
             for (unsigned step = 16; step != 0; step /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
             const auto bits = __float_as_uint(__fdiv_rn(peak, 448.f));
@@ -393,49 +399,48 @@ namespace
             if (t < 4u * count) reinterpret_cast<unsigned *>(to)[t] = flow::collectWord(memory.where[first + (t >> 2)][m] + (t & 3u), tag);
             __syncthreads();
         }
-        /** @brief Rank the experts and send the choice. Hash-routed layers and other policies use the general row program. */
+        /** @brief Two messages: which experts, as soon as that is known, and later for every rank the place among them and the weight. */
+        __device__ __forceinline__ void sendRank(Bank &memory, unsigned tag, unsigned k, unsigned slot, float weight)
+        {
+            flow::sendWord(memory.order + 2u * k, tag, slot);
+            flow::send(memory.order + 2u * k + 1u, tag, weight);
+        }
+        /** @brief Rank the experts by their scores and send the choice. Every other policy uses rankGeneral(). */
         __device__ __forceinline__ void rank(const PackedDecodePostArguments &a, Bank &memory, unsigned tag, Slab &s)
         {
             const auto &r = a.routes;
-            const bool team = !r.selection.hashTable;
-            const float bias = team ? expertBias(r) : 0.f;
+            const float bias = expertBias(r);
             // The placement bank of this request.
             if (!threadIdx.x) s.bank = bankAddress(reinterpret_cast<const void *>(a.experts.routes.runtime));
             __syncthreads();
-            const unsigned long long bank = s.bank;
-            const ExpertPointers mine = lookUp(bank, threadIdx.x & (kExperts - 1u));
+            const ExpertPointers mine = lookUp(s.bank, threadIdx.x & (kExperts - 1u));
             float x[1];
             flow::collect(x, tag, [&](unsigned) { return memory.logit + threadIdx.x; });
-            // Two messages: which experts, as soon as that is known, and later for every rank the place among them and the weight.
-            const auto sendRank = [&](unsigned k, unsigned slot, float weight) {
-                flow::sendWord(memory.order + 2u * k, tag, slot);
-                flow::send(memory.order + 2u * k + 1u, tag, weight);
-            };
-            if (team)
-            {
-                selectTeam(r, s.team, bias, x[0], [&] {
-#pragma unroll
-                    for (unsigned k = 0; k < kRoutes; ++k)
-                        if (s.team.pick[k] == threadIdx.x) sendExpert(memory, k, tag, mine);
-                });
-                if (threadIdx.x < kRoutes) sendRank(threadIdx.x, s.team.slot[threadIdx.x], s.team.weight[threadIdx.x]);
-            }
-            else
-            {
-                r.logits[threadIdx.x] = x[0];
-                __syncthreads();
-                pa::routing::transformScoredRouterRow<pa::routing::ScoredRouterRanking::WarpTournament>(r.logits, 0, r.selection, s.routing.scored);
-                __syncthreads();
-                pa::routing::publishOriginalRouterTopKRow(r.logits, r.selection.experts, r.selection.topK, true, s.routing.selected, [&](int k, int expert, float probability) {
-                    r.ids[k] = static_cast<float>(expert);
-                    const float weight = r.routeScale == 1.f ? probability : __fmul_rn(probability, r.routeScale);
-                    r.weights[k] = weight;
-                    sendExpert(memory, unsigned(k), tag, lookUp(bank, unsigned(expert)));
-                    sendRank(unsigned(k), unsigned(k), weight);
-                });
-            }
-            // All checks of the bank, now that nobody waits for them.
-            if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
+            selectTeam(r, s.team, bias, x[0], [&] {
+#pragma unroll 1
+                for (unsigned k = 0; k < kRoutes; ++k)
+                    if (s.team.pick[k] == threadIdx.x) sendExpert(memory, k, tag, mine);
+            });
+            if (threadIdx.x < kRoutes) sendRank(memory, tag, threadIdx.x, s.team.slot[threadIdx.x], s.team.weight[threadIdx.x]);
+        }
+        /** @brief The same with the general row program, for hash-routed layers. */
+        __device__ __forceinline__ void rankGeneral(const PackedDecodePostArguments &a, Bank &memory, unsigned tag, Slab &s)
+        {
+            const auto &r = a.routes;
+            if (!threadIdx.x) s.bank = bankAddress(reinterpret_cast<const void *>(a.experts.routes.runtime));
+            float x[1];
+            flow::collect(x, tag, [&](unsigned) { return memory.logit + threadIdx.x; });
+            r.logits[threadIdx.x] = x[0];
+            __syncthreads();
+            pa::routing::transformScoredRouterRow<pa::routing::ScoredRouterRanking::WarpTournament>(r.logits, 0, r.selection, s.routing.scored);
+            __syncthreads();
+            pa::routing::publishOriginalRouterTopKRow(r.logits, r.selection.experts, r.selection.topK, true, s.routing.selected, [&](int k, int expert, float probability) {
+                r.ids[k] = static_cast<float>(expert);
+                const float weight = r.routeScale == 1.f ? probability : __fmul_rn(probability, r.routeScale);
+                r.weights[k] = weight;
+                sendExpert(memory, unsigned(k), tag, lookUp(s.bank, unsigned(expert)));
+                sendRank(memory, tag, unsigned(k), unsigned(k), weight);
+            });
         }
 
         // ------------------------------------------------------------------------------------------ shared expert
@@ -743,23 +748,6 @@ namespace
                 residual::collapse(h, memory.residual, tag, worker, s.residual);
                 phase.arrive(Hidden);
             }
-            if (b == Schedule::kCoefficients)
-            {
-                residual::finish(h, memory.residual, tag, a.mix.output, s.fold);
-                if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
-                phase.arrive(Coefficients);
-                phase.await(Hidden, residual::kWorkers); // The readers normalize the row themselves; the declared output follows here.
-                residual::publishHidden(h, memory.residual, s.fold[0]);
-            }
-            if (b >= Schedule::kFirstPacker && b < Schedule::kFirstPacker + kPackers)
-            {
-                float gain[4];
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i) gain[i] = h.gain[((b - Schedule::kFirstPacker) * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
-                phase.await(Hidden, residual::kWorkers);
-                packHidden(a, memory, gain, b - Schedule::kFirstPacker, s);
-                phase.arrive(Packed);
-            }
             if (b >= Schedule::kFirstRouter && b < Schedule::kFirstRouter + kRouters)
             {
                 float gain[16];
@@ -768,10 +756,15 @@ namespace
                 phase.await(Hidden, residual::kWorkers);
                 scoreRows(h, gain, (b - Schedule::kFirstRouter) * kRowsPerRouter, memory, tag, s);
             }
-            if (b == Schedule::kRanker)
+            if (b == Schedule::kRanker && !a.routes.selection.hashTable) rank(a, memory, tag, s);
+            if (b >= Schedule::kFirstPacker && b < Schedule::kFirstPacker + kPackers)
             {
-                rank(a, memory, tag, s);
-                phase.arrive(Ranked);
+                float gain[4];
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) gain[i] = h.gain[((b - Schedule::kFirstPacker) * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
+                phase.await(Hidden, residual::kWorkers);
+                packHidden(a, memory, gain, b - Schedule::kFirstPacker, s);
+                phase.arrive(Packed);
             }
             HiddenPart hidden = {};
             // ---- shared Gate/Up
@@ -785,13 +778,6 @@ namespace
                 projectHeld<4096>(s.panel, wave.activationCodes, wave.activationScales, s.early.gateUp, wave.gateUpExponents + (col / 64u) * 32u,
                                   (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
                 phase.arrive(SharedGates);
-            }
-            if (b == Schedule::kSwiGLU)
-            {
-                phase.await(SharedGates, kStripes);
-                const shared_fp8::SharedDownInput live(wave.gate);
-                packSharedRow(wave, live);
-                phase.arrive(SharedRow);
             }
             // ---- routed Gate/Up
             if (b >= Schedule::kFirstHalf)
@@ -854,18 +840,43 @@ namespace
                     if (a.experts.ffnSum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(a.experts.ffnSum, column, combined, epoch);
                 }
             }
-            if (parked(s, 0) == Schedule::kClerk)
+            // ---- single jobs of the blocks without a half tile. Nobody waits for most of them, so they stand behind the critical sections.
+            if (parked(s, 0) < Schedule::kFirstHalf)
             {
-                // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
-                phase.await(Ranked, 1u);
-                const auto held = rank_experts::plan_body::acquire(a.experts.routes);
-                rank_experts::plan_body::publishWarps(a.experts.routes, held, s.selected, [](int, const void *, const auto &) {});
-            }
-            if (!parked(s, 0))
-            {
-                const flow::Phase phase{memory.signals, parked(s, 1)};
-                phase.await(Opened, Schedule::kGrid);
-                phase.close();
+                const unsigned b = parked(s, 0), tag = parked(s, 1);
+                const flow::Phase phase{memory.signals, tag};
+                __syncthreads();
+                if (b == Schedule::kSwiGLU)
+                {
+                    phase.await(SharedGates, kStripes);
+                    const shared_fp8::SharedDownInput live(wave.gate);
+                    packSharedRow(wave, live);
+                    phase.arrive(SharedRow);
+                }
+                if (b == Schedule::kCoefficients)
+                {
+                    residual::finish(h, memory.residual, tag, a.mix.output, s.fold);
+                    if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
+                    phase.arrive(Coefficients);
+                    phase.await(Hidden, residual::kWorkers); // The readers normalize the row themselves; the declared output follows here.
+                    residual::publishHidden(h, memory.residual, s.fold[0]);
+                }
+                if (b == Schedule::kClerk)
+                {
+                    // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
+                    phase.await(Ranked, 1u);
+                    const auto held = rank_experts::plan_body::acquire(a.experts.routes);
+                    rank_experts::plan_body::publishWarps(a.experts.routes, held, s.selected, [](int, const void *, const auto &) {});
+                }
+                if (b == Schedule::kRanker)
+                {
+                    if (a.routes.selection.hashTable) rankGeneral(a, memory, tag, s);
+                    // All checks of the bank, now that nobody waits for them.
+                    if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
+                    phase.arrive(Ranked);
+                    phase.await(Opened, Schedule::kGrid);
+                    phase.close();
+                }
             }
         }
     }

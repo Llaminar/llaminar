@@ -148,7 +148,7 @@ namespace llaminar2::deepseek4::cuda::held_columns
      */
     template <class Matrices> __device__ __forceinline__ void preloadTeams(const Matrices &all, TeamScratch &s)
     {
-#pragma unroll
+#pragma unroll 1
         for (unsigned n = 0; n < TeamScratch::kUnits; ++n)
         {
             issueUnit(all, s, n);
@@ -268,6 +268,7 @@ namespace llaminar2::deepseek4::cuda::held_columns
                         }
                     }
                     join(); // Everybody has read these units.
+#pragma unroll 1
                     for (; issued <= last + kAhead; ++issued) issueUnit(all, s, issued);
                     *reinterpret_cast<float2 *>(&s.parts[2u * (n - from) + team][2u * t]) = make_float2(even, odd);
                 }

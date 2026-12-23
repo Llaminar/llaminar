@@ -95,8 +95,8 @@ namespace llaminar2::deepseek4::cuda::flow
         Signals &signals;
         unsigned tag; ///< See launchTag(). Kept here and nowhere else: a second form of the number would occupy one more register everywhere.
 
-        /** @return Counter of @p event in the bank of this launch. */
-        __device__ __forceinline__ std::uint32_t *counter(unsigned event) const { return &signals.arrivals[tag & 1u][event].value; }
+        /** @return Counter of @p event in the bank of this launch. Computed for every use, or the offset of the bank would occupy that register, too. */
+        __device__ __forceinline__ std::uint32_t *counter(unsigned event) const { return &signals.arrivals[again(tag) & 1u][event].value; }
         /** @brief Publish everything this block wrote. */
         __device__ __forceinline__ void arrive(unsigned event) const
         {

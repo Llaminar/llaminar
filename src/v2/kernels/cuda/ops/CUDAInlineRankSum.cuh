@@ -38,6 +38,7 @@ namespace llaminar2::cuda::inline_rank_sum
     {
         const auto packet = (std::uint64_t(epoch) << 32) | __float_as_uint(value);
         const auto at = slotOf(b, epoch, b.rank) + column;
+#pragma unroll 1
         for (int peer = 0; peer < b.layout.participants; ++peer)
             if (peer != b.rank)
                 asm volatile("st.relaxed.sys.global.u64 [%0], %1;"
@@ -69,6 +70,7 @@ namespace llaminar2::cuda::inline_rank_sum
     {
         const auto *inbox = reinterpret_cast<const std::uint64_t *>(b.endpoints[b.rank].inbox);
         float sum = 0.f;
+#pragma unroll 1
         for (int peer = 0; peer < b.layout.participants; ++peer)
         {
             float value = own;

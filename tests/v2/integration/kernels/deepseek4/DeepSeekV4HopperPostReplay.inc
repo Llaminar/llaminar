@@ -134,9 +134,22 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
         moved.down = matrix(i + 3, 2);
     }
 
+    // The first layers of the model do not rank their experts. The input token names them.
+    constexpr int vocabulary = 97;
+    DeviceBuffer<std::int32_t> table(vocabulary * topK), token(1);
+    {
+        std::vector<std::int32_t> names(table.count);
+        for (int t = 0; t < vocabulary; ++t)
+            for (int k = 0; k < topK; ++k) names[t * topK + k] = (t * 29 + k * 43) % experts;
+        upload(table, names);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+
     for (const bool shard : {false, true})
+    for (const bool hashed : {false, true})
     {
         SCOPED_TRACE(shard);
+        SCOPED_TRACE(hashed);
         auto &r = initial.front();
         r = complete;
         if (shard)
@@ -182,8 +195,9 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
                 .attention = reduced,
                 .ffnMix = {Floating{Floating::Encoding::FP32, mixer.data, mix, hc * width}, mixes.data, mix},
                 .ffnRead = read,
-                .router = {.gate = span(router), .experts = experts, .topK = topK, .selectionBias = bias.data, .routeScale = 1.125f,
-                    .logits = span(logits), .ids = span(ids), .weights = span(weights)},
+                .router = {.gate = span(router), .experts = experts, .topK = topK, .selectionBias = bias.data,
+                    .hashTable = hashed ? table.data : nullptr, .tokenIDs = hashed ? token.data : nullptr, .hashVocabulary = hashed ? vocabulary : 0,
+                    .routeScale = 1.125f, .logits = span(logits), .ids = span(ids), .weights = span(weights)},
                 .runtime = runtime.data,
                 .localOwnership = shard ? llaminar2::RoutedExpertRowExecutionPolicy::IntermediateShardLocal
                                         : llaminar2::RoutedExpertRowExecutionPolicy::FullyReplicatedLocal,
@@ -218,6 +232,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
                 if (peer && !flow) std::transform(other.begin(), other.end(), own.begin(), block.begin(), std::plus<float>{}); // in the order of the ranks
                 upload(wo, block);
                 upload(bias, favour);
+                upload(token, std::vector<std::int32_t>{std::int32_t(launch * 31u % vocabulary)});
                 upload(runtime, initial);
                 upload(owners, std::vector<int>(topK, -919));
                 for (auto *b : {&trunk, &mixes, &normalized, &ffnPost, &ffnComb, &gateScratch, &upScratch, &shared, &routed, &combined, &scales, &hiddenScales,

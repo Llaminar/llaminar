@@ -67,10 +67,11 @@ namespace llaminar2::deepseek4::decode_flow
     /** @brief Persistent memory of the pre-attention flow. */
     struct PreAttentionBank
     {
-        static constexpr unsigned kShortlist = 1024;
+        static constexpr unsigned kShortlist = 1024, kFoldChannels = 512;
         Signals signals;
         ResidualPackets residual;
         Packet shortlist[kShortlist];         ///< Selected identifiers in ascending order.
+        float folded[kFoldChannels];          ///< Fold of an interval of 128 positions, before its normalization.
         std::uint64_t discarded[kThreads];    ///< Results of rehearsals. Written by any block, read by none.
     };
     /** @brief Persistent memory of the post-attention flow. */
@@ -144,6 +145,9 @@ namespace llaminar2::deepseek4::decode_flow
         {
             TeamEntry e;
             unsigned columns = 0, units = 0;
+#if defined(__CUDACC__)
+#pragma unroll 1 // It runs while the block waits anyway. Copies would only take room in the first 64 KB of the kernel, see CUDADeepSeekV4PreAttentionFlow.cuh.
+#endif
             for (unsigned m = 0; m < matrices.count(); ++m)
             {
                 const unsigned half = matrices.isExact(m) ? 0u : 1u; // one more bit of the unit number
