@@ -2,8 +2,9 @@
 
 CPU-only results for DeepSeek-V4 and the proposals they support. Implemented: the
 [dense and grouped products](#dense-products-implemented-without-packed-weights) and the
-[attention and index scores](#attention-and-index-scores-implemented-in-tiles). The other proposals are not, and further CPU
-optimization is deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
+[attention and index scores](#attention-and-index-scores-implemented-in-tiles), and a better schedule for the
+[experts of a few rows](#routed-experts-of-a-few-rows). The other proposals are not, and further CPU optimization is deferred
+until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
 
 ## Test model and conditions
 
@@ -136,6 +137,26 @@ logits of a V4-Flash Q8_0 and a Vision-Exp Q8_K_XL slice (six layers) for six hi
 after a reset; beyond 2,048 tokens the index has to choose. `V2_Unit_DeepSeekV4CPUKernels` compares every instruction set
 with the loop over one key: all FP8 codes at all scales, partial tiles, groups of heads, ties, passes, thread counts and calls
 inside a team. Unmeasured: AVX2 speed. NEON runs the scalar chain.
+
+## Routed experts of a few rows
+
+A verifier evaluates two to six rows, which activate about 11 to 27 experts. The schedule for few rows splits Gate from Up to
+get enough tasks out of small experts, and hands all their values to other cores. Experts of at least 1,024 columns now run
+Gate, Up and SwiGLU as one task whenever that gives every worker four tasks. Smaller experts keep the split, and ordinary
+one-row decode has its own kernel (`CPUNativeQuantisedStandaloneMoE.cpp`).
+
+Median time of the stage per layer inside running servers (Release, six-layer slices with MXFP4 experts, 32 cores), with the
+two schedules alternating from call to call, about 560 calls each, December 23:
+
+| Rows | Active experts | Before | Now |
+|---:|---:|---:|---:|
+| 2 | 11 | 768 µs | 739 µs |
+| 3 | 15 | 1,244 µs | 1,072 µs |
+| 4 | 20 | 1,627 µs | 1,385 µs |
+| 5 (DSpark's draft block) | 21 | 2,043 µs | 1,413 µs |
+
+Six rows used the fused tasks already. `V2_Integration_RetainedCPUMegakernelReplay_*` compares every weight format with the
+serial projections on both sides of the boundary.
 
 ## Other byte-exact candidates
 

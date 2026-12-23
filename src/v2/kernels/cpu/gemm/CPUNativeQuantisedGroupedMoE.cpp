@@ -36,6 +36,50 @@ namespace
     constexpr int kStripMaxRows = 64;
     constexpr int kChunkCols = 64;
 
+    /** @brief How the grouped expert FFN shares its work among the team. Every schedule gives the same bits. */
+    enum class GroupedExpertSchedule : std::uint8_t
+    {
+        WholeExperts,    ///< One task runs Gate, Up, SwiGLU and Down of one expert strip.
+        BalancedColumns, ///< Gate and Up are separate column tasks, for few or small experts.
+        FusedColumns,    ///< One task runs Gate, Up and SwiGLU of 64 columns. Down follows.
+    };
+
+    /** @return Stable name for counters. */
+    constexpr const char *groupedExpertScheduleName(GroupedExpertSchedule schedule) noexcept
+    {
+        switch (schedule)
+        {
+        case GroupedExpertSchedule::WholeExperts: return "whole_experts";
+        case GroupedExpertSchedule::BalancedColumns: return "balanced_columns";
+        case GroupedExpertSchedule::FusedColumns: return "fused_columns";
+        }
+        return "invalid";
+    }
+
+    /**
+     * @brief Choose the schedule that keeps the team busy with the fewest hand-overs between cores.
+     * @param strips Whole-expert tasks, at most kStripMaxRows routes each.
+     * @param experts Active experts.
+     * @param routes Route rows of all experts.
+     * @param intermediate Output columns of Gate and Up.
+     * @param workers Team width.
+     * @details Whole experts need at least five waves of tasks. With 60 to 90 experts on 28 cores (two or three waves) they
+     * leave up to a quarter of the cores idle in the last wave, while column tasks still balance.
+     *
+     * Balanced columns get enough tasks out of few small experts, but they hand every Gate and Up value to another core.
+     * Wide experts fill the team with fused columns alone, from four tasks per worker on.
+     */
+    constexpr GroupedExpertSchedule chooseGroupedExpertSchedule(
+        std::size_t strips, std::size_t experts, int routes, int intermediate, int workers) noexcept
+    {
+        if (strips >= static_cast<std::size_t>(std::max(2, workers * 5))) return GroupedExpertSchedule::WholeExperts;
+        constexpr int wideExpert = 1024;
+        const auto fusedTasks = experts * static_cast<std::size_t>((intermediate + kChunkCols - 1) / kChunkCols);
+        const bool filled = intermediate >= wideExpert && fusedTasks >= 4u * static_cast<std::size_t>(workers);
+        return routes <= 32 && experts <= 32 && intermediate <= 4096 && !filled ? GroupedExpertSchedule::BalancedColumns
+                                                                                : GroupedExpertSchedule::FusedColumns;
+    }
+
     /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
     [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
     {
@@ -1187,20 +1231,14 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         const int rows = down_descriptors[e].rows;
         total_strip_tasks += static_cast<size_t>((rows + kStripMaxRows - 1) / kStripMaxRows);
     }
-    // Require >= 5 waves of whole-expert tasks before switching to coarse
-    // single-pass whole-expert scheduling; at ~60-90 CPU-tier experts on 28
-    // cores (2-3 waves), whole-expert scheduling leaves up to 25% of cores idle
-    // in the final wave plus Zipf tail stragglers, whereas chunked Phase1+Phase2
-    // yields 385+ / 1,540+ LPT-balanced tasks with zero extra DRAM weight reads.
-    const bool use_single_pass_expert_fused =
-        (total_strip_tasks >= static_cast<size_t>(std::max(2, workers * 5)));
+    const auto schedule = chooseGroupedExpertSchedule(total_strip_tasks, num_experts, route_rows, intermediate, workers);
 
     std::array<TileConfigCacheEntry, 16> tile_cache{};
     size_t tile_cache_count = 0;
-    const int whole_expert_rows = use_single_pass_expert_fused
+    const int whole_expert_rows = schedule == GroupedExpertSchedule::WholeExperts
         ? wholeExpertStripRows(down_descriptors, workers, isa) : 0;
 
-    if (use_single_pass_expert_fused)
+    if (schedule == GroupedExpertSchedule::WholeExperts)
     {
         single_pass_tasks.clear();
         int row_cursor = 0;
@@ -1304,7 +1342,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         };
         OMP_WORKSHARE_REGION(run_single_pass);
     }
-    else if (route_rows <= 32 && num_experts <= 32 && intermediate <= 4096)
+    else if (schedule == GroupedExpertSchedule::BalancedColumns)
     {
         // Balanced low-M decode path (e.g. M=1..4 hybrid GPU+CPU follower with
         // ~7-10 active experts on 28 physical cores):
@@ -1617,6 +1655,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     {
         phase1_tasks.clear();
         phase2_tasks.clear();
+        // Down takes five chunks per task, or fewer if that would leave less than four tasks per worker.
+        const int down_group = std::clamp(static_cast<int>(num_experts) * down_n_chunks / (4 * workers), 1, 5);
 
         int row_cursor = 0;
         for (size_t e = 0; e < num_experts; ++e)
@@ -1635,8 +1675,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
                 for (int c = 0; c < gate_n_chunks; ++c)
                     phase1_tasks.push_back({static_cast<int>(e), c, strip_begin, strip_rows});
-                for (int c = 0; c < down_n_chunks; c += 5)
-                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(5, down_n_chunks - c), strip_begin, strip_rows});
+                for (int c = 0; c < down_n_chunks; c += down_group)
+                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(down_group, down_n_chunks - c), strip_begin, strip_rows});
             }
             row_cursor += rows;
         }
@@ -1753,6 +1793,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
              {"intermediate", std::to_string(intermediate)},
              {"isa", isaLevelName(isa)},
              {"whole_expert_strip_rows", std::to_string(whole_expert_rows)},
+             {"schedule", groupedExpertScheduleName(schedule)},
              {"team_lifetime", "single_omp_fused_moe_ffn"}});
         PerfStatsCollector::addCounter(
             "kernel",
