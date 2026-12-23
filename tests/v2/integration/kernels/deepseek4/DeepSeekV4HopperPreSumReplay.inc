@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include "backends/BackendManager.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
