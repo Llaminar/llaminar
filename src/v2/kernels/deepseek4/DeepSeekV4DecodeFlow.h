@@ -83,6 +83,10 @@ namespace llaminar2::deepseek4::decode_flow
         Packet where[kRoutes][3][4];          ///< Addresses of Gate, Up and Down of the chosen experts.
         Packet order[2 * kRoutes];            ///< Per rank: place of its expert in the order they were found, and its weight.
         Packet gate[kTiles][kTileColumns];
+        /** Hidden row as E4M3 codes for the shared expert. The program with phases borrows the activation bank of the routed experts for it. Here a routed
+         *  expert may finish while a late block still reads the hidden row. */
+        alignas(16) std::uint8_t hiddenCodes[4096];
+        float hiddenFactors[32]; ///< Power of two of each 128 codes.
     };
     static_assert(sizeof(Signals) == 128 * (2 * Signals::kEvents + 1));
 

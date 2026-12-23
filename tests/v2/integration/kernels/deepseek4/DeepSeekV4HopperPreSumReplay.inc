@@ -257,7 +257,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             {
                 auto shared = randomVector(hidden, 1114, 0.125f);
                 upload(reducedFFN, shared);
-                const bool mapped = storage == IndexerStorage::MXFP4;
+                const bool mapped = flow ? guard == 1 : storage == IndexerStorage::MXFP4;
                 if (mapped)
                 {
                     const auto routes = randomVector(hidden, 1115, 0.0625f);
@@ -270,6 +270,18 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 inv.priorFFN = backend::IngressFFN{
                     {row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data},
                     mapped ? routedFFN.data : nullptr};
+            }
+            // With the whole grid the dataflow also exchanges both of its rows with another card. The reference reads and writes complete rows.
+            std::optional<ScriptedPeer> peer;
+            const auto peerPartial = randomVector(hidden, 1116, 0.0625f);
+            const bool receives = flow && guard == 4 && inv.priorFFN;
+            if (flow && guard == 4) peer.emplace(ratio == 4 ? 0 : 1, stream_);
+            if (receives)
+            {
+                auto complete = download(reducedFFN);
+                for (int i = 0; i < hidden; ++i) complete[i] += peerPartial[i];
+                upload(combinedFFN, complete);
+                inv.priorFFN->sum = peer->binding();
             }
             constexpr int window = 128, topK = 512, context = 1048576;
             const int scoreRows = guard == 1 ? 1 : 2;
@@ -333,6 +345,8 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 output.lowRank.weight = exact->outputA.wide.data;
                 std::get<backend::FloatingDecodeProjection>(output.outputWeights).weights = exact->outputB.wide.data;
             }
+            const auto complete = output;
+            if (peer) output.sum = peer->binding();
             const unsigned reserved = guard == 1 ? 1u : 0u;
             auto reserve = reserved ? llaminar2::NativeCoResidencyReservation::reserveProcessors(reserved)
                                     : llaminar2::NativeCoResidencyReservation::none();
@@ -458,14 +472,15 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             ASSERT_EQ(params.gridDim.x, std::min(compulsory, (sms - reserved) * blocks));
             // The independent graph consumes the original pre-added FP32 block.
             auto referenceIngress = inv;
-            if (referenceIngress.priorFFN && referenceIngress.priorFFN->routed)
+            if (referenceIngress.priorFFN && (referenceIngress.priorFFN->routed || receives))
             {
+                referenceIngress.priorFFN->sum = {};
                 referenceIngress.priorFFN->write.block = combinedFFN.data;
                 referenceIngress.priorFFN->routed = nullptr;
             }
             auto start = backend::DecodeIngressProgram::prepare(device, referenceIngress, 9u, reserve);
             auto middle = backend::NativeAttentionProgram::prepare(device, sparse, 9u, reserve);
-            auto finish = backend::DecodeOutputProgram::preparePartial(device, output, 9u, reserve);
+            auto finish = backend::DecodeOutputProgram::preparePartial(device, complete, 9u, reserve);
             llaminar2::CUDAGraphCapture independent(stream_, ordinal);
             ASSERT_TRUE(independent.beginCapture());
             start.record(stream_, 9u);
@@ -552,7 +567,10 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     upload(trunk, randomVector(trunk.count, 349 + pos, 0.23f));
                     upload(positions, std::vector<int>{pos});
                     upload(visits, std::vector<int>(visits.count));
+                    if (pass && receives) peer->deliver(peerPartial);
                     ASSERT_TRUE(capture.launch());
+                    if (pass && receives) ASSERT_TRUE(peer->retired());
+                    if (pass && peer) ASSERT_TRUE(peer->sent(download(sum).data() + 1));
                     checkDecodePreSum(visits, pass != 0);
                     save(&pos, 1);
                     vector(download(trunk));

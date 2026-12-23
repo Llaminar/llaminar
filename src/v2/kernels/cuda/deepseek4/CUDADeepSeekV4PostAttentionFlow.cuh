@@ -250,10 +250,10 @@ namespace
             __syncthreads();
         }
         /** @brief quantizeDecodeRow() for the normalized row, on kPackers blocks. */
-        __device__ __forceinline__ void packHidden(const PackedDecodePostArguments &a, const float *collapsed, const float (&gain)[4], unsigned packer, Slab &s)
+        __device__ __forceinline__ void packHidden(const PackedDecodePostArguments &a, Bank &memory, const float (&gain)[4], unsigned packer, Slab &s)
         {
             const unsigned lane = threadIdx.x & 31u, group = packer * 8u + (threadIdx.x >> 5);
-            auto *const codes = reinterpret_cast<unsigned char *>(a.experts.routed.codes);
+            const float *const collapsed = memory.residual.collapsed;
             float value[4], x[4], peak = 1e-4f;
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = collapsed[group * 128u + lane + i * 32u];
@@ -277,10 +277,10 @@ namespace
             for (unsigned step = 16; step != 0; step /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
             const auto bits = __float_as_uint(__fdiv_rn(peak, 448.f));
             const float scale = __uint_as_float((bits + 0x7fffffu) & 0x7f800000u);
-            if (!lane) a.experts.routed.scales[group] = scale;
+            if (!lane) memory.hiddenFactors[group] = scale;
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                codes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(x[i], scale))), __NV_SATFINITE, __NV_E4M3);
+                memory.hiddenCodes[group * 128u + lane + i * 32u] = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, __fdiv_rn(x[i], scale))), __NV_SATFINITE, __NV_E4M3);
         }
         /** @brief quantizeDecodeRow() for the shared SwiGLU row, in one block: eight groups of 128, one per warp. */
         __device__ __forceinline__ void packSharedRow(const shared_fp8::DecodeWave &w, const shared_fp8::SharedDownInput &live)
@@ -696,7 +696,7 @@ namespace
             const unsigned G = gridDim.x, t = threadIdx.x, b = decode_flow::logicalBlock(blockIdx.x, Schedule::kGrid);
             const auto &h = a.read;
             const shared_fp8::DecodeWave wave{h.output, a.sharedFP8.gate.codes, a.sharedFP8.gate.scales, a.sharedFP8.down.codes, a.sharedFP8.down.scales,
-                                              reinterpret_cast<unsigned char *>(a.experts.routed.codes), a.experts.routed.scales,
+                                              memory.hiddenCodes, memory.hiddenFactors,
                                               a.sharedFloating.gateScratch, a.sharedFloating.upScratch, a.sharedFloating.output, a.sharedFloating.operandLimit};
             if (G != Schedule::kGrid || h.hc != 4 || h.hidden != 4096 || h.head || !h.gain || a.mix.kind != native_projection::DecodeKind::F32 ||
                 a.mix.reduction != 16384 || a.mix.columns != 24 || a.routes.selection.experts != int(kExperts) || a.routes.selection.topK != int(kRoutes) ||
@@ -757,7 +757,7 @@ namespace
 #pragma unroll
                 for (unsigned i = 0; i < 4; ++i) gain[i] = h.gain[((b - Schedule::kFirstPacker) * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
                 phase.await(Hidden, residual::kWorkers);
-                packHidden(a, memory.residual.collapsed, gain, b - Schedule::kFirstPacker, s);
+                packHidden(a, memory, gain, b - Schedule::kFirstPacker, s);
                 phase.arrive(Packed);
             }
             if (b >= Schedule::kFirstRouter && b < Schedule::kFirstRouter + kRouters)
@@ -834,14 +834,14 @@ namespace
 #pragma unroll 1
                 for (unsigned r = kEarlyRoutes; r < kRoutes; ++r) holdDown(r, stripe, s);
                 if (t < 2u * kRoutes) s.order[t] = flow::collectWord(memory.order + t, parked(s, 1)); // Sent long ago, and not needed before the last sum.
+                // The sum of the attention output uses the same communicator. Its retirement, which precedes Coefficients, opens the exchange of this sum.
+                phase.awaitBoth(SharedRow, 1u, Coefficients, 1u);
                 const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, stripe * 16u);
-                phase.await(SharedRow, 1u);
                 const shared_fp8::SharedDownInput live(wave.gate);
                 projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, s.sharedOut);
                 phase.await(Gates, kTiles);
                 stageRouted(a, s.down);
                 const float routed = routedDown(s);
-                if (a.terminal.trunk.output) phase.await(Coefficients, 1u); // One card: the FFN output goes straight into the streams.
                 if (t < 16u)
                 {
                     const unsigned column = stripe * 16u + t;
@@ -849,7 +849,8 @@ namespace
                     wave.output[column] = shared;
                     a.terminal.routed[column] = routed;
                     a.terminal.combined[column] = combined;
-                    if (a.terminal.trunk.output) cuda_detail::publishHCColumn(a.terminal.trunk, 0u, static_cast<int>(column), combined);
+                    if (a.terminal.trunk.output) // One card: the FFN output goes straight into the streams.
+                        cuda_detail::publishHCColumn(a.terminal.trunk, 0u, static_cast<int>(column), combined);
                     if (a.experts.ffnSum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(a.experts.ffnSum, column, combined, epoch);
                 }
             }

@@ -114,6 +114,18 @@ namespace llaminar2::deepseek4::cuda::flow
             }
             __syncthreads();
         }
+        /** @brief Wait for two independent events for the price of one: each has a polling thread of its own. */
+        __device__ __forceinline__ void awaitBoth(unsigned event, unsigned count, unsigned other, unsigned otherCount) const
+        {
+            if (threadIdx.x < 2u)
+            {
+                const std::uint32_t *const arrived = counter(threadIdx.x ? other : event);
+                const unsigned expected = threadIdx.x ? otherCount : count;
+                for (unsigned polls = 0; loadAcquire(arrived) < expected; ++polls)
+                    if (polls > kPollLimit) __trap();
+            }
+            __syncthreads();
+        }
         /** @brief Prepare the next launch. One block, once every block has read the launch number and will not signal in the other bank. */
         __device__ __forceinline__ void close() const
         {

@@ -976,6 +976,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
+#include "DeepSeekV4ScriptedPeer.inc"
 #include "DeepSeekV4HopperPreSumReplay.inc"
 #include "DeepSeekV4GeneralPreSumReplay.inc"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.h"
