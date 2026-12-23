@@ -33,6 +33,8 @@ namespace
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
         bool allowsZeroOutput() const override { return true; }
         bool isGraphCapturable() const override { return program_.has_value(); }
+        /** @return The cold preparation on the capture stream seals the program, so capture may be planned before it. */
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
         StageBufferContract bufferContract() const override { return {}; }
 
         bool prepareGraphLaunch(IDeviceContext *context, void *stream) override
