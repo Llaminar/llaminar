@@ -11448,6 +11448,19 @@ set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
 add_executable(v2_test_deepseek4_real_drafter_cpu
     integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
 target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
+# A process with GPU contexts has one memory authority for life. On cards the target alone therefore runs as a test of its own,
+# and the test with speculation requires it and consumes its result.
+function(add_dsv4_drafter_test name environment)
+    if(NOT environment MATCHES "TOPOLOGY=cuda")
+        add_v2_test(${name} ENVIRONMENT "${environment}" ${ARGN})
+        return()
+    endif()
+    set(_file "${CMAKE_CURRENT_BINARY_DIR}/${name}.control.json")
+    add_v2_test(${name}_Control ENVIRONMENT "${environment};LLAMINAR_DSV4_DRAFTER_CONTROL=record:${_file}" ${ARGN})
+    add_v2_test(${name} ENVIRONMENT "${environment};LLAMINAR_DSV4_DRAFTER_CONTROL=compare:${_file}" ${ARGN})
+    set_property(TEST ${name}_Control APPEND PROPERTY FIXTURES_SETUP ${name})
+    set_property(TEST ${name} APPEND PROPERTY FIXTURES_REQUIRED ${name})
+endfunction()
 # The same public checks as on published weights, in seconds: tiny targets with a packed drafter that follows them.
 if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
     set(_topologies cpu)
@@ -11476,11 +11489,11 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
             list(GET _case 0 _method)
             list(GET _case 1 _phase)
             set(_source "${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/public/${_method}")
-            add_v2_test(V2_Integration_${_name}_${case}
+            add_dsv4_drafter_test(V2_Integration_${_name}_${case}
+                "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${_source};${_startup};LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
                     --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
                 LABELS "${_labels}"
-                ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${_source};${_startup};LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                 REQUIRED_FILES "${_source}/real-sources.json" "${_source}/target.gguf"
                 MPI_PROCS ${_ranks} ${_run} NO_MODELS TIMEOUT 300)
         endforeach()
@@ -11548,11 +11561,11 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                         set(_ranks 2)
                         set(_mpi "")
                     endif()
-                    add_v2_test(V2_Integration_CUDA_DeepSeekV4RealDrafter_${topology}_${case}
+                    add_dsv4_drafter_test(V2_Integration_CUDA_DeepSeekV4RealDrafter_${topology}_${case}
+                        "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                         COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
                             --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
                         LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
-                        ENVIRONMENT "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                         MPI_PROCS ${_ranks} ${_mpi} NO_MODELS CUDA_DEVICES ${_cards} RESOURCE_LOCK ${_gpus} TIMEOUT 7200)
                 endforeach()
             endif()

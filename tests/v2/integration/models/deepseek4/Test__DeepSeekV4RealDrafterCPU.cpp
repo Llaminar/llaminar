@@ -10,6 +10,12 @@
  * The speculative runner gets no MTP option at all, so it also proves automatic
  * discovery. Source files are authenticated by the campaign before this test opens them. Compare target-only and paired execution on the same
  * prefill partition, not cold against a different archived partition.
+ *
+ * A process with GPU contexts keeps one memory authority until it ends, so it cannot hold
+ * the target-only and the speculative runner in turn. LLAMINAR_DSV4_DRAFTER_CONTROL
+ * splits the check over two processes: `record:FILE` runs the target alone and writes what
+ * it observed, `compare:FILE` consumes that file and runs with speculation. Without the
+ * variable one process does both, as on the CPU.
  */
 #include "app/PromptImageEncoderFactory.h"
 #include "backends/BackendManager.h"
@@ -118,7 +124,62 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
     return out;
 }
 
-/** @brief Run both original loaders with matched independently observed request phases. */
+/** @brief Everything the speculative run is compared with. */
+struct Control
+{
+    Observation cold, prefix, partial;
+    std::vector<std::int32_t> promptIds, prefixIds;
+};
+
+/** @brief Which half of the check this process runs, and the file between the halves. */
+struct ControlExchange
+{
+    bool record = true, compare = true;
+    std::filesystem::path file;
+
+    /** @return The halves LLAMINAR_DSV4_DRAFTER_CONTROL asks for. @throws std::invalid_argument For another form. */
+    static ControlExchange fromEnvironment()
+    {
+        const char *value = std::getenv("LLAMINAR_DSV4_DRAFTER_CONTROL");
+        if (!value || !*value) return {};
+        const std::string text = value;
+        for (const std::string half : {"record:", "compare:"})
+            if (text.starts_with(half) && text.size() > half.size())
+                return {.record = half == "record:", .compare = half == "compare:", .file = text.substr(half.size())};
+        throw std::invalid_argument("LLAMINAR_DSV4_DRAFTER_CONTROL is record:FILE or compare:FILE");
+    }
+
+    /** @brief Write the control under the identity of its request, so another case cannot use it. */
+    void write(const std::string &identity, const Control &control) const
+    {
+        const auto item = [](const Observation &o) { return nlohmann::json{{"tokens", o.tokens}, {"logits", o.logits}}; };
+        std::ofstream out(file);
+        out << nlohmann::json{{"identity", identity}, {"cold", item(control.cold)}, {"prefix", item(control.prefix)},
+            {"partial", item(control.partial)}, {"prompt_ids", control.promptIds}, {"prefix_ids", control.prefixIds}};
+        if (!out.flush()) throw std::runtime_error("Cannot write the control to " + file.string());
+    }
+
+    /** @brief Read the control once and remove it: a later run needs a fresh one. */
+    Control take(const std::string &identity) const
+    {
+        std::ifstream in(file);
+        if (!in) throw std::runtime_error("No control from the target alone at " + file.string());
+        const auto json = nlohmann::json::parse(in);
+        in.close();
+        std::filesystem::remove(file);
+        if (json.at("identity") != identity) throw std::runtime_error("The control belongs to " + json.at("identity").dump());
+        const auto item = [&](const char *name) {
+            Observation o;
+            json.at(name).at("tokens").get_to(o.tokens);
+            json.at(name).at("logits").get_to(o.logits);
+            return o;
+        };
+        return {item("cold"), item("prefix"), item("partial"), json.at("prompt_ids").get<std::vector<std::int32_t>>(),
+            json.at("prefix_ids").get<std::vector<std::int32_t>>()};
+    }
+};
+
+/** @brief Run the target alone and with its drafter on matched, independently observed request phases. */
 void verifyPublicSpeculation(bool vision)
 {
     const char *path = std::getenv("LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY");
@@ -211,9 +272,11 @@ void verifyPublicSpeculation(bool vision)
         if (topology.ranks > 1) runner.shutdownMPIWorkers();
     };
     const SamplingParams greedy{.temperature = 0.f, .seed = 42};
-    Observation coldControl, prefixControl, partialControl;
-    std::vector<std::int32_t> promptIds, prefixIds;
-    serve(false, [&](OrchestrationRunner &ordinary) {
+    const auto exchange = ControlExchange::fromEnvironment();
+    const auto identity = nlohmann::json{topology.name, target, vision, inputs.at("prompt"), context, kOutputs}.dump();
+    Control control;
+    auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds] = control;
+    if (exchange.record) serve(false, [&](OrchestrationRunner &ordinary) {
         ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
         const auto encoder = encoderFor(ordinary);
@@ -223,7 +286,11 @@ void verifyPublicSpeculation(bool vision)
         prefixIds = prefix.tokens;
         coldControl = observe(ordinary, longer, greedy);
         ASSERT_EQ(coldControl.tokens.size(), kOutputs);
-        if (!topology.prefixes) return;
+        if (!topology.prefixes)
+        {
+            if (!exchange.compare) exchange.write(identity, control);
+            return;
+        }
         ASSERT_EQ(coldControl.prefix.matched_tokens, 0);
         ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
         prefixControl = observe(ordinary, prefix, greedy);
@@ -232,10 +299,12 @@ void verifyPublicSpeculation(bool vision)
         ASSERT_TRUE(partialControl.prefix.partial_hit && !partialControl.prefix.terminal_logits_restored);
         ASSERT_EQ(prefixControl.tokens.size(), kOutputs);
         ASSERT_EQ(partialControl.tokens.size(), kOutputs);
+        if (!exchange.compare) exchange.write(identity, control);
     });
-    if (::testing::Test::HasFailure()) return;
+    if (::testing::Test::HasFailure() || !exchange.compare) return;
 
     serve(true, [&](OrchestrationRunner &paired) {
+    if (!exchange.record) control = exchange.take(identity);  // Only the rank that issues requests reads it.
     const auto &speculation = paired.executionPlan().speculation;
     ASSERT_TRUE(speculation) << "the embedded drafter must be found and enabled without an option";
     EXPECT_EQ(drafterMethodName(speculation->method()), method);
