@@ -64,15 +64,6 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
     const auto map_cells = CPUStorageRoot<Chunk>(
         chunkCapacity(geometry), PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     const auto banks = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    // The effective-use journal is admitted metadata of THIS instance: one
-    // slot per live incarnation, priced by the same authority so the instance
-    // plan BOM stays exact (no hidden heap allocation outside PMA).
-    const auto lease_cells = CPUStorageRoot<EffectiveUseJournal::LeaseCell>(
-        geometry.bank_count * geometry.readers_per_bank,
-        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    const auto replica_records = CPUStorageRoot<EffectiveUseJournal::ReplicaRecord>(
-        geometry.bank_count,
-        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     auto total = frame_cells;
     // Checked accumulation (no overflow on any metadata term).
     for (const auto term : {index_cells, map_cells, banks})
@@ -81,13 +72,7 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
             throw std::overflow_error("CPU page-table physical BOM overflows");
         total += term;
     }
-    const auto cells_and_banks = total;
-    if (lease_cells > std::numeric_limits<std::size_t>::max() - cells_and_banks)
-        throw std::overflow_error("CPU page-table physical BOM overflows");
-    const auto with_cells = cells_and_banks + lease_cells;
-    if (replica_records > std::numeric_limits<std::size_t>::max() - with_cells)
-        throw std::overflow_error("CPU page-table physical BOM overflows");
-    return with_cells + replica_records;
+    return total;
 }
 std::shared_ptr<CPUFP32PagedKVTable> CPUFP32PagedKVTable::create(std::shared_ptr<PhysicalMemoryAuthority> authority,
     DeviceId device, CPUFP32PagedKVTableGeometry geometry, CPUStoragePlacement placement)
@@ -134,17 +119,6 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         banks_[i] = Bank{.next_free = free_bank_};
         free_bank_ = static_cast<int>(i);
     }
-    // Lease cells (concurrency) and replica records (retained incarnations)
-    // are both admitted by the same authority and priced in physicalBytes, so
-    // no heap allocation exists outside PMA and the instance BOM is exact.
-    use_cells_ = CPUStorageRoot<EffectiveUseJournal::LeaseCell>(
-        geometry.bank_count * geometry.readers_per_bank,
-        PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
-    use_records_ = CPUStorageRoot<EffectiveUseJournal::ReplicaRecord>(
-        geometry.bank_count,
-        PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
-    if (!effective_use_.bind(use_cells_, use_records_))
-        throw std::logic_error("CPU page-table effective-use journal bind failed");
     // Placement array construction starts real object lifetimes in the exact
     // admitted root; inactive cells own no pages and allocate no payload.
     free_descriptor_count_ = geometry.frame_capacity;
@@ -443,9 +417,6 @@ void CPUFP32PagedKVTable::clear(size_t bank) noexcept
     if (state.phase == Phase::Free || !occupied_banks_) std::terminate();
     releaseChunk(state.root, chunk_height_);
     releaseDescriptorSeat(state);
-    // Nobody can touch a root that is gone. Its use record returns now, or with
-    // the last lease that is still open. There are only as many records as roots.
-    if (state.phase == Phase::Published) (void)effective_use_.retireReplica(state.version);
     state = Bank{.next_free = free_bank_};
     free_bank_ = static_cast<int>(bank);
     --occupied_banks_;
@@ -468,49 +439,6 @@ std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate(s
     seated_descriptors_ += new_descriptors;
     return Update(std::move(self), bank, state.version);
 }
-
-// S4 exit: the finite-issuance reservation machinery is deleted. Accepted
-// work is guarded by the physical pool frame grant + the live root capacity;
-// identity issuance is a monotonic u64 serial. No compatibility shim remains.
-std::optional<EffectiveUseLease> CPUFP32PagedKVTable::touchEffectiveUse(
-    const Snapshot &snapshot)
-{
-    // AUTHENTICATE the touch against the actual published bank BEFORE issuing
-    // a lease: a burned or unpublished version is not a successful attachment,
-    // and a foreign table never admits anything. The lease (not the snapshot)
-    // carries the full identity, so acknowledgement stays authoritative even
-    // after the bank clears and no snapshot mutation exists.
-    if (snapshot.table_.get() != this || snapshot.bank_ >= banks_.size())
-        return std::nullopt;
-    auto &state = banks_[snapshot.bank_];
-    if (state.phase != Phase::Published ||
-        state.version != snapshot.version_ || !state.pages)
-        return std::nullopt;
-    // Ordinal exhaustion is TERMINAL and rejects BEFORE incrementing (no wrap
-    // re-issue; the counter is never mutated on the sealed path).
-    if (effective_use_sequence_ >= std::numeric_limits<std::uint64_t>::max() - 1)
-        return std::nullopt;
-    // The ordinal is minted ONLY when the journal admits the touch: a
-    // refused attempt (journal full, foreign, obsolete) consumes NO ordinal,
-    // so the identity space is never burned by failed proposals (R14 note).
-    // The candidate is the strictly next value; the assignment below happens
-    // only on admission, and the serving session is the single table owner.
-    const auto sequence = effective_use_sequence_ + 1;
-    // The replica incarnation is the PUBLISHED VERSION (monotonic, never
-    // recycled): the bank INDEX is reused after retirement and can never
-    // authenticate an incarnation. Journal refusal leaves no lease.
-    // The lease retains THIS TABLE as its lifetime token, so journal storage
-    // can never be freed while a lease is outstanding.
-    auto lease = effective_use_.touch(EffectiveUseReceipt{
-        .content_version=state.version, .table_version=state.version,
-        .replica_incarnation=state.version, .sequence=sequence},
-        shared_from_this());
-    if (lease)
-        effective_use_sequence_ = sequence; // Admitted: consume the ordinal.
-    return lease;
-}
-
-
 
 void CPUFP32PagedKVTable::closeBorrowers(const Snapshot &snapshot)
 {
@@ -539,81 +467,6 @@ CPUFP32PagedKVTable::Update &CPUFP32PagedKVTable::Update::operator=(Update &&oth
     if (this != &other) { release(); table_ = std::move(other.table_); bank_ = other.bank_; version_ = other.version_; }
     return *this;
 }
-void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &archive,
-    PhysicalPagePool::Grant &grant, int page_tokens, std::uint64_t trust_domain,
-    std::uint64_t ancestry_id)
-{
-    if (!table_) throw std::logic_error("CPU page-table prefix attach uses an empty update");
-    // Provenance gate before any mutation: FP32 attention only, exact
-    // heads/dimension must match the declared table geometry, and the
-    // authenticated trust domain / ancestry must agree with the caller.
-    if (table_->geometry_.format != KVStorageFormat::FP32 || archive.empty() ||
-        archive.meta().format != KVStorageFormat::FP32 || archive.meta().family != KVCacheFamily::AttentionOnly)
-        throw std::invalid_argument("Archived prefix attach requires a nonempty FP32 attention section");
-    if (trust_domain != archive.meta().trust_domain)
-        throw std::invalid_argument("Archived prefix trust domain disagrees with the authenticated isolation policy");
-    if (ancestry_id != archive.meta().ancestry_id)
-        throw std::invalid_argument("Archived prefix ancestry disagrees with the required exact provenance");
-    auto &state = table_->require(bank_, version_, Phase::Preparing);
-    const auto block = table_->geometry_.page_tokens;
-    // A portable archive may supply one final page shorter than either block
-    // size: both partitions then name the same extent. Reject a different
-    // multi-page partition before materializing any payload.
-    if (page_tokens <= 0 || state.rows % block != 0 ||
-        (page_tokens != block &&
-         archive.meta().rows > static_cast<std::size_t>(std::min(page_tokens, block))) ||
-        archive.meta().rows > static_cast<std::size_t>(std::numeric_limits<int>::max() - state.rows))
-        throw std::invalid_argument("Archived prefix is incompatible with the table's admitted shape");
-    // Complete checks precede payload writes, including shape agreement
-    // with any page already staged in the destination.
-    if (state.pages)
-    {
-        const auto first_ordinal = table_->pageOrdinal(state, 0);
-        if (first_ordinal >= table_->geometry_.frame_capacity ||
-            table_->descriptor(first_ordinal).page.heads() != archive.meta().heads ||
-            table_->descriptor(first_ordinal).page.dimension() != archive.meta().dimension)
-            throw std::invalid_argument("Archived prefix provenance disagrees with the staged destination geometry");
-    }
-    // COMPLETE preflight before a single byte is staged (atomicity across the
-    // table and the caller's grant): the archive's exact page count must fit
-    // the remaining metadata cells and the grant's protected growth, and the
-    // caller's physical authority must be this table's original authority.
-    // materialize() itself rechecks its own grant growth before assignment.
-    const std::size_t pages_needed = archive.pageCount(page_tokens);
-    if (pages_needed > table_->geometry_.page_capacity - state.pages)
-        throw std::invalid_argument("Archived prefix exceeds the admitted table metadata cells");
-    if (grant.issuer() != table_->authority_.get())
-        throw std::invalid_argument("Archived prefix materialization has a foreign physical authority");
-    if (pages_needed > grant.remainingCommitment())
-        throw std::invalid_argument("Archived prefix materialization grant lacks protected growth");
-    // Private materialization under the caller grant; the returned pages are
-    // moved into this update. No sampler/RNG/history/placement state is
-    // restored by this attachment — only native K/V bytes enter the bank.
-    auto pages = archive.materialize(grant, page_tokens);
-    const auto original_pages = state.pages;
-    const auto original_rows = state.rows;
-    try
-    {
-        for (auto &page : pages)
-            append(std::move(page));
-    }
-    catch (...)
-    {
-        // Roll back only the appended entries. The caller still owns the
-        // destination grant and the original staged prefix is untouched.
-        if (state.pages != original_pages)
-        {
-            if (original_pages)
-                table_->trimChunks(state.root, table_->chunk_height_, original_pages - 1);
-            else
-                table_->releaseChunk(std::exchange(state.root, Chunk::kEmpty), table_->chunk_height_);
-            state.pages = original_pages;
-            state.rows = original_rows;
-        }
-        throw;
-    }
-}
-
 void CPUFP32PagedKVTable::Update::retainFullPrefix(const Snapshot &source, std::size_t full_pages)
 {
     if (!table_) throw std::logic_error("CPU page-table prefix fork uses an empty update");

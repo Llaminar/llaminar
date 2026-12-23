@@ -10144,10 +10144,7 @@ add_executable(v2_test_cpu_flash_attention_kernel_t
     unit/kernels/cpu/attention/Test__CPUQ16PagedKVReplay.cpp
     unit/kernels/cpu/attention/Test__CPUFlashAttentionPagedRunner.cpp
     unit/kernels/cpu/attention/Test__CPUFP32PagedKVTable.cpp
-    unit/kernels/cpu/attention/Test__PooledAppendReplay.cpp
-    unit/kernels/cpu/attention/Test__CPUFP32PagedKVAppend.cpp
-    unit/kernels/cpu/attention/Test__PagedKVArchive.cpp
-    unit/kernels/cpu/attention/Test__EffectiveUseOrdering.cpp)
+    unit/kernels/cpu/attention/Test__PooledAppendReplay.cpp)
 target_include_directories(v2_test_cpu_flash_attention_kernel_t PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(v2_test_cpu_flash_attention_kernel_t
     llaminar2_core
@@ -10203,40 +10200,12 @@ add_v2_test(V2_Integration_PooledKVBlockForwardLifecycle
     MPI_PROCS 1 NO_MODELS TIMEOUT 60
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledKVBlockForwardLifecycle)
-add_v2_test(V2_Integration_CPUFP32PagedKVAppendContract
-    COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
-        --gtest_filter=CPUFP32PagedKVAppend.*
-    LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Ownership;Regression;ProductionTestPreflight"
-    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
-    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 add_v2_test(V2_Integration_PhysicalPagePoolSharingContract
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
         --gtest_filter=PhysicalPagePoolSharing.*
     LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Ownership;Sharing;COW;Regression;ProductionTestPreflight"
     NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFP32PagedKVAppendContract)
-add_v2_test(V2_Integration_PagedKVArchiveContract
-    COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
-        --gtest_filter=PagedKVArchive.*:PagedKVSection.*
-    LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Archive;Provenance;Regression;ProductionTestPreflight"
-    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
-    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVArchiveContract)
-add_v2_test(V2_Integration_EffectiveUseOrderingContract
-    COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
-        --gtest_filter=EffectiveUseOrdering.*
-    LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Prefix;Retention;Regression;ProductionTestPreflight"
-    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
-    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_EffectiveUseOrderingContract)
-add_v2_test(V2_Integration_PageTableAdmissionContract
-    COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
-        --gtest_filter=PageTableAdmission.*
-    LABELS "V2;Integration;CPU;DeviceFree;Planning;Contract;Admission;Conservation;Regression;ProductionTestPreflight"
-    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
-    ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PageTableAdmissionContract)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PhysicalPagePoolSharingContract)
 # MTP verification publishes only accepted rows: visible-prefix commits and
 # the exact return of unassigned promises.
@@ -10247,13 +10216,6 @@ add_v2_test(V2_Integration_PhysicalPagePoolVisibleCommitContract
     NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PhysicalPagePoolVisibleCommitContract)
-add_v2_test(V2_Integration_CompletionWitnessContract
-    COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
-        --gtest_filter=CompletionWitness.*
-    LABELS "V2;Integration;CPU;DeviceFree;Planning;Contract;Witness;Conservation;Regression;ProductionTestPreflight"
-    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
-    ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CompletionWitnessContract)
 # Flash-attention entry points admit banks, head mapping and output
 # disjointness before any team, returning false without writes otherwise:
 # raw batches, native request batches and Q16 tensor/verifier entries admit
@@ -18838,13 +18800,6 @@ add_v2_test(V2_Integration_PagedKVInstanceContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;PagedKV;Instance;Admission;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVInstanceContract)
-add_executable(v2_test_pooled_binding_import unit/kernels/cpu/attention/Test__PooledBindingImport.cpp)
-target_link_libraries(v2_test_pooled_binding_import llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_PooledBindingImport
-    COMMAND $<TARGET_FILE:v2_test_pooled_binding_import>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PagedKV;Pooled;Import;Restore;Provenance;Ownership;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledBindingImport)
 add_executable(v2_test_retention_owner unit/prefix_cache/Test__RetentionOwner.cpp)
 target_link_libraries(v2_test_retention_owner llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Integration_RetentionOwner
@@ -18858,12 +18813,6 @@ add_v2_test(V2_Integration_PagedKVInstanceFactory
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;PagedKV;Instance;Factory;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVInstanceFactory)
-add_v2_test(V2_Integration_AllResourceCompletionWitness
-    COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
-        --gtest_filter=AllResourceCompletionWitness.*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;Witness;AllResource;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_AllResourceCompletionWitness)
 add_v2_test(V2_Integration_PagedKVTierConfig
     COMMAND $<TARGET_FILE:v2_test_paged_kv_tier_config>
         --gtest_filter=PagedKVTierConfig.*
@@ -34408,13 +34357,10 @@ add_executable(v2_test_physical_memory_authority
     unit/planning/Test__PhysicalPagePoolVisibleCommit.cpp
     unit/planning/Test__PagedKVPoolGeometry.cpp
     unit/planning/Test__PagedKVInstancePlan.cpp
-    unit/planning/Test__AllResourceCompletionWitness.cpp
     unit/planning/Test__PagedKVInstance.cpp
     unit/planning/Test__PagedKVInstanceFactory.cpp
     unit/planning/Test__PagedKVInstance.cpp
     unit/planning/Test__PagedKVInstanceFactory.cpp
-    unit/planning/Test__CompletionWitness.cpp
-    unit/planning/Test__PageTableAdmission.cpp
     unit/planning/Test__PhysicalMemoryRankHostPool.cpp
     unit/planning/Test__NativeStoragePreparing.cpp
     unit/backends/Test__PreparedGPUWorkerThread.cpp
@@ -34437,9 +34383,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${PMA_TRACE_ROOT}/private_tables_v2.txt"
     "${PMA_TRACE_ROOT}/attention_append_fp32_v2.txt"
     "${PMA_TRACE_ROOT}/private_sharing_v1.txt"
-    "${PMA_TRACE_ROOT}/private_witness_v1.txt"
-    "${PMA_TRACE_ROOT}/private_combined_v1.txt"
-    "${PMA_TRACE_ROOT}/private_prefix_v1.txt"
     "${PMA_TRACE_ROOT}/pooled_append_decode_v1.txt")
 file(READ "${PMA_TRACE_ROOT}/private_ownership_v1.txt" PMA_OWNERSHIP_TRACE)
 file(READ "${PMA_TRACE_ROOT}/private_append_v1.txt" PMA_APPEND_TRACE)
@@ -34448,11 +34391,6 @@ file(READ "${PMA_TRACE_ROOT}/attention_fp32_v1.txt" PMA_ATTENTION_TRACE)
 file(READ "${PMA_TRACE_ROOT}/private_tables_v2.txt" PMA_TABLE_TRACE)
 file(READ "${PMA_TRACE_ROOT}/attention_append_fp32_v2.txt" PMA_APPEND_ATTENTION_TRACE)
 file(READ "${PMA_TRACE_ROOT}/private_sharing_v1.txt" PMA_SHARING_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_witness_v1.txt" PMA_WITNESS_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_combined_v1.txt" PMA_COMBINED_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_prefix_v1.txt" PMA_PREFIX_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_effective_use_v1.txt" PMA_EFFECTIVE_USE_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_end_to_end_v1.txt" PMA_END_TO_END_TRACE)
 file(READ "${PMA_TRACE_ROOT}/pooled_append_decode_v1.txt" POOLED_APPEND_DECODE_TRACE)
 configure_file("${PMA_TRACE_ROOT}/PhysicalPagePoolTraceData.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/PhysicalPagePoolTraceData.h" @ONLY)
@@ -34481,14 +34419,14 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFP32PagedKVView
 # Initial private page grants: no native kernel or serving cutover yet.
 add_v2_test(V2_Integration_PMAPagePoolUnpublishedContract
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
-        --gtest_filter=PhysicalMemoryAuthority.PagePoolUnpublishedCommitmentLifecycle:PhysicalMemoryAuthority.PagePoolPrivatePinsDeferRealRetirement:PhysicalMemoryAuthority.PagePoolMultiClassAdmissionIsAtomic:PhysicalMemoryAuthority.PagePoolGeometryAndConstructionRollback:PhysicalMemoryAuthority.PagePoolExclusiveAppendPublicationLifecycle:PhysicalMemoryAuthority.PagePoolRegisteredReadersCloseBeforeRetirement:PhysicalMemoryAuthority.PagePoolPrivateFrameReturnIsGenerationQualified
+        --gtest_filter=PhysicalMemoryAuthority.PagePoolUnpublishedCommitmentLifecycle:PhysicalMemoryAuthority.PagePoolPrivatePinsDeferRealRetirement:PhysicalMemoryAuthority.PagePoolGeometryAndConstructionRollback:PhysicalMemoryAuthority.PagePoolExclusiveAppendPublicationLifecycle:PhysicalMemoryAuthority.PagePoolRegisteredReadersCloseBeforeRetirement:PhysicalMemoryAuthority.PagePoolPrivateFrameReturnIsGenerationQualified
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Planning;PhysicalMemoryAuthority;Contract;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PMAPagePoolUnpublishedContract)
 add_v2_test(V2_Integration_PMAPagePoolUnpublishedReplay
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
-        --gtest_filter=PhysicalMemoryAuthority.PagePoolRecordedUnpublishedOwnershipReplay:PhysicalMemoryAuthority.PagePoolRecordedTableBanksReplayExactly:PhysicalMemoryAuthority.PagePoolRecordedEffectiveUseLifecycleReplayExactly:PhysicalMemoryAuthority.PagePoolTableReplayRejectsAlteredStateAndObservations:PhysicalMemoryAuthority.PagePoolReplayRejectsIncompleteInitialState
+        --gtest_filter=PhysicalMemoryAuthority.PagePoolRecordedUnpublishedOwnershipReplay:PhysicalMemoryAuthority.PagePoolRecordedTableBanksReplayExactly:PhysicalMemoryAuthority.PagePoolTableReplayRejectsAlteredStateAndObservations:PhysicalMemoryAuthority.PagePoolReplayRejectsIncompleteInitialState
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Planning;PhysicalMemoryAuthority;Replay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")

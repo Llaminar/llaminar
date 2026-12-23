@@ -335,7 +335,6 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
     auto page = writePage(*grant, bytes);
     grant.reset();
     EXPECT_THROW(page.registerRead(), std::logic_error);
-    EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 1u);
 
     // Drop the new group while the publication still pins the bytes, then
     // re-form it. Neither transition acquires a second physical frame.
@@ -345,8 +344,6 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
         auto peer = shared.cloneForBorrow();
         EXPECT_EQ(shared.frameIdentity(), page.frameIdentity());
         EXPECT_EQ(peer.frameIdentity(), page.frameIdentity());
-        EXPECT_EQ(fx.pool->physicalBaseOccupancy().shared_frames, 1u);
-        EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 0u);
         EXPECT_FALSE(fx.pool->tryAdmit(1));
         auto reader = peer.registerRead();
         EXPECT_EQ(std::memcmp(reader.beginCPU().data(), bytes, sizeof(bytes)), 0);
@@ -357,8 +354,6 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
     page = {};
     EXPECT_FALSE(fx.pool->tryAdmit(1));
     last = {};
-    EXPECT_EQ(fx.pool->physicalBaseOccupancy().shared_frames, 0u);
-    EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 0u);
     EXPECT_TRUE(fx.pool->tryAdmit(1));
 }
 

@@ -24,7 +24,6 @@
  */
 #pragma once
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
-#include "kernels/cpu/attention/PagedKVArchive.h"
 #include <memory>
 #include <optional>
 #include <span>
@@ -246,10 +245,6 @@ public:
         ResidentPrefix &operator=(ResidentPrefix &&) noexcept = default;
         /** @return The visible row boundary, or zero after custody has moved. */
         int rows() const noexcept { return snapshot_.valid() ? rows_ : 0; }
-        /** @return The original producer publication, not the backing's replica incarnation. */
-        PagedKVSnapshotRef producer() const noexcept { return rows() ? producer_ : PagedKVSnapshotRef{}; }
-        /** @return The retained replica's incarnation for effective-use ordering. */
-        std::uint64_t backingVersion() const noexcept { return rows() ? snapshot_.version() : 0; }
         /** @return The original immutable snapshot authority (never empty when rows() > 0). */
         const CPUFP32PagedKVTable::Snapshot &snapshot() const noexcept { return snapshot_; }
         /** @return Participant-local layer count sharing every retained frame. */
@@ -271,22 +266,15 @@ public:
         std::vector<std::span<const std::byte>> pageBytes(std::size_t page) const;
         /** @return The first @p pages whole pages as a backing of their own, or empty without a free root. */
         std::optional<ResidentPrefix> firstPages(std::size_t pages) const;
-        /**
-         * @brief Export one named layer of the backing exactly.
-         * @return A provenance-free section of the retained snapshot; the
-         * caller stamps the route's trust/ancestry before any store write.
-         */
-        std::optional<PagedKVArchive> exportLayer(int layer) const;
     private:
         friend class PooledKVBlockForward;
         ResidentPrefix(const PooledKVBlockForward &owner,
-            CPUFP32PagedKVTable::Snapshot snapshot, int rows, PagedKVSnapshotRef producer);
-        /** @brief Another root with the geometry and producer of @p like. */
+            CPUFP32PagedKVTable::Snapshot snapshot, int rows);
+        /** @brief Another root with the geometry of @p like. */
         ResidentPrefix(const ResidentPrefix &like, CPUFP32PagedKVTable::Snapshot snapshot, int rows);
         CPUFP32PagedKVTable::Snapshot snapshot_;
         CPUFP32PagedKVTable *table_;
         const PhysicalPagePool *pool_;
-        PagedKVSnapshotRef producer_;
         int rows_, heads_, dimension_, block_;
         KVStorageFormat format_;
         PagedKVPageRole role_;
@@ -349,13 +337,6 @@ public:
      * @return False if the extent is invalid or the replacement cannot be admitted.
      */
     bool truncate(int rows);
-    /**
-     * @brief Authenticate all layer sections before materializing any all-layer destination.
-     * @return False on provenance, geometry, membership or admission refusal.
-     */
-    bool importPrefix(std::span<const PagedKVArchive> layers,
-        std::uint64_t trust_domain, std::uint64_t ancestry,
-        std::optional<std::size_t> max_visible_rows = std::nullopt);
     /** @brief One authenticated root paired with its original retaining snapshot. */
     struct Publication
     {
@@ -366,8 +347,6 @@ public:
     };
     /** @return The original live publication, empty before the first successful forward. */
     const Publication &publication() const noexcept { return current_; }
-    /** @return One exact native layer for the retained tier, never in-flight data. */
-    std::optional<PagedKVArchive> exportLayer(int layer) const;
     /** @return The original pool used for cross-seat graph admission. */
     PhysicalPagePool *pool() const noexcept { return &pool_; }
     /** @return The original publication authority. */
@@ -392,8 +371,6 @@ public:
     std::uint64_t cursorEpoch() const noexcept { return cursor_epoch_; }
     /** @return Absolute next append position from the committed root. */
     int position() const noexcept { return position_; }
-    /** @return Exact source publication of a resident attachment, not a hash or a layer-list. */
-    PagedKVSnapshotRef prefixAncestor() const noexcept { return ancestor_; }
 
 private:
     struct WriteCell
@@ -422,8 +399,7 @@ private:
     void addWrite(PhysicalPagePool::AppendPlan write, int rows, int prefix_rows,
         std::optional<PhysicalPagePool::FrameHandle> fresh_frame);
     /** @brief Attach complete existing chunks, copying at most one clipped private block. */
-    bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
-        PagedKVSnapshotRef ancestor);
+    bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows);
     /** @brief Notify graph cursor consumers of an out-of-forward positional change. */
     void advanceCursorEpoch() noexcept;
     /** @brief Publish the complete root and retire the old admission frontier. */
@@ -443,8 +419,6 @@ private:
     PhysicalPagePool::StagedLayer *borrows_ = nullptr;
     Publication current_;
     std::uint64_t cursor_epoch_ = 0;
-    PagedKVSnapshotRef ancestor_;
-    std::optional<EffectiveUseLease> pending_prefix_use_; ///< Retires at the first committed consumer or abandonment.
     std::optional<PhysicalPagePool::Grant> private_tail_grant_;
     std::optional<PhysicalPagePool::Grant> fresh_grant_;
     std::optional<CPUFP32PagedKVTable::Update> update_;

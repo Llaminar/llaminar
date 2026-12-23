@@ -13,7 +13,7 @@
  */
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
 #include "PhysicalPagePoolTraceData.h"
-#include "kernels/cpu/attention/CPUFP32PagedKVAppend.h"
+#include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include <gtest/gtest.h>
 #include <bit>
 #include <cstdlib>
@@ -37,6 +37,23 @@ struct PagedFP32Trace
     int first_append_rows = 8;
     std::vector<float> query, key, value, expected;
 };
+/** @brief Write separated K and V rows into one page, behind an earlier part of it if there is one. */
+CPUFP32KVPage writePage(PhysicalPagePool::Grant &grant, PhysicalPagePool::FrameHandle frame, const CPUFP32KVPage *tail,
+    std::span<const float> keys, std::span<const float> values, int heads, int dimension)
+{
+    const auto width = static_cast<std::size_t>(heads * dimension);
+    const auto prefix = tail ? tail->storage() : std::span<const std::byte>{};
+    auto plan = grant.prepareFreshWrite(frame, prefix.size() + 2 * keys.size_bytes());
+    if (!plan) throw std::logic_error("Recorded native page writer refused");
+    if (!prefix.empty()) plan->copyNext(prefix);
+    for (std::size_t row = 0; row < keys.size(); row += width)
+    {
+        plan->copyNext(std::as_bytes(keys.subspan(row, width)));
+        plan->copyNext(std::as_bytes(values.subspan(row, width)));
+    }
+    return CPUFP32KVPage(plan->commit(), heads, dimension);
+}
+
 /** @brief Capture/replay actual native paged execution, never reconstruct a contiguous history. */
 std::vector<float> execute(const PagedFP32Trace &trace)
 {
@@ -73,19 +90,14 @@ std::vector<float> execute(const PagedFP32Trace &trace)
             if (page == 0)
             {
                 appended = static_cast<size_t>(trace.first_append_rows);
-                tail = appendCPUFP32KVPage(*request, frames.at(trace.scratch_frame), {
-                    .keys=std::span(trace.key).subspan(first * width, appended * width),
-                    .values=std::span(trace.value).subspan(first * width, appended * width),
-                    .heads=trace.kv_heads, .dimension=trace.dimension, .page_tokens=trace.page_tokens});
-                if (!tail) throw std::logic_error("Recorded native partial writer refused");
+                tail = writePage(*request, frames.at(trace.scratch_frame), nullptr,
+                    std::span(trace.key).subspan(first * width, appended * width),
+                    std::span(trace.value).subspan(first * width, appended * width), trace.kv_heads, trace.dimension);
             }
-            auto result = appendCPUFP32KVPage(*request, frames.at(trace.frames.at(page)), {
-                .keys=std::span(trace.key).subspan((first + appended) * width, (live - appended) * width),
-                .values=std::span(trace.value).subspan((first + appended) * width, (live - appended) * width),
-                .heads=trace.kv_heads, .dimension=trace.dimension, .page_tokens=trace.page_tokens,
-                .tail=tail ? std::optional(std::cref(*tail)) : std::nullopt});
-            if (!result) throw std::logic_error("Recorded native page writer refused");
-            pages.emplace_back(std::move(*result));
+            pages.push_back(writePage(*request, frames.at(trace.frames.at(page)), tail ? &*tail : nullptr,
+                std::span(trace.key).subspan((first + appended) * width, (live - appended) * width),
+                std::span(trace.value).subspan((first + appended) * width, (live - appended) * width),
+                trace.kv_heads, trace.dimension));
             if (tail)
             {
                 tail.reset();
@@ -328,7 +340,6 @@ TEST(CPUFlashAttentionPaged, RecordedOperandsReplayOnNamedLayerOfPackedFrames)
                     EXPECT_EQ(view.operandAt(page).rows, 1);
                     EXPECT_EQ(view.operandAt(page).storage.data(), staged.bytes().data());
                     EXPECT_THROW(view.pageAt(page), std::logic_error);
-                    EXPECT_THROW(PagedKVArchive::fromView(view), std::invalid_argument);
                     return kernel.compute_paged_fp32(trace.query, view, output, trace.queries, trace.heads, false);
                 };
                 EXPECT_THROW(update->consumeStagedLayer(Layer{0}, suffix, trace.kv_heads,

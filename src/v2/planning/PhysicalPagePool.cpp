@@ -55,10 +55,6 @@ std::size_t PhysicalPagePool::physicalBytes(PhysicalPagePoolGeometry g, DeviceId
     add(CPUStorageRoot<Frame>(g.frames, PhysicalMemoryOwner::KVCache, device, p).physicalBytes());
     add(CPUStorageRoot<Request>(g.request_records, PhysicalMemoryOwner::KVCache, device, p).physicalBytes());
     add(CPUStorageRoot<FrameHandle>(g.request_records * g.max_pages_per_request, PhysicalMemoryOwner::KVCache, device, p).physicalBytes());
-    // Bounded witness workspace: fixed request/step/refusal cells, priced once
-    // in the authority BOM rather than allocated per admission.
-    add(CPUStorageRoot<std::byte>(planning::witnessWorkspaceBytes(g.request_records),
-        PhysicalMemoryOwner::KVCache, device, p).physicalBytes());
     return result;
 }
 
@@ -73,20 +69,6 @@ PhysicalPagePool::PhysicalPagePool(std::shared_ptr<PhysicalMemoryAuthority> auth
     requests_ = CPUStorageRoot<Request>(geometry.request_records, PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
     request_frames_ = CPUStorageRoot<FrameHandle>(geometry.request_records * geometry.max_pages_per_request,
         PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
-    witness_cells_ = CPUStorageRoot<std::byte>(planning::witnessWorkspaceBytes(geometry.request_records),
-        PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
-    // Bind the non-owning workspace over the exact cell layout:
-    // request cells, then step cells, then the refusal buffer.
-    const std::size_t request_cells = geometry.request_records + 1;
-    std::byte *cursor = witness_cells_.data();
-    auto *requests = reinterpret_cast<planning::WitnessRequest *>(cursor);
-    cursor += request_cells * sizeof(planning::WitnessRequest);
-    auto *steps = reinterpret_cast<planning::WitnessStep *>(cursor);
-    cursor += (request_cells * 2 + 1) * sizeof(planning::WitnessStep);
-    auto *refusal = reinterpret_cast<char *>(cursor);
-    witness_workspace_ = planning::WitnessWorkspace(
-        {requests, request_cells}, {steps, request_cells * 2 + 1},
-        {refusal, planning::kWitnessRefusalBytes});
 }
 
 std::shared_ptr<PhysicalPagePool> PhysicalMemoryAuthority::createCPUPagePool(DeviceId device,
@@ -97,175 +79,7 @@ std::shared_ptr<PhysicalPagePool> PhysicalMemoryAuthority::createCPUPagePool(Dev
     return std::shared_ptr<PhysicalPagePool>(new PhysicalPagePool(shared_from_this(), device, geometry, placement, issuePoolIdentity()));
 }
 
-bool PhysicalPagePool::tryAdmitTogether(std::span<const Demand> demands,
-    std::span<std::optional<Grant>> results)
-{
-    if (demands.empty() || demands.size() != results.size())
-        throw std::invalid_argument("Page transaction requires exact nonempty demand/output geometry");
-    // Validate every original input before issuing a grant or touching output.
-    for (std::size_t i = 0; i < demands.size(); ++i)
-    {
-        const auto &demand = demands[i];
-        if (results[i] || !demand.pool || !demand.pages ||
-            demand.pages > demand.pool->geometry_.max_pages_per_request ||
-            demand.pool->authority_ != demands.front().pool->authority_)
-            throw std::invalid_argument("Page transaction has nonempty output, invalid demand or foreign PMA");
-        for (std::size_t prior = 0; prior < i; ++prior)
-            if (demand.pool == demands[prior].pool)
-                throw std::invalid_argument("Page transaction repeats a storage owner instead of a combined demand");
-    }
-    // CPU authority is single runner-thread owned. No published views or
-    // native consumers exist in this interface; partial grants are invisible
-    // until this call returns, and their RAII rollback preserves old owners.
-    try
-    {
-        for (std::size_t i = 0; i < demands.size(); ++i)
-        {
-            results[i] = demands[i].pool->tryAdmit(demands[i].pages);
-            if (!results[i])
-            {
-                for (auto &result : results) result.reset();
-                return false;
-            }
-        }
-    }
-    catch (...)
-    {
-        for (auto &result : results) result.reset();
-        throw;
-    }
-    return true;
-}
-
-void PhysicalPagePool::fillWitnessRequests(std::span<planning::WitnessRequest> out) const
-{
-    // Conservatively treat every outstanding finite grant (G = remaining) as
-    // already occupied: admission must prove the worst case where all grants
-    // convert to frames, never only the currently assigned O subset. Fixed
-    // output span: no per-admission heap allocation. The span is zeroed first
-    // because the workspace is reused across admissions; stale entries must
-    // never be interpreted as live requests.
-    for (auto &cell : out) cell = {};
-    std::size_t count = 0;
-    for (std::size_t record = 0; record < requests_.size() && count < out.size(); ++record)
-    {
-        const auto &request = requests_[record];
-        if (!request.live) continue;
-        out[count++] = {.generation=request.generation, .record=record,
-            .peak_frames=request.declared_peak,
-            .occupied_frames=request.assigned + request.remaining,
-            .preserved=false};
-    }
-}
-
-std::vector<planning::WitnessRequest> PhysicalPagePool::liveWitnessRequests() const
-{
-    std::vector<planning::WitnessRequest> result;
-    result.reserve(requests_.size());
-    for (std::size_t record = 0; record < requests_.size(); ++record)
-    {
-        const auto &request = requests_[record];
-        if (!request.live) continue;
-        result.push_back({.generation=request.generation, .record=record,
-            .peak_frames=request.declared_peak,
-            .occupied_frames=request.assigned + request.remaining,
-            .preserved=false});
-    }
-    return result;
-}
-
-planning::WitnessBaseOccupancy PhysicalPagePool::physicalBaseOccupancy() const
-{
-    // Canonical physical count, one frame exactly once: every frame that is
-    // occupied outside a live request record is either shared (immutable,
-    // retained by its reference group) or retiring (pinned, awaiting the last
-    // borrower). Aliases are logical, never a second frame.
-    std::size_t shared = 0, retiring = 0;
-    for (const auto &frame : frames_)
-    {
-        if (frame.shared) { ++shared; continue; }
-        if (frame.retiring && (frame.pins || frame.readers_closed)) ++retiring;
-    }
-    return {.shared_frames=shared, .retiring_frames=retiring};
-}
-
-std::optional<PhysicalPagePool::Grant> PhysicalPagePool::tryAdmitWithWitness(
-    std::size_t declared_peak, std::size_t initial_grant)
-{
-    if (!declared_peak || declared_peak > geometry_.max_pages_per_request)
-        throw std::invalid_argument("Witness peak is outside the declared per-request bound");
-    if (!initial_grant || initial_grant > declared_peak)
-        throw std::invalid_argument("Initial witness grant must be positive and within the declared peak");
-    // Proof before mutation using the fixed workspace: the proposed live set
-    // must have a completion order. The new request enters with its finite
-    // initial grant as occupied because that grant converts to O immediately.
-    auto &workspace = witness_workspace_;
-    fillWitnessRequests(workspace.requests());
-    std::size_t live = workspace.requests().size();
-    for (std::size_t i = 0; i < workspace.requests().size(); ++i)
-        if (!workspace.requests()[i].peak_frames) { live = i; break; }
-    workspace.requests()[live] =
-        {.generation=0, .peak_frames=declared_peak, .occupied_frames=initial_grant, .preserved=false};
-    if (!planning::proveCompletionOrderInto(workspace, geometry_.frames,
-        physicalBaseOccupancy(), workspace.requests().first(live + 1)))
-        return std::nullopt;
-    // Conservation under the INFINITE-GRANT model is the finite-operation
-    // sum; the witness bounds the peak promise, never the converted grant.
-    if (initial_grant > geometry_.frames - protected_pages_)
-        return std::nullopt;
-    for (std::size_t i = 0; i < requests_.size(); ++i)
-    {
-        auto &request = requests_[i];
-        if (request.live) continue;
-        if (request.generation == std::numeric_limits<std::uint64_t>::max())
-            throw std::overflow_error("Page grant generation exhausted");
-        auto self = shared_from_this();
-        ++request.generation;
-        request.declared_peak = declared_peak;
-        request.remaining = initial_grant;
-        request.assigned = 0;
-        request.live = true;
-        protected_pages_ += initial_grant;
-        return Grant(std::move(self), i, request.generation);
-    }
-    return std::nullopt;
-}
-
-bool PhysicalPagePool::extendWithWitness(Grant &grant, std::size_t pages)
-{
-    (void)require(grant);
-    auto &request = requests_[grant.record_];
-    if (!pages || request.remaining > geometry_.max_pages_per_request - pages ||
-        request.assigned + request.remaining + pages > request.declared_peak)
-        throw std::logic_error("Witness extension exceeds the declared peak");
-    if (pages > geometry_.frames - protected_pages_)
-        return false;
-    // Revalidate the PROPOSED state in the fixed workspace: this request's
-    // outstanding grant grows by `pages`; every other live request keeps its
-    // current committed occupancy.
-    auto &workspace = witness_workspace_;
-    fillWitnessRequests(workspace.requests());
-    std::size_t live = workspace.requests().size();
-    for (std::size_t i = 0; i < workspace.requests().size(); ++i)
-        if (!workspace.requests()[i].peak_frames) { live = i; break; }
-    for (std::size_t i = 0; i < live; ++i)
-        if (workspace.requests()[i].record == grant.record_)
-            workspace.requests()[i].occupied_frames += pages;
-    if (!planning::proveCompletionOrderInto(workspace, geometry_.frames,
-        physicalBaseOccupancy(), workspace.requests().first(live)))
-        return false;
-    request.remaining += pages;
-    protected_pages_ += pages;
-    return true;
-}
-
 std::optional<PhysicalPagePool::Grant> PhysicalPagePool::tryAdmit(std::size_t pages)
-{
-    return admitLocked(pages, pages);
-}
-
-std::optional<PhysicalPagePool::Grant> PhysicalPagePool::admitLocked(
-    std::size_t pages, std::size_t declared_peak)
 {
     if (!pages || pages > geometry_.max_pages_per_request)
         throw std::invalid_argument("Page commitment is outside the declared per-request bound");
@@ -280,7 +94,6 @@ std::optional<PhysicalPagePool::Grant> PhysicalPagePool::admitLocked(
         // Acquire retained ownership before mutating the request record.
         auto self = shared_from_this();
         ++request.generation;
-        request.declared_peak = declared_peak;
         request.remaining = pages;
         request.assigned = 0;
         request.live = true;

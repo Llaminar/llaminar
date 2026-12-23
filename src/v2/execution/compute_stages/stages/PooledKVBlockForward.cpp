@@ -4,7 +4,6 @@
  */
 #include "PooledKVBlockForward.h"
 #include "kernels/cpu/attention/CPUQ16PagedKVAppend.h"
-#include "kernels/cpu/attention/PagedKVArchive.h"
 #include "kernels/kvcache/KVStorageLayout.h"
 #include "memory/CPUStorageRoot.h"
 #include <algorithm>
@@ -424,13 +423,6 @@ void PooledKVBlockForward::commit(int visible_rows)
     staged_work_.fresh_frames = visible_writes - static_cast<std::size_t>(extended_tail_);
     staged_work_.block_entries = table_.descriptorLookupWork().page_entries_installed - prior_entries;
     published_work_ = staged_work_;
-    // A touch represents actual use only after the whole consuming forward
-    // commits. Failure of an individual layer or a peer leaves it pending.
-    if (pending_prefix_use_)
-    {
-        if (!pending_prefix_use_->acknowledge()) std::terminate();
-        pending_prefix_use_.reset();
-    }
     if (!keep_old_grant)
     {
         private_tail_grant_.reset();
@@ -458,12 +450,6 @@ void PooledKVBlockForward::clear() noexcept
     if (current_.live()) table_.closeBorrowers(current_.snapshot);
     current_ = Publication{};
     private_tail_grant_.reset();
-    if (pending_prefix_use_)
-    {
-        if (!pending_prefix_use_->abandon()) std::terminate();
-        pending_prefix_use_.reset();
-    }
-    ancestor_ = {};
     published_work_ = {};
     position_ = 0;
     // A seat retired inside a speculation scope drops the opening root and
@@ -476,16 +462,6 @@ void PooledKVBlockForward::advanceCursorEpoch() noexcept
 {
     if (cursor_epoch_ == std::numeric_limits<std::uint64_t>::max()) std::terminate();
     ++cursor_epoch_;
-}
-
-std::optional<PagedKVArchive> PooledKVBlockForward::exportLayer(int layer) const
-{
-    // Rows committed inside a speculation scope are not history.
-    if (!PagedKVArchive::supports(format()) || role() != PagedKVPageRole::Main || layer < 0 ||
-        layer >= layerCount() || !current_.live() || speculation_.open)
-        return std::nullopt;
-    return PagedKVArchive::fromView(current_.snapshot.view(
-        PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
 
 void PooledKVBlockForward::install(CPUFP32PagedKVTable::Snapshot next, int rows)
@@ -514,13 +490,13 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
         format() != source.format() || heads_ != source.heads_ ||
         dimension_ != source.dimension_ || rows > source.position_)
         return false;
-    return replaceFrom(source.current_.snapshot, rows, source.current_.ref);
+    return replaceFrom(source.current_.snapshot, rows);
 }
 
 PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward &owner,
-    CPUFP32PagedKVTable::Snapshot snapshot, int rows, PagedKVSnapshotRef producer)
+    CPUFP32PagedKVTable::Snapshot snapshot, int rows)
     : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
-      producer_(producer), rows_(rows), heads_(owner.heads_),
+      rows_(rows), heads_(owner.heads_),
       dimension_(owner.dimension_), block_(owner.block_), format_(owner.format()), role_(owner.role())
 {
 }
@@ -528,7 +504,7 @@ PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward 
 PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const ResidentPrefix &like,
     CPUFP32PagedKVTable::Snapshot snapshot, int rows)
     : snapshot_(std::move(snapshot)), table_(like.table_), pool_(like.pool_),
-      producer_(like.producer_), rows_(rows), heads_(like.heads_),
+      rows_(rows), heads_(like.heads_),
       dimension_(like.dimension_), block_(like.block_), format_(like.format_), role_(like.role_)
 {
 }
@@ -605,7 +581,7 @@ std::optional<PooledKVBlockForward::ResidentPrefix> PooledKVBlockForward::Reside
         else
             update->append(CPUNativeKVPage(std::move(page), seat.heads_, seat.dimension_, seat.format()));
     }
-    ResidentPrefix backing(seat, update->commit(), rows_, {});
+    ResidentPrefix backing(seat, update->commit(), rows_);
     // The published root owns the frames now.
     writes_.clear();
     grant_.reset();
@@ -644,7 +620,7 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
         backing->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     auto snapshot = backing->commit();
-    auto result = ResidentPrefix(*this, std::move(snapshot), rows, current_.ref);
+    auto result = ResidentPrefix(*this, std::move(snapshot), rows);
     // The private clipped page is now owned by the snapshot; the transient
     // grant has no unassigned frames left.
     return result;
@@ -654,21 +630,12 @@ PooledKVBlockForward::ResidentPrefix PooledKVBlockForward::detach()
 {
     if (!current_.live() || update_ || speculation_.open)
         throw std::logic_error("Only the committed rows of an idle seat can be detached");
-    ResidentPrefix rows(*this, std::move(current_.snapshot), position_, current_.ref);
+    ResidentPrefix rows(*this, std::move(current_.snapshot), position_);
     current_ = Publication{};
     const auto request = request_;
     clear();
     open(request);
     return rows;
-}
-
-std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
-{
-    // Archive sections carry no page class yet: only main history leaves the pool.
-    if (!PagedKVArchive::supports(format()) || role_ != PagedKVPageRole::Main || !rows() ||
-        layer < 0 || layer >= layerCount())
-        return std::nullopt;
-    return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
 
 bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
@@ -677,7 +644,7 @@ bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
         source.table_ != &table_ || source.pool_ != &pool_ ||
         source.format() != format() || source.heads_ != heads_ || source.dimension_ != dimension_)
         return false;
-    return replaceFrom(source.snapshot_, rows, source.producer_);
+    return replaceFrom(source.snapshot_, rows);
 }
 
 bool PooledKVBlockForward::truncate(int rows)
@@ -692,11 +659,10 @@ bool PooledKVBlockForward::truncate(int rows)
         open(request);
         return true;
     }
-    return rows == position_ || replaceFrom(current_.snapshot, rows, {});
+    return rows == position_ || replaceFrom(current_.snapshot, rows);
 }
 
-bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
-    PagedKVSnapshotRef ancestor)
+bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows)
 {
     if (!request_ || update_ || rows <= 0) return false;
     const auto full = static_cast<std::size_t>(rows / block_);
@@ -723,75 +689,10 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
         }
         replacement->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
-    // Once the root is complete, authenticate a single receipt for the
-    // original all-layer source. A journal refusal retires the unpublished
-    // candidate and its new private tail, not any source or destination root.
-    auto next = replacement->commit();
-    if (ancestor.valid())
-    {
-        auto use = table_.touchEffectiveUse(source);
-        if (!use) return false;
-        pending_prefix_use_ = std::move(use);
-        ancestor_ = ancestor;
-    }
-    install(std::move(next), rows);
+    install(replacement->commit(), rows);
     private_tail_grant_ = std::move(grant);
     advanceCursorEpoch();
     return true;
 }
 
-bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
-    std::uint64_t trust_domain, std::uint64_t ancestry, std::optional<std::size_t> max_visible_rows)
-{
-    // Archive sections carry no page class yet: only main history is imported.
-    if (!PagedKVArchive::supports(format()) || role() != PagedKVPageRole::Main || !request_ ||
-        current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
-        return false;
-    const auto &first = layers.front().meta();
-    if (!first.rows || first.rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        return false;
-    const auto stride = token_stride_;
-    if (first.rows > std::numeric_limits<std::size_t>::max() / stride)
-        return false;
-    for (const auto &section : layers)
-    {
-        const auto &meta = section.meta();
-        if (meta.family != KVCacheFamily::AttentionOnly || meta.format != format() ||
-            meta.heads != heads_ || meta.dimension != dimension_ || meta.page_tokens != block_ ||
-            meta.rows != first.rows || meta.terminal_boundary != first.terminal_boundary ||
-            meta.trust_domain != trust_domain || meta.ancestry_id != ancestry ||
-            section.payload().size() != first.rows * stride)
-            return false;
-    }
-    // The archive is authenticated in full, but a terminal-prompt lookup
-    // must not allocate/copy the last prompt row only to truncate it again.
-    const auto visible = max_visible_rows ? std::min(first.rows, *max_visible_rows) : first.rows;
-    if (!visible) return true;
-    const auto blocks = 1 + (visible - 1) / block_;
-    if (blocks > table_.tableGeometry().page_capacity || blocks > pool_.geometry().max_pages_per_request)
-        return false;
-    auto replacement = table_.tryBeginUpdate(blocks);
-    if (!replacement) return false;
-    auto grant = pool_.tryAdmit(blocks);
-    if (!grant) return false;
-    for (std::size_t at = 0; at < visible;)
-    {
-        const auto rows = std::min(static_cast<std::size_t>(block_), visible - at);
-        auto write = grant->prepareFreshWrite(grant->assignFrame(), rows * stride);
-        if (!write) throw std::logic_error("Protected restored block cannot open its original write");
-        for (std::size_t layer = 0; layer < layers.size(); ++layer)
-            write->copyLayerNext(PhysicalPagePool::FrameLayer{layer},
-                layers[layer].payload().subspan(at * stride, rows * stride));
-        auto complete = write->commit();
-        if (rows == static_cast<std::size_t>(block_))
-            replacement->appendShared(complete.share(), heads_, dimension_);
-        else
-            replacement->append(CPUNativeKVPage(std::move(complete), heads_, dimension_, format()));
-        at += rows;
-    }
-    install(replacement->commit(), static_cast<int>(visible));
-    if (visible % block_) private_tail_grant_ = std::move(grant);
-    advanceCursorEpoch();
-    return true;
-}
 } // namespace llaminar2

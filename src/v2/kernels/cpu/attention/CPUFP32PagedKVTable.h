@@ -11,8 +11,6 @@
  */
 #pragma once
 #include "CPUFP32PagedKVView.h"
-#include "EffectiveUseOrdering.h"
-#include "PagedKVArchive.h"
 #include "kernels/PagedKVSnapshotRef.h"
 #include "kernels/kvcache/PagedKVPageRole.h"
 #include <array>
@@ -76,10 +74,6 @@ public:
         std::shared_ptr<CPUFP32PagedKVTable> table_;
         size_t bank_ = 0;
         std::uint64_t version_ = 0;
-        // NOTE: a snapshot carries NO touch identity. Every successful touch
-        // returns a move-only lease that owns its acknowledgement authority;
-        // borrowing a snapshot obtains no capability and copies no ordinal
-        // (R11: independent borrowers must touch and own their own lease).
     };
     /** @brief Exclusive unpublished bank preparation; abandonment retires its original page owners. */
     class Update final
@@ -121,21 +115,6 @@ public:
         void append(CPUNativeKVPage &&page);
         /** @brief Adopt one shared immutable page reference into the next logical table position. */
         void appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension);
-        /**
-         * @brief Attach a validated archived prefix into fresh private pages.
-         * @param archive Authenticated FP32 attention section (provenance checked).
-         * @param grant Caller request with protected growth for every page.
-         * @param page_tokens Native block size for page slicing.
-         * @param trust_domain Required authenticated isolation domain; any other
-         * value refuses before a single byte is staged.
-         * @param ancestry_id Required exact ancestry proof identity; a mismatch
-         * refuses as an incompatible section, never an interpretation.
-         * @note The prefix is materialized privately; no sampler/RNG/history or
-         * domain-wide placement state is restored, and the attachment is fully
-         * gated by the archive provenance before any byte is copied.
-         */
-        void attachArchivedPrefix(const PagedKVArchive &archive, PhysicalPagePool::Grant &grant, int page_tokens,
-            std::uint64_t trust_domain = 0, std::uint64_t ancestry_id = 0);
         /** @brief Validate and publish a complete nonempty operation bank, without an unowned interval. */
         Snapshot commit();
     private:
@@ -218,52 +197,12 @@ public:
     /** @return Authenticated pooled authority identity (J3 ref validation). */
     std::uint64_t authorityIdentity() const noexcept { return authority_identity_; }
 
-    /**
-     * @brief Touch one successful attachment (§8.2 effective use).
-     * @param snapshot EXACT published snapshot the touch adopted (the table
-     * authenticates its bank, version and incarnation against live state;
-     * a burned/unpublished version or foreign table refuses).
-     * @return A move-only lease owning this touch's acknowledgement authority,
-     * or empty with NO state change on rollback-free refusal (duplicate,
-     * obsolete, journal full, sealed). The snapshot is never mutated and
-     * carries no touch identity; borrowing a snapshot obtains no capability
-     * (independent consumers touch and own their own lease).
-     */
-    std::optional<EffectiveUseLease> touchEffectiveUse(const Snapshot &snapshot);
-    /** @return Highest accepted retention watermark (§8.2 ordering point). */
-    std::uint64_t effectiveUseWatermark() const noexcept { return effective_use_.watermark(); }
-    /** @return Whether @p incarnation may be evicted (all touches acked). */
-    bool effectiveUseMayEvict(std::uint64_t incarnation) const noexcept
-    {
-        return effective_use_.mayEvict(incarnation);
-    }
-    /** @brief Explicit retirement of one retained replica (refuses while live). */
-    bool retireEffectiveUseReplica(std::uint64_t incarnation) noexcept
-    {
-        return effective_use_.retireReplica(incarnation);
-    }
     /** @return Read-only table geometry (page tokens for ref resolution). */
     const CPUFP32PagedKVTableGeometry &tableGeometry() const noexcept { return geometry_; }
-    /** @return Admitted bank count (witness class maximum). */
+    /** @return Admitted number of roots. */
     std::size_t bankCount() const noexcept { return banks_.size(); }
-    /** @return Admitted effective-use lease-cell count (witness class maximum). */
-    std::size_t leaseCellCount() const noexcept { return effective_use_.leaseCapacity(); }
-    /** @brief REAL live class demand (occupied banks and live lease cells). */
-    struct LiveClassDemand
-    {
-        std::size_t occupied_banks = 0; ///< Every non-Free bank (Preparing + Published + readers).
-        std::size_t live_leases = 0;    ///< Live effective-use lease cells right now.
-    };
-    /**
-     * @return Observed live class demand; never a hard-coded per-request 1.
-     * C4: Preparing banks (open updates/COW) hold REAL banks, so every
-     * non-Free phase is counted — a witness must not admit a bank need that
-     * exceeds what the table actually has free.
-     */
-    LiveClassDemand liveClassDemand() const noexcept
-    {
-        return {occupied_banks_, effective_use_.pendingCount()};
-    }
+    /** @return Roots in use: published ones, their readers' and unpublished updates. */
+    std::size_t occupiedBanks() const noexcept { return occupied_banks_; }
     /** @brief Append-index work, separate from attention and root-list traversal. */
     struct DescriptorLookupWork
     {
@@ -366,7 +305,6 @@ private:
     std::uint64_t authority_identity_ = 0; ///< UNIQUE per-table incarnation id (process atomic, K1).
     CPUFP32PagedKVTableGeometry geometry_;
     std::uint64_t next_version_ = 0; ///< Monotonic across every bank, including aborted preparations.
-    std::uint64_t effective_use_sequence_ = 0; ///< Fresh touch ordinal (§8.2).
     // Stable ordinal payloads and a separately priced, fixed-node exact index.
     AlignedVector<std::byte> frames_bytes_;
     AlignedVector<DescriptorBranch> descriptor_branches_;
@@ -382,8 +320,5 @@ private:
     AlignedVector<Bank> banks_;
     std::size_t occupied_banks_ = 0;
     int free_bank_ = -1;
-    AlignedVector<EffectiveUseJournal::LeaseCell> use_cells_; ///< PMA-admitted lease cells.
-    AlignedVector<EffectiveUseJournal::ReplicaRecord> use_records_; ///< PMA-admitted replica records.
-    EffectiveUseJournal effective_use_;       ///< Lease + replica-record journal (non-owning).
 };
 }

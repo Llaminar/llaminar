@@ -8,7 +8,6 @@
  */
 #include "v2/execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
-#include "v2/kernels/cpu/attention/PagedKVArchive.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <vector>
@@ -187,24 +186,24 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     ASSERT_TRUE(partial);
     EXPECT_EQ(partial->rows(), 7);
     EXPECT_EQ(partial->framePages(), 2u);
-    auto layer_export = partial->exportLayer(2);
-    ASSERT_TRUE(layer_export);
-    EXPECT_EQ(layer_export->meta().rows, 7u);
-    EXPECT_EQ(layer_export->meta().heads, 1);
-    EXPECT_EQ(layer_export->meta().dimension, dimension);
-    EXPECT_EQ(layer_export->meta().page_tokens, block);
-    // Faithful bytes: the backing's layer-2 first row equals the original.
-    auto original_export = PagedKVArchive::fromView(
-        producer.publication().snapshot.view(Layer{2}), block);
-    EXPECT_TRUE(std::ranges::equal(original_export.payload().first(7 * 2 * dimension * sizeof(float)),
-        layer_export->payload()));
+    // The backing's copy of a clipped page has the original bytes in every layer.
+    for (std::size_t page = 0; page < partial->framePages(); ++page)
+    {
+        std::vector<std::byte> copied, original_bytes;
+        for (const auto part : partial->pageBytes(page)) copied.insert(copied.end(), part.begin(), part.end());
+        for (std::size_t layer = 0; layer < layers; ++layer)
+        {
+            const auto all = producer.publication().snapshot.pageAt(page)->storage(Layer{layer});
+            const auto rows = std::min(block, 7 - static_cast<int>(page) * block);
+            const auto part = all.first(static_cast<std::size_t>(rows * 2 * dimension) * sizeof(float));
+            original_bytes.insert(original_bytes.end(), part.begin(), part.end());
+        }
+        EXPECT_EQ(copied, original_bytes);
+    }
     partial.reset();
     EXPECT_FALSE(producer.retainResidentPrefix(12));
     auto backing = producer.retainResidentPrefix(8);
     ASSERT_TRUE(backing);
-    EXPECT_EQ(backing->producer(), original);
-    const auto replica = backing->backingVersion();
-    EXPECT_NE(replica, original.publication_version);
     producer.clear();
     EXPECT_FALSE(table->resolveSnapshotRef(original));
     EXPECT_TRUE(pool->tryAdmit(2)); // The producer's third frame retired; the exact first two stayed.
@@ -218,10 +217,8 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     EXPECT_FALSE(aligned.attachPrefix(*index_value, 9));
     ASSERT_TRUE(aligned.attachPrefix(*index_value, 8));
     EXPECT_EQ(aligned.position(), 8);
-    EXPECT_EQ(aligned.prefixAncestor(), original);
     EXPECT_EQ(aligned.publication().snapshot.pageAt(0)->frameIdentity(), shared_first);
     EXPECT_EQ(aligned.publication().snapshot.pageAt(1)->frameIdentity(), shared_second);
-    EXPECT_FALSE(table->effectiveUseMayEvict(replica));
     ASSERT_TRUE(clipped.attachPrefix(*index_value, 5));
     EXPECT_EQ(clipped.position(), 5);
     EXPECT_EQ(clipped.publication().snapshot.pageAt(0)->frameIdentity(), shared_first);
@@ -233,9 +230,7 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     EXPECT_FALSE(pool->tryAdmit(2)); // Two original frames plus one clipped private frame.
     index_value.reset();
     aligned.clear();
-    EXPECT_FALSE(table->effectiveUseMayEvict(replica)); // A second receipt still owns the ordering edge.
     clipped.clear();
-    EXPECT_TRUE(table->effectiveUseMayEvict(replica)); // Abandon returns both ordering pins.
     EXPECT_EQ(reader->pageAt(0)->frameIdentity(), shared_first);
     EXPECT_TRUE(pool->tryAdmit(2));
     EXPECT_FALSE(pool->tryAdmit(3));
@@ -243,8 +238,8 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     EXPECT_TRUE(pool->tryAdmit(pg.frames));
 }
 
-/** @test Packed roots share whole frames, copy clipped tails and restore authenticated layer extents. */
-TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
+/** @test Packed roots share whole frames, copy clipped tails and keep old readers through truncation. */
+TEST(PooledKVBlockForward, PrefixAttachAndTruncatePreserveNamedLayers)
 {
     constexpr int dimension = 4, block = 4, layers = 3;
     using Layer = PhysicalPagePool::FrameLayer;
@@ -287,9 +282,6 @@ TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
     const auto &original = src->publication().snapshot;
     const auto shared = original.pageAt(0)->frameIdentity();
     ASSERT_TRUE(dst->attachPrefix(*src, 5));
-    EXPECT_EQ(dst->prefixAncestor(), src->publication().ref);
-    EXPECT_EQ(table->effectiveUseWatermark(), 1u); // One touch for all layers.
-    EXPECT_FALSE(table->effectiveUseMayEvict(original.version()));
     EXPECT_EQ(dst->publication().snapshot.pageAt(0)->frameIdentity(), shared);
     EXPECT_NE(dst->publication().snapshot.pageAt(1)->frameIdentity(), original.pageAt(1)->frameIdentity());
     EXPECT_FALSE(pool->tryAdmit(2)); // Three live frames, not four.
@@ -301,31 +293,15 @@ TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
     prior.reset();
     EXPECT_TRUE(pool->tryAdmit(2));
 
-    std::vector<PagedKVArchive> sections;
-    for (std::size_t layer = 0; layer < layers; ++layer)
-        sections.push_back(PagedKVArchive::fromView(original.view(Layer{layer}), block)
-            .withProvenance(55, 111));
-    auto mismatched = sections;
-    mismatched.back() = mismatched.back().withProvenance(55, 112);
-    EXPECT_FALSE(restored->importPrefix(mismatched, 55, 111));
-    EXPECT_FALSE(restored->publication().live());
-    EXPECT_TRUE(pool->tryAdmit(2)); // No materialized prefix escaped the refused archive.
-    ASSERT_TRUE(restored->importPrefix(sections, 55, 111));
-    auto &imported = restored->publication().snapshot;
-    ASSERT_EQ(imported.pageCount(), 2u);
-    EXPECT_NE(imported.pageAt(0)->frameIdentity(), shared);
-    for (std::size_t layer = 0; layer < layers; ++layer)
-    {
-        const auto actual = PagedKVArchive::fromView(imported.view(Layer{layer}), block);
-        EXPECT_TRUE(std::ranges::equal(actual.payload(), sections[layer].payload()));
-    }
-    EXPECT_FALSE(pool->tryAdmit(1)); // Whole imported blocks each charged once.
-    src.reset();
+    ASSERT_TRUE(restored->attachPrefix(*src, 6));
     EXPECT_TRUE(pool->tryAdmit(1));
-    EXPECT_FALSE(pool->tryAdmit(2));
+    EXPECT_FALSE(pool->tryAdmit(2)); // One shared frame and two private tails.
+    src.reset();
+    EXPECT_TRUE(pool->tryAdmit(2));
+    EXPECT_FALSE(pool->tryAdmit(3));
     ASSERT_EQ(dst->publication().snapshot.pageAt(0)->frameIdentity(), shared);
     dst.reset();
-    EXPECT_TRUE(pool->tryAdmit(2)); // Shared original frame returned only after its final owner.
+    EXPECT_FALSE(pool->tryAdmit(3)); // The shared frame still has an owner.
 
     const auto before_clear = restored->publication().ref;
     auto retained = table->resolveSnapshotRef(before_clear);
@@ -431,16 +407,11 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
     c.clear();
     c.open(4);
     ASSERT_TRUE(c.attachPrefix(a, 1));
-    const auto source = a.publication().ref;
-    EXPECT_EQ(c.prefixAncestor(), source);
-    EXPECT_EQ(table->effectiveUseWatermark(), 1u);
-    EXPECT_FALSE(table->effectiveUseMayEvict(source.publication_version));
     ASSERT_TRUE(c.prepare(1));
     std::array<float, dimension> kv{};
     c.writeLayer(Layer{0}, kv, kv);
     ASSERT_FALSE(c.consumeLayer(Layer{0}, [](const auto &) { return false; }));
     c.cancel();
-    EXPECT_FALSE(table->effectiveUseMayEvict(source.publication_version));
     ASSERT_TRUE(c.prepare(1));
     for (std::size_t layer = 0; layer < layers; ++layer)
     {
@@ -448,7 +419,6 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
         ASSERT_TRUE(c.consumeLayer(Layer{layer}, [](const auto &) { return true; }));
     }
     c.commit();
-    EXPECT_TRUE(table->effectiveUseMayEvict(source.publication_version));
     EXPECT_EQ(c.position(), 2);
 }
 
@@ -723,259 +693,6 @@ TEST(CPUFP32PagedKVTable, VersionIssuanceStopsAndBurnedVersionsNeverRecycle)
     EXPECT_EQ(newest.version(), 3u); // 1 published, 2 burned, 3 issued now.
 }
 
-/** @test Finite issuance budget refuses normal admission before headroom; accepted work completes. */
-TEST(CPUFP32PagedKVTable, FiniteIssuanceBudgetExhaustionRefusesBeforeHeadroom)
-{
-    constexpr int dimension = 64;
-    const auto device = DeviceId::cpu();
-    // S4/D5: NO lifetime issuance budget — the only admission bound is the
-    // live ROOT capacity (4 banks) + the reservation headroom (B4 gone).
-    const PhysicalPagePoolGeometry pool_geometry{4, 2 * 2 * dimension * sizeof(float), 4, 1};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 4, 2, 2, 4};
-    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
-    PhysicalMemoryPlanBuilder plan;
-    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
-        PhysicalMemoryOwner::KVCache, bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
-    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
-    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
-    const auto page = [&](float value) {
-        auto grant = pool->tryAdmit(1);
-        if (!grant) throw std::logic_error("Fixture page grant refused");
-        const auto frame = grant->assignFrame();
-        std::vector<float> input(2 * 2 * dimension, 0.0f);
-        std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
-        if (!write) throw std::logic_error("Fixture page write refused");
-        write->copyFrom(std::as_bytes(std::span(input)));
-        return CPUFP32KVPage(write->commit(), 1, dimension);
-    };
-    // All four roots begin (the ONLY admission bound); versions 1..4.
-    auto first = table->tryBeginUpdate();
-    ASSERT_TRUE(first);
-    first->append(page(1.0f));
-    auto second = table->tryBeginUpdate();
-    ASSERT_TRUE(second);
-    second->append(page(2.0f));
-    auto third = table->tryBeginUpdate();
-    ASSERT_TRUE(third);
-    third->append(page(3.0f));
-    auto fourth = table->tryBeginUpdate();
-    ASSERT_TRUE(fourth);
-    fourth->append(page(4.0f));
-    // Root exhaustion: no free bank remains (not a budget — B4 gone).
-    EXPECT_FALSE(table->tryBeginUpdate());
-    // After each root retires, a NEW update mints the NEXT monotonic serial —
-    // the server never runs out of identity (B4's 55-request cap is gone).
-    auto s1 = first->commit();
-    auto s2 = second->commit();
-    auto s3 = third->commit();
-    auto s4 = fourth->commit();
-    s1 = CPUFP32PagedKVTable::Snapshot();
-    s2 = CPUFP32PagedKVTable::Snapshot();
-    s3 = CPUFP32PagedKVTable::Snapshot();
-    s4 = CPUFP32PagedKVTable::Snapshot();
-    auto reuse = table->tryBeginUpdate();
-    ASSERT_TRUE(reuse) << "the reclaimed root must admit a fresh update";
-    EXPECT_EQ(reuse->version(), 5u); // Monotonic serial, never recycled.
-}
-/** @test Effective use is acknowledged only for a real published version; duplicate/obsolete refuse. */
-TEST(CPUFP32PagedKVTable, EffectiveUseWatermarkFollowsOnlyRealAttachments)
-{
-    constexpr int dimension = 8;
-    const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 2, 1};
-    // readers_per_bank 4 so the snapshot plus two borrowers fit concurrently.
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 4, 2, 2};
-    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
-    PhysicalMemoryPlanBuilder plan;
-    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
-        PhysicalMemoryOwner::KVCache, bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
-    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
-    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
-    const auto page = [&](float value) {
-        auto grant = pool->tryAdmit(1);
-        if (!grant) throw std::logic_error("Fixture page grant refused");
-        const auto frame = grant->assignFrame();
-        std::vector<float> input(2 * 2 * dimension, 0.0f);
-        std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
-        if (!write) throw std::logic_error("Fixture page write refused");
-        write->copyFrom(std::as_bytes(std::span(input)));
-        return CPUFP32KVPage(write->commit(), 1, dimension);
-    };
-    // Nothing published yet: no touch can mint a lease.
-    EXPECT_EQ(table->effectiveUseWatermark(), 0u);
-    // Publish one bank (version 1); touch returns an owned lease.
-    auto update = table->tryBeginUpdate();
-    ASSERT_TRUE(update);
-    update->append(page(1.0f));
-    auto snapshot = update->commit();
-    ASSERT_TRUE(snapshot.version() > 0u);
-    const auto incarnation = snapshot.version();
-    auto leaseA = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(leaseA.has_value());
-    EXPECT_EQ(table->effectiveUseWatermark(), 1u);
-    EXPECT_FALSE(table->effectiveUseMayEvict(incarnation)); // Lease live until ack.
-    // A SECOND touch on the SAME snapshot is a separate lease: the first lease
-    // identity is NOT overwritten (each lease owns its ordinal).
-    auto leaseB = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(leaseB.has_value());
-    EXPECT_EQ(table->effectiveUseWatermark(), 2u);
-    EXPECT_TRUE(leaseA->acknowledge());  // Lease A released.
-    EXPECT_FALSE(table->effectiveUseMayEvict(incarnation)); // B still live.
-    EXPECT_TRUE(leaseB->acknowledge());
-    EXPECT_TRUE(table->effectiveUseMayEvict(incarnation));
-    // A borrower snapshot has NO capability: it must touch and own its lease.
-    auto borrower = snapshot.tryBorrow();
-    ASSERT_TRUE(borrower);
-    auto leaseC = table->touchEffectiveUse(*borrower);
-    ASSERT_TRUE(leaseC.has_value());
-    EXPECT_TRUE(borrower->tryBorrow().has_value()); // Reader envelope independent.
-    EXPECT_FALSE(table->effectiveUseMayEvict(incarnation));
-    EXPECT_TRUE(leaseC->acknowledge());
-    EXPECT_TRUE(table->effectiveUseMayEvict(incarnation));
-    // A second publication on another bank has its own incarnation and lease.
-    auto second = table->tryBeginUpdate();
-    ASSERT_TRUE(second);
-    second->append(page(2.0f));
-    auto snapshot2 = second->commit();
-    ASSERT_GT(snapshot2.version(), snapshot.version());
-    auto leaseD = table->touchEffectiveUse(snapshot2);
-    ASSERT_TRUE(leaseD.has_value());
-    EXPECT_EQ(table->effectiveUseWatermark(), 4u);
-    EXPECT_TRUE(leaseD->acknowledge());
-    EXPECT_TRUE(table->effectiveUseMayEvict(snapshot2.version()));
-    // R11: repeated touch after full capacity (single lease cell consumed by
-    // the above; the table's cells = banks * readers) — here cells are 8, so
-    // exercise rollback-free refusal at the journal capacity boundary by
-    // holding leases until the concurrency limit. Use one table of banks*readers
-    // leases on the SAME snapshot then verify refusal leaves prior live ones.
-    EffectiveUseLease held;
-    for (auto &candidate : std::vector<EffectiveUseLease>{})
-        (void)candidate;
-    (void)held;
-    // Rollback-free refusal: a replayed old ordinal is refused as obsolete.
-    auto replay = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(replay.has_value()); // Fresh ordinal: new lease.
-    EXPECT_TRUE(replay->acknowledge());
-}
-
-/** @test R12/R13: post-clear ack retries retirement; records survive bank reuse. */
-TEST(CPUFP32PagedKVTable, PostClearAcknowledgementRetiresAndRecordsReclaim)
-{
-    constexpr int dimension = 8;
-    const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 2, 1};
-    // TWO banks, ONE record: a stale live incarnation must retire so the
-    // next publication can reuse the record slot without being blocked.
-    const CPUFP32PagedKVTableGeometry table_geometry{2, 2, 4, 2, 2};
-    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
-    PhysicalMemoryPlanBuilder plan;
-    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
-        PhysicalMemoryOwner::KVCache, bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
-    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
-    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
-    const auto page = [&](float value) {
-        auto grant = pool->tryAdmit(1);
-        if (!grant) throw std::logic_error("Fixture page grant refused");
-        const auto frame = grant->assignFrame();
-        std::vector<float> input(2 * 2 * dimension, 0.0f);
-        std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
-        if (!write) throw std::logic_error("Fixture page write refused");
-        write->copyFrom(std::as_bytes(std::span(input)));
-        return CPUFP32KVPage(write->commit(), 1, dimension);
-    };
-    // Publish v1; touch it; clear the bank WHILE the lease is live: retiring
-    // must refuse (obligation outstanding) and record retire_requested.
-    auto update = table->tryBeginUpdate();
-    ASSERT_TRUE(update);
-    update->append(page(1.0f));
-    auto snapshot = update->commit();
-    const auto first_incarnation = snapshot.version();
-    auto lease = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(lease.has_value());
-    EXPECT_FALSE(table->retireEffectiveUseReplica(first_incarnation)); // Live: refuse.
-    // Post-clear acknowledgement: release the snapshot AND the lease; the
-    // late acknowledgement must complete the retirement automatically
-    // (records retire_requested; the final discharge retries it).
-    snapshot = {};
-    EXPECT_TRUE(lease->acknowledge());
-    EXPECT_TRUE(table->effectiveUseMayEvict(first_incarnation));
-    // Already retired by the late-ack retry: a second retire is an idempotent
-    // refusal (no duplicate transition, no live record to retire).
-    EXPECT_FALSE(table->retireEffectiveUseReplica(first_incarnation));
-    // Repeated publication beyond the retained slots: new incarnations reuse
-    // the reclaimed record slot (no reserve of stale live records).
-    for (int generation = 0; generation < 3; ++generation)
-    {
-        auto next = table->tryBeginUpdate();
-        ASSERT_TRUE(next) << "publication " << generation << " refused; record not reclaimed";
-        next->append(page(static_cast<float>(generation + 2)));
-        auto pub = next->commit();
-        auto fresh_lease = table->touchEffectiveUse(pub);
-        ASSERT_TRUE(fresh_lease.has_value());
-        EXPECT_TRUE(fresh_lease->acknowledge());
-        EXPECT_TRUE(table->retireEffectiveUseReplica(pub.version()));
-    }
-}
-
-/** @test R14 note: refused touches consume NO ordinal; admission mints exact next values. */
-TEST(CPUFP32PagedKVTable, RefusedTouchConsumesNoOrdinal)
-{
-    constexpr int dimension = 8;
-    const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 2, 1};
-    // bank_count * readers_per_bank = 1 lease cell: the second touch refuses.
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 1, 1, 2, 1};
-    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
-    PhysicalMemoryPlanBuilder plan;
-    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
-        PhysicalMemoryOwner::KVCache, bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
-    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
-    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
-    const auto page = [&](float value) {
-        auto grant = pool->tryAdmit(1);
-        if (!grant) throw std::logic_error("Fixture page grant refused");
-        const auto frame = grant->assignFrame();
-        std::vector<float> input(2 * 2 * dimension, 0.0f);
-        std::fill_n(input.data() + dimension, dimension, value);
-        auto write = grant->prepareAppend(frame, input.size() * sizeof(float));
-        if (!write) throw std::logic_error("Fixture page write refused");
-        write->copyFrom(std::as_bytes(std::span(input)));
-        return CPUFP32KVPage(write->commit(), 1, dimension);
-    };
-    auto update = table->tryBeginUpdate();
-    ASSERT_TRUE(update);
-    update->append(page(1.0f));
-    auto snapshot = update->commit();
-    // First touch admits: ordinal 1.
-    auto first = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(table->effectiveUseWatermark(), 1u);
-    // The single lease cell is full: the next touch REFUSES. It must NOT burn
-    // an ordinal (the following admitted touch gets 2, not 3).
-    EXPECT_FALSE(table->touchEffectiveUse(snapshot).has_value());
-    EXPECT_FALSE(table->touchEffectiveUse(snapshot).has_value());
-    EXPECT_TRUE(first->acknowledge());
-    auto next = table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(next.has_value());
-    EXPECT_EQ(table->effectiveUseWatermark(), 2u); // No burn from refusals.
-    EXPECT_TRUE(next->acknowledge());
-}
-
 /** @test R24 M5: a published bank binds exactly once; rebinding is refused. */
 TEST(CPUFP32PagedKVTable, PublishedBankBindingIsSingleUseAndRebindingRefused)
 {
@@ -1054,10 +771,10 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     };
     auto update_a = table->tryBeginUpdate();
     ASSERT_TRUE(update_a);
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
+    EXPECT_EQ(table->occupiedBanks(), 1u);
     auto spare = table->tryBeginUpdate();
     ASSERT_TRUE(spare);
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 2u);
+    EXPECT_EQ(table->occupiedBanks(), 2u);
     EXPECT_FALSE(table->tryBeginUpdate());
     update_a->append(page(1.0f));
     auto snap_a = update_a->commit();
@@ -1068,10 +785,10 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     auto reader_a = table->resolveSnapshotRef(ref_a);
     ASSERT_TRUE(reader_a);
     snap_a = {};
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 2u);
+    EXPECT_EQ(table->occupiedBanks(), 2u);
     EXPECT_FALSE(table->tryBeginUpdate());
     reader_a.reset();
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
+    EXPECT_EQ(table->occupiedBanks(), 1u);
     // Reuse the same physical bank: the new publication binds to a DIFFERENT
     // request with no stale binding. The old ref can never resolve (its
     // version was already retired), and the new binding is clean.
@@ -1094,10 +811,10 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     auto resolved_b = table->resolveSnapshotRef(ref_b);
     ASSERT_TRUE(resolved_b);
     spare.reset();
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
+    EXPECT_EQ(table->occupiedBanks(), 1u);
     snap_b = {};
     resolved_b.reset();
-    EXPECT_EQ(table->liveClassDemand().occupied_banks, 0u);
+    EXPECT_EQ(table->occupiedBanks(), 0u);
 }
 
 /** @test R24: a superseded-but-still-published version resolves while a reader holds it. */

@@ -10,7 +10,6 @@
  * permutation. No contiguous adapter or full-history gather exists here.
  */
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
-#include "v2/kernels/cpu/attention/PagedKVArchive.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
@@ -200,61 +199,6 @@ TEST(CPUFlashAttentionPagedRunner, MixedLengthsAndLongOverEqualShareRemainByteEx
     EXPECT_EQ(std::memcmp(expected_long.data(), actual_long.data(), actual_long.size() * sizeof(float)), 0);
 }
 
-/** @test Effective-use ordering on a REAL attachment (plan P3): reordered receipts, eviction after final ack. */
-TEST(CPUFlashAttentionPagedRunner, EffectiveUseNoCopyHitOrdersEvictionAfterFinalAck)
-{
-    constexpr int page_tokens = 16;
-    constexpr int heads = 1, dimension = 64;
-    RunnerFixture fx(page_tokens, 4, dimension);
-    std::mt19937 random(11);
-    std::uniform_real_distribution<float> values(-0.9f, 0.9f);
-    const size_t width = static_cast<size_t>(heads * dimension);
-    std::vector<float> k(static_cast<size_t>(64) * width), v(k.size());
-    for (auto *bank : {&k, &v}) for (auto &value : *bank) value = values(random);
-    std::vector<float> q(width);
-    for (auto &value : q) value = values(random);
-    auto snapshot = publishRunnerSet(fx, k, v, page_tokens, heads, dimension);
-    const auto incarnation = snapshot.version();
-    // Two consumers attach to the SAME immutable publication (no-copy hit);
-    // each touch mints its own owned lease and ordinal.
-    auto first = fx.table->touchEffectiveUse(snapshot);
-    auto second = fx.table->touchEffectiveUse(snapshot);
-    ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(second.has_value());
-    // A live incarnation cannot be retired early: refuses and records the
-    // retirement request (completed by the final discharge).
-    EXPECT_FALSE(fx.table->retireEffectiveUseReplica(incarnation)); // Live: refuse.
-    // Reordered acknowledgement: acking the NEWER lease first must not evict
-    // while the FIRST is still live.
-    EXPECT_TRUE(second->acknowledge());
-    EXPECT_FALSE(fx.table->effectiveUseMayEvict(incarnation));
-    EXPECT_TRUE(first->acknowledge());
-    EXPECT_TRUE(fx.table->effectiveUseMayEvict(incarnation));
-    // Late-ack retry: the final discharge already completed the retirement,
-    // so a second retire is an idempotent refusal (no duplicate transition).
-    EXPECT_FALSE(fx.table->retireEffectiveUseReplica(incarnation));
-    // Release the publication so its frames can be reused by the next
-    // publication; the retired record slot was already reclaimed.
-    snapshot = {};
-    auto grant = fx.pool->tryAdmit(1);
-    ASSERT_TRUE(grant);
-    auto next = fx.table->tryBeginUpdate();
-    ASSERT_TRUE(next);
-    std::vector<float> fixture(static_cast<size_t>(page_tokens) * 2 * width);
-    for (size_t row = 0; row < static_cast<size_t>(page_tokens); ++row)
-    {
-        std::copy_n(k.data() + row * width, width, fixture.data() + row * 2 * width);
-        std::copy_n(v.data() + row * width, width, fixture.data() + row * 2 * width + width);
-    }
-    const auto frame = grant->assignFrame();
-    auto write = grant->prepareAppend(frame, fixture.size() * sizeof(float));
-    ASSERT_TRUE(write);
-    write->copyFrom(std::as_bytes(std::span(fixture)));
-    next->append(CPUFP32KVPage(write->commit(), heads, dimension));
-    auto fresh = next->commit();
-    EXPECT_GT(fresh.version(), snapshot.version());
-}
-
 /** @test A shared forward of two independent pooled requests matches per-request oracles. */
 TEST(CPUFlashAttentionPagedRunner, TwoPooledRequestsShareOneForwardByteExactPerRequest)
 {
@@ -296,40 +240,3 @@ TEST(CPUFlashAttentionPagedRunner, TwoPooledRequestsShareOneForwardByteExactPerR
     EXPECT_EQ(std::memcmp(expected_long.data(), actual_long.data(), actual_long.size() * sizeof(float)), 0);
 }
 
-/** @test Truncate -> export -> re-attach import stays byte-exact vs contiguous. */
-TEST(CPUFlashAttentionPagedRunner, TruncateExportReattachStaysByteExact)
-{
-    constexpr int page_tokens = 16;
-    constexpr int heads = 1, dimension = 64;
-    constexpr int source_tokens = 80, visible = 33; // Truncated mid-page.
-    RunnerFixture fx(page_tokens, 8, dimension);
-    std::mt19937 random(31);
-    std::uniform_real_distribution<float> values(-0.7f, 0.7f);
-    const size_t width = static_cast<size_t>(heads * dimension);
-    std::vector<float> k(static_cast<size_t>(source_tokens) * width), v(k.size());
-    for (auto *bank : {&k, &v}) for (auto &value : *bank) value = values(random);
-    std::vector<float> q(static_cast<size_t>(width));
-    for (auto &value : q) value = values(random);
-    // Publish the full 80-token set, then truncate to the first 33 tokens.
-    auto snapshot = publishRunnerSet(fx, k, v, page_tokens, heads, dimension);
-    auto clipped = snapshot.view().prefix(static_cast<std::size_t>(visible));
-    EXPECT_EQ(clipped.rows(), visible);
-    // Export the truncated view to an archive, then import it into a fresh
-    // request on the SAME table through the production attach path.
-    auto archive = PagedKVArchive::fromView(clipped);
-    auto grant = fx.pool->tryAdmit(3);
-    ASSERT_TRUE(grant);
-    auto update = fx.table->tryBeginUpdate();
-    ASSERT_TRUE(update);
-    update->attachArchivedPrefix(archive, *grant, page_tokens);
-    auto reattached = update->commit();
-    fx.pool.reset();
-    fx.table.reset();
-    CPUFlashAttentionKernelT<ActivationPrecision::FP32> kernel;
-    std::vector<float> expected(q.size(), -99.0f), actual(q.size(), -88.0f);
-    ASSERT_TRUE(kernel.compute_decode(q.data(), k.data(), v.data(), expected.data(), 1,
-        visible, heads, heads, dimension, true, visible - 1));
-    ASSERT_TRUE(kernel.compute_paged_snapshot_fp32(q, reattached, actual, 1, heads,
-        true, -1, visible - 1));
-    EXPECT_EQ(std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)), 0);
-}

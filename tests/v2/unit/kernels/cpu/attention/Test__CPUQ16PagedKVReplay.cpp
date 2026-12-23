@@ -307,16 +307,23 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     const auto ref = source.publication().ref;
     auto backing = source.retainResidentPrefix(source.position());
     require(backing && backing->format() == KVStorageFormat::Q16_1, "Retained backing lost its codec");
-    const auto base = instance->pool().physicalBaseOccupancy();
-    const auto live = instance->pool().liveWitnessRequests();
-    const auto direct = source.exportLayer(0);
-    const auto retained = backing->exportLayer(0);
-    require(direct && retained && direct->meta().format == KVStorageFormat::Q16_1 &&
-        retained->serialize() == direct->serialize(), "Q16 backing differs from committed native bytes");
+    const auto free = instance->pool().unprotectedFrames();
+    for (std::size_t page = 0; page < backing->framePages(); ++page)
+    {
+        std::vector<std::byte> retained, direct;
+        for (const auto part : backing->pageBytes(page)) retained.insert(retained.end(), part.begin(), part.end());
+        const auto &live = *source.publication().snapshot.pageAt(page);
+        for (std::size_t layer = 0; layer < instance->pool().geometry().layers; ++layer)
+        {
+            const auto all = live.storage(PhysicalPagePool::FrameLayer{layer});
+            const auto part = all.first(retained.size() / instance->pool().geometry().layers);
+            direct.insert(direct.end(), part.begin(), part.end());
+        }
+        require(retained == direct, "Q16 backing differs from committed native bytes");
+    }
     require(source.publication().ref == ref && backing->rows() == source.position() &&
-        instance->pool().physicalBaseOccupancy() == base && instance->pool().liveWitnessRequests() == live &&
-        authority->rankComplete(),
-        "Archive export changed the binding, custody or occupancy");
+        instance->pool().unprotectedFrames() == free && authority->rankComplete(),
+        "Reading a backing changed the binding, custody or occupancy");
     return outputs;
 }
 

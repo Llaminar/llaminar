@@ -190,7 +190,6 @@ void scopeWithdrawsWithoutCopy(KVStorageFormat format)
             append(a, 7); // crosses a page inside the scope
             EXPECT_EQ(a.position(), prefix + 11);
             EXPECT_FALSE(a.retainResidentPrefix(prefix).has_value());
-            EXPECT_FALSE(a.exportLayer(0).has_value());
             EXPECT_FALSE(a.truncate(prefix));
             auto &peer = speculative.seat(1);
             peer.open(2);
@@ -305,12 +304,10 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     s.writeLayer(PhysicalPagePool::FrameLayer{0}, keys, values);
     ASSERT_TRUE(s.consumeLayer(PhysicalPagePool::FrameLayer{0}, [](const CPUNativePagedKVView &) { return true; }));
     s.commit();
-    EXPECT_FALSE(s.exportLayer(0).has_value()) << "shifted history has no archive section";
     EXPECT_FALSE(m.attachPrefix(s, 3)) << "a shifted page never attaches as main history";
     auto resident = s.retainResidentPrefix(3);
     ASSERT_TRUE(resident.has_value());
     EXPECT_EQ(resident->role(), PagedKVPageRole::Shifted);
     EXPECT_FALSE(m.attachPrefix(*resident, 3)) << "a retained shifted prefix never attaches as main history";
-    EXPECT_FALSE(resident->exportLayer(0).has_value());
 }
 } // namespace llaminar2

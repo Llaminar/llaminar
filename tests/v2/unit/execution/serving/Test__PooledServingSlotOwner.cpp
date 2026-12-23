@@ -391,8 +391,7 @@ public:
     {
         const auto &table = instance_->table();
         return "free frames " + std::to_string(pool().unprotectedFrames()) + ", roots " +
-            std::to_string(table.liveClassDemand().occupied_banks) + "/" + std::to_string(table.bankCount()) + ", leases " +
-            std::to_string(table.liveClassDemand().live_leases) + "/" + std::to_string(table.leaseCellCount()) + ", entries " +
+            std::to_string(table.occupiedBanks()) + "/" + std::to_string(table.bankCount()) + ", entries " +
             std::to_string(cache().size());
     }
     const StoredPrompt &stored(const Tokens &tokens) { return cache().disk()->prompt(entry(tokens)->stored.value()); }

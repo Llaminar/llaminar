@@ -9,9 +9,7 @@
  * This does not replay native KV kernels, published views or GPU accesses.
  */
 #include "planning/PhysicalPagePool.h"
-#include "planning/PageTableAdmission.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
-#include "kernels/cpu/attention/PagedKVArchive.h"
 #include "PhysicalPagePoolTraceData.h"
 #include <gtest/gtest.h>
 #include <cstdlib>
@@ -31,9 +29,6 @@ namespace
 class PrivatePageReplay
 {
 public:
-    ~PrivatePageReplay() { dischargeTouches(); }
-    /** @brief Recording-only temporary grant for generating prefix-attach traces. */
-    PhysicalPagePool::Grant temporaryRecordingGrant(size_t pages) { return *pool_->tryAdmit(pages); }
     /** @brief Bind the trace's exact empty initial pool through the production factory. */
     explicit PrivatePageReplay(PhysicalPagePoolGeometry geometry,
         std::optional<CPUFP32PagedKVTableGeometry> table_geometry = std::nullopt)
@@ -51,8 +46,6 @@ public:
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
         pool_ = authority_->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
         if (table_geometry) table_ = CPUFP32PagedKVTable::create(authority_, device, *table_geometry);
-        // Caller-owned witness workspace: membership-sized, BOM-priced by the caller.
-        workspace_ = std::make_unique<PageTableAdmissionWorkspace>(geometry.request_records + 1);
     }
     /** @brief Execute a recorded command, returning only actual observed results. */
     std::string execute(const std::string &command)
@@ -231,41 +224,8 @@ public:
                 snapshots_.emplace(snapshot, updates_.at(name).commit());
                 updates_.erase(name);
             }
-            else if (combinations_.contains(name))
-            {
-                snapshots_.emplace(snapshot, combinations_.at(name).table_update.commit());
-                combinations_.erase(name);
-            }
             else fail();
             outcome = std::to_string(snapshots_.at(snapshot).version());
-        }
-        else if (kind == "table-attach-archive")
-        {
-            std::string update_name, request, hex;
-            size_t page_tokens;
-            std::uint64_t trust, ancestry;
-            if (!(input >> name >> update_name >> request >> page_tokens >> trust >> ancestry >> hex) ||
-                (!updates_.contains(update_name) && !combinations_.contains(update_name)) ||
-                (updates_.contains(update_name) && !requests_.contains(request)) || hex.size() % 2)
-                fail();
-            std::vector<std::byte> bytes;
-            for (size_t i = 0; i < hex.size(); i += 2)
-            {
-                const auto digit = [](char c) -> int {
-                    if (c >= '0' && c <= '9') return c - '0';
-                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                    throw std::invalid_argument("Noncanonical recorded archive byte");
-                };
-                bytes.push_back(static_cast<std::byte>(16 * digit(hex[i]) + digit(hex[i + 1])));
-            }
-            auto archive = PagedKVArchive::parse(bytes);
-            if (updates_.contains(update_name))
-                updates_.at(update_name).attachArchivedPrefix(archive, requests_.at(request),
-                    static_cast<int>(page_tokens), trust, ancestry);
-            else
-                combinations_.at(update_name).table_update.attachArchivedPrefix(archive,
-                    combinations_.at(update_name).grant, static_cast<int>(page_tokens), trust, ancestry);
-            outcome = "attached-prefix";
         }
         else if (kind == "table-borrow")
         {
@@ -280,45 +240,6 @@ public:
             if (!(input >> name) || !table_ || !snapshots_.contains(name)) fail();
             table_->closeBorrowers(snapshots_.at(name));
             outcome = "closed";
-        }
-        else if (kind == "table-touch")
-        {
-            if (!(input >> name) || !snapshots_.contains(name)) fail();
-            auto lease = table_->touchEffectiveUse(snapshots_.at(name));
-            outcome = lease ? "accepted" : "refused";
-            if (lease) touches_.emplace(name, std::move(*lease));
-        }
-        else if (kind == "table-use-ack")
-        {
-            if (!(input >> name) || !touches_.contains(name)) fail();
-            auto &lease = touches_.at(name);
-            outcome = lease.acknowledge() ? "acked" : "refused";
-            touches_.erase(name);
-        }
-        else if (kind == "table-use-abandon")
-        {
-            if (!(input >> name) || !touches_.contains(name)) fail();
-            auto &lease = touches_.at(name);
-            outcome = lease.abandon() ? "abandoned" : "refused";
-            touches_.erase(name);
-        }
-        else if (kind == "table-use-may-evict")
-        {
-            size_t incarnation;
-            if (!(input >> name >> incarnation) || !table_) fail();
-            outcome = table_->effectiveUseMayEvict(incarnation) ? "evictable" : "protected";
-        }
-        else if (kind == "table-use-may-evict")
-        {
-            size_t incarnation;
-            if (!(input >> name >> incarnation) || !table_) fail();
-            outcome = table_->effectiveUseMayEvict(incarnation) ? "evictable" : "protected";
-        }
-        else if (kind == "table-use-may-evict")
-        {
-            size_t incarnation;
-            if (!(input >> name >> incarnation) || !table_) fail();
-            outcome = table_->effectiveUseMayEvict(incarnation) ? "evictable" : "protected";
         }
         else if (kind == "table-read")
         {
@@ -410,55 +331,10 @@ public:
             if (!(input >> name) || cowplans_.erase(name) != 1) fail();
             outcome = "aborted";
         }
-        else if (kind == "combined")
-        {
-            size_t pages;
-            if (!(input >> name >> pages) || combinations_.contains(name)) fail();
-            auto admitted = admitPoolAndTable(*pool_, *table_, pages);
-            outcome = admitted ? "accepted" : "refused";
-            if (admitted)
-                combinations_.emplace(name, PageTableAdmission{
-                    std::move(admitted->grant), std::move(admitted->table_update)});
-        }
-        else if (kind == "combined-abort")
-        {
-            if (!(input >> name) || combinations_.erase(name) != 1) fail();
-            outcome = "aborted";
-        }
-        else if (kind == "combined-witnessed")
-        {
-            std::string request_name;
-            size_t peak, initial;
-            if (!(input >> name >> request_name >> peak >> initial) ||
-                combinations_.contains(name)) fail();
-            auto admitted = admitPoolTableWitnessed(*pool_, *table_, *workspace_, peak, initial);
-            outcome = admitted ? "accepted" : "refused";
-            if (admitted)
-                combinations_.emplace(name, PageTableAdmission{
-                    std::move(admitted->grant), std::move(admitted->table_update)});
-        }
-        else if (kind == "admit-witness")
-        {
-            std::string request;
-            size_t peak, grant_pages;
-            if (!(input >> name >> request >> peak >> grant_pages) || requests_.contains(name)) fail();
-            auto granted = pool_->tryAdmitWithWitness(peak, grant_pages);
-            outcome = granted ? "accepted" : "refused";
-            if (granted) requests_.emplace(name, std::move(*granted));
-        }
-        else if (kind == "extend-witness")
-        {
-            std::string request;
-            size_t pages;
-            if (!(input >> name >> request >> pages) || !requests_.contains(request)) fail();
-            auto &grant = requests_.at(request);
-            outcome = pool_->extendWithWitness(grant, pages) ? "accepted" : "refused";
-        }
         else if (kind == "end")
         {
             if (!requests_.empty() || !pins_.empty() || !plans_.empty() || !pages_.empty() || !reads_.empty() ||
-                !updates_.empty() || !snapshots_.empty() || !shareds_.empty() || !adopted_.empty() || !cowplans_.empty() ||
-                !combinations_.empty() || !touches_.empty()) fail();
+                !updates_.empty() || !snapshots_.empty() || !shareds_.empty() || !adopted_.empty() || !cowplans_.empty()) fail();
             outcome = "idle";
         }
         else fail();
@@ -472,7 +348,6 @@ private:
     std::shared_ptr<PhysicalMemoryAuthority> authority_;
     std::shared_ptr<PhysicalPagePool> pool_;
     std::shared_ptr<CPUFP32PagedKVTable> table_;
-    std::unique_ptr<PageTableAdmissionWorkspace> workspace_; ///< Caller-owned witness cells.
     std::map<std::string, PhysicalPagePool::Grant> requests_;
     std::map<std::string, PhysicalPagePool::FramePin> pins_;
     std::map<std::string, PhysicalPagePool::AppendPlan> plans_;
@@ -480,28 +355,9 @@ private:
     std::map<std::string, PhysicalPagePool::ReadAccess> reads_;
     std::map<std::string, CPUFP32PagedKVTable::Update> updates_;
     std::map<std::string, CPUFP32PagedKVTable::Snapshot> snapshots_;
-    std::map<std::string, EffectiveUseLease> touches_;
-    /**
-     * @brief Test-harness discharge on teardown.
-     *
-     * The runner is a test harness; a corrupted/rejected trace may leave an
-     * outstanding lease when the replay throws mid-command. Production
-     * callers must acknowledge or abandon explicitly (the lease itself
-     * terminates on silent loss), but the harness relinquishes outstanding
-     * obligations so teardown of a failing replay is well-defined.
-     */
-    void dischargeTouches() noexcept
-    {
-        for (auto &[name, lease] : touches_)
-            if (!lease.acknowledged())
-                (void)lease.abandon();
-        touches_.clear();
-    }
-    // S4 exit: the finite-issuance reservation map is deleted.
     std::map<std::string, PhysicalPagePool::SharedPage> shareds_;
     std::map<std::string, PhysicalPagePool::SharedPage> adopted_;
     std::map<std::string, PhysicalPagePool::COWPlan> cowplans_;
-    std::map<std::string, PageTableAdmission> combinations_;
 };
 
 /** @brief Parse an explicitly versioned complete trace and compare the production authority's observations. */
@@ -633,117 +489,6 @@ TEST(PhysicalMemoryAuthority, PagePoolSharingReplayRejectsAlteredObservations)
     }
 }
 
-/** @test Recorded finite-grant witness admission and extension replay through real owners. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedWitnessAdmissionReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_WITNESS_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v1 32 64 4 32 empty-zero-generations\n";
-        PrivatePageReplay runner({32, 64, 4, 32});
-        const std::string assign_a = [&]() {
-            std::string result;
-            for (int i = 0; i < 31; ++i) result += "assign A\n";
-            return result;
-        }();
-        std::ostringstream commands;
-        // A holds 31 of 32 frames (peak 32); B cannot enter with any finite
-        // grant because A would need one more frame before it can complete.
-        commands << "admit-witness A A 32 31\n" << assign_a
-                 << "admit-witness B B 32 1\n"
-                 << "drop-request A\n" << "drop-request B\n" << "end\n";
-        std::istringstream sequence(commands.str());
-        bool admitted_b_ = false;
-        std::string line;
-        while (std::getline(sequence, line))
-        {
-            if (line.empty()) continue;
-            std::istringstream row(line);
-            std::string kind, name;
-            row >> kind >> name;
-            if (kind == "admit-witness")
-            {
-                size_t peak, grant_pages;
-                row >> name >> peak >> grant_pages;
-                const auto observed = runner.execute("admit-witness " + name + " " + name + " " +
-                    std::to_string(peak) + " " + std::to_string(grant_pages));
-                output << "admit-witness " << name << " " << name << " " << peak << " " << grant_pages
-                       << " | " << observed << '\n';
-                admitted_b_ = admitted_b_ || (name == "B" && observed == "accepted");
-            }
-            else if (kind == "drop-request" && name == "B" && !admitted_b_)
-                continue; // Refused requests own no record; nothing to retire.
-            else
-                output << line << " | " << runner.execute(line) << '\n';
-        }
-        output.close();
-        ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePageWitnessTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
-/** @test Witness replay rejects invented acceptance/refusal observations. */
-TEST(PhysicalMemoryAuthority, PagePoolWitnessReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"admit-witness B B 32 1 | refused", "admit-witness B B 32 1 | accepted"},
-        {"drop-request A | retired", "drop-request A | refused"},
-        {"end | idle\n", ""}})
-    {
-        std::string corrupt(llaminar2::test::privatePageWitnessTrace);
-        const auto position = corrupt.find(original);
-        ASSERT_NE(position, std::string::npos);
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
-}
-
-/** @test Recorded all-class pool+table admission replay through real owners. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedCombinedAdmissionReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_COMBINED_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v2 2 64 3 2 empty-zero-generations table 1 2 2 1 64 0 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 2});
-        for (const std::string command : {"combined one 1", "combined two 1", "combined three 1",
-            "combined-abort one", "combined-abort two", "combined three 1",
-            "combined-abort three", "end"})
-            output << command << " | " << runner.execute(command) << '\n';
-        output.close();
-        ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePageCombinedTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
-/** @test Combined-admission replay rejects invented acceptance/refusal observations. */
-TEST(PhysicalMemoryAuthority, PagePoolCombinedReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"combined three 1 | refused", "combined three 1 | accepted"},
-        {"combined-abort one | aborted", "combined-abort one | retired"},
-        {"end | idle\n", ""}})
-    {
-        std::string corrupt(llaminar2::test::privatePageCombinedTrace);
-        const auto position = corrupt.find(original);
-        ASSERT_NE(position, std::string::npos);
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
-}
-
 /** @test Recorded immutable table banks, late borrowers and private-frame return replay through real owners. */
 TEST(PhysicalMemoryAuthority, PagePoolRecordedTableBanksReplayExactly)
 {
@@ -774,141 +519,6 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedTableBanksReplayExactly)
     }
     std::istringstream input(llaminar2::test::privatePageTableTrace);
     EXPECT_NO_THROW(replay(input));
-}
-
-/** @test Full end-to-end recorded transaction: reserved admission, prefix
- *  attach, commit, native read, retirement and reservation release. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedEndToEndTransactionReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_END_TO_END_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v2 3 128 3 3 empty-zero-generations table 2 3 3 4 16 4 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 3, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 3});
-        // Build the authenticated archive from a genuine single-token page in a
-        // recording grant (frame_bytes 128 admits one 64-byte interleaved row).
-        std::vector<float> rows(1 * 2 * 1 * 8, 0.25f);
-        auto grant = runner.temporaryRecordingGrant(1);
-        auto frame = grant.assignFrame();
-        auto plan = grant.prepareFreshWrite(frame, rows.size() * sizeof(float));
-        plan->copyFrom(std::as_bytes(std::span(rows)));
-        auto page = CPUFP32KVPage(plan->commit(), 1, 8);
-        auto view = CPUFP32PagedKVView(std::span<const CPUFP32KVPage>(&page, 1), 4);
-        auto archive = PagedKVArchive::fromView(view);
-        auto archive_bytes = archive.serialize();
-        std::string hex;
-        for (auto b : archive_bytes)
-        {
-            const auto value = static_cast<unsigned>(b);
-            hex += "0123456789abcdef"[value >> 4];
-            hex += "0123456789abcdef"[value & 0xf];
-        }
-        // ONE integrated milestone: reservation -> WITNESSED all-class prepare
-        // -> actual attach/use -> publication -> retirement.
-        const std::vector<std::string> commands{"table-reserve R 1",
-            "combined-witnessed X R 1 1", // peak 1, initial grant 1.
-            "table-attach-archive _ X 100 4 0 0 " + hex, "table-commit X S",
-            "table-borrow B S", "table-read B", "table-drop B", "table-drop S",
-            "table-drop-reserved R", "end"};
-        for (const std::string &command : commands)
-            output << command << " | " << runner.execute(command) << '\n';
-        output.close(); ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePageEndToEndTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
-/** @test End-to-end transaction replay rejects altered outcomes at every step. */
-TEST(PhysicalMemoryAuthority, PagePoolEndToEndReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"combined-witnessed X R 1 1 | accepted", "combined-witnessed X R 1 1 | refused"},
-        {"table-read B | ", "table-read B | corrupt"},
-        {"end | idle\n", ""}})
-    {
-        std::string corrupt(llaminar2::test::privatePageEndToEndTrace);
-        const auto position = corrupt.find(original);
-        ASSERT_NE(position, std::string::npos);
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
-}
-
-/** @test Recorded effective-use lifecycle: touch, refresh, delayed ack, retire. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedEffectiveUseLifecycleReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_EFFECTIVE_USE_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v2 2 64 3 2 empty-zero-generations table 1 2 2 2 16 4 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 2});
-        // Publish one bank through a reserved all-resource admission + attach.
-        std::vector<float> rows(1 * 2 * 1 * 8, 0.5f);
-        auto grant = runner.temporaryRecordingGrant(1);
-        auto frame = grant.assignFrame();
-        auto plan = grant.prepareFreshWrite(frame, rows.size() * sizeof(float));
-        plan->copyFrom(std::as_bytes(std::span(rows)));
-        auto page = CPUFP32KVPage(plan->commit(), 1, 8);
-        auto view = CPUFP32PagedKVView(std::span<const CPUFP32KVPage>(&page, 1), 4);
-        auto archive = PagedKVArchive::fromView(view);
-        auto archive_bytes = archive.serialize();
-        std::string hex;
-        for (auto b : archive_bytes)
-        {
-            const auto value = static_cast<unsigned>(b);
-            hex += "0123456789abcdef"[value >> 4];
-            hex += "0123456789abcdef"[value & 0xf];
-        }
-        const std::vector<std::string> commands{"table-reserve R 1",
-            "combined-witnessed X R 1 1", "table-attach-archive _ X 100 4 0 0 " + hex,
-            "table-commit X S", "table-touch S", "table-use-may-evict T 1",
-            "table-borrow B S", "table-touch B", "table-use-may-evict T 1",
-            // R10 per-operation ordering through the PRODUCTION path: lease2
-            // ack never releases lease1; eviction stays protected; lease1 ack
-            // then releases.
-            "table-use-ack S", "table-use-may-evict T 1",
-            "table-use-ack B", "table-use-may-evict T 1",
-            // Post-retirement release: the lease survives its publication's
-            // drop and acknowledges (no orphaned obligation).
-            "table-touch S", "table-drop S", "table-use-ack S",
-            "table-use-may-evict T 1",
-            // Explicit abandonment (R12): a live lease relinquished by its
-            // consumer discharges the obligation without fabricating an ack.
-            "table-touch B", "table-use-abandon B", "table-use-may-evict T 1",
-            "table-drop B", "table-drop-reserved R", "end"};
-        for (const std::string &command : commands)
-            output << command << " | " << runner.execute(command) << '\n';
-        output.close(); ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePageEffectiveUseTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
-/** @test Effective-use lifecycle replay rejects invented outcomes. */
-TEST(PhysicalMemoryAuthority, PagePoolEffectiveUseReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"table-touch S | accepted", "table-touch S | refused"},
-        {"table-use-ack S | acked", "table-use-ack S | refused"},
-        {"table-use-may-evict T 1 | evictable", "table-use-may-evict T 1 | protected"},
-        {"end | idle\n", ""}})
-    {
-        std::string corrupt(llaminar2::test::privatePageEffectiveUseTrace);
-        const auto position = corrupt.find(original);
-        if (position == std::string::npos) continue;
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
 }
 
 /** @test Table replay rejects invented version/credit observations and absent initial/terminal state. */
@@ -943,62 +553,3 @@ TEST(PhysicalMemoryAuthority, PagePoolReplayRejectsIncompleteInitialState)
     }
 }
 
-/** @test Recorded archive prefix attach with trust/ancestry gates replays exactly. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedPrefixAttachReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_PREFIX_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v2 3 128 4 3 empty-zero-generations table 2 3 3 4 3 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 3});
-        // Build an authenticated archive from a real page and record its hex.
-        std::vector<float> rows(8 * 2 * 1 * 8, 0.5f);
-        auto grant = runner.temporaryRecordingGrant(1);
-        auto frame = grant.assignFrame();
-        // The pool frame_bytes is 128 here; a 4-token page needs
-        // 4 * 2 * 1 * 8 * 4 = 256 bytes, which cannot fit. Use a single token.
-        rows.resize(1 * 2 * 1 * 8);
-        auto plan = grant.prepareFreshWrite(frame, rows.size() * sizeof(float));
-        plan->copyFrom(std::as_bytes(std::span(rows)));
-        auto page = CPUFP32KVPage(plan->commit(), 1, 8);
-        auto view = CPUFP32PagedKVView(std::span<const CPUFP32KVPage>(&page, 1), 4);
-        auto archive = PagedKVArchive::fromView(view);
-        auto bytes = archive.serialize();
-        std::string hex;
-        for (auto b : bytes)
-        {
-            const auto value = static_cast<unsigned>(b);
-            hex += "0123456789abcdef"[value >> 4];
-            hex += "0123456789abcdef"[value & 0xf];
-        }
-        output << "admit P 1 | accepted\n";
-        output << "table-begin U | ready\n";
-        output << "table-attach-archive _ U P 4 0 0 " << hex << " | attached-prefix\n";
-        output << "table-commit U S | 1\n";
-        output << "drop-request P | retired\n";
-        output << "table-drop S | retired\n";
-        output << "end | idle\n";
-        output.close(); ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePagePrefixTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
-/** @test Prefix attach replay rejects invented trust gates and terminal state. */
-TEST(PhysicalMemoryAuthority, PagePoolPrefixReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"table-attach-archive _ U P 4 0 0 | attached-prefix", "table-attach-archive _ U P 4 1 0 | attached-prefix"}})
-    {
-        std::string corrupt(llaminar2::test::privatePagePrefixTrace);
-        const auto position = corrupt.find(original);
-        if (position == std::string::npos) continue; // Recorder may use 0 0; covered elsewhere.
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
-}

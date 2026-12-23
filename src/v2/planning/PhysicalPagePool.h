@@ -10,7 +10,6 @@
  */
 #pragma once
 #include "memory/CPUStorageRoot.h"
-#include "planning/CompletionWitness.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -440,23 +439,6 @@ public:
         std::size_t record_ = 0;
         std::uint64_t generation_ = 0;
     };
-    /** @brief One storage-class demand in an unpublished same-authority transaction. */
-    struct Demand
-    {
-        std::shared_ptr<PhysicalPagePool> pool;
-        std::size_t pages = 0;
-    };
-    /**
-     * @brief Acquire every unpublished growth grant or roll all new grants back.
-     * @param demands Real same-PMA storage owners, in caller-declared order.
-     * @param results Preallocated empty output cells; no allocation occurs here.
-     * @return False on ordinary pressure, with all cells empty and original owners unchanged.
-     * @throws std::invalid_argument For foreign authority, duplicate pool, or invalid demand/output.
-     * @note Issued generation numbers are never restored on abort.
-     */
-    static bool tryAdmitTogether(std::span<const Demand> demands,
-        std::span<std::optional<Grant>> results);
-
     /** @return Exact materialized physical BOM for this geometry and placement. */
     static std::size_t physicalBytes(PhysicalPagePoolGeometry geometry, DeviceId device,
         CPUStoragePlacement placement = CPUStoragePlacement::local());
@@ -467,35 +449,6 @@ public:
      * @throws std::invalid_argument For zero/excess authored demand.
      */
     std::optional<Grant> tryAdmit(std::size_t pages);
-    /**
-     * @brief Try to admit under a bounded completion-order witness.
-     * @param declared_peak Maximum pages the request may reach (design §5.3).
-     * @param initial_grant Finite-operation pages granted immediately (G).
-     * @return A grant only when a completion order exists for the whole
-     * resulting live set; otherwise empty and nothing was mutated.
-     * @note The witness is the page-frame resource subset; the complete
-     * all-resource/topology witness must be composed by the caller before
-     * execution admission (design §5.3).
-     */
-    std::optional<Grant> tryAdmitWithWitness(std::size_t declared_peak, std::size_t initial_grant);
-    /**
-     * @brief Convert one more finite-operation page under a revalidated witness.
-     * @param grant Original live grant to extend.
-     * @return True when protected growth increased and the witness still holds.
-     * @throws std::logic_error For a stale/foreign grant or peak overflow.
-     */
-    bool extendWithWitness(Grant &grant, std::size_t pages);
-    /** @return Current live requests as witness inputs; no observed frame copies. */
-    void fillWitnessRequests(std::span<planning::WitnessRequest> out) const;
-    /** @return LIVE witness requests as a vector (bounded by membership). */
-    [[nodiscard]] std::vector<planning::WitnessRequest> liveWitnessRequests() const;
-    /** @return Canonical physical occupancy outside live request records, each frame once. */
-    planning::WitnessBaseOccupancy physicalBaseOccupancy() const;
-    /** @return Canonical witness base occupancy (composed all-class proof input). */
-    [[nodiscard]] planning::WitnessBaseOccupancy physicalBaseOccupancyForWitness() const noexcept
-    {
-        return physicalBaseOccupancy();
-    }
     /** @return Immutable dimensions; not an observation of device state. */
     const PhysicalPagePoolGeometry &geometry() const noexcept { return geometry_; }
     /**
@@ -520,25 +473,6 @@ public:
                 frame.record == grant.record_ && frame.request_generation == grant.generation_ &&
                 frame.pins == (frame.valid_bytes ? 1u : 0u) &&
                 frame.valid_bytes < geometry_.layerBytes();
-        }
-        catch (...)
-        {
-            return false;
-        }
-    }
-    /**
-     * @brief Whether one frame of a live grant is this request's EMPTY private
-     * tail (never written: rolled over for a new partial page).
-     */
-    bool tailFrameEmpty(const Grant &grant, const FrameHandle &handle) noexcept
-    {
-        try
-        {
-            (void)require(grant);
-            const auto &frame = requireFrame(handle);
-            return frame.owned && !frame.shared && !frame.retiring && !frame.writer &&
-                frame.record == grant.record_ && frame.request_generation == grant.generation_ &&
-                frame.valid_bytes == 0 && frame.pins == 0;
         }
         catch (...)
         {
@@ -570,7 +504,6 @@ private:
     struct Request
     {
         std::uint64_t generation = 0;
-        std::size_t declared_peak = 0; ///< Declared maximum pages, witness input only.
         std::size_t remaining = 0;     ///< Unconverted finite-operation grant (G).
         std::size_t assigned = 0;      ///< Occupied frames (O contribution).
         bool live = false;
@@ -582,8 +515,6 @@ private:
     {
         return !frame.owned && !frame.shared && !frame.retiring && !frame.pins && !frame.writer;
     }
-    /** @brief Protect a bounded request record after its caller validates the admission policy. */
-    std::optional<Grant> admitLocked(std::size_t pages, std::size_t declared_peak);
     /** @brief Validate one original grant incarnation before observing its metadata. */
     const Request &require(const Grant &grant) const;
     /** @brief Retire only unpublished private ownership; no native access API exists yet. */
@@ -618,8 +549,6 @@ private:
     AlignedVector<Frame> frames_;
     AlignedVector<Request> requests_;
     AlignedVector<FrameHandle> request_frames_;
-    AlignedVector<std::byte> witness_cells_; ///< BOM-priced membership-sized witness cells, PMA-owned.
-    planning::WitnessWorkspace witness_workspace_;              ///< Non-owning view over witness cells.
     std::size_t protected_pages_ = 0; ///< Assigned plus remaining commitments, not physical bytes.
 };
 }

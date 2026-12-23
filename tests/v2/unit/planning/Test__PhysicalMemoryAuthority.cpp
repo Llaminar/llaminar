@@ -340,49 +340,6 @@ TEST(PhysicalMemoryAuthority, PagePoolPrivatePinsDeferRealRetirement)
         PhysicalMemoryMaterializationKind::NewAllocation), 0u);
 }
 
-/** @test Partial multi-class admission rolls back new grants and leaves every original owner untouched. */
-TEST(PhysicalMemoryAuthority, PagePoolMultiClassAdmissionIsAtomic)
-{
-    const auto device = DeviceId::cpu();
-    const PhysicalPagePoolGeometry geometry{3, 96, 3, 3};
-    const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
-    PhysicalMemoryPlanBuilder builder;
-    builder.add(resource(0, device, 2 * bytes, 2 * bytes), PhysicalMemoryOwner::KVCache, 2 * bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-    auto main = authority->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
-    auto predictor = authority->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
-    auto prior = predictor->tryAdmit(2);
-    ASSERT_TRUE(prior);
-    const auto prior_frame = prior->assignFrame();
-    PhysicalPagePool::Demand demands[]{{main, 2}, {predictor, 2}};
-    std::optional<PhysicalPagePool::Grant> results[2];
-    EXPECT_FALSE(PhysicalPagePool::tryAdmitTogether(demands, results));
-    EXPECT_FALSE(results[0]);
-    EXPECT_FALSE(results[1]);
-    EXPECT_EQ(prior->assignedFrames().front(), prior_frame);
-    EXPECT_EQ(prior->remainingCommitment(), 1u);
-    // The first owner's unpublished prepare was rolled back in full.
-    auto exact = main->tryAdmit(3);
-    ASSERT_TRUE(exact);
-    exact.reset();
-    prior.reset();
-    ASSERT_TRUE(PhysicalPagePool::tryAdmitTogether(demands, results));
-    EXPECT_EQ(results[0]->remainingCommitment(), 2u);
-    EXPECT_EQ(results[1]->remainingCommitment(), 2u);
-    const auto main_frame = results[0]->assignFrame();
-    const auto predictor_frame = results[1]->assignFrame();
-    EXPECT_NE(main_frame.pool_identity, predictor_frame.pool_identity);
-    EXPECT_NE(main_frame, predictor_frame);
-    EXPECT_THROW(PhysicalPagePool::tryAdmitTogether(demands, results), std::invalid_argument);
-    results[0].reset();
-    results[1].reset();
-    demands[1].pool = main;
-    EXPECT_THROW(PhysicalPagePool::tryAdmitTogether(demands, results), std::invalid_argument);
-    EXPECT_FALSE(results[0]);
-    EXPECT_FALSE(results[1]);
-}
-
 /** @test Pool geometry and physical construction refuse invalid or one-byte-short admission atomically. */
 TEST(PhysicalMemoryAuthority, PagePoolGeometryAndConstructionRollback)
 {

@@ -470,12 +470,9 @@ Added by this PR and used by no production code:
 
 | Piece | Evidence |
 |---|---|
-| `ServingWindowDecodeBridge.h`, `CPUFP32PagedKVAppend.h`, `AllResourceCompletionWitness.*`, `PageTableAdmission.*` (677 lines) | No production file includes them, directly or through each other |
+| `ServingWindowDecodeBridge.h` | No production file includes it |
+| `PhysicalPagePool`: `closeReaders`, `registerRead`, `adoptShared`, `prepareCOW` and what only they use | Only tests, among them the recorded reader and sharing traces |
 | `ServingWindowDecode.h` (1,033 lines), `WindowGrant.h`, `RequestIntrinsicCoordinates.h` | Reached only through `IOrchestrationRunner::decodeServingWindow`, which has a base body that returns a diagnostic and no caller |
-| `tryAdmitWithWitness` | Called only from `PageTableAdmission.cpp`, which nothing uses |
-| `extendWithWitness`, `tryAdmitTogether`, `closeReaders` | No call site |
-| `PagedKVArchive.*`, `PagedKVSection.h`, `CPUFP32PagedKVTable::Update::attachArchivedPrefix`, `PooledKVBlockForward::exportLayer`/`importPrefix` | Only tests, since `PooledPrefixStore` moves page bytes |
-| `EffectiveUseOrdering.*` and the table's `touchEffectiveUse` family | Written by every prefix attach, read by nothing |
 
 Each of these gets its first production caller in the step that needs it, or
 is deleted now and returns with that caller. The check was by include and by
