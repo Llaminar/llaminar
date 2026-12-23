@@ -220,11 +220,11 @@ earlier build. Queue time, not inference speed. Recount `19e81c35674fcb45`.
 The installed text workload is `UD-Q8_K_XL`. Other quants are **untested**, not
 capacity rejections. An oversized cell needs an actual PMA rejection with required
 and available bytes. Speculation is admitted on one CPU participant only, so no GPU
-cell has a speculative result. ROCm is outside this CUDA change, not a PMA miss.
+cell has a speculative result. ROCm runs whole on [one GPU](DEEPSEEK_V4.md#rocm-one-whole-model-gpu-2026-12-23) only.
 
 | Placement | Placement evidence | Clean 512 / M=1 and 2K–64K | Numerical / stress status |
 |---|---|---|---|
 | 2×CUDA | H100 NVL TP2, fully resident, 1M admitted | Clean baseline misses 85% at all lengths; no CPU tier | [Paired diagnostics and answers](DEEPSEEK_V4_ACCURACY.md), not shared KLD or 10-stage signoff |
 | 2×CUDA + 2×CPU | [Dynamic 192/64 at 33,024](DEEPSEEK_V4.md#evidence234-mixed-execution-audit-dec-21) | Static proof at 66,048; timing and movement economics open | Static paired rows only, not shared KLD or stress signoff |
-| 4×MI50 | ROCm not implemented | Untested | Untested |
-| 4×ROCm + 2×CPU | ROCm not implemented | Untested | Untested |
+| 4×MI50 | ROCm TP not implemented | Untested | Untested |
+| 4×ROCm + 2×CPU | ROCm tiers not implemented | Untested | Untested |

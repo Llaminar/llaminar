@@ -46,7 +46,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | ExpertOverlay: one dense continuation (CPU or CUDA) plus routed-expert tiers on GPUs and/or CPU, static or dynamic residency | Supported. Expert-only tiers may span any number of participants, for example two NUMA endpoints. |
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts can be tensor-sharded on these GPUs alone or distributed between this cohort and an aligned, same-host CPU expert tier (below). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
-| One ROCm participant (`--device rocm:N`) | Supported for text on one GPU that holds the whole model, with BF16/FP32 dense weights and one quantised codebook per layer for the routed experts. Every layer records three resident programs (before attention, attention, after attention) plus the shortlist: 158 prefill nodes per bucket for 43 layers. Any split with another device, a ROCm expert tier or hosted experts is rejected at plan admission: `DeepSeek V4: ROCm runs the whole model on one GPU; …`. `--mmproj`, drafters and prefix snapshots are not qualified on ROCm. |
+| One ROCm participant (`--device rocm:N`) | Experimental. Text on one GPU that holds the whole model, `UD-Q8_K_XL` only: the resident programs need floating-point dense weights and one quantised codebook per layer. Every other published quant has quantised dense weights and is rejected while the graph is built. Each layer records three resident programs (before attention, attention, after attention) plus the shortlist: 158 prefill nodes per bucket for 43 layers. An executable forward without its row owner is an error; there is no unfused path. Any split with another device, a ROCm expert tier or hosted experts is rejected at plan admission: `DeepSeek V4: ROCm runs the whole model on one GPU; …`. `--mmproj` and drafters are rejected or unavailable on ROCm. |
 | Speculative decoding | One CPU participant, with either drafter: DSpark (Vision-Exp) or learned NextN (V4-Flash). An embedded drafter is used automatically; on every other placement the target runs without it and a warning says why, and an explicit `--mtp` or `--mtp-model` is a startup error. Methods, export and evidence: [speculative decoding](DEEPSEEK_V4_SPECULATIVE.md). |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
@@ -57,8 +57,8 @@ planning geometry, compute backends (the ROCm flag), pipeline support, the dense
 collectives, drafter pairing and the backends each drafter method is admitted on, and the continuation backends with
 image prompts. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
-DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
-ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` or `nextn.*` for a drafter method). Automatic
+DeepSeek-V4 is a one-line flag change there once that backend is qualified (`rocm_whole_model_only` for ROCm
+splits, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` or `nextn.*` for a drafter method). Automatic
 planning never substitutes another backend for an unimplemented one: naming it in `--only-backends`,
 `--prefer-backend` or `--auto-device-counts` fails with the model's message, excluded endpoints are logged, and
 planning fails when nothing else remains.
@@ -645,26 +645,69 @@ A static service takes 94 to 121 s from the first request to exit.
 
 ### ROCm, one whole-model GPU (2026-12-23)
 
-Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, no prefix cache, no drafter,
-average of three rounds, Release build of `ffd02727e` with CUDA and ROCm enabled:
+Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, 65,536 context, 64 generated tokens, no
+prefix cache, no drafter, ROCm-only Integration build of `358cba3f1`. Average of three rounds, two from 32K up:
 
 | Prompt | Prefill | Decode |
 |---|---:|---:|
-| 1,769 tokens | 202 tok/s | 10.8 tok/s (93 ms/token) |
-| 7,095 tokens | 197 tok/s | 10.7 tok/s (94 ms/token) |
+| 2,048 tokens | 207 tok/s | 11.4 tok/s (87.9 ms/token) |
+| 8,192 tokens | 200 tok/s | 11.4 tok/s (88.0 ms/token) |
+| 16,384 tokens | 191 tok/s | 11.3 tok/s (88.4 ms/token) |
+| 32,768 tokens | 194 tok/s | 11.2 tok/s (89.2 ms/token) |
+| 62,000 tokens | 188 tok/s | 11.1 tok/s (90.1 ms/token) |
 
-A decode token reads 17.1 GB of layer weights. The dense decode tile streams about 215 GB/s on this device, so layer
-weights alone take 80 ms; decode runs at about 85% of that bound. No equivalent bound was established for prefill.
+At 62K prefill keeps 91% of its 2K rate and decode 98%. An earlier Release build of `ffd02727e` gave the same speeds as the
+Integration build of that code; the current code has not been measured in Release.
 
-The accuracy checks below used a ROCm-only Integration build; their logits were byte-identical again at `b6179cda2`.
-First eight layers with original weights, three histories (6, 40 and 240 tokens, eight decode rows each), against the
-FP32 PyTorch reference: top-1 27 of 27, prefill mean KL 1.4e-4, decode mean KL 7.4e-3, byte-identical reset replay, and
-all 14 compared decode rows byte-identical to a prefill of the same tokens. One decode row carries KL 0.14: an expert
-near-tie in layer 4 (score gap 2e-3) that int8 activation rounding alone also flips in 3 of 8 dithered reference runs.
+A decode token reads 18.1 GB of weights: 17.1 GB in the layers and 1.06 GB in the output head. At 87.9 ms per token that
+is 206 GB/s, **75% of the 273 GB/s memory limit** (256 bit, LPDDR5X-8533) and below the 85% onboarding gate. The dense
+decode tile alone streams about 215 GB/s, 79%. No bound was established for prefill.
+
+**Matrix instructions.** Dense prefill uses FP32 arithmetic, not WMMA. Isolated BF16-weight projections of 512 random rows
+(4096×8192, 32768×1024 and 2048×4096 columns×reduction, best of eight launches):
+
+| Arithmetic | Speed against FP32 | Relative error |
+|---|---:|---:|
+| FP32, production | 2.9 / 4.5 / 5.2 TMAC/s | 2e-7 |
+| WMMA, activations rounded to F16 | 1.55× / 1.56× / 1.07× | 2e-4 |
+| WMMA, activations rounded to BF16 | 1.83× / 1.44× / 1.45× | 1.6e-3 |
+| WMMA, activations as two BF16 terms | 0.82× / 0.70× / 0.62× | up to 4e-5 |
+
+Only the rounding variants are faster. They would also end the bit equality of decode and prefill unless decode used the
+same instructions. The INT8 expert tiles use dot4, whose peak rate equals INT8 WMMA. This is kernel evidence, not a
+full-model comparison.
+
+**Launch size, known exception.** HIP has no device-side grid update, and the engine does not resize recorded nodes before
+replay.
+Surplus groups leave at once or stay idle. By the grid formulas and release shapes this happens in two cases: in the
+64-row bucket (attention with 1–14 live rows, pre-attention with up to 32, post-attention with one), and in the shortlist
+while no key needs a score, below about 2,051 tokens. In attention and post-attention the surplus cost nothing measurable;
+pre-attention is faster with the smaller team. `hipGraphExecKernelNodeSetParams` did resize recorded nodes
+in a test (3–14 µs per launch), so a host-side update in the shared HIP capture code is possible later.
+
+**Accuracy.** Full 43-layer model against the FP32 PyTorch reference (layer-major, 14 threads), scored with the shared
+full-vocabulary metrics. Six authored histories, eight decode rows each. This is not the canonical panel, whose prompts are
+not in the repository, and it certifies nothing for release:
+
+| History | Prompt tokens | Top-1 | Mean KL | Maximum KL |
+|---|---:|---:|---:|---:|
+| German | 17 | 9/9 | 1.0e-2 | 3.2e-2 |
+| Prose | 67 | 9/9 | 2.5e-3 | 7.1e-3 |
+| Reasoning | 70 | 9/9 | 1.2e-3 | 7.4e-3 |
+| Code | 600 | 9/9 | 1.7e-3 | 1.2e-2 |
+| Code | 1,200 | 9/9 | 1.3e-5 | 9.2e-5 |
+| README | 1,500 | 9/9 | 7.7e-3 | 5.4e-2 |
+| All (54 rows) | | 54/54 | 3.9e-3 | 5.4e-2 |
+
+Prefill mean KL is 4.2e-3, decode 3.8e-3, top-5 overlap 0.967, and reset replay is byte-identical. The reference ran with a
+compact expert store that reproduced an earlier reference bank byte for byte on the first eight layers. No reference exists
+beyond 1,500 tokens. The shortlist starts scoring at about 2,051 tokens; there its selection equals the CPU kernel exactly in
+the kernel test, and decode rows of the eight-layer slice equal a prefill of the same tokens at 2,600 and 5,003 tokens.
 
 `V2_Integration_ROCm_DeepSeekV4ResidentLayerReplay` compares each layer program with single-row replay and an
-independent host model. Not run: the full-model KLD panel, gfx906 hardware (the kernels compile for it without spills)
-and prompts beyond 7,095 tokens.
+independent host model. A server run with the default prefix cache gave identical 48-token answers cold, after a full
+1,862-token cache hit, and streamed. Not run: partial cache hits, the 10-stage OpenCode stress and gfx906 hardware (the
+kernels compile for it without spills).
 
 ## Open items
 
