@@ -76,7 +76,7 @@ namespace llaminar2
     enum class ServingFinishReason : std::uint8_t
     {
         None,      ///< Still running.
-        Stop,      ///< A stop token was produced (it is not emitted).
+        Stop,      ///< A stop token was produced. It is the last output token.
         Length,    ///< The output budget or context capacity was reached.
         Cancelled, ///< The caller cancelled the request.
         Error      ///< Admission or execution failed for this request.

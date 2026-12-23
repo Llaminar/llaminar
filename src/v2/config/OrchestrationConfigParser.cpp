@@ -849,11 +849,7 @@ namespace llaminar2
                 }
             }
             else if (key == "max_request_batch")
-            {
-                config.mtp.max_request_batch = std::stoi(value);
-                if (config.mtp.max_request_batch <= 0)
-                    throw std::invalid_argument("mtp max_request_batch must be > 0");
-            }
+                throw std::invalid_argument("YAML key mtp.max_request_batch was removed: use parallel");
             else if (key == "verify_mode")
             {
                 auto parsed = parseMTPVerifyMode(value);
@@ -1628,17 +1624,10 @@ namespace llaminar2
             .setter = setters::parseInt(&OrchestrationConfig::n_predict, "--n-predict"),
         });
         spec.add({
-            .long_name = "--batch-size",
-            .category = "Inference Configuration",
-            .value_label = "<n>",
-            .description = "Request batch size for non-serving modes (default: 1). Serve sets concurrent requests with --parallel instead.",
-            .setter = setters::parseInt(&OrchestrationConfig::batch_size, "--batch-size"),
-        });
-        spec.add({
             .long_name = "--parallel",
             .category = "Serving Configuration",
             .value_label = "<n>",
-            .description = "Requests that run at the same time (serve; default 1). Exact: startup fails if the system cannot provide it. Up to 32 more requests wait in arrival order; beyond that the server answers 503.",
+            .description = "Requests that run at the same time (serve, benchmark; default 1). Exact: startup fails if the system cannot provide it. A server lets up to 32 more requests wait in arrival order; beyond that it answers 503.",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &config, const std::string &value)
                 {
@@ -3432,21 +3421,6 @@ namespace llaminar2
                 }),
         });
         spec.add({
-            .long_name = "--mtp-max-request-batch",
-            .category = "MTP",
-            .value_label = "<n>",
-            .description = "Maximum requests to amortize in one MTP speculative transaction (Phase 8; executable path currently requires 1)",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &c, const std::string &v)
-                {
-                    c.mtp.max_request_batch = std::stoi(v);
-                    if (c.mtp.max_request_batch <= 0)
-                    {
-                        throw std::invalid_argument("--mtp-max-request-batch must be > 0");
-                    }
-                }),
-        });
-        spec.add({
             .long_name = "--mtp-verify-mode",
             .category = "MTP",
             .value_label = "<mode>",
@@ -3898,6 +3872,11 @@ namespace llaminar2
         for (int i = 1; i < argc; ++i)
             args.emplace_back(argv[i]);
 
+        for (const auto &arg : args)
+            for (const std::string_view removed : {"--batch-size", "--mtp-max-request-batch"})
+                if (arg == removed || arg.starts_with(std::string(removed) + "="))
+                    throw std::invalid_argument(std::string(removed) + " was removed: use --parallel");
+
         // First pass: if --config <path> was supplied, load the YAML file as
         // the base config. The second pass (full CLI parse) will override any
         // individual fields specified on the command line.
@@ -4150,16 +4129,12 @@ namespace llaminar2
                 config.deterministic = parseBoolValue(value);
                 if (config.deterministic) config.temperature = 0.0f;
             }
-            else if (key == "batch_size")
-            {
-                config.batch_size = parsePositiveIntValue(value, key);
-            }
             else if (key == "parallel")
             {
                 config.parallel = parsePositiveIntValue(value, key);
             }
             else if (key == "serving_resident_slots" || key == "serving_response_leases" ||
-                     key == "serving_queue_capacity")
+                     key == "serving_queue_capacity" || key == "batch_size")
             {
                 throw std::invalid_argument("YAML key " + key + " was removed: use parallel");
             }

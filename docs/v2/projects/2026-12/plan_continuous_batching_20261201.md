@@ -26,8 +26,8 @@ both through one interface (`IServingSession`).
 | 3 | `serve` on CUDA or ROCm | Old |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
 | 5 | `serve` with more than one MPI rank | Old |
-| 6 | `oneshot`, single-shot chat | Scalar runner calls (`prefill`, `decodeStep`) with ring KV |
-| 7 | Interactive chat, `benchmark` | `InferenceRunnerAdapter`: scalar calls, and for `benchmark` the fixed-group batch calls, with ring KV |
+| 6 | `oneshot`, single-shot and interactive chat | One CPU participant: **New**. Elsewhere `SingleRequestSession` |
+| 7 | `benchmark` | One CPU participant: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
 
 Target for every row: the new system, and the other paths deleted (design
 §1.1, §1.2).
@@ -93,12 +93,12 @@ Rules for every step:
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | Not started |
 | 6 | More than one participant, rank and host | Not started |
-| 7 | `oneshot`, chat and `benchmark` on the session; response custody | Open |
+| 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done on one CPU participant; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
-Order: steps 5 and 6 need the hardware named there. Step 7 is independent of
-them; step 8 follows all.
+Order: steps 5 and 6 are next and need the hardware named there. Step 8 follows
+them.
 
 ### Step 3: every CPU codec on the pool
 
@@ -158,18 +158,24 @@ local hardware; native tests report what they could not run as unqualified.
 
 ### Step 7: the other front ends and response custody
 
+Done on one CPU participant:
+
 - `oneshot`, single-shot and interactive chat, and `benchmark` submit requests
-  to the session. `benchmark` then measures the installed serving path.
-- `--batch-size` and `--mtp-max-request-batch` are removed without aliases,
-  with their YAML keys, help and tests. `benchmark --parallel N` runs N
-  concurrent requests. The benchmark and MTP matrix scripts that pass the old
-  flags move to `--parallel`.
-- A fixed group starts and ends together, while the session lets requests
-  join and leave. Benchmark numbers from before and after are therefore
-  different measurements; a comparison uses a binary from before as its
-  control.
-- Response custody by design §12: bounded intake before parsing, and the lease
-  held until the last writer is done.
+  to the session. `benchmark` measures the installed serving path, with the
+  prefix cache off so that every measured prompt is computed.
+- `--batch-size` and `--mtp-max-request-batch` are gone, with their YAML keys
+  and help. `benchmark --parallel N` runs N concurrent requests. The runner
+  sizes behind the flags stay until step 8 (§3).
+- Benchmark numbers from before and after are different measurements. A
+  comparison uses a binary from before as its control.
+- Response custody by design §12: a request body above the limit of the server
+  gets 413 before it is parsed, and a response keeps its lease until its last
+  byte is written.
+
+Open:
+
+- The same front ends on GPUs, several participants and several ranks move with
+  steps 5 and 6.
 
 ### Step 8: cutover
 
@@ -204,8 +210,8 @@ Old system:
 | Piece | Still used by | Deleted in |
 |---|---|---|
 | `SingleRequestSession` | Cases 3–5, and case 6 on their runners | 8 |
-| `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `ChatCompletionHandler` on the old path, `CompletionMode`, `SingleShotChatMode`, `InferenceRunnerAdapter` | 7, 8 |
-| `prefillBatch`, `decodeStepBatch`, and the flags that size them, `--batch-size` and `--mtp-max-request-batch` | `InferenceRunnerAdapter` (`benchmark`), planners, MTP request-batch scheduler | 7 |
+| `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `SingleRequestSession`, and `InferenceRunnerAdapter` (`benchmark` on cases 3–5) | 8 |
+| `prefillBatch`, `decodeStepBatch`, and what sizes them: `MTPRuntimeConfig::max_request_batch` and the fixed-group use of `batch_size` | `InferenceRunnerAdapter` (`benchmark` on cases 3–5), planners, MTP request-batch scheduler | 8 |
 | Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 4 for CPU serving, 5 for GPU, 8 for the rest |
 | Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Every case but 1 | 8. The index contract stays (design §7.1). |
 

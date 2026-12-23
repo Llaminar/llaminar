@@ -878,55 +878,32 @@ TEST(Test__ConfigValidator, NgramHostAdaptiveRamSsdTypedPolicyIsBoundedAndExplic
 // Serving Capacity (§9.4) validation rules
 // ============================================================================
 
-TEST(Test__ConfigValidator, ParallelDefaultIsValid)
+TEST(Test__ConfigValidator, ParallelSizesTheRunnerOfServeBenchmarkAndPlan)
 {
     const auto validator = ConfigValidator::createStandard();
-    OrchestrationConfig config;
-    EXPECT_EQ(config.parallel, 1);
-    const auto errors = validator.validate(config);
-    EXPECT_FALSE(std::any_of(errors.begin(), errors.end(), [](const auto &e) {
-        return e.rule_id == "serving-parallel-batch-size";
-    }));
-}
-
-TEST(Test__ConfigValidator, ParallelHasOneAuthorityForConcurrentRequests)
-{
-    // --parallel sets concurrent serving requests; --batch-size may not name
-    // a different count.
-    const auto validator = ConfigValidator::createStandard();
-    OrchestrationConfig config;
-    config.parallel = 4;
-    auto has = [](const auto &errors, const char *id) {
-        return std::any_of(errors.begin(), errors.end(), [&](const auto &e) { return e.rule_id == id; });
-    };
-    EXPECT_TRUE(validator.validate(config).empty());
-    config.batch_size = 4; // same value: accepted
-    EXPECT_FALSE(has(validator.validate(config), "serving-parallel-batch-size"));
-    config.batch_size = 2; // conflicting authority
-    EXPECT_TRUE(has(validator.validate(config), "serving-parallel-batch-size"));
-}
-
-TEST(Test__ConfigValidator, ServeBindsParallelToTheRunner)
-{
     OrchestrationConfig serve;
+    EXPECT_EQ(serve.parallel, 1);
     serve.serve_mode = true;
+    serve.bindParallelToRunner(/*planning=*/false);
+    EXPECT_EQ(serve.batch_size, 1);
     serve.parallel = 3;
-    serve.bindServingCapacityToRunnerSlots(true);
+    EXPECT_TRUE(validator.validate(serve).empty());
+    serve.bindParallelToRunner(false);
     EXPECT_EQ(serve.batch_size, 3);
+    EXPECT_EQ(serve.mtp.max_request_batch, 1) << "requests join and leave one by one";
 
-    OrchestrationConfig legacy;
-    legacy.serve_mode = true;
-    legacy.batch_size = 4; // serve has one authority: --parallel
-    EXPECT_THROW(legacy.bindServingCapacityToRunnerSlots(true), std::invalid_argument);
+    OrchestrationConfig benchmark;
+    benchmark.benchmark_mode = true;
+    benchmark.parallel = 3;
+    benchmark.bindParallelToRunner(false);
+    EXPECT_EQ(benchmark.batch_size, 3);
+    EXPECT_EQ(benchmark.mtp.max_request_batch, 3);
 
-    OrchestrationConfig oneshot;
-    oneshot.parallel = 2;
-    EXPECT_THROW(oneshot.bindServingCapacityToRunnerSlots(false), std::invalid_argument);
-
-    OrchestrationConfig defaults;
-    defaults.serve_mode = true;
-    defaults.bindServingCapacityToRunnerSlots(true);
-    EXPECT_EQ(defaults.batch_size, 1);
+    OrchestrationConfig plan;
+    plan.parallel = 2;
+    EXPECT_THROW(plan.bindParallelToRunner(false), std::invalid_argument) << "oneshot and chat run one request";
+    plan.bindParallelToRunner(/*planning=*/true);
+    EXPECT_EQ(plan.batch_size, 2);
 }
 
 /** @test --image is accepted for single-shot chat and rejected where no mode consumes it. */

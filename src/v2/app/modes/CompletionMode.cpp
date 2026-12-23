@@ -10,11 +10,11 @@
 #include "app/modes/CompletionMode.h"
 #include "app/AppContext.h"
 #include "app/modes/ConsoleOutput.h"
+#include "app/modes/LocalRequests.h"
 #include "utils/Logger.h"
 #include "utils/Sampler.h"
-#include <iostream>
-#include <climits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace llaminar2
@@ -138,112 +138,17 @@ namespace llaminar2
         LOG_DEBUG("  top_p: " << sampling_params.top_p);
         LOG_DEBUG("  seed: " << sampling_params.seed);
 
-        /*
-         * Prefill seals immutable request policy into the resident GPU request
-         * state.  Install sampling and tokenizer stop policy before that
-         * boundary so grouped generation cannot observe stale defaults or rely
-         * on the host output loop to discover an EOS after speculative state was
-         * already committed.
-         */
-        runner->setSamplingParams(sampling_params);
-        runner->setStopTokens(tokenizer->stop_tokens());
+        ServingBatchRequest request;
+        request.prompt.assign(tokens.begin(), tokens.end());
+        request.max_new_tokens = localOutputTokens(config.n_predict, static_cast<int>(tokens.size()), config.max_seq_len);
+        request.sampling = sampling_params;
+        const auto stops = tokenizer->stop_tokens();
+        request.stop_tokens.assign(stops.begin(), stops.end());
 
-        // Run prefill
         LOG_INFO("Running prefill (" << tokens.size() << " tokens)...");
-
-        if (!runner->prefill(tokens))
-        {
-            LOG_ERROR("Error: Prefill forward pass failed: " << runner->lastError());
-            return shutdownAndReturn(1);
-        }
-
-        if (config.n_predict == -1)
-        {
-            LOG_DEBUG("Prefill complete. Generating tokens until EOS...\n");
-        }
-        else
-        {
-            LOG_DEBUG("Prefill complete. Generating " << config.n_predict << " tokens...\n");
-        }
-
         console_output::printPromptAndResponseHeader(config.prompt);
-
-        // Generate tokens autoregressively bounded by remaining context capacity.
-        // decodeStep() may return more than one token when MTP accepts a draft,
-        // so count output tokens rather than decode calls.
-        const int prompt_tokens = static_cast<int>(tokens.size());
-        const int remaining_context =
-            config.max_seq_len > 0 ? std::max(0, config.max_seq_len - prompt_tokens) : INT_MAX;
-        int max_tokens = (config.n_predict == -1)
-                             ? remaining_context
-                             : std::min(config.n_predict, remaining_context);
-        int generated_tokens = 0;
-        bool stop_generation = false;
-        while (generated_tokens < max_tokens && !stop_generation)
-        {
-            LOG_DEBUG("[Rank " << mpi_ctx->rank() << "] Starting decode iteration " << generated_tokens);
-
-            const int remaining_budget =
-                (max_tokens == INT_MAX) ? 0 : (max_tokens - generated_tokens);
-            if (remaining_budget > 0) runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(remaining_budget));
-            else runner->setDecodeStepTokenBudget(0);
-            GenerationResult result = runner->decodeStep();
-            runner->setDecodeStepTokenBudget(0);
-
-            if (!result.success())
-            {
-                LOG_ERROR("\nError: Decode step failed at token "
-                          << (generated_tokens + 1) << ": " << result.error);
-                return shutdownAndReturn(1);
-            }
-
-            if (result.tokens.empty())
-            {
-                LOG_DEBUG("[Rank " << mpi_ctx->rank()
-                                   << "] No token generated at iteration " << generated_tokens);
-                break;
-            }
-
-            for (size_t token_idx = 0; token_idx < result.tokens.size() && generated_tokens < max_tokens; ++token_idx)
-            {
-                const int32_t next_token = result.tokens[token_idx];
-                const bool is_final_returned_token = token_idx + 1 == result.tokens.size();
-                const bool is_stop = tokenizer->is_stop_token(next_token) ||
-                                     (result.is_complete && is_final_returned_token);
-
-                LOG_DEBUG("[Rank " << mpi_ctx->rank() << "] Generated token: " << next_token);
-
-                ++generated_tokens;
-
-                if (!is_stop)
-                {
-                    std::string token_text = tokenizer->decode_token(next_token);
-                    std::cout << token_text << std::flush;
-                }
-
-                if (is_stop)
-                {
-                    if (config.verbose_level > 0)
-                    {
-                        LOG_DEBUG("\nGeneration stopped: stop token " << next_token << " encountered");
-                    }
-                    stop_generation = true;
-                    break;
-                }
-            }
-            if (result.reached_context_limit)
-            {
-                stop_generation = true;
-            }
-        }
-
-        std::cout << "\n"
-                  << std::flush;
-
-        // Flush accumulated GPU stage timeline for decode phase
-        runner->flushStageTimeline();
-
-        std::cout << std::endl;
+        if (const auto error = printLocalResponse(*runner, *tokenizer, std::move(request)); !error.empty())
+            throw std::runtime_error(error); // Followers can be inside a command. They are not asked to leave in order.
         LOG_DEBUG("Generation complete.");
 
         return shutdownAndReturn(0);

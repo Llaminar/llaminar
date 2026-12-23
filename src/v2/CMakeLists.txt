@@ -2184,6 +2184,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/SubcommandRouter.cpp
     app/Splash.cpp
     app/StartupBanner.cpp
+    app/BenchmarkSession.cpp
     app/InferenceRunnerAdapter.cpp
     app/ChatTemplateResolver.cpp
     app/MPIBootstrapPhase.cpp
@@ -2210,6 +2211,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/HttpProcessStats.cpp
     app/modes/HttpPrefixCacheStats.cpp
     app/modes/CompletionMode.cpp
+    app/modes/LocalRequests.cpp
     loaders/ModelLoader.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp

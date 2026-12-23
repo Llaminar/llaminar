@@ -22843,7 +22843,7 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
 # writes the tiny random models itself.
 add_v2_test(V2_Integration_PooledOwnStateContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingOwnState*.*:SingleRequestServing.*:PooledCPUBatchingImages.*
+        --gtest_filter=PooledCPUBatchingOwnState*.*:SingleRequestServing.*:PooledCPUBatchingImages.*:BenchmarkOnPool.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
     MPI_PROCS 1)
 
@@ -22909,7 +22909,7 @@ add_v2_test(V2_Integration_PooledQwen4ExpContinuousBatchingE2E
 # routed experts Qwen3.6-35B-A3B (LLAMINAR_CB_MOE_MTP_TEST_MODEL).
 add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingMTP*.*
+        --gtest_filter=PooledCPUBatchingMTP*.*:BenchmarkOnPoolMTP.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;Regression"
     MPI_PROCS 1
     # PerfStats collection proves the rounds ran (MTP and serving counters).

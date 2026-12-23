@@ -1745,18 +1745,17 @@ namespace llaminar2
         return OrchestrationConfig{};
     }
 
-    void OrchestrationConfig::bindServingCapacityToRunnerSlots(bool serving_consumer)
+    void OrchestrationConfig::bindParallelToRunner(bool planning)
     {
-        if (!serving_consumer)
+        if (!planning && !serve_mode && !benchmark_mode)
         {
             if (parallel != 1)
-                throw std::invalid_argument("--parallel applies only to serve");
+                throw std::invalid_argument("--parallel applies only to serve and benchmark");
             return;
         }
-        if (batch_size != 1 && batch_size != parallel)
-            throw std::invalid_argument(
-                "serve: --batch-size is not a serving option; concurrent requests are set by --parallel");
         batch_size = parallel;
+        if (benchmark_mode)
+            mtp.max_request_batch = parallel;
     }
 
     ServingCapacityRequest OrchestrationConfig::servingCapacityRequest() const

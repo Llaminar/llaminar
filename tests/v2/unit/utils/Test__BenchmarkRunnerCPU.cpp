@@ -2234,7 +2234,7 @@ TEST(Test__BenchmarkRunnerCPU, UsesRequestBatchedDecodeStepWhenMTPBatchRequested
     config.prompt = "Hello world";
     config.n_predict = 3;
     config.mtp.enabled = true;
-    config.mtp.max_request_batch = 2;
+    config.parallel = 2;
     config.mtp.verify_mode = MTPVerifyMode::SpeculativeSampling;
     config.temperature = 0.7f;
     config.top_k = 32;
@@ -2263,7 +2263,7 @@ TEST(Test__BenchmarkRunnerCPU, UsesRequestBatchedDecodeStepWhenMTPBatchRequested
     EXPECT_EQ(runner->forwardCount(), 0)
         << "Request-batched benchmark must not prefill only request 0";
     EXPECT_EQ(runner->singleDecodeStepCalls(), 0)
-        << "max_request_batch > 1 must not silently fall through to single-request decode";
+        << "--parallel above 1 must not silently fall through to single-request decode";
     ASSERT_TRUE(runner->samplingParamsSet());
     EXPECT_TRUE(runner->prefillsOwnedSampling());
     EXPECT_EQ(runner->lastSamplingParams().temperature, 0.7f);
@@ -2288,7 +2288,7 @@ TEST(Test__BenchmarkRunnerCPU, DeprecatedProfilerRecordsRequestBatchedDecodePerf
     config.prompt = "Hello world";
     config.n_predict = 3;
     config.mtp.enabled = true;
-    config.mtp.max_request_batch = 2;
+    config.parallel = 2;
     config.mtp.verify_mode = MTPVerifyMode::SpeculativeSampling;
 
     const auto result = bench.run(config);
@@ -2325,14 +2325,14 @@ TEST(Test__BenchmarkRunnerCPU, FailsRequestBatchedPrefillWhenRunnerDoesNotOptIn)
     config.prompt = "Hello world";
     config.n_predict = 2;
     config.mtp.enabled = true;
-    config.mtp.max_request_batch = 2;
+    config.parallel = 2;
 
     auto result = bench.run(config);
 
     EXPECT_FALSE(result.success);
     EXPECT_FALSE(result.prefill_success);
     EXPECT_FALSE(result.decode_success);
-    EXPECT_NE(result.failure_reason.find("request-batched benchmark prefill unsupported"),
+    EXPECT_NE(result.failure_reason.find("cannot benchmark 2 concurrent prompts"),
               std::string::npos);
     EXPECT_EQ(runner->forwardCount(), 0)
         << "Unsupported request batching must hard-fail before single-request prefill";
@@ -2351,13 +2351,13 @@ TEST(Test__BenchmarkRunnerCPU, FailsRequestBatchedDecodeWhenRunnerDoesNotOptIn)
     config.prompt = "Hello world";
     config.n_predict = 2;
     config.mtp.enabled = true;
-    config.mtp.max_request_batch = 2;
+    config.parallel = 2;
 
     auto result = bench.run(config);
 
     EXPECT_FALSE(result.success);
     EXPECT_FALSE(result.decode_success);
-    EXPECT_NE(result.failure_reason.find("request-batched benchmark decode unsupported"),
+    EXPECT_NE(result.failure_reason.find("cannot decode 2 concurrent requests"),
               std::string::npos);
     EXPECT_GT(runner->batchPrefillCalls(), 0);
     EXPECT_EQ(runner->lastPrefillBatch(), 2);
@@ -2961,7 +2961,7 @@ TEST(Test__BenchmarkRunnerCPU, SerializesMachineReadableBenchmarkJson)
     config.mtp.enabled = true;
     config.mtp.draft_tokens = 3;
     config.mtp.graph_capacity_draft_tokens = 15;
-    config.mtp.max_request_batch = 4;
+    config.parallel = 4;
     config.mtp.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
     config.mtp.depth_policy.max_depth = 3;
     config.mtp.depth_policy.window_size = 8;
@@ -3093,7 +3093,7 @@ TEST(Test__BenchmarkRunnerCPU, SerializesMachineReadableBenchmarkJson)
     EXPECT_TRUE(doc.at("config").at("mtp_enabled").get<bool>());
     EXPECT_EQ(doc.at("config").at("mtp_draft_tokens"), 3);
     EXPECT_EQ(doc.at("config").at("mtp_graph_capacity_draft_tokens"), 15);
-    EXPECT_EQ(doc.at("config").at("mtp_max_request_batch"), 4);
+    EXPECT_EQ(doc.at("config").at("parallel"), 4);
     EXPECT_EQ(doc.at("config").at("mtp_depth_policy"), "dynamic");
     EXPECT_EQ(doc.at("config").at("mtp_max_draft_tokens"), 3);
     EXPECT_EQ(doc.at("config").at("mtp_depth_window"), 8);
@@ -4078,7 +4078,7 @@ namespace
     {
         OrchestrationConfig config;
         config.benchmark_mode = true; config.prompt = "Hello world"; config.n_predict = 3;
-        config.batch_size = 1; config.mtp.enabled = true; config.mtp.max_request_batch = 1;
+        config.parallel = 1; config.mtp.enabled = true;
         config.mtp.depth_policy.min_samples = 4;
         return config;
     }
@@ -4165,7 +4165,7 @@ TEST(Test__BenchmarkRunnerCPU, DepthTransactionTraceRejectsNonFiniteOrBatchedReq
         auto config = traceBenchmarkConfig();
         if (invalid_case == 4) config.benchmark_mode = false;
         if (invalid_case == 5) config.serve_mode = true;
-        if (invalid_case == 6) config.batch_size = 2;
+        if (invalid_case == 6) config.parallel = 2;
         if (invalid_case == 7) config.mtp.max_request_batch = 2;
         if (invalid_case == 8) config.n_predict = 0;
         if (invalid_case == 9) config.n_predict = 257;
@@ -4666,7 +4666,7 @@ TEST(Test__BenchmarkRunnerCPU, RetainsAllActiveSlotTokensAcrossB1To8WithPermuted
         config.prompt = "Hello world";
         config.n_predict = max_slot_tokens;
         config.mtp.enabled = true;
-        config.mtp.max_request_batch = B;
+        config.parallel = B;
 
         const BenchmarkResult result = benchmark.run(config);
         ASSERT_TRUE(result.success) << "B=" << B << ": " << result.failure_reason;
@@ -4727,7 +4727,7 @@ TEST(Test__BenchmarkRunnerCPU, SeparatesVisibleEmissionITLFromPerRequestTPOTUnde
         config.prompt = "Hello world";
         config.n_predict = 5;
         config.mtp.enabled = true;
-        config.mtp.max_request_batch = 1;
+        config.parallel = 1;
 
         const BenchmarkResult result = benchmark.run(config);
         ASSERT_TRUE(result.success) << result.failure_reason;
@@ -4766,7 +4766,7 @@ TEST(Test__BenchmarkRunnerCPU, SeparatesVisibleEmissionITLFromPerRequestTPOTUnde
         config.prompt = "Hello world";
         config.n_predict = 5;
         config.mtp.enabled = true;
-        config.mtp.max_request_batch = 3;
+        config.parallel = 3;
 
         const BenchmarkResult result = benchmark.run(config);
         ASSERT_TRUE(result.success) << result.failure_reason;

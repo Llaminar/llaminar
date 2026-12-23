@@ -294,22 +294,6 @@ namespace llaminar2
             { return "Context length must be positive."; },
         });
 
-        // --parallel is the serving capacity; --batch-size may not name a
-        // different number of concurrent requests.
-        v.addRule({
-            .id = "serving-parallel-batch-size",
-            .description = "--parallel sets concurrent serving requests; --batch-size may not differ",
-            .fix_hint = "Omit --batch-size when serving with --parallel",
-            .applies = [](const OrchestrationConfig &c) {
-                return c.parallel != 1 && c.batch_size != 1 && c.batch_size != c.parallel;
-            },
-            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
-            {
-                return "--batch-size " + std::to_string(c.batch_size) + " conflicts with --parallel " +
-                       std::to_string(c.parallel) + "; concurrent serving requests are set only by --parallel.";
-            },
-        });
-
         v.addRule({
             .id = "orchestration-planning-intent",
             .description = "Automatic constraints and applied placement must name one coherent action",

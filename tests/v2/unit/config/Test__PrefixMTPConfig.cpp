@@ -572,7 +572,6 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
         "--mtp",
         "--mtp-draft-tokens", "2",
         "--mtp-graph-capacity-draft-tokens", "15",
-        "--mtp-max-request-batch", "4",
         "--mtp-verify-mode", "speculative-sampling",
         "--mtp-sidecar-dense-policy", "tensor-parallel",
         "--mtp-terminal-head-policy", "mirrored-full-vocabulary",
@@ -605,7 +604,6 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
     EXPECT_TRUE(config.mtp.enabled);
     EXPECT_EQ(config.mtp.draft_tokens, 2);
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
-    EXPECT_EQ(config.mtp.max_request_batch, 4);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
     EXPECT_EQ(
         config.mtp.sidecar_dense_policy,
@@ -1089,11 +1087,6 @@ TEST(Test__PrefixMTPConfig, ParserRejectsInvalidPrefixAndMTPEnums)
         auto parser = createOrchestrationConfigParser();
         EXPECT_THROW(parser->parseArgs(args.argc(), args.argv()), std::invalid_argument);
     }
-    {
-        ArgvHelper args({"llaminar2", "--mtp-max-request-batch", "0"});
-        auto parser = createOrchestrationConfigParser();
-        EXPECT_THROW(parser->parseArgs(args.argc(), args.argv()), std::invalid_argument);
-    }
 }
 
 TEST(Test__PrefixMTPConfig, ParserAcceptsDynamicDepthZeroBypassPolicy)
@@ -1135,7 +1128,6 @@ mtp:
   enabled: true
   draft_tokens: 3
   graph_capacity_draft_tokens: 15
-  max_request_batch: 2
   verify_mode: greedy
   terminal_head_policy: mirrored-full-vocabulary
   require_terminal_hidden_for_full_hit: false
@@ -1168,7 +1160,6 @@ mtp:
     EXPECT_TRUE(config.mtp.enabled);
     EXPECT_EQ(config.mtp.draft_tokens, 3);
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
-    EXPECT_EQ(config.mtp.max_request_batch, 2);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::Greedy);
     EXPECT_EQ(
         config.mtp.terminal_head_policy,

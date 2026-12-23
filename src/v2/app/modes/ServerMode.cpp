@@ -449,8 +449,14 @@ namespace llaminar2
         return config.serve_mode;
     }
 
-    void configureInferenceHttpServer(httplib::Server &server, std::size_t workers)
+    std::size_t chatRequestBodyLimit(int context_tokens, bool images)
     {
+        return (std::size_t{images ? 80u : 16u} << 20) + 64 * static_cast<std::size_t>(std::max(0, context_tokens));
+    }
+
+    void configureInferenceHttpServer(httplib::Server &server, std::size_t workers, std::size_t body_limit)
+    {
+        server.set_payload_max_length(body_limit);
         server.new_task_queue = [workers] {
             return std::make_unique<httplib::ThreadPool>(workers).release();
         };
@@ -919,7 +925,8 @@ namespace llaminar2
             RequestLogState request_log_state;
 
             // HTTP waiters cannot consume the capacity reserved for passive control requests.
-            configureInferenceHttpServer(svr, static_cast<std::size_t>(servingHttpWorkerCount(*resolved_capacity)));
+            configureInferenceHttpServer(svr, static_cast<std::size_t>(servingHttpWorkerCount(*resolved_capacity)),
+                                         chatRequestBodyLimit(config.max_seq_len, ctx.image_encoder != nullptr));
 
             // Install signal handlers for graceful shutdown
             std::signal(SIGINT, signal_handler);

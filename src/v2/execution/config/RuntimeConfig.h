@@ -1102,9 +1102,8 @@ struct ServingGeometry
          * requests so tiny per-request verifier/condition forwards do not
          * dominate MoE decode. Values greater than one are a real runner
          * capacity request: planning must size request-local state and graph
-         * buffers for at least this many active verifier rows. Live decode may
-         * still hard-fail unsupported batched transaction paths until Phase 8
-         * wires the corresponding scheduler execution.
+         * buffers for at least this many active verifier rows. It follows from
+         * --parallel; no option sets it.
          */
         int max_request_batch = 1;
         /**
@@ -1589,8 +1588,8 @@ struct ServingGeometry
     /**
      * @brief Resolve the runner batch capacity required by MTP request batching.
      *
-     * `batch_size` is the general runner capacity knob. `max_request_batch` is
-     * the MTP-specific request batching knob. When MTP is enabled, both knobs
+     * `batch_size` is the general runner capacity. `max_request_batch` is
+     * the number of requests in one MTP transaction. When MTP is enabled, both
      * describe real capacity that must exist before speculative verification
      * can publish per-request KV/GDN/hidden state without racing or
      * over-indexing runner-owned buffers.

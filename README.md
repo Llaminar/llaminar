@@ -1387,6 +1387,11 @@ Build in Release mode for representative performance:
 Models with complete MTP weights use dynamic MTP by default. Add `--no-mtp` to
 measure ordinary decoding and save a separate result for comparison.
 
+`--parallel N` runs the prompt in N requests at the same time and reports their
+tokens together. On a single CPU participant this measures the same continuous
+batching as the server. Other runners support it with MTP only and stop with an
+error otherwise.
+
 ### Read the numbers
 
 - **Prefill tok/s:** how quickly the model reads the prompt. The report gives

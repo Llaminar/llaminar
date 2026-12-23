@@ -1851,14 +1851,19 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_NPredict_LongForm)
     EXPECT_EQ(config.n_predict, 50);
 }
 
-TEST(Test__OrchestrationConfigParser, ParseArgs_BatchSize)
+TEST(Test__OrchestrationConfigParser, OnlyParallelSetsConcurrentRequests)
 {
-    ArgvHelper args{"llaminar2", "--batch-size", "8"};
     OrchestrationConfigParser parser;
-
-    auto config = parser.parseArgs(args.argc(), args.argv());
-
-    EXPECT_EQ(config.batch_size, 8);
+    ArgvHelper args{"llaminar2", "--parallel", "8"};
+    EXPECT_EQ(parser.parseArgs(args.argc(), args.argv()).parallel, 8);
+    EXPECT_EQ(parser.parseYamlString("parallel: 8\n").parallel, 8);
+    for (const char *removed : {"--batch-size", "--mtp-max-request-batch"})
+    {
+        ArgvHelper old{"llaminar2", removed, "8"};
+        EXPECT_THROW(parser.parseArgs(old.argc(), old.argv()), std::invalid_argument) << removed;
+    }
+    EXPECT_THROW(parser.parseYamlString("batch_size: 8\n"), std::invalid_argument);
+    EXPECT_THROW(parser.parseYamlString("mtp:\n  max_request_batch: 8\n"), std::invalid_argument);
 }
 
 TEST(Test__OrchestrationConfigParser, ParseArgs_Threads)

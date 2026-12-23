@@ -797,6 +797,29 @@ namespace llaminar2::test
         EXPECT_EQ(leases.snapshot().executing, 0u);
     }
 
+    TEST(BatchedServingEndpoint, OversizedBodyIsRefusedBeforeTheHandlerSeesIt)
+    {
+        httplib::Server server;
+        configureInferenceHttpServer(server, std::size_t{2}, /*body_limit=*/1024);
+        std::atomic<int> handled{0};
+        server.Post("/v1/chat/completions", [&](const httplib::Request &, httplib::Response &) { ++handled; });
+        const int port = server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        std::thread listener([&] { listenInferenceHttpServer(server); });
+        httplib::Client client("127.0.0.1", port);
+        const auto accepted = client.Post("/v1/chat/completions", std::string(1024, 'x'), "application/json");
+        const auto refused = client.Post("/v1/chat/completions", std::string(1025, 'x'), "application/json");
+        server.stop();
+        listener.join();
+        ASSERT_TRUE(accepted);
+        EXPECT_EQ(accepted->status, 200);
+        ASSERT_TRUE(refused);
+        EXPECT_EQ(refused->status, 413);
+        EXPECT_EQ(handled.load(), 1);
+        EXPECT_GT(chatRequestBodyLimit(1 << 20, false), chatRequestBodyLimit(4096, false));
+        EXPECT_GT(chatRequestBodyLimit(4096, true), chatRequestBodyLimit(4096, false));
+    }
+
     TEST(BatchedServingEndpoint, DisconnectWhileQueuedReleasesAdmissionWithinABound)
     {
         // Real HTTP serving over the scripted runner: the request can never

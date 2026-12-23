@@ -398,7 +398,7 @@ namespace llaminar2
         std::string prompt; ///< Input prompt.
         bool prompt_was_explicitly_provided = false; ///< Distinguishes an omitted prompt from `--prompt ""`.
         int n_predict = -1; ///< Tokens to generate (-1 = until EOS)
-        int batch_size = 1; ///< Batch size
+        int batch_size = 1; ///< Seats of the runner; set by bindParallelToRunner().
         int n_threads = -1; ///< Thread count (-1 = auto)
         int seed = -1;      ///< RNG seed (-1 = random)
 
@@ -406,7 +406,7 @@ namespace llaminar2
         // Serving capacity
         // =========================================================================
 
-        /** @brief Requests that run at the same time (--parallel, serve). */
+        /** @brief Requests that run at the same time (--parallel; serve and benchmark). */
         int parallel = 1;
 
         /**
@@ -417,18 +417,15 @@ namespace llaminar2
         [[nodiscard]] ServingCapacityRequest servingCapacityRequest() const;
 
         /**
-         * @brief Bind serve-mode capacity to the runner before it is built.
+         * @brief Size the runner for --parallel before it is built.
          *
-         * --parallel N becomes the runner's request batch (batch_size), so PMA
-         * admits KV for every running request. Outside serve mode --parallel
-         * has no consumer yet and is rejected; in serve mode a --batch-size
-         * that differs from N is rejected because concurrent requests have
-         * exactly one authority.
-         * @param serving_consumer True for serve and for plan (whose document
-         *        serve applies); false for modes without a serving pool.
-         * @throws std::invalid_argument For the rejected combinations.
+         * The runner gets one seat per concurrent request (batch_size), so PMA
+         * admits KV for all of them. A benchmark starts its requests together, and a
+         * runner without a page pool verifies their MTP drafts as one group.
+         * @param planning True for plan, whose document serve and benchmark apply.
+         * @throws std::invalid_argument When a mode that runs one request asks for more.
          */
-        void bindServingCapacityToRunnerSlots(bool serving_consumer);
+        void bindParallelToRunner(bool planning);
 
         // =========================================================================
         // Sampling Configuration
@@ -465,6 +462,9 @@ namespace llaminar2
         // =========================================================================
 
         bool serve_mode = false;              ///< Run HTTP server (--serve)
+        bool local_requests = false;          ///< The command runs requests in a serving session without HTTP (oneshot, chat, benchmark).
+        /** @return Whether requests run in a serving session. */
+        bool servesRequests() const noexcept { return serve_mode || local_requests; }
         int serve_port = 8080;                ///< Server port (--port)
         std::string serve_host = "127.0.0.1"; ///< Server bind address (--host)
 

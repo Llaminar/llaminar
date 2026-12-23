@@ -85,7 +85,7 @@ namespace llaminar2
                 return 0;
             }
             // A plan is applied by serve: price the same request slots.
-            request.bindServingCapacityToRunnerSlots(/*serving_consumer=*/true);
+            request.bindParallelToRunner(/*planning=*/true);
             const auto errors = request.validate();
             if (!errors.empty())
             {

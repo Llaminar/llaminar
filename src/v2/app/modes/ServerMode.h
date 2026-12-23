@@ -120,8 +120,18 @@ namespace llaminar2
      * Connections end only after their complete response.
      * @param server Server configured before listening.
      * @param workers servingHttpWorkerCount() of the admitted capacity.
+     * @param body_limit Largest request body in bytes. A longer one gets 413 before it is parsed.
      */
-    void configureInferenceHttpServer(httplib::Server &server, std::size_t workers);
+    void configureInferenceHttpServer(httplib::Server &server, std::size_t workers,
+                                      std::size_t body_limit = std::size_t{16} << 20);
+
+    /**
+     * @brief Largest chat request that a server reads.
+     *
+     * A request may carry much more text than its prompt, such as tool schemas and old
+     * reasoning that the template drops, so the limit is far above what the context holds.
+     */
+    std::size_t chatRequestBodyLimit(int context_tokens, bool images);
 
     /**
      * @brief Run the bound listener and HTTP pool within the rank's admitted CPU partition.

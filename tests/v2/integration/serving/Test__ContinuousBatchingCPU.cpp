@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "app/InferenceRunnerAdapter.h"
 #include "backends/BackendManager.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/runner/IOrchestrationRunner.h"
@@ -2013,6 +2014,72 @@ namespace llaminar2::test
         }
     }
 
+    /** @brief What the benchmark command makes of a configuration. */
+    template <class Base>
+    class BenchmarkOf : public Base
+    {
+    protected:
+        bool prefixCache() const override { return true; } // The runner turns it off.
+        void adjust(OrchestrationConfig &config) const override
+        {
+            Base::adjust(config);
+            config.serve_mode = false;
+            config.benchmark_mode = config.local_requests = true;
+        }
+        /** @brief Time a group as BenchmarkRunner does. @return The tokens of every request. */
+        std::vector<std::vector<std::int32_t>> measure(const std::vector<std::vector<int>> &prompts, int count)
+        {
+            InferenceRunnerAdapter adapter(this->runner_.get());
+            SamplingParams greedy;
+            greedy.temperature = 0.0f;
+            adapter.setDecodeSamplingParams(greedy);
+            EXPECT_TRUE(adapter.configureMTPRequestStopTokens({}));
+            std::vector<std::vector<std::int32_t>> tokens(prompts.size());
+            for (int repeat = 0; repeat < 2; ++repeat) // The second one must compute its prompt again.
+            {
+                adapter.clear_cache();
+                EXPECT_TRUE(adapter.purgePrefixCache());
+                EXPECT_TRUE(prompts.size() == 1 ? adapter.forward(prompts[0].data(), static_cast<int>(prompts[0].size()))
+                                                : adapter.prefillBatchForBenchmark(prompts));
+                for (auto &own : tokens) own.clear();
+                while (static_cast<int>(tokens[0].size()) < count)
+                {
+                    const int left = count - static_cast<int>(tokens[0].size());
+                    adapter.setDecodeStepTokenBudget(left);
+                    const auto step = adapter.decodeBatchStepForBenchmark(static_cast<int>(prompts.size()));
+                    EXPECT_TRUE(step.error.empty()) << step.error;
+                    if (!step.error.empty() || step.tokens_by_request.size() != prompts.size()) return tokens;
+                    for (std::size_t i = 0; i < tokens.size(); ++i)
+                    {
+                        const auto &own = step.tokens_by_request[i];
+                        EXPECT_LE(own.size(), static_cast<std::size_t>(left)) << "beyond the budget";
+                        EXPECT_FALSE(own.empty());
+                        if (own.empty()) return tokens;
+                        tokens[i].insert(tokens[i].end(), own.begin(), own.end());
+                    }
+                }
+            }
+            rounds_ = adapter.prefixStateProbe().mtp_verifier_runs;
+            return tokens;
+        }
+        std::uint64_t rounds_ = 0; ///< MTP verifiers of the last measure().
+    };
+    using BenchmarkOnPool = BenchmarkOf<PooledCPUBatchingOwnState<NemoChonkModel>>;
+
+    /** @test The benchmark measures the serving session: its tokens are those that the session serves. */
+    TEST_F(BenchmarkOnPool, MeasuresTheServingSession)
+    {
+        ASSERT_TRUE(runner_->servingBatchUnsupportedReason().empty());
+        const auto a = makeRequest(1, 80, 12, 0.0f, 1), b = makeRequest(2, 80, 12, 0.0f, 1);
+        const auto want = run({{0, {a}}}).at(1).tokens, other = run({{0, {b}}}).at(2).tokens;
+        const std::vector<int> prompt(a.prompt.begin(), a.prompt.end()), second(b.prompt.begin(), b.prompt.end());
+        EXPECT_EQ(measure({prompt}, 12), (std::vector<std::vector<std::int32_t>>{want}));
+        EXPECT_EQ(measure({prompt, second, prompt}, 12), (std::vector<std::vector<std::int32_t>>{want, other, want}));
+        auto again = a;
+        again.id = 3;
+        EXPECT_EQ(run({{0, {a}}, {40, {again}}}).at(3).cached_prompt_tokens, 0) << "a benchmark reuses nothing";
+    }
+
     /** @test Restored prefixes bring pages and fixed-size state back together. */
     TYPED_TEST(PooledCPUBatchingOwnStatePrefix, RestoredBoundariesMatchColdRequests) { this->runRamContract(); }
     TYPED_TEST(PooledCPUBatchingOwnStateDisk, DemotedPrefixReturnsWithItsFixedState) { this->runDiskContract(); }
@@ -2332,6 +2399,15 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingMTPQwen4ExpRam, RestoredBoundariesMatchColdRequests) { runRamContract(); }
     TEST_F(PooledCPUBatchingMTPQwen4ExpDisk, DemotedPrefixReturnsWithBothHistories) { runDiskContract(); }
 #endif
+    using BenchmarkOnPoolMTP = BenchmarkOf<PooledCPUBatchingMTPNemoChonk>;
+    /** @test Its MTP rounds are reported and change no token. */
+    TEST_F(BenchmarkOnPoolMTP, ReportsTheRoundsOfTheSession)
+    {
+        const auto a = makeRequest(1, 40, 24, 0.0f, 1);
+        const auto want = run({{0, {a}}}).at(1).tokens;
+        EXPECT_EQ(measure({{a.prompt.begin(), a.prompt.end()}}, 24), (std::vector<std::vector<std::int32_t>>{want}));
+        EXPECT_GT(rounds_, 0u);
+    }
 
     /** @test fp32: MTP rounds on the pool commit the serial decoder's bytes alone, grouped and in a reused seat. */
     TEST_F(PooledCPUBatchingMTPFP32, RoundsMatchSoloGroupedAndMTPOff)

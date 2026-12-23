@@ -3040,7 +3040,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // A serving runner's MTP graphs are priced and built for every seat.
         if (retainsMTPGraphCapacity(plan_.runtime.mtp))
             plan_.runtime.mtp.max_request_batch = servingMTPRequestEnvelope(
-                plan_.runtime.mtp.max_request_batch, plan_.runtime.batch_size, config_.serve_mode);
+                plan_.runtime.mtp.max_request_batch, plan_.runtime.batch_size, config_.servesRequests());
         auto device_configs = buildRankMemoryPlanInputs({
             .model = profile,
             .plan = plan_,
@@ -3081,11 +3081,14 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
-                .serving = config_.serve_mode,
+                .serving = config_.servesRequests(),
                 .single_cpu_participant = single_cpu,
                 .architecture = profile.architecture,
             });
             if (single_cpu) no_paged_pool_reason_ = selection.ring_reason;
+            // Every measured prompt is computed, also when a group has the same one several times.
+            if (selection.packed() && config_.benchmark_mode)
+                plan_.runtime.prefix_cache.enabled = device_configs.front().prefix_cache.enabled = false;
             const auto &prefix = plan_.runtime.prefix_cache;
             auto limits = resolvePackedCPUServingLimits(prefix);
             // The zero-budget refusal belongs to the pool only; ring routes

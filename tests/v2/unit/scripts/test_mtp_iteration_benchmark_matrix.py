@@ -234,7 +234,7 @@ class MTPIterationBenchmarkMatrixTest(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--mtp-max-request-batch 4", result.stdout)
+        self.assertIn("--parallel 4", result.stdout)
 
     def test_mtp_request_batch_rejects_non_positive_values(self) -> None:
         result = self.run_matrix(

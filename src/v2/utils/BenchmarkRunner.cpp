@@ -1182,7 +1182,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 {"mtp_draft_tokens", config->mtp.draft_tokens},
                 {"mtp_graph_capacity_draft_tokens",
                  config->mtp.graph_capacity_draft_tokens},
-                {"mtp_max_request_batch", config->mtp.max_request_batch},
+                {"parallel", config->parallel},
                 {"mtp_verify_mode", mtpVerifyModeToString(config->mtp.verify_mode)},
                 {"mtp_depth_policy", mtpDepthPolicyModeToString(config->mtp.depth_policy.mode)},
                 {"mtp_min_draft_tokens", config->mtp.depth_policy.min_depth},
@@ -1432,17 +1432,16 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             if (!runner_->supportsPrefillBatchForBenchmark(request_batch))
             {
                 last_failure_reason_ =
-                    "request-batched benchmark prefill unsupported by runner; "
-                    "real Phase 8 MTP batching must initialize every request slot";
+                    "this configuration cannot benchmark " + std::to_string(request_batch) +
+                    " concurrent prompts (--parallel)";
             }
             else
             {
                 /*
                  * Benchmark mode intentionally uses the same prompt for every
                  * logical request. The point of this lane is not prompt mix
-                 * realism yet; it is to prove that request-batched MTP measures
-                 * real independent request slots rather than silently reusing
-                 * request 0 state.
+                 * realism yet; it is to measure real independent request slots
+                 * rather than silently reusing request 0 state.
                  */
                 std::vector<std::vector<int>> token_batches(
                     static_cast<size_t>(request_batch), tokens);
@@ -1550,8 +1549,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             if (!runner_->supportsDecodeStepBatchForBenchmark(request_batch))
             {
                 last_failure_reason_ =
-                    "request-batched benchmark decode unsupported by runner; "
-                    "real Phase 8 MTP batching must opt in explicitly";
+                    "this configuration cannot decode " + std::to_string(request_batch) +
+                    " concurrent requests (--parallel)";
                 auto end = std::chrono::high_resolution_clock::now();
                 result.success = false;
                 result.time_ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -2128,7 +2127,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                     debugEnv().runtime_debug.benchmark_iterations) ||
                 !sampling_math::validMTPDepthTransactionTraceAdmission(
                     sampling_math::DeviceGenerationAdmissionKind::NewRequest,
-                    config.batch_size, config.n_predict < 0 ? 128 : config.n_predict))
+                    config.parallel, config.n_predict < 0 ? 128 : config.n_predict))
             {
                 last_failure_reason_ = "MTP depth-transaction trace requires a fresh scalar bounded benchmark with enabled positive-depth MTP (CPU bypass unsupported), warmup0/measure1, tokens1..256";
                 return capture_and_return();
@@ -2258,9 +2257,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
         decode_sampling_params_.seed = config.seed >= 0
                                            ? static_cast<unsigned int>(config.seed)
                                            : 42u;
-        decode_request_batch_ = config.mtp.enabled
-                                    ? std::max(1, config.mtp.max_request_batch)
-                                    : 1;
+        decode_request_batch_ = std::max(1, config.parallel);
         if (n_decode > 0 && !decode_sampling_params_.is_greedy() &&
             !runner_->supportsDecodeStep())
         {

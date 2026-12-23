@@ -77,7 +77,7 @@ namespace llaminar2
     {
         const char *ring_reason = nullptr;
         if (!facts.serving)
-            ring_reason = "the packed pool serves HTTP continuous batching only";
+            ring_reason = "the packed pool belongs to serving sessions; this command drives the runner directly";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
         else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)

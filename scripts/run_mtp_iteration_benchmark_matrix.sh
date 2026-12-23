@@ -39,7 +39,7 @@ Options:
                          dynamic requires baseline plus fixed d1/d2/d3.
   --seed N               Seed for stochastic rows (default: 123)
   --decode-tokens N      Override benchmark decode tokens via --n-predict N
-  --mtp-request-batch N  Pass --mtp-max-request-batch N on MTP variants
+  --mtp-request-batch N  Pass --parallel N on MTP variants
                          (default: 1; values >1 are Phase 8 diagnostics until
                          runner-batched speculative transactions are executable)
   --output-dir DIR       Output directory
@@ -538,7 +538,7 @@ append_summary() {
       (.mtp.current_depth // 0),
       (.mtp.min_depth // 0),
       (.mtp.max_depth // 0),
-      (.config.mtp_max_request_batch // 1),
+      (.config.parallel // 1),
       (.mtp.depth_policy_updates // 0),
       (.mtp.depth_policy_promotions // 0),
       (.mtp.depth_policy_demotions // 0),
@@ -679,7 +679,7 @@ for model in $(split_csv "${models}"); do
         cmd+=("${mode_args[@]}")
         cmd+=("${variant_args[@]}")
         if [[ "${variant}" != "baseline" && "${mtp_request_batch}" != "1" ]]; then
-          cmd+=(--mtp-max-request-batch "${mtp_request_batch}")
+          cmd+=(--parallel "${mtp_request_batch}")
         fi
         cmd+=("${extra_args[@]}")
 
