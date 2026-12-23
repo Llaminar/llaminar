@@ -133,7 +133,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
             grid.sync();
             if constexpr (ExactVerifier)
                 publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
-                    owner.experts, owner.topK}, rows, scratch.verifierRouted, grid);
+                    owner.experts, owner.topK, owner.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard},
+                    rows, scratch.verifierRouted, grid);
             else publishNativeRoutedImma<PairedShared>(a.routed.packed, scratch.experts.scan, grid);
         }
         if constexpr (Hosted)
@@ -156,8 +157,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
             retireHostedTicket(endpoints.inbound, grid);
         }
         else if constexpr (CaptureTape || ExactVerifier)
+        {
+            if constexpr (ExactVerifier && !CaptureTape)
+                if (a.ownership.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard)
+                {
+                    // CPU experts still owe part of the sum. The cohort folds these raw fragments; there is no local result.
+                    scatterNativeLocalRoutes(a.scatter, rows, grid);
+                    return;
+                }
             commitCompactLocalFFN<CaptureTape>(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput,
                 rows, grid, a.dsparkTape);
+        }
         else
         {
             static_assert(TopKCapacity <= prefill_fold::kLanes);

@@ -141,7 +141,7 @@ protected:
     const PeerReplay *peer_ = nullptr;
     enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
         InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
-        VariableWindow, VariableHCA, VariableCSA };
+        VariableWindow, VariableHCA, VariableCSA, MappedVerifier };
     static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept
     {
         return scenario == GroupedReplay::VariableWindow || scenario == GroupedReplay::VariableHCA ||
@@ -160,7 +160,7 @@ protected:
     static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
     {
         return usesGeneralIngress(scenario) || usesVariableHeads(scenario) || scenario == GroupedReplay::ExactWindow ||
-            scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA;
+            scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA || scenario == GroupedReplay::MappedVerifier;
     }
     enum class WoReplay { Split, NativeDirect, NativeQ8 };
     void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split);

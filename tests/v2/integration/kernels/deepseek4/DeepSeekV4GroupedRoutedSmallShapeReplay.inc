@@ -169,6 +169,12 @@ TEST_F(DeepSeekV4CUDAKernels, CountedGroupedWoCSAReplay)
     replayGroupedPost(GroupedReplay::JoinedDecoded, 256, WoReplay::NativeQ8);
 }
 
+/** @test The exact verifier leaves CPU-owned routes to the cohort and publishes raw fragments for its own. */
+TEST_F(DeepSeekV4CUDAKernels, MappedVerifierPostReplay)
+{
+    replayGroupedPost(GroupedReplay::MappedVerifier, 6);
+}
+
 void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity, WoReplay woMode)
 {
     namespace ll = llaminar2;
@@ -368,6 +374,11 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         binding.routed.routed = {};
         binding.combined = {};
         binding.groupedBF16.reset();
+    }
+    if (scenario == GroupedReplay::MappedVerifier)
+    {
+#include "DeepSeekV4MappedVerifierReplay.inc"
+        return;
     }
     if (scenario != GroupedReplay::Mixer)
     {
