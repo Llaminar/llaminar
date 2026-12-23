@@ -23,6 +23,17 @@
 
 namespace llaminar2::deepseek4::decode_flow
 {
+    /** @brief Bytes reserved for the sealed argument image of one post-attention row. The device code asserts that its image fits. */
+    inline constexpr std::size_t kPostRowArgumentBytes = 2048;
+    /**
+     * @brief Scratch of one post-attention row, in this order: codes of the hidden row and of the routed middle rows (bytes), then FP32 words:
+     *        their block scales and the gate and up rows of the shared expert.
+     */
+    inline constexpr std::size_t kPostRowHidden = 4096, kPostRowMiddle = 6u * 1024u, kPostRowShared = 1024;
+    inline constexpr std::size_t kPostRowScratchBytes = kPostRowHidden + kPostRowMiddle +
+        (kPostRowHidden / 32u + kPostRowMiddle / 32u + 2u * kPostRowShared) * sizeof(float);
+    static_assert(kPostRowScratchBytes % 32u == 0u && (kPostRowHidden + kPostRowMiddle) % sizeof(float) == 0u);
+
     /**
      * @brief Blocks of the post-attention dataflow for several rows, on the grid of the one-row program.
      *

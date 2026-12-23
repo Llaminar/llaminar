@@ -24,6 +24,7 @@
 #include "DeepSeekV4PostRouterLineage.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "DeepSeekV4ResidentPostWorkspace.h"
+#include "DeepSeekV4VerifierRowSlices.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -612,12 +613,13 @@ namespace
     };
 
     /** @brief Copy only original declarations; reusable preparation never runs any retired model arithmetic. */
-    struct ExactVerifierPostWidth { int rows; };
+    struct ExactVerifierPostWidth { int rows; std::optional<VerifierPostDecodeRows> decodeRows; };
     using PostRows = std::variant<AttentionIngressRows, ExactVerifierPostWidth>;
 
     class RetainedPackedPost final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
-        using Program = std::variant<backend::PackedDecodePostAttentionProgram, backend::PackedPrefillPostAttentionProgram>;
+        using Program = std::variant<backend::PackedDecodePostAttentionProgram, backend::PackedPrefillPostAttentionProgram,
+            backend::PackedDecodePostAttentionRowsProgram>;
         /** @brief Exists only if this region produces wo_b before its own HC write. */
         struct LocalAttentionProjection
         {
@@ -646,7 +648,7 @@ namespace
               mix_(originalPlainPostProjection(cut.mix->getParams(), extent())),
               router_(cut.router->declaration()), shard_(cut.shard), mapped_(cut.mappedReduction != nullptr),
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
-              decodeRoutedFormat_((prefill() || verifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
+              decodeRoutedFormat_((prefill() || groupedVerifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
               attentionSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.sum)),
               ffnSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
@@ -809,6 +811,14 @@ namespace
             }
 
             if (declaresFlow()) requirements_.buffers.push_back(decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank));
+            if (const auto *rows = decodeRows())
+                requirePost(flowShape() && rows->root && rows->root->home_device() == device && static_cast<unsigned>(e.rows) <= decode_flow::PostAttentionRowsSchedule::kMaxRows &&
+                    rows->argumentsOffset + rows->argumentsBytes <= rows->root->size_bytes() && rows->scratchOffset + rows->scratchBytes <= rows->root->size_bytes() &&
+                    rows->banksOffset + rows->banksBytes <= rows->root->size_bytes() &&
+                    rows->argumentsBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowArgumentBytes &&
+                    rows->scratchBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowScratchBytes &&
+                    rows->banksBytes >= (static_cast<std::size_t>(e.rows) + 1u) * sizeof(decode_flow::PostAttentionBank),
+                    "DeepSeek-V4 verifier rows as decode rows need the dataflow shape of the layer and their admitted memory");
 
             GraphArenaDependencyTracker external;
             for (const auto &name : cut.local)
@@ -924,7 +934,7 @@ namespace
             const bool valid = (!localAttention_ || localAttention_->woB.valid()) && mix_.valid() && (!shared_ || std::all_of(sharedProjections_.begin(),
                 sharedProjections_.end(), [&](const auto &p) {
                     if (p.valid()) return true;
-                    if (verifier() || !p.store || !p.ref || !p.tensor || p.n <= 0 || p.k <= 0) return false;
+                    if (groupedVerifier() || !p.store || !p.ref || !p.tensor || p.n <= 0 || p.k <= 0) return false;
                     const auto view = p.store->binding(*p.ref);
                     return view && view->immutable && view->tensor == p.tensor && p.store->sharedFP8Lifetime(*p.ref);
                 }));
@@ -1055,7 +1065,13 @@ namespace
         bool declaresFlow() const
         {
             using S = decode_flow::PostAttentionSchedule;
-            if (prefill() || verifier() || !shard_ || mapped_ || hosted_ || decodeRoutedFormat_ != DeviceMoEWeightFormat::NativeQuantised ||
+            return !prefill() && !verifier() && flowShape();
+        }
+        /** @return The same for the layer alone, whoever runs its rows: ordinary decode, or a verifier whose rows are decode rows. */
+        bool flowShape() const
+        {
+            using S = decode_flow::PostAttentionSchedule;
+            if (prefill() || groupedVerifier() || !shard_ || mapped_ || hosted_ || decodeRoutedFormat_ != DeviceMoEWeightFormat::NativeQuantised ||
                 router_.num_experts != static_cast<int>(S::kExperts) || router_.top_k != static_cast<int>(S::kRoutes) || read_.hidden != 4096 ||
                 read_.hc != 4 || routedIntermediate() != 1024 || !admittedSharedFP8Owner()) return false;
             const auto &hardware = cudaHardwareMetadata().at(device().ordinal);
@@ -1077,7 +1093,7 @@ namespace
         /** @return The immutable triplet selected by the same participant policy as the quote. */
         std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> admittedSharedFP8Owner() const
         {
-            if (!shared_ || verifier()) return {};
+            if (!shared_ || groupedVerifier()) return {};
             const auto owner = [](const PreparedPostProjection &p) {
                 return p.store && p.ref ? p.store->sharedFP8Lifetime(*p.ref) : nullptr;
             };
@@ -1118,6 +1134,14 @@ namespace
         bool localDemand() const noexcept { return !verifier() && !hosted_ && !shard_ && router_.collect_device_runtime_histogram; }
         /** @return The original device-counted prefix, never inferred from rows=1. */
         const ExactVerifierPostWidth *verifier() const { return std::get_if<ExactVerifierPostWidth>(&rows_); }
+        /** @return The memory of a verifier whose rows run as decode rows, else null. */
+        const VerifierPostDecodeRows *decodeRows() const
+        {
+            const auto *v = verifier();
+            return v && v->decodeRows ? &*v->decodeRows : nullptr;
+        }
+        /** @return Whether this is a verifier that runs all rows through the grouped program with pending banks. */
+        bool groupedVerifier() const { return verifier() && !decodeRows(); }
         const ExactPrefillIngressRows *prefill() const
         {
             const auto *ordinary = std::get_if<AttentionIngressRows>(&rows_);
@@ -1375,7 +1399,7 @@ namespace
             localOutput->scales = scales;
             return *localOutput;
         };
-        if (prefill() || verifier())
+        if (prefill() || groupedVerifier())
         {
             const auto *p = prefill();
             prefillWorkspace_ = verifier() && shard_ ? shard_->prepareResidentVerifier(*workspace_, stream)
@@ -1565,6 +1589,63 @@ namespace
                     scratch<float>(MoEWorkspaceBuffers::PREFILL_GATE, f), scratch<float>(MoEWorkspaceBuffers::PREFILL_UP, f),
                     routedIntermediate(), format, activation}};
             if (ffnSum_) boundFFNSum_ = ffnSum_->bind(device());
+            if (const auto *memory = decodeRows())
+            {
+                // Every row is the one-row dataflow of ordinary decode on its slice of the verifier's rows. Scratch and bank of a row are its own.
+                using namespace verifier_rows;
+                requirePost(admitsPostAttentionFlow(published) && shared && std::holds_alternative<backend::FloatingDecodeSharedExpertBinding>(*shared) &&
+                    std::get<backend::FloatingDecodeSharedExpertBinding>(*shared).preparedFP8 && packedRoutes && !localOutput && canonical.empty() &&
+                    static_cast<std::size_t>(routedIntermediate()) * router_.top_k == decode_flow::kPostRowMiddle && width == decode_flow::kPostRowHidden &&
+                    static_cast<std::size_t>(shared_->intermediate) == decode_flow::kPostRowShared,
+                    "DeepSeek-V4 verifier rows as decode rows need MXFP4 routed experts, the FP8 shared expert and the F shard of the dataflow");
+                auto *const base = static_cast<std::byte *>(storage(memory->root, "verifier decode rows"));
+                if (std::find(outputs_.begin(), outputs_.end(), memory->root) == outputs_.end()) outputs_.push_back(memory->root);
+                auto *const bankBytes = base + memory->banksOffset;
+                auto *const banks = reinterpret_cast<decode_flow::PostAttentionBank *>(
+                    bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u);
+                // The launch number of the first bank serves all rows, so the banks of every width are cleared together (armDecodeFlowBank()).
+                auto *const native = getBackendFor(device());
+                requirePost(native && native->memset(banks, 0, (memory->banksBytes / sizeof(decode_flow::PostAttentionBank) - 1u) *
+                    sizeof(decode_flow::PostAttentionBank), device().ordinal, stream), "DeepSeek-V4 verifier rows could not clear their dataflow banks");
+                const auto attentionAll = std::get<backend::ReducedAttentionHCBinding>(source(0u));
+                const auto &sharedAll = std::get<backend::FloatingDecodeSharedExpertBinding>(*shared);
+                const auto experts = static_cast<std::size_t>(router_.num_experts), routes = static_cast<std::size_t>(router_.top_k);
+                std::vector<backend::PackedDecodePostAttentionBinding> rows;
+                rows.reserve(m);
+                for (std::size_t r = 0; r < m; ++r)
+                {
+                    auto *const bytes = reinterpret_cast<std::int8_t *>(base + memory->scratchOffset + r * decode_flow::kPostRowScratchBytes);
+                    auto *const words = reinterpret_cast<float *>(bytes + decode_flow::kPostRowHidden + decode_flow::kPostRowMiddle);
+                    const std::span hiddenCodes{bytes, decode_flow::kPostRowHidden};
+                    const std::span middleCodes{bytes + decode_flow::kPostRowHidden, decode_flow::kPostRowMiddle};
+                    const std::span hiddenScales{words, decode_flow::kPostRowHidden / 32u};
+                    const std::span middleScales{hiddenScales.data() + hiddenScales.size(), decode_flow::kPostRowMiddle / 32u};
+                    const std::span gate{middleScales.data() + middleScales.size(), decode_flow::kPostRowShared};
+                    const std::span up{gate.data() + gate.size(), decode_flow::kPostRowShared};
+                    auto rowRoute = route;
+                    rowRoute.tokenIDs = at(route.tokenIDs, r, 1u);
+                    rowRoute.logits = route.logits.subspan(r * experts, experts);
+                    rowRoute.ids = route.ids.subspan(r * routes, routes);
+                    rowRoute.weights = route.weights.subspan(r * routes, routes);
+                    auto rowShared = sharedAll;
+                    rowShared.gateScratch = gate;
+                    rowShared.upScratch = up;
+                    rowShared.output = std::span{sharedOutput() + r * width, width};
+                    rows.push_back({
+                        .attention = backend::ReducedAttentionHCBinding{slice(attentionAll.trunk, r), {}, {}, {}},
+                        .ffnMix = {mix, mixOutput + r * mix_.n, mix_.n}, .ffnRead = slice(read, r, static_cast<std::size_t>(mix_.n)),
+                        .mixCodes = usesPack(mix) ? code(mixCells).subspan(r * mix_.k, mix_.k) : std::span<std::int8_t>{},
+                        .mixScales = usesPack(mix) ? scale(mixCells).subspan(r * mix_.k / 32u, mix_.k / 32u) : std::span<float>{}, .router = rowRoute,
+                        .runtime = runtime, .localOwnership = RoutedExpertRowExecutionPolicy::IntermediateShardLocal,
+                        .demand = backend::DecodeDemandPublication::None, .hiddenCodes = hiddenCodes, .hiddenScales = hiddenScales,
+                        .routedScratch = backend::PackedDecodeExpertWorkspace{middleCodes, middleScales, routedIntermediate(), activation},
+                        .shared = rowShared, .canonical = {}, .routed = routed.subspan(r * width, width), .combined = combined.subspan(r * width, width),
+                        .terminal = slice(finalHC, r), .boundary = endpoints, .visit = GridVisit{}, .flow = banks + r, .ffnSum = {}});
+                }
+                program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows,
+                    std::span<std::byte>{base + memory->argumentsOffset, m * decode_flow::kPostRowArgumentBytes}, stream, generation_, sealCoResidentProcessors());
+                return;
+            }
             auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)
                 ? armDecodeFlowBank<decode_flow::PostAttentionBank>(*workspace_, kPostAttentionFlowBank, device(), stream) : nullptr;
             program_ = backend::PackedDecodePostAttentionProgram::prepare(device(), {
@@ -1720,14 +1801,15 @@ void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRo
 }
 
 void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
-    std::optional<DSparkPrefillHCTapeBinding> tape)
+    std::optional<DSparkPrefillHCTapeBinding> tape, std::optional<VerifierPostDecodeRows> decodeRows)
 {
     requirePost(device.is_cuda() && width > 0, "DeepSeek-V4 verifier FFN needs exact positive local CUDA rows");
     const auto cut = originalPostAttentionCut(graph, device, frontiers, true);
     requirePost(!cut.service && !cut.dispatch && !cut.acquire && !cut.fold &&
         static_cast<bool>(cut.shard) == (cut.sum && cut.ffnSum) && !(cut.shard && tape),
         "DeepSeek-V4 verifier FFN needs one local expert owner, or an F shard between its two original sums");
-    auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::move(tape));
+    requirePost(!decodeRows || (cut.shard && !tape), "DeepSeek-V4 verifier rows as decode rows belong to an F shard between its two sums");
+    auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width, std::move(decodeRows)}, graph, cut, std::move(tape));
     (void)lowerLocalMegakernelRegion(graph, {.members = cut.local, .terminal = cut.terminal,
         .replacement = std::move(replacement)});
 }

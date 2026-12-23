@@ -275,7 +275,7 @@ namespace llaminar2
         DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
         DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
         DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
-        DSPARK_VERIFY_REPLACED_STATE, ///< Committed ring entries and compressor carries that verifier rows replace, kept until the decision.
+        DSPARK_VERIFY_DECODE_ROWS, ///< Persistent memory of verifier rows that run as decode rows: replaced committed state, argument images, banks.
         DSPARK_CONTEXT_CAPTURE, ///< Surviving committed target HC rows.
         DSPARK_CONTEXT_PROJECTED, ///< Main-projection output reused by all draft stages.
         DSPARK_CONTEXT_LATENT, ///< Per-layer KV latent before packed-ring publication.
@@ -718,7 +718,7 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
         case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
         case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";
-        case BufferId::DSPARK_VERIFY_REPLACED_STATE: return "DSPARK_VERIFY_REPLACED_STATE";
+        case BufferId::DSPARK_VERIFY_DECODE_ROWS: return "DSPARK_VERIFY_DECODE_ROWS";
         case BufferId::DSPARK_CONTEXT_CAPTURE: return "DSPARK_CONTEXT_CAPTURE";
         case BufferId::DSPARK_CONTEXT_PROJECTED: return "DSPARK_CONTEXT_PROJECTED";
         case BufferId::DSPARK_CONTEXT_LATENT: return "DSPARK_CONTEXT_LATENT";

@@ -25,6 +25,7 @@ namespace llaminar2::deepseek4::cuda
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
 #endif
 static_assert(sizeof(PackedDecodePostArguments) % sizeof(std::uint64_t) == 0 && std::is_trivially_copyable_v<PackedDecodePostArguments>);
+static_assert(sizeof(PackedDecodePostArguments) <= decode_flow::kPostRowArgumentBytes, "raise kPostRowArgumentBytes: memory planning reserves it per verifier row");
 
 struct PackedDecodePostAttentionRowsProgram::Impl
 {
