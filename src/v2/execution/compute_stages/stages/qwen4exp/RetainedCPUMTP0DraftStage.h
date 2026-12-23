@@ -14,9 +14,10 @@
  *      optional `MTP0_ffn_allreduce`, and `MTP0_hc_ffn_write` + `mtp0_hc_head_*` ->
  *      `mtp0_final_norm` into ONE persistent stage that shares the exact same retained
  *      OpenMP team with `mtp0_embedding` (`MasterSingle`) and `mtp0_lm_head` (`CollectiveTeam`).
- *   2. `lowerRetainedCPUMTP0ShiftedKV`: fuses the `kv_cache_only` (`seq_len == 1`) shifted-KV
- *      catchup path (`mtp0_norm_hidden` through `MTP0_kv_append`) into ONE persistent
- *      `CollectiveTeam` stage sharing the retained OpenMP team with `mtp0_embedding`.
+ *   2. `lowerRetainedCPUMTP0ShiftedKV`: fuses the `kv_cache_only` (`1 <= seq_len <= 16`)
+ *      shifted-KV catchup path (`mtp0_norm_hidden` through `MTP0_kv_append`) into ONE
+ *      persistent `CollectiveTeam` stage sharing the retained OpenMP team with
+ *      `mtp0_embedding`.
  *
  * General across all 18 NativeQuantised codebooks, FP16/BF16/FP32 weights, AQ8/Q8_1/FP16/FP32/
  * Q16_1/TQ4/TQ8 KV caches, Scalar/AVX2/AVX-512/NEON ISAs, and arbitrary CPU TP counts.
@@ -53,7 +54,7 @@ namespace llaminar2
 
     /**
      * @brief Contract a participant-local CPU MTP0 shifted-KV catchup graph
-     *        (`seq_len == 1, kv_cache_only == true`) from input-mix norms through
+     *        (`1 <= seq_len <= 16, kv_cache_only == true`) from input-mix norms through
      *        `MTP0_kv_append` into one persistent `CollectiveTeam` megakernel.
      *
      * @param graph Participant-local MTP0 shifted-KV ComputeGraph.
@@ -62,13 +63,32 @@ namespace llaminar2
      * @param embeddingReady Terminal node of the embedding prefix.
      * @param kvAppendTerminal Terminal KV-append node (e.g. `"MTP0_kv_append"`).
      * @param tpCtx Optional TP context for in-team `ShmemSpin` sharding.
-     * @return True if the shifted-KV catchup body was lowered into `RetainedCPUMTP0ShiftedKVStage`.
+     * @param replicatedKvWeights True when `wk`/`wv` hold identical full KV matrices on every
+     *                            TP rank (`FullModelPerParticipant`); false when KV heads are
+     *                            already sharded per rank (`PrimaryTensorParallelShard`).
+     * @return True if the shifted-KV catchup body was lowered into a retained CPU megakernel.
      */
     bool lowerRetainedCPUMTP0ShiftedKV(ComputeGraph &graph,
                                        const std::string &mtpPrefix,
                                        const std::string &layerPrefix,
                                        const std::string &embeddingReady,
                                        const std::string &kvAppendTerminal,
-                                       ITPContext *tpCtx = nullptr);
+                                       ITPContext *tpCtx = nullptr,
+                                       bool replicatedKvWeights = true);
+
+    namespace detail
+    {
+        /**
+         * @brief Multi-row (`2 <= seq_len <= 16`) CPU MTP0 shifted-KV megakernel lowering
+         *        implemented in `RetainedCPUMTP0ShiftedKVMultiRow.cpp`.
+         */
+        bool lowerRetainedCPUMTP0ShiftedKVMultiRow(ComputeGraph &graph,
+                                                   const std::string &mtpPrefix,
+                                                   const std::string &layerPrefix,
+                                                   const std::string &embeddingReady,
+                                                   const std::string &kvAppendTerminal,
+                                                   ITPContext *tpCtx,
+                                                   bool replicatedKvWeights);
+    } // namespace detail
 
 } // namespace llaminar2

@@ -149,10 +149,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             throw std::logic_error("QFN shifted-prefill native K/V fragment is incomplete");
         const auto terminal = append.terminalNode();
         graph.merge(std::move(append), mixed);
-        if (device.is_cpu() && input.seq_len == 1 && qfnRetainedCPUMegakernelsEnabled(true))
+        if (device.is_cpu() && input.seq_len >= 1 && input.seq_len <= 16 && qfnRetainedCPUMegakernelsEnabled(true))
         {
+            const bool replicated_kv_weights =
+                layout.policy() == MTPShiftedKVHeadLayout::FullModelPerParticipant ||
+                !config_.dense_tp_enabled || !config_.qkv_column_parallel;
             (void)lowerRetainedCPUMTP0ShiftedKV(
-                graph, context.prefix, source.prefix(), embedding_ready, terminal, config_.tp_ctx);
+                graph, context.prefix, source.prefix(), embedding_ready, terminal, config_.tp_ctx,
+                replicated_kv_weights);
         }
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
