@@ -1612,6 +1612,24 @@ void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device
     }
 }
 
+void declareDecodeFlowWorkspace(ComputeGraph &graph, const ForwardInput &input, const GraphNodeRef &after, int major, int minor)
+{
+    GraphComposer composer(graph);
+    composer.requireMember(after, "decode dataflow workspace anchor");
+    requirePost(graph.isWorkspaceDeclaration() && input.device.is_cuda() &&
+        input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        input.execution_role == ForwardExecutionRole::MainInference && input.execution_phase == ForwardExecutionPhase::Decode,
+        "DeepSeek-V4 decode dataflow banks require an ordinary non-executable CUDA decode graph");
+    if (!reservesDecodeFlowBanks(major, minor)) return;
+    for (auto &bank : decodeFlowBanks())
+    {
+        const auto name = after.name() + "_" + bank.name;
+        const auto quote = composer.add({.name = name,
+            .stage = std::make_unique<CountedPostWorkspaceDeclaration>(input.device, std::move(bank)), .device = input.device});
+        graph.addDependency(after.name(), quote.name());
+    }
+}
+
 void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
     const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic)
 {

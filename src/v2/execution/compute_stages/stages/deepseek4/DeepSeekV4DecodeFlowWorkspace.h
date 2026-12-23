@@ -10,6 +10,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 
@@ -24,6 +25,19 @@ namespace llaminar2::deepseek4
     {
         static_assert(alignof(Bank) <= 256);
         return {name, sizeof(Bank), 256, true, WorkspaceExecutionRegime::CompactDecodeOnly, WorkspaceContentLifetime::SerialGraphFamily};
+    }
+
+    /** @return Whether a CUDA participant reserves the banks. Which layers use them is decided later, from shard, SM count and codebooks. */
+    [[nodiscard]] constexpr bool reservesDecodeFlowBanks(int major, int minor) noexcept { return major == 9 && minor == 0; }
+
+    /**
+     * @return Every bank of the decode dataflow kernels. Memory planning charges this list, and the declaration graph publishes it before the
+     *         workspace addresses are sealed. Both must name the same banks: a serial graph cannot add one afterwards.
+     */
+    [[nodiscard]] inline std::array<WorkspaceDescriptor, 2> decodeFlowBanks()
+    {
+        return {decodeFlowDescriptor<decode_flow::PreAttentionBank>(kPreAttentionFlowBank),
+                decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank)};
     }
 
     /**

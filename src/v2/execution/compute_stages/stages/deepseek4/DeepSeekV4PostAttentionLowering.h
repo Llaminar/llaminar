@@ -86,6 +86,14 @@ namespace llaminar2::deepseek4
     void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
         const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic);
 
+    /**
+     * @brief Publish the persistent banks of the decode dataflow kernels before serial graph-family workspace is sealed.
+     * @param graph Non-executable decode graph. One declaration serves all layers, because they share the banks.
+     * @param after Any node of the graph; it only keeps the declaration connected.
+     * @param major,minor Compute capability of the participant. Others than Hopper declare nothing.
+     */
+    void declareDecodeFlowWorkspace(ComputeGraph &graph, const ForwardInput &input, const GraphNodeRef &after, int major, int minor);
+
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
         std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);

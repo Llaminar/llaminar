@@ -1815,7 +1815,17 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     {
         const auto &input = core_.modelForwardInput();
         const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
-        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill) return;
+        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill)
+        {
+            // The resident decode kernels do not exist in this graph, so nothing else names their persistent banks.
+            if (layer.device.is_cuda() && input.execution_phase == ForwardExecutionPhase::Decode &&
+                input.execution_role == ForwardExecutionRole::MainInference && layer.layer == core_.config().pp_layer_offset)
+            {
+                const auto &hw = cudaHardwareMetadata().at(layer.device.ordinal);
+                deepseek4::declareDecodeFlowWorkspace(graph, input, GraphComposer(graph).ref(layer.ffn_terminal), hw.sm_major, hw.sm_minor);
+            }
+            return;
+        }
         auto &recorded = layer_frontiers_.at(layer.layer);
         const GraphComposer composer(graph);
         const auto &cfg = core_.config();
