@@ -1704,7 +1704,7 @@ namespace
 #endif
             }
             alignas(64) float inj_tmp64[64];
-            const bool inj_nibble = inj_packed.usesNibbleLUT();
+            [[maybe_unused]] const bool inj_nibble = inj_packed.usesNibbleLUT();
             if (use_avx512)
             {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -1721,16 +1721,29 @@ namespace
                 }
 #endif
             }
-            else if (inj_nibble)
+            else if (isa >= ISALevel::AVX2)
             {
-                const __m256i inj_lut = cpu::native_quantised::build_decode_lut_avx2_for_codebook(inj_packed.codebook_id);
-                cpu::native_quantised::gemv_avx2_chunk_native(
-                    inj_packed, a_q8, inj_tmp64, 0, 0, inj_kb, inj_lut);
+#if defined(__AVX2__)
+                if (inj_nibble)
+                {
+                    const __m256i inj_lut = cpu::native_quantised::build_decode_lut_avx2_for_codebook(inj_packed.codebook_id);
+                    cpu::native_quantised::gemv_avx2_chunk_native(
+                        inj_packed, a_q8, inj_tmp64, 0, 0, inj_kb, inj_lut);
+                }
+                else
+                {
+                    cpu::native_quantised::gemv_avx2_chunk_non_nibble(
+                        inj_packed, a_q8, inj_tmp64, 0, 0, inj_kb);
+                }
+#else
+                cpu::native_quantised::gemvScalarOrderedPartitions(
+                    inj_packed, a_q8, inj_tmp64, 0, inj_kb, 1, inj_kb, inject_.n);
+#endif
             }
             else
             {
-                cpu::native_quantised::gemv_avx2_chunk_non_nibble(
-                    inj_packed, a_q8, inj_tmp64, 0, 0, inj_kb);
+                cpu::native_quantised::gemvScalarOrderedPartitions(
+                    inj_packed, a_q8, inj_tmp64, 0, inj_kb, 1, inj_kb, inject_.n);
             }
             std::memcpy(ptrs.inject_out, inj_tmp64, static_cast<size_t>(inject_.n) * sizeof(float));
         }
