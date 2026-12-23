@@ -478,6 +478,18 @@ namespace llaminar2
         }
 
         pending_mtp_spec_verifier_input_plan_ = plan;
+        if (!state_.device_id.is_gpu())
+        {
+            mtp_verifier_outcome_graph_mode_ = plan.cpu_greedy_compact_shard_argmax
+                ? MTPVerifierOutcomeGraphMode::Greedy
+                : MTPVerifierOutcomeGraphMode::Disabled;
+            greedy_verifier_outcome_graph_transaction_ = {};
+            if (plan.cpu_greedy_compact_shard_argmax)
+            {
+                greedy_verifier_outcome_graph_transaction_.state =
+                    GreedyVerifierOutcomeGraphState::Armed;
+            }
+        }
         pending_mtp_verifier_device_token_plan_.reset();
         pending_mtp_verifier_device_token_batch_plan_.reset();
         mtp_publication_base_cache_snapshot_ready_ = false;
@@ -492,6 +504,11 @@ namespace llaminar2
     void DeviceGraphOrchestrator::clearMTPSpecVerifierInputPlan()
     {
         pending_mtp_spec_verifier_input_plan_.reset();
+        if (!state_.device_id.is_gpu())
+        {
+            mtp_verifier_outcome_graph_mode_ = MTPVerifierOutcomeGraphMode::Disabled;
+            greedy_verifier_outcome_graph_transaction_ = {};
+        }
         pending_mtp_verifier_device_token_plan_.reset();
         pending_mtp_verifier_device_token_batch_plan_.reset();
         /*

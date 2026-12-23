@@ -8,7 +8,9 @@
 
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "LMHeadStage.h"
+#include "CPULMHeadShadowScreen.h"
 #include "StageWeightBytesEstimate.h"
+#include "collective/ITPContext.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -52,6 +54,14 @@ namespace llaminar2
         cpu::native_quantised::CPUNativeQuantisedGemmKernel::RetainedSingleRowBinding binding{};
         const TensorBase *hidden_base = nullptr;
         TensorBase *logits_base = nullptr;
+        TensorBase *gathered_base = nullptr;
+        TensorBase *verifier_pairs_base = nullptr;
+        const std::int32_t *draft_shortlist_ptr = nullptr;
+        int draft_shortlist_max_extra = 0;
+        cpu::lm_head_shadow::CPULMHeadShadowCompactResult *compact_result_ptr = nullptr;
+        cpu::lm_head_shadow::CPULMHeadShadowEngine shadow_engine;
+        cpu::lm_head_shadow::CPUVerifierCompactArgmaxScratch verifier_argmax_scratch;
+        bool shadow_ready = false;
         bool multi_row_verifier = false;
         bool ready = false;
     };
@@ -310,7 +320,49 @@ namespace llaminar2
     void LMHeadStage::unbindWorkspace()
     {
         fused_completion_state_.reset();
+        if (retained_cpu_state_)
+        {
+            if (retained_cpu_state_->compact_result_ptr)
+                retained_cpu_state_->compact_result_ptr->magic = 0;
+            retained_cpu_state_->compact_result_ptr = nullptr;
+            retained_cpu_state_->draft_shortlist_ptr = nullptr;
+        }
         IWorkspaceConsumerStage::unbindWorkspace();
+    }
+
+    void LMHeadStage::resetSessionState()
+    {
+        IComputeStage::resetSessionState();
+        if (retained_cpu_state_)
+        {
+            if (retained_cpu_state_->compact_result_ptr)
+                retained_cpu_state_->compact_result_ptr->magic = 0;
+            retained_cpu_state_->shadow_engine.resetSparseInitState();
+        }
+    }
+
+    void LMHeadStage::resetSessionStatePreservingCapturedReplay()
+    {
+        IComputeStage::resetSessionStatePreservingCapturedReplay();
+        if (retained_cpu_state_)
+        {
+            if (retained_cpu_state_->compact_result_ptr)
+                retained_cpu_state_->compact_result_ptr->magic = 0;
+            // BufferArena overlays MTP_LOGITS_GATHERED with non-concurrent verifier graphs,
+            // so re-establish the `-inf` background whenever replay state resets.
+            retained_cpu_state_->shadow_engine.resetSparseInitState();
+        }
+    }
+
+    void LMHeadStage::resetSessionStatePreservingLazyInitialization()
+    {
+        IComputeStage::resetSessionStatePreservingLazyInitialization();
+        if (retained_cpu_state_)
+        {
+            if (retained_cpu_state_->compact_result_ptr)
+                retained_cpu_state_->compact_result_ptr->magic = 0;
+            retained_cpu_state_->shadow_engine.resetSparseInitState();
+        }
     }
 
     IComputeStage::CPURetainedTeamMode LMHeadStage::cpuRetainedTeamMode() const noexcept
@@ -323,16 +375,21 @@ namespace llaminar2
         const bool supported_verifier_rows =
             params_.seq_len >= 2 && params_.seq_len <= 16 &&
             (params_.compute_all_positions || params_.verifier_row_range.has_value());
+        const bool has_cpu_shadow =
+            !params_.device_id.is_gpu() &&
+            params_.seq_len == 1 &&
+            params_.cpu_shadow_screen.has_value() &&
+            params_.cpu_shadow_screen->mode != 0;
         if (params_.device_id.is_gpu() ||
             !(params_.seq_len == 1 || supported_verifier_rows) ||
-            (params_.seq_len == 1 && (params_.compute_all_positions || !static_single_verifier_row)) ||
+            (params_.seq_len == 1 && !static_single_verifier_row) ||
             params_.bias_tensor != nullptr ||
             params_.effective_last_row_idx > 0 ||
             !params_.hidden_states || !params_.lm_head_weight || !params_.logits ||
             params_.hidden_states->native_type() != TensorType::FP32 ||
             params_.logits->native_type() != TensorType::FP32 ||
             !params_.prepared_store || !params_.prepared_ref.has_value() ||
-            !bound_workspace_)
+            (!bound_workspace_ && !has_cpu_shadow))
         {
             return CPURetainedTeamMode::None;
         }
@@ -355,10 +412,16 @@ namespace llaminar2
         if (!retained_cpu_state_)
             retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
         retained_cpu_state_->ready = false;
+        retained_cpu_state_->shadow_ready = false;
         retained_cpu_state_->multi_row_verifier = false;
         retained_cpu_state_->kernel = nullptr;
         retained_cpu_state_->hidden_base = nullptr;
         retained_cpu_state_->logits_base = nullptr;
+        retained_cpu_state_->gathered_base = nullptr;
+        retained_cpu_state_->verifier_pairs_base = nullptr;
+        retained_cpu_state_->draft_shortlist_ptr = nullptr;
+        retained_cpu_state_->draft_shortlist_max_extra = 0;
+        retained_cpu_state_->compact_result_ptr = nullptr;
 
         ITensorGemm *lm_gemm = resolvePreparedKernel("LMHeadStage");
         auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(lm_gemm);
@@ -368,9 +431,53 @@ namespace llaminar2
         auto *logits_base = dynamic_cast<TensorBase *>(params_.logits);
         if (!hidden_base || !logits_base)
             return;
-        if (params_.seq_len == 1 && !params_.compute_all_positions)
+        if (params_.seq_len == 1)
         {
-            if (!native_kernel->prepareSingleRowRetainedBinding(
+            if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
+            {
+                const auto &scfg = *params_.cpu_shadow_screen;
+                const auto mode = static_cast<cpu::lm_head_shadow::CPULMHeadShadowMode>(scfg.mode);
+                const bool need_ub = (mode == cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified);
+                const int max_threads = std::max(1, omp_get_max_threads());
+                if (retained_cpu_state_->shadow_engine.prepare(
+                        native_kernel->packedWeights(), max_threads, need_ub))
+                {
+                    retained_cpu_state_->kernel = native_kernel;
+                    retained_cpu_state_->hidden_base = hidden_base;
+                    retained_cpu_state_->logits_base = logits_base;
+                    retained_cpu_state_->gathered_base = scfg.gathered_logits
+                        ? dynamic_cast<TensorBase *>(scfg.gathered_logits)
+                        : nullptr;
+                    if (bound_workspace_ && bound_workspace_->hasBuffer(kLMHeadDraftShortlistBufferName))
+                    {
+                        const size_t ws_sz = bound_workspace_->getBufferSize(kLMHeadDraftShortlistBufferName);
+                        if (ws_sz >= sizeof(std::int32_t) * 2u)
+                        {
+                            retained_cpu_state_->draft_shortlist_ptr = static_cast<const std::int32_t *>(
+                                bound_workspace_->getBuffer(kLMHeadDraftShortlistBufferName));
+                            retained_cpu_state_->draft_shortlist_max_extra = std::min(
+                                kLMHeadDraftShortlistMaxExtraCols,
+                                static_cast<int>(ws_sz / sizeof(std::int32_t)) - 1);
+                        }
+                    }
+                    if (bound_workspace_ &&
+                        bound_workspace_->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
+                        bound_workspace_->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
+                            sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+                    {
+                        retained_cpu_state_->compact_result_ptr =
+                            static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+                                bound_workspace_->getBuffer(
+                                    cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+                        retained_cpu_state_->compact_result_ptr->magic = 0;
+                    }
+                    retained_cpu_state_->shadow_ready = true;
+                    retained_cpu_state_->ready = true;
+                    return;
+                }
+            }
+            if (!bound_workspace_ ||
+                !native_kernel->prepareSingleRowRetainedBinding(
                     hidden_base, logits_base, nullptr,
                     params_.vocab_size, params_.d_model,
                     /*two_term=*/false, bound_workspace_,
@@ -386,6 +493,12 @@ namespace llaminar2
         retained_cpu_state_->kernel = native_kernel;
         retained_cpu_state_->hidden_base = hidden_base;
         retained_cpu_state_->logits_base = logits_base;
+        if (params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr)
+        {
+            retained_cpu_state_->verifier_pairs_base =
+                dynamic_cast<TensorBase *>(params_.cpu_verifier_compact_argmax->pairs_output);
+        }
         retained_cpu_state_->multi_row_verifier = true;
         retained_cpu_state_->ready = true;
     }
@@ -439,6 +552,29 @@ namespace llaminar2
         if (llaminar::v2::inLexicalWorkshare() &&
             retained_cpu_state_ && retained_cpu_state_->ready && retained_cpu_state_->kernel)
         {
+            if (retained_cpu_state_->shadow_ready && params_.cpu_shadow_screen.has_value())
+            {
+                const auto &scfg = *params_.cpu_shadow_screen;
+                cpu::lm_head_shadow::CPULMHeadShadowRequest sreq{};
+                sreq.mode = static_cast<cpu::lm_head_shadow::CPULMHeadShadowMode>(scfg.mode);
+                sreq.hidden = retained_cpu_state_->hidden_base->data();
+                sreq.local_logits = retained_cpu_state_->logits_base->mutable_data();
+                sreq.gathered_logits = retained_cpu_state_->gathered_base
+                    ? retained_cpu_state_->gathered_base->mutable_data()
+                    : nullptr;
+                sreq.vocab_offset = scfg.vocab_offset;
+                sreq.full_vocab = scfg.full_vocab;
+                sreq.prefix_cols = scfg.prefix_cols;
+                sreq.extra_shortlist_buf = retained_cpu_state_->draft_shortlist_ptr;
+                sreq.extra_shortlist_max = retained_cpu_state_->draft_shortlist_max_extra;
+                sreq.fallback_extra_cols = scfg.fallback_extra_cols;
+                sreq.tp_ctx = scfg.tp_ctx;
+                sreq.refine_top_k = scfg.refine_top_k;
+                sreq.serial_partition_width = params_.serial_equivalent_partition_width;
+                sreq.compact_result = retained_cpu_state_->compact_result_ptr;
+                return retained_cpu_state_->shadow_engine.executeInTeam(
+                    retained_cpu_state_->kernel->packedWeights(), sreq);
+            }
             if (!retained_cpu_state_->multi_row_verifier)
             {
                 retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
@@ -450,36 +586,45 @@ namespace llaminar2
                 original_rows = DeviceRowRange::fullyActive(lm_m);
             const int live_rows = original_rows->activeRowsFor(
                 original_rows->countOwner() ? *original_rows->countOwner() : original_rows->countCapacity());
+            bool ok = false;
+            const char *route_tag = "grouped";
             if (live_rows >= 2 &&
                 retained_cpu_state_->kernel->multiply_lm_head_verifier_rows_cpu(
                     retained_cpu_state_->hidden_base, retained_cpu_state_->logits_base,
                     lm_m, live_rows, params_.vocab_size, params_.d_model, nullptr,
                     params_.serial_equivalent_partition_width, bound_workspace_))
             {
-                if (omp_get_thread_num() == 0)
-                {
-                    PerfStatsCollector::addCounter(
-                        "mtp",
-                        "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
-                        static_cast<double>(lm_m),
-                        {},
-                        params_.device_id.to_string(),
-                        {{"route", "grouped_cpu_multirow"}});
-                }
-                return true;
+                ok = true;
+                route_tag = "grouped_cpu_multirow";
             }
-            auto partition_scope = beginOutputPartitionScope(retained_cpu_state_->kernel);
-            auto verifier_rows = retained_cpu_state_->kernel->beginVerifierDecodeEquivalentScope(original_rows);
-            std::vector<ITensorGemm::TensorProjectionDesc> projections = {
-                {retained_cpu_state_->kernel, retained_cpu_state_->logits_base,
-                 params_.vocab_size, nullptr, "lm_head"}};
-            const bool ok = retained_cpu_state_->kernel->multiply_fused_verifier_rows_decode_equivalent(
-                retained_cpu_state_->hidden_base,
-                projections,
-                lm_m,
-                params_.d_model,
-                params_.mpi_ctx,
-                bound_workspace_);
+            else
+            {
+                auto partition_scope = beginOutputPartitionScope(retained_cpu_state_->kernel);
+                auto verifier_rows = retained_cpu_state_->kernel->beginVerifierDecodeEquivalentScope(original_rows);
+                std::vector<ITensorGemm::TensorProjectionDesc> projections = {
+                    {retained_cpu_state_->kernel, retained_cpu_state_->logits_base,
+                     params_.vocab_size, nullptr, "lm_head"}};
+                ok = retained_cpu_state_->kernel->multiply_fused_verifier_rows_decode_equivalent(
+                    retained_cpu_state_->hidden_base,
+                    projections,
+                    lm_m,
+                    params_.d_model,
+                    params_.mpi_ctx,
+                    bound_workspace_);
+            }
+            if (ok && params_.cpu_verifier_compact_argmax.has_value() &&
+                retained_cpu_state_->verifier_pairs_base != nullptr)
+            {
+                const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+                ok = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
+                    retained_cpu_state_->logits_base->data(),
+                    live_rows,
+                    params_.vocab_size,
+                    vcfg.vocab_offset,
+                    vcfg.tp_ctx,
+                    retained_cpu_state_->verifier_pairs_base->mutable_data(),
+                    retained_cpu_state_->verifier_argmax_scratch);
+            }
             if (ok && omp_get_thread_num() == 0)
             {
                 PerfStatsCollector::addCounter(
@@ -488,7 +633,7 @@ namespace llaminar2
                     static_cast<double>(lm_m),
                     {},
                     params_.device_id.to_string(),
-                    {{"route", "grouped"}});
+                    {{"route", route_tag}});
             }
             return ok;
         }
@@ -1057,6 +1202,42 @@ namespace llaminar2
             return true;
         }
 
+        if (!params_.device_id.is_gpu() &&
+            params_.cpu_shadow_screen.has_value() &&
+            params_.cpu_shadow_screen->mode != 0 &&
+            lm_m == 1)
+        {
+            prepareForRetainedTeam(ctx);
+            if (retained_cpu_state_ && retained_cpu_state_->shadow_ready && retained_cpu_state_->kernel)
+            {
+                const auto &scfg = *params_.cpu_shadow_screen;
+                cpu::lm_head_shadow::CPULMHeadShadowRequest sreq{};
+                sreq.mode = static_cast<cpu::lm_head_shadow::CPULMHeadShadowMode>(scfg.mode);
+                sreq.hidden = hidden_states->data() + static_cast<size_t>(lm_activation_offset) * static_cast<size_t>(params_.d_model);
+                sreq.local_logits = logits->mutable_data();
+                sreq.gathered_logits = retained_cpu_state_->gathered_base
+                    ? retained_cpu_state_->gathered_base->mutable_data()
+                    : nullptr;
+                sreq.vocab_offset = scfg.vocab_offset;
+                sreq.full_vocab = scfg.full_vocab;
+                sreq.prefix_cols = scfg.prefix_cols;
+                sreq.extra_shortlist_buf = retained_cpu_state_->draft_shortlist_ptr;
+                sreq.extra_shortlist_max = retained_cpu_state_->draft_shortlist_max_extra;
+                sreq.fallback_extra_cols = scfg.fallback_extra_cols;
+                sreq.tp_ctx = scfg.tp_ctx;
+                sreq.refine_top_k = scfg.refine_top_k;
+                sreq.serial_partition_width = params_.serial_equivalent_partition_width;
+                bool ok = true;
+                OMP_LAYER_PARALLEL({
+                    const bool res = retained_cpu_state_->shadow_engine.executeInTeam(
+                        retained_cpu_state_->kernel->packedWeights(), sreq);
+                    if (omp_get_thread_num() == 0)
+                        ok = res;
+                });
+                return ok;
+            }
+        }
+
         // Bias is passed directly to GEMM kernel for fused application.
         // CPU NativeQuantised uses its runtime-row grouped path here for verifier rows;
         // parity tests compare these rows against serial one-token decode.
@@ -1092,6 +1273,30 @@ namespace llaminar2
         {
             LOG_ERROR("[LMHeadStage] GEMM failed");
             return false;
+        }
+
+        if (!params_.device_id.is_gpu() &&
+            params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr)
+        {
+            auto *pairs_base = requireTensorBasePtr(params_.cpu_verifier_compact_argmax->pairs_output, "pairs_output");
+            if (!pairs_base)
+                return false;
+            if (!retained_cpu_state_)
+                retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
+            auto original_rows = params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(lm_m));
+            const int live_rows = original_rows.activeRowsFor(
+                original_rows.countOwner() ? *original_rows.countOwner() : original_rows.countCapacity());
+            const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+            bool ok = true;
+            OMP_LAYER_PARALLEL({
+                const bool res = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
+                    logits->data(), live_rows, params_.vocab_size, vcfg.vocab_offset,
+                    vcfg.tp_ctx, pairs_base->mutable_data(), retained_cpu_state_->verifier_argmax_scratch);
+                if (omp_get_thread_num() == 0)
+                    ok = res;
+            });
+            return ok;
         }
 
         if (params_.device_id.is_gpu())
@@ -1404,6 +1609,28 @@ namespace llaminar2
                     WorkspaceContentLifetime::SerialGraphFamily);
             }
         }
+        else if (params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0)
+        {
+            if (params_.cpu_shadow_screen->mode ==
+                static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ShortlistQ4Shadow))
+            {
+                const auto ws_bytes = computeLMHeadShadowWorkspaceBytes(params_.vocab_size);
+                reqs.buffers.emplace_back(
+                    kLMHeadDraftShortlistBufferName,
+                    ws_bytes.draft_shortlist_bytes,
+                    64,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+            }
+            reqs.buffers.emplace_back(
+                cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
+                64,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+        }
 
         return reqs;
     }
@@ -1450,6 +1677,18 @@ namespace llaminar2
                 contract.addOutput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_VALS);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_IDXS);
+        }
+        if (params_.cpu_shadow_screen.has_value() &&
+            params_.cpu_shadow_screen->gathered_logits != nullptr &&
+            params_.cpu_shadow_screen->gathered_logits_buffer_id != *params_.output_buffer_id)
+        {
+            contract.addOutput(params_.cpu_shadow_screen->gathered_logits_buffer_id);
+        }
+        if (params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr &&
+            params_.cpu_verifier_compact_argmax->pairs_output_buffer_id != *params_.output_buffer_id)
+        {
+            contract.addOutput(params_.cpu_verifier_compact_argmax->pairs_output_buffer_id);
         }
         // The projection consumes its store-owned prepared representation.
         if (params_.lm_head_weight)

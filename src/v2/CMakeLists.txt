@@ -1787,6 +1787,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0DraftStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUPrefillSPHCStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
@@ -1982,6 +1983,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/EmbeddingStage.cpp
     execution/compute_stages/stages/HiddenStateRowSelectStage.cpp
     execution/compute_stages/stages/HiddenStateRowsSelectStage.cpp
+    execution/compute_stages/stages/CPULMHeadShadowScreen.cpp
     execution/compute_stages/stages/LMHeadStage.cpp
     execution/local_execution/graph/DeviceGraphCaptureController.cpp
     execution/local_execution/graph/DeviceGraphCaptureControllerPhases.cpp

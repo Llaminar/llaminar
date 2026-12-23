@@ -3873,9 +3873,13 @@ namespace llaminar2
                 // The verifier forward still consumes every draft token so KV,
                 // GDN, and MoE state publication can see the full sequence.
                 // Row-indexed logits only shrink the LM-head projection rows.
+                auto active_verifier_input_plan = verifier_input_plan;
+                active_verifier_input_plan.cpu_greedy_compact_shard_argmax =
+                    !runner_->primaryDeviceId().is_gpu() && !stochastic_verify && !use_sampling_penalties &&
+                    verifier_row_count >= 2 && verifier_row_count <= 16;
                 ScopedMTPSpecVerifierInputPlan verifier_plan_scope(
                     runner_.get(),
-                    verifier_input_plan);
+                    active_verifier_input_plan);
                 if (!verifier_plan_scope.installed())
                 {
                     return fail_after_checkpoint(

@@ -532,7 +532,11 @@ namespace llaminar2
                 "all-position, row-indexed verifier policy");
         }
         if (!device.is_gpu())
+        {
+            if (mode == MTPVerifierOutcomeGraphMode::Greedy)
+                return dependency_node;
             throw std::runtime_error("Graph-owned MTP verifier outcomes are GPU-only");
+        }
         if (mode != MTPVerifierOutcomeGraphMode::Greedy)
             throw std::runtime_error("Requested MTP verifier outcome graph mode is not implemented");
         if (!logits || verifier_row_count <= 0 ||
@@ -1253,6 +1257,18 @@ namespace llaminar2
         const auto lm_gather_rows = lm_layout.compute_all_positions
                                         ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
                                         : DeviceRowRange::fullyActive(1);
+        const bool use_cpu_verifier_shard_argmax =
+            !device.is_gpu() &&
+            buffers_.logits != nullptr &&
+            config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+            lm_layout.compute_all_positions &&
+            lm_layout.seq_len >= 2 && lm_layout.seq_len <= 16 &&
+            !input.mtp_main_terminal_logits &&
+            input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+            (!use_column_parallel ||
+             (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
+              config_.tp_ctx != nullptr &&
+              config_.tp_ctx->degree() > 1));
         const bool use_verifier_shard_argmax =
             device.is_gpu() &&
             lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
@@ -1308,6 +1324,16 @@ namespace llaminar2
                 lm_params.serial_equivalent_partition_width,
                 lm_params.bias_tensor);
         bool terminal_allgather_fused = false;
+        if (use_cpu_verifier_shard_argmax)
+        {
+            lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
+                .pairs_output = buffers_.logits,
+                .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+            };
+            terminal_allgather_fused = use_column_parallel;
+        }
         if (use_ordinary_shadow_screen && config_.tp_ctx && config_.tp_ctx->degree() > 1)
         {
             const int gather_offset_floats = static_cast<int>(
@@ -1653,6 +1679,18 @@ namespace llaminar2
             const auto lm_gather_rows = lm_layout.compute_all_positions
                                             ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
                                             : DeviceRowRange::fullyActive(1);
+            const bool use_cpu_verifier_shard_argmax =
+                !device.is_gpu() &&
+                buffers_.logits != nullptr &&
+                config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+                lm_layout.compute_all_positions &&
+                lm_layout.seq_len >= 2 && lm_layout.seq_len <= 16 &&
+                !input.mtp_main_terminal_logits &&
+                input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+                (!use_column_parallel ||
+                 (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
+                  config_.tp_ctx != nullptr &&
+                  config_.tp_ctx->degree() > 1));
             const bool use_verifier_shard_argmax =
                 device.is_gpu() &&
                 lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
@@ -1708,6 +1746,16 @@ namespace llaminar2
                     lm_params.serial_equivalent_partition_width,
                     lm_params.bias_tensor);
             bool terminal_allgather_fused = false;
+            if (use_cpu_verifier_shard_argmax)
+            {
+                lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
+                    .pairs_output = buffers_.logits,
+                    .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                    .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+                };
+                terminal_allgather_fused = use_column_parallel;
+            }
             if (use_ordinary_shadow_screen && config_.tp_ctx && config_.tp_ctx->degree() > 1)
             {
                 const int gather_offset_floats = static_cast<int>(
