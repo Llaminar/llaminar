@@ -557,7 +557,8 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
         std::vector<float> columnGain(gain.count);
         for (std::size_t c = 0; c < columnGain.size(); ++c) columnGain[c] = 0.875f + float(c % 127u) / 2048.f;
         upload(gain, columnGain);
-        upload(queryGain, std::vector<float>(queryGain.count, 1.125f));
+        const std::vector<float> ordinaryGain(queryGain.count, 1.125f), zeroGain(queryGain.count, 0.f);
+        upload(queryGain, ordinaryGain);
         upload(rawGain, std::vector<float>(rawGain.count, 0.93125f));
         const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
         const RopePolicy bottleneckRope{.ropeDim = 0};
@@ -729,7 +730,11 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             upload(bank, std::vector<std::uint8_t>(bank.count, 0u));
             DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes() + 32);
             DeviceBuffer<std::int32_t> ids(topK + 2);
-            upload(sinks, randomVector(heads, 907, 0.1f));
+            const auto ordinarySinks = randomVector(heads, 907, 0.1f);
+            std::vector<float> zeroSinks(heads);
+            for (int h = 0; h < heads; ++h)
+                zeroSinks[h] = std::bit_cast<float>((h & 1) ? 0x80000000u : 0u);
+            upload(sinks, ordinarySinks);
             const auto access = ratio == 4 ? CompressedAccess::Selected
                                 : ratio    ? CompressedAccess::All
                                            : CompressedAccess::None;
@@ -951,8 +956,27 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             std::array<std::vector<std::uint8_t>, 2> poolSeeds;
             for (int i = 0; i < 2; ++i)
                 if (carries[i]) poolSeeds[i] = makePool(pitch, i == 1);
-            constexpr std::array frames{0,    1,     3,     126,   127,   128,     2047,    2050, 2051,
-                                        2052, 32767, 32771, 36863, 36867, 1048574, 1048575, 3,    0};
+            // Cross the XOR-8 softmax boundary with the current key in
+            // either half of a partial tile. Exercise selected tails too,
+            // without reloading the full 1M pool for unrelated geometries.
+            std::vector<int> frames{0, 1, 3, 6, 7, 8, 126, 127, 128};
+            if (ratio == 4) frames.insert(frames.end(), {155, 159, 163});
+            frames.insert(frames.end(), {2047, 2050, 2051, 2052, 32767, 32771, 36863, 36867});
+            if (ratio == 128)
+            {
+                // 640 -> 641 keys changes from one to two waves. Partition
+                // three must publish its previous accumulators despite an
+                // empty second wave, then accept one key there at 689 live.
+                frames.insert(frames.end(), {65662, 65663, 71806, 71807});
+            }
+            frames.insert(frames.end(), {1048574, 1048575});
+            // Revisit a dirty window, selected tail and multi-wave HCA with a
+            // zero query and alternating signed-zero sinks. Keep every random
+            // frame, including the final reset, and reuse both captured graphs.
+            const bool checkTies = !general && groups == 3 && guard == 4;
+            const auto tieFrame = frames.size();
+            if (checkTies) frames.push_back(ratio == 128 ? 71807 : 155);
+            frames.insert(frames.end(), {3, 0});
             std::vector<std::vector<std::uint8_t>> reference(frames.size());
             // Both tapes start from the same raw ring and compact history.
             // The second fused replay dirties every reserved view again.
@@ -962,8 +986,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 if (flow && pass == 2)
                 {
                     // Continue shortly before the launch number wraps, with the same parity: the wrap then happens in the middle of the tape.
-                    static_assert(frames.size() == 18u);
-                    const std::uint32_t late = 0xfffffff8u;
+                    const std::uint32_t late = 0xfffffff8u + (frames.size() & 1u);
                     CUDA_OK(cudaMemcpyAsync(bank.data + offsetof(decode_flow::PreAttentionBank, signals) + offsetof(decode_flow::Signals, launches),
                                             &late, sizeof(late), cudaMemcpyHostToDevice, stream_));
                     CUDA_OK(cudaStreamSynchronize(stream_));
@@ -973,6 +996,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 {
                     int pos = frames[frame];
                     SCOPED_TRACE(pos);
+                    const bool tie = checkTies && frame == tieFrame;
+                    if (tie || (checkTies && frame == tieFrame + 1))
+                    {
+                        upload(queryGain, tie ? zeroGain : ordinaryGain);
+                        upload(sinks, tie ? zeroSinks : ordinarySinks);
+                    }
                     std::vector<std::uint8_t> image;
                     const auto save = [&](const auto *p, std::size_t n) {
                         const auto *bytes = reinterpret_cast<const std::uint8_t *>(p);
@@ -1042,6 +1071,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                             {
                                 ASSERT_TRUE(std::isfinite(v[z]));
                                 ASSERT_NE(v[z], -911.125f);
+                                if (tie && j == QueryB) ASSERT_EQ(v[z], 0.f);
                             }
                         }
                         vector(v);
@@ -1108,7 +1138,24 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         for (int split = 0; split < issued; ++split)
                         {
                             const auto payload = std::min(16, heads - 16 * g) * dim;
-                            save(words.data() + 1 + (g * 4 + split) * 8224, 32 + payload);
+                            const float *header = words.data() + 1 + (g * 4 + split) * 8224;
+                            if (tie)
+                            {
+                                // The ordered FP32 dot starts at +0. CUDA max(-0,+0)
+                                // is +0. Every live exponent is one, with a single
+                                // sink in split zero, including padded head lanes.
+                                const int span = 16 * ((nominal + 63) / 64);
+                                const int mass = std::min(span, live - split * span) + (split == 0);
+                                SCOPED_TRACE(g);
+                                SCOPED_TRACE(split);
+                                for (int h = 0; h < 16; ++h)
+                                {
+                                    SCOPED_TRACE(h);
+                                    ASSERT_EQ(qat::bitsOf(header[h]), 0u);
+                                    ASSERT_EQ(header[16 + h], static_cast<float>(mass));
+                                }
+                            }
+                            save(header, 32 + payload);
                             roundedSince("partial", image.size() - (32 + payload) * sizeof(float), 0, 0, 0.1);
                         }
                     for (auto *buf : {&attention, &low, &sum})
@@ -1145,7 +1192,9 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 {
                     std::uint32_t launches = 0;
                     std::memcpy(&launches, download(bank).data() + offsetof(decode_flow::PreAttentionBank, signals) + offsetof(decode_flow::Signals, launches), 4u);
-                    ASSERT_EQ(launches, pass == 1 ? 18u : 12u) << "seven launches up to the wrap, zero skipped, eleven behind it";
+                    std::uint32_t expected = pass == 1 ? 0u : 0xfffffff8u + (frames.size() & 1u);
+                    for (std::size_t n = 0; n < frames.size(); ++n) expected = decode_flow::finishedAfter(decode_flow::tagOf(expected));
+                    ASSERT_EQ(launches, expected);
                 }
             }
         }
