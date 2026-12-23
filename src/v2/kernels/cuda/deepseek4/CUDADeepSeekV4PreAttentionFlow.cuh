@@ -954,7 +954,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 __syncthreads();
                 held::planTeams(matrices, teams, unit, Schedule::kRowBlocks);
-                held::preloadTeams<2>(matrices, teams);
+                held::preloadTeams<8>(matrices, teams); // The panel is done and nothing short runs in this block: the whole ring travels at once.
                 float2 x[16];
                 held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
                 static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);

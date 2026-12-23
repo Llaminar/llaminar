@@ -85,7 +85,7 @@ namespace llaminar2::deepseek4::cuda::held_columns
         float parts[2 * kRound][256];
         unsigned unit[2][TeamEntry::kMaxUnits], column[2][TeamEntry::kMaxColumns], end[2][TeamEntry::kGroups];
     };
-    constexpr unsigned kAhead = 2; ///< Units that travel while a ring is streaming. More add no bandwidth, but every other request would wait behind them.
+    constexpr unsigned kAhead = 6; ///< Units that travel while a ring is streaming. The ring holds eight; a column that is being read keeps two of them.
 
     /** @brief Write down what both teams of this block project. */
     template <class Matrices>
