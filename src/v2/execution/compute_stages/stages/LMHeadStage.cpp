@@ -48,8 +48,11 @@ namespace llaminar2
 
     struct LMHeadStage::RetainedCPUSingleRowState
     {
-        const cpu::native_quantised::CPUNativeQuantisedGemmKernel *kernel = nullptr;
+        cpu::native_quantised::CPUNativeQuantisedGemmKernel *kernel = nullptr;
         cpu::native_quantised::CPUNativeQuantisedGemmKernel::RetainedSingleRowBinding binding{};
+        const TensorBase *hidden_base = nullptr;
+        TensorBase *logits_base = nullptr;
+        bool multi_row_verifier = false;
         bool ready = false;
     };
 
@@ -317,9 +320,12 @@ namespace llaminar2
             (params_.verifier_row_range->physicalRows() == 1 &&
              params_.verifier_row_range->capacity() == 1 &&
              params_.verifier_row_range->countOwner() == nullptr);
-        if (params_.device_id.is_gpu() || params_.seq_len != 1 ||
-            params_.compute_all_positions ||
-            !static_single_verifier_row ||
+        const bool supported_verifier_rows =
+            params_.seq_len >= 2 && params_.seq_len <= 16 &&
+            (params_.compute_all_positions || params_.verifier_row_range.has_value());
+        if (params_.device_id.is_gpu() ||
+            !(params_.seq_len == 1 || supported_verifier_rows) ||
+            (params_.seq_len == 1 && (params_.compute_all_positions || !static_single_verifier_row)) ||
             params_.bias_tensor != nullptr ||
             params_.effective_last_row_idx > 0 ||
             !params_.hidden_states || !params_.lm_head_weight || !params_.logits ||
@@ -349,6 +355,10 @@ namespace llaminar2
         if (!retained_cpu_state_)
             retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
         retained_cpu_state_->ready = false;
+        retained_cpu_state_->multi_row_verifier = false;
+        retained_cpu_state_->kernel = nullptr;
+        retained_cpu_state_->hidden_base = nullptr;
+        retained_cpu_state_->logits_base = nullptr;
 
         ITensorGemm *lm_gemm = resolvePreparedKernel("LMHeadStage");
         auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(lm_gemm);
@@ -356,16 +366,27 @@ namespace llaminar2
             return;
         const auto *hidden_base = dynamic_cast<const TensorBase *>(params_.hidden_states);
         auto *logits_base = dynamic_cast<TensorBase *>(params_.logits);
-        if (!native_kernel->prepareSingleRowRetainedBinding(
-                hidden_base, logits_base, nullptr,
-                params_.vocab_size, params_.d_model,
-                /*two_term=*/false, bound_workspace_,
-                retained_cpu_state_->binding,
-                params_.serial_equivalent_partition_width))
+        if (!hidden_base || !logits_base)
+            return;
+        if (params_.seq_len == 1 && !params_.compute_all_positions)
         {
+            if (!native_kernel->prepareSingleRowRetainedBinding(
+                    hidden_base, logits_base, nullptr,
+                    params_.vocab_size, params_.d_model,
+                    /*two_term=*/false, bound_workspace_,
+                    retained_cpu_state_->binding,
+                    params_.serial_equivalent_partition_width))
+            {
+                return;
+            }
+            retained_cpu_state_->kernel = native_kernel;
+            retained_cpu_state_->ready = true;
             return;
         }
         retained_cpu_state_->kernel = native_kernel;
+        retained_cpu_state_->hidden_base = hidden_base;
+        retained_cpu_state_->logits_base = logits_base;
+        retained_cpu_state_->multi_row_verifier = true;
         retained_cpu_state_->ready = true;
     }
 
@@ -418,8 +439,58 @@ namespace llaminar2
         if (llaminar::v2::inLexicalWorkshare() &&
             retained_cpu_state_ && retained_cpu_state_->ready && retained_cpu_state_->kernel)
         {
-            retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
-            return true;
+            if (!retained_cpu_state_->multi_row_verifier)
+            {
+                retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
+                return true;
+            }
+            const int lm_m = params_.seq_len;
+            auto original_rows = params_.verifier_row_range;
+            if (!original_rows)
+                original_rows = DeviceRowRange::fullyActive(lm_m);
+            const int live_rows = original_rows->activeRowsFor(
+                original_rows->countOwner() ? *original_rows->countOwner() : original_rows->countCapacity());
+            if (live_rows >= 2 &&
+                retained_cpu_state_->kernel->multiply_lm_head_verifier_rows_cpu(
+                    retained_cpu_state_->hidden_base, retained_cpu_state_->logits_base,
+                    lm_m, live_rows, params_.vocab_size, params_.d_model, nullptr,
+                    params_.serial_equivalent_partition_width, bound_workspace_))
+            {
+                if (omp_get_thread_num() == 0)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
+                        static_cast<double>(lm_m),
+                        {},
+                        params_.device_id.to_string(),
+                        {{"route", "grouped_cpu_multirow"}});
+                }
+                return true;
+            }
+            auto partition_scope = beginOutputPartitionScope(retained_cpu_state_->kernel);
+            auto verifier_rows = retained_cpu_state_->kernel->beginVerifierDecodeEquivalentScope(original_rows);
+            std::vector<ITensorGemm::TensorProjectionDesc> projections = {
+                {retained_cpu_state_->kernel, retained_cpu_state_->logits_base,
+                 params_.vocab_size, nullptr, "lm_head"}};
+            const bool ok = retained_cpu_state_->kernel->multiply_fused_verifier_rows_decode_equivalent(
+                retained_cpu_state_->hidden_base,
+                projections,
+                lm_m,
+                params_.d_model,
+                params_.mpi_ctx,
+                bound_workspace_);
+            if (ok && omp_get_thread_num() == 0)
+            {
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
+                    static_cast<double>(lm_m),
+                    {},
+                    params_.device_id.to_string(),
+                    {{"route", "grouped"}});
+            }
+            return ok;
         }
 
         ScopedGemmContext gemm_ctx(GemmContext::LM_HEAD);
@@ -1062,6 +1133,29 @@ namespace llaminar2
         // Selection writes every compact destination, including clamped indices.
         // Inheriting the source request's count here would change that row domain.
         if (materialized) original_rows = DeviceRowRange::fullyActive(lm_m);
+        if (!is_gpu && lm_m >= 2 && original_rows.has_value())
+        {
+            if (auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(lm_gemm))
+            {
+                const int live_rows = original_rows->activeRowsFor(
+                    original_rows->countOwner() ? *original_rows->countOwner() : original_rows->countCapacity());
+                if (live_rows >= 2 &&
+                    native_kernel->multiply_lm_head_verifier_rows_cpu(
+                        hidden_states, logits, lm_m, live_rows,
+                        params_.vocab_size, params_.d_model, params_.bias_tensor,
+                        params_.serial_equivalent_partition_width, bound_workspace_))
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
+                        static_cast<double>(lm_m),
+                        {},
+                        params_.device_id.to_string(),
+                        {{"route", "grouped_cpu_multirow"}});
+                    return true;
+                }
+            }
+        }
         auto verifier_rows = lm_gemm->beginVerifierDecodeEquivalentScope(original_rows);
         std::optional<VerifierProjectionBundleBinding> operation;
         if (materialized && params_.serial_equivalent_partition_width == 0)

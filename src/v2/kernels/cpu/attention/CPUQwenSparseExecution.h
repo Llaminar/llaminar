@@ -982,6 +982,8 @@ private:
         });
 
         // Phase 2: In-place exact softmax across heads on 64-byte-padded rows (ZERO cross-head false sharing).
+        constexpr std::size_t kMaxPaddedSelected=(static_cast<std::size_t>(QwenSparseSelected)+15u)&~std::size_t{15u};
+        float*probs_t=shared_logits+12u*kMaxPaddedSelected;
 #pragma omp for schedule(static)
         for(int h=0;h<HeadCount;++h)
         {
@@ -994,10 +996,11 @@ private:
             for(int i=0;i<count;++i)row_logits[i]=row_logits[i]/denominator;
         }
 
-        // Phase 3 (AVX-512 HeadCount==12 fast path): 48 tasks reading ONLY 4 contiguous head streams
-        // directly from shared_logits -> skips Phase 2b transpose & eliminates 1 full barrier per layer!
+        // Phase 3 (AVX-512 HeadCount==12 and HeadCount==8 direct fast paths): read directly
+        // from shared_logits, skipping Phase 2b transpose & eliminating 1 full barrier per layer!
+        // HeadCount==8 keeps 16 coordinate strips so every Q16_1 V row is decoded ONCE across all 8 heads.
 #if defined(__AVX512F__)
-        if constexpr(HeadCount==12)
+        if constexpr(HeadCount==12 || HeadCount==8)
         {
             if(isa_==ISALevel::AVX512)
             {
@@ -1005,8 +1008,8 @@ private:
                 {
                     if constexpr(!std::remove_cvref_t<decltype(decoder)>::rotatedBasis)
                     {
-                        constexpr int kHeadSlices=3;
-                        constexpr int kSliceHeads=4;
+                        constexpr int kHeadSlices=(HeadCount==12)?3:1;
+                        constexpr int kSliceHeads=HeadCount/kHeadSlices;
 #pragma omp for schedule(static)
                         for(int task=0;task<16*kHeadSlices;++task)
                         {
@@ -1026,7 +1029,7 @@ private:
                                 }
                                 const auto source=decoder.row(detail::physicalRow(selected[i],origin,capacity));
                                 const __m512 v=source.read16AVX512(c);
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                                 for(int h=0;h<kSliceHeads;++h)
                                     acc[h]=_mm512_fmadd_ps(_mm512_set1_ps(p_rows[h][i]),v,acc[h]);
                             }
@@ -1073,9 +1076,7 @@ private:
         }
 #endif
 
-        // Phase 2b (AVX2 / non-12-head): Disjoint 16-token parallel transpose into contiguous probs_t[i * HeadCount + h].
-        constexpr std::size_t kMaxPaddedSelected=(static_cast<std::size_t>(QwenSparseSelected)+15u)&~std::size_t{15u};
-        float*probs_t=shared_logits+12u*kMaxPaddedSelected;
+        // Phase 2b (AVX2 / non-12/8-head): Disjoint 16-token parallel transpose into contiguous probs_t[i * HeadCount + h].
 #pragma omp for schedule(static)
         for(int blk=0;blk<blocks16;++blk)
         {

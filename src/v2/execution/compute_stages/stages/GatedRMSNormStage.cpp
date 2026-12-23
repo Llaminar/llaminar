@@ -378,7 +378,7 @@ namespace llaminar2
 
         // Fast serial path for decode (seq_len=1): OMP fork/join overhead
         // dominates when total_work ≤ ~16 items. Run directly.
-        if (total_work <= 16)
+        if (total_work <= 16 && !::llaminar::v2::inLexicalWorkshare())
         {
             for (int work_idx = 0; work_idx < total_work; ++work_idx)
             {

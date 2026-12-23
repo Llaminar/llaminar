@@ -420,6 +420,71 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     const int superblock_end = std::min(last, static_cast<int>(geometry.superblockEnd(kb)));
                     const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
                     const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                    if constexpr (Codebook == 7 && Lanes == 16 && Rows == 1 && strips == 4)
+                    {
+                        // Linear cache-line-streaming Q5_K M=1 AVX-512 superblock traversal:
+                        // hoist all 4 strips' superblock (d, dmin) once per superblock, broadcast
+                        // each activation word once across all 4 strips, and read the 4 strips
+                        // sequentially across consecutive 64B cache lines (0-ULP identical).
+                        F sb_d[4], sb_dmin[4];
+#pragma GCC unroll 4
+                        for (int strip = 0; strip < 4; ++strip)
+                        {
+                            const I word = L::template superblockWords<7>(header, pass + strip * 16);
+                            sb_d[strip] = L::half(word);
+                            sb_dmin[strip] = L::half(word >> 16);
+                        }
+                        const __m512i z15 = _mm512_set1_epi8(15);
+                        const __m512i z16 = _mm512_set1_epi8(16);
+                        for (; kb < superblock_end; ++kb, unit += block_stride)
+                        {
+                            const Q8_1Block &a = activation[0][kb];
+                            I dots[4]{};
+                            const auto dot_pair = [&]<int G>() {
+                                const I a_lo = activationWord<I>(a, G);
+                                const I a_hi = activationWord<I>(a, G + 4);
+                                const std::uint8_t *const nib_base = unit + G * 256;
+                                const std::uint8_t *const f_lo = unit + 1024 + 32 * G;
+                                const std::uint8_t *const f_hi = unit + 1024 + 32 * (G + 4);
+#pragma GCC unroll 4
+                                for (int strip = 0; strip < 4; ++strip)
+                                {
+                                    const int col = pass + strip * 16;
+                                    const __m512i raw = _mm512_loadu_si512(nib_base + col * 4);
+                                    std::uint64_t m_lo, m_hi;
+                                    std::memcpy(&m_lo, f_lo + col / 2, sizeof(m_lo));
+                                    std::memcpy(&m_hi, f_hi + col / 2, sizeof(m_hi));
+                                    const __m512i w_lo = _mm512_ternarylogic_epi32(
+                                        _mm512_maskz_mov_epi8(m_lo, z16), raw, z15, 0xF8);
+                                    const __m512i w_hi = _mm512_ternarylogic_epi32(
+                                        _mm512_maskz_mov_epi8(m_hi, z16), _mm512_srli_epi32(raw, 4), z15, 0xF8);
+                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_lo), a_lo);
+                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_hi), a_hi);
+                                }
+                            };
+                            dot_pair.template operator()<0>();
+                            dot_pair.template operator()<1>();
+                            dot_pair.template operator()<2>();
+                            dot_pair.template operator()<3>();
+                            const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+#pragma GCC unroll 4
+                            for (int strip = 0; strip < 4; ++strip)
+                            {
+                                const int col = pass + strip * 16;
+                                const I code = zeroExtendBytes<16>(unit + data_stride + col) |
+                                               (L::nibbles(unit + data_stride + 64, col) << 8);
+                                const F scale0 = L::staged(sb_d[strip] * L::toFloat(code & 63));
+                                const F scale1 = L::staged(-sb_dmin[strip] * L::toFloat((code >> 6) & 63));
+                                acc[0][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                    std::bit_cast<__m512>(acc[0][strip]), std::bit_cast<__m512i>(dots[strip]),
+                                    std::bit_cast<__m512>(scale0), a.sum_qs,
+                                    std::bit_cast<__m512>(scale1), scale_a, Policy));
+                            }
+                        }
+                        continue;
+                    }
+#endif
                     for (; kb < superblock_end; ++kb, unit += block_stride)
                     {
                         // Re-read the L1-resident header in every block: hoisting its
@@ -602,6 +667,58 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         }
                     }
                     const std::uint8_t *unit = first_unit;
+                    if constexpr (Codebook == 5 && Rows == 1 && strips == 4 && !SingleSubchunk)
+                    {
+                        // Linear cache-line-streaming Q4_K M=1 AVX-512 superblock traversal:
+                        // hoist all 4 strips' superblock dmin alongside d, broadcast each activation
+                        // word once across all 4 strips, and stream the 4 strips sequentially across
+                        // consecutive 64B cache lines (0-ULP identical).
+                        F dmin4[4];
+#pragma GCC unroll 4
+                        for (int strip = 0; strip < 4; ++strip)
+                            dmin4[strip] = L::half(L::template superblockWords<5>(header, pass + strip * 16) >> 16);
+                        const __m512i mask0f = _mm512_set1_epi8(0x0F);
+                        for (int k = kb; k < superblock_end; ++k, unit += block_stride)
+                        {
+                            const Q8_1Block &a = activation[0][k];
+                            I dots[4]{};
+                            const auto dot_pair = [&]<int G>() {
+                                const I a_lo = activationWord<I>(a, G);
+                                const I a_hi = activationWord<I>(a, G + 4);
+                                const std::uint8_t *const nib_base = unit + G * 256;
+#pragma GCC unroll 4
+                                for (int strip = 0; strip < 4; ++strip)
+                                {
+                                    const int col = pass + strip * 16;
+                                    const __m512i raw = _mm512_loadu_si512(nib_base + col * 4);
+                                    const __m512i w_lo = _mm512_and_si512(raw, mask0f);
+                                    const __m512i w_hi = _mm512_and_si512(_mm512_srli_epi32(raw, 4), mask0f);
+                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_lo), a_lo);
+                                    dots[strip] = SIMD<16>::dot(dots[strip], std::bit_cast<I>(w_hi), a_hi);
+                                }
+                            };
+                            dot_pair.template operator()<0>();
+                            dot_pair.template operator()<1>();
+                            dot_pair.template operator()<2>();
+                            dot_pair.template operator()<3>();
+                            const std::uint8_t *const planes = unit + data_stride;
+                            const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+#pragma GCC unroll 4
+                            for (int strip = 0; strip < 4; ++strip)
+                            {
+                                const int col = pass + strip * 16;
+                                const coded_metadata::Q4KBaseFactors<F> q4k{base[strip], dmin4[strip]};
+                                const auto factors = coded_metadata::reconstruct<5, Ops>(
+                                    q4kCodes<16>(planes, col), q4k);
+                                acc[0][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                    std::bit_cast<__m512>(acc[0][strip]), std::bit_cast<__m512i>(dots[strip]),
+                                    std::bit_cast<__m512>(factors.primary), a.sum_qs,
+                                    std::bit_cast<__m512>(factors.secondary), scale_a, Policy));
+                            }
+                        }
+                        kb = superblock_end;
+                        continue;
+                    }
                     for (int k = kb; k < superblock_end; ++k, unit += block_stride)
                     {
 #pragma GCC unroll 4

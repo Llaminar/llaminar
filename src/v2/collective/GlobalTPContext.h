@@ -277,6 +277,10 @@ namespace llaminar2
         bool broadcast(TensorBase *tensor, int source_index) override;
         bool allgather(const TensorBase *local_shard, TensorBase *global_tensor) override;
         bool allgatherFloats(const float *send_data, float *recv_data, size_t send_count) override;
+        bool hasFastInTeamShmemAllgather() const noexcept override;
+        bool reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width) override;
+        bool allgatherRowSlicesFloats(float *full_buffer, int total_rows, int row_width) override;
+        bool broadcastFloats(float *data, size_t count, int root_rank) override;
         void requestAbort() override;
         bool isAbortRequested() const override { return abort_requested_.load(std::memory_order_acquire); }
 

@@ -809,12 +809,23 @@ namespace llaminar2
                 config.routed_expert_compute_policy != RoutedExpertComputePolicy::Automatic)
                 return;
             auto &plan = *config.moe_routed_expert_plan;
-            const auto &gpu = plan.domains.front();
-            if (pools.size() > 2 || gpu.name != plan.continuation_domain ||
-                gpu.scope != ExecutionDomainScope::RANK_LOCAL || gpu.participants.size() < 2 ||
-                !std::all_of(gpu.participants.begin(), gpu.participants.end(), [&](const auto &member) {
-                    return member.isGPU() && member.device_type == gpu.participants.front().device_type;
-                }))
+            const auto &lead = plan.domains.front();
+            const bool homogeneous_gpu =
+                pools.size() <= 2 && lead.name == plan.continuation_domain &&
+                lead.scope == ExecutionDomainScope::RANK_LOCAL && lead.participants.size() >= 2 &&
+                std::all_of(lead.participants.begin(), lead.participants.end(), [&](const auto &member) {
+                    return member.isGPU() && member.device_type == lead.participants.front().device_type;
+                });
+            // Single-pool pure multi-CPU NODE_LOCAL TP cohorts permanently
+            // intermediate-shard all routed experts across CPU sockets,
+            // eliminating EP load imbalance and sparse overlay dispatch/return.
+            const bool homogeneous_cpu =
+                pools.size() == 1 && lead.name == plan.continuation_domain &&
+                lead.scope == ExecutionDomainScope::NODE_LOCAL && lead.participants.size() >= 2 &&
+                std::all_of(lead.participants.begin(), lead.participants.end(), [](const auto &member) {
+                    return member.isCPU();
+                });
+            if (!homogeneous_gpu && !homogeneous_cpu)
                 return;
             const auto uniform = [](const auto &domain) {
                 return domain.routed_phase_policy == RoutedExpertPhasePolicy::Uniform &&
@@ -827,16 +838,25 @@ namespace llaminar2
             auto sharded = plan;
             for (auto &domain : sharded.domains)
                 domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
-            if (pools.size() == 2)
+            if (homogeneous_gpu)
             {
-                // The counted mapped service is node-local and serves one
-                // request through the original all-phase GPU TP continuation.
-                if (config.batch_size != 1 || pools.front().front().node != pools.back().front().node ||
-                    !hasMappedGPUCPUIntermediateShardTopology(sharded))
+                if (pools.size() == 2)
+                {
+                    // The counted mapped service is node-local and serves one
+                    // request through the original all-phase GPU TP continuation.
+                    if (config.batch_size != 1 || pools.front().front().node != pools.back().front().node ||
+                        !hasMappedGPUCPUIntermediateShardTopology(sharded))
+                        return;
+                }
+                if (!supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, pools.size() == 2))
                     return;
             }
-            if (!supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, pools.size() == 2))
-                return;
+            else
+            {
+                if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off &&
+                    config.moe_rebalance.mode != MoERebalanceRuntimeMode::Dynamic)
+                    return;
+            }
             sharded.continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Resolved;
             sharded.continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
 

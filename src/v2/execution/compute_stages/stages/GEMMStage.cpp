@@ -19,6 +19,7 @@
 #include "GEMMStage.h"
 #include "StageWeightBytesEstimate.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #endif
@@ -553,22 +554,31 @@ namespace llaminar2
     {
         const cpu::native_quantised::CPUNativeQuantisedGemmKernel *kernel = nullptr;
         cpu::native_quantised::CPUNativeQuantisedGemmKernel::RetainedSingleRowBinding binding{};
+        ITensorGemm *generic_kernel = nullptr;
+        const TensorBase *generic_a = nullptr;
+        TensorBase *generic_c = nullptr;
+        gemm::FloatingPointGemmKernel *floating_kernel = nullptr;
+        const TensorBase *floating_a = nullptr;
+        TensorBase *floating_c = nullptr;
+        bool floating_transpose_b = true;
         int effective_n = 0;
         bool ready = false;
+        bool generic_two_term = false;
+        bool generic_verifier_de = false;
     };
 
     GEMMStage::~GEMMStage() = default;
 
     IComputeStage::CPURetainedTeamMode GEMMStage::cpuRetainedTeamMode() const noexcept
     {
-        const bool static_single_verifier_row =
+        const bool static_verifier_rows =
             !params_.verifier_row_range.has_value() ||
-            (params_.verifier_row_range->physicalRows() == 1 &&
-             params_.verifier_row_range->capacity() == 1 &&
+            (params_.verifier_row_range->physicalRows() == params_.m &&
+             params_.verifier_row_range->capacity() == params_.m &&
              params_.verifier_row_range->countOwner() == nullptr);
         if (params_.device_id.is_gpu() || params_.m != 1 ||
             params_.projection_row_work || params_.request_rows ||
-            !static_single_verifier_row ||
+            !static_verifier_rows ||
             params_.gated_norm || params_.hc_branch_norm_input || params_.hc_down_output ||
             params_.hc_prepublished_down || params_.hc_short_k_read ||
             params_.gate_input || params_.do_swiglu ||
@@ -577,12 +587,21 @@ namespace llaminar2
             !params_.A || !params_.B || !params_.C ||
             params_.A->native_type() != TensorType::FP32 ||
             params_.C->native_type() != TensorType::FP32 ||
-            !params_.prepared_store || !params_.prepared_ref.has_value() ||
-            !getWorkspace())
+            !params_.prepared_store || !params_.prepared_ref.has_value())
         {
             return CPURetainedTeamMode::None;
         }
-        if (!native_quantised_formats::forQuantType(tensorTypeName(params_.B->native_type())))
+        const TensorType b_type = params_.B->native_type();
+        const bool is_native_quantised =
+            native_quantised_formats::forQuantType(tensorTypeName(b_type)) != nullptr;
+        const bool is_floating =
+            (b_type == TensorType::BF16 || b_type == TensorType::FP16 ||
+             (params_.m >= 2 && b_type == TensorType::FP32)) &&
+            !params_.hc_residual_down &&
+            params_.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8;
+        if (!is_native_quantised && !is_floating)
+            return CPURetainedTeamMode::None;
+        if (is_native_quantised && !getWorkspace())
             return CPURetainedTeamMode::None;
         const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
         if (!b_base)
@@ -606,6 +625,13 @@ namespace llaminar2
         if (!retained_cpu_state_)
             retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
         retained_cpu_state_->ready = false;
+        retained_cpu_state_->kernel = nullptr;
+        retained_cpu_state_->generic_kernel = nullptr;
+        retained_cpu_state_->generic_a = nullptr;
+        retained_cpu_state_->generic_c = nullptr;
+        retained_cpu_state_->floating_kernel = nullptr;
+        retained_cpu_state_->generic_two_term = false;
+        retained_cpu_state_->generic_verifier_de = false;
 
         const bool is_sliced = !params_.output_range.empty();
         const int effective_n = is_sliced ? static_cast<int>(params_.output_range.size()) : params_.n;
@@ -616,23 +642,76 @@ namespace llaminar2
                 return;
             cache_resolved_ = true;
         }
-        auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_gemm_);
-        if (!native_kernel)
-            return;
         const auto *a_base = dynamic_cast<const TensorBase *>(params_.A);
         auto *c_base = dynamic_cast<TensorBase *>(params_.C);
-        TensorBase *hc_activated = params_.hc_residual_down ? params_.hc_residual_down->activated : nullptr;
-        const bool two_term =
-            params_.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8;
-        if (!native_kernel->prepareSingleRowRetainedBinding(
-                a_base, c_base, hc_activated, effective_n, params_.k,
-                two_term, getWorkspace(), retained_cpu_state_->binding))
+        const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
+        if (!a_base || !c_base || !b_base)
+            return;
+
+        if (auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_gemm_))
         {
+            TensorBase *hc_activated = params_.hc_residual_down ? params_.hc_residual_down->activated : nullptr;
+            const bool two_term =
+                params_.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8;
+            if (params_.m == 1)
+            {
+                if (!native_kernel->prepareSingleRowRetainedBinding(
+                        a_base, c_base, hc_activated, effective_n, params_.k,
+                        two_term, getWorkspace(), retained_cpu_state_->binding))
+                {
+                    return;
+                }
+                retained_cpu_state_->kernel = native_kernel;
+                retained_cpu_state_->effective_n = effective_n;
+                retained_cpu_state_->ready = true;
+                return;
+            }
+            if (!validateMatrixExtent(a_base, "A", params_.m, params_.k) ||
+                !validateMatrixExtent(c_base, "C", params_.m, effective_n))
+            {
+                return;
+            }
+            retained_cpu_state_->generic_kernel = native_kernel;
+            retained_cpu_state_->generic_a = a_base;
+            retained_cpu_state_->generic_c = c_base;
+            retained_cpu_state_->generic_two_term = two_term;
+            retained_cpu_state_->generic_verifier_de =
+                params_.force_decode_equivalent_verifier_prefill;
+            retained_cpu_state_->effective_n = effective_n;
+            retained_cpu_state_->ready = true;
             return;
         }
-        retained_cpu_state_->kernel = native_kernel;
-        retained_cpu_state_->effective_n = effective_n;
-        retained_cpu_state_->ready = true;
+        if (auto *fp_kernel = dynamic_cast<gemm::FloatingPointGemmKernel *>(cached_gemm_))
+        {
+            const TensorType b_type = b_base->native_type();
+            if ((b_type != TensorType::BF16 && b_type != TensorType::FP16 &&
+                 !(params_.m >= 2 && b_type == TensorType::FP32)) ||
+                !validateMatrixExtent(a_base, "A", params_.m, params_.k) ||
+                !validateMatrixExtent(c_base, "C", params_.m, effective_n))
+            {
+                return;
+            }
+            if (params_.m == 1)
+            {
+                retained_cpu_state_->floating_kernel = fp_kernel;
+                retained_cpu_state_->floating_a = a_base;
+                retained_cpu_state_->floating_c = c_base;
+                retained_cpu_state_->floating_transpose_b =
+                    effectiveTransposeBForWeight(b_base, effective_n, params_.k, params_.transpose_B);
+                retained_cpu_state_->effective_n = effective_n;
+                retained_cpu_state_->ready = true;
+                return;
+            }
+            retained_cpu_state_->generic_kernel = fp_kernel;
+            retained_cpu_state_->generic_a = a_base;
+            retained_cpu_state_->generic_c = c_base;
+            retained_cpu_state_->floating_transpose_b =
+                effectiveTransposeBForWeight(b_base, effective_n, params_.k, params_.transpose_B);
+            retained_cpu_state_->generic_verifier_de =
+                params_.force_decode_equivalent_verifier_prefill;
+            retained_cpu_state_->effective_n = effective_n;
+            retained_cpu_state_->ready = true;
+        }
     }
 
     /** @copydoc GEMMStage::hcActivatedOutput */
@@ -1234,22 +1313,103 @@ namespace llaminar2
     bool GEMMStage::execute(IDeviceContext *ctx)
     {
         if (llaminar::v2::inLexicalWorkshare() &&
-            retained_cpu_state_ && retained_cpu_state_->ready && retained_cpu_state_->kernel)
+            retained_cpu_state_ && retained_cpu_state_->ready)
         {
-            retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
-            if (omp_get_thread_num() == 0)
+            if (retained_cpu_state_->kernel)
             {
-                if (retained_cpu_state_->binding.two_term)
+                retained_cpu_state_->kernel->executeSingleRowInTeam(retained_cpu_state_->binding);
+                if (omp_get_thread_num() == 0)
                 {
-                    recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::ResidualCorrected);
-                    recordGDNOutputResidualSubmission(retained_cpu_state_->effective_n);
+                    if (retained_cpu_state_->binding.two_term)
+                    {
+                        recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::ResidualCorrected);
+                        recordGDNOutputResidualSubmission(retained_cpu_state_->effective_n);
+                    }
+                    else
+                    {
+                        recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::Ordinary);
+                    }
                 }
-                else
+                return true;
+            }
+            if (retained_cpu_state_->floating_kernel)
+            {
+                const bool ok = retained_cpu_state_->floating_kernel->multiply_tensor(
+                    retained_cpu_state_->floating_a,
+                    retained_cpu_state_->floating_c,
+                    1,
+                    retained_cpu_state_->effective_n,
+                    params_.k,
+                    retained_cpu_state_->floating_transpose_b,
+                    1.0f,
+                    0.0f,
+                    nullptr,
+                    nullptr,
+                    -1,
+                    nullptr,
+                    0);
+                if (ok && omp_get_thread_num() == 0)
                 {
                     recordHCUpSubmission(retained_cpu_state_->effective_n, HCUpSubmissionOperation::Ordinary);
                 }
+                return ok;
             }
-            return true;
+            if (retained_cpu_state_->generic_kernel)
+            {
+                auto *gemm = retained_cpu_state_->generic_kernel;
+                const auto *a_base = retained_cpu_state_->generic_a;
+                auto *c_base = retained_cpu_state_->generic_c;
+                const int eff_n = retained_cpu_state_->effective_n;
+                if (retained_cpu_state_->generic_two_term)
+                {
+                    const auto rows = params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(params_.m));
+                    if (params_.hc_residual_down)
+                    {
+                        const HCResidualDownInput input{
+                            *a_base, *params_.hc_residual_down->activated, std::nullopt, nullptr};
+                        gemm->multiply_q8_residual_corrected(input, c_base, rows, eff_n, params_.k, getWorkspace());
+                    }
+                    else
+                    {
+                        gemm->multiply_q8_residual_corrected(a_base, c_base, rows, eff_n, params_.k, getWorkspace());
+                    }
+                    if (omp_get_thread_num() == 0)
+                    {
+                        recordHCUpSubmission(eff_n, HCUpSubmissionOperation::ResidualCorrected);
+                        recordGDNOutputResidualSubmission(eff_n);
+                    }
+                    return true;
+                }
+                bool ok = false;
+                if (retained_cpu_state_->generic_verifier_de)
+                {
+                    auto grouped = gemm->beginVerifierDecodeEquivalentScope(params_.verifier_row_range);
+                    std::vector<ITensorGemm::TensorProjectionDesc> projections = {
+                        {gemm, c_base, eff_n, nullptr, "gemm"}
+                    };
+                    ok = gemm->multiply_fused_verifier_rows_decode_equivalent(
+                        a_base,
+                        projections,
+                        params_.m,
+                        params_.k,
+                        params_.mpi_ctx,
+                        getWorkspace());
+                }
+                else
+                {
+                    ok = gemm->multiply_tensor(
+                        a_base, c_base, params_.m, eff_n, params_.k,
+                        retained_cpu_state_->floating_transpose_b, 1.0f, 0.0f,
+                        nullptr, nullptr, -1, getWorkspace(), 0);
+                }
+                if (ok && omp_get_thread_num() == 0)
+                {
+                    recordHCUpSubmission(eff_n, retained_cpu_state_->generic_verifier_de
+                        ? HCUpSubmissionOperation::DecodeEquivalent
+                        : HCUpSubmissionOperation::Ordinary);
+                }
+                return ok;
+            }
         }
 
         ScopedGemmContext gemm_ctx(params_.gemm_context);

@@ -1608,7 +1608,9 @@ namespace llaminar2
         const float *A_log, const float *dt_bias,
         float *output, float *state,
         int n_k_heads, int n_heads, int d_k, int d_v,
-        int global_v_head_offset, bool use_qk_l2norm)
+        int global_v_head_offset, bool use_qk_l2norm,
+        void (*post_head_fn)(int head, void *user_ctx),
+        void *post_head_ctx)
     {
         const int q_src_dim = n_k_heads * d_k;
         const int k_src_dim = n_k_heads * d_k;
@@ -1672,9 +1674,138 @@ namespace llaminar2
                     1, qk_stride, qkv_stride, n_heads,
                     output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride,
                     nullptr, 0);
+                if (post_head_fn)
+                    post_head_fn(head, post_head_ctx);
             }
         };
         OMP_WORKSHARE_REGION(do_work);
+        return true;
+    }
+
+    bool CPUGatedDeltaNet::prepareMergedVerifierScratch(
+        int live_rows, int n_k_heads, int n_heads, int d_k, int d_v)
+    {
+        shared_valid_ = false;
+        if (live_rows <= 0 || n_k_heads <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0)
+            return false;
+        const int prepared_qk_heads = std::min(n_k_heads, n_heads);
+        ensureScratch(live_rows, prepared_qk_heads, n_heads, d_k);
+        if (shared_slots_ != nullptr)
+        {
+            if (!prepareShared(1, live_rows, n_heads, d_k, d_v))
+                return false;
+        }
+        return true;
+    }
+
+    bool CPUGatedDeltaNet::executeMergedVerifierInTeam(
+        const float *merged_qkv, int qkv_stride,
+        const float *alpha, const float *beta_raw,
+        const float *A_log, const float *dt_bias,
+        float *output, float *state,
+        int seq_len, int n_k_heads, int n_heads, int d_k, int d_v,
+        int global_v_head_offset, bool use_qk_l2norm,
+        float *state_snapshots, int snapshot_stride_floats,
+        int max_snapshot_rows,
+        void (*post_head_fn)(int head, void *user_ctx),
+        void *post_head_ctx)
+    {
+        const int q_src_dim = n_k_heads * d_k;
+        const int k_src_dim = n_k_heads * d_k;
+        const int v_dim = n_heads * d_v;
+        if (!merged_qkv || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
+            !state_snapshots || seq_len <= 0 || n_k_heads <= 0 || n_heads <= 0 ||
+            d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512 ||
+            qkv_stride < q_src_dim + k_src_dim + v_dim || max_snapshot_rows < seq_len)
+        {
+            return false;
+        }
+        const CPUGDNStateLayout layout(n_heads, d_k, d_v);
+        if (!layout.valid(state))
+            return false;
+        const bool shared_capture = (state_snapshots == shared_slots_);
+        const int prepared_qk_heads = std::min(n_k_heads, n_heads);
+        const int qk_stride = prepared_qk_heads * d_k;
+        const int v_stride = n_heads * d_v;
+        const float scale_val = 1.0f / std::sqrt(static_cast<float>(d_k));
+        constexpr float l2_eps = 1e-6f;
+        const float *const q_base = merged_qkv;
+        const float *const k_base = merged_qkv + q_src_dim;
+        const float *const v_base = merged_qkv + q_src_dim + k_src_dim;
+
+        // Phase 1: Parallel Q/K normalization + gate preprocessing across (row, head).
+        const int qk_tasks = seq_len * prepared_qk_heads;
+#pragma omp for schedule(static) nowait
+        for (int task = 0; task < qk_tasks; ++task)
+        {
+            const int t = task / prepared_qk_heads;
+            const int head = task % prepared_qk_heads;
+            const size_t qk_off = static_cast<size_t>(t) * static_cast<size_t>(qk_stride) +
+                                  static_cast<size_t>(head) * static_cast<size_t>(d_k);
+            float *q_dst = q_scratch_.data() + qk_off;
+            float *k_dst = k_scratch_.data() + qk_off;
+            int source_head = static_cast<int>(
+                (static_cast<int64_t>(head) + global_v_head_offset) % n_k_heads);
+            if (source_head < 0)
+                source_head += n_k_heads;
+            const float *q_src = q_base + static_cast<size_t>(t) * static_cast<size_t>(qkv_stride) +
+                                 static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+            const float *k_src = k_base + static_cast<size_t>(t) * static_cast<size_t>(qkv_stride) +
+                                 static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+            if (use_qk_l2norm)
+                gdn_preprocess_qk_l2norm(q_src, k_src, q_dst, k_dst, d_k, scale_val, l2_eps);
+            else
+                gdn_preprocess_qk_scale(q_src, k_src, q_dst, k_dst, d_k, scale_val);
+        }
+        const int gate_tasks = seq_len * n_heads;
+#pragma omp for schedule(static)
+        for (int gi = 0; gi < gate_tasks; ++gi)
+        {
+            const int h = gi % n_heads;
+            const float x = alpha[gi] + dt_bias[h];
+            const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+            gate_scratch_[static_cast<size_t>(gi)] = std::exp(A_log[h] * sp);
+            beta_sig_scratch_[static_cast<size_t>(gi)] = 1.0f / (1.0f + std::exp(-beta_raw[gi]));
+        }
+
+        // Phase 2: Independent per-head shared-checkpoint recurrence + optional fused post_head_fn.
+#pragma omp for schedule(static)
+        for (int head = 0; head < n_heads; ++head)
+        {
+            const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+            const int prepared_offset = (head % prepared_qk_heads) * d_k;
+            const float *prepared_q = q_scratch_.data() + prepared_offset;
+            const float *prepared_k = k_scratch_.data() + prepared_offset;
+            float *initial = state + offset;
+            if (shared_capture)
+            {
+                CPUSharedGDNSnapshots shared(
+                    layout,
+                    shared_slots_ + static_cast<size_t>(head) * CPUSharedGDNSnapshots::headFloats(layout, shared_width_),
+                    shared_width_);
+                (void)cpu_gdn_epoch::runShared(
+                    layout, initial, prepared_q, prepared_k, v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
+                    gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                    seq_len, qk_stride, qkv_stride, n_heads,
+                    output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride, shared);
+            }
+            else
+            {
+                float *snapshots = state_snapshots + offset;
+                float *working = snapshots + static_cast<size_t>(seq_len - 1) * static_cast<size_t>(snapshot_stride_floats);
+                (void)cpu_gdn_epoch::run(
+                    layout, initial, working, prepared_q, prepared_k,
+                    v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
+                    gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                    seq_len, qk_stride, qkv_stride, n_heads,
+                    output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride,
+                    snapshots, snapshot_stride_floats);
+            }
+            if (post_head_fn)
+                post_head_fn(head, post_head_ctx);
+        }
+        if (shared_capture && omp_get_thread_num() == 0)
+            shared_valid_ = true;
         return true;
     }
 

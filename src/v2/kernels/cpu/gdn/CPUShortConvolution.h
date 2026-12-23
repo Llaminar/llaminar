@@ -75,6 +75,21 @@ namespace llaminar2
             int max_snapshot_rows,
             bool apply_silu = true) override;
 
+        /** @brief Pre-size persistent in-place input copy scratch before entering a retained OpenMP team. */
+        void prepareVerifierSnapshotsScratch(int max_rows, int channels);
+
+        /**
+         * @brief Execute grouped verifier short-conv + state snapshots inside an active OpenMP team.
+         * @pre @ref prepareVerifierSnapshotsScratch was called on thread 0 when @p input == @p output.
+         */
+        bool forwardWithStateSnapshotsInTeam(
+            const float *input, const float *weight, const float *bias,
+            float *output, float *conv_state,
+            int seq_len, int channels, int kernel_size,
+            float *state_snapshots, int snapshot_stride_floats,
+            int max_snapshot_rows,
+            bool apply_silu = true);
+
         /**
          * @brief Execute unequal CPU requests in one channel-block workshare.
          *
@@ -135,6 +150,7 @@ namespace llaminar2
         int request_state_size_ = 0;
         int request_state_capacity_ = 0;
         std::vector<float> request_input_copy_;
+        std::vector<float> verifier_raw_input_copy_;
     };
 
 } // namespace llaminar2

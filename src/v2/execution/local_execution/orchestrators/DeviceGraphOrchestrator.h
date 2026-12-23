@@ -3890,6 +3890,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionStatePreservingGraphReplay();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionStatePreservingGraphReplay();
             }
             else
@@ -3899,6 +3900,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionState();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionState();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionState();
             }
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
@@ -7606,6 +7608,7 @@ namespace llaminar2
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_device_token_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cache_;
+        MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cpu_prefill_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_device_token_cache_;
         /**
          * @brief Shape-specific KV-only graph caches, allocated before inference.

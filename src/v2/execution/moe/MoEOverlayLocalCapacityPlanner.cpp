@@ -428,8 +428,16 @@ namespace llaminar2
             if(!joint)return std::nullopt;
             if(!input.cluster_inventory || input.original_expert_manifest.empty())
                 throw std::invalid_argument("CPU joint fixed geometry requires original source manifest and cluster membership before quotas");
+            const bool requires_pipeline_program =
+                input.rank_plan->usesLocalPP() || input.rank_plan->usesPipelineParallel() ||
+                !input.original_cpu_pipeline_programs.empty();
             if(joint->name==plan.continuation_domain && !input.original_cpu_stage_program)
-                throw std::invalid_argument("CPU joint continuation requires its original admitted CPU pipeline stage program");
+            {
+                if (requires_pipeline_program)
+                    throw std::invalid_argument("CPU joint continuation requires its original admitted CPU pipeline stage program");
+                if (!input.rank_plan->usesGlobalTP())
+                    throw std::invalid_argument("Single-stage CPU joint continuation requires global TP ownership");
+            }
             std::vector<MoEExpertShardCohort::Participant> members;
             for(const auto& declared:MoEExpertOwnerMap::declaredParticipants(plan,{.reject_tensor_sharded_domains=false}))
                 if(declared.domain_name==joint->name) {

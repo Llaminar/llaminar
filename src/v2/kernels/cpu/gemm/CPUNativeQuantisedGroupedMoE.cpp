@@ -261,7 +261,8 @@ namespace
         int chunk,
         int k_blocks,
         int k_tiles,
-        int bpt) noexcept
+        int bpt,
+        int kb_origin = 0) noexcept
     {
         const uint8_t *const base = packed.interleavedBase();
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
@@ -271,7 +272,7 @@ namespace
 
         for (int kt = 0; kt < k_tiles; ++kt)
         {
-            const int kb_start = (k_tiles <= 1) ? 0 : kt * bpt;
+            const int kb_start = (k_tiles <= 1) ? kb_origin : (kb_origin + kt * bpt);
             const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
             __m512 fp00 = _mm512_setzero_ps(), fp01 = _mm512_setzero_ps(), fp02 = _mm512_setzero_ps(), fp03 = _mm512_setzero_ps();
             __m512 fp10 = _mm512_setzero_ps(), fp11 = _mm512_setzero_ps(), fp12 = _mm512_setzero_ps(), fp13 = _mm512_setzero_ps();
@@ -373,14 +374,15 @@ namespace
         int chunk,
         int k_blocks,
         int k_tiles,
-        int bpt) noexcept
+        int bpt,
+        int kb_origin = 0) noexcept
     {
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             gemm_3row_unsigned_int8_4z_impl<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt);
+                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt, kb_origin);
         else
             gemm_3row_unsigned_int8_4z_impl<CPUProjectionNumericalPolicy::BackendNative>(
-                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt);
+                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt, kb_origin);
     }
 
     /**
@@ -564,7 +566,8 @@ namespace
         int chunk,
         int k_blocks,
         int k_tiles,
-        int bpt) noexcept
+        int bpt,
+        int kb_origin = 0) noexcept
     {
         const uint8_t *const base = packed.interleavedBase();
         const size_t block_stride = static_cast<size_t>(packed.interleaved_block_stride);
@@ -575,7 +578,7 @@ namespace
 
         for (int kt = 0; kt < k_tiles; ++kt)
         {
-            const int kb_start = (k_tiles <= 1) ? 0 : kt * bpt;
+            const int kb_start = (k_tiles <= 1) ? kb_origin : (kb_origin + kt * bpt);
             const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
             const bool last = (kt + 1 == k_tiles);
 
@@ -688,14 +691,15 @@ namespace
         int chunk,
         int k_blocks,
         int k_tiles,
-        int bpt) noexcept
+        int bpt,
+        int kb_origin = 0) noexcept
     {
         if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             gemm_6row_unsigned_int8_2z_impl<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt);
+                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt, kb_origin);
         else
             gemm_6row_unsigned_int8_2z_impl<CPUProjectionNumericalPolicy::BackendNative>(
-                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt);
+                packed, rows, out_buf, chunk, k_blocks, k_tiles, bpt, kb_origin);
     }
 
     /**
@@ -975,21 +979,14 @@ namespace
             (void)cols;
             return;
         }
-        alignas(64) float p0[kChunkCols];
-        for (int kt = 0; kt < k_tiles; ++kt)
-        {
-            const int kb_start = kt * bpt;
-            const int kb_end = std::min(kb_start + bpt, k_blocks);
-            float *dst = (kt == 0) ? out_row : p0;
-            if (m.is_nibble)
-                gemv_native_quantised_avx512_chunk_native<false>(
-                    packed, row, dst, chunk, kb_start, kb_end, m.lut512, false, kChunkCols);
-            else
-                gemv_native_quantised_avx512_chunk_non_nibble<false>(
-                    packed, row, dst, chunk, kb_start, kb_end, false, kChunkCols);
-            if (kt > 0)
-                foldOrderedAVX512Partition<false>(out_row, p0, false, kChunkCols);
-        }
+        // Single-call in-register ordered K-partition GEMV matching M=1 StandaloneMoE
+        // (eliminates k_tiles-1 stack store/load folds and repeated dispatch overhead).
+        if (m.is_nibble)
+            dispatch_native_avx512_ordered_partitions(
+                packed, row, out_row, chunk, k_blocks, k_tiles, bpt, m.lut512);
+        else
+            gemvNonNibbleAVX512OrderedPartitions(
+                packed, row, out_row, chunk, k_blocks, k_tiles, bpt);
         (void)cols;
     }
 #endif // __AVX512F__ && __AVX512VNNI__ && __AVX512BW__
@@ -1193,9 +1190,24 @@ namespace
                 for (; row_offset + 6 <= strip_rows; row_offset += 6)
                     gemm_6row_unsigned_int8_2z(
                         packed, row_ptrs + row_offset, out_buf + row_offset, chunk, k_blocks, k_tiles, bpt);
-                for (; row_offset + 3 <= strip_rows; row_offset += 3)
+                if (strip_rows - row_offset == 5)
+                {
+                    // Reuse one 6-row 2z weight pass with a dummy 6th row instead of 3+2 (2 passes!).
+                    const Q8_1Block *pad6[6] = {
+                        row_ptrs[row_offset + 0], row_ptrs[row_offset + 1], row_ptrs[row_offset + 2],
+                        row_ptrs[row_offset + 3], row_ptrs[row_offset + 4], row_ptrs[row_offset + 4]};
+                    alignas(64) float tmp6[6][64];
+                    gemm_6row_unsigned_int8_2z(packed, pad6, tmp6, chunk, k_blocks, k_tiles, bpt);
+                    for (int rr = 0; rr < 5; ++rr)
+                        std::memcpy(out_buf[row_offset + rr], tmp6[rr], sizeof(tmp6[rr]));
+                    row_offset += 5;
+                }
+                else if (strip_rows - row_offset == 3)
+                {
                     gemm_3row_unsigned_int8_4z(
                         packed, row_ptrs + row_offset, out_buf + row_offset, chunk, k_blocks, k_tiles, bpt);
+                    row_offset += 3;
+                }
                 if (row_offset == strip_rows)
                 {
                     (void)bounded;
@@ -2302,6 +2314,506 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         }
     }
     return true;
+}
+
+struct CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::PreparedMetadata
+{
+    std::vector<PreparedMatrixInfo> gate_info;
+    std::vector<PreparedMatrixInfo> up_info;
+    std::vector<PreparedMatrixInfo> down_info;
+    std::vector<const Q8_1Block *> expert_input_q8;
+    std::vector<CPUProjectionNumericalPolicy> expert_swiglu_policy;
+};
+
+CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::GroupedVerifierMoEScratch() = default;
+CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::~GroupedVerifierMoEScratch() = default;
+CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::GroupedVerifierMoEScratch(
+    GroupedVerifierMoEScratch &&) noexcept = default;
+CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch &
+CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::operator=(
+    GroupedVerifierMoEScratch &&) noexcept = default;
+
+void CPUNativeQuantisedGemmKernel::GroupedVerifierMoEScratch::reserve(
+    size_t max_experts,
+    size_t max_route_rows,
+    size_t intermediate)
+{
+    if (!metadata)
+        metadata = std::make_unique<PreparedMetadata>();
+    if (metadata->gate_info.size() < max_experts)
+        metadata->gate_info.resize(max_experts);
+    if (metadata->up_info.size() < max_experts)
+        metadata->up_info.resize(max_experts);
+    if (metadata->down_info.size() < max_experts)
+        metadata->down_info.resize(max_experts);
+    if (metadata->expert_input_q8.size() < max_experts)
+        metadata->expert_input_q8.resize(max_experts);
+    if (metadata->expert_swiglu_policy.size() < max_experts)
+        metadata->expert_swiglu_policy.resize(max_experts);
+    if (expert_begins.size() < max_experts)
+        expert_begins.resize(max_experts);
+    if (expert_order.size() < max_experts)
+        expert_order.resize(max_experts);
+    const size_t total_inter = max_route_rows * intermediate;
+    if (gate_scratch.size() < total_inter)
+        gate_scratch.resize(total_inter);
+    if (up_scratch.size() < total_inter)
+        up_scratch.resize(total_inter);
+}
+
+bool CPUNativeQuantisedGemmKernel::prepare_moe_grouped_verifier_plan(
+    GroupedVerifierMoEScratch &scratch,
+    std::span<const BatchedPrequantizedProjectionDesc> gate_up_descriptors,
+    std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
+    int hidden_width,
+    int route_rows,
+    int intermediate,
+    int workers,
+    ISALevel isa)
+{
+    scratch.prepared_valid = false;
+    const size_t num_experts = down_descriptors.size();
+    if (num_experts == 0u || gate_up_descriptors.size() != 2u * num_experts ||
+        hidden_width <= 0 || route_rows <= 0 || intermediate <= 0 ||
+        !scratch.metadata ||
+        scratch.metadata->gate_info.size() < num_experts ||
+        scratch.expert_begins.size() < num_experts ||
+        scratch.expert_order.size() < num_experts)
+    {
+        return false;
+    }
+
+    const int eff_workers = std::max(1, workers);
+    const auto &cache = CPUExecutionGeometry::local().cache;
+    std::array<TileConfigCacheEntry, 16> tile_cache{};
+    size_t tile_cache_count = 0;
+
+    int row_cursor = 0;
+    for (size_t e = 0; e < num_experts; ++e)
+    {
+        const auto &g = gate_up_descriptors[2u * e];
+        const auto &u = gate_up_descriptors[2u * e + 1u];
+        const auto &d = down_descriptors[e];
+        if (!g.kernel || !g.kernel->valid_ || g.bias ||
+            !u.kernel || !u.kernel->valid_ || u.bias ||
+            !d.kernel || !d.kernel->valid_ || d.bias ||
+            g.rows <= 0 || g.rows > kStripMaxRows || g.rows != u.rows || g.rows != d.rows ||
+            g.n != intermediate || u.n != intermediate || d.n != hidden_width ||
+            g.kernel->packed_.K != hidden_width || g.kernel->packed_.N != intermediate ||
+            u.kernel->packed_.K != hidden_width || u.kernel->packed_.N != intermediate ||
+            d.kernel->packed_.K != intermediate || d.kernel->packed_.N != hidden_width ||
+            !d.output || d.ldc < d.n)
+        {
+            return false;
+        }
+        scratch.expert_begins[e] = row_cursor;
+        scratch.expert_order[e] = static_cast<int>(e);
+        scratch.metadata->gate_info[e] = prepareMatrixInfoCached(
+            g.kernel->packed_, intermediate, hidden_width, eff_workers, cache, tile_cache, tile_cache_count);
+        scratch.metadata->up_info[e] = prepareMatrixInfoCached(
+            u.kernel->packed_, intermediate, hidden_width, eff_workers, cache, tile_cache, tile_cache_count);
+        scratch.metadata->down_info[e] = prepareMatrixInfoCached(
+            d.kernel->packed_, hidden_width, intermediate, eff_workers, cache, tile_cache, tile_cache_count);
+        scratch.metadata->expert_input_q8[e] = g.input_q8;
+        scratch.metadata->expert_swiglu_policy[e] = d.kernel->numerical_policy_;
+        row_cursor += d.rows;
+    }
+    if (row_cursor != route_rows)
+        return false;
+
+    // LPT ordering: schedule heavier-row experts first for tight dynamic workshare balance.
+    std::stable_sort(
+        scratch.expert_order.begin(),
+        scratch.expert_order.begin() + static_cast<std::ptrdiff_t>(num_experts),
+        [&](int a, int b) {
+            return down_descriptors[static_cast<size_t>(a)].rows >
+                   down_descriptors[static_cast<size_t>(b)].rows;
+        });
+
+    const int gate_n_chunks = (intermediate + kChunkCols - 1) / kChunkCols;
+    const int down_n_chunks = (hidden_width + kChunkCols - 1) / kChunkCols;
+    const size_t fused_p1_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
+    const bool use_fused_phase1 =
+        (fused_p1_tasks >= static_cast<size_t>(eff_workers * 2)) ||
+        (scratch.gate_scratch.size() < static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate)) ||
+        (scratch.up_scratch.size() < static_cast<size_t>(route_rows) * static_cast<size_t>(intermediate));
+
+    scratch.prepared_experts = num_experts;
+    scratch.prepared_route_rows = route_rows;
+    scratch.prepared_hidden_width = hidden_width;
+    scratch.prepared_intermediate = intermediate;
+    scratch.prepared_gate_n_chunks = gate_n_chunks;
+    scratch.prepared_down_n_chunks = down_n_chunks;
+    scratch.prepared_workers = eff_workers;
+    scratch.prepared_isa = isa;
+    scratch.prepared_swiglu_policy = gate_up_descriptors[0].kernel->numerical_policy_;
+    scratch.prepared_use_fused_phase1 = use_fused_phase1;
+    scratch.prepared_valid = true;
+    return true;
+}
+
+bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
+    const GroupedVerifierMoEScratch &scratch,
+    const Q8_1Block *unique_router_q8,
+    int router_q8_blocks_per_row,
+    std::span<const int> router_row_indices,
+    Q8_1Block *activation_q8,
+    int activation_blocks_per_row,
+    std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
+    float swiglu_limit)
+{
+    if (!scratch.prepared_valid || !scratch.metadata || !unique_router_q8 || !activation_q8 ||
+        down_descriptors.size() != scratch.prepared_experts ||
+        router_row_indices.size() != static_cast<size_t>(scratch.prepared_route_rows))
+    {
+        return false;
+    }
+
+    const size_t num_experts = scratch.prepared_experts;
+    const int hidden_width = scratch.prepared_hidden_width;
+    const int intermediate = scratch.prepared_intermediate;
+    const int gate_n_chunks = scratch.prepared_gate_n_chunks;
+    const int down_n_chunks = scratch.prepared_down_n_chunks;
+    const ISALevel isa = scratch.prepared_isa;
+    const CPUProjectionNumericalPolicy swiglu_policy = scratch.prepared_swiglu_policy;
+    const PreparedMatrixInfo *const gate_info_ptr = scratch.metadata->gate_info.data();
+    const PreparedMatrixInfo *const up_info_ptr = scratch.metadata->up_info.data();
+    const PreparedMatrixInfo *const down_info_ptr = scratch.metadata->down_info.data();
+    const Q8_1Block *const *const expert_input_ptr = scratch.metadata->expert_input_q8.data();
+    const CPUProjectionNumericalPolicy *const expert_swiglu_pol_ptr = scratch.metadata->expert_swiglu_policy.data();
+    const int *const expert_begins_ptr = scratch.expert_begins.data();
+    const int *const expert_order_ptr = scratch.expert_order.data();
+    const BatchedPrequantizedProjectionDesc *const down_desc_ptr = down_descriptors.data();
+    const int *const row_idx_ptr = router_row_indices.data();
+
+    if (scratch.prepared_use_fused_phase1)
+    {
+        // Phase 1: Fused Gate + Up -> SwiGLU -> Q8_1 directly in L1d (1 barrier total!).
+        const size_t n_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
+#pragma omp for schedule(dynamic, 1)
+        for (size_t t = 0; t < n_tasks; ++t)
+        {
+            const int ord_e = static_cast<int>(t / static_cast<size_t>(gate_n_chunks));
+            const int chunk = static_cast<int>(t % static_cast<size_t>(gate_n_chunks));
+            const int e = expert_order_ptr[ord_e];
+            const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+            const int base_route = expert_begins_ptr[e];
+            const int sr = down_desc_ptr[e].rows;
+            const auto purpose = down_desc_ptr[e].purpose;
+            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : unique_router_q8;
+            const auto e_swiglu_pol = expert_swiglu_pol_ptr[e];
+
+            const Q8_1Block *in_rows[kStripMaxRows];
+            for (int r = 0; r < sr; ++r)
+            {
+                const int unique_row = row_idx_ptr[base_route + r];
+                in_rows[r] = in_q8_base +
+                             static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+            }
+
+            alignas(64) float gate_buf[kStripMaxRows][kChunkCols];
+            alignas(64) float up_buf[kStripMaxRows][kChunkCols];
+            runStripChunkOrdered(gate_info_ptr[e], in_rows, sr, gate_buf, chunk, cols, isa, purpose);
+            runStripChunkOrdered(up_info_ptr[e], in_rows, sr, up_buf, chunk, cols, isa, purpose);
+
+            const int q8_chunk_offset = chunk * 2;
+            for (int r = 0; r < sr; ++r)
+            {
+                Q8_1Block *dst_q8 = activation_q8 +
+                    static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
+                    q8_chunk_offset;
+                quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, e_swiglu_pol, isa, swiglu_limit);
+            }
+        }
+    }
+    else
+    {
+        // Low-expert verifier (e.g. M=2..3): split Gate and Up for 2x task parallelism across
+        // physical cores, then quantize SwiGLU -> Q8_1 in parallel.
+        float *const gate_scratch_ptr = const_cast<float *>(scratch.gate_scratch.data());
+        float *const up_scratch_ptr = const_cast<float *>(scratch.up_scratch.data());
+        const size_t n_gu_tasks = 2u * num_experts * static_cast<size_t>(gate_n_chunks);
+        const size_t n_swiglu_tasks = num_experts * static_cast<size_t>(gate_n_chunks);
+
+#pragma omp for schedule(dynamic, 1)
+        for (size_t t = 0; t < n_gu_tasks; ++t)
+        {
+            const bool is_up = (t & 1u) != 0u;
+            const size_t ec = t >> 1u;
+            const int ord_e = static_cast<int>(ec / static_cast<size_t>(gate_n_chunks));
+            const int chunk = static_cast<int>(ec % static_cast<size_t>(gate_n_chunks));
+            const int e = expert_order_ptr[ord_e];
+            const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+            const int base_route = expert_begins_ptr[e];
+            const int sr = down_desc_ptr[e].rows;
+            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : unique_router_q8;
+            const Q8_1Block *in_rows[kStripMaxRows];
+            for (int r = 0; r < sr; ++r)
+            {
+                const int unique_row = row_idx_ptr[base_route + r];
+                in_rows[r] = in_q8_base +
+                             static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+            }
+            alignas(64) float tmp_buf[kStripMaxRows][kChunkCols];
+            const auto &info = is_up ? up_info_ptr[e] : gate_info_ptr[e];
+            runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa, down_desc_ptr[e].purpose);
+            float *dst_base = is_up ? up_scratch_ptr : gate_scratch_ptr;
+            const int col_offset = chunk * kChunkCols;
+            for (int r = 0; r < sr; ++r)
+            {
+                std::memcpy(
+                    dst_base + static_cast<size_t>(base_route + r) * static_cast<size_t>(intermediate) + col_offset,
+                    tmp_buf[r],
+                    static_cast<size_t>(cols) * sizeof(float));
+            }
+        }
+        // Implicit barrier publishes gate_scratch & up_scratch.
+
+#pragma omp for schedule(static)
+        for (size_t t = 0; t < n_swiglu_tasks; ++t)
+        {
+            const int e = static_cast<int>(t / static_cast<size_t>(gate_n_chunks));
+            const int chunk = static_cast<int>(t % static_cast<size_t>(gate_n_chunks));
+            const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
+            const int base_route = expert_begins_ptr[e];
+            const int sr = down_desc_ptr[e].rows;
+            const int col_offset = chunk * kChunkCols;
+            const int q8_chunk_offset = chunk * 2;
+            const auto e_swiglu_pol = expert_swiglu_pol_ptr[e];
+            for (int r = 0; r < sr; ++r)
+            {
+                const size_t row_off = static_cast<size_t>(base_route + r) * static_cast<size_t>(intermediate) + col_offset;
+                Q8_1Block *dst_q8 = activation_q8 +
+                    static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
+                    q8_chunk_offset;
+                quantizeSwiGLUChunkToQ8(
+                    gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, e_swiglu_pol, isa, swiglu_limit);
+            }
+        }
+    }
+    // Implicit barrier above publishes activation_q8 across all workers.
+
+    // Phase 2: Weight-stationary Down directly into caller's destination route bank.
+    // Keep chunk_group=2 at M=2..4 (total chunks < 32*workers) so heavy multi-row experts
+    // (e.g. fused shared expert) never cause late-tail straggler stalls across 28 cores.
+    const size_t total_down_chunks = num_experts * static_cast<size_t>(down_n_chunks);
+    const int chunk_group = (total_down_chunks >= static_cast<size_t>(scratch.prepared_workers * 32))
+                                ? 4
+                                : ((total_down_chunks >= static_cast<size_t>(scratch.prepared_workers * 8))
+                                       ? 2
+                                       : 1);
+    const int groups_per_expert = (down_n_chunks + chunk_group - 1) / chunk_group;
+    const size_t n_down_tasks = num_experts * static_cast<size_t>(groups_per_expert);
+#pragma omp for schedule(dynamic, 1)
+    for (size_t t = 0; t < n_down_tasks; ++t)
+    {
+        const int ord_e = static_cast<int>(t / static_cast<size_t>(groups_per_expert));
+        const int g_idx = static_cast<int>(t % static_cast<size_t>(groups_per_expert));
+        const int e = expert_order_ptr[ord_e];
+        const auto &d_desc = down_desc_ptr[e];
+        const auto &d_info = down_info_ptr[e];
+        const int sr = d_desc.rows;
+        const Q8_1Block *swiglu_rows[kStripMaxRows];
+        for (int r = 0; r < sr; ++r)
+            swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
+
+        alignas(64) float out_buf[kStripMaxRows][kChunkCols];
+        const int c_begin = g_idx * chunk_group;
+        const int c_end = std::min(c_begin + chunk_group, down_n_chunks);
+        for (int chunk = c_begin; chunk < c_end; ++chunk)
+        {
+            const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
+            runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
+            const int col_offset = chunk * kChunkCols;
+            for (int r = 0; r < sr; ++r)
+            {
+                float *dst = d_desc.output_rows.rowAddress(d_desc.output, d_desc.ldc, static_cast<size_t>(r)) +
+                             col_offset;
+                std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+
+void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+    const CPUNativeQuantisedPackedWeights &packed,
+    const Q8_1Block *const *row_ptrs,
+    int live_rows,
+    float (*out_buf)[64],
+    int chunk,
+    int cols,
+    int k_tiles,
+    int bpt,
+    ISALevel isa) noexcept
+{
+    if (live_rows <= 0 || cols <= 0)
+        return;
+    PreparedMatrixInfo info{};
+    info.packed = &packed;
+    info.k_blocks = packed.blocks_per_row;
+    info.k_tiles = std::max(1, k_tiles);
+    info.k_blocks_per_tile = std::max(1, bpt);
+    info.is_nibble = packed.usesNibbleLUT();
+    info.is_signed_int8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
+    info.is_compact_ms = packed.usesCompactMultiScale();
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(isa))
+    {
+        info.neon_view = CPUNativeNEONMoEChunk::admit(packed);
+        info.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+        info.k_tiles = CPUNativeNEONMoEChunk::partitions(info.neon_view.get());
+        info.k_blocks_per_tile = (info.k_blocks + info.k_tiles - 1) / info.k_tiles;
+    }
+#endif
+    const bool needs_lut = info.is_nibble && nibbleDecodeKind(packed.codebook_id) == NibbleDecodeKind::LUT;
+    (void)needs_lut;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (needs_lut)
+        info.lut512 = build_decode_lut(packed.codebook_id);
+#endif
+#if defined(__AVX2__)
+    if (needs_lut)
+        info.lut256 = build_decode_lut_avx2_for_codebook(packed.codebook_id);
+#endif
+    runStripChunkOrdered(info, row_ptrs, live_rows, out_buf, chunk, cols, isa, ProjectionRowsPurpose::Decode);
+}
+
+void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
+    const CPUNativeQuantisedPackedWeights &packed,
+    const Q8_1Block *const *row_ptrs,
+    int live_rows,
+    float (*out_buf)[64],
+    int chunk,
+    int cols,
+    int kb_start,
+    int kb_end,
+    ISALevel isa) noexcept
+{
+    if (live_rows <= 0 || cols <= 0)
+        return;
+    if (kb_start >= kb_end)
+    {
+        for (int r = 0; r < live_rows; ++r)
+            std::memset(out_buf[r], 0, static_cast<size_t>(cols) * sizeof(float));
+        return;
+    }
+    const bool is_nibble = packed.usesNibbleLUT();
+    const bool is_signed_int8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
+    const bool is_compact_ms = packed.usesCompactMultiScale();
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512 && !is_compact_ms)
+    {
+        int r = 0;
+        if (is_signed_int8)
+        {
+            for (; r + 6 <= live_rows; r += 6)
+                gemm_6row_unsigned_int8_2z(packed, row_ptrs + r, out_buf + r, chunk, kb_end, 1, kb_end - kb_start, kb_start);
+            if (live_rows - r == 5)
+            {
+                const Q8_1Block *pad6[6] = {
+                    row_ptrs[r + 0], row_ptrs[r + 1], row_ptrs[r + 2],
+                    row_ptrs[r + 3], row_ptrs[r + 4], row_ptrs[r + 4]};
+                alignas(64) float tmp6[6][64];
+                gemm_6row_unsigned_int8_2z(packed, pad6, tmp6, chunk, kb_end, 1, kb_end - kb_start, kb_start);
+                for (int rr = 0; rr < 5; ++rr)
+                    std::memcpy(out_buf[r + rr], tmp6[rr], sizeof(tmp6[rr]));
+                r += 5;
+            }
+            else if (live_rows - r == 3)
+            {
+                gemm_3row_unsigned_int8_4z(packed, row_ptrs + r, out_buf + r, chunk, kb_end, 1, kb_end - kb_start, kb_start);
+                r += 3;
+            }
+        }
+        if (is_nibble)
+        {
+            const __m512i lut512 = (nibbleDecodeKind(packed.codebook_id) == NibbleDecodeKind::LUT)
+                ? build_decode_lut(packed.codebook_id) : _mm512_setzero_si512();
+            for (; r + 4 <= live_rows; r += 4)
+                gemm_4row_native_1z_chunk<false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3],
+                    out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3],
+                    chunk, kb_start, kb_end, lut512, false, cols);
+            if (r + 3 <= live_rows)
+            {
+                gemm_3row_native_2z_chunk<false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2],
+                    out_buf[r], out_buf[r + 1], out_buf[r + 2],
+                    chunk, kb_start, kb_end, lut512, false, cols);
+                r += 3;
+            }
+            if (r + 2 <= live_rows)
+            {
+                gemm_2row_native_chunk<false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1],
+                    out_buf[r], out_buf[r + 1],
+                    chunk, kb_start, kb_end, lut512, false, cols);
+                r += 2;
+            }
+            for (; r < live_rows; ++r)
+                gemv_native_quantised_avx512_chunk_native<false>(
+                    packed, row_ptrs[r], out_buf[r], chunk, kb_start, kb_end, lut512, false, cols);
+        }
+        else
+        {
+            for (; r + 4 <= live_rows; r += 4)
+                gemm_4row_non_nibble_2z_chunk<false, false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3],
+                    out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3],
+                    chunk, kb_start, kb_end, false, cols);
+            if (r + 2 <= live_rows)
+            {
+                gemm_2row_non_nibble_chunk<false, false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1],
+                    out_buf[r], out_buf[r + 1],
+                    chunk, kb_start, kb_end, false, cols);
+                r += 2;
+            }
+            for (; r < live_rows; ++r)
+                gemv_native_quantised_avx512_chunk_non_nibble<false>(
+                    packed, row_ptrs[r], out_buf[r], chunk, kb_start, kb_end, false, cols);
+        }
+        return;
+    }
+#endif
+#if defined(__AVX2__)
+    if (isa >= ISALevel::AVX2 && !is_compact_ms)
+    {
+        int r = 0;
+        if (is_nibble)
+        {
+            const __m256i lut256 = (nibbleDecodeKind(packed.codebook_id) == NibbleDecodeKind::LUT)
+                ? build_decode_lut_avx2_for_codebook(packed.codebook_id) : _mm256_setzero_si256();
+            for (; r + 2 <= live_rows; r += 2)
+                gemm_2row_native_chunk_avx2<false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1],
+                    out_buf[r], out_buf[r + 1],
+                    chunk, kb_start, kb_end, lut256, false, cols);
+            for (; r < live_rows; ++r)
+                gemv_avx2_chunk_native<false>(
+                    packed, row_ptrs[r], out_buf[r], chunk, kb_start, kb_end, lut256, false, cols);
+        }
+        else
+        {
+            for (; r + 2 <= live_rows; r += 2)
+                gemm_2row_non_nibble_chunk_avx2<false, false>(
+                    packed, row_ptrs[r], row_ptrs[r + 1],
+                    out_buf[r], out_buf[r + 1],
+                    chunk, kb_start, kb_end, false, cols);
+            for (; r < live_rows; ++r)
+                gemv_avx2_chunk_non_nibble<false>(
+                    packed, row_ptrs[r], out_buf[r], chunk, kb_start, kb_end, false, cols);
+        }
+        return;
+    }
+#endif
+    (void)is_nibble;
+    (void)is_signed_int8;
+    (void)is_compact_ms;
+    (void)isa;
+    for (int r = 0; r < live_rows; ++r)
+        gemv_native_quantised_scalar_chunk(packed, row_ptrs[r], out_buf[r], chunk, kb_start, kb_end, cols);
 }
 
 } // namespace llaminar2::cpu::native_quantised

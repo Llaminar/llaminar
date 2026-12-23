@@ -1675,7 +1675,7 @@ namespace llaminar2
     {
         // Fast serial path for decode (seq_len=1): OMP fork/join overhead
         // dominates for a single dot product + sigmoid + scale.
-        if (seq_len <= 2)
+        if (!omp_in_parallel() && seq_len <= 2)
         {
             for (int t = 0; t < seq_len; ++t)
             {
@@ -1779,7 +1779,7 @@ namespace llaminar2
                 isa);
         };
 
-        if (seq_len <= 2)
+        if (!omp_in_parallel() && seq_len <= 2)
         {
             for (int t = 0; t < seq_len; ++t)
                 run_row(t);

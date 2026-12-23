@@ -3854,6 +3854,13 @@ namespace llaminar2::cpu::native_quantised
         __m512 fp = _mm512_setzero_ps();
         for (int kb = kb_start; kb < kb_end; ++kb)
         {
+            if (kb + 2 < kb_end)
+            {
+                const int pkb = kb + 2;
+                for (int group = 0; group < 8; ++group)
+                    _mm_prefetch(reinterpret_cast<const char *>(packed.interleavedB(chunk, pkb, group, z)), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(packed.chunkScales(chunk, pkb) + col_offset), _MM_HINT_T0);
+            }
             const Q8_1Block &a = A_q8[kb];
             __m512i ia = _mm512_setzero_si512();
             for (int group = 0; group < 8; ++group)
@@ -4052,6 +4059,7 @@ namespace llaminar2::cpu::native_quantised
             __m512i ia1_0 = _mm512_setzero_si512(), ia1_1 = _mm512_setzero_si512();
             __m512i ia1_2 = _mm512_setzero_si512(), ia1_3 = _mm512_setzero_si512();
 
+            const __m512i sign_bit = _mm512_set1_epi8(-128);
             for (int group = 0; group < 8; ++group)
             {
                 const __m512i a0_bc =
@@ -4059,13 +4067,15 @@ namespace llaminar2::cpu::native_quantised
                 const __m512i a1_bc =
                     _mm512_set1_epi32(nativeActivationWord(a1, group * 4));
 
-// Load-use-discard: 1 B register live at a time (not 4).
+// Load-use-discard: 1 B register live at a time (not 4), XOR sign bit once for both rows.
 // Peak: 8 INT32 + 8 FP32 + 2 A + 1 B + 1 const = 20 ZMMs.
 #define INT8_SUBCHUNK(Z, IA0, IA1)                                               \
     {                                                                            \
-        __m512i b = _mm512_load_si512(packed.interleavedB(chunk, kb, group, Z)); \
-            IA0 = dotSignedQ8Weights512(IA0, a0_bc, b);                             \
-            IA1 = dotSignedQ8Weights512(IA1, a1_bc, b);                             \
+        __m512i b = _mm512_xor_si512(                                            \
+            _mm512_load_si512(packed.interleavedB(chunk, kb, group, Z)),         \
+            sign_bit);                                                           \
+        IA0 = _mm512_dpbusd_epi32(IA0, b, a0_bc);                                \
+        IA1 = _mm512_dpbusd_epi32(IA1, b, a1_bc);                                \
     }
                 INT8_SUBCHUNK(0, ia0_0, ia1_0)
                 INT8_SUBCHUNK(1, ia0_1, ia1_1)
@@ -6288,9 +6298,9 @@ namespace llaminar2::cpu::native_quantised
             VerifierRowsExecutionRoute::GroupedFullKWideRows)
         {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            // Ordinary prefill Q8_0 fast path: 6-row x 2-ZMM raises VNNI-to-weight
-            // density by 50% over 4-row while keeping exact serial K accumulation.
-            if (!publish_verifier_route && use_avx512 && M >= 6 &&
+            // 6-row x 2-ZMM Q8_0 fast path raises VNNI-to-weight density by 50% over 4-row
+            // while keeping exact 0-ULP serial K accumulation (M >= 6 for both prefill and verifier).
+            if (use_avx512 && M >= 6 &&
                 packed.usesSignedInt8SingleScale() && !packed.is_asymmetric)
             {
                 const int row_tile_count = row_grid.tiles(6);

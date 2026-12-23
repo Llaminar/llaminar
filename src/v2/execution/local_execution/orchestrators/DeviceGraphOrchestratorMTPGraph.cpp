@@ -2950,12 +2950,16 @@ namespace llaminar2
                       "host stream synchronization is not a supported execution mode");
             return false;
         }
+        const bool cpu_bucket_wide_kv_only =
+            !state_.device_id.is_gpu() && kv_cache_only &&
+            !use_device_condition_tokens && request_batch == 1;
         if ((!draft_condition_tokens &&
              !external_device_condition_tokens &&
             !prepare_device_condition_tokens_from_speculative_outcome) ||
             token_count <= 0 || request_batch <= 0 || total_rows <= 0 ||
             first_seq_idx < 0 ||
-            total_rows > mtp_sidecar_condition_token_slot_width_)
+            (!cpu_bucket_wide_kv_only &&
+             total_rows > mtp_sidecar_condition_token_slot_width_))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] MTP sidecar received invalid shape: seq_len="
                       << token_count << " batch=" << request_batch);
@@ -3239,6 +3243,11 @@ namespace llaminar2
                     use_device_condition_tokens
                         ? &mtp_sidecar_depth0_kv_only_device_token_cache_
                         : &mtp_sidecar_depth0_kv_only_cache_;
+            }
+            else if (cpu_bucket_wide_kv_only &&
+                     total_rows > mtp_sidecar_condition_token_slot_width_)
+            {
+                sidecar_cache_ptr = &mtp_sidecar_depth0_kv_only_cpu_prefill_cache_;
             }
             else
             {
@@ -3963,12 +3972,11 @@ namespace llaminar2
                  {"position_offset", std::to_string(device_position_offset)}});
         }
 
-        const bool sidecar_uses_gpu_workspace =
-            state_.device_id.is_gpu() && sidecar_cache.graph;
+        const bool sidecar_uses_workspace = sidecar_cache.graph != nullptr;
         const uint64_t current_workspace_generation =
-            sidecar_uses_gpu_workspace ? workspaceGeneration(state_.device_id) : 0;
+            sidecar_uses_workspace ? workspaceGeneration(state_.device_id) : 0;
         const bool sidecar_workspace_validated =
-            sidecar_uses_gpu_workspace &&
+            sidecar_uses_workspace &&
             sidecar_cache.workspace_generation != 0 &&
             current_workspace_generation == sidecar_cache.workspace_generation;
 
@@ -3992,12 +4000,12 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to allocate MTP sidecar workspace before dynamic param update");
             return false;
         }
-        if (sidecar_uses_gpu_workspace && !sidecar_workspace_validated)
+        if (sidecar_uses_workspace && !sidecar_workspace_validated)
         {
             const uint64_t new_workspace_generation = workspaceGeneration(state_.device_id);
             if (new_workspace_generation != sidecar_cache.workspace_generation)
             {
-                if (sidecar_cache.workspace_generation != 0)
+                if (state_.device_id.is_gpu() && sidecar_cache.workspace_generation != 0)
                 {
                     LOG_DEBUG("[DeviceGraphOrchestrator] MTP sidecar workspace generation changed on "
                               << state_.device_id.toString()

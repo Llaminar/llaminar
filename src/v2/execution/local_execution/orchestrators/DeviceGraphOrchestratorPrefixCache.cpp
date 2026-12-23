@@ -4187,6 +4187,7 @@ namespace llaminar2
         mtp_sidecar_depth0_chained_cache_.resetReplayState();
         mtp_sidecar_depth0_chained_device_token_cache_.resetReplayState();
         mtp_sidecar_depth0_kv_only_cache_.resetReplayState();
+        mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetReplayState();
         mtp_sidecar_depth0_kv_only_device_token_cache_.resetReplayState();
         for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
         {

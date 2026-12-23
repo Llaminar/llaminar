@@ -375,44 +375,59 @@ namespace llaminar2
                 {{"segment_rows", std::to_string(seq_len)}});
         }
 
-        std::vector<int32_t> token_batch(
-            static_cast<size_t>(mtp_sidecar_condition_token_slot_width_));
-        for (int row = 0; row + 1 < logical_seq_len;)
+        // On CPU, kv_cache_only shifted prefill can consume state_.hidden directly
+        // in one bucket-wide pass whenever the schema's mtp_kv_prefill_rows scratch
+        // buffers cover the full segment (avoiding N/16 mini-chunk graph calls and
+        // extra ALLREDUCE collectives).
+        int direct_cpu_prefill_width = 0;
+        if (!state_.device_id.is_gpu() && state_.hidden && logical_seq_len > 1)
         {
-            const int remaining_rows = (logical_seq_len - 1) - row;
-            const int batch_rows = std::min(
-                mtp_sidecar_condition_token_slot_width_,
-                remaining_rows);
-            const bool hidden_rows_ready =
-                selectMTPTerminalHiddenRows(
-                    row,
-                    batch_rows,
-                    seq_len,
-                    /*stream=*/nullptr);
-            if (!hidden_rows_ready)
+            const int target_rows = logical_seq_len - 1;
+            int min_rows = static_cast<int>(state_.hidden->rows());
+            auto clamp_ext = [&](BufferId id)
             {
-                return false;
-            }
-            for (int i = 0; i < batch_rows; ++i)
+                auto it = state_.extension_buffers.find(id);
+                if (it != state_.extension_buffers.end() && it->second)
+                    min_rows = std::min(min_rows, static_cast<int>(it->second->rows()));
+            };
+            clamp_ext(BufferId::MTP_EMBEDDING);
+            clamp_ext(BufferId::MTP_NORM_HIDDEN);
+            clamp_ext(BufferId::MTP_NORM_EMBEDDING);
+            clamp_ext(BufferId::MTP_CONCAT);
+            clamp_ext(BufferId::MTP_PROJECTED);
+            clamp_ext(BufferId::MTP_Q_PROJ);
+            clamp_ext(BufferId::MTP_K_PROJ);
+            clamp_ext(BufferId::MTP_V_PROJ);
+            clamp_ext(BufferId::MTP_K_FULL_PREFILL);
+            clamp_ext(BufferId::MTP_V_FULL_PREFILL);
+            clamp_ext(BufferId::MTP_FA_Q_RAW);
+            clamp_ext(BufferId::MTP_FA_GATE);
+            if (min_rows >= target_rows)
+                direct_cpu_prefill_width = target_rows;
+        }
+
+        if (direct_cpu_prefill_width > 0)
+        {
+            std::vector<int32_t> token_batch(static_cast<size_t>(direct_cpu_prefill_width));
+            for (int i = 0; i < direct_cpu_prefill_width; ++i)
             {
-                token_batch[static_cast<size_t>(i)] =
-                    static_cast<int32_t>(tokens[row + 1 + i]);
+                token_batch[static_cast<size_t>(i)] = static_cast<int32_t>(tokens[1 + i]);
             }
             if (!executeMTPDepth0Batched(
-                                         token_batch.data(),
-                                         batch_rows,
-                                         state_.prefix_terminal_hidden.get(),
-                                         position_offset + row + 1,
-                                         "mtp_shifted_prefill",
-                                         true,
-                                         BufferId::PREFIX_TERMINAL_HIDDEN,
-                                         /*defer_final_sync=*/false,
-                                         /*draft_condition_tokens_device=*/nullptr,
-                                         /*draft_condition_ready_slot=*/-1,
-                                         /*draft_condition_ready_is_target=*/false,
-                                         /*request_batch=*/1,
-                                         /*position_ids_override=*/nullptr,
-                                         /*position_ids_device_override=*/nullptr))
+                    token_batch.data(),
+                    direct_cpu_prefill_width,
+                    state_.hidden.get(),
+                    position_offset + 1,
+                    "mtp_shifted_prefill",
+                    true,
+                    BufferId::HIDDEN_STATE,
+                    /*defer_final_sync=*/false,
+                    /*draft_condition_tokens_device=*/nullptr,
+                    /*draft_condition_ready_slot=*/-1,
+                    /*draft_condition_ready_is_target=*/false,
+                    /*request_batch=*/1,
+                    /*position_ids_override=*/nullptr,
+                    /*position_ids_device_override=*/nullptr))
             {
                 return false;
             }
@@ -422,8 +437,60 @@ namespace llaminar2
                 1.0,
                 perfPhaseName(),
                 state_.device_id.toString(),
-                {{"rows", std::to_string(batch_rows)}});
-            row += batch_rows;
+                {{"rows", std::to_string(direct_cpu_prefill_width)}});
+        }
+        else
+        {
+            std::vector<int32_t> token_batch(
+                static_cast<size_t>(mtp_sidecar_condition_token_slot_width_));
+            for (int row = 0; row + 1 < logical_seq_len;)
+            {
+                const int remaining_rows = (logical_seq_len - 1) - row;
+                const int batch_rows = std::min(
+                    mtp_sidecar_condition_token_slot_width_,
+                    remaining_rows);
+                const bool hidden_rows_ready =
+                    selectMTPTerminalHiddenRows(
+                        row,
+                        batch_rows,
+                        seq_len,
+                        /*stream=*/nullptr);
+                if (!hidden_rows_ready)
+                {
+                    return false;
+                }
+                for (int i = 0; i < batch_rows; ++i)
+                {
+                    token_batch[static_cast<size_t>(i)] =
+                        static_cast<int32_t>(tokens[row + 1 + i]);
+                }
+                if (!executeMTPDepth0Batched(
+                                             token_batch.data(),
+                                             batch_rows,
+                                             state_.prefix_terminal_hidden.get(),
+                                             position_offset + row + 1,
+                                             "mtp_shifted_prefill",
+                                             true,
+                                             BufferId::PREFIX_TERMINAL_HIDDEN,
+                                             /*defer_final_sync=*/false,
+                                             /*draft_condition_tokens_device=*/nullptr,
+                                             /*draft_condition_ready_slot=*/-1,
+                                             /*draft_condition_ready_is_target=*/false,
+                                             /*request_batch=*/1,
+                                             /*position_ids_override=*/nullptr,
+                                             /*position_ids_device_override=*/nullptr))
+                {
+                    return false;
+                }
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "shifted_prefill_sidecar_batches",
+                    1.0,
+                    perfPhaseName(),
+                    state_.device_id.toString(),
+                    {{"rows", std::to_string(batch_rows)}});
+                row += batch_rows;
+            }
         }
 
         /*

@@ -405,7 +405,11 @@ namespace llaminar2
             reqs.buffers.push_back({speculativeStateSlotsBufferName(),
                                     footprint.slot_bytes,
                                     256,
-                                    true});
+                                    true,
+                                    WorkspaceExecutionRegime::Any,
+                                    params_.device_id.is_cpu()
+                                        ? WorkspaceContentLifetime::SerialGraphFamily
+                                        : WorkspaceContentLifetime::ParticipantExecution});
             if (params_.device_id.is_gpu())
             {
                 reqs.buffers.push_back({speculativeStateWorkBufferName(),

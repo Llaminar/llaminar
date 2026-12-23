@@ -1463,6 +1463,7 @@ namespace llaminar2
             mtp_sidecar_depth0_chained_cache_.invalidate();
             mtp_sidecar_depth0_chained_device_token_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_cache_.invalidate();
+            mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_device_token_cache_.invalidate();
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
             {
@@ -2070,6 +2071,7 @@ namespace llaminar2
             mtp_sidecar_depth0_chained_cache_.invalidate();
             mtp_sidecar_depth0_chained_device_token_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_cache_.invalidate();
+            mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_device_token_cache_.invalidate();
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
                 cache->invalidate();
@@ -2389,7 +2391,9 @@ namespace llaminar2
                 reject("layer graph cache");
         for (const auto *cache : {&mtp_sidecar_depth0_cache_, &mtp_sidecar_depth0_device_token_cache_,
                  &mtp_sidecar_depth0_chained_cache_, &mtp_sidecar_depth0_chained_device_token_cache_,
-                 &mtp_sidecar_depth0_kv_only_cache_, &mtp_sidecar_depth0_kv_only_device_token_cache_})
+                 &mtp_sidecar_depth0_kv_only_cache_,
+                 &mtp_sidecar_depth0_kv_only_cpu_prefill_cache_,
+                 &mtp_sidecar_depth0_kv_only_device_token_cache_})
             if (cache->graph)
                 reject("scalar MTP sidecar graph cache");
         for (const auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)

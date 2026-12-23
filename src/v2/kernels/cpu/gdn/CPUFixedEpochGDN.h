@@ -699,7 +699,9 @@ namespace llaminar2::cpu_gdn_epoch
             {
                 // slice_matrix is already contiguous 16 KiB in L1d — flush in place with zero copy.
 #if defined(__AVX512F__)
-                if (activeISALevel() == ISALevel::AVX512 && slice_cols == 32)
+                if (activeISALevel() == ISALevel::AVX512 && slice_cols == 16)
+                    flushTile<SIMD512, 1>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
+                else if (activeISALevel() == ISALevel::AVX512 && slice_cols == 32)
                     flushTile<SIMD512, 2>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
                 else
 #endif

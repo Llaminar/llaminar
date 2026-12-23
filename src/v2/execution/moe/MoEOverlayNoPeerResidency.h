@@ -127,10 +127,14 @@ namespace llaminar2
         MoEOverlayAuthorityExecutionKind authority_;
     };
     /**
-     * @brief Recognize the only routed target of a homogeneous GPU shard cohort.
+     * @brief Recognize the only routed target of a homogeneous GPU or CPU shard cohort.
      *
-     * This shape excludes movement storage at capacity admission. The runtime
-     * separately authenticates complete resident source rows after quotas seal.
+     * Covers both rank-local homogeneous GPU TP cohorts and node-local
+     * homogeneous CPU TP cohorts where every logical expert is permanently
+     * intermediate-sharded across the sole continuation domain with no
+     * alternate routed tier. This shape excludes movement storage at capacity
+     * admission. The runtime separately authenticates complete resident source
+     * rows after quotas seal.
      */
     [[nodiscard]] inline bool hasStationaryTensorShardTopology(
         const MoERoutedExpertPlacementPlan &plan) noexcept
@@ -142,16 +146,26 @@ namespace llaminar2
         const auto domain = std::find_if(plan.domains.begin(), plan.domains.end(),
             [&](const auto &candidate) { return candidate.name == plan.continuation_domain; });
         if (domain == plan.domains.end() || domain->participants.size() < 2 ||
-            domain->scope != ExecutionDomainScope::RANK_LOCAL || domain->owner_rank < 0 ||
             domain->routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
             domain->routed_phase_policy != RoutedExpertPhasePolicy::Uniform ||
             domain->routed_decode_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner ||
             domain->routed_prefill_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner)
             return false;
         const auto backend = domain->participants.front().device_type;
-        return std::all_of(domain->participants.begin(), domain->participants.end(), [&](const auto &participant) {
-            return participant.isGPU() && participant.device_type == backend;
-        });
+        if (domain->scope == ExecutionDomainScope::RANK_LOCAL && domain->owner_rank >= 0)
+        {
+            return std::all_of(domain->participants.begin(), domain->participants.end(), [&](const auto &participant) {
+                return participant.isGPU() && participant.device_type == backend;
+            });
+        }
+        if (domain->scope == ExecutionDomainScope::NODE_LOCAL &&
+            domain->world_ranks.size() == domain->participants.size())
+        {
+            return std::all_of(domain->participants.begin(), domain->participants.end(), [](const auto &participant) {
+                return participant.isCPU();
+            });
+        }
+        return false;
     }
 
     /** @brief Authenticate complete original sharded residency with no alternate routed target. */

@@ -223,7 +223,32 @@ namespace llaminar2
             const float *A_log, const float *dt_bias,
             float *output, float *state,
             int n_k_heads, int n_heads, int d_k, int d_v,
-            int global_v_head_offset, bool use_qk_l2norm);
+            int global_v_head_offset, bool use_qk_l2norm,
+            void (*post_head_fn)(int head, void *user_ctx) = nullptr,
+            void *post_head_ctx = nullptr);
+
+        /**
+         * @brief Pre-size multi-row grouped verifier scratch and shared-epoch metadata on thread 0.
+         */
+        bool prepareMergedVerifierScratch(int live_rows, int n_k_heads, int n_heads, int d_k, int d_v);
+
+        /**
+         * @brief Execute multi-row merged-QKV grouped verifier recurrence inside an active OpenMP team.
+         * @pre @ref prepareMergedVerifierScratch succeeded on thread 0 before the team started.
+         * @details Preserves exact bitwise arithmetic of @ref chunkForwardMergedQKVWithStateSnapshots
+         *          with zero extra OpenMP forks and optional fused per-head post-processing.
+         */
+        bool executeMergedVerifierInTeam(
+            const float *merged_qkv, int qkv_stride,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output, float *state,
+            int seq_len, int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm,
+            float *state_snapshots, int snapshot_stride_floats,
+            int max_snapshot_rows,
+            void (*post_head_fn)(int head, void *user_ctx) = nullptr,
+            void *post_head_ctx = nullptr);
 
     private:
         /** @brief Same-kernel per-call telemetry, reset/reduced/published by its existing team. */
