@@ -84,6 +84,8 @@ namespace llaminar2::deepseek4::cuda
                 throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow cannot read a route cohort");
             if (reinterpret_cast<std::uintptr_t>(wo.output) % sizeof(float2))
                 throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow reads the low-rank row in pairs");
+            if (!h.read.gain || reinterpret_cast<std::uintptr_t>(h.read.gain) % sizeof(float2))
+                throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow reads the norm weights in pairs");
             struct Range
             {
                 const char *role;

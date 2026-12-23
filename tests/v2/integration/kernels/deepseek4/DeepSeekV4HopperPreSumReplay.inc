@@ -402,6 +402,9 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 auto odd = output;
                 ++odd.lowRank.output;
                 ASSERT_THROW((void)prepare(inv, sparse, odd), std::invalid_argument);
+                auto oddGain = inv; // The kernel reads the norm weights in pairs: a GPU traps on an odd address, a CPU does not.
+                ++oddGain.read.gain;
+                ASSERT_THROW((void)prepare(oddGain, sparse, output), std::invalid_argument);
             }
             auto shortOut = output;
             shortOut.partial = output.partial.first(hidden - 1);
