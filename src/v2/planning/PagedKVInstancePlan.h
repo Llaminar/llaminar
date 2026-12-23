@@ -76,6 +76,7 @@ struct PagedKVInstancePlan
      * PrefixHostTier line (hybrid prefix reuse only). Zero is valid: every
      * request then prefills fresh. */
     std::size_t recurrent_checkpoint_images = 0;
+    std::size_t recurrent_image_bytes = 0; ///< Size of one image; 0 when the model has no such state.
     /** @brief Idle prompts this instance can retain besides one per seat. */
     std::size_t idle_prefixes = 0;
     /** @brief FP32 vocabulary rows priced for retained prompts (at least one per seat when enabled). */

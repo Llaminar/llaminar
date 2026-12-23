@@ -8,7 +8,6 @@
  * points in a rapidly changing model-load lifecycle.
  */
 
-#include "utils/NUMATopology.h"
 #include "HostMemoryCapacity.h"
 #include "utils/NUMATopology.h"
 #include <stdexcept>

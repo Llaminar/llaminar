@@ -3181,6 +3181,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 complete.add(PhysicalMemoryOwner::PrefixHostTier, terminal_bytes + image_bytes);
             packed->terminal_rows = terminal_rows;
             packed->recurrent_checkpoint_images = images;
+            packed->recurrent_image_bytes = seat_bytes;
             packed->retained_state_bytes = terminal_bytes + image_bytes;
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));

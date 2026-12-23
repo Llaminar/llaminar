@@ -3545,6 +3545,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                          << " idle prompts, " << admitted_packed_serving_kv_->terminal_rows << " terminal rows");
             if (const auto images = admitted_packed_serving_kv_->recurrent_checkpoint_images)
                 LOG_INFO("Recurrent prefix checkpoints: " << images << " images in the same RAM budget");
+            else if (const auto image = admitted_packed_serving_kv_->recurrent_image_bytes)
+                LOG_WARN("The prefix cache will not reuse any prompt: one saved state of this model takes "
+                         << (image >> 20) + 1 << " MB, and a quarter of the pool may hold such states. Use at least "
+                         << "--prefix-cache-ram-budget-mb " << 4 * ((image >> 20) + 1) << ", or --no-prefix-cache");
         }
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);

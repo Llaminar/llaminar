@@ -620,6 +620,7 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     ASSERT_TRUE(tight.fits());
     EXPECT_LT(tight.packedCPUServingKV()->idle_prefixes, 256u);
     EXPECT_EQ(tight.packedCPUServingKV()->recurrent_checkpoint_images, 0u);
+    EXPECT_GT(tight.packedCPUServingKV()->recurrent_image_bytes, 0u) << "the server warns that nothing is reused";
     EXPECT_EQ(tight.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
 }
 
