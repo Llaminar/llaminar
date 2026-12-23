@@ -16,9 +16,12 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
     const auto device = llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(projection::prepareNativeIQGridTablesCUDA(ordinal));
+    enum class Storage { FP32, BF16, Q8 };
+    // The wide geometry has the K extents of the BF16 row tiles; the narrow one always takes the general entry.
+    const auto replay = [&]<int hidden, int queryRank, int rank, bool RowTiles>(std::initializer_list<Storage> storages) {
     // Twenty heads fill one head tile and part of a second one. Every width is at most one compressor carry.
-    constexpr int hc = 4, hidden = 256, mixWidth = (hc + 2) * hc, queryRank = 256, heads = 20, dim = 128, ropeDim = 64;
-    constexpr int groups = 2, groupWidth = heads * dim / groups, rank = 64, reduction = groups * rank;
+    constexpr int hc = 4, mixWidth = (hc + 2) * hc, heads = 20, dim = 128, ropeDim = 64;
+    constexpr int groups = 2, groupWidth = heads * dim / groups, reduction = groups * rank;
     constexpr int indexHeads = 20, indexDim = 128, window = 128, topK = 128, context = 4096, maxRows = 6;
     constexpr std::uint64_t generation = 23u;
     constexpr float guard = -911.f, eps = 1e-6f;
@@ -38,8 +41,7 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
     static_assert(verifierSparseRowSplits(0, window, 0, 0).liveSplits == 1 && verifierSparseRowSplits(126, window, 128, 0).liveSplits == 4 &&
         verifierSparseRowSplits(127, window, 128, 0).liveSplits == 3);
 
-    enum class Storage { FP32, BF16, Q8 };
-    for (const auto storage : {Storage::FP32, Storage::BF16, Storage::Q8})
+    for (const auto storage : storages)
     for (const int ratio : {0, 128, 4})
     {
         SCOPED_TRACE(::testing::Message() << "storage " << int(storage) << ", ratio " << ratio);
@@ -255,6 +257,7 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
             detached.lowRank.input = grouped.queryB.data;
             EXPECT_THROW((void)prepare(banks, detached), std::invalid_argument);
             const auto program = prepare(banks, output);
+            ASSERT_EQ(program.usesRowTiles(), RowTiles);
             llaminar2::CUDAGraphCapture joined(stream_, ordinal);
             ASSERT_TRUE(joined.beginCapture());
             program.record(stream_, generation);
@@ -372,5 +375,8 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
             }
         }
     }
+    };
+    ASSERT_NO_FATAL_FAILURE((replay.template operator()<256, 256, 64, false>({Storage::FP32, Storage::BF16, Storage::Q8})));
+    ASSERT_NO_FATAL_FAILURE((replay.template operator()<1024, 512, 256, true>({Storage::BF16})));
 }
 #endif

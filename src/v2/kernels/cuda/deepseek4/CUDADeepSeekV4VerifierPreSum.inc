@@ -8,6 +8,7 @@
  */
 #include "CUDADeepSeekV4VerifierPreSum.h"
 #include "CUDADeepSeekV4VerifierRawPack.cuh"
+#include "CUDADeepSeekV4VerifierRowTile.cuh"
 #include "kernels/deepseek4/DeepSeekV4VerifierScratchGeometry.h"
 
 namespace llaminar2::deepseek4
@@ -285,6 +286,35 @@ namespace
         publishVerifierHistory(a, v, rows, verifierPreSumShared, grid);
         wave::publishResidentProjectionWave<domain, false, form>(v.output.output, v.output.bank, rows, scratch.output.projection, grid);
     }
+
+    /**
+     * @brief The same half layer when all four projection waves are BF16, with the row tiles of serial decode's latency.
+     * @details Same phases, joins and arithmetic as the general entry; only the delivery of the operands differs.
+     */
+    extern "C" __global__ __launch_bounds__(cuda_detail::kThreads) void deepSeekV4VerifierPreSumBF16(
+        const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ VerifierPreSumArguments v)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.physicalRows());
+        if (const int start = verifierFrontier(v); start < 0 || start > v.sparse.contextLimit - v.sparse.rows || a.rawFinish.positions[0] != start)
+            cuda_detail::invalidDeviceState();
+        extern __shared__ __align__(16) std::uint8_t verifierPreSumShared[];
+        auto &scratch = *reinterpret_cast<VerifierPreSumScratch *>(verifierPreSumShared);
+        const auto grid = cooperative_groups::this_grid();
+        publishPriorFFN(a, rows, grid);
+        verifier_rows::publish(a.mix, rows);
+        grid.sync();
+        hc_warp::publishRows(a.read, rows, scratch.ingress.hcWarp);
+        grid.sync();
+        verifier_rows::publish(a.normalized, rows);
+        grid.sync();
+        finishIngressBottleneckAndRaw(a, rows, scratch.ingress.head);
+        grid.sync();
+        verifier_rows::publish(a.query, rows);
+        grid.sync();
+        publishVerifierHistory(a, v, rows, verifierPreSumShared, grid);
+        verifier_rows::publish(v.output.output, rows);
+        grid.sync();
+    }
 }
 
 struct VerifierPreSumProgram::Impl
@@ -293,6 +323,7 @@ struct VerifierPreSumProgram::Impl
     VerifierPreSumArguments banks;
     NativeCooperativeKernelAdmission native;
     unsigned blocks;
+    bool rowTiles;
 };
 
 VerifierPreSumProgram VerifierPreSumProgram::prepare(DeviceId device, const DecodeIngressBinding &ingress,
@@ -349,11 +380,14 @@ VerifierPreSumProgram VerifierPreSumProgram::prepare(DeviceId device, const Deco
         shared = std::max(shared, sizeof(cuda_detail::IndexerDotScratch) + requireVerifierIndexer(i));
         v.select = i;
     }
-    const auto native = Native::prepare(device, reinterpret_cast<const void *>(deepSeekV4VerifierPreSum), cuda_detail::kThreads,
+    const bool rowTiles = verifier_rows::admits(a.mix) && verifier_rows::admits(a.normalized) && verifier_rows::admits(a.query) &&
+        verifier_rows::admits(v.output.output);
+    const auto native = Native::prepare(device, rowTiles ? reinterpret_cast<const void *>(deepSeekV4VerifierPreSumBF16)
+        : reinterpret_cast<const void *>(deepSeekV4VerifierPreSum), cuda_detail::kThreads,
         shared, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
     const auto resident = native.maximumGrid(), live = static_cast<unsigned>(rows);
     const auto blocks = std::min(resident, std::max(prefillIngressGrid(a, live, resident), post_attention::prefillProjectionWork(v.output, live)));
-    return VerifierPreSumProgram(std::make_shared<const Impl>(Impl{a, v, native, blocks}));
+    return VerifierPreSumProgram(std::make_shared<const Impl>(Impl{a, v, native, blocks, rowTiles}));
 }
 
 void VerifierPreSumProgram::record(void *stream, std::uint64_t generation) const
@@ -365,4 +399,6 @@ void VerifierPreSumProgram::record(void *stream, std::uint64_t generation) const
 }
 
 unsigned VerifierPreSumProgram::blocks() const noexcept { return impl_->blocks; }
+
+bool VerifierPreSumProgram::usesRowTiles() const noexcept { return impl_->rowTiles; }
 } // namespace llaminar2::deepseek4::cuda

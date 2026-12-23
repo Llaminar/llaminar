@@ -52,6 +52,8 @@ namespace llaminar2::deepseek4::cuda
         void record(void *stream, std::uint64_t generation) const;
         /** @return Blocks of the launch. */
         [[nodiscard]] unsigned blocks() const noexcept;
+        /** @return Whether all projections are aligned BF16 matrices and run on the tiles without a block barrier per K step. */
+        [[nodiscard]] bool usesRowTiles() const noexcept;
 
     private:
         struct Impl;
