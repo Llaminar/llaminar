@@ -4175,9 +4175,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 return false;
             if (inv.cohort_slot_sums)
             {
+                // Without a device count every captured row is live: one decode row, or one fixed verifier width.
                 const auto &rc = inv.route_consume;
                 return inv.has_route_fold && inv.top_k > 0 && !inv.has_shared_gate && !inv.fuse_peer_shared_reduce &&
-                    !inv.fuse_direct_p2p_broadcast && !inv.slot_remote_tag && (inv.live_rows || inv.row_capacity == 1) &&
+                    !inv.fuse_direct_p2p_broadcast && !inv.slot_remote_tag &&
                     inv.return_lane_count < UINT32_MAX && rc.physical_rows == static_cast<unsigned>(inv.row_capacity) &&
                     rc.top_k == static_cast<unsigned>(inv.top_k) && rc.d_model == static_cast<unsigned>(inv.d_model) &&
                     rc.validCohortSum(inv.cohort_slot_sums);
@@ -4280,8 +4281,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
         MappedOverlayReturnFoldGateInvocation arg = inv;
         void *args[] = {&arg};
-        // Fixed M1 has no selector: its mandatory ticket and peer CTAs share
-        // the live fragment tiles. Even a fully CPU-routed token needs those CTAs.
+        // A fixed width has no selector: its mandatory ticket and peer CTAs share
+        // the live fragment tiles. Even fully CPU-routed rows need those CTAs.
         const dim3 grid(inv.cohort_slot_sums ? std::min(max_coop_ctas, acquire_ctas) : ctas);
         const dim3 block(kRegion2Threads, 1u, 1u);
         const auto cuda_stream = static_cast<cudaStream_t>(stream);

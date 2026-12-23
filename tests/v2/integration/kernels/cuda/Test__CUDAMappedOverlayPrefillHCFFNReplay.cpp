@@ -640,7 +640,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         bool fuse_peer_shared_reduce;
         bool cohort = false;
     };
-    const std::array<R2Case, 12> cases = {{
+    const std::array<R2Case, 13> cases = {{
         {"M1_Peer1_FP32_SharedGate",                 1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
         {"M1_Peer1_FP32_FusedPeerSharedGate",        1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M8_Peer1_FP32_SharedGate",                 8,  8,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
@@ -652,6 +652,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         {"M64_Live13_Peer1_Fixed16_FusedPeerShared", 64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true},
         {"M1_RawCohort", 1, 1, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
         {"M2_RawCohort", 2, 2, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
+        {"M6_RawCohort", 6, 6, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true}, // More than 32 slots.
         {"M257_RawCohort", 257, 257, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
     }};
 
@@ -1153,10 +1154,10 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             d_peer_ctrl.uploadOne(prior, s.stream);
         }
 
-        if (M == 1)
+        if (M <= 6)
         {
-            // Fixed decode has no live-row selector. The sole peer progress
-            // block must cover every tile of every owned slot, or just the epoch.
+            // Fixed decode and a fixed verifier width have no live-row selector. The sole peer
+            // progress block must cover every tile of every owned slot, or just the epoch.
             auto fixed = publish;
             fixed.counted_rows = nullptr;
             fixed.counted_top_k = 0;
@@ -1167,7 +1168,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&fixed, ordinal, s.stream));
             ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
             requireCUDA(cudaStreamEndCapture(s.stream, &decode.graph), "end fixed cohort");
-            ASSERT_EQ(countCapturedKernelNodes(decode.graph), 2u);
+            // Beyond 32 slots the sender opens and closes its epoch in kernels of their own.
+            ASSERT_EQ(countCapturedKernelNodes(decode.graph), total_slots <= 32u ? 2u : 4u);
             std::size_t count = 0;
             requireCUDA(cudaGraphGetNodes(decode.graph, nullptr, &count), "count fixed nodes");
             nodes.resize(count);
@@ -1182,7 +1184,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                 cudaKernelNodeAttrValue cooperative{};
                 requireCUDA(cudaGraphKernelNodeGetParams(node, &work), "fixed work");
                 requireCUDA(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeCooperative, &cooperative), "fixed role");
-                EXPECT_EQ(work.gridDim.x, 1u);
+                if (cooperative.cooperative || total_slots <= 32u) EXPECT_EQ(work.gridDim.x, 1u);
+                else EXPECT_LE(work.gridDim.x, total_slots);
                 cooperatives += cooperative.cooperative != 0;
             }
             EXPECT_EQ(cooperatives, 1u);
