@@ -293,10 +293,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (collective != MTPTerminalLogitsCollective::None &&
         (!output.gathered_logits || output.gathered_logits != arena_->getTensor(BufferId::MTP_LOGITS_GATHERED)))
         throw std::invalid_argument("QFN predictor terminal gather requires its exact admitted target vocabulary role");
+    const bool single_gpu_compact_argmax =
+        collective == MTPTerminalLogitsCollective::None &&
+        (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
     const bool use_compact_shard_argmax =
         input.compact_shard_argmax &&
         device.is_gpu() &&
-        collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+        (collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
+         single_gpu_compact_argmax) &&
         input.argmax_partial_values_device &&
         input.argmax_partial_indices_device &&
         input.argmax_partial_capacity >= 1;
@@ -306,12 +310,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (use_fused_lm_head_argmax)
     {
         fused_shard_argmax = LMHeadStage::FusedShardLocalArgmax{
-            .pairs_output = output.gathered_logits,
-            .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+            .pairs_output = single_gpu_compact_argmax ? output.logits : output.gathered_logits,
+            .vocab_offset = single_gpu_compact_argmax ? 0 : (config_.tp_device_idx * config_.vocab_local),
             .argmax_partial_values_device = input.argmax_partial_values_device,
             .argmax_partial_indices_device = input.argmax_partial_indices_device,
             .argmax_partial_capacity = input.argmax_partial_capacity,
-            .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+            .pairs_output_buffer_id = single_gpu_compact_argmax ? BufferId::MTP_LOGITS : BufferId::MTP_LOGITS_GATHERED,
             .pack_shard_top2_confidence = device.is_cuda(),
         };
     }
@@ -322,7 +326,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const bool use_shadow_screen =
         use_fused_lm_head_argmax &&
         !rows.tokens().countOwner() &&
-        config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+        (single_gpu_compact_argmax || (config_.tp_ctx && config_.tp_ctx->degree() > 1)) &&
         LMHeadStage::isPreparedWeightEligibleForShadowScreen(
             config_.lm_head_shadow_screen_policy,
             prepared_weight_store_,
@@ -337,7 +341,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     bool fuse_rocm_pp_ag = false;
 #ifdef HAVE_ROCM
     PeerPushBinding rocm_pp{};
-    if (use_shadow_screen)
+    if (use_shadow_screen && !single_gpu_compact_argmax)
     {
         const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
         if (device.is_rocm() &&
@@ -393,6 +397,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
             head_ready, phase_a, config_.lm_head_shadow_screen_policy);
+    }
+    else if (use_shadow_screen && single_gpu_compact_argmax)
+    {
+        auto single_phase = *fused_shard_argmax;
+        single_phase.shadow_phase = LMHeadStage::ShadowScreenPhase::SingleStageFull;
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, single_phase, config_.lm_head_shadow_screen_policy);
     }
     else if (use_shadow_screen)
     {

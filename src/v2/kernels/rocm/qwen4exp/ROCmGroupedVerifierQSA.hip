@@ -248,6 +248,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
          (bound.local_kv_heads == 1 &&
           bound.local_q_heads == 12 && bound.wq.n == 6144));
 
+    bool selected_compact1 = false;
     if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
@@ -355,7 +356,10 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
             ? detail::getQSAPreVerifierCompact1Kernel2048Fast(bound.wq.quantised.codebook_id, bound.local_q_heads)
             : detail::getQSAPreVerifierCompact1KernelFast(bound.wq.quantised.codebook_id);
         if (compact1_fn)
+        {
             fn = compact1_fn;
+            selected_compact1 = true;
+        }
     }
     else if (dense_fa_m1_geometry_ok && bound.has_mtp_input_mix &&
              !bound.hc.has_previous_write &&
@@ -375,6 +379,20 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
         fn = detail::getDenseFAM1PreVerifierKernelFast();
     }
 
+    if (bound.has_no_ranking_indexer)
+    {
+        const auto &idx = bound.no_ranking_indexer;
+        if (!selected_compact1 || bound.row_capacity != 1 ||
+            idx.query_demand != qwen4exp::QwenSparseQueryDemand::ProvenNoRanking ||
+            idx.transaction_prior != nullptr || idx.rotary_dim != 64 ||
+            !idx.raw_keys || !idx.partial_keys || !idx.pooled_keys || !idx.key_norm ||
+            !idx.selected || !idx.selected_count || idx.block_capacity <= 0)
+        {
+            if (prev_device >= 0 && prev_device != device_ordinal)
+                (void)hipSetDevice(prev_device);
+            return hipErrorInvalidValue;
+        }
+    }
     if (uses_gen)
     {
         const std::string cb_sig =
@@ -589,6 +607,26 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     const unsigned grid_blocks = use_densefa_m1_post
         ? static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid)
         : std::max(1u, static_cast<unsigned>(usable_cus) * per_cu);
+    if (bound.has_fused_attn_reduce)
+    {
+        if (!use_densefa_m1_post || fn != detail::getDenseFAM1PostVerifierKernelFast() ||
+            grid_blocks != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
+            launch_threads != 1024 || bound.row_capacity != 1 ||
+            (bound.feature_dim % 256) != 0 || (bound.feature_dim >> 8) >= static_cast<int>(grid_blocks) - 1 ||
+            !bound.fused_gpu_partials || !bound.fused_selected_count)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
+    if (bound.has_fused_commit_partial)
+    {
+        if (!bound.has_fused_attn_reduce || !bound.fused_commit_replay ||
+            !bound.fused_commit_prior_partial || !bound.fused_commit_raw_keys ||
+            !bound.fused_commit_partial_keys)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
     if (bound.inline_out_peer_push_enabled)
     {
         const auto &pp = bound.inline_out_peer_push;

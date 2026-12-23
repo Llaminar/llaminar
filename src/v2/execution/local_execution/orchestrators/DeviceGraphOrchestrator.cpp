@@ -4808,9 +4808,14 @@ namespace llaminar2
             .spans_multiple_global_ranks = global_tp && global_tp->degree() > 1,
             .native_local_gpu_tp = cfg.hasNativeLocalVocabularyGather(),
         });
+        const bool tp_compact_argmax =
+            collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2;
+        const bool single_gpu_compact_argmax =
+            collective == MTPTerminalLogitsCollective::None &&
+            (cfg.tp_ctx == nullptr || cfg.tp_ctx->degree() == 1);
         return (cfg.flash_next != nullptr || cfg.nemochonk != nullptr) &&
-               collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
-               cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2 &&
+               (tp_compact_argmax || single_gpu_compact_argmax) &&
                !mtp_request_penalty_policy_.enabled() &&
                mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction &&
                argmax_partial_vals_dev_ != nullptr &&

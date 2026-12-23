@@ -1167,7 +1167,7 @@ namespace llaminar2
         int pair_stride)
     {
         if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
-            participants < 2 || !out_value_device || !out_index_device ||
+            participants < 1 || !out_value_device || !out_index_device ||
             !chain_condition_token_device || !chain_position_id_device ||
             chain_position_increment <= 0 || pair_stride < 2 || !stream)
         {
@@ -1202,7 +1202,7 @@ namespace llaminar2
         int output_stride)
     {
         if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
-            rows <= 0 || participants < 2 || !out_values_device || !out_indices_device ||
+            rows <= 0 || participants < 1 || !out_values_device || !out_indices_device ||
             output_stride <= 0 || !stream)
         {
             return false;

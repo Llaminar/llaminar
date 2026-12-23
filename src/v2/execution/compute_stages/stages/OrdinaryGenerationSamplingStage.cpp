@@ -42,8 +42,7 @@ void OrdinaryGenerationSamplingStage::validate() const
         publication.sampled_tokens == publication.frontier.publication_ok_flags)
         throw std::invalid_argument("OrdinaryGenerationSamplingStage: incomplete or aliased resident binding");
     if (p.compact_shard_argmax_tp_size < 0 ||
-        p.compact_shard_argmax_tp_size == 1 ||
-        (p.compact_shard_argmax_tp_size >= 2 &&
+        (p.compact_shard_argmax_tp_size >= 1 &&
          (!std::holds_alternative<Greedy>(p.policy) || p.penalties != nullptr ||
           publication.request_count != 1 ||
           publication.source != sampling_math::OrdinaryGenerationSampleSource::DecodeLogits)))
@@ -113,10 +112,11 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
                     w.partial_values, w.partial_indices, w.partial_capacity))
                 return false;
         }
-        else if (p.compact_shard_argmax_tp_size >= 2)
+        else if (p.compact_shard_argmax_tp_size >= 1)
         {
-            const float *gathered_pairs =
-                logits + NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1);
+            const float *gathered_pairs = (p.compact_shard_argmax_tp_size >= 2)
+                ? (logits + NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1))
+                : logits;
             if (!p.backend->enqueueFinalizeShardArgmaxRowsDevice(
                     gathered_pairs, 1, p.compact_shard_argmax_tp_size, nullptr,
                     w.values, samples + request, p.device_id.gpu_ordinal(), stream))

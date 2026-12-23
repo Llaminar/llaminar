@@ -149,7 +149,7 @@ namespace
             // Phase 2: HC Down [R, 4H] with Split-K & K-reduction matched to global_live / global_row_capacity!
             int down_sk = QsaContract
                 ? ((ShortChunk || global_live <= 128) ? 12 : 6)
-                : 6;
+                : ((inv.low_rank <= 256 && local_live <= 128) ? 11 : 6);
             if (down_sk > k_blocks) down_sk = (k_blocks > 0) ? k_blocks : 1;
             {
                 auto *norm_q8 = reinterpret_cast<const int8_t *>(sp(kOffNormQ8));

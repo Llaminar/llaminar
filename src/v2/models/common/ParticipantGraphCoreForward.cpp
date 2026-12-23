@@ -5,6 +5,10 @@
 
 #include "ParticipantGraphCore.h"
 #include "../../collective/ILocalPPContext.h"
+#ifdef HAVE_ROCM
+#include "../../collective/ILocalTPContext.h"
+#include "../../collective/PeerPushReduction.h"
+#endif
 #include "../../config/PipelineConfig.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
@@ -1259,9 +1263,14 @@ namespace llaminar2
             lm_layout.seq_len == config_.row_indexed_logits_row_count &&
             !input.mtp_main_terminal_logits &&
             input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+        const bool single_gpu_ordinary_argmax =
+            !use_column_parallel &&
+            lm_terminal_collective == MTPTerminalLogitsCollective::None &&
+            (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
         const bool use_ordinary_shard_argmax =
             device.is_gpu() &&
-            lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            (lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
+             single_gpu_ordinary_argmax) &&
             input.ordinary_compact_shard_argmax &&
             input.ordinary_compact_shard_argmax->valid() &&
             lm_layout.seq_len == 1 &&
@@ -1281,7 +1290,7 @@ namespace llaminar2
             const auto &binding = *input.ordinary_compact_shard_argmax;
             lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
                 .pairs_output = buffers_.logits,
-                .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
                 .argmax_partial_values_device = binding.argmax_partial_values_device,
                 .argmax_partial_indices_device = binding.argmax_partial_indices_device,
                 .argmax_partial_capacity = binding.argmax_partial_capacity,
@@ -1292,43 +1301,89 @@ namespace llaminar2
         const bool use_ordinary_shadow_screen =
             use_fused_ordinary_lm_head_argmax &&
             (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
-            config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
             LMHeadStage::isPreparedWeightEligibleForShadowScreen(
                 config_.lm_head_shadow_screen_policy,
                 prepared_weight_store_,
                 lm_params.prepared_ref,
                 lm_params.serial_equivalent_partition_width,
                 lm_params.bias_tensor);
-        if (use_ordinary_shadow_screen)
+        bool terminal_allgather_fused = false;
+        if (use_ordinary_shadow_screen && config_.tp_ctx && config_.tp_ctx->degree() > 1)
         {
+            const int gather_offset_floats = static_cast<int>(
+                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+            bool fuse_rocm_pp_ag = false;
+#ifdef HAVE_ROCM
+            PeerPushBinding rocm_pp{};
+            if (device.is_rocm() && lm_gather_rows.capacity() == 1 && gather_offset_floats >= 2)
+            {
+                const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
+                if (local_tp &&
+                    local_tp->isLocal() &&
+                    local_tp->degree() == 4 &&
+                    local_tp->exportPeerPushBinding(config_.tp_device_idx, rocm_pp) &&
+                    rocm_pp.endpoints != nullptr &&
+                    rocm_pp.abort != nullptr &&
+                    rocm_pp.layout.participants == 4 &&
+                    rocm_pp.layout.blocks >= 1u &&
+                    rocm_pp.layout.bank_elements >= 2u &&
+                    rocm_pp.rank == config_.tp_device_idx)
+                {
+                    fuse_rocm_pp_ag = true;
+                }
+            }
+#endif
             auto screen_params = lm_params;
             screen_params.fused_shard_local_argmax->shadow_phase =
                 LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+#ifdef HAVE_ROCM
+            if (fuse_rocm_pp_ag)
+            {
+                screen_params.fused_shard_local_argmax->rocm_fused_peer_push_allgather = true;
+                screen_params.fused_shard_local_argmax->rocm_peer_push_binding = rocm_pp;
+                screen_params.fused_shard_local_argmax->rocm_fused_allgather_offset_floats = gather_offset_floats;
+            }
+#endif
             graph.addNode("lm_head_shadow_screen",
                           ComputeStageFactory::createLMHead(screen_params),
                           device);
             graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
-            const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
-                .collective = lm_terminal_collective,
-                .local_logits = buffers_.logits_local,
-                .full_logits = buffers_.logits,
-                .rows = lm_gather_rows,
-                .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
-                .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
-                .device = device,
-                .stage_name = "lm_head_shadow_seed_allgather",
-                .compact_shard_argmax = true,
-            });
+            const std::string seed_gathered = fuse_rocm_pp_ag
+                ? std::string("lm_head_shadow_screen")
+                : addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                    .collective = lm_terminal_collective,
+                    .local_logits = buffers_.logits_local,
+                    .full_logits = buffers_.logits,
+                    .rows = lm_gather_rows,
+                    .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                    .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .device = device,
+                    .stage_name = "lm_head_shadow_seed_allgather",
+                    .compact_shard_argmax = true,
+                });
             lm_params.fused_shard_local_argmax->shadow_phase =
                 LMHeadStage::ShadowScreenPhase::CompactAndRefine;
             lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
-            lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
-                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+            lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = gather_offset_floats;
+#ifdef HAVE_ROCM
+            if (fuse_rocm_pp_ag)
+            {
+                lm_params.fused_shard_local_argmax->rocm_fused_peer_push_allgather = true;
+                lm_params.fused_shard_local_argmax->rocm_peer_push_binding = rocm_pp;
+                lm_params.fused_shard_local_argmax->rocm_fused_allgather_offset_floats = gather_offset_floats;
+                terminal_allgather_fused = true;
+            }
+#endif
             graph.addNode("lm_head", ComputeStageFactory::createLMHead(lm_params), device);
             graph.addDependency("lm_head", seed_gathered);
         }
         else
         {
+            if (use_ordinary_shadow_screen)
+            {
+                lm_params.fused_shard_local_argmax->shadow_phase =
+                    LMHeadStage::ShadowScreenPhase::SingleStageFull;
+            }
             graph.addNode("lm_head", ComputeStageFactory::createLMHead(lm_params), device);
             graph.addDependency("lm_head", lm_head_dependency);
         }
@@ -1372,17 +1427,20 @@ namespace llaminar2
             graph.addDependency(shard_stage_name, prev_node);
             prev_node = shard_stage_name;
         }
-        prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-            .collective = lm_terminal_collective,
-            .local_logits = buffers_.logits_local,
-            .full_logits = buffers_.logits,
-            .rows = lm_gather_rows,
-            .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
-            .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
-            .device = device,
-            .stage_name = "lm_head_allgather",
-            .compact_shard_argmax = use_shard_argmax,
-        });
+        if (!terminal_allgather_fused)
+        {
+            prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
+                .collective = lm_terminal_collective,
+                .local_logits = buffers_.logits_local,
+                .full_logits = buffers_.logits,
+                .rows = lm_gather_rows,
+                .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                .device = device,
+                .stage_name = "lm_head_allgather",
+                .compact_shard_argmax = use_shard_argmax,
+            });
+        }
 
         prev_node = addMTPVerifierOutcomeToGraph(
             graph, prev_node, graphLMHeadOutput(use_column_parallel), lm_layout.seq_len, device);
@@ -1605,9 +1663,14 @@ namespace llaminar2
                 lm_layout.seq_len == config_.row_indexed_logits_row_count &&
                 !input.mtp_main_terminal_logits &&
                 input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+            const bool single_gpu_ordinary_argmax =
+                !use_column_parallel &&
+                lm_terminal_collective == MTPTerminalLogitsCollective::None &&
+                (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
             const bool use_ordinary_shard_argmax =
                 device.is_gpu() &&
-                lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+                (lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
+                 single_gpu_ordinary_argmax) &&
                 input.ordinary_compact_shard_argmax &&
                 input.ordinary_compact_shard_argmax->valid() &&
                 lm_layout.seq_len == 1 &&
@@ -1627,7 +1690,7 @@ namespace llaminar2
                 const auto &binding = *input.ordinary_compact_shard_argmax;
                 lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
                     .pairs_output = buffers_.logits,
-                    .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                    .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
                     .argmax_partial_values_device = binding.argmax_partial_values_device,
                     .argmax_partial_indices_device = binding.argmax_partial_indices_device,
                     .argmax_partial_capacity = binding.argmax_partial_capacity,
@@ -1638,43 +1701,89 @@ namespace llaminar2
             const bool use_ordinary_shadow_screen =
                 use_fused_ordinary_lm_head_argmax &&
                 (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
-                config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
                 LMHeadStage::isPreparedWeightEligibleForShadowScreen(
                     config_.lm_head_shadow_screen_policy,
                     prepared_weight_store_,
                     lm_params.prepared_ref,
                     lm_params.serial_equivalent_partition_width,
                     lm_params.bias_tensor);
-            if (use_ordinary_shadow_screen)
+            bool terminal_allgather_fused = false;
+            if (use_ordinary_shadow_screen && config_.tp_ctx && config_.tp_ctx->degree() > 1)
             {
+                const int gather_offset_floats = static_cast<int>(
+                    NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+                bool fuse_rocm_pp_ag = false;
+#ifdef HAVE_ROCM
+                PeerPushBinding rocm_pp{};
+                if (device.is_rocm() && lm_gather_rows.capacity() == 1 && gather_offset_floats >= 2)
+                {
+                    const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
+                    if (local_tp &&
+                        local_tp->isLocal() &&
+                        local_tp->degree() == 4 &&
+                        local_tp->exportPeerPushBinding(config_.tp_device_idx, rocm_pp) &&
+                        rocm_pp.endpoints != nullptr &&
+                        rocm_pp.abort != nullptr &&
+                        rocm_pp.layout.participants == 4 &&
+                        rocm_pp.layout.blocks >= 1u &&
+                        rocm_pp.layout.bank_elements >= 2u &&
+                        rocm_pp.rank == config_.tp_device_idx)
+                    {
+                        fuse_rocm_pp_ag = true;
+                    }
+                }
+#endif
                 auto screen_params = lm_params;
                 screen_params.fused_shard_local_argmax->shadow_phase =
                     LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+#ifdef HAVE_ROCM
+                if (fuse_rocm_pp_ag)
+                {
+                    screen_params.fused_shard_local_argmax->rocm_fused_peer_push_allgather = true;
+                    screen_params.fused_shard_local_argmax->rocm_peer_push_binding = rocm_pp;
+                    screen_params.fused_shard_local_argmax->rocm_fused_allgather_offset_floats = gather_offset_floats;
+                }
+#endif
                 graph.addNode("lm_head_shadow_screen",
                               ComputeStageFactory::createLMHead(screen_params),
                               device);
                 graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
-                const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
-                    .collective = lm_terminal_collective,
-                    .local_logits = buffers_.logits_local,
-                    .full_logits = buffers_.logits,
-                    .rows = lm_gather_rows,
-                    .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
-                    .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
-                    .device = device,
-                    .stage_name = "lm_head_shadow_seed_allgather",
-                    .compact_shard_argmax = true,
-                });
+                const std::string seed_gathered = fuse_rocm_pp_ag
+                    ? std::string("lm_head_shadow_screen")
+                    : addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                        .collective = lm_terminal_collective,
+                        .local_logits = buffers_.logits_local,
+                        .full_logits = buffers_.logits,
+                        .rows = lm_gather_rows,
+                        .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                        .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                        .device = device,
+                        .stage_name = "lm_head_shadow_seed_allgather",
+                        .compact_shard_argmax = true,
+                    });
                 lm_params.fused_shard_local_argmax->shadow_phase =
                     LMHeadStage::ShadowScreenPhase::CompactAndRefine;
                 lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
-                lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
-                    NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+                lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = gather_offset_floats;
+#ifdef HAVE_ROCM
+                if (fuse_rocm_pp_ag)
+                {
+                    lm_params.fused_shard_local_argmax->rocm_fused_peer_push_allgather = true;
+                    lm_params.fused_shard_local_argmax->rocm_peer_push_binding = rocm_pp;
+                    lm_params.fused_shard_local_argmax->rocm_fused_allgather_offset_floats = gather_offset_floats;
+                    terminal_allgather_fused = true;
+                }
+#endif
                 graph.addNode("lm_head", ComputeStageFactory::createLMHead(lm_params), device);
                 graph.addDependency("lm_head", seed_gathered);
             }
             else
             {
+                if (use_ordinary_shadow_screen)
+                {
+                    lm_params.fused_shard_local_argmax->shadow_phase =
+                        LMHeadStage::ShadowScreenPhase::SingleStageFull;
+                }
                 graph.addNode("lm_head", ComputeStageFactory::createLMHead(lm_params), device);
                 graph.addDependency("lm_head", lm_head_dependency);
             }
@@ -1718,17 +1827,20 @@ namespace llaminar2
                 graph.addDependency(shard_stage_name, prev_node);
                 prev_node = shard_stage_name;
             }
-            prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-                .collective = lm_terminal_collective,
-                .local_logits = buffers_.logits_local,
-                .full_logits = buffers_.logits,
-                .rows = lm_gather_rows,
-                .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
-                .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
-                .device = device,
-                .stage_name = "lm_head_allgather",
-                .compact_shard_argmax = use_shard_argmax,
-            });
+            if (!terminal_allgather_fused)
+            {
+                prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
+                    .collective = lm_terminal_collective,
+                    .local_logits = buffers_.logits_local,
+                    .full_logits = buffers_.logits,
+                    .rows = lm_gather_rows,
+                    .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                    .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .device = device,
+                    .stage_name = "lm_head_allgather",
+                    .compact_shard_argmax = use_shard_argmax,
+                });
+            }
 
             prev_node = addMTPVerifierOutcomeToGraph(
                 graph, prev_node, graphLMHeadOutput(use_column_parallel), lm_layout.seq_len, device);

@@ -4643,7 +4643,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
     /** @brief Compact phase-exclusive static LDS layout for `groupedVerifierGDNCompact1FastKernel` (27.8 KB). */
     union alignas(16) VerifierGDN1Shared
     {
-        float prefix[2816]; // 11,264 B (P1: 256+2560; P2: 2560+17*87*4=8,476 B; P3: 768+4*44*4=1,472 B)
+        float prefix[3200]; // 12,800 B (disjoint non-aliasing H=2048 M1 HC prefix LDS)
         struct
         {
             alignas(16) std::uint8_t lds_q8[4096]; //    0..4095 (4,096 B: covers Nz <= 4096)
@@ -4663,6 +4663,15 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             float beta;
             int loop_rec;
         } rec;
+        struct
+        {
+            alignas(16) float q_row[2][160];       //  1,280 B (1-pass uniform 56-CTA Nv=32 in-place spans <= 2 heads)
+            alignas(16) float k_row[2][160];       //  1,280 B
+            alignas(16) float v_row[76];           //    304 B (73..74 rows/CTA)
+            alignas(16) float cp_slab[76][128];    // 38,912 B (total 41,808 B <= 65,536 B!)
+            float decay[2];
+            float beta[2];
+        } rec56;
     };
     static_assert(sizeof(VerifierGDN1Shared) <= 65536u, "VerifierGDN1Shared exceeds 64 KB LDS");
 #endif
@@ -4829,21 +4838,22 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     }
                 };
 
+                constexpr int kGdnAux = (Nv == 8) ? 2 : 0;
                 if constexpr (QkvCB == ZCB)
                 {
-                    ldsBroadcastProj64M1Exact<QkvCB, kQkvBpw>(
+                    ldsBroadcastProj64M1Exact<QkvCB, kQkvBpw, kGdnAux>(
                         p1_up, 0u, p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
                         shared.p4.qh_lut, shared.p4.fold, storeP1);
                 }
                 else if (is_q)
                 {
-                    ldsBroadcastProj64M1Exact<QkvCB, kQkvBpw>(
+                    ldsBroadcastProj64M1Exact<QkvCB, kQkvBpw, kGdnAux>(
                         p1_up, static_cast<std::uint32_t>(Nq), p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
                         shared.p4.qh_lut, shared.p4.fold, storeP1);
                 }
                 else
                 {
-                    ldsBroadcastProj64M1Exact<ZCB, kQkvBpw>(
+                    ldsBroadcastProj64M1Exact<ZCB, kQkvBpw, kGdnAux>(
                         p1_up, static_cast<std::uint32_t>(Nz), p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
                         shared.p4.qh_lut, shared.p4.fold, storeP1);
                 }
@@ -4858,19 +4868,21 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     runP1Tile(bid + pass * kGrid);
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
-                // Pass 3: split remaining 24 Z tiles (1,536 cols: z[2560..4095]) evenly across ALL 56 CTAs (27..28 cols/CTA)!
-                const int z_rem0 = __builtin_amdgcn_readfirstlane(2560 + (bid * 1536) / kGrid);
-                const int z_rem1 = __builtin_amdgcn_readfirstlane(2560 + ((bid + 1) * 1536) / kGrid);
-                const auto wz_up = fast_cb::hoistUniformPlanes(
-                    loadKernDesc(offsetof(Inv, w_z) + offsetof(VerifierMatrixOperand, quantised)),
-                    static_cast<std::uint32_t>(Nz));
-                ldsBroadcastProj64M1Exact<ZCB, kQkvBpw>(
-                    wz_up, static_cast<std::uint32_t>(Nz), z_rem0, z_rem1 - z_rem0,
-                    lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm, shared.p4.qh_lut, shared.p4.fold,
-                    [&](int col, float val) __attribute__((always_inline)) {
-                        asG1(phaseKernargField<Inv, float *, offsetof(Inv, z_out)>())[col] = val;
-                    });
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                // Pass 3: 48 CTAs (0..47) finish remaining 1,536 Z cols (32 cols/CTA) CONCURRENTLY with
+                //         4 CTAs (48..51) full 16-wave AB (64 cols) || 4 CTAs (52..55) FP32 Inj!
+                if (bid < 48)
+                {
+                    const int z_rem0 = __builtin_amdgcn_readfirstlane(2560 + (bid << 5));
+                    const auto wz_up = fast_cb::hoistUniformPlanes(
+                        loadKernDesc(offsetof(Inv, w_z) + offsetof(VerifierMatrixOperand, quantised)),
+                        static_cast<std::uint32_t>(Nz));
+                    ldsBroadcastProj64M1Exact<ZCB, kQkvBpw>(
+                        wz_up, static_cast<std::uint32_t>(Nz), z_rem0, 32,
+                        lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm, shared.p4.qh_lut, shared.p4.fold,
+                        [&](int col, float val) __attribute__((always_inline)) {
+                            asG1(phaseKernargField<Inv, float *, offsetof(Inv, z_out)>())[col] = val;
+                        });
+                }
             }
             else if (H == 2560 || bid < (kQCtas + kZCtas))
             {
@@ -4879,7 +4891,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
 
-            // Pass 2 on H=2560 (32-CTA Z2 || 20-CTA AB || 4-CTA Inj); on H=2048 TP4 runs concurrently in Pass 1; on 1xMI50 (Nv=32) runs after QKV/Z!
+            // Pass 2 on H=2560 (32-CTA Z2 || 20-CTA AB || 4-CTA Inj); on H=2048 TP4 runs in Pass 1; on 1xMI50 (Nv=32) runs concurrently in Pass 3!
             if constexpr (H == 2560)
             {
             if (bid < 32)
@@ -4895,14 +4907,14 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     shared.p4.qh_lut, shared.p4.fold, z_out_p);
             }
             }
-            const bool do_ab = (H == 2560) ? (bid >= 32 && bid < 52) : ((Nv == 32) ? (bid < 32) : (bid >= 48 && bid < 52));
+            const bool do_ab = (H == 2560) ? (bid >= 32 && bid < 52) : (bid >= 48 && bid < 52);
             const bool do_inj = (bid >= 52);
             if (do_ab)
             {
                 const int c_ab = (H == 2560)
                     ? ((wave == 0) ? (bid - 32) : ((wave == 1 && bid < 36) ? (20 + (bid - 32)) : -1))
                     : ((Nv == 32)
-                           ? ((wave < 2) ? (wave * 32 + bid) : -1)
+                           ? ((bid - 48) * 16 + wave)
                            : ((wave < 4) ? ((bid - 48) * 4 + wave) : -1));
                 if (c_ab >= 0)
                 {
@@ -5504,23 +5516,278 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             {
                 const bool is_inplace_fast =
                     (phaseKernargField<Inv, float *, offsetof(Inv, compact_transaction) + offsetof(gdn::GDNDenseCompactTransaction, storage)>() == nullptr);
-                const int eff_chunks = is_inplace_fast ? (Nv * 2) : kTotalRecChunks;
-                if (tid == 0)
-                    shared.rec.loop_rec = bid;
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-#pragma unroll 1
-                while (true)
+                if (__builtin_expect(is_inplace_fast, 1))
                 {
-                    const int cur_rec = __builtin_amdgcn_readfirstlane(shared.rec.loop_rec);
-                    if (cur_rec >= eff_chunks)
-                        break;
-                    runRecChunk(cur_rec, is_inplace_fast);
+                    // 1-pass uniform 56-CTA in-place recurrence for Nv=32 (4,096 rows / 56 = 73..74 rows/CTA, <= 2 heads/CTA)!
+                    const int g0 = __builtin_amdgcn_readfirstlane((bid * (Nv * 128)) / kGrid);
+                    const int g1 = __builtin_amdgcn_readfirstlane(((bid + 1) * (Nv * 128)) / kGrid);
+                    const int g_cnt = __builtin_amdgcn_readfirstlane(g1 - g0); // 73 or 74 <= 76
+                    const int h0 = __builtin_amdgcn_readfirstlane(g0 >> 7);
+                    const int h1 = __builtin_amdgcn_readfirstlane((g1 - 1) >> 7);
+                    const bool has_h1 = (h1 != h0);
+                    const float *gdn_in = phaseKernargField<Inv, float *, offsetof(Inv, gdn_recurrence_in)>();
+                    float *rec_mut_base = phaseKernargField<Inv, float *, offsetof(Inv, rec_state_mut)>();
+
+                    auto stageHeadQK = [&](int slot, int h_idx) __attribute__((always_inline)) {
+                        int src_h = (h_idx + phaseKernargField<Inv, int, offsetof(Inv, global_v_offset)>()) % Nk;
+                        if (src_h < 0) src_h += Nk;
+                        const float *q_ptr = gdn_in + static_cast<std::size_t>(src_h) * 128u;
+                        const float *k_ptr = q_ptr + static_cast<std::size_t>(key_span);
+                        const float q0 = __uint_as_float(fast_cb::loadG32<false>(q_ptr + lane));
+                        const float q1 = __uint_as_float(fast_cb::loadG32<false>(q_ptr + lane + 64));
+                        const float k0 = __uint_as_float(fast_cb::loadG32<false>(k_ptr + lane));
+                        const float k1 = __uint_as_float(fast_cb::loadG32<false>(k_ptr + lane + 64));
+                        const bool use_l2 = phaseKernargField<Inv, bool, offsetof(Inv, use_qk_l2norm)>();
+                        float q_inv = rsqrtf(128.0f);
+                        float k_inv = 1.0f;
+                        if (use_l2)
+                        {
+#pragma clang fp contract(off)
+                            float qs0 = q0 * q0, qs1 = q1 * q1;
+                            float ks0 = k0 * k0, ks1 = k1 * k1;
+                            qs0 += __shfl_xor(qs0, 32); qs1 += __shfl_xor(qs1, 32);
+                            ks0 += __shfl_xor(ks0, 32); ks1 += __shfl_xor(ks1, 32);
+                            qs0 += swizzleXorFloat1024<16>(qs0); qs1 += swizzleXorFloat1024<16>(qs1);
+                            ks0 += swizzleXorFloat1024<16>(ks0); ks1 += swizzleXorFloat1024<16>(ks1);
+                            qs0 += swizzleXorFloat1024<8>(qs0); qs1 += swizzleXorFloat1024<8>(qs1);
+                            ks0 += swizzleXorFloat1024<8>(ks0); ks1 += swizzleXorFloat1024<8>(ks1);
+                            qs0 += swizzleXorFloat1024<4>(qs0); qs1 += swizzleXorFloat1024<4>(qs1);
+                            ks0 += swizzleXorFloat1024<4>(ks0); ks1 += swizzleXorFloat1024<4>(ks1);
+                            qs0 += swizzleXorFloat1024<2>(qs0); qs1 += swizzleXorFloat1024<2>(qs1);
+                            ks0 += swizzleXorFloat1024<2>(ks0); ks1 += swizzleXorFloat1024<2>(ks1);
+                            qs0 += swizzleXorFloat1024<1>(qs0); qs1 += swizzleXorFloat1024<1>(qs1);
+                            ks0 += swizzleXorFloat1024<1>(ks0); ks1 += swizzleXorFloat1024<1>(ks1);
+                            q_inv = rsqrtf(128.0f) / sqrtf((qs0 + qs1) + 1e-6f);
+                            k_inv = 1.0f / sqrtf((ks0 + ks1) + 1e-6f);
+                        }
+                        const int qk_idx0 = ((lane >> 4) * 20) + (lane & 15);
+                        shared.rec56.q_row[slot][qk_idx0] = q0 * q_inv;
+                        shared.rec56.q_row[slot][qk_idx0 + 80] = q1 * q_inv;
+                        shared.rec56.k_row[slot][qk_idx0] = use_l2 ? (k0 * k_inv) : k0;
+                        shared.rec56.k_row[slot][qk_idx0 + 80] = use_l2 ? (k1 * k_inv) : k1;
+                    };
+
+                    if (wave == 0)
+                    {
+                        stageHeadQK(0, h0);
+                    }
+                    else if (wave == 2 && has_h1)
+                    {
+                        stageHeadQK(1, h1);
+                    }
+                    else if (wave == 1)
+                    {
+                        const float *v_base = gdn_in + static_cast<std::size_t>(key_span * 2) + static_cast<std::size_t>(g0);
+                        shared.rec56.v_row[lane] = __uint_as_float(fast_cb::loadG32<false>(v_base + lane));
+                        if (lane + 64 < g_cnt)
+                            shared.rec56.v_row[lane + 64] = __uint_as_float(fast_cb::loadG32<false>(v_base + lane + 64));
+                        if (lane < (has_h1 ? 2 : 1))
+                        {
+                            const int hi_idx = (lane == 0) ? h0 : h1;
+                            const float dt_h_v = __uint_as_float(fast_cb::loadG32<false>(
+                                phaseKernargField<Inv, const float *, offsetof(Inv, dt_bias)>() + hi_idx));
+                            const float alog_h_v = __uint_as_float(fast_cb::loadG32<false>(
+                                phaseKernargField<Inv, const float *, offsetof(Inv, A_log)>() + hi_idx));
+                            const float a_raw = __uint_as_float(fast_cb::loadG32<false>(
+                                phaseKernargField<Inv, float *, offsetof(Inv, a_out)>() + hi_idx));
+                            const float b_raw = __uint_as_float(fast_cb::loadG32<false>(
+                                phaseKernargField<Inv, float *, offsetof(Inv, b_out)>() + hi_idx));
+                            const float x = a_raw + dt_h_v;
+                            const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+                            shared.rec56.decay[lane] = expf(alog_h_v * sp);
+                            shared.rec56.beta[lane] = 1.0f / (1.0f + expf(-b_raw));
+                        }
+                    }
+                    else if (wave >= 8)
+                    {
+                        const int t512 = ((wave - 8) << 6) | lane;
+                        const int n_f4 = g_cnt * 32; // 2,336 or 2,368
+                        const auto r_init = fast_cb::makeSlcBufferRsrc(
+                            rec_mut_base + static_cast<std::size_t>(g0) * 128u);
+                        auto *slab4 = reinterpret_cast<uint4 *>(shared.rec56.cp_slab[0]);
+                        const uint4 u0 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512) << 4u);
+                        const uint4 u1 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512 + 512) << 4u);
+                        const uint4 u2 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512 + 1024) << 4u);
+                        const uint4 u3 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512 + 1536) << 4u);
+                        const bool has4 = (t512 + 2048 < n_f4);
+                        uint4 u4{};
+                        if (has4)
+                            u4 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512 + 2048) << 4u);
+                        slab4[t512] = u0;
+                        slab4[t512 + 512] = u1;
+                        slab4[t512 + 1024] = u2;
+                        slab4[t512 + 1536] = u3;
+                        if (has4)
+                            slab4[t512 + 2048] = u4;
+                    }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                    if (tid == 0)
-                        shared.rec.loop_rec = cur_rec + kGrid;
-                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+                    if (wave < 10)
+                    {
+                        const int gl = tid & 7;
+                        const int seg = gl & 1;
+                        const int local_vi = tid >> 3;
+                        const int key_begin = gl << 4;
+                        const int qk_begin = gl * 20;
+                        if (local_vi < g_cnt)
+                        {
+                            const int g = g0 + local_vi;
+                            const int h_slot = ((g >> 7) != h0) ? 1 : 0;
+                            float state[16];
+                            const float4 *srow = reinterpret_cast<const float4 *>(shared.rec56.cp_slab[local_vi] + key_begin);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                const float4 r4 = srow[i];
+                                state[i * 4 + 0] = r4.x; state[i * 4 + 1] = r4.y;
+                                state[i * 4 + 2] = r4.z; state[i * 4 + 3] = r4.w;
+                            }
+                            const float decay = shared.rec56.decay[h_slot];
+                            const float beta = shared.rec56.beta[h_slot];
+                            const float4 *kp = reinterpret_cast<const float4 *>(shared.rec56.k_row[h_slot] + qk_begin);
+                            const float v_val = shared.rec56.v_row[local_vi];
+                            {
+#pragma clang fp contract(off)
+#pragma unroll
+                                for (int i = 0; i < 16; ++i)
+                                    state[i] = state[i] * decay;
+                            }
+                            float kv_7 = 0.0f;
+                            {
+#pragma clang fp contract(off)
+                                float a0 = 0.0f;
+                                if (seg == 0)
+                                {
+#pragma unroll
+                                    for (int i = 0; i < 4; ++i)
+                                    {
+                                        const float4 k4 = kp[i];
+                                        a0 = fmaf(state[i * 4 + 0], k4.x, a0);
+                                        a0 = fmaf(state[i * 4 + 1], k4.y, a0);
+                                        a0 = fmaf(state[i * 4 + 2], k4.z, a0);
+                                        a0 = fmaf(state[i * 4 + 3], k4.w, a0);
+                                    }
+                                }
+                                float a1 = __uint_as_float(static_cast<unsigned>(
+                                    __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(a0)), 0xA0, 0xF, 0xF, true)));
+                                if (seg == 1)
+                                {
+#pragma unroll
+                                    for (int i = 0; i < 4; ++i)
+                                    {
+                                        const float4 k4 = kp[i];
+                                        a1 = fmaf(state[i * 4 + 0], k4.x, a1);
+                                        a1 = fmaf(state[i * 4 + 1], k4.y, a1);
+                                        a1 = fmaf(state[i * 4 + 2], k4.z, a1);
+                                        a1 = fmaf(state[i * 4 + 3], k4.w, a1);
+                                    }
+                                }
+                                const auto shr2 = [](float v) __attribute__((always_inline)) -> float {
+                                    return __uint_as_float(static_cast<unsigned>(
+                                        __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(v)), 0x112, 0xF, 0xF, true)));
+                                };
+                                const float t0 = shr2(a1);
+                                float zero = 0.0f;
+                                __asm__ volatile("" : "+v"(zero));
+                                float acc = (zero + t0) + a1;
+                                acc = shr2(acc) + a1;
+                                acc = shr2(acc) + a1;
+                                kv_7 = acc;
+                            }
+                            const float d7 = (v_val - kv_7) * beta;
+                            const float delta = __uint_as_float(
+                                __builtin_amdgcn_ds_swizzle(__float_as_uint(d7), (7 << 5) | 0x18));
+                            float out_7 = 0.0f;
+                            {
+#pragma clang fp contract(off)
+#pragma unroll
+                                for (int i = 0; i < 4; ++i)
+                                {
+                                    const float4 k4 = kp[i];
+                                    state[i * 4 + 0] = fmaf(delta, k4.x, state[i * 4 + 0]);
+                                    state[i * 4 + 1] = fmaf(delta, k4.y, state[i * 4 + 1]);
+                                    state[i * 4 + 2] = fmaf(delta, k4.z, state[i * 4 + 2]);
+                                    state[i * 4 + 3] = fmaf(delta, k4.w, state[i * 4 + 3]);
+                                }
+                                const float4 *qp = reinterpret_cast<const float4 *>(shared.rec56.q_row[h_slot] + qk_begin);
+                                float a0 = 0.0f;
+                                if (seg == 0)
+                                {
+#pragma unroll
+                                    for (int i = 0; i < 4; ++i)
+                                    {
+                                        const float4 q4 = qp[i];
+                                        a0 = fmaf(state[i * 4 + 0], q4.x, a0);
+                                        a0 = fmaf(state[i * 4 + 1], q4.y, a0);
+                                        a0 = fmaf(state[i * 4 + 2], q4.z, a0);
+                                        a0 = fmaf(state[i * 4 + 3], q4.w, a0);
+                                    }
+                                }
+                                float a1 = __uint_as_float(static_cast<unsigned>(
+                                    __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(a0)), 0xA0, 0xF, 0xF, true)));
+                                if (seg == 1)
+                                {
+#pragma unroll
+                                    for (int i = 0; i < 4; ++i)
+                                    {
+                                        const float4 q4 = qp[i];
+                                        a1 = fmaf(state[i * 4 + 0], q4.x, a1);
+                                        a1 = fmaf(state[i * 4 + 1], q4.y, a1);
+                                        a1 = fmaf(state[i * 4 + 2], q4.z, a1);
+                                        a1 = fmaf(state[i * 4 + 3], q4.w, a1);
+                                    }
+                                }
+                                const auto shr2 = [](float v) __attribute__((always_inline)) -> float {
+                                    return __uint_as_float(static_cast<unsigned>(
+                                        __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(v)), 0x112, 0xF, 0xF, true)));
+                                };
+                                const float t0 = shr2(a1);
+                                float zero = 0.0f;
+                                __asm__ volatile("" : "+v"(zero));
+                                float acc = (zero + t0) + a1;
+                                acc = shr2(acc) + a1;
+                                acc = shr2(acc) + a1;
+                                out_7 = acc;
+                            }
+                            if (gl == 7)
+                            {
+                                asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>())[g] = out_7;
+                            }
+                            float4 *csrow = reinterpret_cast<float4 *>(shared.rec56.cp_slab[local_vi]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                csrow[(gl << 2) + i] = make_float4(
+                                    state[i * 4 + 0], state[i * 4 + 1], state[i * 4 + 2], state[i * 4 + 3]);
+                            __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                            const std::size_t g_coal0 = static_cast<std::size_t>(g) * 128u + static_cast<std::size_t>(gl << 2);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                fast_cb::storeG4NT(
+                                    reinterpret_cast<float4 *>(rec_mut_base + g_coal0 + static_cast<std::size_t>(i) * 32u),
+                                    csrow[i * 8 + gl]);
+                        }
+                    }
+                    gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 10);
                 }
-                gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (wave < (is_inplace_fast ? 8 : 4)));
+                else
+                {
+                    if (tid == 0)
+                        shared.rec.loop_rec = bid;
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+#pragma unroll 1
+                    while (true)
+                    {
+                        const int cur_rec = __builtin_amdgcn_readfirstlane(shared.rec.loop_rec);
+                        if (cur_rec >= kTotalRecChunks)
+                            break;
+                        runRecChunk(cur_rec, false);
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        if (tid == 0)
+                            shared.rec.loop_rec = cur_rec + kGrid;
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    }
+                    gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+                }
             }
             else
             {
@@ -5530,11 +5797,87 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             }
         }
 
-        // Phase 6b: Nv-CTA 1-Wave GatedRMSNorm + SingleQ8 || OutCB==8 LUT init on waves 4..7 (ZERO s_dcache_inv!)
+        // Phase 6b + 7:
+        //   - Nv == 8 (4xMI50, Nz=1024): In-CTA 8-wave GatedRMSNorm -> lds_q8/sc directly (ZERO Bar #5, ZERO global round-trip!)
+        //   - Nv != 8: Nv-CTA 1-wave GatedRMSNorm -> gdn_out_q8 -> Bar #5 -> LDS stage
         auto *raw_scratch = hc_sc.raw;
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
         auto *gdn_out_sc = reinterpret_cast<float *>(raw_scratch + tail_off + static_cast<std::size_t>(Nz));
         auto *gdn_out_sm = gdn_out_sc + static_cast<std::size_t>(Nz >> 5);
+        if constexpr (Nv == 8)
+        {
+            if (wave < 8)
+            {
+                auto *attn_p = phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>();
+                auto *attn_g1 = asG1(attn_p);
+                const auto *z_p = phaseKernargField<Inv, float *, offsetof(Inv, z_out)>();
+                const auto *gam_p = phaseKernargField<Inv, const float *, offsetof(Inv, ssm_norm_gamma)>();
+                const float eps = phaseKernargField<Inv, float, offsetof(Inv, ssm_norm_eps)>();
+                const bool sub1 = phaseKernargField<Inv, bool, offsetof(Inv, ssm_norm_subtract_one)>();
+                const auto act = phaseKernargField<Inv, GatedNormActivation, offsetof(Inv, ssm_norm_activation)>();
+                const std::size_t head_off = static_cast<std::size_t>(wave) * 128u;
+                const float v0 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane)));
+                const float v1 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gv0 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane)));
+                const float gv1 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gr0 = __uint_as_float(fast_cb::loadG32<false>(gam_p + lane));
+                const float gr1 = __uint_as_float(fast_cb::loadG32<false>(gam_p + lane + 64));
+                float sq0 = device_fp32_contract::multiply(v0, v0);
+                float sq1 = device_fp32_contract::multiply(v1, v1);
+                sq0 = device_fp32_contract::add(sq0, __shfl_xor(sq0, 32));
+                sq1 = device_fp32_contract::add(sq1, __shfl_xor(sq1, 32));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<16>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<16>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<8>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<8>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<4>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<4>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<2>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<2>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<1>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<1>(sq1));
+                const float inv_rms = rsqrtf(device_fp32_contract::add((sq0 + sq1) * (1.0f / 128.0f), eps));
+                const float ge0 = sub1 ? (1.0f + gr0) : gr0;
+                const float ge1 = sub1 ? (1.0f + gr1) : gr1;
+                float ga0 = gv0, ga1 = gv1;
+                if (act != GatedNormActivation::Identity)
+                {
+                    const float n0 = (act == GatedNormActivation::SiLU) ? gv0 : 1.0f;
+                    const float n1 = (act == GatedNormActivation::SiLU) ? gv1 : 1.0f;
+                    ga0 = n0 / (1.0f + expf(-gv0));
+                    ga1 = n1 / (1.0f + expf(-gv1));
+                }
+                const float out0 = ((v0 * inv_rms) * ge0) * ga0;
+                const float out1 = ((v1 * inv_rms) * ge1) * ga1;
+                if (bid == 0)
+                {
+                    attn_g1[head_off + static_cast<std::size_t>(lane)] = out0;
+                    attn_g1[head_off + static_cast<std::size_t>(lane + 64)] = out1;
+                }
+                const int bk0 = (wave << 2) + (lane >> 5);
+                auto *lds_q8_s8 = reinterpret_cast<std::int8_t *>(shared.p4.lds_q8);
+                quantizeBlock32TransposedExact<1, OutCB == 7>(
+                    out0, lds_q8_s8, shared.p4.lds_sc, shared.p4.lds_sm, bk0, 0, lane & 31);
+                quantizeBlock32TransposedExact<1, OutCB == 7>(
+                    out1, lds_q8_s8, shared.p4.lds_sc, shared.p4.lds_sm, bk0 + 2, 0, lane & 31);
+            }
+            else if constexpr (OutCB == 8)
+            {
+                if (wave >= 8 && wave < 12)
+                {
+                    const std::uint32_t b = static_cast<std::uint32_t>(tid - 512);
+                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
+                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
+                    };
+                    shared.p4.qh_lut[b] = map2(b & 3u) |
+                                          (map2((b >> 2u) & 3u) << 8u) |
+                                          (map2((b >> 4u) & 3u) << 16u) |
+                                          (map2((b >> 6u) & 3u) << 24u);
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+        else
         {
             const bool norm_wrote = (bid < Nv && wave == 0);
             if (norm_wrote)
@@ -5603,10 +5946,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 }
             }
             gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, norm_wrote);
-        }
 
-        // Phase 7: LDS stage + Pipe=3 LDS-broadcast ssm_out [H, Nz] (SS = 0!)
-        {
             if (tid < (Nz >> 4))
                 reinterpret_cast<uint4 *>(shared.p4.lds_q8)[tid] =
                     fast_cb::loadG4<false>(reinterpret_cast<const uint4 *>(gdn_out_q8) + tid);
@@ -5618,13 +5958,18 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     shared.p4.lds_sm[tid] = __uint_as_float(fast_cb::loadG32<false>(gdn_out_sm + tid));
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+
+        // Phase 7: Pipe=3 LDS-broadcast ssm_out [H, Nz] (SS = 0!)
+        {
 
             const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
             const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
             const auto up_out = fast_cb::hoistUniformPlanes(
                 loadKernDesc(offsetof(Inv, w_out) + offsetof(VerifierMatrixOperand, quantised)),
                 static_cast<std::uint32_t>(H));
-            ldsBroadcastProj64M1Exact<OutCB, kOutBpw>(
+            constexpr int kOutAux = (Nv == 8) ? 2 : 0;
+            ldsBroadcastProj64M1Exact<OutCB, kOutBpw, kOutAux>(
                 up_out, static_cast<std::uint32_t>(H), c0, c1 - c0,
                 reinterpret_cast<const int4 *>(shared.p4.lds_q8),
                 shared.p4.lds_sc, shared.p4.lds_sm, shared.p4.qh_lut, shared.p4.fold,

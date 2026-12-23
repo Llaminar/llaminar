@@ -499,8 +499,15 @@ namespace llaminar2
         if (params_.fused_shard_local_argmax.has_value())
         {
             const auto &fused = *params_.fused_shard_local_argmax;
+            const bool allow_inplace_single_gpu_pairs =
+                (fused.vocab_offset == 0) &&
+                (fused.shadow_phase == ShadowScreenPhase::SingleStageFull ||
+                 fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed ||
+                 fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined ||
+                 fused.shadow_phase == ShadowScreenPhase::Disabled);
             if (!params_.device_id.is_gpu() || lm_m != 1 ||
-                !fused.pairs_output || fused.pairs_output == params_.logits ||
+                !fused.pairs_output ||
+                (fused.pairs_output == params_.logits && !allow_inplace_single_gpu_pairs) ||
                 fused.pairs_output->native_type() != TensorType::FP32 ||
                 fused.pairs_output->size_bytes() < 2u * sizeof(float) ||
                 fused.vocab_offset < 0 ||
@@ -762,7 +769,7 @@ namespace llaminar2
                     }
                 }
                 gpuExecution().publish(pairs_output);
-                if (logits->gpu_data_ptr())
+                if (logits->gpu_data_ptr() && logits != pairs_output)
                     gpuExecution().publish(logits);
                 const char *phase_tag =
                     (fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed)
@@ -828,7 +835,7 @@ namespace llaminar2
                         if (!pack_top2_if_requested(0, /*indices_are_local=*/false))
                             return false;
                         gpuExecution().publish(pairs_output);
-                        if (logits->gpu_data_ptr())
+                        if (logits->gpu_data_ptr() && logits != pairs_output)
                             gpuExecution().publish(logits);
                         PerfStatsCollector::addCounter(
                             "lm_head",
@@ -896,7 +903,7 @@ namespace llaminar2
                         if (!pack_top2_if_requested(cuda_fused_scan, /*indices_are_local=*/false))
                             return false;
                         gpuExecution().publish(pairs_output);
-                        if (logits->gpu_data_ptr())
+                        if (logits->gpu_data_ptr() && logits != pairs_output)
                             gpuExecution().publish(logits);
                         PerfStatsCollector::addCounter(
                             "lm_head",
@@ -1345,7 +1352,8 @@ namespace llaminar2
         {
             if (params_.fused_shard_local_argmax->shadow_phase == ShadowScreenPhase::CompactAndRefine)
                 contract.addInput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
-            contract.addOutput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
+            if (params_.fused_shard_local_argmax->pairs_output_buffer_id != *params_.output_buffer_id)
+                contract.addOutput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_VALS);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_IDXS);
         }

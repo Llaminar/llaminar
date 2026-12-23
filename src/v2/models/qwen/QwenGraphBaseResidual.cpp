@@ -363,7 +363,15 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         if(config_.qfn_hc_down_lookahead_candidate)
             context.downProducerProgram=HCDownProducerProgram::TwoK32Lookahead;
     }
-    if(device.is_gpu()&&rows==1&&forward_input_construction_&&
+#ifdef HAVE_ROCM
+    const bool rocm_fuses_hc_head = device.is_rocm() && rows == 1 && forward_input_construction_ &&
+        forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+        (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+         forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition);
+#else
+    const bool rocm_fuses_hc_head = false;
+#endif
+    if(device.is_gpu()&&!rocm_fuses_hc_head&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
         forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
