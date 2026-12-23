@@ -86,6 +86,76 @@ namespace llaminar2::deepseek4::decode_flow
     };
     static_assert(sizeof(Signals) == 128 * (2 * Signals::kEvents + 1));
 
+    // ---------------------------------------------------------------------------------------------- weights
+    /**
+     * @brief A matrix of exact FP8 weights: E4M3 codes [N][K] and the biased exponent of the factor of every block [N/128][K/128].
+     * The checkpoint stores its attention projections like this. A BF16 file repeats every weight with twice the bytes. Products are formed in
+     * FP32 from the exact value, so both sources give the same bits.
+     */
+    struct ExactMatrix
+    {
+        static constexpr unsigned kBlock = 128;
+        const std::uint8_t *codes = nullptr, *exponents = nullptr;
+    };
+    /** @brief FP8 operands of the pre-attention flow. The compressors and the smaller index projections are BF16 in the checkpoint, too. */
+    struct PreAttentionWeights
+    {
+        ExactMatrix queryA, rawKV, queryB, indexQuery, outputA, outputB;
+    };
+
+    /** @brief Neighbouring output columns. */
+    struct ColumnRange
+    {
+        unsigned first = 0, count = 0;
+    };
+    /**
+     * @return Columns of owner @p owner of @p owners. Shares differ by one column at most. Neighbours lie in the same blocks of FP8 weights, so an
+     *         owner applies the factors of a block to its input once instead of once per column.
+     */
+    DSV4_FLOW_HD ColumnRange ownColumns(unsigned owner, unsigned owners, unsigned columns) noexcept
+    {
+        const unsigned first = owner * columns / owners;
+        return {first, (owner + 1u) * columns / owners - first};
+    }
+
+    /**
+     * @brief What one team of 128 threads projects, one entry per thread.
+     * Weights travel in units of 4 KB: one column of 4096 FP8 weights, or half a column of BF16 weights.
+     */
+    struct TeamEntry
+    {
+        static constexpr unsigned kNone = ~0u;
+        static constexpr unsigned kMaxUnits = 28, kMaxColumns = 20, kGroups = 4;
+        unsigned column = kNone; ///< Column number @p at of the team: matrix | first unit << 4 | number in the matrix << 16.
+        unsigned unit = kNone;   ///< Unit number @p at of the team: matrix | half << 4 | number in the matrix << 8.
+        unsigned end = 0;        ///< Columns of the team up to and including group @p at.
+        bool fits = false;       ///< The whole list keeps the limits above.
+
+        /**
+         * @param matrices Has count(), columns(m), isExact(m) and group(m). Matrices come in the order in which somebody waits for them. A group is
+         *        reported as soon as its last column is done.
+         */
+        template <class Matrices>
+        DSV4_FLOW_HD static TeamEntry of(const Matrices &matrices, unsigned owner, unsigned owners, unsigned at) noexcept
+        {
+            TeamEntry e;
+            unsigned columns = 0, units = 0;
+            for (unsigned m = 0; m < matrices.count(); ++m)
+            {
+                const unsigned half = matrices.isExact(m) ? 0u : 1u; // one more bit of the unit number
+                const ColumnRange own = ownColumns(owner, owners, matrices.columns(m));
+                const unsigned c = at - columns, u = at - units; // huge when at lies before this matrix
+                if (c < own.count) e.column = m | (units + (c << half)) << 4 | (own.first + c) << 16;
+                if (u < own.count << half) e.unit = m | (u & half) << 4 | (own.first + (u >> half)) << 8;
+                columns += own.count;
+                units += own.count << half;
+                if (matrices.group(m) <= at) e.end = columns;
+            }
+            e.fits = columns <= kMaxColumns && units <= kMaxUnits;
+            return e;
+        }
+    };
+
     // ---------------------------------------------------------------------------------------------- blocks
     /**
      * @brief Number of a block in an order that goes round all SMs.

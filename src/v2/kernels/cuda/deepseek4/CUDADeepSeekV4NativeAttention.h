@@ -69,6 +69,7 @@ namespace llaminar2::deepseek4::cuda
         const AttentionOutputPartialBinding *originalWo = nullptr; ///< Cold borrow only; prepared tiles retain the original arena operands.
         GridVisit visit{}; ///< Optional terminal observation of the joined work grid.
         decode_flow::PreAttentionBank *flow = nullptr; ///< Persistent memory of DecodeAttentionLayout::HopperFlow, zero before its first launch.
+        decode_flow::PreAttentionWeights exact{}; ///< FP8 planes of the same layout. They hold exactly the values of the BF16 operands of the cut.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread, Flow };

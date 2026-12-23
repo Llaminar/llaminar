@@ -45,6 +45,40 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
     if (flow && !decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount - 1), 64u, 1024u).admits(32u))
         GTEST_SKIP() << "The dataflow needs more SMs than this device has";
     llaminar2::initializeCUDAHardwareMetadata();
+    /** Random E4M3 codes with a different factor in neighbouring blocks: a BF16 matrix for the reference and its planes from the production packer. */
+    struct ExactFixture
+    {
+        DeviceBuffer<std::uint16_t> wide;
+        DeviceBuffer<std::uint8_t> plane;
+        std::size_t cells;
+        ExactFixture(unsigned rows, unsigned width, unsigned seed)
+            : wide(std::size_t(rows) * width), plane(SharedFP8Geometry::weightPlane(rows, width).bytes()), cells(wide.count)
+        {
+            using Encoding = SharedFP8WeightEncoding;
+            std::mt19937 random(seed);
+            std::vector<std::uint8_t> exponents(plane.count - cells), packed(plane.count);
+            for (auto &e : exponents) e = static_cast<std::uint8_t>(113u + random() % 5u);
+            std::vector<std::uint16_t> values(cells);
+            for (std::size_t i = 0; i < cells; ++i)
+            {
+                auto code = static_cast<std::uint8_t>(random());
+                if ((code & 127u) == 127u) --code; // no NaN
+                values[i] = static_cast<std::uint16_t>(qat::bitsOf(Encoding::decode(code, exponents[i / width / 128u * (width / 128u) + i % width / 128u])) >> 16);
+            }
+            Encoding::packLosslessly(values, rows, width, std::span(packed).first(cells), std::span(packed).subspan(cells));
+            if (cudaMemcpy(wide.data, values.data(), cells * sizeof(std::uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(plane.data, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("exact FP8 fixture upload failed");
+        }
+        decode_flow::ExactMatrix operand() const { return {plane.data, plane.data + cells}; }
+    };
+    struct ExactWeights
+    {
+        ExactFixture queryA{1024u, 4096u, 2101u}, rawKV{512u, 4096u, 2102u}, queryB{16384u, 1024u, 2103u}, indexQuery{8192u, 1024u, 2104u},
+            outputA{4096u, 4096u, 2105u}, outputB{4096u, 4096u, 2106u};
+    };
+    std::optional<ExactWeights> exact;
+    if (flow) ASSERT_NO_FATAL_FAILURE(exact.emplace());
     const auto replay = [&](int groups, int guard, IndexerStorage storage) {
         constexpr int rank = 1024;
         SCOPED_TRACE(groups);
@@ -206,6 +240,14 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     positions.data, inv.indexer->compressor, rawGain.data, positiveRope);
                 inv.indexer->compressor.state = indexerCarry->binding;
             }
+            if (exact)
+            {
+                const auto use = [](backend::DecodeProjectionOutput &p, const ExactFixture &w) { std::get<projection::FloatingDecodeProjection>(p.weights).weights = w.wide.data; };
+                use(inv.queryA, exact->queryA);
+                use(inv.rawKV, exact->rawKV);
+                use(inv.queryB, exact->queryB);
+                if (inv.indexer) use(inv.indexer->query, exact->indexQuery);
+            }
             const std::array carries{attentionCarry ? &*attentionCarry : nullptr,
                                      indexerCarry ? &*indexerCarry : nullptr};
             for (auto *carry : carries)
@@ -283,7 +325,14 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 {},
                 {},
                 sparse.raw};
-            if (flow) sparse.flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bank.data);
+            if (flow)
+            {
+                sparse.flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bank.data);
+                sparse.exact = {exact->queryA.operand(), exact->rawKV.operand(), exact->queryB.operand(), exact->indexQuery.operand(),
+                                exact->outputA.operand(), exact->outputB.operand()};
+                output.lowRank.weight = exact->outputA.wide.data;
+                std::get<backend::FloatingDecodeProjection>(output.outputWeights).weights = exact->outputB.wide.data;
+            }
             const unsigned reserved = guard == 1 ? 1u : 0u;
             auto reserve = reserved ? llaminar2::NativeCoResidencyReservation::reserveProcessors(reserved)
                                     : llaminar2::NativeCoResidencyReservation::none();
@@ -323,6 +372,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             {
                 bad = sparse;
                 bad.flow = nullptr;
+                ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
+                bad = sparse;
+                bad.exact.outputA = {};
+                ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
+                bad = sparse;
+                ++bad.exact.queryB.codes;
                 ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
                 auto odd = output;
                 ++odd.lowRank.output;

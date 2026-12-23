@@ -406,6 +406,7 @@ struct NativeAttentionProgram::Impl
     int admittedContext = 0;
     unsigned liveOutputBlocks = 0;
     decode_flow::PreAttentionBank *flow = nullptr; ///< Bound for the dataflow only.
+    decode_flow::PreAttentionWeights exact{};
     std::optional<pre_attention::Ingress> joined; ///< Residual and sum contract, sealed before capture.
     std::optional<PeerPushPrefixBinding> exchange; ///< Original participant-local endpoint, never a new communicator.
 };
@@ -869,6 +870,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             {
                 validatePreAttentionFlow(std::get<PreSumArguments>(p.preSum), b, cut->projection);
                 p.flow = b.flow;
+                p.exact = b.exact;
                 function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowWindowOrHCA)
                     : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSA)
                                                       : reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSAMXFP4);
@@ -939,7 +941,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             auto blocks = impl_->liveOutputBlocks;
             auto args = *hopper;
             auto *flow = impl_->flow;
-            void *params[]{&args.ingress, &full, &args.output, flow ? static_cast<void *>(&flow) : static_cast<void *>(&blocks)};
+            auto exact = impl_->exact;
+            void *params[]{&args.ingress, &full, &args.output, flow ? static_cast<void *>(&exact) : static_cast<void *>(&blocks), &flow};
             Native::launch(*impl_->decode, params, blocks, stream, generation);
             return;
         }

@@ -14,7 +14,7 @@ namespace llaminar2::deepseek4::cuda
 {
     template <PreSumKeys Keys>
     __device__ __forceinline__ void executePreAttentionFlow(const DecodeIngressArgs &before, const ResidentSparseDecode &a, const DecodeOutputArgs &after,
-                                                            decode_flow::PreAttentionBank &memory, std::uint8_t *storage)
+                                                            const decode_flow::PreAttentionWeights &exact, decode_flow::PreAttentionBank &memory, std::uint8_t *storage)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         visitGrid<GridRegion::PreSum>(a.visit, 1);
@@ -41,7 +41,7 @@ namespace llaminar2::deepseek4::cuda
             if (a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || i.format.fp8() != (Keys == PreSumKeys::E4M3) || i.topK != 512 ||
                 a.shortlist.work.interval != 4u) backend::invalidDeviceState();
         }
-        pre_attention_flow::execute<Kind>(before, a, after, memory, storage);
+        pre_attention_flow::execute<Kind>(before, a, after, exact, memory, storage);
 #else
         backend::invalidDeviceState();
 #endif
@@ -49,24 +49,24 @@ namespace llaminar2::deepseek4::cuda
 
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionFlowCSA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
-        decode_flow::PreAttentionBank *memory)
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::E4M3>(before, a, after, *memory, storage);
+        executePreAttentionFlow<PreSumKeys::E4M3>(before, a, after, exact, *memory, storage);
     }
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionFlowCSAMXFP4(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
-        decode_flow::PreAttentionBank *memory)
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::MXFP4>(before, a, after, *memory, storage);
+        executePreAttentionFlow<PreSumKeys::MXFP4>(before, a, after, exact, *memory, storage);
     }
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionFlowWindowOrHCA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
-        decode_flow::PreAttentionBank *memory)
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::None>(before, a, after, *memory, storage);
+        executePreAttentionFlow<PreSumKeys::None>(before, a, after, exact, *memory, storage);
     }
 }
 
@@ -138,6 +138,23 @@ namespace llaminar2::deepseek4::cuda
             if (h.priorFFN.routed) read.push_back(floats("preceding routed output", h.priorFFN.routed, hidden));
             read.push_back(floats("attention sinks", a.sinks, a.heads));
             read.push_back({"position", a.positions, sizeof(std::int32_t)});
+            // Codes travel in pieces of sixteen bytes, exponents in words.
+            const auto plane = [&](const char *role, const decode_flow::ExactMatrix &m, std::size_t rows, std::size_t width) {
+                constexpr std::size_t block = decode_flow::ExactMatrix::kBlock;
+                if (!m.codes || !m.exponents || reinterpret_cast<std::uintptr_t>(m.codes) % 16u || reinterpret_cast<std::uintptr_t>(m.exponents) % 4u ||
+                    !rows || rows % block || width % block)
+                    throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention dataflow has no usable FP8 plane: ") + role);
+                read.push_back({role, m.codes, rows * width});
+                read.push_back({role, m.exponents, rows / block * (width / block)});
+            };
+            const auto &normalized = h.normalized.projections;
+            const auto &bottleneck = h.bottleneck.projections;
+            plane("query A", binding.exact.queryA, normalized[0].columns, hidden);
+            plane("raw row", binding.exact.rawKV, normalized[1].columns, hidden);
+            plane("query B", binding.exact.queryB, bottleneck[0].columns, normalized[0].columns);
+            if (h.bottleneck.count == 2u) plane("index query", binding.exact.indexQuery, bottleneck[1].columns, normalized[0].columns);
+            plane("low-rank output", binding.exact.outputA, static_cast<std::size_t>(wo.groups) * wo.rank, wo.groupWidth);
+            plane("output", binding.exact.outputB, last.columns, static_cast<std::size_t>(wo.groups) * wo.rank);
             const auto separate = [](const Range &x, const Range &y) {
                 const auto p = reinterpret_cast<std::uintptr_t>(x.data), q = reinterpret_cast<std::uintptr_t>(y.data);
                 if (!p || !q || (p <= q ? q - p < x.bytes : p - q < y.bytes))
