@@ -93,6 +93,15 @@ TEST_F(DeepSeekV4CUDAKernels, GeneralPreSumReplay)
         foreign = out;
         foreign.raw.reset();
         ASSERT_THROW((void)prepare(sparse, foreign), std::invalid_argument);
+        if (const auto *const q = std::get_if<projection::NativeDecodeProjection>(&w);
+            q && q->weights.codebook_id == 19u && !q->weights.mins && !q->weights.emins && !q->weights.metadata_layout)
+        {
+            auto odd = *q; // The Q8_0 tile loads sixteen weight bytes at once: a GPU traps on another address.
+            odd.weights.payload += 8;
+            foreign = out;
+            foreign.outputWeights = odd;
+            ASSERT_THROW((void)prepare(sparse, foreign), std::invalid_argument);
+        }
         DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
         auto measured = sparse;
         measured.visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1};
