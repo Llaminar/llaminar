@@ -46,9 +46,26 @@ on 160 frozen-history rows; rounding exchanges shortlist entries.
 
 Limits: with `--mtp-terminal-head-policy mirrored-full-vocabulary` the 16,384-row prefill graph no
 longer fits beside the planes (largest graph 4,096 rows, logits identical). Not measured: 2K, 64K,
-512-row timing, movement profit. The step is 2.85 ms above the 90% limit: about 0.4 ms lie between
-the last and the first layer (12 small kernels and the head), and a layer takes about 108 µs where
-90% needs about 41.
+512-row timing. Movement was [timed and does not yet pay](DEEPSEEK_V4.md#expert-movement-on-mixed-placement-timed-2026-12-23).
+The step is 2.85 ms above the 90% limit.
+
+## Where a step spends its time (Dec 23)
+
+`72141030a` plus a diagnostic trace: thread zero of every block notes the GPU timer at each
+arrival (+2.5%, never published). Medians per launch:
+
+| Grid | Per step | µs | Results ready, µs after launch |
+|---|---:|---:|---|
+| Pre, window | 2 | 60 | as HCA |
+| Pre, HCA | 20 | 62 | hidden row 10.8, q_a 15.4, q_b 26.4, heads 29.0, key products 33.1, values 39.9, merge 41.8, Wo-A 48.4, Wo-B 56.5 |
+| Pre, CSA | 21 | 84 | index query 28.0, scores 37.0, q_b 40.7, shortlist 48.4, key products 57.5, Wo-A 70.0, Wo-B 78.3 |
+| Post | 43 | 39 | hidden row 8.5, routes 13.5, shared Gate/Up 16.3, routed Gate/Up 29.1, last sum 35.7 |
+
+The grids take 4.8 of the traced 5.1 ms; about 0.3 ms lie between two steps
+(12 small kernels and the head). A layer reads about 146 MB per card, 46 µs at the
+sustained rate, but takes 101 to 123 µs: its chain of dependent results bounds it, not the reads.
+The scalar FP8 projections on that chain (q_a, q_b, index query, Wo-A, Wo-B) take about 28 of
+62 µs in an HCA grid and 41 of 84 µs in a CSA grid; the shortlist adds about 22 µs to 21 layers.
 
 ## Earlier checkpoints (Dec 21)
 
@@ -57,8 +74,7 @@ contracts ingress through Wo-B for [fixed TP](DEEPSEEK_V4.md#dense-tensor-parall
 outside the Hopper specialization. Small FP32 peer sums issue both tagged 64-bit loads before
 checking either epoch and add in ascending rank order. The reduced-HC post path overlaps route
 selection, the remaining HC matrix and shared Gate/Up; its regional replay equals TC8 on 23 formats
-× four widths. Dynamic mixed replay retired 86 promotion/demotion pairs in 17
-waves, which tests movement, not profit.
+× four widths.
 
 ## Exclusive Release timing
 
@@ -67,28 +83,12 @@ off. Fresh servers under exclusive CPU and GPU locks in balanced order, 18 reque
 prompts; requests 1, 11 and 18 are uncached, the others restore the whole prompt. Per server, subtract
 the median two-ID decode time from the median 130-ID time and divide by 128.
 
-**Dec 22, `52804a963`**, PerfStats unset, four rounds. The router CTA resolves the placement epoch once
-and publishes checked expert descriptors with the routes. Four projection loops issue all loads of a
-step before the first store. No new arithmetic.
+**Dec 22, `52804a963`**, four rounds, PerfStats unset: Cache279 (control) 10.754 ms/step
+(10.743–10.777), 26.12% of 2.8085 ms → 9.432 (9.415–9.446), 29.78%. The router block resolves the
+placement epoch once and publishes checked expert descriptors with the routes (alone 9.917); four
+projection loops issue all loads of a step before the first store (alone 10.260). No new arithmetic.
 
-| Build | Services | ms/step (min–max) | Of 2.8085 ms |
-|---|---:|---:|---:|
-| Cache279 (control) | 8 | 10.754 (10.743–10.777) | 26.12% |
-| Loads before stores | 4 | 10.260 | 27.37% |
-| Route publication | 4 | 9.917 | 28.32% |
-| Both, as committed | 4 | 9.432 (9.415–9.446) | 29.78% |
-
-TTFT for 6 / 130 / 256 IDs: 2,086.8 / 3,416.4 / 4,821.8 → 2,087.1 / 3,248.8 / 4,477.9 ms. Cold prefill
-is unchanged (about 1,996 ms). The committed build passes 16 kernel replay cases and equals Cache279 on
-330 full-vocabulary rows including reset, at 512- and 16,384-row chunks. It returns the control's token
-IDs on 19 endpoints and on mixed 2 CUDA + 2 CPU (static and dynamic, 56 IDs each), with one pre-sum and
-one post grid per layer, and compiles for sm_80 to sm_121 without spills. Not measured: 2K and 64K,
-512-row timing, movement profit. Still 6.31 ms above the 90% limit.
-
-**Dec 21, Window191 → Stripe227**, PerfStats on, [diagnostic only](DEEPSEEK_V4_BENCHMARK.md): 10.667 →
-10.771 ms/token, slower in all four pairs, TTFT +0.32–0.70%, 144 completions equal (recount
-`199b59cf4dba7879`). [Later TP2 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21). Earlier:
-TC8 → Pairs1601 19.7845 → 10.6425 ms/token.
+Earlier: TC8 → Pairs1601 19.78 → 10.64 ms/token; [Dec 21 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
 
 ## Machine calibration and useful-work model
 

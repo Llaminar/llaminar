@@ -606,6 +606,43 @@ responses returned the expected six IDs. Both CPU shards served all 43 layers. S
 demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
 a controlled estimate of net savings or a comparison to GPU-only throughput.
 
+### Expert movement on mixed placement, timed (2026-12-23)
+
+**Dynamic placement is not shown to pay for itself.** It saved HTTP time in 11 of 12 pairs, but the
+pre-registered test (dynamic faster than static in all six pairs of each workload, measured from
+the first request to process exit) failed in both workloads.
+
+Setup: `72141030a`, two H100 for the dense layers and 192 experts per layer, two CPU ranks for the
+other 64, context 33,024, no prefix cache, no MTP. Each service is a fresh Release process under an
+exclusive two-card lease. A service answers either four uncached 32,768-token prompts (stable) or
+32,768 / 307 / 32,768 / 32,768 / 307 / 32,768 tokens with three different long prompts (changing),
+at most 16 output tokens each. Static = `--moe-residency-maintenance off`. The order alternates
+(A B B A). All 24 services returned the expected token IDs; every dynamic service moved experts
+and no static one did.
+
+Static minus dynamic in seconds; positive means that movement saved time:
+
+| Workload | Measure | Pairs 0 to 5 | Positive | Median |
+|---|---|---|---:|---:|
+| Stable | First request to exit | −9.25, −1.45, +6.01, +7.18, +19.12, +4.06 | 4 of 6 | +5.04 |
+| Stable | HTTP requests only | +0.31, +3.01, +9.12, +10.78, +21.07, +7.61 | 6 of 6 | +8.36 |
+| Changing | First request to exit | +5.40, +2.55, −401.13, +5.63, +1.12, +3.61 | 5 of 6 | +3.08 |
+| Changing | HTTP requests only | +7.75, +6.51, −394.61, +8.49, +5.08, +6.92 | 5 of 6 | +6.71 |
+
+A static service takes 94 to 121 s from the first request to exit.
+
+- **Shutdown costs more with movement.** A dynamic server needs 8.2 to 14.7 s between its last
+  answer and its exit, a static one 4.7 to 6.9 s. The saving in the requests has to cover that,
+  so short services gain little or lose.
+- **Pair 2 of the changing workload is not a movement result.** Every request of its dynamic
+  service ran four to five times slower, including the 307-token prompts (18 s instead of 0.9 s).
+  Another session compiled on the host at that time, and the CPU expert ranks held no CPU
+  reservation. The pair stays in the table because the test allowed no replacement.
+- **Other noise:** server start took 82 to 142 s depending on the page cache, which is why process
+  lifetime is not used as a measure here.
+- **Not measured:** longer services, more than six requests, other prompt lengths, a host without
+  other load.
+
 ### ROCm, one whole-model GPU (2026-12-23)
 
 Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, no prefix cache, no drafter,
