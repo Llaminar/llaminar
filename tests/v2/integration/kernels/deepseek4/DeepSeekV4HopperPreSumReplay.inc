@@ -907,7 +907,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             const char *entry = nullptr;
             CUDA_OK(cudaFuncGetName(&entry, params.func));
             if (flow) ASSERT_STREQ(entry, ratio != 4 ? "deepSeekV4PreAttentionFlowWindowOrHCA" : "deepSeekV4PreAttentionFlowCSA");
-            else ASSERT_STREQ(entry, general   ? "deepSeekV4GeneralPreSum"
+            else ASSERT_STREQ(entry, general   ? "deepSeekV4GeneralPreSumQ8"
                                 : ratio != 4     ? "deepSeekV4PreSumWindowOrHCA"
                                 : keyFmt.fp8() ? "deepSeekV4PreSumCSA"
                                                : "deepSeekV4PreSumCSAMXFP4");

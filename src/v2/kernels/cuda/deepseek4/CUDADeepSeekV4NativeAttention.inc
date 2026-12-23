@@ -856,7 +856,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         {
             p.preSum.emplace<GeneralPreSumArguments>(bindGeneralPreSum(device, cut->ingress, b, cut->projection,
                 p.decodeMode, p.liveOutputBlocks));
-            function = reinterpret_cast<const void *>(&deepSeekV4GeneralPreSum);
+            function = std::get<GeneralPreSumArguments>(p.preSum).codebooks ? reinterpret_cast<const void *>(&deepSeekV4GeneralPreSum)
+                                                                          : reinterpret_cast<const void *>(&deepSeekV4GeneralPreSumQ8);
             shared = std::max(shared, sizeof(IngressScratch));
         }
         else if (cut)

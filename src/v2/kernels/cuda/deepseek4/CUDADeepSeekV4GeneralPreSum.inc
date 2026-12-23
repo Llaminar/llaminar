@@ -19,14 +19,17 @@ namespace
         NativeAttentionDecodeMode mode;
         bool lookahead;
         PeerPushBinding sum; ///< Declared inline: this kernel pushes the finished partial, because the collective stage launches nothing.
+        bool codebooks; ///< Some matrix is neither Q8_0 nor floating and needs the dispatch over all codebooks.
     };
     static_assert(sizeof(GeneralPreSumArguments) + sizeof(ResidentSparseDecode) + 16u < 32764u);
 
     /** @brief Every submitted CTA owns work in a compulsory projection wave.
      * Sparse tasks stride the same grid at the actual device position. No sparse
-     * position, score count or assignment is read by the host at record time. */
-    extern "C" __global__ __launch_bounds__(backend::kThreads) void deepSeekV4GeneralPreSum(
-        const __grid_constant__ GeneralPreSumArguments args, const __grid_constant__ ResidentSparseDecode a)
+     * position, score count or assignment is read by the host at record time.
+     * @tparam Codebooks Whether every K32 block dispatches over all codebooks. Without it, packed matrices are Q8_0 and use its coalesced
+     * tile. Both compute the same block contributions and add them in the same order, so the results are identical. */
+    template <bool Codebooks>
+    __device__ __forceinline__ void executeGeneralPreSum(const GeneralPreSumArguments &args, const ResidentSparseDecode &a)
     {
         visitGrid<GridRegion::PreSum>(a.visit, 1);
         extern __shared__ __align__(16) std::uint8_t preSumScratch[];
@@ -40,7 +43,7 @@ namespace
 #else
         constexpr auto slots = backend::SparseSlotExchange::Warp;
 #endif
-        executeDecodeIngress<true>(args.ingress, bank, grid, args.lookahead);
+        executeDecodeIngress<Codebooks>(args.ingress, bank, grid, args.lookahead);
         grid.sync(); // Query, current KV and both compact carries precede every sparse read.
         const auto start = checkedStart(a.attention.positions, 1u);
         if (a.attention.access != CompressedAccess::Selected)
@@ -60,7 +63,7 @@ namespace
                 *reinterpret_cast<backend::RawRingPackScratch *>(scratch));
         publishDecodeWoA(args.lowRank);
         grid.sync(); // Wo-A and raw packing both retire before shared scratch and K32 reuse.
-        runIngressProjectionWave<true, IngressProjectionSchedule::TerminalPartial>(args.output, args, bank.projection, grid);
+        runIngressProjectionWave<Codebooks, IngressProjectionSchedule::TerminalPartial>(args.output, args, bank.projection, grid);
         if (args.sum.endpoints)
         {
             // Any encoding may have written the partial, so push it from the complete row instead of from every projection leaf.
@@ -72,6 +75,17 @@ namespace
                  column += gridDim.x * backend::kThreads)
                 inlined::send(args.sum, column, partial.output[column], inlined::epochOf(args.sum, column));
         }
+    }
+    extern "C" __global__ __launch_bounds__(backend::kThreads) void deepSeekV4GeneralPreSum(
+        const __grid_constant__ GeneralPreSumArguments args, const __grid_constant__ ResidentSparseDecode a)
+    {
+        executeGeneralPreSum<true>(args, a);
+    }
+    /** @brief The same program for Q8_0 and floating matrices only. */
+    extern "C" __global__ __launch_bounds__(backend::kThreads) void deepSeekV4GeneralPreSumQ8(
+        const __grid_constant__ GeneralPreSumArguments args, const __grid_constant__ ResidentSparseDecode a)
+    {
+        executeGeneralPreSum<false>(args, a);
     }
 
     /** @brief Validate cross-phase aliases beyond each operand's own cold checks.
@@ -128,7 +142,8 @@ namespace
         const unsigned columns = static_cast<unsigned>(w.groups * w.rank);
         work = std::max({ingressLiveBlocks(h, in.packed), (columns + warps - 1u) / warps,
             wave.tiles, (wave.packedBlocks + warps - 1u) / warps});
-        return {h, w, wave, last.codes.data(), last.scales.data(), mode, in.lookahead, last.sum};
+        return {h, w, wave, last.codes.data(), last.scales.data(), mode, in.lookahead, last.sum,
+                in.general || wo.kind == ingress_projection::DecodeKind::Native};
     }
 }
 }
