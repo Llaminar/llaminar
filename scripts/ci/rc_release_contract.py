@@ -15,7 +15,7 @@ against the exact already-published immutable GHCR runtime image:
 - NUMA 0 CUDA group (``cuda-numa0``, concurrent in parallel with NUMA 1):
   ``2x3090`` (CUDA TP=2, QFN ``UD-IQ1_M``), ``qwen4-35b-2x3090`` (CUDA TP=2,
   Qwen4-35B-A3B ``UD-Q4_K_XL``), and ``qwen4-35b-1x3090`` (CUDA single-GPU,
-  Qwen4-35B-A3B ``UD-IQ3_S``)
+  Qwen4-35B-A3B ``UD-Q3_K_XL``)
 
 Once all lanes pass all three gates (KLD report, benchmark, and 10-phase
 OpenCode stress), the promoter tags the already-published AVX512, AVX2, and
@@ -531,9 +531,9 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
     ),
     RCLaneSpec(
         lane_id="qwen4-35b-1x3090",
-        display_name="1xRTX 3090 (CUDA) · Qwen4-35B-A3B UD-IQ3_S",
-        quant_name="UD-IQ3_S",
-        model_relpath="Qwen4-35B-A3B-GGUF/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+        display_name="1xRTX 3090 (CUDA) · Qwen4-35B-A3B UD-Q3_K_XL",
+        quant_name="UD-Q3_K_XL",
+        model_relpath="Qwen4-35B-A3B-GGUF/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
         mtp_relpath="",
         backends="CUDA",
         device_counts=(("cuda", 1),),

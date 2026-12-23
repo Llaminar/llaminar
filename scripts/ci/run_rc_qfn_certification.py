@@ -23,7 +23,7 @@ for the tagged protected ``master`` commit, while authenticating the matching
   - Lane ``qwen4-35b-2x3090`` (CUDA TP=2, port 19085):
     ``Qwen4-35B-A3B-UD-Q4_K_XL`` (built-in MTP, 64K context)
   - Lane ``qwen4-35b-1x3090`` (CUDA single-GPU, port 19086):
-    ``Qwen4-35B-A3B-UD-IQ3_S`` (built-in MTP, 64K context)
+    ``Qwen4-35B-A3B-UD-Q3_K_XL`` (built-in MTP, 64K context)
 
 Disjoint hardware execution groups run concurrently in separate threads using
 disjoint GPU passthrough, ports, driver containers, and output directories;

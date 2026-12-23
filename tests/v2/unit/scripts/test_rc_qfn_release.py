@@ -527,7 +527,7 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 "UD-Q4_K_XL",
                 "Q8_0",
                 "UD-IQ1_M",
-                "UD-IQ3_S",
+                "UD-Q3_K_XL",
                 "kld-4xmi50-rows.csv",
                 "kld-8xmi50-rows.csv",
                 "kld-2x3090-rows.csv",
@@ -779,7 +779,7 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             self.assertIn("UD-Q4_K_XL", e2e_md)
             self.assertIn("Q8_0", e2e_md)
             self.assertIn("UD-IQ1_M", e2e_md)
-            self.assertIn("UD-IQ3_S", e2e_md)
+            self.assertIn("UD-Q3_K_XL", e2e_md)
             self.assertIn("Qwen4-35B-A3B", e2e_md)
             self.assertIn("assets/benchmarks.svg", bench_md)
             self.assertIn("Decode · MTP Off (tok/s)", bench_md)
@@ -876,7 +876,7 @@ class RCPromoterAndDocsTests(unittest.TestCase):
                 "UD-Q4_K_XL",
                 "Q8_0",
                 "UD-IQ1_M",
-                "UD-IQ3_S",
+                "UD-Q3_K_XL",
                 "Qwen4-35B-A3B",
             ):
                 self.assertIn(expected, updated)
