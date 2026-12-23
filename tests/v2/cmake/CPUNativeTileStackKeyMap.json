@@ -490,7 +490,7 @@
    },
    "headers": {
     "src/v2/kernels/cpu/gemm/CPUNativeQuantisedEncoding.h": "2ea2dd092c1179a31aa3af1f553ba6a111e0d02999168f05410a7131a008ae54",
-    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedPreparedFootprint.h": "6cc9811d8222064c9c9864955edc60524846448300739c519b9321ad144e6904",
+    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedPreparedFootprint.h": "941100453305167a7a34d1989fb94edd43e7619ade5a0959ec1a46d3a6ab73e7",
     "src/v2/tensors/NativeQuantisedFormatInfo.h": "32ad68c31261c11366302898a0ab31d2a3055d4e7499571da44b2ea5b9606982"
    }
   },

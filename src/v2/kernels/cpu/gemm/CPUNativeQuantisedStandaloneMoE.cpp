@@ -11,8 +11,10 @@
  */
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedQ6Kernels.h"
+#endif
 #include "CPUNativeQuantisedScalarReference.h"
 #include "CPUNativeQuantisedTileConfig.h"
 #include "execution/moe/MoERuntimeTable.h"
