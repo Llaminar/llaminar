@@ -115,6 +115,8 @@ public:
             postScratch_ = take(rows * decode_flow::kPostRowScratchBytes, 32u);
             // The banks need 256 bytes of alignment in memory, which the offset of a root does not give: one spare unit lets the stage align.
             postBanks_ = take((rows + 1u) * sizeof(decode_flow::PostAttentionBank), 256u);
+            // The rows of the first grid launch one after the other and share one bank. 256 spare bytes for the same alignment.
+            preBank_ = take(sizeof(decode_flow::PreAttentionBank) + 256u, 256u);
             add(root, 1, (end_ + sizeof(std::uint32_t) - 1u) / sizeof(std::uint32_t), BufferTensorType::INT32, BufferRole::INOUT);
         }
         if (std::ranges::any_of(target.layers, [](const auto &layer) { return layer.ratio == 4; }))
@@ -150,6 +152,8 @@ public:
     /** @return Scratch of the second grid, kPostRowScratchBytes per row; and its banks, with one spare bank for alignment. */
     [[nodiscard]] DeepSeekV4ReplacedStateView postScratch() const noexcept { return postScratch_; }
     [[nodiscard]] DeepSeekV4ReplacedStateView postBanks() const noexcept { return postBanks_; }
+    /** @return The bank of the first grid, with 256 spare bytes for alignment. */
+    [[nodiscard]] DeepSeekV4ReplacedStateView preBank() const noexcept { return preBank_; }
     /** @return Checked common physical geometry for the verifier and its accepted-prefix publisher. */
     [[nodiscard]] const DeepSeekV4SpeculativeBankLayout &bankLayout() const noexcept { return pending_; }
 
@@ -172,7 +176,7 @@ private:
     DeepSeekV4VerifierWorkspaceGeometry geometry_;
     DeepSeekV4SpeculativeBankLayout pending_;
     std::vector<DeepSeekV4ReplacedStateView> replaced_, postArguments_;
-    DeepSeekV4ReplacedStateView descriptors_{}, postScratch_{}, postBanks_{};
+    DeepSeekV4ReplacedStateView descriptors_{}, postScratch_{}, postBanks_{}, preBank_{};
     std::size_t end_ = 0;
     std::vector<GraphArenaStorageEntry> entries_;
 };

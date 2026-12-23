@@ -1810,7 +1810,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             if (!hasDenseAttentionTP() || !root || root->home_device() != layer.device)
                 throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need a tensor-parallel shard and their admitted arena root");
             if (!verifier_undo_) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
-            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, verifier_undo_};
+            const auto bank = workspace.preBank();
+            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, verifier_undo_};
             const auto arguments = workspace.postArguments(local), scratch = workspace.postScratch(), banks = workspace.postBanks();
             secondRows = deepseek4::VerifierPostDecodeRows{root, arguments.byteOffset, arguments.bytes, scratch.byteOffset, scratch.bytes,
                 banks.byteOffset, banks.bytes};
