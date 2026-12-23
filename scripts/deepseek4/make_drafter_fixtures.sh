@@ -52,7 +52,7 @@ done
 drafter hfb-dspark --target "$out/bf16/target.gguf" --embed "$out/bf16/packed-dspark"
 
 # Test__DeepSeekV4RealDrafterCPU.cpp reads these sources like those of the published checkpoints.
-python3 - "$out/public" <<'PY'
+python3 - "$out/public" "$public" <<'PY'
 import json, struct, sys, zlib
 from pathlib import Path
 
@@ -63,7 +63,8 @@ prompt = ("Write a short, exact explanation of how binary search works on a sort
           "result.\n\nBinary search works by")
 for method in ("dspark", "nextn"):
     source = {"schema": "llaminar.deepseek4.real_drafter.v1", "topology": "cpu:0", "method": method, "context": 1024,
-              "prompt": prompt, "target": "target.gguf", "gpu_experts_per_layer": 8, "minimum_accepted": 3}
+              "prompt": prompt, "target": "target.gguf", "gpu_experts_per_layer": 8, "minimum_accepted": 3,
+              "authored_response": [int(token) for token in sys.argv[2].split(",")]}
     if method == "dspark":
         source["mmproj"] = "../../mmproj.gguf"
     (root / method / "real-sources.json").write_text(json.dumps(source, indent=1) + "\n")

@@ -11446,7 +11446,7 @@ set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
 set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
 add_executable(v2_test_deepseek4_real_drafter_cpu
-    integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp)
+    integration/models/deepseek4/Test__DeepSeekV4RealDrafterCPU.cpp integration/mpi_gtest_main.cpp)
 target_link_libraries(v2_test_deepseek4_real_drafter_cpu PRIVATE llaminar2_core GTest::gtest)
 # A process with GPU contexts has one memory authority for life. On cards the target alone therefore runs as a test of its own,
 # and the test with speculation requires it and consumes its result.

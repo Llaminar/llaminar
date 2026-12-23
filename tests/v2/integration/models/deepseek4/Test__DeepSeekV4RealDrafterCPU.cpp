@@ -19,7 +19,6 @@
  */
 #include "app/PromptImageEncoderFactory.h"
 #include "backends/BackendManager.h"
-#include "backends/GPUDeviceProcessLifetime.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "config/OrchestrationConfigParser.h"
@@ -28,7 +27,6 @@
 #include "execution/runner/OrchestrationRunner.h"
 #include "multimodal/PromptImageEncoder.h"
 #include "utils/MPIContext.h"
-#include "utils/MPISessionOwner.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/Tokenizer.h"
 
@@ -36,6 +34,7 @@
 #include <nlohmann/json.hpp>
 #include <mpi.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -47,7 +46,7 @@ namespace llaminar2::test
 {
 namespace
 {
-constexpr int kOutputs = 24, kBlock = 64;
+constexpr int kOutputs = 24, kBlock = 64, kFixedDepth = 3;
 using Prompt = multimodal::ExpandedPrompt;
 
 /** @brief One public placement of target and drafter. */
@@ -214,7 +213,7 @@ void verifyPublicSpeculation(bool vision)
         if (!active) args.push_back("--no-mtp");
         else if (topology.gpu && !deepseek4::hasSpeculativeTransactionPrice(
                      method == "dspark" ? DrafterMethod::DSparkBlock : DrafterMethod::LearnedNextN, DeviceType::CUDA))
-            args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"});
+            args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", std::to_string(kFixedDepth)});
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(arg.data());
         auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
@@ -321,8 +320,17 @@ void verifyPublicSpeculation(bool vision)
     EXPECT_EQ(cold.logits, coldControl.logits);
     EXPECT_EQ(cold.tokens, coldControl.tokens);
     EXPECT_GT(cold.mtp.draft_steps, 0);
-    // A drafter that is authored to follow the target must also get proposals committed.
-    if (!vision) EXPECT_GE(cold.mtp.accepted_tokens, inputs.value("minimum_accepted", 0));
+    // A drafter that is authored to follow the target's CPU text must also get proposals committed.
+    if (!vision && !topology.gpu) EXPECT_GE(cold.mtp.accepted_tokens, inputs.value("minimum_accepted", 0));
+    if (!vision && topology.gpu && inputs.contains("authored_response"))
+    {
+        // Other arithmetic leaves that text earlier. Until then every proposal is right, and at a fixed
+        // depth each full transaction commits one token of its own beside the accepted ones.
+        const auto authored = inputs.at("authored_response").get<std::vector<std::int32_t>>();
+        const auto followed = std::ranges::mismatch(authored, cold.tokens).in1 - authored.begin() - 1;
+        EXPECT_GT(followed, 0) << "the fixture proves nothing about proposals on this placement";
+        EXPECT_GE(cold.mtp.accepted_tokens, followed - followed / (kFixedDepth + 1));
+    }
     const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
     if (!topology.prefixes)
     {
@@ -390,19 +398,3 @@ TEST(DeepSeekV4RealDrafterCPUText, SpeculationMatchesTargetOnlyColdAndRestored)
 TEST(DeepSeekV4RealDrafterCPUVision, SpeculationMatchesTargetOnlyColdAndRestored)
 { verifyPublicSpeculation(true); }
 } // namespace llaminar2::test
-
-/** @brief Keep both original native model lifetimes within the canonical test process owner. */
-int main(int argc, char **argv)
-{
-    if (const auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv)) return *terminal;
-    llaminar2::GPUDeviceProcessLifetime gpuLifetime;  // The CUDA placements admit native contexts; it probes nothing.
-    int provided = 0;
-    if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) return EXIT_FAILURE;
-    int result = EXIT_FAILURE;
-    if (provided >= MPI_THREAD_MULTIPLE)
-    {
-        ::testing::InitGoogleTest(&argc, argv);
-        result = RUN_ALL_TESTS();
-    }
-    return MPI_Finalize() == MPI_SUCCESS ? result : EXIT_FAILURE;
-}
