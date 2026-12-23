@@ -148,16 +148,23 @@ namespace llaminar2::deepseek4::cuda
             if (h.bottleneck.count == 2u) plane("index query", binding.exact.indexQuery, bottleneck[1].columns, normalized[0].columns);
             plane("low-rank output", binding.exact.outputA, static_cast<std::size_t>(wo.groups) * wo.rank, wo.groupWidth);
             plane("output", binding.exact.outputB, last.columns, static_cast<std::size_t>(wo.groups) * wo.rank);
-            const auto separate = [](const Range &x, const Range &y) {
+            // Everything that breaks the rule is reported at once: the arena decides about all rows together.
+            std::string overlaps;
+            const auto separate = [&](const Range &x, const Range &y) {
                 const auto p = reinterpret_cast<std::uintptr_t>(x.data), q = reinterpret_cast<std::uintptr_t>(y.data);
-                if (!p || !q || (p <= q ? q - p < x.bytes : p - q < y.bytes))
-                    throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention dataflow cannot overlap: ") + x.role + " and " + y.role);
+                if (p && q && (p <= q ? q - p >= x.bytes : p - q >= y.bytes)) return;
+                // The arena reuses the row of the preceding FFN for the output partial. That is ordered: every residual worker has read its
+                // columns before the hidden row is complete, and the first output column depends on the complete hidden row. Only the very same row
+                // may be shared: a shifted one is a wrong binding.
+                if (p && p == q && x.data == last.partial.data() && y.data == h.priorFFN.write.block) return;
+                overlaps += (overlaps.empty() ? "" : ", ") + std::string(x.role) + " and " + y.role;
             };
             for (std::size_t i = 0; i < written.size(); ++i)
             {
                 for (std::size_t j = 0; j < i; ++j) separate(written[i], written[j]);
                 for (const auto &r : read) separate(written[i], r);
             }
+            if (!overlaps.empty()) throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow cannot overlap: " + overlaps);
         }
     }
 }

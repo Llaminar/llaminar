@@ -293,6 +293,14 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             DeviceBuffer<float> sinks(heads), attention(heads * dim + 4), scores(scoreRows * pitch + 2),
                 partial(deepSeekV4SparseAttentionPartialElements(heads, dim) + 2), low(reduction + 2 * (flow ? 2 : 1)), sum(hidden + 2);
             const int lowBorder = flow ? 2 : 1; // The dataflow reads the low-rank row in pairs.
+            // In a server, the arena gives the output partial the row of the preceding FFN. The dataflow has no barrier between that read and that
+            // write, so replay it with one buffer for both.
+            std::vector<float> sharedRow;
+            if (flow && inv.priorFFN)
+            {
+                sharedRow = download(reducedFFN);
+                inv.priorFFN->write.block = sum.data + 1;
+            }
             DeviceBuffer<std::uint8_t> bank(flow ? sizeof(decode_flow::PreAttentionBank) : 1u);
             upload(bank, std::vector<std::uint8_t>(bank.count, 0u));
             DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes() + 32);
@@ -402,6 +410,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 auto odd = output;
                 ++odd.lowRank.output;
                 ASSERT_THROW((void)prepare(inv, sparse, odd), std::invalid_argument);
+                if (inv.priorFFN)
+                {
+                    auto shifted = inv; // Only the same row may be shared, column by column.
+                    ++shifted.priorFFN->write.block;
+                    ASSERT_THROW((void)prepare(shifted, sparse, output), std::invalid_argument);
+                }
                 auto oddGain = inv; // The kernel reads the norm weights in pairs: a GPU traps on an odd address, a CPU does not.
                 ++oddGain.read.gain;
                 ASSERT_THROW((void)prepare(oddGain, sparse, output), std::invalid_argument);
@@ -566,7 +580,9 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     }
                     upload(attention, std::vector<float>(attention.count, poison));
                     upload(low, std::vector<float>(low.count, poison));
-                    upload(sum, std::vector<float>(sum.count, poison));
+                    std::vector<float> sumBefore(sum.count, poison);
+                    if (pass) std::copy(sharedRow.begin(), sharedRow.end(), sumBefore.begin() + 1);
+                    upload(sum, sumBefore);
                     upload(trunk, randomVector(trunk.count, 349 + pos, 0.23f));
                     upload(positions, std::vector<int>{pos});
                     upload(visits, std::vector<int>(visits.count));
