@@ -33,7 +33,8 @@ namespace deepseek4
 {
 std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
-    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth, int members)
+    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth, int members,
+    DeepSeekV4VerifierRows rows)
 {
     target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
@@ -67,7 +68,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     const DeepSeekV4VerifierWorkspace verifier(
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
-            model.indexerTopK()});
+            model.indexerTopK(), rows == DeepSeekV4VerifierRows::DecodeRows});
     // The verifier family executes serially on the original participant arena,
     // whose ordinary MoE scratch already covers every retained verifier row
     // (the activation arena admits at least the retained width). Those roots are

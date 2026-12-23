@@ -53,7 +53,8 @@ public:
     [[nodiscard]] static std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> declare(ModelLoader &loader,
         const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
         int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
-        DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1);
+        DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1,
+        DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks);
 
     /** @return Participants of the target's local tensor-parallel domain; 1 for a whole target. */
     [[nodiscard]] int members() const noexcept { return members_; }

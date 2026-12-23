@@ -22,6 +22,13 @@
 
 namespace llaminar2::deepseek4
 {
+/** @brief Where the rows of a grouped target forward keep the attention state that they produce. */
+enum class DeepSeekV4VerifierRows : std::uint8_t
+{
+    TentativeBanks, ///< Pending records beside the committed banks; the accepted prefix is published afterwards.
+    DecodeRows      ///< The committed banks themselves, as ordinary decode rows; rows that are not committed are restored.
+};
+
 /** @brief Authenticated row and participant geometry bound before graph construction. */
 struct DeepSeekV4VerifierWorkspaceGeometry
 {
@@ -30,6 +37,7 @@ struct DeepSeekV4VerifierWorkspaceGeometry
     int heads;        ///< Actual local attention heads.
     int headDim;      ///< Original packed KV channels.
     int indexerTopK;  ///< Original selected ID stride, independent of live count.
+    bool decodeRows = false; ///< CUDA: the rows run as ordinary decode rows (DeepSeekV4VerifierUndo.h) and need their persistent memory.
 };
 
 /** @brief Typed layer interval addressing a disjoint pending arena root. */
@@ -80,10 +88,13 @@ public:
             add(BufferId::DSPARK_VERIFY_ATTN_PARTIALS, 1,
                 quoteCUDADeepSeekV4VerifierSparsePartialFloats(geometry.maxRows, geometry.heads, geometry.headDim),
                 BufferTensorType::FP32);
+        }
+        if (geometry.decodeRows)
+        {
+            if (!geometry.device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 verifier rows run as decode rows on CUDA only");
             // Verifier rows that run as decode rows (DeepSeekV4VerifierUndo.h) keep their persistent memory in one root: the descriptors of all
             // layers; per layer what its rows replace in the committed bank and the argument images of its second grid; one bank of the
             // post-attention dataflow per row and the scratch of each row, shared by all layers. About 4 MB for 43 layers and six rows.
-            // The arithmetic family that selects such rows is resolved after this quote, so every CUDA verifier reserves the root.
             constexpr auto root = BufferId::DSPARK_VERIFY_DECODE_ROWS;
             auto take = [&, at = std::size_t{0}](std::size_t bytes, std::size_t alignment) mutable {
                 at = (at + alignment - 1u) / alignment * alignment;
@@ -126,17 +137,17 @@ public:
     {
         return {roots_.at(static_cast<std::size_t>(bank)), pending_.view(layer, bank)};
     }
-    /** @return Where layer @p layer keeps what its rows replace. CUDA only. */
+    /** @return Where layer @p layer keeps what its rows replace. With decodeRows only, like the next three. */
     [[nodiscard]] DeepSeekV4ReplacedStateView replacedState(std::size_t layer) const { return replaced_.at(layer); }
-    /** @return Where the descriptors of all layers are stored for the restore launch. CUDA only. */
+    /** @return Where the descriptors of all layers are stored for the restore launch. */
     [[nodiscard]] DeepSeekV4ReplacedStateView replacedStateTable() const
     {
         if (replaced_.empty()) throw std::logic_error("DeepSeek-V4 verifier workspace keeps no replaced state on this device");
         return descriptors_;
     }
-    /** @return The argument images of the second grid of layer @p layer, kPostRowArgumentBytes per row. CUDA only. */
+    /** @return The argument images of the second grid of layer @p layer, kPostRowArgumentBytes per row. */
     [[nodiscard]] DeepSeekV4ReplacedStateView postArguments(std::size_t layer) const { return postArguments_.at(layer); }
-    /** @return Scratch of the second grid, kPostRowScratchBytes per row; and its banks, with one spare bank for alignment. CUDA only. */
+    /** @return Scratch of the second grid, kPostRowScratchBytes per row; and its banks, with one spare bank for alignment. */
     [[nodiscard]] DeepSeekV4ReplacedStateView postScratch() const noexcept { return postScratch_; }
     [[nodiscard]] DeepSeekV4ReplacedStateView postBanks() const noexcept { return postBanks_; }
     /** @return Checked common physical geometry for the verifier and its accepted-prefix publisher. */

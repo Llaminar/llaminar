@@ -1093,8 +1093,11 @@ deepseek4::CountedRoutedArithmetic DeepSeekV4Graph::countedRoutedArithmetic() co
 std::optional<deepseek4::IndexerStorage> DeepSeekV4Graph::verifierDecodeRows() const
 {
     const auto &config = core_.config();
-    if (!config.deepseek_v4_verifier || !config.default_device.is_cuda() ||
-        !deepseek4::requiresGroupedRoutedPrefillWorkspace(config.deepseek_v4_routed_prefill_arithmetic)) return std::nullopt;
+    if (!config.deepseek_v4_verifier || !config.default_device.is_cuda()) return std::nullopt;
+    const bool family = deepseek4::requiresGroupedRoutedPrefillWorkspace(config.deepseek_v4_routed_prefill_arithmetic);
+    if (family != config.deepseek_v4_verifier->geometry().decodeRows)
+        throw std::logic_error("DeepSeek-V4 verifier memory was admitted for another arithmetic family than the graph runs");
+    if (!family) return std::nullopt;
     return deepseek4::indexerStorage(countedRoutedArithmetic());
 }
 
