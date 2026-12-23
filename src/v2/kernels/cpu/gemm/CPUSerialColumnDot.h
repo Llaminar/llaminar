@@ -292,6 +292,35 @@ private:
 };
 #endif
 
+/** @brief One element at a time, with the interface of the vector lanes. */
+struct Scalar
+{
+    using F = float;
+    static constexpr int lanes = 1;
+    static F zero() noexcept { return 0.0f; }
+    static F load(const float *x) noexcept { return *x; }
+    static F broadcast(const float *x) noexcept { return *x; }
+    static void store(float *out, F x) noexcept { *out = x; }
+    static F product(F x, F y) noexcept { return detail::product(x, y); }
+    template <Step S>
+    static F advance(F x, F y, F sum) noexcept { return detail::advance<S>(x, y, sum); }
+};
+
+/** @brief Run @p body with the widest admitted lanes and finish the remaining elements one by one. */
+template <class Body>
+inline void forLanes(ISALevel isa, Body body) noexcept
+{
+    int d = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512) d = body(AVX512{}, d);
+#endif
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    if (isa >= ISALevel::AVX2) d = body(AVX2{}, d);
+#endif
+    (void)isa;
+    (void)body(Scalar{}, d);
+}
+
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 /** @brief One chain per lane and activation row, over the same transposed weights. */
 template <class V, Weight W, Step S, int Rows>

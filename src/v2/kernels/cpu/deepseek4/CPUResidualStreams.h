@@ -22,20 +22,6 @@ namespace detail
 {
 namespace columns = cpu_serial_columns;
 
-/** @brief One element at a time, with the interface of the vector lanes. */
-struct Scalar
-{
-    using F = float;
-    static constexpr int lanes = 1;
-    static F zero() noexcept { return 0.0f; }
-    static F load(const float *x) noexcept { return *x; }
-    static F broadcast(const float *x) noexcept { return *x; }
-    static void store(float *out, F x) noexcept { *out = x; }
-    static F product(F x, F y) noexcept { return columns::detail::product(x, y); }
-    template <columns::Step S>
-    static F advance(F x, F y, F sum) noexcept { return columns::detail::advance<S>(x, y, sum); }
-};
-
 /** @brief Mix whole vectors from element @p d on. @return First element that is left. */
 template <class L>
 inline int mix(int d, const float *streams, int count, int hidden, const float *weights, float *output) noexcept
@@ -72,21 +58,6 @@ inline int write(int d, const float *streams, int count, int hidden, const float
     }
     return d;
 }
-
-/** @brief Run @p body with the widest admitted lanes and finish the remaining elements one by one. */
-template <class Body>
-inline void forLanes(ISALevel isa, Body body) noexcept
-{
-    int d = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-    if (isa >= ISALevel::AVX512) d = body(columns::detail::AVX512{}, d);
-#endif
-#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-    if (isa >= ISALevel::AVX2) d = body(columns::detail::AVX2{}, d);
-#endif
-    (void)isa;
-    (void)body(Scalar{}, d);
-}
 } // namespace detail
 
 /**
@@ -100,7 +71,7 @@ inline void forLanes(ISALevel isa, Body body) noexcept
  */
 inline void mix(ISALevel isa, const float *streams, int count, int hidden, const float *weights, float *output) noexcept
 {
-    detail::forLanes(isa, [&]<class L>(L, int d) { return detail::mix<L>(d, streams, count, hidden, weights, output); });
+    detail::columns::detail::forLanes(isa, [&]<class L>(L, int d) { return detail::mix<L>(d, streams, count, hidden, weights, output); });
 }
 
 /**
@@ -117,6 +88,6 @@ inline void mix(ISALevel isa, const float *streams, int count, int hidden, const
 inline void write(ISALevel isa, const float *streams, int count, int hidden, const float *block, const float *post,
     const float *comb, float *output) noexcept
 {
-    detail::forLanes(isa, [&]<class L>(L, int d) { return detail::write<L>(d, streams, count, hidden, block, post, comb, output); });
+    detail::columns::detail::forLanes(isa, [&]<class L>(L, int d) { return detail::write<L>(d, streams, count, hidden, block, post, comb, output); });
 }
 } // namespace llaminar2::deepseek4::cpu_streams

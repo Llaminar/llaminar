@@ -78,12 +78,8 @@ public:
                 throw std::invalid_argument("DeepSeek-V4 CSA verifier requires its original indexer stride");
             const auto topK = static_cast<std::size_t>(geometry.indexerTopK);
             add(BufferId::DSPARK_VERIFY_IDX_SELECTED, rows, topK, BufferTensorType::INT32);
-            if (geometry.device.is_cuda())
-            {
-                const auto total = quoteCUDADeepSeekV4VerifierIndexerScoreFloats(geometry.maxRows, target.contextTokens);
-                if (total) add(BufferId::DSPARK_VERIFY_IDX_SCORES, rows, total / rows, BufferTensorType::FP32);
-            }
-            else add(BufferId::DSPARK_VERIFY_IDX_SCORES, rows, topK, BufferTensorType::FP32);
+            const auto total = quoteDeepSeekV4VerifierIndexerScoreFloats(geometry.maxRows, target.contextTokens);
+            if (total) add(BufferId::DSPARK_VERIFY_IDX_SCORES, rows, total / rows, BufferTensorType::FP32);
         }
     }
 

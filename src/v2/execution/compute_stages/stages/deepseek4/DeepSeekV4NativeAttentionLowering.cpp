@@ -132,7 +132,7 @@ namespace
             checkAttention(attention_.splitDecodePartial.has_value() == !rows.counted() &&
                 (attention_.access == CompressedAccess::Selected) == indexer_.has_value() &&
                 coordinate(attention_.positions) == rows.positions && coordinate(raw_.positions) == rows.positions &&
-                (!indexer_ || (coordinate(indexer_->positions) == rows.positions && indexer_->scores && attention_.selected &&
+                (!indexer_ || (coordinate(indexer_->positions) == rows.positions && attention_.selected &&
                     sameView(*attention_.selected, indexer_->selected) && indexer_->poolRows == attention_.poolRows)) &&
                 sameView(raw_.kv, attention_.chunkKV) && sameView(raw_.ring, attention_.rawRing) &&
                 raw_.window == attention_.window && (attention_.access == CompressedAccess::None || attention_.pool),
@@ -291,7 +291,7 @@ namespace
                 binding.admittedContext = i->admittedContext;
                 binding.indexer = IndexerTopKArgs{e, i->heads, i->format, i->ratio, i->topK, i->poolRows, i->scoreRows,
                     rows_.positions, view<float>(i->query), view<float>(i->weights), i->weightScale, view<std::uint8_t>(i->pool),
-                    view<float>(*i->scores), view<std::int32_t>(i->selected)};
+                    view<float>(i->scores), view<std::int32_t>(i->selected)};
                 if (rows_.peer)
                 {
                     const auto peer = peerBinding();
@@ -384,7 +384,7 @@ namespace
                     exec.requirePreparedInput(indexer_->weights.tensor);
                     exec.requirePreparedInput(indexer_->pool.tensor);
                 }
-                exec.requirePreparedOutput(indexer_->scores->tensor);
+                exec.requirePreparedOutput(indexer_->scores.tensor);
                 exec.requirePreparedOutput(indexer_->selected.tensor);
             }
             exec.requirePreparedOutput(attention_.output.tensor);
@@ -397,7 +397,7 @@ namespace
             if (ingress_) ingress_->publishOutputs(exec);
             if (indexer_)
             {
-                exec.publish(indexer_->scores->tensor);
+                exec.publish(indexer_->scores.tensor);
                 exec.publish(indexer_->selected.tensor);
             }
             // Publish the physical write, not a dumpable FP32 intermediate.
@@ -467,7 +467,7 @@ namespace
                     pointer(i->query.tensor->gpu_data_ptr()); pointer(i->selected.tensor->gpu_data_ptr());
                 }
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
-                operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
+                operand(i->query); operand(i->weights); operand(i->pool); operand(i->scores); operand(i->selected);
             }
             if (rows_.publishesRaw())
             {

@@ -252,8 +252,8 @@ struct RawStoreArgs
  * head dot is qat::indexerDot (exact per 32-block). The min(topK, visible)
  * best blocks (score descending, ascending block id on exact ties) are
  * written as a set in ascending block order; remaining slots are -1.
- * GPU backends score at most @c scoreRows rows per pass into @c scores, so
- * scratch is bounded independently of the chunk size.
+ * A pass scores at most @c scoreRows rows into @c scores, so scratch is
+ * bounded independently of the chunk size.
  */
 struct IndexerTopKArgs
 {
@@ -269,8 +269,7 @@ struct IndexerTopKArgs
     const float *weights = nullptr;          ///< [rows, heads] head weights (weights_proj output).
     float weightScale = 1.0f;                ///< Multiplier on @c weights (headDim^-0.5 * heads^-0.5).
     const std::uint8_t *pool = nullptr;      ///< [poolRows, entryBytes] packed indexer keys.
-    float *scores = nullptr;                 ///< [scoreRows, poolRows] GPU scratch; on CPU an optional
-                                             ///< publication (requires scoreRows >= live rows).
+    float *scores = nullptr;                 ///< [scoreRows, poolRows] scratch; keeps every visible score of the last pass.
     std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
     unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
 };

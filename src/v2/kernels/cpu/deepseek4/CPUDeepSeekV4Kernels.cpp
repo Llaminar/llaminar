@@ -19,6 +19,7 @@
 #include "../../deepseek4/DeepSeekV4NextNKernels.h"
 #include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include "../gemm/CPUSerialColumnDot.h"
+#include "CPUPackedKeys.h"
 #include "CPUResidualStreams.h"
 #include "../../../utils/OpenMPUtils.h"
 
@@ -88,73 +89,97 @@ void requireQuant(ActivationQuant quant, int headDim, int ropeDim)
         require(PackedIndexerKeyFormat{headDim}.valid(), "Hadamard FP4 QAT requires a power-of-two width >= 32");
 }
 
-/** @brief Exact E4M3 decode table (256 codes). */
-const float *e4m3Table()
+/** @return Workers of the enclosing team, or of the one that a workshare starts. */
+int workerCount()
 {
-    static const auto table = [] {
-        std::array<float, 256> values{};
-        for (int code = 0; code < 256; ++code) values[code] = qat::decodeE4M3(static_cast<std::uint8_t>(code));
-        return values;
-    }();
-    return table.data();
+    return llaminar::v2::inLexicalWorkshare() ? omp_get_num_threads() : omp_get_max_threads();
 }
 
-/** @brief Decode one packed KV record into @p out (exactly qat::decodeKVChannel for every channel). */
-void decodeKVEntry(const PackedKVEntryFormat &format, const std::uint8_t *entry, float *out)
+/** @brief Undo the query rotation of one attention head. One instance serves every reader, so all of them round alike. */
+[[gnu::noinline]] void rotateBack(float *output, int dim, const RopePolicy &rope, int position)
 {
-    const float *table = e4m3Table();
-    const int nope = format.nopeDim();
-    for (int b = 0; b < format.scaleCount(); ++b)
-    {
-        const float scale = qat::exp2i(static_cast<int>(entry[format.scaleOffset() + b]) - 127);
-        for (int i = b * kFP8BlockSize; i < (b + 1) * kFP8BlockSize; ++i) out[i] = table[entry[i]] * scale;
-    }
-    for (int c = 0; c < format.ropeDim; ++c)
-    {
-        const int at = format.ropeOffset() + 2 * c;
-        out[nope + c] = qat::decodeBF16(static_cast<std::uint16_t>(entry[at] | (entry[at + 1] << 8)));
-    }
+    rotateTail(output, dim, rope, position, true);
 }
 
-/** @brief One head's fixed-order online softmax, seeded with a zero-valued sink. */
-class SinkAttentionFold
+/**
+ * @brief Attend with every head of @p rows rows, several heads of one row per task.
+ * @details A decoded key costs about as much as two heads that attend to it, so a task shares its keys among as many
+ * heads as it can without leaving workers idle.
+ * @param position `position(row)` for the rotation.
+ * @param keys `keys(row)` returns a pair: the number of keys, and `key(i, buffer)` as cpu_keys::attend takes it.
+ */
+template <class Position, class Keys>
+void attendRows(int rows, int heads, int dim, float scale, const RopePolicy &rope, const float *query, const float *sinks,
+    float *output, Position position, Keys keys)
 {
-public:
-    /** @brief Bind one query and zero its output, with denominator initially equal to one. */
-    SinkAttentionFold(const float *query, float *output, int dim, float scale, float sink)
-        : query_(query), out_(output), dim_(dim), scale_(scale), maximum_(sink)
-    {
-        std::fill_n(out_, dim_, 0.0f);
-    }
+    const auto isa = activeISALevel();
+    const int width = cpu_keys::unitsPerTask(rows, heads, cpu_keys::kTaskHeads, 2, workerCount()), groups = (heads + width - 1) / width;
+    forTasks(rows * groups, [&](int task) {
+        const int row = task / groups, head = task % groups * width, count = std::min(width, heads - head);
+        const auto offset = (static_cast<std::size_t>(row) * heads + head) * dim;
+        const auto [visible, key] = keys(row);
+        cpu_keys::attend(isa, query + offset, sinks + head, count, dim, scale, visible, key, output + offset);
+        for (int h = 0; h < count; ++h) rotateBack(output + offset + static_cast<std::size_t>(h) * dim, dim, rope, position(row));
+    });
+}
 
-    /** @brief Accumulate one shared key/value in the caller's required key order. */
-    void add(const float *key)
-    {
-        float dot = 0.0f;
-        for (int c = 0; c < dim_; ++c) dot += query_[c] * key[c];
-        const float logit = dot * scale_;
-        const float mNew = std::max(maximum_, logit);
-        const float correction = expf(maximum_ - mNew);
-        const float p = expf(logit - mNew);
-        denominator_ = denominator_ * correction + p;
-        for (int c = 0; c < dim_; ++c) out_[c] = out_[c] * correction + p * key[c];
-        maximum_ = mNew;
-    }
-
-    /** @brief Apply the sink-inclusive denominator and inverse rotation exactly once. */
-    void finish(RopePolicy rope, int position)
-    {
-        for (int c = 0; c < dim_; ++c) out_[c] /= denominator_;
-        rotateTail(out_, dim_, rope, position, true);
-    }
-
-private:
-    const float *query_;
-    float *out_;
-    int dim_;
-    float scale_, maximum_;
-    float denominator_ = 1.0f;
+/** @brief Index queries of a few rows, their score scratch, and where their selection goes. */
+struct IndexSelection
+{
+    int rows, heads, topK;
+    const PackedIndexerKeyFormat &format;
+    const float *query, *weights; ///< [rows, heads, headDim] and [rows, heads].
+    float weightScale;
+    float *scores; ///< [rows, stride]; every visible block of a row is written.
+    std::size_t stride;
+    std::int32_t *selected; ///< [rows, topK].
 };
+
+/**
+ * @brief Score the visible blocks of every row and select the best ones.
+ * @details With fewer rows than workers the blocks of a row are shared among them, because one decode row would otherwise
+ * keep one worker busy while the others wait.
+ * @param visible `visible(row)` is the number of blocks before the end of the row.
+ * @param entry `entry(block)` is a packed key.
+ */
+template <class Visible, class Entry>
+void selectIndexBlocks(const IndexSelection &a, Visible visible, Entry entry)
+{
+    constexpr int tileKeys = cpu_keys::kTileKeys;
+    const auto isa = activeISALevel();
+    const int dim = a.format.headDim;
+    const auto scoresOf = [&](int row) { return a.scores + static_cast<std::size_t>(row) * a.stride; };
+    const auto score = [&](int row, int firstBlock, int endBlock) {
+        const auto head = static_cast<std::size_t>(row) * a.heads;
+        const int end = std::min(endBlock, visible(row));
+        cpu_keys::IndexTile tile;
+        for (int first = firstBlock; first < end; first += tileKeys)
+        {
+            const int count = std::min(tileKeys, end - first);
+            const std::uint8_t *keys[tileKeys];
+            for (int k = 0; k < count; ++k) keys[k] = entry(first + k);
+            cpu_keys::gather(isa, a.format, keys, count, tile);
+            cpu_keys::scores(isa, a.query + head * dim, a.weights + head, a.heads, a.weightScale, dim, tile, count, scoresOf(row) + first);
+        }
+    };
+    const auto select = [&](int row) {
+        cpu_keys::selectBest(scoresOf(row), visible(row), a.topK, a.selected + static_cast<std::size_t>(row) * a.topK);
+    };
+    int most = 0;
+    for (int row = 0; row < a.rows; ++row) most = std::max(most, visible(row));
+    const int tiles = (most + tileKeys - 1) / tileKeys, width = cpu_keys::unitsPerTask(a.rows, tiles, tiles, 0, workerCount());
+    const int parts = (tiles + width - 1) / width;
+    if (parts <= 1)
+    {
+        forTasks(a.rows, [&](int row) { score(row, 0, most); select(row); });
+        return;
+    }
+    forTasks(a.rows * parts, [&](int task) {
+        const int first = task % parts * width * tileKeys;
+        score(task / parts, first, first + width * tileKeys);
+    });
+    forTasks(a.rows, select);
+}
 
 /** @brief Check typed source/output spans as complete half-open byte ranges before a workshare. */
 bool overlaps(std::span<const std::byte> x, std::span<const std::byte> y)
@@ -212,102 +237,6 @@ void writeCompressedRecord(const CompressorGeometry &g, int block, RopePolicy ro
         qat::packIndexerKey({d}, out, entry);
     }
 }
-
-/** @return Original indexer score: one E2M1 decode, independent exact per-head dot and ordered FMA fold. */
-float scorePackedIndexerKey(PackedIndexerKeyFormat format, const std::uint8_t *entry, const float *query,
-                           const float *weights, int heads, float weightScale)
-{
-    const int dim = format.headDim, blocks = format.scaleCount();
-    float key[kMaxHeadDim], scale[kMaxHeadDim / kFP4BlockSize];
-    for (int c = 0; c < dim; c += 2)
-    {
-        key[c] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] & 0xFu));
-        key[c + 1] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] >> 4));
-    }
-    for (int j = 0; j < blocks; ++j)
-        scale[j] = qat::exp2i(static_cast<int>(entry[format.scaleOffset() + j]) - 127);
-    float score = 0.0f;
-    for (int h = 0; h < heads; ++h)
-    {
-        const float *qh = query + static_cast<std::size_t>(h) * dim;
-        float dot = 0.0f;
-        for (int j = 0; j < blocks; ++j)
-        {
-            float partial = 0.0f;
-            for (int i = j * kFP4BlockSize; i < (j + 1) * kFP4BlockSize; ++i)
-                partial = qat::fmaRn(qh[i], key[i], partial);
-            dot = qat::fmaRn(partial, scale[j], dot);
-        }
-        score = qat::indexerAccumulate(score, dot, weights[h], weightScale);
-    }
-    return score;
-}
-
-/** @return True when a key sorts before the other in the ordinary CPU indexer. */
-bool betterIndexerKey(float left, int leftId, float right, int rightId) noexcept
-{
-    return left > right || (left == right && leftId < rightId);
-}
-
-/** @brief Keep the worst of a row's selected set at the root of a borrowed, bounded heap. */
-class VerifierIndexerHeap
-{
-public:
-    /** @brief The caller binds two exclusive equally sized arrays, already admitted for this row. */
-    VerifierIndexerHeap(float *scores, std::int32_t *ids, int capacity)
-        : scores_(scores), ids_(ids), capacity_(static_cast<std::size_t>(capacity)) {}
-
-    /** @brief Insert one scored original block or replace the worst selected block, without allocation. */
-    void consider(float score, int id)
-    {
-        if (count_ < capacity_)
-        {
-            auto at = count_++;
-            scores_[at] = score; ids_[at] = id;
-            while (at > 0)
-            {
-                const auto parent = (at - 1) / 2;
-                if (!better(parent, at)) break;
-                swap(parent, at);
-                at = parent;
-            }
-            return;
-        }
-        if (!betterIndexerKey(score, id, scores_[0], ids_[0])) return;
-        scores_[0] = score; ids_[0] = id;
-        std::size_t at = 0;
-        while (at < count_ / 2)
-        {
-            auto child = 2 * at + 1;
-            if (child + 1 < count_ && better(child, child + 1)) ++child;
-            if (!better(at, child)) break;
-            swap(at, child);
-            at = child;
-        }
-    }
-
-    /** @brief Retire heap ordering and publish ascending original block IDs and required sentinel slots. */
-    void publish()
-    {
-        std::sort(ids_, ids_ + count_);
-        std::fill(ids_ + count_, ids_ + capacity_, -1);
-    }
-
-private:
-    /** @return Score/ID ordering of two entries already in the heap. */
-    bool better(std::size_t a, std::size_t b) const noexcept
-    { return betterIndexerKey(scores_[a], ids_[a], scores_[b], ids_[b]); }
-
-    /** @brief Move the score and original identity together. */
-    void swap(std::size_t a, std::size_t b) noexcept
-    {
-        std::swap(scores_[a], scores_[b]); std::swap(ids_[a], ids_[b]);
-    }
-
-    float *scores_;
-    std::int32_t *ids_;
-    std::size_t capacity_, count_ = 0;
-};
 
 /**
  * @brief Project every live row with the serial chain of one output, several outputs at a time.
@@ -548,63 +477,21 @@ public:
 
     void indexerTopK(const IndexerTopKArgs &a, void *) const override
     {
-        require(a.positions && a.query && a.weights && a.pool && a.selected && a.topK > 0 && a.format.valid() && !a.format.fp8(),
-                "indexerTopK requires operands");
+        require(a.positions && a.query && a.weights && a.pool && a.scores && a.scoreRows > 0 && a.selected && a.topK > 0 &&
+                    a.format.valid() && !a.format.fp8(),
+                "indexerTopK requires operands and score scratch");
         const int rows = liveRows(a.extent);
-        // The CPU bundle scores every row at once; an optional score publication
-        // (diagnostics / cross-backend proof) therefore needs one row per live row.
-        require(!a.scores || a.scoreRows >= rows, "CPU indexer score publication needs scoreRows >= live rows");
-        const int dim = a.format.headDim;
-        const int blocks = a.format.scaleCount();
-        const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
-        forTasks(rows, [&](int r) {
-            const int visible = std::min((a.positions[r] + 1) / a.ratio, a.poolRows);
-            std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(visible));
-            const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
-            const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
-            float key[kMaxHeadDim];
-            float scale[kMaxHeadDim / kFP4BlockSize];
-            for (int b = 0; b < visible; ++b)
-            {
-                // Decode the key once (unscaled E2M1 values + block scales);
-                // the per-head arithmetic below is qat::indexerDot's order.
-                const std::uint8_t *entry = a.pool + static_cast<std::size_t>(b) * entryBytes;
-                for (int c = 0; c < dim; c += 2)
-                {
-                    key[c] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] & 0xFu));
-                    key[c + 1] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] >> 4));
-                }
-                for (int j = 0; j < blocks; ++j)
-                    scale[j] = qat::exp2i(static_cast<int>(entry[a.format.scaleOffset() + j]) - 127);
-                // Exactly qat::indexerDot / indexerAccumulate's operation sequence.
-                float score = 0.0f;
-                for (int h = 0; h < a.heads; ++h)
-                {
-                    const float *qh = q + static_cast<std::size_t>(h) * dim;
-                    float dot = 0.0f;
-                    for (int j = 0; j < blocks; ++j)
-                    {
-                        float partial = 0.0f;
-                        for (int i = j * kFP4BlockSize; i < (j + 1) * kFP4BlockSize; ++i)
-                            partial = qat::fmaRn(qh[i], key[i], partial);
-                        dot = qat::fmaRn(partial, scale[j], dot);
-                    }
-                    score = qat::indexerAccumulate(score, dot, w[h], a.weightScale);
-                }
-                scored[b] = {score, b};
-                if (a.scores) a.scores[static_cast<std::size_t>(r) * a.poolRows + b] = score;
-            }
-            const int keep = std::min(a.topK, visible);
-            std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
-                              [](const auto &x, const auto &y) {
-                                  return x.first > y.first || (x.first == y.first && x.second < y.second);
-                              });
-            // Publish the selected set in ascending block order: attention is
-            // order-independent and the GPU radix selection yields the same set.
-            std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
-            for (int i = 0; i < a.topK; ++i) out[i] = i < keep ? scored[i].second : -1;
-            std::sort(out, out + keep);
-        });
+        const auto entryBytes = static_cast<std::size_t>(a.format.entryBytes());
+        for (int first = 0; first < rows; first += a.scoreRows)
+        {
+            const auto head = static_cast<std::size_t>(first) * a.heads;
+            selectIndexBlocks({.rows = std::min(a.scoreRows, rows - first), .heads = a.heads, .topK = a.topK, .format = a.format,
+                                  .query = a.query + head * a.format.headDim, .weights = a.weights + head, .weightScale = a.weightScale,
+                                  .scores = a.scores, .stride = static_cast<std::size_t>(a.poolRows),
+                                  .selected = a.selected + static_cast<std::size_t>(first) * a.topK},
+                [&](int row) { return std::min((a.positions[first + row] + 1) / a.ratio, a.poolRows); },
+                [&](int block) { return a.pool + static_cast<std::size_t>(block) * entryBytes; });
+        }
     }
 
     void sparseAttention(const SparseAttentionArgs &a, void *) const override
@@ -620,54 +507,24 @@ public:
         if (rows == 0) return;
         const int start = contiguousStart(a.positions, rows);
         const int dim = a.format.headDim;
-        const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
-        forTasks(rows * a.heads, [&](int task) {
-            const int r = task / a.heads;
-            const int h = task % a.heads;
-            const int pos = start + r;
-            const float *q = a.query + static_cast<std::size_t>(task) * dim;
-            float *out = a.output + static_cast<std::size_t>(task) * dim;
-            float decoded[kMaxHeadDim];
-            // Online softmax seeded with the sink: m = sink, l = exp(sink - m) = 1.
-            float m = a.sinks[h], l = 1.0f;
-            std::fill(out, out + dim, 0.0f);
-            const auto attend = [&](const float *key) {
-                float dot = 0.0f;
-                for (int c = 0; c < dim; ++c) dot += q[c] * key[c];
-                const float logit = dot * a.scale;
-                const float mNew = std::max(m, logit);
-                const float correction = expf(m - mNew);
-                const float p = expf(logit - mNew);
-                l = l * correction + p;
-                for (int c = 0; c < dim; ++c) out[c] = out[c] * correction + p * key[c];
-                m = mNew;
-            };
-            const auto attendPacked = [&](const std::uint8_t *entry) {
-                decodeKVEntry(a.format, entry, decoded);
-                attend(decoded);
-            };
+        const auto isa = activeISALevel();
+        const auto entryBytes = static_cast<std::size_t>(a.format.entryBytes());
+        attendRows(rows, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int row) { return start + row; }, [&](int row) {
+            const int position = start + row;
             // Image spans widen the raw window to the whole span (both
             // directions); span keys are in this chunk (spans never straddle).
-            const auto span = imageSpanExtent(a.tokens, rows, r, a.imageIds);
-            const int first = std::max(0, pos - std::max(a.window - 1, span.left));
-            for (int p = first; p <= pos + span.right; ++p)
-            {
-                if (p >= start) attend(a.chunkKV + static_cast<std::size_t>(p - start) * dim);
-                else attendPacked(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
-            }
-            if (a.access == CompressedAccess::All)
-            {
-                const int visible = (pos + 1) / a.ratio;
-                for (int b = 0; b < visible; ++b) attendPacked(a.pool + static_cast<std::size_t>(b) * entryBytes);
-            }
-            else if (a.access == CompressedAccess::Selected)
-            {
-                const std::int32_t *sel = a.selected + static_cast<std::size_t>(r) * a.topK;
-                for (int i = 0; i < a.topK; ++i)
-                    if (sel[i] >= 0) attendPacked(a.pool + static_cast<std::size_t>(sel[i]) * entryBytes);
-            }
-            for (int c = 0; c < dim; ++c) out[c] /= l;
-            rotateTail(out, dim, a.rope, pos, true);
+            const auto span = imageSpanExtent(a.tokens, rows, row, a.imageIds);
+            const int first = std::max(0, position - std::max(a.window - 1, span.left)), raw = position + span.right + 1 - first;
+            const std::int32_t *chosen = a.access == CompressedAccess::Selected ? a.selected + static_cast<std::size_t>(row) * a.topK : nullptr;
+            const int pooled = chosen ? static_cast<int>(std::find(chosen, chosen + a.topK, -1) - chosen)
+                : a.access == CompressedAccess::All ? (position + 1) / a.ratio : 0;
+            return std::pair{raw + pooled, [&a, isa, dim, entryBytes, start, first, raw, chosen](int i, float *buffer) -> const float * {
+                if (i < raw && first + i >= start) return a.chunkKV + static_cast<std::size_t>(first + i - start) * dim;
+                const auto *entry = i < raw ? a.rawRing + static_cast<std::size_t>((first + i) % a.window) * entryBytes
+                                            : a.pool + static_cast<std::size_t>(chosen ? chosen[i - raw] : i - raw) * entryBytes;
+                cpu_keys::decode(isa, a.format, entry, buffer);
+                return buffer;
+            }};
         });
     }
 
@@ -793,33 +650,28 @@ void runCPUDeepSeekV4VerifierIndexer(const DeepSeekV4CPUVerifierIndexer &a)
     const auto entry = static_cast<std::size_t>(a.format.entryBytes());
     const auto queryHeads = static_cast<std::size_t>(in.size()) * a.heads;
     const auto candidates = static_cast<std::size_t>(in.size()) * a.topK;
+    const auto rows = static_cast<std::size_t>(in.size()), blocks = a.scores.size() / rows;
     require(a.weights.size() == queryHeads && a.queries.size() == queryHeads * a.format.headDim &&
-            a.topScores.size() == candidates && a.selected.size() == candidates &&
+            a.scores.size() == rows * blocks && blocks >= static_cast<std::size_t>(completed.end) && a.selected.size() == candidates &&
             a.pool.committed.size() == static_cast<std::size_t>(completed.begin) * entry &&
             a.pool.pending.size() == static_cast<std::size_t>(completed.size()) * entry,
-            "verifier indexer needs exact live sources and bounded per-row selection storage");
-    const auto ids = std::as_bytes(a.selected), heap = std::as_bytes(a.topScores);
-    require(!overlaps(ids, heap) && !overlaps(std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)),
+            "verifier indexer needs exact live sources, score rows and selection storage");
+    const auto ids = std::as_bytes(a.selected), scores = std::as_bytes(a.scores);
+    require(!overlaps(ids, scores) && !overlaps(std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)),
             "verifier indexer has aliased physical owners");
     for (const auto source : {std::as_bytes(a.weights), std::as_bytes(a.queries),
             std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)})
-        require(!overlaps(ids, source) && !overlaps(heap, source), "verifier indexer selection aliases a read owner");
-    forTasks(in.size(), [&](int r) {
-        const int position = in.begin + r;
-        const auto firstHead = static_cast<std::size_t>(r) * a.heads;
-        const auto offset = static_cast<std::size_t>(r) * a.topK;
-        const auto *q = a.queries.data() + firstHead * a.format.headDim;
-        const auto *w = a.weights.data() + firstHead;
-        VerifierIndexerHeap selected(a.topScores.data() + offset, a.selected.data() + offset, a.topK);
-        for (int block = 0; block < (position + 1) / ratio; ++block)
-        {
-            const auto address = a.frame.pool(ratio, position, block);
+        require(!overlaps(ids, source) && !overlaps(scores, source), "verifier indexer selection aliases a read owner");
+    selectIndexBlocks({.rows = in.size(), .heads = a.heads, .topK = a.topK, .format = a.format, .query = a.queries.data(),
+                          .weights = a.weights.data(), .weightScale = a.weightScale, .scores = a.scores.data(), .stride = blocks,
+                          .selected = a.selected.data()},
+        [&](int row) { return (in.begin + row + 1) / ratio; },
+        [&](int block) {
+            // The last row sees every completed block, and a block has the same owner for all rows.
+            const auto address = a.frame.pool(ratio, in.end - 1, block);
             const auto owner = address.bank == DeepSeekV4VerifierBank::Committed ? a.pool.committed : a.pool.pending;
-            const auto *key = owner.data() + static_cast<std::size_t>(address.row) * entry;
-            selected.consider(scorePackedIndexerKey(a.format, key, q, w, a.heads, a.weightScale), block);
-        }
-        selected.publish();
-    });
+            return owner.data() + static_cast<std::size_t>(address.row) * entry;
+        });
 }
 
 void runCPUDeepSeekV4VerifierPackRaw(DeepSeekV4VerifierFrame frame, PackedKVEntryFormat format,
@@ -884,31 +736,25 @@ void runCPUDeepSeekV4VerifierSparseAttention(const DeepSeekV4CPUVerifierSparseAt
                 previous = block;
             }
         }
-    forTasks(tasks, [&](int task) {
-        const int row = task / a.heads, head = task % a.heads, position = in.begin + row;
-        const auto offset = static_cast<std::size_t>(task) * dim;
-        float decoded[kMaxHeadDim];
-        SinkAttentionFold fold(a.queries.data() + offset, a.output.data() + offset, dim, a.scale, a.sinks[head]);
-        const auto attend = [&](DeepSeekV4VerifierRowAddress address, DeepSeekV4VerifierPackedKeys banks) {
-            const auto bank = address.bank == DeepSeekV4VerifierBank::Committed ? banks.committed : banks.pending;
-            decodeKVEntry(a.format, bank.data() + static_cast<std::size_t>(address.row) * entry, decoded);
-            fold.add(decoded);
-        };
+    const auto isa = activeISALevel();
+    attendRows(in.size(), a.heads, dim, a.scale, a.rope, a.queries.data(), a.sinks.data(), a.output.data(),
+        [&](int row) { return in.begin + row; }, [&](int row) {
         // Exact ordinary M=1 order: chronological packed history, own
         // current unmaterialized key, then original compressed pool order.
-        const auto past = a.frame.rawPositions(position);
-        for (int p = past.begin; p < position; ++p) attend(a.frame.raw(position, p), a.raw);
-        fold.add(a.currentKeys.data() + static_cast<std::size_t>(row) * dim);
-        if (a.ratio == 128)
-            for (int block = 0; block < (position + 1) / a.ratio; ++block)
-                attend(a.frame.pool(a.ratio, position, block), a.pool);
-        else if (a.ratio == 4)
-            for (const int block : a.selected.subspan(static_cast<std::size_t>(row) * a.topK, a.topK))
-            {
-                if (block < 0) break;
-                attend(a.frame.pool(a.ratio, position, block), a.pool);
-            }
-        fold.finish(a.rope, position);
+        const int position = in.begin + row, first = a.frame.rawPositions(position).begin, history = position - first;
+        const auto chosen = a.selected.subspan(static_cast<std::size_t>(row) * a.topK, a.topK);
+        const int pooled = a.ratio == 128 ? (position + 1) / a.ratio
+            : a.ratio == 4 ? static_cast<int>(std::ranges::find(chosen, -1) - chosen.begin()) : 0;
+        return std::pair{history + 1 + pooled, [&a, isa, dim, entry, row, position, first, history, chosen](int i, float *buffer) -> const float * {
+            if (i == history) return a.currentKeys.data() + static_cast<std::size_t>(row) * dim;
+            const bool raw = i < history;
+            const int block = i - history - 1;
+            const auto address = raw ? a.frame.raw(position, first + i) : a.frame.pool(a.ratio, position, a.ratio == 4 ? chosen[block] : block);
+            const auto &banks = raw ? a.raw : a.pool;
+            const auto bank = address.bank == DeepSeekV4VerifierBank::Committed ? banks.committed : banks.pending;
+            cpu_keys::decode(isa, a.format, bank.data() + static_cast<std::size_t>(address.row) * entry, buffer);
+            return buffer;
+        }};
     });
 }
 
@@ -928,23 +774,18 @@ void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std
     require(decodedContext.size() >= static_cast<std::size_t>(live) * dim,
             "DSpark block attention scratch does not cover live context");
     const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    const auto isa = activeISALevel();
     // The fold order is physical, even after wrap. Decode each retained key
     // once (not once per query/head); inactive slots are never read.
     if (live != 0)
         forTasks(live, [&](int slot) {
-            decodeKVEntry(a.format, a.ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
+            cpu_keys::decode(isa, a.format, a.ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
         });
-    forTasks(a.blockRows * a.heads, [&](int task) {
-        const int row = task / a.heads;
-        const int head = task % a.heads;
-        const auto offset = static_cast<std::size_t>(task) * dim;
-        SinkAttentionFold fold(a.query + offset, a.output + offset, dim, a.scale, a.sinks[head]);
-        for (int slot = 0; slot < live; ++slot)
-            fold.add(decodedContext.data() + static_cast<std::size_t>(slot) * dim);
+    attendRows(a.blockRows, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int row) { return frontier + row; }, [&](int) {
         // Unlike target attention, even the first query sees the last draft row.
-        for (int key = 0; key < a.blockRows; ++key)
-            fold.add(a.blockKV + static_cast<std::size_t>(key) * dim);
-        fold.finish(a.rope, frontier + row);
+        return std::pair{live + a.blockRows, [&, live, dim](int i, float *) -> const float * {
+            return i < live ? decodedContext.data() + static_cast<std::size_t>(i) * dim : a.blockKV + static_cast<std::size_t>(i - live) * dim;
+        }};
     });
 }
 
@@ -1025,6 +866,7 @@ void runCPUDeepSeekV4NextNAttention(const NextNAttentionArgs &a, std::span<float
     const int first = std::max(0, a.position - a.window + 1), live = a.position - first;
     require(decoded.size() >= static_cast<std::size_t>(live) * dim, "NextN attention scratch does not cover its window");
     const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    const auto isa = activeISALevel();
     // Same chronological key order as the target's own decode row. A proposal
     // record replaces the ring slot it would occupy without writing there.
     if (live != 0)
@@ -1032,14 +874,12 @@ void runCPUDeepSeekV4NextNAttention(const NextNAttentionArgs &a, std::span<float
             const int key = first + i;
             const auto *record = key < committed ? a.ring + static_cast<std::size_t>(key % a.window) * stride
                                                  : a.pending + static_cast<std::size_t>(key - committed) * stride;
-            decodeKVEntry(a.format, record, decoded.data() + static_cast<std::size_t>(i) * dim);
+            cpu_keys::decode(isa, a.format, record, decoded.data() + static_cast<std::size_t>(i) * dim);
         });
-    forTasks(a.heads, [&](int head) {
-        const auto offset = static_cast<std::size_t>(head) * dim;
-        SinkAttentionFold fold(a.query + offset, a.output + offset, dim, a.scale, a.sinks[head]);
-        for (int i = 0; i < live; ++i) fold.add(decoded.data() + static_cast<std::size_t>(i) * dim);
-        fold.add(a.key);
-        fold.finish(a.rope, a.position);
+    attendRows(1, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int) { return a.position; }, [&](int) {
+        return std::pair{live + 1, [&, live, dim](int i, float *) -> const float * {
+            return i < live ? decoded.data() + static_cast<std::size_t>(i) * dim : a.key;
+        }};
     });
     qat::packKVEntry(a.format, a.key, a.pending + static_cast<std::size_t>(a.step) * stride);
 }

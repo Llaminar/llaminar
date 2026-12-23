@@ -138,7 +138,7 @@ public:
         IntInput positions;
         FloatBinding query, weights;
         IntBinding pool;                    ///< Packed [poolRows, entryWords].
-        std::optional<FloatBinding> scores; ///< [scoreRows, poolRows] bounded scratch; required on GPU.
+        FloatBinding scores; ///< [scoreRows, poolRows] bounded scratch.
         IntBinding selected;                ///< [M, topK].
         int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
     };

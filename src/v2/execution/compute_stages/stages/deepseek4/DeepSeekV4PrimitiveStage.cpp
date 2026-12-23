@@ -228,8 +228,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             add(a.query, rows, sz(a.heads) * sz(a.format.headDim), Access::Input, "query");
             add(a.weights, rows, sz(a.heads), Access::Input, "weights");
             add(a.pool, sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
-            require(a.scores.has_value() || !device().is_gpu(), "GPU indexer selection requires score scratch");
-            if (a.scores) add(*a.scores, sz(a.scoreRows), sz(a.poolRows), Access::Output, "scores");
+            add(a.scores, sz(a.scoreRows), sz(a.poolRows), Access::Output, "scores");
             add(a.selected, rows, sz(a.topK), Access::Output, "selected");
         },
         [&](const SparseAttention &a) {
@@ -407,7 +406,7 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
         [&](const IndexerTopK &a) {
             kernels_->indexerTopK({rows, a.heads, a.format, a.ratio, a.topK, a.poolRows, a.scoreRows,
                                    intInput(a.positions), f(a.query), f(a.weights), a.weightScale, bytesIn(a.pool),
-                                   a.scores ? out(*a.scores) : nullptr,
+                                   out(a.scores),
                                    pointer<std::int32_t>(a.selected, Access::Output)}, stream);
         },
         [&](const SparseAttention &a) {
@@ -644,7 +643,6 @@ std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
             mix(static_cast<std::uint64_t>(a.scoreRows));
             mixFloat(a.weightScale);
             mix(static_cast<std::uint64_t>(a.admittedContext));
-            mix(a.scores.has_value() ? 1u : 0u);
         },
         [&](const SparseAttention &a) {
             mix(static_cast<std::uint64_t>(a.heads));

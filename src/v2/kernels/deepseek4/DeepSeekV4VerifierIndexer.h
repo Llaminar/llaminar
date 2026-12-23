@@ -3,8 +3,8 @@
  * @brief Allocation-free CPU Lightning Indexer for one exact grouped target leaf.
  *
  * CPU workers read original packed indexer records through the same causal
- * frame as sparse attention. Each row's admitted top-k heap is proportional
- * to selected slots, not the context capacity or the number of visible keys.
+ * frame as sparse attention. The admitted score rows cover the whole context,
+ * so the blocks of one row can be scored by several workers.
  */
 #pragma once
 
@@ -24,7 +24,7 @@ struct DeepSeekV4CPUVerifierIndexer
     std::span<const float> queries;          ///< [rows, heads, D], original rotated FP4-QAT inputs.
     std::span<const float> weights;          ///< [rows, heads], original score projection.
     DeepSeekV4VerifierPackedKeys pool;        ///< Visible original/pending indexer keys for CSA ratio 4.
-    std::span<float> topScores;              ///< [rows, topK], transient bounded heap keys; not a full score buffer.
+    std::span<float> scores;                 ///< [rows, blocks of the context] scratch; keeps every visible score.
     std::span<std::int32_t> selected;         ///< [rows, topK], ascending selected original block IDs, trailing -1.
 };
 

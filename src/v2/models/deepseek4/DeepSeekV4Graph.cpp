@@ -1523,11 +1523,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #endif
             if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);
             const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
-            std::optional<FloatBinding> scores;
-            if (device.is_gpu()) scores = f32(BufferId::DSV4_IDX_SCORES);
             const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
                 m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
-                f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), scores,
+                f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), f32(BufferId::DSV4_IDX_SCORES),
                 i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len}, {i_q_rope, i_w, indexer.pool});
 #ifdef HAVE_CUDA
             frontiers.shortlist_node = topk;

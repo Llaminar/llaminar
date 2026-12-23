@@ -155,7 +155,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Select
     require(op.selected.buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED && op.scores.buffer == BufferId::DSPARK_VERIFY_IDX_SCORES,
             "selector cannot publish into another stage's workspace");
     add(arena, op.selected, rows * op.topK * sizeof(std::int32_t), Access::Write);
-    const auto slots = device().is_cuda() ? quoteCUDADeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit) : rows * op.topK;
+    const auto slots = quoteDeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit);
     if (slots) add(arena, op.scores, slots * sizeof(float), Access::Write);
 }
 
@@ -357,11 +357,11 @@ void DeepSeekV4VerifierBankStage::run(const Select &op) const
 {
     const auto frame = cpuFrame();
     const auto completed = frame.pendingPoolRows(4, frame_.rows);
-    const auto heads = static_cast<std::size_t>(frame_.rows) * op.heads, slots = static_cast<std::size_t>(frame_.rows) * op.topK;
+    const auto rows = static_cast<std::size_t>(frame_.rows), heads = rows * op.heads;
     runCPUDeepSeekV4VerifierIndexer({frame, op.heads, op.format, op.topK, op.weightScale,
         {address<const float>(op.query), heads * op.format.headDim}, {address<const float>(op.weights), heads},
-        cpuPool(op.pool, completed, op.format.entryBytes()), {address<float>(op.scores), slots},
-        {address<std::int32_t>(op.selected), slots}});
+        cpuPool(op.pool, completed, op.format.entryBytes()), {address<float>(op.scores), quoteDeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit)},
+        {address<std::int32_t>(op.selected), rows * op.topK}});
 }
 
 void DeepSeekV4VerifierBankStage::run(const Attend &op) const
