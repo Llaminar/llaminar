@@ -1,0 +1,232 @@
+/** @file CUDADeepSeekV4FlowResidual.cuh
+ * @brief One decode row through the hyper-connection cut: stream update, mixers, collapse and RMS norm, without a grid barrier.
+ *
+ * Phase by phase this costs four trips through global memory, and every one of the 24 mixers reloads all four streams.
+ * Here 32 workers own 128 columns each: the eight summation chains 8w..8w+7 of every 256-chain dot product. A worker
+ * updates its columns, keeps them in shared memory and runs its chains of all mixers and of the RMS on them. Only partial
+ * sums travel, as [launch | value] packets whose tag tells the reader that they are current:
+ *
+ *   update + chains  ->  25 x 256 partials  ->  fold, coefficients, collapse  ->  256 squares  ->  fold, normalize
+ *
+ * Each chain still runs over its elements in ascending order, and every fold is the 128, 64, ..., 1 tree of the
+ * phase-by-phase program, so all results keep their bits.
+ */
+#pragma once
+#include "CUDADeepSeekV4FlowSignals.cuh"
+#include "CUDADeepSeekV4FlowColumns.cuh"
+
+namespace llaminar2::deepseek4::cuda::residual
+{
+    constexpr unsigned kWorkers = decode_flow::kResidualWorkers, kChains = 8, kSteps = 64, kMixers = decode_flow::ResidualPackets::kMixers, kNorm = kMixers;
+    static_assert(kWorkers * kChains == 256u);
+
+    using Packets = decode_flow::ResidualPackets;
+    using flow::collect;
+    using flow::send;
+
+    struct Scratch
+    {
+        float weight[kSteps][kMixers][kChains]; ///< This worker's part of all mixer columns.
+        float stream[kSteps][kChains];          ///< Updated streams; step = 16 * copy + column / 256.
+        float fold[5][256];
+        float hidden[16][kChains];
+        float coefficient[8];
+    };
+
+    /** @brief The common 256-leaf tree on a row in shared memory. One warp; the result is valid in lane zero. */
+    __device__ __forceinline__ float foldRow(const float *row)
+    {
+        const unsigned lane = threadIdx.x & 31u;
+        float a[4];
+#pragma unroll
+        for (unsigned p = 0; p < 4; ++p) a[p] = __fadd_rn(row[lane + 32u * p], row[lane + 32u * p + 128u]);
+        float x = __fadd_rn(__fadd_rn(a[0], a[2]), __fadd_rn(a[1], a[3]));
+#pragma unroll
+        for (int d = 16; d; d >>= 1) x = __fadd_rn(x, __shfl_down_sync(0xffffffffu, x, d));
+        return x;
+    }
+
+    /**
+     * @brief Start copying this worker's mixer weights: eight adjacent words of each step and column.
+     * A thread takes both halves of six neighbouring columns of one step, so its twelve copies have constant distances.
+     */
+    __device__ __forceinline__ void preload(const float *weights, unsigned worker, Scratch &s)
+    {
+        static_assert(kSteps * kMixers * 2u == 256u * 12u);
+        const unsigned step = threadIdx.x >> 2, column = (threadIdx.x & 3u) * 6u;
+        const float *const from = weights + std::size_t(column) * 16384u + step * 256u + worker * kChains;
+        float *const to = s.weight[step][column];
+#pragma unroll
+        for (unsigned i = 0; i < 12; ++i) held_columns::copy16(to + i * 4u, from + (i >> 1) * 16384u + (i & 1u) * 4u);
+    }
+
+    /** @brief Output of the preceding FFN: a finished row, or partials of all ranks when the graph declared their sum inline. */
+    struct FFNOutput
+    {
+        const IngressFFN &prior;
+        __device__ __forceinline__ unsigned open(unsigned column) const
+        {
+            if (prior.cohort.topK) cuda_detail::invalidDeviceState(); // Admission sends route cohorts to the program with phases.
+            return prior.sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::epochOf(prior.sum, column) : 0u;
+        }
+        __device__ __forceinline__ float own(unsigned column) const { return prior.sum.endpoints ? prior.write.block[column] : prior.column(column); }
+        __device__ __forceinline__ float receive(unsigned column, float own, unsigned epoch) const
+        {
+            if (!prior.sum.endpoints) return own;
+            return ::llaminar2::cuda::inline_rank_sum::receive(prior.sum, column, own, epoch);
+        }
+    };
+
+    /** @brief Update this worker's 128 columns of all four streams, and start its weight copies behind the critical requests. */
+    template <class Block>
+    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Block &block)
+    {
+        const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
+        float x[4], own = 0.f, coefficient = 0.f;
+        unsigned epoch = 0;
+        // Everything is requested before the first store: a possible alias would cost one round trip per stream. The twenty
+        // coefficients are the same for every column; one thread each brings them into shared memory.
+        if (t < 20u) coefficient = t < 4u ? a.post[t] : a.comb[t - 4u];
+        if (t < 128u)
+        {
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
+            own = block.own(column);
+            epoch = block.open(column);
+        }
+        preload(weights, worker, s);
+        const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
+        if (t < 20u) s.fold[0][t] = coefficient;
+        __syncthreads();
+        if (t < 128u)
+        {
+            const float value = block.receive(column, own, epoch);
+            float y[4];
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k)
+            {
+                y[k] = post[k] * value;
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) y[k] = fmaf(comb[4u * i + k], x[i], y[k]);
+                s.stream[16u * k + q][j] = y[k];
+            }
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) a.output[k * 4096u + column] = y[k];
+        }
+        __syncthreads();
+    }
+    /** @brief The first cut of the model has no preceding block: read the streams as they are. */
+    __device__ __forceinline__ void loadStreams(const float *trunk, const float *weights, unsigned worker, Scratch &s)
+    {
+        const unsigned t = threadIdx.x, step = (t >> 3) & 31u, j = t & 7u;
+        preload(weights, worker, s);
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) s.stream[step + 32u * h][j] = trunk[(step + 32u * h) * 256u + kChains * worker + j];
+        __syncthreads();
+    }
+
+    /** @brief Chains of every mixer and of the RMS over this worker's columns. */
+    __device__ __forceinline__ void mix(Packets &packets, unsigned tag, unsigned worker, Scratch &s)
+    {
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        const unsigned c = threadIdx.x >> 3, j = threadIdx.x & 7u;
+        if (c > kNorm) return;
+        float acc = 0.f;
+#pragma unroll 16
+        for (unsigned step = 0; step < kSteps; ++step)
+        {
+            const float x = s.stream[step][j];
+            acc = fmaf(x, c < kMixers ? s.weight[step][c][j] : x, acc);
+        }
+        send(packets.partial[c] + kChains * worker + j, tag, acc);
+    }
+
+    /** @brief Coefficients of the collapse, this worker's mixed columns and its chains of their RMS. */
+    __device__ __forceinline__ void collapse(const HCReadArgs &a, Packets &packets, unsigned tag, unsigned worker, Scratch &s)
+    {
+        const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+        float v[5];
+        collect(v, tag, [&](unsigned n) { return packets.partial[n < 4u ? n : kNorm] + t; });
+#pragma unroll
+        for (unsigned n = 0; n < 5; ++n) s.fold[n][t] = v[n];
+        __syncthreads();
+        if (warp < 5u)
+        {
+            const float sum = foldRow(s.fold[warp]);
+            if (!lane) s.coefficient[warp] = sum; // four collapse mixers, then the RMS
+        }
+        __syncthreads();
+        if (t < 4u)
+        {
+            const float rs = cuda_detail::originalRMSInverse(s.coefficient[4], 16384, a.normEps);
+            s.fold[0][t] = math::sigmoid(s.coefficient[t] * rs * a.scale[0] + a.base[t]) + a.hcEps;
+        }
+        __syncthreads();
+        if (t < 128u)
+        {
+            const unsigned q = t >> 3, j = t & 7u;
+            float z = 0.f;
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) z = fmaf(s.fold[0][k], s.stream[16u * k + q][j], z);
+            s.hidden[q][j] = z;
+        }
+        __syncthreads();
+        if (t < kChains)
+        {
+            float sq = 0.f;
+#pragma unroll
+            for (unsigned q = 0; q < 16; ++q) sq = fmaf(s.hidden[q][t], s.hidden[q][t], sq);
+            send(packets.square + kChains * worker + t, tag, sq);
+        }
+    }
+
+    /** @brief Normalize and publish this worker's columns. */
+    __device__ __forceinline__ void normalize(const HCReadArgs &a, const Packets &packets, unsigned tag, unsigned worker, Scratch &s)
+    {
+        const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
+        const float gain = a.gain[t < 128u ? column : 0u]; // Travels together with the packets.
+        float v[1];
+        collect(v, tag, [&](unsigned) { return packets.square + t; });
+        s.fold[1][t] = v[0];
+        __syncthreads();
+        if (t < 32u)
+        {
+            const float sum = foldRow(s.fold[1]);
+            if (!t) s.coefficient[0] = cuda_detail::originalRMSInverse(sum, 4096, a.outputEps);
+        }
+        __syncthreads();
+        if (t < 128u) a.output[column] = s.hidden[q][j] * s.coefficient[0] * gain;
+    }
+
+    /** @brief Publish all mixer results and the coefficients of the next update. One block, off the critical path. */
+    __device__ __forceinline__ void finish(const HCReadArgs &a, const Packets &packets, unsigned tag, float *mixes, float (&fold)[8][256])
+    {
+        const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+#pragma unroll 1
+        for (unsigned part = 0; part < 4; ++part)
+        {
+            float v[8];
+            const unsigned rows = part < 3u ? 8u : 1u;
+            collect(v, tag, [&](unsigned n) { return packets.partial[part < 3u ? 8u * part + n : kNorm] + t; });
+#pragma unroll
+            for (unsigned n = 0; n < 8; ++n) fold[n][t] = v[n];
+            __syncthreads();
+            if (warp < rows)
+            {
+                const float sum = foldRow(fold[warp]);
+                if (!lane)
+                {
+                    if (part < 3u) mixes[8u * part + warp] = sum;
+                    else fold[7][0] = cuda_detail::originalRMSInverse(sum, 16384, a.normEps);
+                }
+            }
+            __syncthreads();
+        }
+        const float rs = fold[7][0];
+        if (t < 4u) a.post[t] = 2.f * math::sigmoid(mixes[t + 4u] * rs * a.scale[1] + a.base[t + 4u]);
+        if (!t) a.comb[0] = rs;
+        __syncthreads();
+        cuda_detail::finishFour(a);
+    }
+}

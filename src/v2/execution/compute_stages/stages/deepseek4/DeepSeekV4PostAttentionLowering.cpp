@@ -8,6 +8,7 @@
  * their original NUMA participant, completion checks and abort behavior.
  */
 #include "DeepSeekV4PostAttentionLowering.h"
+#include "DeepSeekV4DecodeFlowWorkspace.h"
 #include "DeepSeekV4InlineSum.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
@@ -795,6 +796,8 @@ namespace
                 requirements_.buffers.push_back(std::move(bank));
             }
 
+            if (declaresFlow()) requirements_.buffers.push_back(decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank));
+
             GraphArenaDependencyTracker external;
             for (const auto &name : cut.local)
             {
@@ -975,6 +978,11 @@ namespace
             if (prefill() && !verifier())
                 h = mixPrefillHCMixerIdentity(h, prefillHCMixerArithmetic(prefill()->routedArithmetic));
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
+            if (declaresFlow() && workspace_)
+            {
+                h = (h ^ workspace_->id()) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(workspace_->getBuffer(kPostAttentionFlowBank))) * 1099511628211ull;
+            }
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             if (postRoundedBytes_)
             {
@@ -1028,6 +1036,32 @@ namespace
         void resetSessionStatePreservingLazyInitialization() override {}
 
     private:
+        /**
+         * @return Whether the shape and the device of this layer admit the post-attention dataflow. Known before any storage exists, so it also
+         *         decides about the workspace. The codebooks of the routed experts are checked when their descriptors are bound.
+         */
+        bool declaresFlow() const
+        {
+            using S = decode_flow::PostAttentionSchedule;
+            if (prefill() || verifier() || !shard_ || mapped_ || hosted_ || decodeRoutedFormat_ != DeviceMoEWeightFormat::NativeQuantised ||
+                router_.num_experts != static_cast<int>(S::kExperts) || router_.top_k != static_cast<int>(S::kRoutes) || read_.hidden != 4096 ||
+                read_.hc != 4 || routedIntermediate() != 1024 || !admittedSharedFP8Owner()) return false;
+            const auto &hardware = cudaHardwareMetadata().at(device().ordinal);
+            return hardware.sm_major == 9 && hardware.sm_minor == 0 && S::admits(decode_flow::kResidents * static_cast<unsigned>(hardware.sm_count));
+        }
+        /** @return Whether the dataflow can multiply every matrix of a published layer: MXFP4 in plain planes, aligned for its 16-byte loads. */
+        static bool admitsPostAttentionFlow(const DeviceMoELayerRuntime &layer)
+        {
+            const auto usable = [](const DeviceNativeQuantisedMatrixDesc &m) {
+                return !m.valid() || (m.codebook_id == kNativeQuantisedMXFP4Codebook && !m.metadata_layout &&
+                    !((reinterpret_cast<std::uintptr_t>(m.payload) | reinterpret_cast<std::uintptr_t>(m.scales)) % 16u));
+            };
+            for (const auto &bank : layer.banks)
+                for (std::uint32_t e = 0; e < layer.expert_count; ++e)
+                    if (!usable(bank.experts[e].gate) || !usable(bank.experts[e].up) || !usable(bank.experts[e].down)) return false;
+            return layer.expert_count == decode_flow::PostAttentionSchedule::kExperts;
+        }
+
         /** @return The immutable triplet selected by the same participant policy as the quote. */
         std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> admittedSharedFP8Owner() const
         {
@@ -1519,6 +1553,8 @@ namespace
                     scratch<float>(MoEWorkspaceBuffers::PREFILL_GATE, f), scratch<float>(MoEWorkspaceBuffers::PREFILL_UP, f),
                     routedIntermediate(), format, activation}};
             if (ffnSum_) boundFFNSum_ = ffnSum_->bind(device());
+            auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)
+                ? armDecodeFlowBank<decode_flow::PostAttentionBank>(*workspace_, kPostAttentionFlowBank, device(), stream) : nullptr;
             program_ = backend::PackedDecodePostAttentionProgram::prepare(device(), {
                 .attention = source(outputPack),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read,
@@ -1533,7 +1569,7 @@ namespace
                 .routedScratch = routedScratch,
                 .shared = shared, .canonical = canonical, .routed = routed, .combined = combined,
                 .terminal = finalHC, .boundary = endpoints,
-                .visit = visit_ ? visit_->native(device(), GridPhase::Decode) : GridVisit{}, .ffnSum = boundFFNSum_}, generation_, sealCoResidentProcessors());
+                .visit = visit_ ? visit_->native(device(), GridPhase::Decode) : GridVisit{}, .flow = flow, .ffnSum = boundFFNSum_}, generation_, sealCoResidentProcessors());
         }
     }
 }

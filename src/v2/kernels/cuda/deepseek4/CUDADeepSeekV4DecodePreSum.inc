@@ -470,7 +470,7 @@ namespace llaminar2::deepseek4::cuda
             if (selected)
             {
                 const auto &i = *binding.indexer;
-                if (mode != NativeAttentionDecodeMode::PreSum || binding.admittedContext <= 0 || i.heads != 64 ||
+                if ((mode != NativeAttentionDecodeMode::PreSum && mode != NativeAttentionDecodeMode::Flow) || binding.admittedContext <= 0 || i.heads != 64 ||
                     i.format.storage != index.geometry.indexerStorage || index.geometry.headDim != 128 ||
                     i.format.headDim != 128 || i.topK != 512 || i.stripeDegree || h.indexFinish.heads != 64 ||
                     h.indexFinish.headDim != 128 ||

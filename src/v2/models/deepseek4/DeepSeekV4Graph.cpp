@@ -1919,7 +1919,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             });
             const auto &hw = cudaHardwareMetadata().at(layer.device.ordinal);
             const auto layout = deepseek4::decodeAttentionLayout(DeepSeekV4MemoryGeometry::fromConfig(m),
-                attentionShard(layer.device), ratio, cfg.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor,
+                attentionShard(layer.device), ratio, cfg.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor, hw.sm_count, mapped,
                 deepseek4::HopperIngressPlan::resolve(sources.formats()).kernel(), encoding(w.output_a), encoding(w.output_b));
             if (!layout) throw std::invalid_argument("DeepSeek-V4 fixed TP pre-sum lost its shard or score bank");
             const deepseek4::NativeAttentionRegion region{.indexer = index, .sparse = composer.ref(recorded.attention_node),

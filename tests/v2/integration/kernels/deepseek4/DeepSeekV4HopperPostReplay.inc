@@ -11,7 +11,11 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
 #include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
 
-TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
+TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay) { replayHopperPost(false); }
+/** @test The dataflow against the same oracle, with both placement banks and a bank of its own that all launches share. */
+TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowReplay) { replayHopperPost(true); }
+
+void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     using G = SharedFP8Geometry;
@@ -31,6 +35,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires the Hopper split post";
+    if (flow && !decode_flow::PostAttentionSchedule::admits(decode_flow::kResidents * unsigned(hardware.multiProcessorCount)))
+        GTEST_SKIP() << "The dataflow needs more SMs than this device has";
     llaminar2::initializeCUDAHardwareMetadata();
     const auto device = llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
@@ -97,6 +103,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
     auto prepared = llaminar2::test::makeGpuPreparedGemmBatch(views, device, "dsv4.qfn.decode.hopper");
     for (int topK : {6, 7, 9, 16})
     {
+        if (flow && topK != 6) continue; // Admitted for 256 experts and six routes only.
         SCOPED_TRACE(topK);
         const int experts = topK == 6 ? 256 : topK == 7 ? 8 : 32;
         DeviceBuffer<float> bias(experts), logits(experts), ids(topK), weights(topK), scales(topK * f / 32),
@@ -142,6 +149,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
             {nullptr, f, width}, {nullptr, f, width}, {nullptr, width, f}, llaminar2::DeviceMoEWeightFormat::BF16,
             activation, span(gateScratch).subspan(1, f), span(upScratch).subspan(1, f), span(shared).subspan(1, width), owner};
         DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
+        DeviceBuffer<std::uint8_t> bank(flow ? sizeof(decode_flow::PostAttentionBank) : 1u);
+        upload(bank, std::vector<std::uint8_t>(bank.count, 0u));
         const backend::PackedDecodePostAttentionBinding binding{
             .attention = backend::ReducedAttentionHCBinding{attention, {}, {}},
             .ffnMix = {Floating{Floating::Encoding::FP32, mixer.data, mix, hc * width}, mixes.data, mix},
@@ -154,14 +163,15 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
             .routedScratch = backend::PackedDecodeExpertWorkspace{span(codes), span(scales), f, activation},
             .shared = spec, .routed = span(routed).subspan(1, width), .combined = span(combined).subspan(1, width),
             .terminal = terminal, .boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::CompleteReplica},
-            .visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1}};
+            .visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1},
+            .flow = flow ? reinterpret_cast<decode_flow::PostAttentionBank *>(bank.data) : nullptr};
         auto bad = binding;
         std::get<backend::FloatingDecodeSharedExpertBinding>(*bad.shared).upScratch = span(gateScratch).subspan(2, f);
         EXPECT_THROW(Post::prepare(device, bad, generation), std::invalid_argument);
         bad = binding;
         bad.terminal.output = trunk.data + 2;
         EXPECT_THROW(Post::prepare(device, bad, generation), std::invalid_argument);
-        const auto program = Post::prepare(device, binding, generation, llaminar2::NativeCoResidencyReservation::reserveProcessors(1u));
+        const auto program = Post::prepare(device, binding, generation, llaminar2::NativeCoResidencyReservation::reserveProcessors(flow ? 0u : 1u));
         EXPECT_THROW(program.record(stream_, generation + 1), std::logic_error);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
         ASSERT_TRUE(graph.beginCapture());
@@ -183,7 +193,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
         int resident = 0;
         CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, params.func, 256, 0));
         ASSERT_GE(resident, 2);
-        ASSERT_EQ(params.gridDim.x, std::min(258u, unsigned(resident * (hardware.multiProcessorCount - 1))));
+        ASSERT_EQ(params.gridDim.x, flow ? decode_flow::PostAttentionSchedule::kGrid : std::min(258u, unsigned(resident * (hardware.multiProcessorCount - 1))));
         ASSERT_TRUE(graph.instantiate());
         std::vector<float> first;
         // The middle requests select the same IDs from different banks.
@@ -253,6 +263,12 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPostReplay)
             }
             if (first.empty()) first = output;
             else if (direction == 1) ASSERT_EQ(std::memcmp(first.data(), output.data(), output.size() * sizeof(float)), 0);
+        }
+        if (flow)
+        {
+            std::uint32_t launches = 0;
+            std::memcpy(&launches, download(bank).data() + offsetof(decode_flow::PostAttentionBank, signals) + offsetof(decode_flow::Signals, launches), 4u);
+            ASSERT_EQ(launches, 4u) << "every launch must close its own number";
         }
     }
 }

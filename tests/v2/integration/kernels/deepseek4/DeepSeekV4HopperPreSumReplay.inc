@@ -27,15 +27,23 @@ TEST_F(DeepSeekV4CUDAKernels, GeneralCompressedPreSumReplay)
     replayFixedPreSum(DecodeAttentionLayout::GeneralPreSum);
 }
 
+/** @test The dataflow equals the same independent reference, reuses its bank from launch to launch and survives the wrap of the launch number. */
+TEST_F(DeepSeekV4CUDAKernels, PreAttentionFlowReplay)
+{
+    replayFixedPreSum(DecodeAttentionLayout::HopperFlow);
+}
+
 void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
 {
-    const bool general = layout == DecodeAttentionLayout::GeneralPreSum;
+    const bool general = layout == DecodeAttentionLayout::GeneralPreSum, flow = layout == DecodeAttentionLayout::HopperFlow;
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
     if (!general && !hopper) GTEST_SKIP() << "Requires the Hopper pre-sum";
+    if (flow && !decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount - 1), 64u, 1024u).admits(32u))
+        GTEST_SKIP() << "The dataflow needs more SMs than this device has";
     llaminar2::initializeCUDAHardwareMetadata();
     const auto replay = [&](int groups, int guard, IndexerStorage storage) {
         constexpr int rank = 1024;
@@ -229,7 +237,10 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             const PackedIndexerKeyFormat keyFmt{idxDim, storage};
             const int pitch = ratio ? context / ratio : 1;
             DeviceBuffer<float> sinks(heads), attention(heads * dim + 4), scores(scoreRows * pitch + 2),
-                partial(deepSeekV4SparseAttentionPartialElements(heads, dim) + 2), low(reduction + 2), sum(hidden + 2);
+                partial(deepSeekV4SparseAttentionPartialElements(heads, dim) + 2), low(reduction + 2 * (flow ? 2 : 1)), sum(hidden + 2);
+            const int lowBorder = flow ? 2 : 1; // The dataflow reads the low-rank row in pairs.
+            DeviceBuffer<std::uint8_t> bank(flow ? sizeof(decode_flow::PreAttentionBank) : 1u);
+            upload(bank, std::vector<std::uint8_t>(bank.count, 0u));
             DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes() + 32);
             DeviceBuffer<std::int32_t> ids(topK + 2);
             upload(sinks, randomVector(heads, 907, 0.1f));
@@ -264,7 +275,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 sparse.admittedContext = context;
             }
             backend::AttentionOutputPartialBinding output{
-                {row, groups, rank, hidden, WeightFormat::BF16, halfMatrix.data, attention.data + 2, low.data + 1},
+                {row, groups, rank, hidden, WeightFormat::BF16, halfMatrix.data, attention.data + 2, low.data + lowBorder},
                 backend::FloatingDecodeProjection{backend::FloatingDecodeProjection::Encoding::BF16, halfMatrix.data,
                                                   hidden, reduction},
                 {sum.data + 1, hidden},
@@ -272,6 +283,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 {},
                 {},
                 sparse.raw};
+            if (flow) sparse.flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bank.data);
             const unsigned reserved = guard == 1 ? 1u : 0u;
             auto reserve = reserved ? llaminar2::NativeCoResidencyReservation::reserveProcessors(reserved)
                                     : llaminar2::NativeCoResidencyReservation::none();
@@ -307,6 +319,15 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                 bad.indexer->pool += 4;
                 ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
             }
+            if (flow)
+            {
+                bad = sparse;
+                bad.flow = nullptr;
+                ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
+                auto odd = output;
+                ++odd.lowRank.output;
+                ASSERT_THROW((void)prepare(inv, sparse, odd), std::invalid_argument);
+            }
             auto shortOut = output;
             shortOut.partial = output.partial.first(hidden - 1);
             ASSERT_THROW((void)prepare(inv, sparse, shortOut), std::invalid_argument);
@@ -333,7 +354,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             auto fused = prepare(inv, measured, output);
             using Mode = backend::NativeAttentionDecodeMode;
             const bool spread = hopper && ratio == 4 && scoreRows == 2;
-            ASSERT_EQ(fused.decodeMode(), !general ? Mode::PreSum : spread ? Mode::GeneralSpread : Mode::GeneralDirect);
+            ASSERT_EQ(fused.decodeMode(), flow ? Mode::Flow : !general ? Mode::PreSum : spread ? Mode::GeneralSpread : Mode::GeneralDirect);
             ASSERT_THROW(fused.record(stream_, 8u), std::invalid_argument);
             ASSERT_THROW(fused.record(nullptr, 9u), std::invalid_argument);
             ASSERT_TRUE(graph.beginCapture());
@@ -355,10 +376,13 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             ASSERT_EQ(params.blockDim.x, 256u);
             ASSERT_EQ(params.blockDim.y * params.blockDim.z, 1u);
             ASSERT_EQ(params.gridDim.y * params.gridDim.z, 1u);
-            if (!general) ASSERT_EQ(params.sharedMemBytes, 46720u);
+            if (!general) ASSERT_EQ(params.sharedMemBytes, flow ? decode_flow::kSharedBytes : 46720u);
             const char *entry = nullptr;
             CUDA_OK(cudaFuncGetName(&entry, params.func));
-            ASSERT_STREQ(entry, general        ? "deepSeekV4GeneralPreSum"
+            if (flow) ASSERT_STREQ(entry, ratio != 4     ? "deepSeekV4PreAttentionFlowWindowOrHCA"
+                                          : keyFmt.fp8() ? "deepSeekV4PreAttentionFlowCSA"
+                                                         : "deepSeekV4PreAttentionFlowCSAMXFP4");
+            else ASSERT_STREQ(entry, general   ? "deepSeekV4GeneralPreSum"
                                 : ratio != 4     ? "deepSeekV4PreSumWindowOrHCA"
                                 : keyFmt.fp8() ? "deepSeekV4PreSumCSA"
                                                : "deepSeekV4PreSumCSAMXFP4");
@@ -420,6 +444,15 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             for (int pass = 0; pass < 3; ++pass)
             {
                 SCOPED_TRACE(pass);
+                if (flow && pass == 2)
+                {
+                    // Continue shortly before the launch number wraps, with the same parity: the wrap then happens in the middle of the tape.
+                    static_assert(frames.size() == 18u);
+                    const std::uint32_t late = 0xfffffff8u;
+                    CUDA_OK(cudaMemcpyAsync(bank.data + offsetof(decode_flow::PreAttentionBank, signals) + offsetof(decode_flow::Signals, launches),
+                                            &late, sizeof(late), cudaMemcpyHostToDevice, stream_));
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                }
                 auto &capture = pass ? graph : independent;
                 for (std::size_t frame = 0; frame < frames.size(); ++frame)
                 {
@@ -549,7 +582,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     for (auto *buf : {&attention, &low, &sum})
                     {
                         auto v = download(*buf);
-                        int border = buf == &attention ? 2 : 1;
+                        int border = buf == &attention ? 2 : buf == &low ? lowBorder : 1;
                         for (int j = 0; j < border; ++j)
                         {
                             ASSERT_EQ(v[j], poison);
@@ -569,6 +602,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     else
                         reference[frame] = std::move(image);
                 }
+                if (flow && pass)
+                {
+                    std::uint32_t launches = 0;
+                    std::memcpy(&launches, download(bank).data() + offsetof(decode_flow::PreAttentionBank, signals) + offsetof(decode_flow::Signals, launches), 4u);
+                    ASSERT_EQ(launches, pass == 1 ? 18u : 12u) << "seven launches up to the wrap, zero skipped, eleven behind it";
+                }
             }
         }
     };
@@ -580,6 +619,13 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             ASSERT_NO_FATAL_FAILURE(replay(guard == 1 ? 1 : 3, guard, IndexerStorage::MXFP4));
             if (hopper) ASSERT_NO_FATAL_FAILURE(replay(guard == 1 ? 3 : 1, guard, IndexerStorage::HopperE4M3));
         }
+        return;
+    }
+    if (flow)
+    {
+        for (int guard : {4, 1})
+            for (const auto storage : {IndexerStorage::HopperE4M3, IndexerStorage::MXFP4})
+                ASSERT_NO_FATAL_FAILURE(replay(int(decode_flow::PreAttentionSchedule::kGroups), guard, storage));
         return;
     }
     // Every local width produced by splitting eight groups across two

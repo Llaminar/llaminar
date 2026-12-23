@@ -172,6 +172,7 @@ protected:
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
     void replayFixedPreSum(DecodeAttentionLayout layout);
+    void replayHopperPost(bool flow);
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
     void replayHeadIngress(HeadReplay transport);

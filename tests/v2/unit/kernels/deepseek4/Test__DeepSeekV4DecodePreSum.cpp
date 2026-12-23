@@ -29,12 +29,17 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
             .indexerScoreRows = 1,
             .kv = {512, 64}, .indexer = {128, format}};
         auto layout = [&](int ratio, int major = 9, int minor = 0, HopperIngressKernel ingress = HopperIngressKernel::HotBF16,
-                          TensorType a = TensorType::BF16, TensorType b = TensorType::BF16) {
-            return decodeAttentionLayout(m, local, ratio, context, state, major, minor, ingress, a, b);
+                          TensorType a = TensorType::BF16, TensorType b = TensorType::BF16, int sms = 132, bool cohort = false) {
+            return decodeAttentionLayout(m, local, ratio, context, state, major, minor, sms, cohort, ingress, a, b);
         };
+        // Half of the output groups and enough SMs: the dataflow. Every other shard keeps the program with phases.
+        const auto hopper = count == 4 ? Layout::HopperFlow : Layout::HopperPreSum;
         for (int ratio : {0, 4, 128})
         {
-            EXPECT_EQ(layout(ratio), Layout::HopperPreSum);
+            EXPECT_EQ(layout(ratio), hopper);
+            for (int sms : {-1, 0, 1, 114, 128}) EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, bf16, sms), Layout::HopperPreSum) << sms;
+            for (int sms : {129, 132, 148}) EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, bf16, sms), hopper) << sms;
+            EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, bf16, 132, true), Layout::HopperPreSum) << "a route cohort has no reader in the dataflow";
             for (int major : {8, 10, 12}) EXPECT_EQ(layout(ratio, major), Layout::GeneralPreSum);
             EXPECT_EQ(layout(ratio, 9, 1), Layout::GeneralPreSum);
             EXPECT_EQ(layout(ratio, 9, 0, HopperIngressKernel::General), Layout::GeneralPreSum);
@@ -47,7 +52,7 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
             auto half = local;
             half.head_start /= 2;
             half.head_count /= 2;
-            EXPECT_EQ(decodeAttentionLayout(smaller, half, ratio, context, state, 9, 0, hot, bf16, bf16),
+            EXPECT_EQ(decodeAttentionLayout(smaller, half, ratio, context, state, 9, 0, 132, false, hot, bf16, bf16),
                 Layout::GeneralPreSum);
         }
         EXPECT_FALSE(layout(8));
@@ -55,12 +60,12 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         {
             auto broken = m;
             broken.o_groups = groups;
-            EXPECT_FALSE(decodeAttentionLayout(broken, local, 0, context, state, 8, 0, hot, bf16, bf16));
+            EXPECT_FALSE(decodeAttentionLayout(broken, local, 0, context, state, 8, 0, 132, false, hot, bf16, bf16));
         }
         --state.indexerScoreRows;
         EXPECT_FALSE(layout(4));
-        EXPECT_EQ(layout(0), Layout::HopperPreSum);
-        EXPECT_EQ(layout(128), Layout::HopperPreSum);
+        EXPECT_EQ(layout(0), hopper);
+        EXPECT_EQ(layout(128), hopper);
         ++state.indexerScoreRows;
         --state.csaPoolRows;
         EXPECT_FALSE(layout(4));

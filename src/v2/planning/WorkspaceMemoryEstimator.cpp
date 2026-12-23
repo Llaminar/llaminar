@@ -28,6 +28,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeFlowWorkspace.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -2978,6 +2979,13 @@ size_t WorkspaceMemoryEstimator::estimate(
             }
         }
         const auto &m = *profile.deepseek_v4;
+        if (!hardware || (hardware->sm_major == 9 && hardware->sm_minor == 0))
+        {
+            // Persistent banks of the two decode dataflow kernels, one each for all layers. Which layers use them depends on shard, SM count and
+            // codebooks. Both are charged for every Hopper participant; together they take less than 256 KB.
+            dsv4_launch_scratch.buffers.push_back(deepseek4::decodeFlowDescriptor<deepseek4::decode_flow::PreAttentionBank>(deepseek4::kPreAttentionFlowBank));
+            dsv4_launch_scratch.buffers.push_back(deepseek4::decodeFlowDescriptor<deepseek4::decode_flow::PostAttentionBank>(deepseek4::kPostAttentionFlowBank));
+        }
         // Dense CUDA TP owns a full-depth layer roster. One required bank
         // has the maximum original compressed pool size across serial layers.
         if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())

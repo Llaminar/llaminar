@@ -10,6 +10,7 @@
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "kernels/deepseek4/DeepSeekV4GridVisits.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
@@ -67,9 +68,10 @@ namespace llaminar2::deepseek4::cuda
         std::optional<PeerPushPrefixBinding> exchange; ///< Present only for an explicitly declared peer collective.
         const AttentionOutputPartialBinding *originalWo = nullptr; ///< Cold borrow only; prepared tiles retain the original arena operands.
         GridVisit visit{}; ///< Optional terminal observation of the joined work grid.
+        decode_flow::PreAttentionBank *flow = nullptr; ///< Persistent memory of DecodeAttentionLayout::HopperFlow, zero before its first launch.
     };
 
-    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread };
+    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread, Flow };
 
     /** @brief Combine the declared program with the exact sparse scratch schedule. */
     [[nodiscard]] inline NativeAttentionDecodeMode joinedDecodeMode(DecodeAttentionLayout layout,
@@ -79,6 +81,7 @@ namespace llaminar2::deepseek4::cuda
         if (sparse != Mode::Direct && sparse != Mode::Spread)
             throw std::invalid_argument("DeepSeek-V4 fixed pre-sum requires a decode sparse schedule");
         if (layout == DecodeAttentionLayout::HopperPreSum) return Mode::PreSum;
+        if (layout == DecodeAttentionLayout::HopperFlow) return Mode::Flow;
         if (layout != DecodeAttentionLayout::GeneralPreSum)
             throw std::invalid_argument("DeepSeek-V4 unknown decode pre-sum layout");
         return sparse == Mode::Spread ? Mode::GeneralSpread : Mode::GeneralDirect;

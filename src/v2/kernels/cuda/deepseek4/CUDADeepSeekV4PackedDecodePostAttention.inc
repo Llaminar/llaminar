@@ -389,6 +389,15 @@ extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept
     return reinterpret_cast<const void *>(&packedDecodePostAttentionKernel<Program::F32, false, false,
         pa::AttentionHCProducer::Reduced>);
 }
+}
+#include "CUDADeepSeekV4PostAttentionFlow.cuh"
+namespace llaminar2::deepseek4::cuda
+{
+/** @return The same program as a dataflow, for the shapes that admitsPostAttentionFlow() accepts. */
+extern "C" const void *llaminarPostAttentionFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionFlowKernel);
+}
 #else
     /** @brief Select original output arithmetic without introducing a second administrative launch. */
     template<bool Hosted, bool FloatingRoutes>
@@ -502,6 +511,7 @@ extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept;
+extern "C" const void *llaminarPostAttentionFlowEntry() noexcept;
 #endif
 
 /** @brief Immutable loaded program and the capture's complete address-bearing argument image. */
@@ -511,6 +521,7 @@ struct PackedDecodePostAttentionProgram::Impl
     PackedDecodePostArguments args;
     unsigned blocks;
     std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> fp8Owner;
+    decode_flow::PostAttentionBank *flow = nullptr; ///< Second argument of the dataflow entry.
 };
 
 PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(DeviceId device,
@@ -714,10 +725,20 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
             throw std::invalid_argument("DeepSeek-V4 shared FP8 decode needs a complete, retired routed SwiGLU bank");
         admitSharedDecodeExtents(b);
         fn = llaminarSharedFP8DecodeHopperEntry();
+        if (b.flow)
+        {
+            using S = decode_flow::PostAttentionSchedule;
+            if (experts != static_cast<int>(S::kExperts) || topK != static_cast<int>(S::kRoutes) || width != 4096 || routedPacked.intermediate != 1024 ||
+                h.hc != 4 || h.head || !h.gain || mix.kind != Program::F32 ||
+                reinterpret_cast<std::uintptr_t>(b.router.gate.data()) % 16u || reinterpret_cast<std::uintptr_t>(b.flow) % alignof(decode_flow::PostAttentionBank))
+                throw std::invalid_argument("DeepSeek-V4 post-attention dataflow was selected for a shape that it does not compute");
+            fn = llaminarPostAttentionFlowEntry();
+        }
 #else
         throw std::invalid_argument("DeepSeek-V4 shared FP8 decode Hopper entry was not built");
 #endif
     }
+    else if (b.flow) throw std::invalid_argument("DeepSeek-V4 post-attention dataflow requires the prepared FP8 shared expert");
     const auto admitted = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     // Every submitted CTA owns a live tile or a dedicated routing/matrix role.
     // Expert work follows the acquired live local mask, not top-k capacity.
@@ -729,15 +750,18 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     // each. Do not charge the generic floating Down tile to this entry.
     const bool matrix = h.hc == 4 && h.hidden == 4096 && !h.head;
     const auto preparedWork = 2u * static_cast<unsigned>(sharedFloating.gate.n) / 8u + 1u + unsigned(matrix);
-    const auto work = fp8Owner ? preparedWork :
+    if (b.flow && !decode_flow::PostAttentionSchedule::admits(admitted.maximumGrid()))
+        throw std::invalid_argument("DeepSeek-V4 post-attention dataflow lost the residency that it was admitted with");
+    const auto work = b.flow ? decode_flow::PostAttentionSchedule::kGrid : fp8Owner ? preparedWork :
         std::max({static_cast<unsigned>(experts), output.usefulTiles, mix.tiles, sharedWork});
-    return PackedDecodePostAttentionProgram(std::make_shared<Impl>(Impl{admitted, args, std::min(work, admitted.maximumGrid()), std::move(fp8Owner)}));
+    return PackedDecodePostAttentionProgram(std::make_shared<Impl>(Impl{admitted, args, std::min(work, admitted.maximumGrid()), std::move(fp8Owner), b.flow}));
 }
 
 void PackedDecodePostAttentionProgram::record(void *stream, std::uint64_t workspaceGeneration) const
 {
     auto args = impl_->args;
-    void *params[] = {&args};
+    auto *flow = impl_->flow;
+    void *params[] = {&args, &flow}; // The programs with phases take the first one only.
     Boundary::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
 }
 #endif // LLAMINAR_DSV4_SHARED_FP8_DECODE_TU

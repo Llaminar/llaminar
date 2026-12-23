@@ -1443,6 +1443,20 @@ if(HAVE_CUDA)
                 ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
                 CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4HopperPreSumReplay)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PreAttentionFlowReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PreAttentionFlowReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PreAttentionFlowReplay)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PostAttentionFlowReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PostAttentionFlowReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PostAttentionFlowReplay)
             add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedHCAReplay
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                     --gtest_filter=DeepSeekV4CUDAKernels.CountedHCAReplay
@@ -18477,6 +18491,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QFNOrdinaryTP4Head
 # Test: Prefix cache fingerprint key material
 add_executable(v2_test_prefix_cache_fingerprint
     unit/prefix_cache/Test__PrefixCacheFingerprint.cpp
+    unit/kernels/deepseek4/Test__DeepSeekV4DecodeFlow.cpp
     unit/kernels/deepseek4/Test__DeepSeekV4DecodePreSum.cpp
     unit/kernels/deepseek4/Test__DeepSeekV4PrefillImages.cpp
     unit/kernels/deepseek4/Test__DeepSeekV4GridVisits.cpp)
@@ -18497,6 +18512,11 @@ add_v2_test(V2_Integration_DeepSeekV4DecodePreSumContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Decode;Contract;Regression"
     MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DecodePreSumContract)
+add_v2_test(V2_Integration_DeepSeekV4DecodeFlowContract
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint> --gtest_filter=DeepSeekV4DecodeFlow.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Decode;Contract;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DecodeFlowContract)
 add_v2_test(V2_Unit_PrefixCacheFingerprint
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
     LABELS "V2;Unit;PrefixCache;Fingerprint;MoE;MTP"
