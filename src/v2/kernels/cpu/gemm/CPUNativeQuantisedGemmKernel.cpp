@@ -770,9 +770,29 @@ namespace llaminar2::cpu::native_quantised
             gemv_native_quantised_preq(packed_, shared_q8.data(), output_fp32,
                 partialWorkspace(workspace, m));
         else
+        {
+            VerifierRowsPolicy swiglu_policy = VerifierRowsPolicy::Auto;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            // Only select full-K WideRows when N has enough 64-col chunks (>= 2*workers)
+            // to saturate all cores without wave-tail starvation; smaller N stays on Auto.
+            if (live_rows >= 3 && activeISALevel() >= ISALevel::AVX512)
+            {
+                const int workers = nativeQuantisedInvocationWorkerCount();
+                const int n_chunks = (n + 63) / 64;
+                if (n_chunks >= workers * 2)
+                {
+                    const int policy_n = cpuNativeQuantisedSerialEquivalentPolicyN(n);
+                    const auto cfg = serialTileConfigForPackedMatrix(packed_, policy_n, k, workers);
+                    if (!nativeQuantisedUsesKPartitions(cfg.k_tiles))
+                        swiglu_policy = VerifierRowsPolicy::WideRows;
+                }
+            }
+#endif
             gemm_native_quantised_preq_decode_equivalent_rows(
                 packed_, shared_q8.data(), output_fp32,
-                partialWorkspace(workspace, m), live_rows, n);
+                partialWorkspace(workspace, m), live_rows, n,
+                ISAPath::AUTO, swiglu_policy);
+        }
         recordVerifierTiming(
             "cpu_native_quantised_verifier_swiglu_down_gemv",
             perf_start,
@@ -1084,6 +1104,28 @@ namespace llaminar2::cpu::native_quantised
          */
         if (projections.size() >= 2)
         {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (live_rows >= 3 && activeISALevel() >= ISALevel::AVX512)
+            {
+                const int workers = nativeQuantisedInvocationWorkerCount();
+                for (size_t i = 0; i < projections.size(); ++i)
+                {
+                    if (fused_descs[i].verifier_schedule == VerifierRowsPolicy::Auto &&
+                        fused_descs[i].packed)
+                    {
+                        const auto &p = *fused_descs[i].packed;
+                        const int n_chunks = (p.N + 63) / 64;
+                        if (n_chunks >= workers * 2)
+                        {
+                            const int policy_n = fused_descs[i].policy_n > 0 ? fused_descs[i].policy_n : p.N;
+                            const auto cfg = serialTileConfigForPackedMatrix(p, policy_n, p.K, workers);
+                            if (!nativeQuantisedUsesKPartitions(cfg.k_tiles))
+                                fused_descs[i].verifier_schedule = VerifierRowsPolicy::WideRows;
+                        }
+                    }
+                }
+            }
+#endif
             perf_start = perf_enabled ? PerfStatsCollector::Clock::now()
                                       : PerfStatsCollector::Clock::time_point{};
             if (gemm_native_quantised_fused_verifier_rows_preq(
@@ -1147,10 +1189,28 @@ namespace llaminar2::cpu::native_quantised
                 gemv_native_quantised_preq(vnni->packed_, shared_q8.data(), out_data,
                     vnni->partialWorkspace(workspace, m));
             else
+            {
+                VerifierRowsPolicy proj_policy = VerifierRowsPolicy::Auto;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (live_rows >= 3 && activeISALevel() >= ISALevel::AVX512 && !work)
+                {
+                    const int workers = nativeQuantisedInvocationWorkerCount();
+                    const int n_chunks = (vnni->packed_.N + 63) / 64;
+                    if (n_chunks >= workers * 2)
+                    {
+                        const int policy_n = cpuNativeQuantisedSerialEquivalentPolicyN(vnni->packed_.N);
+                        const auto cfg = serialTileConfigForPackedMatrix(
+                            vnni->packed_, policy_n, vnni->packed_.K, workers);
+                        if (!nativeQuantisedUsesKPartitions(cfg.k_tiles))
+                            proj_policy = VerifierRowsPolicy::WideRows;
+                    }
+                }
+#endif
                 gemm_native_quantised_preq_decode_equivalent_rows(
                     vnni->packed_, shared_q8.data(), out_data,
                     vnni->partialWorkspace(workspace, m), live_rows, proj.n,
-                    ISAPath::AUTO,VerifierRowsPolicy::Auto,true,0,work);
+                    ISAPath::AUTO, proj_policy, true, 0, work);
+            }
             recordVerifierTiming(
                 "cpu_native_quantised_verifier_projection_per_gemv",
                 perf_start,
@@ -1956,7 +2016,7 @@ namespace llaminar2::cpu::native_quantised
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const __m512i ub1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
                         const __m512i ub2 = _mm512_set1_epi32(static_cast<int32_t>(a2.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
@@ -2030,7 +2090,7 @@ namespace llaminar2::cpu::native_quantised
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const __m512i ub1 = _mm512_set1_epi32(static_cast<int32_t>(a1.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const __m512 s0 = loadScales512(packed, sc_ptr + 0);
@@ -2080,7 +2140,7 @@ namespace llaminar2::cpu::native_quantised
                             i03 = _mm512_dpbusd_epi32(i03, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a0_bc);
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
-                        const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
+                        const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), loadScales512(packed, sc_ptr + 0), d0, Policy);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), loadScales512(packed, sc_ptr + 16), d0, Policy);
@@ -2160,7 +2220,7 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
-                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride) + zbase * 16;
                     const __m512 sc0 = loadScales512(packed, sc_ptr);
                     const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
@@ -2303,7 +2363,7 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u3 = _mm512_set1_epi32(static_cast<int32_t>(a3.sum_qs) * 128);
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
-                    const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
+                    const uint16_t *const sc_ptr = reinterpret_cast<const uint16_t *>(unit + packed.data_stride) + zbase * 16;
                     const __m512 sc0 = loadScales512(packed, sc_ptr);
                     const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
@@ -2355,6 +2415,177 @@ namespace llaminar2::cpu::native_quantised
         (void)packed; (void)r0; (void)r1; (void)r2; (void)r3; (void)r4; (void)r5;
         (void)out0; (void)out1; (void)out2; (void)out3; (void)out4; (void)out5;
         (void)chunk; (void)kb_start; (void)kb_end; (void)columns;
+#endif
+    }
+
+    bool CPUNativeQuantisedGemmKernel::multiply_lm_head_verifier_rows_cpu(
+        const TensorBase *input,
+        TensorBase *output,
+        int physical_m,
+        int live_rows,
+        int n,
+        int k,
+        const TensorBase *bias,
+        int serial_partition_n,
+        DeviceWorkspaceManager *workspace) const
+    {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (activeISALevel() < ISALevel::AVX512 ||
+            !input || !output || live_rows < 2 || physical_m < live_rows ||
+            n != packed_.N || k != packed_.K ||
+            input->native_type() != TensorType::FP32 ||
+            output->native_type() != TensorType::FP32)
+            return false;
+        const int workers = nativeQuantisedInvocationWorkerCount();
+        const int policy_n = serial_partition_n > 0 ? serial_partition_n : n;
+        const auto cfg = serialTileConfigForPackedMatrix(packed_, policy_n, k, workers);
+        if (nativeQuantisedUsesKPartitions(cfg.k_tiles))
+            return false;
+
+        requireAdmittedNativeQuantisedWeights(packed_);
+        const float *input_fp32 = static_cast<const float *>(input->raw_data());
+        float *output_fp32 = static_cast<float *>(output->raw_mutable_data());
+        if (!input_fp32 || !output_fp32)
+            return false;
+        const float *bias_fp32 = bias ? static_cast<const float *>(bias->raw_data()) : nullptr;
+
+        const int K_blocks = packed_.blocks_per_row;
+        auto shared_q8 = q8Workspace(workspace, physical_m, k);
+        quantize_activations_to_q8_1(
+            input_fp32, shared_q8.data(), live_rows, k, K_blocks, numerical_policy_);
+
+        const Q8_1Block *const q8_all = shared_q8.data();
+        const int n_chunks = (n + 63) / 64;
+        const bool is_q6k = packed_.encoding == CPUNativeQuantisedEncoding::Q6KNativeDualScale;
+        const bool is_q8_direct =
+            packed_.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+            !packed_.is_superblock && !packed_.is_asymmetric &&
+            packed_.usesSignedInt8SingleScale();
+
+        if (is_q6k)
+        {
+            const int row_tiles = (live_rows + 7) / 8;
+            const int total_tasks = row_tiles * n_chunks;
+            auto work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int task = 0; task < total_tasks; ++task)
+                {
+                    const int chunk = task / row_tiles;
+                    const int r0 = (task % row_tiles) * 8;
+                    const int rows = std::min(8, live_rows - r0);
+                    const int n_start = chunk * 64;
+                    const int n_cols = std::min(64, n - n_start);
+                    alignas(64) float tail[8][64];
+                    const Q8_1Block *act[8] = {};
+                    float *dst[8] = {};
+                    for (int r = 0; r < rows; ++r)
+                    {
+                        act[r] = q8_all + static_cast<size_t>(r0 + r) * K_blocks;
+                        dst[r] = (n_cols == 64)
+                            ? (output_fp32 + static_cast<size_t>(r0 + r) * n + n_start)
+                            : tail[r];
+                    }
+                    auto run_q6 = [&]<std::size_t R>() {
+                        std::array<const Q8_1Block *, R> a_arr{};
+                        std::array<float *, R> d_arr{};
+                        for (std::size_t i = 0; i < R; ++i) { a_arr[i] = act[i]; d_arr[i] = dst[i]; }
+                        gemmQ6KNativeMultiStripAVX512Chunk<R>(packed_, a_arr, d_arr, chunk, 0, K_blocks, false);
+                    };
+                    switch (rows)
+                    {
+                    case 8: run_q6.template operator()<8>(); break;
+                    case 7: run_q6.template operator()<7>(); break;
+                    case 6: run_q6.template operator()<6>(); break;
+                    case 5: run_q6.template operator()<5>(); break;
+                    case 4: run_q6.template operator()<4>(); break;
+                    case 3: run_q6.template operator()<3>(); break;
+                    case 2: gemmQ6KNativeTwoRowsAVX512Chunk(packed_, act[0], act[1], dst[0], dst[1], chunk, 0, K_blocks, false); break;
+                    default: gemv_native_quantised_avx512_chunk_non_nibble(packed_, act[0], dst[0], chunk, 0, K_blocks); break;
+                    }
+                    if (n_cols < 64)
+                    {
+                        for (int r = 0; r < rows; ++r)
+                            std::memcpy(output_fp32 + static_cast<size_t>(r0 + r) * n + n_start,
+                                        tail[r], static_cast<size_t>(n_cols) * sizeof(float));
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(work);
+        }
+        else if (is_q8_direct)
+        {
+            const int row_tiles = (live_rows + 5) / 6;
+            const int total_tasks = row_tiles * n_chunks;
+            auto work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int task = 0; task < total_tasks; ++task)
+                {
+                    const int chunk = task / row_tiles;
+                    const int r0 = (task % row_tiles) * 6;
+                    const int rows = std::min(6, live_rows - r0);
+                    const int n_start = chunk * 64;
+                    const int n_cols = std::min(64, n - n_start);
+                    alignas(64) float tail[6][64];
+                    const Q8_1Block *act[6] = {};
+                    float *dst[6] = {};
+                    for (int r = 0; r < rows; ++r)
+                    {
+                        act[r] = q8_all + static_cast<size_t>(r0 + r) * K_blocks;
+                        dst[r] = (n_cols == 64)
+                            ? (output_fp32 + static_cast<size_t>(r0 + r) * n + n_start)
+                            : tail[r];
+                    }
+                    if (rows == 6)
+                        gemm_6row_unsigned_int8_2z_direct(
+                            packed_, act[0], act[1], act[2], act[3], act[4], act[5],
+                            dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], chunk, 0, K_blocks, n_cols);
+                    else if (rows == 5)
+                    {
+                        alignas(64) float dummy5[64];
+                        gemm_6row_unsigned_int8_2z_direct(
+                            packed_, act[0], act[1], act[2], act[3], act[4], act[0],
+                            dst[0], dst[1], dst[2], dst[3], dst[4], dummy5, chunk, 0, K_blocks, n_cols);
+                    }
+                    else if (rows == 4)
+                        gemm_4row_non_nibble_2z_chunk(
+                            packed_, act[0], act[1], act[2], act[3],
+                            dst[0], dst[1], dst[2], dst[3], chunk, 0, K_blocks, false, n_cols);
+                    else if (rows == 3)
+                        gemm_3row_non_nibble_2z_chunk(
+                            packed_, act[0], act[1], act[2], dst[0], dst[1], dst[2], chunk, 0, K_blocks, false);
+                    else if (rows == 2)
+                        gemm_2row_non_nibble_chunk(
+                            packed_, act[0], act[1], dst[0], dst[1], chunk, 0, K_blocks, false);
+                    else
+                        gemv_native_quantised_avx512_chunk_non_nibble(
+                            packed_, act[0], dst[0], chunk, 0, K_blocks);
+                    if (n_cols < 64)
+                    {
+                        for (int r = 0; r < rows; ++r)
+                            std::memcpy(output_fp32 + static_cast<size_t>(r0 + r) * n + n_start,
+                                        tail[r], static_cast<size_t>(n_cols) * sizeof(float));
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(work);
+        }
+        else
+        {
+            gemm_native_quantised_preq_decode_equivalent_rows(
+                packed_, q8_all, output_fp32,
+                partialWorkspace(workspace, physical_m), live_rows, n,
+                ISAPath::AUTO, VerifierRowsPolicy::WideRows, /*publish_verifier_route=*/false);
+        }
+
+        if (bias_fp32)
+            apply_bias_epilogue(output_fp32, bias_fp32, live_rows, n, n);
+        return true;
+#else
+        (void)input; (void)output; (void)physical_m; (void)live_rows;
+        (void)n; (void)k; (void)bias; (void)serial_partition_n; (void)workspace;
+        return false;
 #endif
     }
 

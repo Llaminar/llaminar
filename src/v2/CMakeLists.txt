@@ -1787,6 +1787,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUPrefillSPHCStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp

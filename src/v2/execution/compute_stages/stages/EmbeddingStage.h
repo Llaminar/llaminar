@@ -187,7 +187,7 @@ namespace llaminar2
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
             if (!params_.device_id.is_gpu() &&
-                params_.num_tokens == 1 &&
+                params_.num_tokens >= 1 && params_.num_tokens <= 16 &&
                 !params_.token_batches &&
                 !params_.token_ids_device &&
                 params_.token_ids &&

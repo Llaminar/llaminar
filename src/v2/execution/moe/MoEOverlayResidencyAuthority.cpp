@@ -1064,6 +1064,7 @@ namespace llaminar2
                 throw std::invalid_argument("Static joint placement cannot own maintenance or economic state");
             if (MoEExpertOwnerMap::usesCPUJointFragments(config_.initial_plan) &&
                 config_.maintenance_mode == MoERebalanceRuntimeMode::Dynamic &&
+                !hasStationaryTensorShardTopology(config_.initial_plan) &&
                 (config_.initial_plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident ||
                  !hasTierResidencyAxis(availableMoEOptimizationMovementAxes(config_.initial_plan)) ||
                  std::none_of(config_.initial_plan.domains.begin(), config_.initial_plan.domains.end(),

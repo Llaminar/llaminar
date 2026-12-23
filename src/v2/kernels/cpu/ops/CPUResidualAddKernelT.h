@@ -167,7 +167,7 @@ namespace llaminar2
             (void)mpi_ctx;
             (void)device_idx;
 
-            if (residual_add_detail::useCallerThreadSIMD(num_elements))
+            if (!omp_in_parallel() && residual_add_detail::useCallerThreadSIMD(num_elements))
             {
 #pragma omp simd
                 for (size_t i = 0; i < num_elements; ++i)

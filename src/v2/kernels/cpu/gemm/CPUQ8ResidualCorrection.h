@@ -203,25 +203,30 @@ __attribute__((noipa))
 __attribute__((noinline))
 #endif
 inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeights&packed,
- float*output,int live,std::span<const Q8_1Block>primary,std::span<const Q8_1Block>residual,CPUQ8ResidualISA avx512) {
+ float*output,int live,std::span<const Q8_1Block>primary,std::span<const Q8_1Block>residual,CPUQ8ResidualISA avx512,
+ int reserve_last_worker = 0, bool no_barrier = false, bool already_private = false) {
  const int n=packed.N,bpr=packed.blocks_per_row;
  const std::int64_t tiles=(static_cast<std::int64_t>(live)+1)/2,chunks=(static_cast<std::int64_t>(n)+63)/64;
- // For single-row M=1 projections (e.g. HC up with bpr=10 = 360B/bank), copy
- // the freshly published Q8 banks once into thread-private stack storage in
- // staggered order so all workers read from private L1d instead of contending
- // on writer-private Modified cache lines across the non-inclusive L3 mesh.
- constexpr int kMaxLocalBlocks = 64;
- alignas(64) Q8_1Block local_primary[kMaxLocalBlocks];
- alignas(64) Q8_1Block local_residual[kMaxLocalBlocks];
+ // Stage freshly published Q8 banks (<= 256 blocks = 9.2 KiB/bank, covering M=1..4
+ // gdn_qkv and M=1..16 hc_up) into compact thread-private stack storage in staggered order so
+ // primary and residual sit back-to-back in L1d (4.6 KiB contiguous for M=1).
+ constexpr int kMaxLocalBlocks = 256;
+ alignas(64) Q8_1Block local_storage[2 * kMaxLocalBlocks];
  const Q8_1Block *primary_base = primary.data();
  const Q8_1Block *residual_base = residual.data();
- if (live == 1 && bpr > 0 && bpr <= kMaxLocalBlocks && omp_get_num_threads() > 1) {
-  const int tid = omp_get_thread_num();
-  const int nt = omp_get_num_threads();
-  const int start = (tid * bpr) / nt;
-  for (int step = 0; step < bpr; ++step) {
+ const int team_nt = std::max(1, omp_get_num_threads());
+ const int tid_self = omp_get_thread_num();
+ const bool use_reserved = (live == 1 && reserve_last_worker > 0 && team_nt > 1);
+ const int eff_nt = use_reserved ? (team_nt - 1) : team_nt;
+ const int total_act_blks = live * bpr;
+ if (!already_private && live >= 1 && total_act_blks > 0 && total_act_blks <= kMaxLocalBlocks &&
+     team_nt > 1 && (!use_reserved || tid_self < eff_nt)) {
+  Q8_1Block *local_primary = local_storage;
+  Q8_1Block *local_residual = local_storage + total_act_blks;
+  const int start = (tid_self * total_act_blks) / eff_nt;
+  for (int step = 0; step < total_act_blks; ++step) {
    int idx = start + step;
-   if (idx >= bpr) idx -= bpr;
+   if (idx >= total_act_blks) idx -= total_act_blks;
    local_primary[idx] = primary_base[idx];
    local_residual[idx] = residual_base[idx];
   }
@@ -237,64 +242,140 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
      packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
      !packed.is_superblock && !packed.is_asymmetric &&
      packed.usesSignedInt8SingleScale();
- const int team_threads = std::max(1, omp_get_num_threads());
+ const int team_threads = eff_nt;
  if (live == 1 && is_q8_0_direct && team_threads > 1 &&
-     (chunks * 2 <= team_threads || (chunks < 6 * team_threads && (chunks % team_threads) != 0)))
+     (use_reserved || chunks * 2 <= team_threads || (chunks < 6 * team_threads && (chunks % team_threads) != 0)))
  {
-  // Coalesced chunk-major static workshare: partition 16-col subchunks evenly
-  // across workers (<= 1.09x wave tail), then coalesce aligned 4-subchunk runs
-  // into full contiguous 64-col 4-ZMM chunks and 2-subchunk runs into 32-col
-  // 2-ZMM halfchunks so 85-95% of DRAM traffic streams contiguously.
-  const std::int64_t subchunks = chunks * 4;
-  const int tid = omp_get_thread_num();
-  const int nt = std::max(1, omp_get_num_threads());
-  const std::int64_t base = subchunks / nt;
-  const std::int64_t rem = subchunks % nt;
-  const std::int64_t t_begin = static_cast<std::int64_t>(tid) * base + std::min<std::int64_t>(tid, rem);
-  const std::int64_t t_end = t_begin + base + (tid < rem ? 1 : 0);
-  for (std::int64_t task = t_begin; task < t_end;)
+  // Full-chunks-first + tail-subchunks workshare: every worker runs floor(chunks/nt)
+  // 100% aligned contiguous 64-col 4-ZMM chunks (zero cross-core chunk shredding),
+  // and only the trailing (chunks % nt) chunks are subchunked evenly across workers.
+  const int tid = tid_self;
+  const int nt = team_threads;
+  if (!use_reserved || tid < nt)
   {
-   const int chunk = static_cast<int>(task / 4);
-   const int z = static_cast<int>(task % 4);
-   if (chunk * 64 + z * 16 >= n)
+  auto exec_range = [&](std::int64_t r_begin, std::int64_t r_end) {
+   for (std::int64_t task = r_begin; task < r_end;)
    {
-    ++task;
-    continue;
-   }
-   float *destination = output + chunk * 64;
+    const int chunk = static_cast<int>(task / 4);
+    const int z = static_cast<int>(task % 4);
+    if (chunk * 64 + z * 16 >= n)
+    {
+     ++task;
+     continue;
+    }
+    float *destination = output + chunk * 64;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-   if (avx512)
-   {
-    if (z == 0 && task + 4 <= t_end && chunk * 64 + 64 <= n)
+    if (avx512)
     {
-     gemm_2row_non_nibble_chunk<true>(packed, primary_base, residual_base,
-      destination, nullptr, chunk, 0, bpr, false, 64, -1);
-     task += 4;
+     if (z == 0 && task + 4 <= r_end && chunk * 64 + 64 <= n)
+     {
+      gemm_2row_non_nibble_chunk<true>(packed, primary_base, residual_base,
+       destination, nullptr, chunk, 0, bpr, false, 64, -1);
+      task += 4;
+      continue;
+     }
+     if ((z == 0 || z == 2) && task + 2 <= r_end && chunk * 64 + (z + 2) * 16 <= n)
+     {
+      gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
+       destination, nullptr, chunk, z / 2, 0, bpr, false);
+      task += 2;
+      continue;
+     }
+     gemm_2row_q8_subchunk_avx512<true>(packed, primary_base, residual_base,
+      destination, nullptr, chunk, z, 0, bpr, false);
+     ++task;
      continue;
     }
-    if ((z == 0 || z == 2) && task + 2 <= t_end && chunk * 64 + (z + 2) * 16 <= n)
-    {
-     gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
-      destination, nullptr, chunk, z / 2, 0, bpr, false);
-     task += 2;
-     continue;
-    }
-    gemm_2row_q8_subchunk_avx512<true>(packed, primary_base, residual_base,
+#endif
+    gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
      destination, nullptr, chunk, z, 0, bpr, false);
     ++task;
-    continue;
    }
-#endif
-   gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
-    destination, nullptr, chunk, z, 0, bpr, false);
-   ++task;
+  };
+  const std::int64_t full_per_thread = chunks / nt;
+  if (full_per_thread > 0)
+  {
+   const std::int64_t f_begin = static_cast<std::int64_t>(tid) * full_per_thread * 4;
+   exec_range(f_begin, f_begin + full_per_thread * 4);
   }
+  const std::int64_t rem_chunks = chunks - full_per_thread * nt;
+  if (rem_chunks > 0)
+  {
+   const std::int64_t tail_off = full_per_thread * nt * 4;
+   const std::int64_t rem_sub = rem_chunks * 4;
+   const std::int64_t t_base = rem_sub / nt;
+   const std::int64_t t_rem = rem_sub % nt;
+   const std::int64_t t_begin = tail_off + static_cast<std::int64_t>(tid) * t_base + std::min<std::int64_t>(tid, t_rem);
+   const std::int64_t t_end = t_begin + t_base + (tid < t_rem ? 1 : 0);
+   exec_range(t_begin, t_end);
+  }
+  }
+  if (!no_barrier)
+  {
 #pragma omp barrier
+  }
   return;
  }
 #endif
 #if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
- if (avx512 && live >= 6 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
+ if (avx512 && (live == 2 || live == 3) && is_q8_0_direct && packed.usesSignedInt8SingleScale() &&
+     team_nt > 1 && chunks > 0 && chunks < 4 * team_nt && (chunks % team_nt) != 0 && (n % 64) == 0)
+ {
+  const std::int64_t full_per_thread = chunks / team_nt;
+  const std::int64_t f_begin = static_cast<std::int64_t>(tid_self) * full_per_thread;
+  const std::int64_t f_end = f_begin + full_per_thread;
+  for (std::int64_t chunk = f_begin; chunk < f_end; ++chunk)
+  {
+   float *d0 = output + chunk * 64;
+   if (live == 3)
+   {
+    gemm_6row_unsigned_int8_2z_sum_pairs(
+        packed,
+        primary_base + 0 * bpr, residual_base + 0 * bpr,
+        primary_base + 1 * bpr, residual_base + 1 * bpr,
+        primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0, d0 + n, d0 + 2 * n, static_cast<int>(chunk), 0, bpr);
+   }
+   else
+   {
+    gemm_4row_non_nibble_2z_chunk<true>(
+        packed,
+        primary_base + 0 * bpr, residual_base + 0 * bpr,
+        primary_base + 1 * bpr, residual_base + 1 * bpr,
+        d0, nullptr, d0 + n, nullptr, static_cast<int>(chunk), 0, bpr, false);
+   }
+  }
+  const std::int64_t rem_chunks = chunks - full_per_thread * team_nt;
+  const std::int64_t tail_off = full_per_thread * team_nt * 4;
+  const std::int64_t rem_sub = rem_chunks * 4;
+  const std::int64_t t_base = rem_sub / team_nt;
+  const std::int64_t t_rem = rem_sub % team_nt;
+  const std::int64_t t_begin = tail_off + static_cast<std::int64_t>(tid_self) * t_base + std::min<std::int64_t>(tid_self, t_rem);
+  const std::int64_t t_end = t_begin + t_base + (tid_self < t_rem ? 1 : 0);
+  for (std::int64_t task = t_begin; task < t_end; ++task)
+  {
+   const int chunk = static_cast<int>(task / 4);
+   const int z = static_cast<int>(task % 4);
+   float *d0 = output + chunk * 64;
+   gemm_4row_q8_subchunk_avx512<true>(
+       packed, primary_base + 0 * bpr, residual_base + 0 * bpr,
+       primary_base + 1 * bpr, residual_base + 1 * bpr,
+       d0, nullptr, d0 + n, nullptr, chunk, z, 0, bpr, false);
+   if (live == 3)
+   {
+    gemm_2row_q8_subchunk_avx512<true>(
+        packed, primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0 + static_cast<std::int64_t>(2) * n, nullptr,
+        chunk, z, 0, bpr, false);
+   }
+  }
+  if (!no_barrier)
+  {
+#pragma omp barrier
+  }
+  return;
+ }
+ if (avx512 && live >= 3 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
  {
   const std::int64_t tiles3 = (static_cast<std::int64_t>(live) + 2) / 3;
 #pragma omp for schedule(static)
@@ -397,6 +478,275 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
    }
 #endif
   }
+}
+
+/**
+ * @brief Run TwoTermQ8 projection on a disjoint per-branch column slice across all branches.
+ *
+ * Designed for TP-sharded HyperConnection `hc_up [branches * H, R]` where rank `r`
+ * computes only `[chunk_offset, chunk_offset + local_chunks_per_branch)` of each of the
+ * `branches` contiguous blocks (`branches * branch_chunks * 64 == packed.N`), cutting
+ * DRAM traffic by `1 / TP` with 0-ULP bit-identical outputs on the owned columns across
+ * all 18 NativeQuantised codebooks and AVX-512 / AVX2 / NEON.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noipa))
+#else
+__attribute__((noinline))
+#endif
+inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
+ const CPUNativeQuantisedPackedWeights &packed,
+ float *output,
+ int live,
+ std::span<const Q8_1Block> primary,
+ std::span<const Q8_1Block> residual,
+ CPUQ8ResidualISA avx512,
+ int branches,
+ int branch_chunks,
+ int chunk_offset,
+ int local_chunks_per_branch,
+ bool already_private = false)
+{
+ const int n = packed.N;
+ const int bpr = packed.blocks_per_row;
+ const std::int64_t local_chunks = static_cast<std::int64_t>(branches) * static_cast<std::int64_t>(local_chunks_per_branch);
+ const auto mapChunk = [branch_chunks, chunk_offset, local_chunks_per_branch](std::int64_t lc) noexcept -> int {
+  const int b = static_cast<int>(lc / local_chunks_per_branch);
+  const int c = static_cast<int>(lc % local_chunks_per_branch);
+  return b * branch_chunks + chunk_offset + c;
+ };
+
+ constexpr int kMaxLocalBlocks = 256;
+ alignas(64) Q8_1Block local_storage[2 * kMaxLocalBlocks];
+ const Q8_1Block *primary_base = primary.data();
+ const Q8_1Block *residual_base = residual.data();
+ const int team_nt = std::max(1, omp_get_num_threads());
+ const int tid_self = omp_get_thread_num();
+ const int total_act_blks = live * bpr;
+ if (!already_private && live >= 1 && total_act_blks > 0 && total_act_blks <= kMaxLocalBlocks && team_nt > 1)
+ {
+  Q8_1Block *local_primary = local_storage;
+  Q8_1Block *local_residual = local_storage + total_act_blks;
+  const int start = (tid_self * total_act_blks) / team_nt;
+  for (int step = 0; step < total_act_blks; ++step)
+  {
+   int idx = start + step;
+   if (idx >= total_act_blks) idx -= total_act_blks;
+   local_primary[idx] = primary_base[idx];
+   local_residual[idx] = residual_base[idx];
+  }
+  primary_base = local_primary;
+  residual_base = local_residual;
+ }
+#if !defined(__aarch64__)
+ const bool is_q8_0_direct =
+     packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+     !packed.is_superblock && !packed.is_asymmetric &&
+     packed.usesSignedInt8SingleScale();
+ if (live == 1 && is_q8_0_direct && team_nt > 1 &&
+     (local_chunks * 2 <= team_nt || (local_chunks < 6 * team_nt && (local_chunks % team_nt) != 0)))
+ {
+  auto exec_range = [&](std::int64_t r_begin, std::int64_t r_end) {
+   for (std::int64_t task = r_begin; task < r_end;)
+   {
+    const std::int64_t lc = task / 4;
+    const int z = static_cast<int>(task % 4);
+    const int chunk = mapChunk(lc);
+    float *destination = output + chunk * 64;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    if (avx512)
+    {
+     if (z == 0 && task + 4 <= r_end)
+     {
+      gemm_2row_non_nibble_chunk<true>(packed, primary_base, residual_base,
+       destination, nullptr, chunk, 0, bpr, false, 64, -1);
+      task += 4;
+      continue;
+     }
+     if ((z == 0 || z == 2) && task + 2 <= r_end)
+     {
+      gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
+       destination, nullptr, chunk, z / 2, 0, bpr, false);
+      task += 2;
+      continue;
+     }
+     gemm_2row_q8_subchunk_avx512<true>(packed, primary_base, residual_base,
+      destination, nullptr, chunk, z, 0, bpr, false);
+     ++task;
+     continue;
+    }
+#endif
+    gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
+     destination, nullptr, chunk, z, 0, bpr, false);
+    ++task;
+   }
+  };
+  const std::int64_t full_per_thread = local_chunks / team_nt;
+  if (full_per_thread > 0)
+  {
+   const std::int64_t f_begin = static_cast<std::int64_t>(tid_self) * full_per_thread * 4;
+   exec_range(f_begin, f_begin + full_per_thread * 4);
+  }
+  const std::int64_t rem_chunks = local_chunks - full_per_thread * team_nt;
+  if (rem_chunks > 0)
+  {
+   const std::int64_t tail_off = full_per_thread * team_nt * 4;
+   const std::int64_t rem_sub = rem_chunks * 4;
+   const std::int64_t t_base = rem_sub / team_nt;
+   const std::int64_t t_rem = rem_sub % team_nt;
+   const std::int64_t t_begin = tail_off + static_cast<std::int64_t>(tid_self) * t_base + std::min<std::int64_t>(tid_self, t_rem);
+   const std::int64_t t_end = t_begin + t_base + (tid_self < t_rem ? 1 : 0);
+   exec_range(t_begin, t_end);
+  }
+#pragma omp barrier
+  return;
+ }
+#endif
+#if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+ if (avx512 && (live == 2 || live == 3) && is_q8_0_direct && packed.usesSignedInt8SingleScale() &&
+     team_nt > 1 && local_chunks > 0 && local_chunks < 4 * team_nt && (local_chunks % team_nt) != 0)
+ {
+  const std::int64_t full_per_thread = local_chunks / team_nt;
+  const std::int64_t f_begin = static_cast<std::int64_t>(tid_self) * full_per_thread;
+  const std::int64_t f_end = f_begin + full_per_thread;
+  for (std::int64_t lc = f_begin; lc < f_end; ++lc)
+  {
+   const int chunk = mapChunk(lc);
+   float *d0 = output + chunk * 64;
+   if (live == 3)
+   {
+    gemm_6row_unsigned_int8_2z_sum_pairs(
+        packed,
+        primary_base + 0 * bpr, residual_base + 0 * bpr,
+        primary_base + 1 * bpr, residual_base + 1 * bpr,
+        primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0, d0 + n, d0 + 2 * n, chunk, 0, bpr);
+   }
+   else
+   {
+    gemm_4row_non_nibble_2z_chunk<true>(
+        packed,
+        primary_base + 0 * bpr, residual_base + 0 * bpr,
+        primary_base + 1 * bpr, residual_base + 1 * bpr,
+        d0, nullptr, d0 + n, nullptr, chunk, 0, bpr, false);
+   }
+  }
+  const std::int64_t rem_chunks = local_chunks - full_per_thread * team_nt;
+  const std::int64_t tail_off = full_per_thread * team_nt * 4;
+  const std::int64_t rem_sub = rem_chunks * 4;
+  const std::int64_t t_base = rem_sub / team_nt;
+  const std::int64_t t_rem = rem_sub % team_nt;
+  const std::int64_t t_begin = tail_off + static_cast<std::int64_t>(tid_self) * t_base + std::min<std::int64_t>(tid_self, t_rem);
+  const std::int64_t t_end = t_begin + t_base + (tid_self < t_rem ? 1 : 0);
+  for (std::int64_t task = t_begin; task < t_end; ++task)
+  {
+   const int chunk = mapChunk(task / 4);
+   const int z = static_cast<int>(task % 4);
+   float *d0 = output + chunk * 64;
+   gemm_4row_q8_subchunk_avx512<true>(
+       packed, primary_base + 0 * bpr, residual_base + 0 * bpr,
+       primary_base + 1 * bpr, residual_base + 1 * bpr,
+       d0, nullptr, d0 + n, nullptr, chunk, z, 0, bpr, false);
+   if (live == 3)
+   {
+    gemm_2row_q8_subchunk_avx512<true>(
+        packed, primary_base + 2 * bpr, residual_base + 2 * bpr,
+        d0 + static_cast<std::int64_t>(2) * n, nullptr,
+        chunk, z, 0, bpr, false);
+   }
+  }
+#pragma omp barrier
+  return;
+ }
+ if (avx512 && live >= 3 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
+ {
+  const std::int64_t tiles3 = (static_cast<std::int64_t>(live) + 2) / 3;
+#pragma omp for schedule(static)
+  for (std::int64_t task = 0; task < tiles3 * local_chunks; ++task)
+  {
+   const auto row = (task % tiles3) * 3;
+   const int chunk = mapChunk(task / tiles3);
+   float *destination0 = output + row * n + chunk * 64;
+   if (row + 2 < live)
+   {
+    gemm_6row_unsigned_int8_2z_sum_pairs(
+        packed,
+        primary_base + row * bpr, residual_base + row * bpr,
+        primary_base + (row + 1) * bpr, residual_base + (row + 1) * bpr,
+        primary_base + (row + 2) * bpr, residual_base + (row + 2) * bpr,
+        destination0, destination0 + n, destination0 + 2 * n,
+        chunk, 0, bpr);
+   }
+   else if (row + 1 < live)
+   {
+    gemm_4row_non_nibble_2z_chunk<true>(
+        packed,
+        primary_base + row * bpr, residual_base + row * bpr,
+        primary_base + (row + 1) * bpr, residual_base + (row + 1) * bpr,
+        destination0, nullptr, destination0 + n, nullptr,
+        chunk, 0, bpr, false);
+   }
+   else
+   {
+    gemm_2row_non_nibble_chunk<true>(
+        packed, primary_base + row * bpr, residual_base + row * bpr,
+        destination0, nullptr, chunk, 0, bpr, false, 64, -1);
+   }
+  }
+  return;
+ }
+#endif
+ const std::int64_t tiles = (static_cast<std::int64_t>(live) + 1) / 2;
+#pragma omp for schedule(static)
+ for (std::int64_t task = 0; task < tiles * local_chunks; ++task)
+ {
+  const auto row = (task % tiles) * 2;
+  const int chunk = mapChunk(task / tiles);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const bool second = row + 1 < live;
+  cpuNativeResidualChunk(packed, primary_base + row * bpr, residual_base + row * bpr,
+   second ? primary_base + (row + 1) * bpr : nullptr,
+   second ? residual_base + (row + 1) * bpr : nullptr,
+   output + row * n + chunk * 64,
+   second ? output + (row + 1) * n + chunk * 64 : nullptr,
+   chunk, 64, avx512);
+#else
+  if (!is_q8_0_direct)
+  {
+   const bool second = row + 1 < live;
+   cpuNativeResidualChunk(packed, primary_base + row * bpr, residual_base + row * bpr,
+    second ? primary_base + (row + 1) * bpr : nullptr,
+    second ? residual_base + (row + 1) * bpr : nullptr,
+    output + row * n + chunk * 64,
+    second ? output + (row + 1) * n + chunk * 64 : nullptr,
+    chunk, 64, avx512);
+   continue;
+  }
+  float *destination0 = output + row * n + chunk * 64;
+  float *destination1 = row + 1 < live ? (output + (row + 1) * n + chunk * 64) : nullptr;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+  if (avx512 && row + 1 < live)
+  {
+   gemm_4row_non_nibble_2z_chunk<true>(packed, primary_base + row * bpr, residual_base + row * bpr,
+    primary_base + (row + 1) * bpr, residual_base + (row + 1) * bpr,
+    destination0, nullptr, destination1, nullptr, chunk, 0, bpr, false);
+   continue;
+  }
+#endif
+  for (auto current = row; current < std::min<std::int64_t>(row + 2, live); ++current)
+  {
+   float *destination = current == row ? destination0 : destination1;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+   if (avx512)
+    gemm_2row_non_nibble_chunk<true>(packed, primary_base + current * bpr, residual_base + current * bpr,
+     destination, nullptr, chunk, 0, bpr, false, 64, -1);
+   else
+#endif
+    gemm_2row_non_nibble_chunk_avx2<true>(packed, primary_base + current * bpr, residual_base + current * bpr,
+     destination, nullptr, chunk, 0, bpr, false);
+  }
+#endif
+ }
 }
 /** @brief Already-activated source retains the original publisher. */
 struct ActivatedQ8Publication {};

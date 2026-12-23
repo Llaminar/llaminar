@@ -14,6 +14,8 @@
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.h"
+#include "Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.h"
@@ -32,6 +34,7 @@
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../memory/BufferArena.h"
+#include "../../utils/DebugEnv.h"
 #include <limits>
 #include "execution/mtp/MTPForwardConstruction.h"
 #include "execution/mtp/MTPDraftDietConfig.h"
@@ -178,6 +181,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         throw std::logic_error("QFN predictor native routed FFN fragment is incomplete");
     const auto ffn_ready = ffn.terminalNode();
     graph.merge(std::move(ffn), attention_ready);
+    if (device.is_cpu() && input.seq_len == 1 && !input.kv_cache_only &&
+        qfnRetainedCPUMegakernelsEnabled(true))
+    {
+        lowerRetainedCPUFFN(graph, source.prefix(), attention_ready, config_.tp_ctx);
+    }
 #ifdef HAVE_ROCM
     if (device.is_rocm())
     {
@@ -269,6 +277,8 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
+    if (device.is_cpu())
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
 #ifdef HAVE_ROCM
     if (device.is_rocm())
     {

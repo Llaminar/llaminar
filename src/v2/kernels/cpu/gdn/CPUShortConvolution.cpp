@@ -493,6 +493,116 @@ namespace llaminar2
         return true;
     }
 
+    void CPUShortConvolution::prepareVerifierSnapshotsScratch(int max_rows, int channels)
+    {
+        if (max_rows <= 0 || channels <= 0)
+            return;
+        const size_t need = static_cast<size_t>(max_rows) * static_cast<size_t>(channels);
+        if (verifier_raw_input_copy_.size() < need)
+            verifier_raw_input_copy_.resize(need);
+    }
+
+    bool CPUShortConvolution::forwardWithStateSnapshotsInTeam(
+        const float *input, const float *weight, const float *bias,
+        float *output, float *conv_state,
+        int seq_len, int channels, int kernel_size,
+        float *state_snapshots, int snapshot_stride_floats,
+        int max_snapshot_rows,
+        bool apply_silu)
+    {
+        if (!conv_state || !state_snapshots || seq_len <= 0 || channels <= 0 || kernel_size <= 0)
+            return false;
+
+        const int state_len = kernel_size - 1;
+        const int state_floats = channels * state_len;
+        if (state_len <= 0 || snapshot_stride_floats < state_floats || max_snapshot_rows <= 0)
+            return false;
+
+        const size_t total_elems = static_cast<size_t>(seq_len) * static_cast<size_t>(channels);
+        const float *raw_input = input;
+        if (input == output)
+        {
+            if (verifier_raw_input_copy_.size() < total_elems)
+                return false;
+            constexpr size_t kCopyBlk = 256u;
+            const size_t n_blks = (total_elems + kCopyBlk - 1u) / kCopyBlk;
+#pragma omp for schedule(static)
+            for (size_t b = 0; b < n_blks; ++b)
+            {
+                const size_t off = b * kCopyBlk;
+                const size_t len = std::min(kCopyBlk, total_elems - off);
+                std::memcpy(verifier_raw_input_copy_.data() + off, input + off, len * sizeof(float));
+            }
+            raw_input = verifier_raw_input_copy_.data();
+        }
+
+        int channel_block_width = 1;
+#if defined(__AVX512F__)
+        if (activeISALevel() == ISALevel::AVX512)
+            channel_block_width = 16;
+        else
+#endif
+#if defined(__AVX2__)
+        if (activeISALevel() == ISALevel::AVX2)
+            channel_block_width = 8;
+#endif
+
+        const int n_blocks = (channels + channel_block_width - 1) / channel_block_width;
+        constexpr int kMaxInlineStateLen = 16;
+        if (state_len > kMaxInlineStateLen)
+            return false;
+#pragma omp for schedule(static)
+        for (int block = 0; block < n_blocks; ++block)
+        {
+            const int c_start = block * channel_block_width;
+            const int c_width = std::min(channel_block_width, channels - c_start);
+            alignas(64) float sums[16];
+            alignas(64) float local_state[16][kMaxInlineStateLen];
+            for (int ci = 0; ci < c_width; ++ci)
+            {
+                const int c = c_start + ci;
+                std::memcpy(local_state[ci],
+                            conv_state + static_cast<size_t>(c) * static_cast<size_t>(state_len),
+                            static_cast<size_t>(state_len) * sizeof(float));
+            }
+
+            for (int t = 0; t < seq_len; ++t)
+            {
+                const float *input_row = raw_input + static_cast<size_t>(t) * static_cast<size_t>(channels);
+                for (int ci = 0; ci < c_width; ++ci)
+                {
+                    const int c = c_start + ci;
+                    const float *w = weight + static_cast<size_t>(c) * static_cast<size_t>(kernel_size);
+                    float sum = bias ? bias[c] : 0.0f;
+                    for (int k = 0; k < state_len; ++k)
+                        sum += local_state[ci][k] * w[k];
+                    const float cur = input_row[c];
+                    sum += cur * w[state_len];
+                    for (int k = 0; k < state_len - 1; ++k)
+                        local_state[ci][k] = local_state[ci][k + 1];
+                    local_state[ci][state_len - 1] = cur;
+                    sums[ci] = sum;
+                }
+
+                float *output_row = output + static_cast<size_t>(t) * static_cast<size_t>(channels) + c_start;
+                shortconv_store_decode_block(sums, output_row, c_width, apply_silu);
+
+                if (t < max_snapshot_rows)
+                {
+                    for (int ci = 0; ci < c_width; ++ci)
+                    {
+                        const int c = c_start + ci;
+                        float *snapshot =
+                            state_snapshots + static_cast<size_t>(t) * static_cast<size_t>(snapshot_stride_floats) +
+                            static_cast<size_t>(c) * static_cast<size_t>(state_len);
+                        std::memcpy(snapshot, local_state[ci], static_cast<size_t>(state_len) * sizeof(float));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     bool CPUShortConvolution::forwardBatchedRequestsWithHostSeqLens(
         const float *input, const float *weight, const float *bias,
         float *output, float *conv_state,
@@ -965,6 +1075,106 @@ namespace llaminar2
         bool apply_silu)
     {
         const int state_len = kernel_size - 1;
+
+        // Fast contiguous row-major path when output does not alias input (standard prefill):
+        // Eliminates 16 KiB power-of-two L1d set-conflict thrashing and single-threaded weight
+        // transpose by parallelizing across (t, c) with contiguous 16-wide channel sweeps and
+        // preserving exact increasing-tap FMA order (k = 0..kernel_size-1) + exact avx512_silu.
+        if (input != output && kernel_size <= 8 && (channels % 16) == 0 && seq_len >= 4)
+        {
+            // Small k-major weight view (<= 8 * channels floats = 128 KiB for C=4096)
+            // filled in parallel by the active OpenMP team (zero single-threaded bottleneck).
+            thread_local std::vector<float> wt_buf;
+            const size_t wt_needed = static_cast<size_t>(kernel_size) * static_cast<size_t>(channels);
+            if (wt_buf.size() < wt_needed)
+                wt_buf.resize(wt_needed);
+            float *const wt = wt_buf.data();
+
+            auto do_contiguous = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int c = 0; c < channels; ++c)
+                {
+                    const float *w_src = weight + static_cast<size_t>(c) * static_cast<size_t>(kernel_size);
+                    for (int k = 0; k < kernel_size; ++k)
+                        wt[static_cast<size_t>(k) * static_cast<size_t>(channels) + static_cast<size_t>(c)] = w_src[k];
+                }
+
+                // Parallelize across rows with contiguous inner channel loop so every worker
+                // streams consecutive cache lines with full L1/L2 hardware prefetching.
+#pragma omp for schedule(static)
+                for (int t = 0; t < seq_len; ++t)
+                {
+                    float *const out_row = output + static_cast<size_t>(t) * static_cast<size_t>(channels);
+                    const bool all_in_bounds = (t >= state_len);
+                    if (all_in_bounds)
+                    {
+                        const float *in_taps[8];
+                        for (int k = 0; k < kernel_size; ++k)
+                            in_taps[k] = input + static_cast<size_t>(t - state_len + k) * static_cast<size_t>(channels);
+                        for (int c = 0; c < channels; c += 16)
+                        {
+                            __m512 vsum = bias ? _mm512_loadu_ps(bias + c) : _mm512_setzero_ps();
+                            for (int k = 0; k < kernel_size; ++k)
+                            {
+                                const __m512 vw = _mm512_loadu_ps(wt + static_cast<size_t>(k) * static_cast<size_t>(channels) + c);
+                                const __m512 vin = _mm512_loadu_ps(in_taps[k] + c);
+                                vsum = _mm512_fmadd_ps(vw, vin, vsum);
+                            }
+                            if (apply_silu)
+                                vsum = avx512_silu(vsum);
+                            _mm512_storeu_ps(out_row + c, vsum);
+                        }
+                    }
+                    else
+                    {
+                        for (int c = 0; c < channels; c += 16)
+                        {
+                            __m512 vsum = bias ? _mm512_loadu_ps(bias + c) : _mm512_setzero_ps();
+                            for (int k = 0; k < kernel_size; ++k)
+                            {
+                                const int input_t = t - state_len + k;
+                                const __m512 vw = _mm512_loadu_ps(wt + static_cast<size_t>(k) * static_cast<size_t>(channels) + c);
+                                if (input_t >= 0)
+                                {
+                                    const __m512 vin = _mm512_loadu_ps(input + static_cast<size_t>(input_t) * static_cast<size_t>(channels) + c);
+                                    vsum = _mm512_fmadd_ps(vw, vin, vsum);
+                                }
+                                else if (conv_state)
+                                {
+                                    alignas(64) float hist[16];
+                                    const int state_idx = state_len + input_t;
+                                    for (int lane = 0; lane < 16; ++lane)
+                                        hist[lane] = conv_state[(c + lane) * state_len + state_idx];
+                                    vsum = _mm512_fmadd_ps(vw, _mm512_load_ps(hist), vsum);
+                                }
+                            }
+                            if (apply_silu)
+                                vsum = avx512_silu(vsum);
+                            _mm512_storeu_ps(out_row + c, vsum);
+                        }
+                    }
+                }
+
+                if (conv_state)
+                {
+#pragma omp for schedule(static)
+                    for (int c = 0; c < channels; ++c)
+                    {
+                        float *state = conv_state + static_cast<size_t>(c) * static_cast<size_t>(state_len);
+                        for (int s = 0; s < state_len; ++s)
+                        {
+                            const int src_t = seq_len - state_len + s;
+                            state[s] = (src_t >= 0)
+                                ? input[static_cast<size_t>(src_t) * static_cast<size_t>(channels) + static_cast<size_t>(c)]
+                                : state[state_len + src_t];
+                        }
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(do_contiguous);
+            return;
+        }
 
         std::vector<float> wt(static_cast<size_t>(kernel_size) * channels);
         for (int k = 0; k < kernel_size; ++k)

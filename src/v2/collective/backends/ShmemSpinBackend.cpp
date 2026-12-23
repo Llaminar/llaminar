@@ -13,6 +13,7 @@
  */
 
 #include "ShmemSpinBackend.h"
+#include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "utils/MPISessionSharedDirectory.h"
 #include "../CollectiveTimeoutPolicy.h"
 #include "../../utils/Assertions.h"
@@ -799,19 +800,20 @@ namespace llaminar2
             if (parallelize)
             {
                 bool protocol_ok = true;
-                uint64_t slot = next_double_buffer_slot_;
+                const uint64_t init_slot = next_double_buffer_slot_;
+                const size_t total_chunks = (count + kSlotElements - 1u) / kSlotElements;
 ::llaminar::v2::noteOpenMPTeamFork();
-#pragma omp parallel shared(payload, protocol_ok, slot)
+#pragma omp parallel shared(payload, protocol_ok)
                 {
                     const int tid = omp_get_thread_num();
                     const int nt = std::max(1, omp_get_num_threads());
-                    for (size_t chunk_offset = 0;
-                         chunk_offset < count && protocol_ok;)
+                    for (size_t chunk_idx = 0; chunk_idx < total_chunks; ++chunk_idx)
                     {
+                        const size_t chunk_offset = chunk_idx * kSlotElements;
                         const size_t chunk_count = std::min(
                             kSlotElements,
                             count - chunk_offset);
-                        const uint64_t cur_slot = slot;
+                        const uint64_t cur_slot = init_slot ^ (chunk_idx & 1u);
                         void *chunk_output = payload + chunk_offset * elem_size;
                         // Partition chunk_count directly across the active team in 16-element
                         // vector-aligned contiguous slices so every worker gets balanced work
@@ -844,7 +846,9 @@ namespace llaminar2
                         }
 #pragma omp barrier
 
-                        if (protocol_ok && range_count > 0u)
+                        if (!protocol_ok)
+                            break;
+                        if (range_count > 0u)
                         {
                             reduce_range(
                                 chunk_output,
@@ -852,23 +856,19 @@ namespace llaminar2
                                 range_begin,
                                 range_count);
                         }
-#pragma omp barrier
-
-#pragma omp master
+                        if (chunk_idx + 1u < total_chunks)
                         {
-                            if (protocol_ok)
-                            {
-                                slot ^= 1u;
-                                has_deferred_slot_barrier_ = true;
-                            }
-                        }
+                            // Wait for all workers to finish reading cur_slot before the
+                            // next chunk's publish_epoch can advance past this slot.
 #pragma omp barrier
-
-                        chunk_offset += chunk_count;
+                        }
                     }
                 }
                 if (protocol_ok)
-                    next_double_buffer_slot_ = slot;
+                {
+                    next_double_buffer_slot_ = init_slot ^ (total_chunks & 1u);
+                    has_deferred_slot_barrier_ = true;
+                }
                 return protocol_ok;
             }
 
@@ -1154,6 +1154,161 @@ namespace llaminar2
                                       const std::vector<int> &displacements,
                                       CollectiveDataType dtype)
     {
+        if (abort_requested_.load(std::memory_order_acquire))
+        {
+            last_error_ = "ShmemSpinBackend abort has been requested";
+            return false;
+        }
+        const size_t elem_size = collectiveElementSize(dtype);
+        if (initialized_ && arena_ && elem_size > 0u &&
+            static_cast<int>(recv_counts.size()) == num_ranks_ &&
+            static_cast<int>(displacements.size()) == num_ranks_)
+        {
+            if (num_ranks_ == 1)
+            {
+                const size_t bytes = send_count * elem_size;
+                if (bytes > 0u)
+                {
+                    auto *dst_r = static_cast<std::byte *>(recv_buf) +
+                                  static_cast<size_t>(displacements[0]) * elem_size;
+                    if (dst_r != send_buf)
+                        std::memcpy(dst_r, send_buf, bytes);
+                }
+                return true;
+            }
+            size_t max_rank_bytes = 0u;
+            size_t total_recv_bytes = 0u;
+            for (int r = 0; r < num_ranks_; ++r)
+            {
+                if (recv_counts[static_cast<size_t>(r)] < 0 || displacements[static_cast<size_t>(r)] < 0)
+                {
+                    last_error_ = "negative count or displacement in ShmemSpinBackend::allgatherv";
+                    return false;
+                }
+                const size_t rb = static_cast<size_t>(recv_counts[static_cast<size_t>(r)]) * elem_size;
+                max_rank_bytes = std::max(max_rank_bytes, rb);
+                total_recv_bytes += rb;
+            }
+            if (max_rank_bytes == 0u)
+                return true;
+            if ((!send_buf && send_count > 0u) || !recv_buf)
+            {
+                last_error_ = "null buffer in ShmemSpinBackend::allgatherv";
+                return false;
+            }
+            constexpr size_t kSlotBytes = ShmemSpinArena::DOUBLE_BUFFER_SLOT_CAPACITY * sizeof(float);
+            constexpr size_t kWorkSliceBytes = 32u * 1024u;
+            constexpr size_t kParallelThresholdBytes = 128u * 1024u;
+            const auto *src = static_cast<const std::byte *>(send_buf);
+            auto *dst = static_cast<std::byte *>(recv_buf);
+            const size_t my_bytes = static_cast<size_t>(recv_counts[static_cast<size_t>(my_rank_)]) * elem_size;
+            const auto publish_epoch = [&](const char *phase, size_t chunk_bytes) {
+                if (!publishNextEpoch())
+                    return false;
+                for (int rank = 0; rank < num_ranks_; ++rank)
+                {
+                    if (rank == my_rank_)
+                        continue;
+                    if (!waitForPeerEpoch(rank, my_epoch_, phase, chunk_bytes))
+                        return false;
+                }
+                return true;
+            };
+
+            const bool parallelize =
+                total_recv_bytes >= kParallelThresholdBytes &&
+                (::llaminar::v2::inLexicalWorkshare() || omp_get_max_threads() > 1);
+
+            for (size_t byte_offset = 0u; byte_offset < max_rank_bytes; byte_offset += kSlotBytes)
+            {
+                const uint64_t cur_slot = next_double_buffer_slot_;
+                const size_t my_chunk = byte_offset < my_bytes
+                    ? std::min(kSlotBytes, my_bytes - byte_offset)
+                    : 0u;
+                auto *my_staging = reinterpret_cast<std::byte *>(
+                    arena_->double_buffer_slot_at(my_rank_, cur_slot));
+
+                if (parallelize)
+                {
+                    const size_t send_slices = (my_chunk + kWorkSliceBytes - 1u) / kWorkSliceBytes;
+                    auto run_chunk = [&]() {
+#pragma omp for schedule(static)
+                        for (size_t s = 0u; s < send_slices; ++s)
+                        {
+                            const size_t off = s * kWorkSliceBytes;
+                            const size_t len = std::min(kWorkSliceBytes, my_chunk - off);
+                            std::memcpy(my_staging + off, src + byte_offset + off, len);
+                        }
+#pragma omp master
+                        {
+                            const bool ok = publish_epoch("entering double-buffered parallel allgatherv", my_chunk);
+                            if (ok)
+                            {
+                                next_double_buffer_slot_ = cur_slot ^ 1u;
+                                has_deferred_slot_barrier_ = true;
+                            }
+                            in_team_allgather_ok_.store(ok, std::memory_order_release);
+                        }
+#pragma omp barrier
+                        if (in_team_allgather_ok_.load(std::memory_order_acquire))
+                        {
+                            // Copy peer slices into their target displacements (skip self when in-place).
+                            for (int rank = 0; rank < num_ranks_; ++rank)
+                            {
+                                const size_t r_bytes =
+                                    static_cast<size_t>(recv_counts[static_cast<size_t>(rank)]) * elem_size;
+                                if (byte_offset >= r_bytes)
+                                    continue;
+                                const size_t r_chunk = std::min(kSlotBytes, r_bytes - byte_offset);
+                                auto *r_dst = dst +
+                                              static_cast<size_t>(displacements[static_cast<size_t>(rank)]) * elem_size +
+                                              byte_offset;
+                                if (rank == my_rank_ && r_dst == src + byte_offset)
+                                    continue;
+                                const auto *peer_staging = reinterpret_cast<const std::byte *>(
+                                    arena_->double_buffer_slot_at(rank, cur_slot));
+                                const size_t r_slices = (r_chunk + kWorkSliceBytes - 1u) / kWorkSliceBytes;
+#pragma omp for schedule(static) nowait
+                                for (size_t s = 0u; s < r_slices; ++s)
+                                {
+                                    const size_t off = s * kWorkSliceBytes;
+                                    const size_t len = std::min(kWorkSliceBytes, r_chunk - off);
+                                    std::memcpy(r_dst + off, peer_staging + off, len);
+                                }
+                            }
+#pragma omp barrier
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(run_chunk);
+                    if (!in_team_allgather_ok_.load(std::memory_order_acquire))
+                        return false;
+                }
+                else
+                {
+                    if (my_chunk > 0u)
+                        std::memcpy(my_staging, src + byte_offset, my_chunk);
+                    if (!publish_epoch("entering double-buffered allgatherv", my_chunk))
+                        return false;
+                    next_double_buffer_slot_ = cur_slot ^ 1u;
+                    has_deferred_slot_barrier_ = true;
+                    for (int rank = 0; rank < num_ranks_; ++rank)
+                    {
+                        const size_t r_bytes =
+                            static_cast<size_t>(recv_counts[static_cast<size_t>(rank)]) * elem_size;
+                        if (byte_offset >= r_bytes)
+                            continue;
+                        const size_t r_chunk = std::min(kSlotBytes, r_bytes - byte_offset);
+                        auto *r_dst = dst +
+                                      static_cast<size_t>(displacements[static_cast<size_t>(rank)]) * elem_size +
+                                      byte_offset;
+                        if (rank == my_rank_ && r_dst == src + byte_offset)
+                            continue;
+                        std::memcpy(r_dst, arena_->double_buffer_slot_at(rank, cur_slot), r_chunk);
+                    }
+                }
+            }
+            return true;
+        }
         if (general_backend_)
         {
             return general_backend_->allgatherv(send_buf, send_count, recv_buf,
@@ -1161,6 +1316,188 @@ namespace llaminar2
         }
         last_error_ = "No general backend for allgatherv";
         return false;
+    }
+
+    bool ShmemSpinBackend::reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width)
+    {
+        if (abort_requested_.load(std::memory_order_acquire))
+        {
+            last_error_ = "ShmemSpinBackend abort has been requested";
+            return false;
+        }
+        if (total_rows <= 0 || row_width <= 0 || !full_buffer)
+            return false;
+        if (num_ranks_ <= 1)
+            return true;
+        if (!initialized_ || !arena_)
+        {
+            return allreduce(full_buffer,
+                             static_cast<size_t>(total_rows) * static_cast<size_t>(row_width),
+                             CollectiveDataType::FLOAT32,
+                             CollectiveOp::ALLREDUCE_SUM);
+        }
+
+        const auto my_slice = computeQwen4ExpSPRowSlice(total_rows, my_rank_, num_ranks_);
+        const size_t max_slice_floats =
+            static_cast<size_t>(qwen4ExpSPLocalRowCapacity(total_rows, num_ranks_)) *
+            static_cast<size_t>(row_width);
+        const size_t my_slice_floats =
+            static_cast<size_t>(my_slice.row_count) * static_cast<size_t>(row_width);
+        const size_t my_slice_base =
+            static_cast<size_t>(my_slice.row_start) * static_cast<size_t>(row_width);
+        if (max_slice_floats == 0u)
+            return true;
+
+        constexpr size_t kSlotElements = ShmemSpinArena::DOUBLE_BUFFER_SLOT_CAPACITY;
+        const size_t peers = static_cast<size_t>(num_ranks_ - 1);
+        const size_t chunk_cap = std::max<size_t>(1u, kSlotElements / peers);
+        constexpr size_t kWorkSliceFloats = 8u * 1024u;
+        constexpr size_t kParallelThresholdFloats = 32u * 1024u;
+
+        // Precompute peer slot packing offsets inside each rank's double-buffer slot:
+        // rank r packs contributions for peer p != r at sub-slot index `slotIdx(r, p)`.
+        auto slot_index_for = [](int sender, int receiver) noexcept -> size_t {
+            return static_cast<size_t>(receiver < sender ? receiver : receiver - 1);
+        };
+
+        const auto publish_epoch = [&](const char *phase, size_t elems) {
+            if (!publishNextEpoch())
+                return false;
+            for (int rank = 0; rank < num_ranks_; ++rank)
+            {
+                if (rank == my_rank_)
+                    continue;
+                if (!waitForPeerEpoch(rank, my_epoch_, phase, elems))
+                    return false;
+            }
+            return true;
+        };
+
+        const bool parallelize =
+            max_slice_floats * peers >= kParallelThresholdFloats &&
+            (::llaminar::v2::inLexicalWorkshare() || omp_get_max_threads() > 1);
+
+        for (size_t off = 0u; off < max_slice_floats; off += chunk_cap)
+        {
+            const size_t cur_chunk_cap = std::min(chunk_cap, max_slice_floats - off);
+            const uint64_t cur_slot = next_double_buffer_slot_;
+            float *my_staging = arena_->double_buffer_slot_at(my_rank_, cur_slot);
+
+            if (parallelize)
+            {
+                auto run_chunk = [&]() {
+                    for (int peer = 0; peer < num_ranks_; ++peer)
+                    {
+                        if (peer == my_rank_)
+                            continue;
+                        const auto p_slice = computeQwen4ExpSPRowSlice(total_rows, peer, num_ranks_);
+                        const size_t p_total = static_cast<size_t>(p_slice.row_count) * static_cast<size_t>(row_width);
+                        if (off >= p_total)
+                            continue;
+                        const size_t p_len = std::min(cur_chunk_cap, p_total - off);
+                        const float *p_src =
+                            full_buffer + static_cast<size_t>(p_slice.row_start) * static_cast<size_t>(row_width) + off;
+                        float *p_dst = my_staging + slot_index_for(my_rank_, peer) * cur_chunk_cap;
+                        const size_t n_slices = (p_len + kWorkSliceFloats - 1u) / kWorkSliceFloats;
+#pragma omp for schedule(static) nowait
+                        for (size_t s = 0u; s < n_slices; ++s)
+                        {
+                            const size_t so = s * kWorkSliceFloats;
+                            const size_t sl = std::min(kWorkSliceFloats, p_len - so);
+                            std::memcpy(p_dst + so, p_src + so, sl * sizeof(float));
+                        }
+                    }
+#pragma omp barrier
+#pragma omp master
+                    {
+                        const bool ok = publish_epoch("entering double-buffered parallel reduceScatterRowSlice", cur_chunk_cap);
+                        if (ok)
+                        {
+                            next_double_buffer_slot_ = cur_slot ^ 1u;
+                            has_deferred_slot_barrier_ = true;
+                        }
+                        in_team_allgather_ok_.store(ok, std::memory_order_release);
+                    }
+#pragma omp barrier
+                    if (in_team_allgather_ok_.load(std::memory_order_acquire) && off < my_slice_floats)
+                    {
+                        const size_t my_len = std::min(cur_chunk_cap, my_slice_floats - off);
+                        float *my_out = full_buffer + my_slice_base + off;
+                        const size_t n_slices = (my_len + kWorkSliceFloats - 1u) / kWorkSliceFloats;
+#pragma omp for schedule(static)
+                        for (size_t s = 0u; s < n_slices; ++s)
+                        {
+                            const size_t so = s * kWorkSliceFloats;
+                            const size_t sl = std::min(kWorkSliceFloats, my_len - so);
+                            const float *b0 = (my_rank_ == 0)
+                                ? (my_out + so)
+                                : (arena_->double_buffer_slot_at(0, cur_slot) +
+                                   slot_index_for(0, my_rank_) * cur_chunk_cap + so);
+                            const float *b1 = (my_rank_ == 1)
+                                ? (my_out + so)
+                                : (arena_->double_buffer_slot_at(1, cur_slot) +
+                                   slot_index_for(1, my_rank_) * cur_chunk_cap + so);
+                            reduce(my_out + so, b0, b1, sl);
+                            for (int r = 2; r < num_ranks_; ++r)
+                            {
+                                const float *br = (my_rank_ == r)
+                                    ? (my_out + so)
+                                    : (arena_->double_buffer_slot_at(r, cur_slot) +
+                                       slot_index_for(r, my_rank_) * cur_chunk_cap + so);
+                                reduce(my_out + so, my_out + so, br, sl);
+                            }
+                        }
+                    }
+                };
+                OMP_WORKSHARE_REGION(run_chunk);
+                if (!in_team_allgather_ok_.load(std::memory_order_acquire))
+                    return false;
+            }
+            else
+            {
+                for (int peer = 0; peer < num_ranks_; ++peer)
+                {
+                    if (peer == my_rank_)
+                        continue;
+                    const auto p_slice = computeQwen4ExpSPRowSlice(total_rows, peer, num_ranks_);
+                    const size_t p_total = static_cast<size_t>(p_slice.row_count) * static_cast<size_t>(row_width);
+                    if (off >= p_total)
+                        continue;
+                    const size_t p_len = std::min(cur_chunk_cap, p_total - off);
+                    const float *p_src =
+                        full_buffer + static_cast<size_t>(p_slice.row_start) * static_cast<size_t>(row_width) + off;
+                    float *p_dst = my_staging + slot_index_for(my_rank_, peer) * cur_chunk_cap;
+                    std::memcpy(p_dst, p_src, p_len * sizeof(float));
+                }
+                if (!publish_epoch("entering double-buffered reduceScatterRowSlice", cur_chunk_cap))
+                    return false;
+                next_double_buffer_slot_ = cur_slot ^ 1u;
+                has_deferred_slot_barrier_ = true;
+                if (off < my_slice_floats)
+                {
+                    const size_t my_len = std::min(cur_chunk_cap, my_slice_floats - off);
+                    float *my_out = full_buffer + my_slice_base + off;
+                    const float *b0 = (my_rank_ == 0)
+                        ? my_out
+                        : (arena_->double_buffer_slot_at(0, cur_slot) +
+                           slot_index_for(0, my_rank_) * cur_chunk_cap);
+                    const float *b1 = (my_rank_ == 1)
+                        ? my_out
+                        : (arena_->double_buffer_slot_at(1, cur_slot) +
+                           slot_index_for(1, my_rank_) * cur_chunk_cap);
+                    reduce(my_out, b0, b1, my_len);
+                    for (int r = 2; r < num_ranks_; ++r)
+                    {
+                        const float *br = (my_rank_ == r)
+                            ? my_out
+                            : (arena_->double_buffer_slot_at(r, cur_slot) +
+                               slot_index_for(r, my_rank_) * cur_chunk_cap);
+                        reduce(my_out, my_out, br, my_len);
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     bool ShmemSpinBackend::reduceScatter(const void *send_buf, void *recv_buf,

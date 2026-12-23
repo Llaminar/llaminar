@@ -38,6 +38,8 @@
 #include "../../transfer/TransferEngine.h"
 #include "../../utils/DebugEnv.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCPUPrefillSPHCStage.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
@@ -273,6 +275,39 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         return;
     }
+    if (composition.device.is_cpu() &&
+        input.execution_phase == ForwardExecutionPhase::Decode &&
+        input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+        input.seq_len >= 2 && input.seq_len <= 16 && input.batch_size == 1 &&
+        qfnRetainedCPUMegakernelsEnabled(true))
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        const bool lowered_pre = isGDNLayer(composition.layer)
+            ? lowerRetainedCPUGroupedVerifierGDN(graph, layer_prefix + "gdn_proj",
+                                                 composition.input_boundary, config_.tp_ctx)
+            : lowerRetainedCPUGroupedVerifierQSA(graph, layer_prefix,
+                                                 composition.input_boundary, config_.tp_ctx);
+        const bool lowered_post =
+            lowerRetainedCPUGroupedVerifierFFN(graph, layer_prefix,
+                                               composition.attention_terminal, config_.tp_ctx);
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
+    if (composition.device.is_cpu() &&
+        ((input.execution_phase == ForwardExecutionPhase::Prefill &&
+          (input.execution_role == ForwardExecutionRole::MainInference ||
+           input.execution_role == ForwardExecutionRole::MTPCondition)) ||
+         (input.execution_phase == ForwardExecutionPhase::Decode &&
+          input.execution_role == ForwardExecutionRole::GroupedMTPVerifier)) &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
 #ifdef HAVE_ROCM
     if (composition.device.is_rocm() &&
         input.execution_phase == ForwardExecutionPhase::Decode &&
@@ -401,13 +436,13 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
         if (isGDNLayer(composition.layer))
         {
-            lowerRetainedCPUGDN(graph, layer_prefix + "gdn_proj", composition.input_boundary);
+            lowerRetainedCPUGDN(graph, layer_prefix + "gdn_proj", composition.input_boundary, config_.tp_ctx);
         }
         else
         {
-            lowerRetainedCPUQSAAttention(graph, layer_prefix, composition.input_boundary);
+            lowerRetainedCPUQSAAttention(graph, layer_prefix, composition.input_boundary, config_.tp_ctx);
         }
-        lowerRetainedCPUFFN(graph, layer_prefix, composition.attention_terminal);
+        lowerRetainedCPUFFN(graph, layer_prefix, composition.attention_terminal, config_.tp_ctx);
         return;
     }
 #ifdef HAVE_ROCM
@@ -1330,6 +1365,11 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
+    if (device.is_cpu() && input.batch_size == 1 &&
+        input.seq_len >= 1 && input.seq_len <= 16)
+    {
+        (void)lowerRetainedCPUPLEGate(graph, prefix, config_.tp_ctx);
+    }
 #ifdef HAVE_ROCM
     if (!prior && !residentEarly && device.is_rocm() &&
         input.execution_phase == ForwardExecutionPhase::Prefill &&
@@ -1459,6 +1499,37 @@ void Qwen4ExpGraph::postForwardGraphComposition(
     int first_layer,
     int last_layer_exclusive)
 {
+    if (device.is_cpu() &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        (input.execution_role == ForwardExecutionRole::MainInference ||
+         input.execution_role == ForwardExecutionRole::MTPCondition) &&
+        input.batch_size == 1 && input.seq_len >= 2 &&
+        config_.tp_ctx && config_.tp_ctx->degree() >= 2)
+    {
+        auto *hidden_state = buffers_.current_hidden;
+        auto *hc_write_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_WRITE_LOGITS);
+        if (hidden_state && hc_write_logits)
+        {
+            const CPUPrefillSPHCConfig cpu_sp_cfg{
+                .device = device,
+                .tp_ctx = config_.tp_ctx,
+                .participant_index = config_.tp_device_idx,
+                .bucket_rows = input.seq_len,
+                .batch_size = input.batch_size,
+                .hidden = config_.d_model,
+                .n_layers = config_.n_layers,
+                .first_layer = first_layer,
+                .last_layer_exclusive = last_layer_exclusive,
+                .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
+                .has_live_rows_scalar = (input.sequence_lengths_device != nullptr),
+                .hidden_state = hidden_state,
+                .hc_write_logits = hc_write_logits,
+                .mpi_ctx = mpi_ctx_.get(),
+            };
+            (void)lowerCPUPrefillSequenceParallelHC(graph, cpu_sp_cfg);
+        }
+        return;
+    }
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
     if (!device.is_gpu() ||
         input.execution_phase != ForwardExecutionPhase::Prefill ||

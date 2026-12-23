@@ -266,7 +266,10 @@ namespace llaminar2::cpu::native_quantised
 
         /// Returns the active interleaved data base pointer.
         /// Uses workspace_data_ if set, otherwise native_interleaved.data().
-        inline const uint8_t *interleavedBase() const
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
+        inline const uint8_t *interleavedBase() const noexcept
         {
             return workspace_data_ ? workspace_data_ : native_interleaved.data();
         }
@@ -276,11 +279,20 @@ namespace llaminar2::cpu::native_quantised
         // -------------------------------------------------------------------
 
         /** @return Whether metadata is superblock-coded (codes + per-superblock words). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] bool superblockCoded() const noexcept { return preparedSuperblockCoded(encoding); }
         /** @return Bytes after each eight-block coded unit (0 for per-block encodings). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] std::size_t superblockHeaderBytes() const noexcept
         { return preparedSuperblockHeaderBytes(encoding, codebook_id); }
         /** @return Block/header addressing of this matrix (superblock-aligned). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] CPUNativeQuantisedBlockGeometry geometry() const noexcept
         {
             const std::size_t header = superblockHeaderBytes();
@@ -289,17 +301,29 @@ namespace llaminar2::cpu::native_quantised
                     .phase = header ? std::size_t(superblock_phase & 7u) : 0u};
         }
         /** @return Byte offset of block (c, kb). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] std::size_t blockOffset(int c, int kb) const noexcept
         { return geometry().blockOffset(std::size_t(c), std::size_t(kb)); }
         /** @return Byte offset of the superblock header serving block (c, kb). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] std::size_t superblockHeaderOffset(int c, int kb) const noexcept
         { return geometry().headerOffset(std::size_t(c), std::size_t(kb)); }
         /** @return Exact bytes of the complete prepared matrix. */
         [[nodiscard]] std::size_t preparedBytes() const noexcept
         { return geometry().matrixBytes(std::size_t(N_padded / 64)); }
         /** @return First byte of block (c, kb): payload planes, then code planes. */
-        [[nodiscard]] const uint8_t *blockUnit(int c, int kb) const { return interleavedBase() + blockOffset(c, kb); }
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
+        [[nodiscard]] const uint8_t *blockUnit(int c, int kb) const noexcept { return interleavedBase() + blockOffset(c, kb); }
         /** @return blockUnit() under an admitted binding (same address). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] const uint8_t *admittedBlockUnit(int c, int kb) const noexcept
         { return interleavedBase() + blockOffset(c, kb); }
         /** @return The 64 superblock words serving block (c, kb). */
@@ -310,6 +334,9 @@ namespace llaminar2::cpu::native_quantised
             return interleavedBase() + superblockHeaderOffset(c, kb);
         }
         /** @return superblockHeader() under an admitted binding (same address). */
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
         [[nodiscard]] const uint8_t *admittedSuperblockHeader(int c, int kb) const noexcept
         { return interleavedBase() + superblockHeaderOffset(c, kb); }
         /** @return A coded column's per-block staged words reconstructed through the codec. */
@@ -391,6 +418,16 @@ namespace llaminar2::cpu::native_quantised
                 interleavedBase() + block_offset + data_stride);
         }
 
+        /// Zero-throw always-inline scales pointer for admitted per-block FP16-scale matrices.
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
+        [[nodiscard]] inline const uint16_t *admittedChunkScales(int c, int kb) const noexcept
+        {
+            return reinterpret_cast<const uint16_t *>(
+                interleavedBase() + blockOffset(c, kb) + data_stride);
+        }
+
         /// Secondary words for one chunk: FP16 minimum/scale, or Q6_K/IQ2_S/IQ3_S/IQ4_XS raw coefficients.
         inline const uint16_t *chunkMins(int c, int kb) const
         {
@@ -405,7 +442,10 @@ namespace llaminar2::cpu::native_quantised
         /// Returns pointer to 64 bytes: 16 columns × 4 values each.
         /// For nibble-LUT: group ∈ [0,3], each holds 4 native payload bytes.
         /// For INT8 pre-decoded: group ∈ [0,7], each holds 4 INT8 values.
-        inline const uint8_t *interleavedB(int c, int kb, int group, int z) const
+#if defined(__GNUC__) || defined(__clang__)
+        [[gnu::always_inline]]
+#endif
+        inline const uint8_t *interleavedB(int c, int kb, int group, int z) const noexcept
         {
             size_t block_offset = blockOffset(c, kb);
             return interleavedBase() + block_offset + group * 256 + z * 64;

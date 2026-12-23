@@ -257,6 +257,14 @@ namespace llaminar2
             int request_count,
             int request_row_width) const override;
         void clearVerifierStateCaptureBindingAfterPublication() override;
+        /** @brief Borrow the bound manager-owned CPU verifier snapshot buffer metadata. */
+        bool cpuVerifierStateCaptureSlots(float *&slots_out, int &rows_out, int &stride_floats_out) const noexcept
+        {
+            slots_out = const_cast<float *>(cpuVerifierStateCaptureSource());
+            rows_out = verifier_capture_rows_bound_;
+            stride_floats_out = verifier_capture_state_size_bound_;
+            return slots_out != nullptr && rows_out > 0 && stride_floats_out > 0;
+        }
         // Short conv1d operates fully on-device when GPU is active — graph-capturable
         bool isGraphCapturable() const override { return true; }
 
