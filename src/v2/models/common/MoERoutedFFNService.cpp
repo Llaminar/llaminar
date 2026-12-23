@@ -2848,16 +2848,24 @@ namespace llaminar2
         if (shared.force_grouped_verifier_prefill_for_decode||original_m1_hidden_q8)
         {
             DeviceMoEExpertDescriptor descriptor;
-            if (!shared.prepared_ref_gate || !shared.prepared_ref_up || !shared.prepared_ref_down ||
-                !exportDeviceMoEExpertWeightDescriptors(core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_gate),
-                    core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_up), core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_down),
-                    core_.config().d_model, shared.intermediate, descriptor))
-                throw std::invalid_argument("GPU F-shard model FFN has no supported original shared prepared descriptor");
-            if(original_m1_hidden_q8&&deviceMoEWeightFormatIsFloating(descriptor.weight_format))
-                throw std::invalid_argument("QFN hidden Q8 reuse has no floating shared projection quantizer to remove");
-            if (!deviceMoEWeightFormatIsFloating(descriptor.weight_format) &&
-                !shared.required_router_q8_publication->requireConsumerRows(rows, core_.config().d_model))
-                throw std::invalid_argument("GPU F-shard model FFN original shared/router Q8 publication geometry disagrees");
+            const auto *const store = core_.preparedWeightStore();
+            const bool refs = shared.prepared_ref_gate && shared.prepared_ref_up && shared.prepared_ref_down;
+            // A cohort that serves the shared expert from its FP8 planes holds no other prepared form of it. Its floating
+            // arithmetic consumes no Q8 hidden rows, so nothing of the router's publication applies.
+            const bool exactPlanes = refs && !original_m1_hidden_q8 && store->sharedFP8Lifetime(*shared.prepared_ref_gate) &&
+                store->sharedFP8Lifetime(*shared.prepared_ref_up) && store->sharedFP8Lifetime(*shared.prepared_ref_down);
+            if (!exactPlanes)
+            {
+                if (!refs || !exportDeviceMoEExpertWeightDescriptors(store->gemmKernel(*shared.prepared_ref_gate),
+                        store->gemmKernel(*shared.prepared_ref_up), store->gemmKernel(*shared.prepared_ref_down),
+                        core_.config().d_model, shared.intermediate, descriptor))
+                    throw std::invalid_argument("GPU F-shard model FFN has no supported original shared prepared descriptor");
+                if(original_m1_hidden_q8&&deviceMoEWeightFormatIsFloating(descriptor.weight_format))
+                    throw std::invalid_argument("QFN hidden Q8 reuse has no floating shared projection quantizer to remove");
+                if (!deviceMoEWeightFormatIsFloating(descriptor.weight_format) &&
+                    !shared.required_router_q8_publication->requireConsumerRows(rows, core_.config().d_model))
+                    throw std::invalid_argument("GPU F-shard model FFN original shared/router Q8 publication geometry disagrees");
+            }
         }
         const auto shared_node = prefix + "shared_expert_ffn";
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);
