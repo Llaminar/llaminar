@@ -279,12 +279,12 @@ namespace
                 {
                     const auto *counted = prefill();
                     require((verifier() ? !t->rows && t->window >= extent().rows
-                                        : counted && !counted->bf16Trunk && t->rows && *t->rows == counted->rows.captureIdentity()) &&
+                                        : counted && t->rows && *t->rows == counted->rows.captureIdentity()) &&
                         t->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
                         t->window > 0 && t->ordinal >= 0 && t->ordinal < t->layers &&
                         t->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(t->window),
                             static_cast<std::size_t>(t->layers) * h.hidden},
-                        "DeepSeek-V4 ingress tape needs the ingress rows, an FP32 trunk and the original capture root");
+                        "DeepSeek-V4 ingress tape needs the ingress rows and the original capture root");
                     addExtent(t->root, tapeElements(*t), "prior_hc_tape", true);
                 }
             }
