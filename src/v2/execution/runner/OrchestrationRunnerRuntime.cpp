@@ -8,7 +8,6 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include <chrono>
-#include "execution/prefix_cache/PooledPrefixManifest.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -2331,12 +2330,12 @@ namespace llaminar2
     {
         if (pooled_prefix_telemetry_)
         {
-            const auto &route = admitted_packed_serving_kv_->disk_route;
+            const auto &disk = admitted_packed_serving_kv_->disk;
             return {{.participant = runner_ ? runner_->primaryDeviceId().toString() : DeviceId::cpu().toString(),
-                .ram_enabled = true, .disk_enabled = route.has_value(),
+                .ram_enabled = true, .disk_enabled = disk.has_value(),
                 .ram_capacity_bytes = pooled_ram_telemetry_->snapshot().capacity_bytes,
-                .disk_capacity_bytes = route ? route->quota_bytes : 0,
-                .disk_namespace = route ? route->directory : std::string{},
+                .disk_capacity_bytes = disk ? disk->quota_bytes : 0,
+                .disk_namespace = disk ? disk->directory : std::string{},
                 .publisher = pooled_prefix_telemetry_}};
         }
         return runner_ ? runner_->prefixCacheTelemetrySources() : PrefixCacheTelemetrySources{};
@@ -2365,9 +2364,9 @@ namespace llaminar2
         /**
          * @brief The session's MTP rounds, behind the same pool gate as every pooled forward.
          *
-         * Before a verifier is submitted, idle retained prefixes yield the
-         * frames its real row count protects (reclaimForStep); a shortfall is
-         * a refusal before submission that fails only that request. Proposals
+         * The step plan made room for the verifier rows. If their frames are
+         * missing after all, the round is refused before anything is submitted,
+         * which fails only that request. Proposals
          * and settlement go straight to the runner. The shifted page class has
          * no step plan of its own yet: its demand is covered by the shifted
          * pool's sizing (at least as many frames as the main pool).
@@ -2391,7 +2390,7 @@ namespace llaminar2
             {
                 refused_before_submission_ = false;
                 error_.clear();
-                if (!pooled_.reclaimForStep({slot}, {std::vector<int>(rows.begin(), rows.end())}, error_))
+                if (!pooled_.hasRoom({slot}, {std::vector<int>(rows.begin(), rows.end())}, error_))
                 {
                     refused_before_submission_ = true;
                     return false;
@@ -2443,12 +2442,11 @@ namespace llaminar2
                 if (pooled_)
                 {
                     if (rows.empty() || rows.size() != slots.size()) return false;
-                    // Idle retained prefixes yield their frames before the
-                    // step is submitted; the forward never meets pressure
-                    // that cached state could have relieved.
+                    // The step plan made room for these rows. The forward
+                    // must not find out in the middle that it did not.
                     pooled_error_.clear();
                     refused_before_submission_ = false;
-                    if (!pooled_->reclaimForStep(slots, rows, pooled_error_))
+                    if (!pooled_->hasRoom(slots, rows, pooled_error_))
                     {
                         refused_before_submission_ = true;
                         return false;
@@ -2494,53 +2492,7 @@ namespace llaminar2
                     for (const int slot : slots) pooled_->captureBoundary(slot);
                 return true;
             }
-            bool pooledConfigured() const override { return pooled_ != nullptr; }
-            bool pooledAdmit(int slot, std::uint64_t request_id,
-                             std::string_view retention,
-                             const std::vector<int32_t> &prompt,
-                             int &restored_tokens,
-                             PooledServingObservation &observation) override
-            {
-                pooled_error_.clear();
-                if (!pooled_)
-                    return false;
-                return pooled_->admitSlot(slot, request_id, retention,
-                    prompt, restored_tokens, pooled_error_, &observation);
-            }
-            std::size_t pooledPrefillChunk(int slot, std::size_t consumed, std::size_t chunk) const override
-            {
-                return pooled_ ? pooled_->prefillChunk(slot, consumed, chunk) : chunk;
-            }
-            bool publishPooledTerminal(int slot, std::span<const float> logits) override
-            {
-                return pooled_ && pooled_->publishTerminal(slot, logits);
-            }
-            bool pooledDemote(int slot) override
-            {
-                pooled_error_.clear();
-                if (!pooled_)
-                    return true;
-                return pooled_->demoteSlot(slot, pooled_error_);
-            }
-            PooledAdmission pooledAdmission(int peak_rows, std::string &reason) override
-            {
-                if (!pooled_)
-                {
-                    reason.clear();
-                    return PooledAdmission::Admit;
-                }
-                return pooled_->admissionVerdict(peak_rows, reason);
-            }
-            void pooledBindPeak(int slot, int peak_rows) override
-            {
-                if (pooled_) pooled_->setPeakRows(slot, peak_rows);
-            }
-            std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
-                const std::vector<std::vector<int>> &rows) override
-            {
-                if (pooled_) return pooled_->planStep(slots, rows);
-                return everyRow(slots.size());
-            }
+            IPooledServingSeats *pooledSeats() const override { return pooled_; }
             bool servingStepRefusedBeforeSubmission() const override
             {
                 return refused_before_submission_;
@@ -2604,14 +2556,6 @@ namespace llaminar2
         };
     } // namespace
 
-    namespace
-    {
-        /** @brief The local CPU route's authenticated trust domain (the
-         * demotion stamps it; the restore expects the same — a different
-         * route's values never match a record written here). */
-        constexpr std::uint64_t kLocalCPURouteTrustDomain = 1;
-    } // namespace
-
     ServingGeometry OrchestrationRunner::servingGeometry() const
     {
         return ServingGeometry{
@@ -2619,7 +2563,7 @@ namespace llaminar2
             .chunk_tokens = config_.prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize)};
     }
 
-    bool OrchestrationRunner::setupPooledServing(int capacity, std::string &error)
+    bool OrchestrationRunner::setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error)
     {
         const auto &packed = admitted_packed_serving_kv_;
         // Startup selection decided the KV owner: only a sealed packed plan
@@ -2651,10 +2595,6 @@ namespace llaminar2
                 runner_->primaryDeviceId(), CPUStoragePlacement::local(), &error);
             if (!instance) return false;
             auto admitted = std::make_unique<PagedKVInstance>(std::move(*instance));
-            // Retained prefixes share the pool's own frames, so their frame cap
-            // is the admitted pool, not the request count: a prompt longer than
-            // one page per running request must still be retainable.
-            const auto pool_frames = admitted->pool().geometry().frames;
             // Pooled MTP: the shifted history is its own instance (page role
             // Shifted) from the same authority, and each seat's pending main
             // hidden rows are a request-owned bank on the priced rollback line.
@@ -2680,25 +2620,25 @@ namespace llaminar2
                         .residual_width = model_ctx_->embeddingLength(),
                     }, runner_->primaryDeviceId(), *physical_memory_authority_);
             }
-            // The index outgrows the seats: idle prompts are bounded by the
-            // planned page-table roots, not by the request count.
-            const auto records = static_cast<std::size_t>(capacity) + packed->idle_prefixes;
-            auto slots = std::make_unique<PooledServingSlotOwner>(
-                *admitted, capacity, kLocalCPURouteTrustDomain, records, records, pool_frames,
+            // Cached prompts are bounded by the planned page-table roots, not
+            // by the number of requests.
+            auto slots = std::make_unique<PooledServingSlotOwner>(*admitted, capacity,
+                static_cast<std::size_t>(capacity) + packed->idle_prefixes,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled,
                 shifted.get());
             const auto &prefix = plan_.runtime.prefix_cache;
             if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
-                slots->flow().bindTerminalRows(vocabSize(), packed->terminal_rows,
+                slots->cache().bindTerminalRows(vocabSize(), packed->terminal_rows,
                     runner_->primaryDeviceId(), physical_memory_authority_);
             if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
                 slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);
             if (prefix.enabled)
             {
-                slots->flow().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
-                (void)slots->flow().adoptStored(prefixProducerIdentity());
+                slots->cache().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
+                if (packed->disk)
+                    slots->cache().bindDisk(*packed->disk, prefixProducerIdentity(), std::move(wakeup));
             }
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
@@ -2719,7 +2659,8 @@ namespace llaminar2
     }
 
     bool OrchestrationRunner::beginServingBatch(
-        int capacity, std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage)
+        int capacity, std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
+        std::function<void()> wakeup)
     {
         if (serving_session_ && serving_session_->active())
             return setError("Serving batch session is already open");
@@ -2738,7 +2679,7 @@ namespace llaminar2
         std::string error;
         // The physical owner comes first. The session borrows one adapter
         // that retains the exact owner pointer for the whole serving lifetime.
-        if (!setupPooledServing(capacity, error))
+        if (!setupPooledServing(capacity, std::move(wakeup), error))
             return setError(error);
         // Pooled MTP rounds use the request depth policy of the admitted
         // continuation (backend and model class bound as for scalar MTP).

@@ -334,8 +334,9 @@ namespace llaminar2
         int servingBatchCapacity() const override;
         using IOrchestrationRunner::beginServingBatch;
         bool beginServingBatch(int capacity,
-                               std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage) override;
-        bool setupPooledServing(int capacity, std::string &error);
+                               std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
+                               std::function<void()> wakeup) override;
+        bool setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error);
 
         /**
          * @brief Resolve the serving page and prefill chunk from existing settings.

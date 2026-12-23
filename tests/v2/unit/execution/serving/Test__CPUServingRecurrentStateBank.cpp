@@ -15,8 +15,6 @@
 #include <gtest/gtest.h>
 
 #include "execution/serving/CPUServingRecurrentStateBank.h"
-#include "execution/prefix_cache/PagedKVArchiveStore.h"
-#include <filesystem>
 #include "kernels/HybridKVCacheConfig.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -158,110 +156,35 @@ TEST(CPUServingRecurrentStateBank, ResetZeroesExactlyOneSeat)
                             bank.getGDNState(0)->recurrence_state.end(), [](float v) { return v == 0.0f; }));
 }
 
-/** @test Preserve each head's original epoch phase and only its live
- * history through a real disk restart. Refuse an invalid final layer
- * before mutating the first one, including when a seat is reused. */
-TEST(CPUServingRecurrentStateBank, PackedCheckpointRestoresWholeSeatOrNothing)
+/** @test An image is the complete physical state of one seat. It restores every
+ * byte, inactive history included, into any seat, and nothing else changes. */
+TEST(CPUServingRecurrentStateBank, SeatImageRestoresTheCompletePhysicalState)
 {
-    auto config = hybridConfig();
-    config.first_layer_index = 11;
+    const auto config = hybridConfig();
     auto authority = makeAuthority(CPUServingRecurrentStateBank::physicalBytes(config, 2));
     CPUServingRecurrentStateBank bank(config, 2, DeviceId::cpu(), *authority);
-    const RecurrentPrefixBoundary boundary{37, 42, UINT64_MAX - 1};
-    const int layers[] = {11, 12, 13, 15, 16, 17};
-    for (int layer : layers)
+    float next = 1.0f;
+    for (const int layer : bank.recurrentLayerIds())
     {
         auto &state = *bank.getGDNSequenceState(layer, 0);
-        const CPUGDNStateLayout layout(state.n_v_heads, state.d_k, state.d_v);
-        std::fill(state.conv_state.begin(), state.conv_state.end(), -static_cast<float>(layer));
-        for (int h = 0; h < layout.heads(); ++h)
-        {
-            auto *head = state.recurrence_state.data() + h * layout.headFloats();
-            std::fill_n(head, layout.headFloats(), static_cast<float>(layer * 16 + h));
-            head[0] = static_cast<float>((layer + h) % CPUGDNStateLayout::kPeriod);
-        }
+        for (auto &value : state.recurrence_state) value = next++;
+        for (auto &value : state.conv_state) value = next++;
     }
-
-    char dir[] = "/tmp/llaminar-gdn-XXXXXX";
-    ASSERT_NE(::mkdtemp(dir), nullptr);
-    struct Scratch
+    std::vector<float> image(bank.seatFloats());
+    EXPECT_EQ(static_cast<float>(image.size()), next - 1.0f);
+    ASSERT_TRUE(bank.copySeat(0, image));
+    EXPECT_FALSE(bank.copySeat(2, image));
+    EXPECT_FALSE(bank.loadSeat(1, std::span(image).first(image.size() - 1)));
+    ASSERT_TRUE(bank.loadSeat(1, image));
+    for (const int layer : bank.recurrentLayerIds())
     {
-        std::filesystem::path path;
-        ~Scratch() { std::error_code ec; std::filesystem::remove_all(path, ec); }
-    } scratch{dir};
-    const auto route = validatePagedKVDiskRoute(
-        PagedKVTierLimits{.disk_cap_bytes = 1u << 20, .disk_dir = dir}, 6);
-    ASSERT_TRUE(route.valid);
-    std::vector<PagedKVArchiveExtentKey> keys;
-    {
-        PagedKVArchiveStore store(route);
-        const auto packed = bank.exportPrefix(0, boundary);
-        ASSERT_EQ(packed.size(), 6u);
-        for (const auto &section : packed)
-        {
-            const auto key = store.putCheckpoint(section, boundary.ancestry_id, UINT64_MAX);
-            ASSERT_TRUE(key);
-            keys.push_back(*key);
-        }
-        EXPECT_EQ(store.quota().count(), keys.size());
+        EXPECT_EQ(bank.getGDNSequenceState(layer, 0)->recurrence_state, bank.getGDNSequenceState(layer, 1)->recurrence_state);
+        EXPECT_EQ(bank.getGDNSequenceState(layer, 0)->conv_state, bank.getGDNSequenceState(layer, 1)->conv_state);
     }
-    PagedKVArchiveStore restarted(route);
-    ASSERT_EQ(restarted.quota().count(), keys.size());
-    std::vector<PagedKVSection> loaded;
-    for (const auto &key : keys)
-    {
-        EXPECT_FALSE(restarted.get(key)) << "a recurrent extent is not attention";
-        auto section = restarted.getSection(key);
-        ASSERT_TRUE(section);
-        loaded.push_back(std::move(*section));
-    }
-    auto &target = *bank.getGDNSequenceState(11, 1);
-    std::fill(target.recurrence_state.begin(), target.recurrence_state.end(), -8.0f);
-    const auto before = target.recurrence_state;
-    auto foreign = boundary;
-    ++foreign.trust_domain;
-    EXPECT_FALSE(bank.importPrefix(1, foreign, loaded));
-    foreign = boundary;
-    ++foreign.tokens;
-    EXPECT_FALSE(bank.importPrefix(1, foreign, loaded));
-    foreign = boundary;
-    ++foreign.ancestry_id;
-    EXPECT_FALSE(bank.importPrefix(1, foreign, loaded));
-    EXPECT_FALSE(bank.importPrefix(1, boundary, std::span(loaded).first(5)));
-    std::swap(loaded[4], loaded[5]);
-    EXPECT_FALSE(bank.importPrefix(1, boundary, loaded));
-    std::swap(loaded[4], loaded[5]);
-    EXPECT_EQ(target.recurrence_state, before);
-
-    auto bad = loaded.back().serialize();
-    std::fill_n(bad.begin() + PagedKVSectionHeader::kBytes + sizeof(CPUGDNPrefixLayerHeader),
-                sizeof(float), std::byte{0xff});
-    EXPECT_THROW((void)PagedKVSection::parse(bad), std::invalid_argument);
-    ASSERT_TRUE(bank.importPrefix(1, boundary, loaded));
-    for (int layer : layers)
-    {
-        const auto &src = *bank.getGDNSequenceState(layer, 0);
-        const auto &dst = *bank.getGDNSequenceState(layer, 1);
-        const CPUGDNStateLayout layout(src.n_v_heads, src.d_k, src.d_v);
-        EXPECT_EQ(src.conv_state, dst.conv_state);
-        for (int h = 0; h < layout.heads(); ++h)
-        {
-            const auto *original = src.recurrence_state.data() + h * layout.headFloats();
-            const auto *restored = dst.recurrence_state.data() + h * layout.headFloats();
-            const auto live = 1 + layout.matrixFloats() +
-                static_cast<int>(*original) * layout.recordFloats();
-            EXPECT_EQ(std::memcmp(original, restored, live * sizeof(float)), 0);
-            EXPECT_TRUE(std::all_of(restored + live, restored + layout.headFloats(),
-                                    [](float v) { return v == 0.0f; }));
-        }
-    }
-    ASSERT_TRUE(bank.resetSeat(1));
-    ASSERT_TRUE(bank.importPrefix(1, boundary, loaded));
-    const auto replay = bank.exportPrefix(1, boundary);
-    for (std::size_t i = 0; i < loaded.size(); ++i)
-        EXPECT_EQ(replay[i].serialize(), loaded[i].serialize());
-    EXPECT_EQ(restarted.retireAll(), keys.size());
-    EXPECT_EQ(restarted.quota().bytesAdmitted(), 0u);
+    ASSERT_TRUE(bank.resetSeat(0));
+    std::vector<float> kept(bank.seatFloats());
+    ASSERT_TRUE(bank.copySeat(1, kept));
+    EXPECT_EQ(kept, image);
 }
 
 /** @test Invalid configurations are refused before any claim. */

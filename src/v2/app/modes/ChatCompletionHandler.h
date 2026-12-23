@@ -21,7 +21,7 @@
 #include "app/modes/RequestGenerationLane.h"
 #include "multimodal/PromptImageEncoder.h"
 #include "app/modes/HttpRuntimeStats.h"
-#include "execution/prefix_cache/RetentionIntentResolver.h"
+#include "execution/prefix_cache/RetentionOwner.h"
 #include "utils/Sampler.h"
 #include "utils/ChatTemplate.h"
 #include "utils/ToolCallTypes.h"
@@ -135,9 +135,8 @@ namespace llaminar2
         std::optional<std::string> reasoning_effort;
         std::string model;          ///< Model identifier from request (optional)
 
-        /// §8.4 standard retention fields (empty = absent): the typed intent
-        /// resolves through RetentionIntentResolver with a precise
-        /// invalid_request_error for an unsupported value (never a remap).
+        /// Standard retention field (empty = absent). RetentionClassMap decides
+        /// which values exist; any other is an invalid_request_error.
         std::string prompt_cache_retention;
         std::string prompt_cache_key;
 

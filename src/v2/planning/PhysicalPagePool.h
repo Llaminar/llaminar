@@ -321,6 +321,16 @@ public:
         void copyNext(std::span<const std::byte> source);
         /** @brief Copy the next exact fragment of the current named layer, rejecting holes and repeats. */
         void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
+        /**
+         * @brief Memory of one layer's write extent, for a transfer on another thread.
+         *
+         * The plan keeps the frame exclusive, so it must outlive the transfer.
+         * completeTransfer() then accepts every layer at once.
+         * @throws std::logic_error When this plan already copied a fragment.
+         */
+        std::span<std::byte> transferTarget(FrameLayer layer);
+        /** @brief Accept the bytes that a finished transfer wrote into every transferTarget(). */
+        void completeTransfer();
         /** @return A finished layer pinned for a synchronous consumer, not a publication. */
         StagedLayer stagedLayer(FrameLayer layer) const;
         /** @return Whether source aliases any byte of this original exclusive write extent. */

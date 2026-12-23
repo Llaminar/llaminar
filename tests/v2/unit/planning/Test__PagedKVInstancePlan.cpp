@@ -198,6 +198,30 @@ TEST(PagedKVInstancePlan, CompleteBOMMaximizesUnderRoundedCapacity)
     EXPECT_FALSE(planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device));
 }
 
+/** @test The disk tier is carried as configured. A budget that cannot hold one page
+ * and its index is refused at startup, by the name of its flag. */
+TEST(PagedKVInstancePlan, DiskTierMustHoldOnePage)
+{
+    PagedKVTierLimits limits;
+    limits.disk_dir = "/unused-prefix-directory";
+    limits.disk_cap_bytes = 64u << 20;
+    const auto plan = planPagedKVInstance(limits, budgetFor(), PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
+    ASSERT_TRUE(plan && plan->disk);
+    EXPECT_EQ(plan->disk->directory, limits.disk_dir);
+    EXPECT_EQ(plan->disk->quota_bytes, limits.disk_cap_bytes);
+    EXPECT_FALSE(planPagedKVInstance({}, budgetFor(), PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu())->disk);
+    limits.disk_cap_bytes = 1u << 10;
+    try
+    {
+        (void)planPagedKVInstance(limits, budgetFor(), PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
+        FAIL() << "a kilobyte cannot hold a page";
+    }
+    catch (const std::invalid_argument &refusal)
+    {
+        EXPECT_NE(std::string(refusal.what()).find("--prefix-cache-disk-budget-mb"), std::string::npos) << refusal.what();
+    }
+}
+
 /** @test Invalid intents and policies fail typed before any plan exists. */
 TEST(PagedKVInstancePlan, InvalidIntentsFailTyped)
 {

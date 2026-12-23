@@ -497,12 +497,21 @@ small pool. Within that number the RAM and disk budgets decide what stays. A
 prompt that finds no room when it finishes is not cached; its request is not
 affected.
 
+When memory runs out, the least useful prompts give up exactly the missing
+pages, last page first. With a disk tier a prompt is written once, before its
+first page leaves RAM, and pages that several prompts share are written once.
+Disk work runs beside the requests: only a request that needs those pages
+waits. If the disk fails, requests continue, and prompts stay cached in RAM as
+long as there is room.
+
 Prompts on disk survive a restart, including a crash. A server adopts only
-complete entries written by the same build on the same CPU instruction set and
-removes the rest, so an upgrade starts with an empty disk cache. If the disk
-budget was lowered, the newest entries stay. Prompts that were only in RAM are
-lost. A second server with the same model and settings works in its own numbered
-subdirectory; the two do not share entries.
+complete entries written by the same build on the same CPU instruction set, so
+an upgrade starts with an empty disk cache. If the disk budget was lowered, the
+prompts that no longer fit are dropped. Prompts that were only in RAM are lost.
+A damaged entry fails the one request that needed it, with the reason, and is
+then forgotten. Each running server keeps its entries in one file that never
+grows beyond the budget. A second server with the same model and settings uses
+its own file beside it; the two do not share entries yet.
 
 See `llaminar2 serve --help` for the exact syntax.
 

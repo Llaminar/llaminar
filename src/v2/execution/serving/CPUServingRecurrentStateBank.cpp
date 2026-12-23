@@ -9,7 +9,6 @@
 #include "execution/serving/CPUServingRecurrentStateBank.h"
 
 #include "kernels/KernelFactory.h"
-#include "kernels/cpu/attention/PagedKVSection.h"
 #include "tensors/TensorKernels.h"
 
 #include <algorithm>
@@ -114,60 +113,6 @@ namespace llaminar2
         return &seat_states_[static_cast<std::size_t>(seq_idx)][static_cast<std::size_t>(index)];
     }
 
-    PagedKVSection CPUServingRecurrentStateBank::pack(int index, const float *recurrence, const float *conv,
-                                                      RecurrentPrefixBoundary boundary) const
-    {
-        if (!boundary.tokens || !boundary.trust_domain)
-            throw std::invalid_argument("Invalid pooled recurrent checkpoint boundary");
-        const auto &state = seat_states_.front().at(static_cast<std::size_t>(index));
-        const CPUGDNStateLayout layout(state.n_v_heads, state.d_k, state.d_v);
-        const CPUGDNPrefixLayerHeader layer{recurrentLayerIds()[static_cast<std::size_t>(index)],
-            static_cast<std::uint32_t>(state.n_v_heads), static_cast<std::uint32_t>(state.d_k),
-            static_cast<std::uint32_t>(state.d_v), layout.packedPrefixBytes(recurrence),
-            state.conv_state.size() * sizeof(float)};
-        std::vector<std::byte> body(sizeof(layer) + layer.recurrence_bytes + layer.conv_bytes);
-        std::memcpy(body.data(), &layer, sizeof(layer));
-        auto *cursor = body.data() + sizeof(layer);
-        for (int h = 0; h < layout.heads(); ++h)
-        {
-            const auto *head = recurrence + h * layout.headFloats();
-            const auto bytes = layout.packedHeadBytes(
-                CPUGDNStateLayout::prefixPhase(std::bit_cast<std::uint32_t>(*head)));
-            std::memcpy(cursor, head, bytes);
-            cursor += bytes;
-        }
-        if (layer.conv_bytes) std::memcpy(cursor, conv, layer.conv_bytes);
-        const PagedKVSectionHeader header{
-            .kind = PagedKVSectionKind::RecurrentState,
-            .role = PagedKVPageRole::Main,
-            .layer = layer.global_layer,
-            .encoding = static_cast<std::uint32_t>(HybridPrefixHostEncoding::CPUFixedEpochPackedV2),
-            .arithmetic_id = pagedKVArithmeticId(CPUGDNStateLayout::kArithmetic),
-            .boundary = boundary.tokens,
-            .trust_domain = boundary.trust_domain,
-            .ancestry_id = boundary.ancestry_id,
-            .body_bytes = body.size()};
-        return PagedKVSection::fromParts(header, std::move(body));
-    }
-
-    std::vector<PagedKVSection> CPUServingRecurrentStateBank::exportPrefix(
-        int seat, RecurrentPrefixBoundary boundary) const
-    {
-        if (seat < 0 || seat >= seats_)
-            throw std::invalid_argument("Invalid pooled recurrent checkpoint seat");
-        std::vector<PagedKVSection> result;
-        result.reserve(gdnLayers());
-        for (int index = 0; index < gdnLayers(); ++index)
-        {
-            const auto &state = seat_states_[seat][index];
-            if (state.recurrence_state.size() != static_cast<std::size_t>(state.local_recurrence_state_size) ||
-                state.conv_state.size() != static_cast<std::size_t>(state.local_conv_state_size))
-                throw std::logic_error("Recurrent state extent changed after admission");
-            result.push_back(pack(index, state.recurrence_state.data(), state.conv_state.data(), boundary));
-        }
-        return result;
-    }
-
     std::size_t CPUServingRecurrentStateBank::seatFloats() const noexcept
     {
         std::size_t floats = 0;
@@ -202,31 +147,6 @@ namespace llaminar2
         return true;
     }
 
-    std::size_t CPUServingRecurrentStateBank::imageOffset(std::span<const float> image, int index) const
-    {
-        if (index < 0 || index >= gdnLayers() || image.size() != seatFloats())
-            throw std::invalid_argument("Recurrent image or layer is outside this participant");
-        std::size_t offset = 0;
-        for (int i = 0; i < index; ++i)
-            offset += seat_states_.front()[i].recurrence_state.size() + seat_states_.front()[i].conv_state.size();
-        return offset;
-    }
-
-    PagedKVSection CPUServingRecurrentStateBank::packLayer(std::span<const float> image, int index,
-                                                           RecurrentPrefixBoundary boundary) const
-    {
-        const auto *recurrence = image.data() + imageOffset(image, index);
-        return pack(index, recurrence, recurrence + seat_states_.front()[index].recurrence_state.size(), boundary);
-    }
-
-    std::size_t CPUServingRecurrentStateBank::packedLayerBytes(std::span<const float> image, int index) const
-    {
-        const auto *recurrence = image.data() + imageOffset(image, index);
-        const auto &state = seat_states_.front()[index];
-        return sizeof(CPUGDNPrefixLayerHeader) + state.conv_state.size() * sizeof(float) +
-            CPUGDNStateLayout(state.n_v_heads, state.d_k, state.d_v).packedPrefixBytes(recurrence);
-    }
-
     std::vector<int> CPUServingRecurrentStateBank::recurrentLayerIds() const
     {
         std::vector<int> ids;
@@ -241,57 +161,6 @@ namespace llaminar2
         for (int local = 0; local < layer_map_.totalLayers(); ++local)
             if (layer_map_.toGDNIndex(local) < 0) ids.push_back(first_layer_ + local);
         return ids;
-    }
-
-    bool CPUServingRecurrentStateBank::importPrefix(int seat, RecurrentPrefixBoundary boundary,
-                                                   std::span<const PagedKVSection> sections)
-    {
-        if (seat < 0 || seat >= seats_ || sections.size() != static_cast<std::size_t>(gdnLayers()))
-            return false;
-        // The immutable section codec checked every phase and the exact
-        // head/conv extents. Validate the entire set against THIS participant
-        // before committing the first head. No allocation or decode can fail
-        // after this pass.
-        auto &states = seat_states_[seat];
-        for (int local = 0; local < layer_map_.totalLayers(); ++local)
-        {
-            const int index = layer_map_.toGDNIndex(local);
-            if (index < 0) continue;
-            const auto &section = sections[index];
-            const auto &header = section.header();
-            if (header.kind != PagedKVSectionKind::RecurrentState || header.layer != first_layer_ + local ||
-                header.boundary != boundary.tokens || header.trust_domain != boundary.trust_domain ||
-                header.ancestry_id != boundary.ancestry_id || section.body().size() != header.body_bytes)
-                return false;
-            CPUGDNPrefixLayerHeader layer{};
-            std::memcpy(&layer, section.body().data(), sizeof(layer));
-            const auto &state = states[index];
-            if (layer.heads != static_cast<std::uint32_t>(state.n_v_heads) ||
-                layer.key_width != static_cast<std::uint32_t>(state.d_k) ||
-                layer.value_width != static_cast<std::uint32_t>(state.d_v) ||
-                layer.conv_bytes != state.conv_state.size() * sizeof(float) ||
-                state.recurrence_state.size() != static_cast<std::size_t>(state.local_recurrence_state_size))
-                return false;
-        }
-        for (std::size_t i = 0; i < sections.size(); ++i)
-        {
-            auto &state = states[i];
-            const CPUGDNStateLayout layout(state.n_v_heads, state.d_k, state.d_v);
-            const auto *cursor = sections[i].body().data() + sizeof(CPUGDNPrefixLayerHeader);
-            for (int h = 0; h < layout.heads(); ++h)
-            {
-                std::uint32_t phase;
-                std::memcpy(&phase, cursor, sizeof(phase));
-                const auto bytes = layout.packedHeadBytes(CPUGDNStateLayout::prefixPhase(phase));
-                auto *head = reinterpret_cast<std::byte *>(state.recurrence_state.data() + h * layout.headFloats());
-                std::memcpy(head, cursor, bytes);
-                std::memset(head + bytes, 0, layout.headFloats() * sizeof(float) - bytes);
-                cursor += bytes;
-            }
-            if (!state.conv_state.empty())
-                std::memcpy(state.conv_state.data(), cursor, state.conv_state.size() * sizeof(float));
-        }
-        return true;
     }
 
     bool CPUServingRecurrentStateBank::resetSeat(int seat) noexcept

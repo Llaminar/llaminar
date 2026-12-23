@@ -195,7 +195,8 @@ namespace llaminar2
             std::promise<std::string> opened;
             auto result = opened.get_future();
             thread_ = std::thread([this, &opened] {
-                if (!runner_.beginServingBatch(capacity_, decision_storage_))
+                // An empty command makes the loop look again for runnable work.
+                if (!runner_.beginServingBatch(capacity_, decision_storage_, [this] { (void)post([] {}); }))
                 {
                     opened.set_value(runner_.lastError().empty() ? "serving batch rejected"
                                                                  : runner_.lastError());

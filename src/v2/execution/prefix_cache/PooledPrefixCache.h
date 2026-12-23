@@ -1,0 +1,275 @@
+/**
+ * @file PooledPrefixCache.h
+ * @brief Cached prompts of the paged KV pool: index, retention and tiers.
+ *
+ * Content. An entry is one finished prompt: its exact tokens and KV pages and,
+ * optionally, the unsampled logits of its last token and complete recurrent
+ * states at saved boundaries (hybrid models). Lookup compares tokens, never
+ * hashes, and finds the longest usable boundary.
+ *
+ * Tiers. RAM holds the leading pages of an entry. They are immutable and shared
+ * with running requests and with other entries. Disk holds complete entries.
+ * Nothing moves while the pool has room. Under pressure the lowest-ranked
+ * entries give up exactly the missing pages, last page first. With a disk tier
+ * an entry is written once, as a whole, before its first page leaves RAM.
+ * Later pages then leave without I/O, and a page that is on disk for another
+ * entry is not written again. Without a disk tier the last pages are dropped
+ * and the entry stays usable up to where it now ends.
+ *
+ * Waiting. Disk work never runs on the calling thread. makeRoom(), imageRoom()
+ * and load() start it and report that the caller has to wait. poll() installs
+ * what has finished. An entry that is being written or read keeps its place;
+ * a pinned entry also keeps its pages.
+ *
+ * Every method belongs to the thread that drives the serving session.
+ */
+#pragma once
+
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/prefix_cache/PooledPrefixStore.h"
+#include "execution/prefix_cache/PrefixCacheTelemetry.h"
+#include "execution/prefix_cache/RetentionOwner.h"
+#include "execution/serving/PooledRecurrentCheckpoints.h"
+#include "planning/PagedKVInstance.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace llaminar2
+{
+/** @brief What a prompt offers to later requests besides its KV pages. */
+struct PrefixContent
+{
+    /** @brief Complete recurrent state after the first @p tokens tokens. */
+    struct Checkpoint
+    {
+        int tokens = 0;
+        PooledRecurrentCheckpointBank::Image image; ///< In RAM, or null.
+        bool stored = false;                        ///< On disk with the rest of its entry.
+    };
+    std::vector<std::int32_t> tokens;
+    std::shared_ptr<const std::size_t> terminal; ///< Row with the unsampled logits of the last token, or null.
+    std::vector<Checkpoint> checkpoints;         ///< In increasing token order (hybrid models only).
+    RetentionIntent intent;
+    std::uint64_t used_seconds = 0;              ///< Wall time from which the retention priority runs.
+};
+
+/** @brief How much of a cached or running prompt a new request can use. */
+struct PrefixMatch
+{
+    std::size_t rows = 0;
+    bool exact = false; ///< The same prompt, with the logits of its last token.
+};
+
+class PooledPrefixCache final
+{
+public:
+    using Clock = std::uint64_t (*)() noexcept;
+    using ResidentPrefix = PooledKVBlockForward::ResidentPrefix;
+    static std::uint64_t wallSeconds() noexcept;
+
+    /** @brief Whether space exists now, after disk work in progress, or not at all. */
+    enum class Room { Ready, Waiting, None };
+
+    /** @brief One read from disk. Every request that needs the entry waits for the same one. */
+    struct Load
+    {
+        bool finished = false;
+        std::string error; ///< Why the stored prompt is unusable; empty on success.
+    };
+
+    struct Entry
+    {
+        std::uint64_t id = 0;
+        PrefixContent content;
+        std::shared_ptr<const ResidentPrefix> ram; ///< Whole leading pages or the complete prompt; null when all left.
+        std::optional<std::uint32_t> stored;       ///< Entry of the store while the complete prompt is on disk.
+        std::shared_ptr<Load> load;                ///< The read in flight that extends `ram`.
+        int pins = 0;                              ///< Requests that are about to attach this entry.
+        bool saving = false;                       ///< A write is in flight.
+        bool unsavable = false;                    ///< The last write failed.
+        bool fresh_copy = false;                   ///< The disk copy was written for the pages that leave next.
+
+        int residentRows() const noexcept { return ram ? ram->rows() : 0; }
+        std::size_t residentPages() const noexcept { return ram ? ram->framePages() : 0; }
+    };
+
+    /**
+     * @param instance Pool and table that hold the pages; must outlive the cache.
+     * @param capacity Admitted number of prompts, running and cached together.
+     */
+    PooledPrefixCache(PagedKVInstance &instance, std::size_t capacity, Clock clock = wallSeconds);
+    /** @brief Finish writes in flight. RAM content ends here; stored prompts stay. */
+    ~PooledPrefixCache();
+    PooledPrefixCache(const PooledPrefixCache &) = delete;
+    PooledPrefixCache &operator=(const PooledPrefixCache &) = delete;
+
+    // ----- Setup: once each, before the first request -----
+
+    /** @brief Keep the logits of prompt ends in @p rows admitted rows, at least one per seat. */
+    void bindTerminalRows(int vocab, std::size_t rows, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
+    /** @brief Require a recurrent state at every reused boundary. Zero images reuse nothing. */
+    void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+        std::shared_ptr<PhysicalMemoryAuthority> authority);
+    void bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> ram, std::shared_ptr<PrefixCacheTierTelemetry> disk);
+    /**
+     * @brief Add the disk tier and take over the prompts an earlier server left. Call last.
+     * @param producer prefixProducerIdentity(); 0 starts with an empty file.
+     * @param wakeup Called on another thread when poll() has something to do; may be empty.
+     * @throws std::invalid_argument When the directory or the quota cannot be used.
+     */
+    void bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup);
+
+    // ----- Content of running prompts -----
+
+    bool terminalEnabled() const noexcept { return vocab_ != 0; }
+    /** @brief Copy the logits of a prompt end into a kept row. @return Null when every row is in use. */
+    std::shared_ptr<const std::size_t> keepTerminal(std::span<const float> logits);
+    /** @return The kept logits; valid while @p row is held. */
+    std::span<const float> terminalRow(const std::shared_ptr<const std::size_t> &row) const noexcept;
+    /** @return The recurrent images of a hybrid model, else null. */
+    PooledRecurrentCheckpointBank *recurrent() const noexcept { return recurrent_.get(); }
+    /** @brief Save the committed recurrent state of a seat after @p tokens tokens of its prompt.
+     * @return False when no image was free; the boundary is then not reusable. */
+    bool capture(PrefixContent &content, int tokens, int seat);
+    /** @brief Start writing idle prompts so that @p wanted images can be taken without losing one. */
+    void expectImages(std::size_t wanted);
+
+    // ----- Index -----
+
+    /**
+     * @brief The longest boundary of @p content that @p prompt can start from.
+     * @param available Tokens of @p content whose KV exists.
+     * @param terminal Whether the logits of its last token exist.
+     * @param resident_only Ignore recurrent states that are only on disk.
+     */
+    PrefixMatch match(const PrefixContent &content, std::size_t available, bool terminal,
+        std::span<const std::int32_t> prompt, bool resident_only) const;
+    /**
+     * @brief The entry that covers most of @p prompt; content in RAM wins a tie.
+     * @param resident_only Consider only what is in RAM now.
+     */
+    Entry *find(std::span<const std::int32_t> prompt, PrefixMatch &best, bool resident_only);
+    /** @return Whether an attach of @p match needs nothing from disk. */
+    bool resident(const Entry &entry, PrefixMatch match) const;
+    /** @return The entry, or null once it is gone. */
+    Entry *entry(std::uint64_t id);
+    /** @brief A request attached the entry: renew its priority and keep the longer one. */
+    void use(Entry &entry, std::uint64_t start_seconds, RetentionIntent requested);
+    /** @brief Protect an entry until a request has attached it. */
+    void pin(Entry &entry);
+    void unpin(std::uint64_t id);
+    /** @brief Remove the lowest-ranked entries until @p running requests fit beside the rest.
+     * @return False when too many entries are pinned or moving. */
+    bool reserve(std::size_t running);
+    /** @brief Keep a finished prompt. What does not fit is not kept; nothing fails. */
+    void retain(PrefixContent content, const PooledKVBlockForward &seat);
+
+    // ----- Movement -----
+
+    /** @brief Give idle pages back until the pool has @p frames free frames. */
+    Room makeRoom(std::size_t frames);
+    /** @return Frames that makeRoom() could give back in total. */
+    std::size_t idleFrames() const;
+    /** @brief Make the recurrent image free that load() needs for @p match, if it needs one. */
+    Room imageRoom(const Entry &entry, PrefixMatch match);
+    /** @return Frames that load() takes from the pool. */
+    std::size_t missingPages(const Entry &entry, PrefixMatch match) const noexcept;
+    /**
+     * @brief Read what @p match needs back into the entry, or join the read in flight.
+     * @return Null when a frame or an image is not free after all.
+     */
+    std::shared_ptr<Load> load(Entry &entry, PrefixMatch match);
+
+    /** @brief Install finished disk work. @return Whether there was any. */
+    bool poll();
+    bool ready() const { return store_ && store_->ready(); }
+    bool busy() const { return store_ && store_->busy(); }
+    /** @brief Block until ready() or until nothing is in flight. */
+    void wait() const { if (store_) store_->wait(); }
+
+    /** @brief Publish the bytes and prompts each tier holds. */
+    void publishOccupancy();
+    std::uint64_t now() const noexcept { return clock_(); }
+    std::size_t size() const noexcept { return entries_.size(); }
+    std::size_t capacity() const noexcept { return capacity_; }
+    const std::map<std::uint64_t, Entry> &entries() const noexcept { return entries_; }
+    const PooledPrefixStore *disk() const noexcept { return store_.get(); }
+
+private:
+    /** @brief The frame of a running request or a pinned entry; it cannot be given back. */
+    static constexpr std::uint32_t kHeld = UINT32_MAX;
+    /** @return Per pool frame, how many releasable entries read it, or kHeld. */
+    std::vector<std::uint32_t> frameReaders() const;
+    /** @return Entries that may yield, first to go first. Invalid once one of them is removed. */
+    std::vector<Entry *> victims();
+    /** @brief Visit victims() until @p visit returns true. It may remove entries: those are skipped. */
+    template <typename Visit> bool visitVictims(Visit &&visit);
+
+    std::size_t pagesFor(std::size_t rows) const noexcept { return (rows + page_tokens_ - 1) / page_tokens_; }
+
+    /** @brief Remove RAM pages from @p pages on. Content without a disk copy ends there. */
+    void cut(Entry &entry, std::size_t pages);
+    /** @brief Shorten an entry to what RAM still holds, or remove it when nothing is usable. */
+    void truncate(Entry &entry);
+    /** @brief The disk copy is gone: forget it and keep what RAM holds. */
+    void dropStored(Entry &entry);
+    void remove(Entry &entry);
+
+    /** @brief Start writing a complete entry. @return False when the disk tier has no place for it. */
+    bool save(Entry &entry);
+    /** @brief Evict stored prompts that rank below @p entry until @p slots are free, or none at all. */
+    bool makeDiskRoom(std::size_t slots, const Entry &entry);
+    void adopt(PooledPrefixStore::Found found);
+    /** @return What a stored entry has on disk. */
+    const StoredPrompt &stored(const Entry &entry) const { return store_->prompt(entry.stored.value()); }
+    /** @return Whether the logits after the last token are on disk, in the size this server uses. */
+    bool storedTerminal(const Entry &entry) const
+    {
+        return entry.stored && vocab_ && stored(entry).terminal && stored(entry).terminal->bytes == vocab_ * sizeof(float);
+    }
+    /** @return Bytes of an entry's pages, logits and recurrent states on disk. */
+    std::size_t storedBytes(const Entry &entry) const;
+    /** @return The recurrent state of a stored entry at one boundary. */
+    const StoredExtentRef &storedState(const Entry &entry, int tokens) const;
+
+    std::shared_ptr<const std::size_t> takeTerminalRow();
+    /** @brief Drop the image an idle entry can best do without. @param clean Only one with a disk copy. */
+    bool dropImage(bool clean, bool for_prompt_end);
+
+    /** @return The disk copy of a full page in this frame, or null. */
+    StoredExtentRef copyOf(PhysicalPagePool::FrameHandle frame) const;
+    /** @brief Remember which disk extents hold the full pages of @p ram. */
+    void noteCopies(const ResidentPrefix &ram, const std::vector<StoredExtentRef> &pages);
+    std::size_t pageBytes(std::size_t rows) const noexcept;
+
+    void observeRam(PrefixTierEvent event, std::size_t bytes) const;
+    void observeDisk(PrefixTierEvent event, std::size_t bytes) const;
+
+    PagedKVInstance &instance_;
+    const std::size_t capacity_;
+    const std::size_t page_tokens_;
+    const Clock clock_;
+    RetentionOwner owner_;
+    std::uint64_t next_id_ = 1;
+    /** @brief The disk copy of each pool frame's content, valid for one frame generation. */
+    std::vector<std::pair<std::uint64_t, std::weak_ptr<const StoredExtent>>> copies_;
+    std::shared_ptr<PrefixCacheTierTelemetry> ram_telemetry_, disk_telemetry_;
+
+    // Rows, images and pages are released by their last reference, so their
+    // owners are declared before everything that can hold one.
+    std::size_t vocab_ = 0;
+    AlignedVector<float> terminal_rows_;
+    std::vector<std::size_t> free_terminal_rows_;
+    std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
+    std::map<std::uint64_t, Entry> entries_;
+    std::unique_ptr<PooledPrefixStore> store_; ///< Destroyed first: its transfers hold rows, images and pages.
+};
+} // namespace llaminar2

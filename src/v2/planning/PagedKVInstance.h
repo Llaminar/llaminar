@@ -13,7 +13,6 @@
  * instance is the unit of retirement (no orphan table without its pool).
  */
 #pragma once
-#include "execution/prefix_cache/PagedKVArchiveStore.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "planning/PagedKVInstancePlan.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -41,8 +40,7 @@ public:
      * @param placement Explicit first-touch policy.
      * @param refusal Optional precise refusal diagnostic (empty on success).
      * @return The live instance, or empty when the authority cannot admit the
-     * complete planned BOM or the composed disk store refuses its validated
-     * route (refusal is total: no pool/table/disk partial exists).
+     * complete planned BOM (refusal is total: no pool or table remains).
      * @throws std::invalid_argument For a foreign authority, device mismatch,
      * or a planned geometry that disagrees with the pool/table factories.
      */
@@ -67,18 +65,12 @@ public:
     {
         return authority_;
     }
-    /** @return The composed disk store (validated route, engine-owned
-     * directory); nullptr exactly when the tier's disk is disabled. The
-     * store is part of THIS instance: it retires with the instance and its
-     * quota is pre-admitted from the planned geometry. */
-    PagedKVArchiveStore *diskStore() const noexcept { return disk_store_.get(); }
     explicit operator bool() const noexcept { return pool_ && table_; }
 
 private:
     PagedKVInstance(std::shared_ptr<PhysicalMemoryAuthority> authority,
         std::shared_ptr<PhysicalPagePool> pool,
         std::shared_ptr<CPUFP32PagedKVTable> table,
-        std::unique_ptr<PagedKVArchiveStore> disk_store,
         PagedKVInstancePlan plan);
     /** @brief Materialize all originally priced forward seats before publishing the instance. */
     void createForwardSeats(DeviceId device, CPUStoragePlacement placement);
@@ -89,7 +81,6 @@ private:
     std::shared_ptr<PhysicalMemoryAuthority> authority_;
     std::shared_ptr<PhysicalPagePool> pool_;
     std::shared_ptr<CPUFP32PagedKVTable> table_;
-    std::unique_ptr<PagedKVArchiveStore> disk_store_;
     PagedKVInstancePlan plan_;
     AlignedVector<std::byte> forward_seat_storage_;
     std::size_t constructed_forward_seats_ = 0;

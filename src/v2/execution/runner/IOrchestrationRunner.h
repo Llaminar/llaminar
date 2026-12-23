@@ -781,16 +781,19 @@ namespace llaminar2
          *        session's per-slot decision-logits store; HTTP serving always
          *        supplies it. Callers without an admitted serving pool (direct
          *        runner use, tests) pass null and the store is unadmitted heap.
+         * @param wakeup Called on another thread when servingBatchHasRunnableWork()
+         *        can have become true without a command, because the disk tier
+         *        finished something. It must not call into the runner. Empty for
+         *        callers that step until the session is idle.
          * @return false (with lastError()) when unsupported, over capacity or
          *         when the claim does not cover the store.
          */
-        bool beginServingBatch(int capacity) { return beginServingBatch(capacity, nullptr); }
+        bool beginServingBatch(int capacity) { return beginServingBatch(capacity, nullptr, {}); }
 
-        virtual bool beginServingBatch(int capacity,
-                                       std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage)
+        virtual bool beginServingBatch(int /*capacity*/,
+                                       std::shared_ptr<PhysicalMemorySuballocationLease> /*decision_storage*/,
+                                       std::function<void()> /*wakeup*/)
         {
-            (void)capacity;
-            (void)decision_storage;
             return false;
         }
 
@@ -853,7 +856,7 @@ namespace llaminar2
          * @brief True when the next step would make progress: a queued
          *        request can enter, a prompt is streaming in, or a resident
          *        request may decide/feed (unpaced, granted, forced, cancelled).
-         *        False means every request is waiting for a grant.
+         *        False means every request waits for a grant or for disk work.
          */
         virtual bool servingBatchHasRunnableWork() const { return false; }
 

@@ -66,7 +66,17 @@ namespace llaminar2::test
                 return cancelled_;
             }
 
-            bool beginServingBatch(int, std::shared_ptr<PhysicalMemorySuballocationLease>) override { return true; }
+            /** @brief Set by the driver; the disk tier calls it from its own thread. */
+            std::function<void()> wakeup;
+            std::atomic<bool> disk_finished{false};
+            std::atomic<int> looks{0};
+
+            bool beginServingBatch(int, std::shared_ptr<PhysicalMemorySuballocationLease>,
+                                   std::function<void()> on_disk_work) override
+            {
+                wakeup = std::move(on_disk_work);
+                return true;
+            }
             void endServingBatch() override { ended = true; }
             int servingBatchCapacity() const override { return resident_capacity; }
             const std::string &lastError() const override { return error_; }
@@ -110,7 +120,10 @@ namespace llaminar2::test
 
             bool servingBatchHasRunnableWork() const override
             {
+                ++const_cast<std::atomic<int> &>(looks);
                 std::lock_guard lock(mutex_);
+                if (disk_finished)
+                    return true;
                 if (!cancels_.empty() || fail_forward)
                     return true;
                 if (!queue_.empty() && static_cast<int>(resident_.size()) < resident_capacity)
@@ -128,6 +141,7 @@ namespace llaminar2::test
                     gate_.wait(lock, [&] { return !block_steps; });
                 }
                 ++steps;
+                disk_finished = false;
                 if (throw_on_step)
                     throw std::runtime_error("fake step failure");
                 std::lock_guard lock(mutex_);
@@ -482,6 +496,35 @@ namespace llaminar2::test
         EXPECT_FALSE(driver.closed()); // a failed read does not seal serving
         driver.stop();
         EXPECT_THROW(driver.call([](IOrchestrationRunner &) {}), std::runtime_error);
+    }
+
+    TEST(ServingBatchDriverLifecycle, FinishedDiskWorkWakesTheSleepingLoop)
+    {
+        FakeServingRunner runner;
+        ServingBatchDriver driver(runner, 1, 128);
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        ASSERT_TRUE(runner.wakeup);
+        driver.call([](IOrchestrationRunner &) {}); // The loop is up.
+        // Nothing to do: the loop sleeps instead of asking again and again.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const int asleep = runner.looks;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_EQ(runner.looks, asleep);
+        EXPECT_EQ(runner.steps, 0);
+
+        std::thread disk([&] {
+            runner.disk_finished = true;
+            runner.wakeup();
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (runner.steps == 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        disk.join();
+        EXPECT_EQ(runner.steps, 1);
+        driver.stop();
+        runner.wakeup(); // A late completion finds a closed loop.
+        EXPECT_EQ(runner.steps, 1);
     }
 
     TEST(ServingBatchDriverLifecycle, MaintenanceRunsPerStepOnTheDriverAndFailureSeals)

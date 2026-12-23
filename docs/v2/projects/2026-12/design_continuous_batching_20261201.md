@@ -743,16 +743,22 @@ is pinned permanently.
 - The store never counts or deletes a file outside its subdirectory.
 - The directory and the quota are validated before the server reports ready.
   Another location is never substituted.
-- Content becomes visible only after it is durable: written, synced, renamed,
-  directory synced. An old valid copy is kept until its replacement is
-  acknowledged.
-- An archive holds typed sections only. Shape, lengths, checksum, codec, basis
-  and numerical provenance are validated before any payload is read. An
-  archive never carries instance state such as expert placement.
+- The file is divided once into fixed slots of one page each, so it can never
+  outgrow the quota. A prompt occupies whole slots for its pages, logits,
+  recurrent states and manifest. Slots are counted by reference: a page that
+  several prompts share is stored once.
+- Content becomes visible only after it is durable: the content and its
+  manifest are written and synced, then one sector of the entry table names
+  them. A removed entry is synced before its slots are used again, so a crash
+  leaves a complete prompt or none.
+- Program, codec, geometry and layer map are validated before any content is
+  read. Lengths and boundaries are validated when a prompt is found, and every
+  read checks the digest of what it returns. The store never carries instance
+  state such as expert placement.
 - Entries on disk survive a restart and are usable again by an instance with
-  the same identity (§7.1). Files left by a crash are either adopted and
-  counted or removed. Running requests are not continued after a restart.
-- Disk I/O does not run on the thread that executes model work.
+  the same identity (§7.1). Running requests are not continued after a restart.
+- Disk I/O does not run on the thread that executes model work. It moves bytes
+  directly between page frames and the file, so it needs no staging memory.
 - A failed read or write is reported as a failure. It is never presented as a
   cache miss, and it never triggers another tier or a recompute.
 

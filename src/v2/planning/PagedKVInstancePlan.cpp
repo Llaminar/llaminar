@@ -4,7 +4,7 @@
  */
 #include "PagedKVInstancePlan.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
-#include "execution/prefix_cache/PagedKVArchiveStore.h"
+#include "execution/prefix_cache/PooledPrefixStore.h"
 #include <algorithm>
 #include <numeric>
 
@@ -54,8 +54,6 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 {
     std::string error;
     if (!config.valid(&error)) throw std::invalid_argument(error);
-    if (config.diskEnabled() && !PagedKVArchive::supports(policy.format))
-        throw std::invalid_argument("Packed CPU KV has no native archive for this encoding");
     if (policy.page_tokens <= 0 || !policy.bank_count || !policy.readers_per_bank ||
         !policy.request_records)
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");
@@ -125,37 +123,16 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const auto total = price(smallest);
     if (!total)
         throw std::logic_error("Paged KV exact seat changed after pricing");
-    // Composed route: one journal record per admitted frame, plus one
-    // in-flight write, one pending replacement, one retained old generation
-    // and one journal/rounding record. Derived, never authored.
-    const std::size_t membership_need = pool_geometry.frames + 4;
-    if (config.diskEnabled())
-    {
-        // The quota must hold at least one rounded extent of the admitted
-        // frame geometry (floor note: without the archive header; a
-        // per-section put refuses precisely when its exact serialized size
-        // crosses a block boundary). A quota that cannot hold the smallest
-        // possible section fails closed here with a precise diagnostic.
-        const auto smallest_extent =
-            pagedKVArchiveExtentBytes(pool_geometry.layerBytes());
-        if (config.disk_cap_bytes < smallest_extent)
-            throw std::invalid_argument("paged KV disk quota " +
-                std::to_string(config.disk_cap_bytes) +
-                " cannot hold one rounded extent of the admitted frame geometry (" +
-                std::to_string(smallest_extent) + " bytes)");
-    }
+    if (config.diskEnabled() && !PooledPrefixStore::slotCount(config.disk_cap_bytes, pool_geometry.frame_bytes))
+        throw std::invalid_argument("--prefix-cache-disk-budget-mb gives " + std::to_string(config.disk_cap_bytes) +
+            " bytes, which cannot hold one KV page of " + std::to_string(pool_geometry.frame_bytes) +
+            " bytes and its index");
     PagedKVInstancePlan plan;
     plan.pool_geometry = pool_geometry;
     plan.table_geometry = table_geometry;
     plan.total_bytes = *total;
     plan.forward_workspaces = policy.forward_workspaces;
-    if (config.diskEnabled())
-    {
-        auto route = validatePagedKVDiskRoute(config, membership_need);
-        if (!route.valid)
-            throw std::invalid_argument(route.refusal);
-        plan.disk_route = route;
-    }
+    if (config.diskEnabled()) plan.disk = PooledDiskTier{config.disk_dir, config.disk_cap_bytes};
     return plan;
 }
 namespace

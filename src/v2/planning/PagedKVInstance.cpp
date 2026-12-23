@@ -13,11 +13,9 @@ namespace llaminar2
 PagedKVInstance::PagedKVInstance(std::shared_ptr<PhysicalMemoryAuthority> authority,
     std::shared_ptr<PhysicalPagePool> pool,
     std::shared_ptr<CPUFP32PagedKVTable> table,
-    std::unique_ptr<PagedKVArchiveStore> disk_store,
     PagedKVInstancePlan plan)
     : authority_(std::move(authority)), pool_(std::move(pool)),
-      table_(std::move(table)), disk_store_(std::move(disk_store)),
-      plan_(std::move(plan)) {}
+      table_(std::move(table)), plan_(std::move(plan)) {}
 
 std::optional<PagedKVInstance> PagedKVInstance::create(
     std::shared_ptr<PhysicalMemoryAuthority> authority,
@@ -31,8 +29,6 @@ std::optional<PagedKVInstance> PagedKVInstance::create(
     // never leaves a pool without its table (or vice versa).
     plan.pool_geometry.validate();
     plan.table_geometry.validate();
-    if (plan.disk_route && !PagedKVArchive::supports(plan.table_geometry.format))
-        throw std::invalid_argument("Packed CPU KV cannot materialize this archive encoding");
     // The plan's complete BOM must be EXACTLY what the factories charge;
     // a mismatched plan (stale/zero/hand-edited bytes) is never admitted.
     const auto exact_pool = PhysicalPagePool::physicalBytes(plan.pool_geometry, device, placement);
@@ -64,25 +60,8 @@ std::optional<PagedKVInstance> PagedKVInstance::create(
     // A partially materialized instance is the scope guard for every
     // constructed seat, table and pool. The shared handles keep the original
     // authorities stable through publication and moves of the instance.
-    PagedKVInstance instance(std::move(authority), std::move(pool), std::move(table), nullptr, plan);
+    PagedKVInstance instance(std::move(authority), std::move(pool), std::move(table), plan);
     instance.createForwardSeats(device, placement);
-    // The composed disk store is opened as part of THIS instance (one
-    // validated route, one quota, one retirement unit); a store that cannot
-    // open its validated route refuses the WHOLE instance — no pool/table
-    // partial survives and no disk store outlives a refused admission.
-    if (plan.disk_route.has_value())
-    {
-        try
-        {
-            instance.disk_store_ = std::make_unique<PagedKVArchiveStore>(*plan.disk_route);
-        }
-        catch (const std::exception &e)
-        {
-            if (refusal)
-                *refusal = std::string("composed disk route refused: ") + e.what();
-            return std::nullopt;
-        }
-    }
     return instance;
 }
 
@@ -115,8 +94,7 @@ PooledKVBlockForward &PagedKVInstance::forwardSeat(std::size_t seat)
 PagedKVInstance::~PagedKVInstance() { retire(); }
 PagedKVInstance::PagedKVInstance(PagedKVInstance &&other) noexcept
     : authority_(std::move(other.authority_)), pool_(std::move(other.pool_)),
-      table_(std::move(other.table_)), disk_store_(std::move(other.disk_store_)),
-      plan_(std::move(other.plan_)), forward_seat_storage_(std::move(other.forward_seat_storage_)),
+      table_(std::move(other.table_)), plan_(std::move(other.plan_)), forward_seat_storage_(std::move(other.forward_seat_storage_)),
       constructed_forward_seats_(std::exchange(other.constructed_forward_seats_, 0)) {}
 PagedKVInstance &PagedKVInstance::operator=(PagedKVInstance &&other) noexcept
 {
@@ -126,7 +104,6 @@ PagedKVInstance &PagedKVInstance::operator=(PagedKVInstance &&other) noexcept
         authority_ = std::move(other.authority_);
         pool_ = std::move(other.pool_);
         table_ = std::move(other.table_);
-        disk_store_ = std::move(other.disk_store_);
         plan_ = std::move(other.plan_);
         forward_seat_storage_ = std::move(other.forward_seat_storage_);
         constructed_forward_seats_ = std::exchange(other.constructed_forward_seats_, 0);
@@ -142,10 +119,6 @@ void PagedKVInstance::retire() noexcept
         --constructed_forward_seats_;
     }
     forward_seat_storage_ = {};
-    // The store closes with its directory lock. Its extents stay on disk:
-    // the next instance with the same identity adopts every complete record
-    // and removes the rest (PooledKVPrefixFlow::adoptStored).
-    disk_store_.reset();
     if (table_) { table_.reset(); } // Table roots release their original frame references.
     if (pool_) { pool_.reset(); }
     authority_.reset();

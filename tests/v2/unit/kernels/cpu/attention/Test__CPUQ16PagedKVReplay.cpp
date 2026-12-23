@@ -14,6 +14,7 @@
 #include "execution/compute_stages/stages/PooledKVAppendStage.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/local_execution/device/DeviceContext.h"
+#include "execution/prefix_cache/PooledPrefixStore.h"
 #include "kernels/cpu/CPURingKVCache.h"
 #include "kernels/cpu/attention/CPUFlashAttentionKernelT.h"
 #include "kernels/cpu/rotation/ActivationRotation.h"
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -187,7 +189,11 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     auto authority = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(admitted.build()), 0);
     auto instance = PagedKVInstance::create(authority, *plan, fx.cpu);
-    require(instance && (instance->diskStore() != nullptr) == tiers.diskEnabled() && authority->rankComplete(), "Packed exact PMA BOM not materialized");
+    require(instance && plan->disk.has_value() == tiers.diskEnabled() && authority->rankComplete(), "Packed exact PMA BOM not materialized");
+    std::unique_ptr<PooledPrefixStore> disk;
+    if (plan->disk)
+        disk = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{.directory = plan->disk->directory,
+            .quota = plan->disk->quota_bytes, .page_bytes = instance->pool().geometry().frame_bytes, .producer = 1, .wakeup = {}});
     const auto *basis = rotated ? &fx.rotation : nullptr;
     std::vector<std::vector<float>> outputs(seats);
     const auto step = [&](int first, int count, int rows, bool prefill) {
@@ -248,27 +254,50 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     {
         instance->forwardSeat(i).open(100 + i);
         step(i, 1, trace[i].prefix, true);
-        if (auto *disk = instance->diskStore())
+        if (disk)
         {
-            // Retire the originating seat before reading the section. Subsequent
+            // Retire the originating seat before reading its pages. Subsequent
             // attention must consume restored native pages, never the old root.
             auto &seat = instance->forwardSeat(i);
-            const auto exported = seat.exportLayer(0);
-            require(exported && exported->meta().format == KVStorageFormat::Q16_1,
-                "Q16 prompt export lost its codec");
-            const auto archive = exported->withProvenance(7, 42);
-            auto key = disk->put(archive, 1 + i, 7, nullptr, 0);
-            require(key.has_value(), "Q16 prompt disk publication failed");
+            const auto original = seat.retainResidentPrefix(trace[i].prefix);
+            require(original && original->format() == KVStorageFormat::Q16_1, "Q16 prompt backing lost its codec");
+            std::vector<std::vector<std::byte>> expected;
+            std::vector<PooledPrefixStore::Write> writes;
+            StoredPrompt prompt;
+            prompt.tokens.assign(static_cast<std::size_t>(trace[i].prefix), i + 1);
+            for (std::size_t page = 0; page < original->framePages(); ++page)
+            {
+                auto parts = original->pageBytes(page);
+                auto &bytes = expected.emplace_back();
+                for (const auto &part : parts) bytes.insert(bytes.end(), part.begin(), part.end());
+                writes.push_back({disk->allocate(bytes.size()), std::move(parts)});
+                prompt.pages.push_back(writes.back().extent);
+            }
+            const auto finish = [&] { while (disk->busy()) { disk->wait(); (void)disk->poll(); } };
+            const auto ok = [](const std::string &error) { require(error.empty(), "Q16 prompt disk transfer failed"); };
+            const auto entry = disk->write(std::move(writes), std::move(prompt), ok);
+            require(entry.has_value(), "Q16 prompt disk publication refused");
+            finish();
             seat.clear();
             seat.open(200 + i);
-            const auto loaded = disk->get(*key);
-            require(loaded && loaded->serialize() == archive.serialize(), "Q16 disk payload changed");
-            const std::span<const PagedKVArchive> layers(&*loaded, 1);
-            require(!seat.importPrefix(layers, 7, 43) && seat.position() == 0,
-                "Q16 import accepted foreign ancestry");
-            require(seat.importPrefix(layers, 7, 42) && seat.position() == trace[i].prefix,
-                "Q16 restore changed the prompt frontier");
-            require(disk->retire(*key), "Q16 archive quota did not retire");
+            auto import = seat.importResident(nullptr, trace[i].prefix);
+            require(import.has_value(), "Q16 restore has no frames");
+            std::vector<PooledPrefixStore::Read> reads;
+            for (std::size_t page = 0; page < import->endPage(); ++page)
+                reads.push_back({disk->prompt(*entry).pages[page], import->pageTarget(page)});
+            disk->read(std::move(reads), ok);
+            finish();
+            const auto restored = import->commit();
+            require(restored && restored->rows() == trace[i].prefix, "Q16 restore changed the prompt frontier");
+            for (std::size_t page = 0; page < expected.size(); ++page)
+            {
+                std::vector<std::byte> bytes;
+                for (const auto &part : restored->pageBytes(page)) bytes.insert(bytes.end(), part.begin(), part.end());
+                require(bytes == expected[page] && !(restored->frame(page) == original->frame(page)), "Q16 disk payload changed");
+            }
+            require(seat.attachPrefix(*restored, trace[i].prefix) && seat.position() == trace[i].prefix,
+                "Q16 restored prompt did not attach");
+            disk->erase(*entry);
         }
     }
     for (int repeat = 0; repeat < kDecode; ++repeat)
@@ -286,7 +315,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
         retained->serialize() == direct->serialize(), "Q16 backing differs from committed native bytes");
     require(source.publication().ref == ref && backing->rows() == source.position() &&
         instance->pool().physicalBaseOccupancy() == base && instance->pool().liveWitnessRequests() == live &&
-        (instance->diskStore() != nullptr) == tiers.diskEnabled() && authority->rankComplete(),
+        authority->rankComplete(),
         "Archive export changed the binding, custody or occupancy");
     return outputs;
 }

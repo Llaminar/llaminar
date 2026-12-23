@@ -43,16 +43,6 @@
 
 namespace llaminar2
 {
-    class PagedKVSection;
-
-    /** @brief Provenance expected by the participant, not inferred from disk bytes. */
-    struct RecurrentPrefixBoundary
-    {
-        std::uint64_t tokens;
-        std::uint64_t trust_domain;
-        std::uint64_t ancestry_id;
-    };
-
     class CPUServingRecurrentStateBank final : public IGDNLiveStateSource
     {
     public:
@@ -96,31 +86,12 @@ namespace llaminar2
          */
         bool resetSeat(int seat) noexcept;
 
-        /**
-         * @brief Pack a committed seat for the prefix owner in global layer order.
-         * Copies only phase, checkpoint, live raw history and convolution. Kernel
-         * pointers, inactive capacity and another request's state never leave the bank.
-         */
-        std::vector<PagedKVSection> exportPrefix(int seat, RecurrentPrefixBoundary boundary) const;
-
-        /**
-         * @brief Restore one whole participant's GDN state into an exclusive seat.
-         * Refuses mismatched shape, ancestry, boundary or layer order before
-         * changing any byte. The owning session must exclude concurrent forwards.
-         */
-        bool importPrefix(int seat, RecurrentPrefixBoundary boundary,
-                          std::span<const PagedKVSection> sections);
-
         /** @return FP32 extent of one complete seat image, every GDN layer in global order. */
         std::size_t seatFloats() const noexcept;
         /** @brief Copy a committed seat's complete physical state. @return False on a wrong seat or extent. */
         bool copySeat(int seat, std::span<float> image) const noexcept;
         /** @brief Replace an exclusive seat with a copySeat() image. @return False, seat unchanged, on a wrong extent. */
         bool loadSeat(int seat, std::span<const float> image) noexcept;
-        /** @return One layer (bank order) of a copySeat() image in the durable packed format. */
-        PagedKVSection packLayer(std::span<const float> image, int index, RecurrentPrefixBoundary boundary) const;
-        /** @return Body bytes of packLayer(), without building it. */
-        std::size_t packedLayerBytes(std::span<const float> image, int index) const;
         /** @return Global GDN layer indices in bank order. */
         std::vector<int> recurrentLayerIds() const;
         /** @return Global full-attention layer indices in pool order. */
@@ -139,11 +110,6 @@ namespace llaminar2
     private:
         /** @return Bank index of a global layer, or -1 for a full-attention or foreign layer. */
         int gdnIndex(int layer) const noexcept;
-        /** @brief Serialize one layer from its recurrence and convolution storage. */
-        PagedKVSection pack(int index, const float *recurrence, const float *conv,
-                            RecurrentPrefixBoundary boundary) const;
-        /** @return The layer's float offset inside a seat image. */
-        std::size_t imageOffset(std::span<const float> image, int index) const;
 
         // Declared first: destroyed last, after every vector below is freed.
         PhysicalMemoryAllocationLease lease_;

@@ -1,10 +1,8 @@
 /**
  * @file PooledServingSlotOwner.cpp
- * @brief R52 serving-side pooled slot lifecycle owner implementation.
+ * @brief Seat lifecycle, prefix attachment and the completion plan of pooled serving.
  */
 #include "execution/serving/PooledServingSlotOwner.h"
-#include "execution/prefix_cache/BlockHash.h"
-#include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -18,138 +16,124 @@ namespace llaminar2
 {
 namespace
 {
-std::uint64_t contentHash(const void *data, std::size_t bytes)
-{
-    return hashPrefixBytes(data, bytes);
-}
-} // namespace
-
-PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
-    int slots, std::uint64_t trust_domain,
-    std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::size_t ram_capacity, PooledPrefixReuse reuse, PagedKVInstance *shifted,
-    PooledKVPrefixFlow::Clock clock)
-    : instance_(instance), shifted_(shifted), slots_(slots),
-      page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain),
-      reuse_(reuse)
-{
-    if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount())
-        throw std::invalid_argument("Pooled serving requires its original instance's complete admitted seats");
-    if (instance_.table().tableGeometry().role != PagedKVPageRole::Main ||
-        (shifted_ && (static_cast<std::size_t>(slots_) > shifted_->forwardSeatCount() ||
-                      shifted_->table().tableGeometry().role != PagedKVPageRole::Shifted ||
-                      shifted_->table().tableGeometry().format != instance_.table().tableGeometry().format ||
-                      shifted_->table().tableGeometry().page_tokens != page_tokens_ ||
-                      reuse != PooledPrefixReuse::Disabled)))
-        throw std::invalid_argument("Pooled serving roles require a main instance and, for MTP, a shifted "
-                                    "instance of the same codec, page size and seats without prefix reuse");
-    identities_.resize(static_cast<std::size_t>(slots_));
-    prompt_tokens_.resize(static_cast<std::size_t>(slots_));
-    peak_rows_.assign(static_cast<std::size_t>(slots_), 0);
-    checkpoint_plans_.resize(static_cast<std::size_t>(slots_));
-    flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
-        metadata_capacity, retention_capacity, trust_domain_,
-        ram_capacity, clock);
-}
-
-bool PooledServingSlotOwner::reclaimForStep(const std::vector<int> &slots,
-    const std::vector<std::vector<int>> &rows, std::string &error)
-{
-    if (slots.size() != rows.size())
-    {
-        error = "pooled step has a different number of seats and row lists";
-        return false;
-    }
-    std::size_t needed = 0;
-    for (std::size_t i = 0; i < slots.size(); ++i)
-    {
-        const auto *seat = bindingFor(slots[i]);
-        // A missing seat or an empty row list is refused by the forward
-        // itself; it has no frame demand to reclaim for.
-        if (seat == nullptr || rows[i].empty())
-            continue;
-        needed += seat->freshFramesFor(static_cast<int>(rows[i].size()));
-    }
-    const auto reclaim = flow_->reclaimIdleFrames(needed);
-    if (reclaim.records) flow_->publishOccupancy();
-    if (reclaim.satisfied)
-        return true;
-    error = "pooled KV pool is out of frames for this step: it needs " + std::to_string(needed) +
-        " fresh frames and " + std::to_string(instance_.pool().unprotectedFrames()) +
-        " are free after releasing " + std::to_string(reclaim.records) +
-        " idle retained prefixes; the rest are held by running requests";
-    return false;
-}
-
-namespace
-{
-/** @brief One frame identity within a single pool (index and incarnation). */
+/** @brief One frame of the pool: index and incarnation. */
 using FrameKey = std::pair<std::size_t, std::uint64_t>;
 
-FrameKey frameKey(const PhysicalPagePool::FrameHandle &handle) noexcept
-{
-    return {handle.index, handle.generation};
-}
-
-/** @brief Distinct frames of one committed seat publication. */
 std::vector<FrameKey> seatFrames(const PooledKVBlockForward &seat)
 {
     std::vector<FrameKey> frames;
     const auto &snapshot = seat.publication().snapshot;
-    if (!seat.publication().live() || !snapshot.valid())
-        return frames;
+    if (!seat.publication().live() || !snapshot.valid()) return frames;
     frames.reserve(snapshot.pageCount());
     for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
-        frames.push_back(frameKey(snapshot.pageAt(page)->frameIdentity()));
+    {
+        const auto handle = snapshot.pageAt(page)->frameIdentity();
+        frames.emplace_back(handle.index, handle.generation);
+    }
     std::sort(frames.begin(), frames.end());
     frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
     return frames;
 }
+
+void count(const char *name, std::size_t value = 1)
+{
+    PerfStatsCollector::addCounter("prefix_kv", name, static_cast<double>(value), "pooled_prefix", "cpu");
+}
 } // namespace
+
+PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance, int slots, std::size_t prompts,
+    PooledPrefixReuse reuse, PagedKVInstance *shifted, PooledPrefixCache::Clock clock)
+    : instance_(instance), shifted_(shifted), slots_(slots),
+      page_tokens_(static_cast<std::size_t>(instance.table().tableGeometry().page_tokens)), reuse_(reuse)
+{
+    if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount() ||
+        prompts < static_cast<std::size_t>(slots_))
+        throw std::invalid_argument("Pooled serving needs one admitted seat and prompt per slot");
+    const auto &main = instance_.table().tableGeometry();
+    if (main.role != PagedKVPageRole::Main)
+        throw std::invalid_argument("Pooled serving needs an instance for the main history");
+    if (shifted_)
+    {
+        const auto &history = shifted_->table().tableGeometry();
+        if (static_cast<std::size_t>(slots_) > shifted_->forwardSeatCount() || history.role != PagedKVPageRole::Shifted ||
+            history.format != main.format || history.page_tokens != main.page_tokens || reuse != PooledPrefixReuse::Disabled)
+            throw std::invalid_argument("Pooled MTP needs a shifted instance with the same codec, page size and seats, "
+                                        "and no prefix reuse");
+    }
+    cache_ = std::make_unique<PooledPrefixCache>(instance_, prompts, clock);
+    seats_.resize(static_cast<std::size_t>(slots_));
+}
+
+void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
+    std::shared_ptr<PhysicalMemoryAuthority> authority)
+{
+    if (reuse_ != PooledPrefixReuse::Enabled || shifted_ || seats.seats() < slots_)
+        throw std::invalid_argument("Recurrent prefix reuse needs every serving seat and no MTP history");
+    cache_->bindRecurrent(seats, images, device, std::move(authority));
+    recurrent_ = &seats;
+}
+
+PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
+{
+    if (slot < 0 || slot >= slots_) return nullptr;
+    auto &seat = instance_.forwardSeat(static_cast<std::size_t>(slot));
+    return seat.requestId() ? &seat : nullptr;
+}
+
+PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const noexcept
+{
+    if (!shifted_ || slot < 0 || slot >= slots_) return nullptr;
+    auto &seat = shifted_->forwardSeat(static_cast<std::size_t>(slot));
+    return seat.requestId() ? &seat : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Completion plan
+// ---------------------------------------------------------------------------
 
 PooledServingSlotOwner::PlanState PooledServingSlotOwner::planState() const
 {
     PlanState state;
-    // How many running seats reference each frame: a frame is a seat's
-    // release only when no other running seat still reads it.
+    // A frame returns with a request only when no other running request reads it.
     std::vector<std::vector<FrameKey>> frames(static_cast<std::size_t>(slots_));
     std::map<FrameKey, int> readers;
     for (int slot = 0; slot < slots_; ++slot)
-    {
-        const auto *seat = bindingFor(slot);
-        if (seat == nullptr || peak_rows_[static_cast<std::size_t>(slot)] <= 0)
-            continue;
-        frames[static_cast<std::size_t>(slot)] = seatFrames(*seat);
-        for (const auto &frame : frames[static_cast<std::size_t>(slot)])
-            ++readers[frame];
-    }
+        if (const auto *binding = bindingFor(slot); binding && seats_[static_cast<std::size_t>(slot)].peak_rows > 0)
+        {
+            frames[static_cast<std::size_t>(slot)] = seatFrames(*binding);
+            for (const auto &frame : frames[static_cast<std::size_t>(slot)]) ++readers[frame];
+        }
     for (int slot = 0; slot < slots_; ++slot)
     {
-        const auto *seat = bindingFor(slot);
-        const int peak = peak_rows_[static_cast<std::size_t>(slot)];
-        if (seat == nullptr || peak <= 0)
-            continue;
+        const auto *binding = bindingFor(slot);
+        const auto &seat = seats_[static_cast<std::size_t>(slot)];
+        if (!binding || seat.peak_rows <= 0) continue;
         PooledPlanEntry entry;
         entry.slot = slot;
-        entry.growth = seat->growthFramesTo(peak);
+        entry.growth = binding->growthFramesTo(seat.peak_rows);
+        // A prefix that is being read already has its frames.
+        entry.growth -= std::min(entry.growth, seat.loading_pages);
+        entry.release = seat.loading_frames;
         for (const auto &frame : frames[static_cast<std::size_t>(slot)])
-            if (readers[frame] == 1)
-                ++entry.release;
+            if (readers[frame] == 1) ++entry.release;
         state.entries.push_back(entry);
     }
-    // Idle retained frames no running seat reads are available too: the
-    // reclaim before each step gives them back on demand.
-    std::vector<PhysicalPagePool::FrameHandle> idle;
-    flow_->appendIdleBackingFrames(idle);
-    std::vector<FrameKey> idle_keys;
-    idle_keys.reserve(idle.size());
-    for (const auto &handle : idle)
-        if (!readers.count(frameKey(handle)))
-            idle_keys.push_back(frameKey(handle));
-    std::sort(idle_keys.begin(), idle_keys.end());
-    idle_keys.erase(std::unique(idle_keys.begin(), idle_keys.end()), idle_keys.end());
-    state.available = instance_.pool().unprotectedFrames() + idle_keys.size();
+    state.available = instance_.pool().unprotectedFrames();
     return state;
+}
+
+bool PooledServingSlotOwner::planAllows(int slot, std::size_t taken, std::size_t covered) const
+{
+    auto state = planState();
+    state.available += cache_->idleFrames();
+    if (taken > state.available) return false;
+    for (auto &entry : state.entries)
+        if (entry.slot == slot)
+        {
+            entry.growth -= std::min(entry.growth, covered);
+            entry.release += taken;
+        }
+    return pooledPlanRequiredFrames(state.entries) <= state.available - taken;
 }
 
 PooledAdmission PooledServingSlotOwner::admissionVerdict(int peak_rows, std::string &reason) const
@@ -160,449 +144,319 @@ PooledAdmission PooledServingSlotOwner::admissionVerdict(int peak_rows, std::str
         reason = "pooled admission requires a positive peak";
         return PooledAdmission::Refuse;
     }
-    // Upper bound of the request's own growth: every block of its peak plus
-    // one copied tail block after a prefix attach.
-    const auto page = static_cast<std::size_t>(page_tokens_);
-    const std::size_t growth = (static_cast<std::size_t>(peak_rows) + page - 1) / page + 1;
-    const auto &geometry = instance_.pool().geometry();
-    if (growth > geometry.frames)
+    // Every page of the peak, and one private copy of a partly used page after a prefix hit.
+    const auto growth = (static_cast<std::size_t>(peak_rows) + page_tokens_ - 1) / page_tokens_ + 1;
+    const auto frames = instance_.pool().geometry().frames;
+    if (growth > frames)
     {
-        reason = "the request can reach " + std::to_string(peak_rows) + " KV rows (" +
-            std::to_string(growth) + " pages), more than the whole pool of " +
-            std::to_string(geometry.frames) + " pages";
+        reason = "the request can reach " + std::to_string(peak_rows) + " KV rows (" + std::to_string(growth) +
+            " pages), more than the whole pool of " + std::to_string(frames) + " pages";
         return PooledAdmission::Refuse;
     }
     auto state = planState();
     state.entries.push_back({-1, growth, 0});
     const auto required = pooledPlanRequiredFrames(state.entries);
-    if (required <= state.available)
-        return PooledAdmission::Admit;
-    reason = "the pool cannot finish every running request with this one added: it needs " +
-        std::to_string(required) + " pages available and has " + std::to_string(state.available);
+    if (required <= state.available) return PooledAdmission::Admit;
+    state.available += cache_->idleFrames();
+    if (required <= state.available) return PooledAdmission::Admit;
+    reason = "the pool cannot finish every running request with this one added: it needs " + std::to_string(required) +
+        " pages available and has " + std::to_string(state.available);
     return PooledAdmission::Wait;
 }
 
-void PooledServingSlotOwner::setPeakRows(int slot, int peak_rows)
-{
-    if (slot < 0 || slot >= slots_)
-        throw std::out_of_range("pooled peak for a seat outside the admitted range");
-    peak_rows_[static_cast<std::size_t>(slot)] = std::max(0, peak_rows);
-}
-
 std::vector<std::size_t> PooledServingSlotOwner::planStep(const std::vector<int> &slots,
-    const std::vector<std::vector<int>> &rows) const
+    const std::vector<std::vector<int>> &rows)
 {
-    std::vector<std::size_t> all(slots.size());
-    for (std::size_t i = 0; i < all.size(); ++i)
-        all[i] = i;
-    if (slots.size() != rows.size())
-        return all; // The forward refuses the malformed step itself.
-    const auto state = planState();
-    // The state after a candidate subset of the step runs: its fresh frames
-    // leave the available pool, move from growth to held, and return when
-    // that request finishes.
-    struct Step
-    {
-        std::size_t index;
-        int slot;
-        std::size_t fresh;
-    };
-    std::vector<Step> steps;
+    std::vector<std::size_t> run(slots.size());
+    for (std::size_t i = 0; i < run.size(); ++i) run[i] = i;
+    if (slots.size() != rows.size()) return run; // The forward refuses the malformed step itself.
+    std::vector<std::size_t> fresh(slots.size());
     for (std::size_t i = 0; i < slots.size(); ++i)
-    {
-        const auto *seat = bindingFor(slots[i]);
-        const auto fresh = seat && !rows[i].empty()
-            ? seat->freshFramesFor(static_cast<int>(rows[i].size())) : 0;
-        steps.push_back({i, slots[i], fresh});
-    }
-    const auto feasibleWith = [&](const std::vector<Step> &chosen) {
+        if (const auto *binding = bindingFor(slots[i]); binding && !rows[i].empty())
+            fresh[i] = binding->freshFramesFor(static_cast<int>(rows[i].size()));
+
+    auto state = planState();
+    // After a set of rows has run, their frames have left the pool, count as
+    // held instead of as growth, and return when their requests finish.
+    const auto feasible = [&](const std::vector<std::size_t> &chosen) {
         auto entries = state.entries;
         std::size_t used = 0;
-        for (const auto &step : chosen)
+        for (const auto index : chosen)
         {
-            used += step.fresh;
+            used += fresh[index];
             for (auto &entry : entries)
-                if (entry.slot == step.slot)
+                if (entry.slot == slots[index])
                 {
-                    entry.growth -= std::min(entry.growth, step.fresh);
-                    entry.release += step.fresh;
+                    entry.growth -= std::min(entry.growth, fresh[index]);
+                    entry.release += fresh[index];
                 }
         }
-        return used <= state.available &&
-            pooledPlanRequiredFrames(entries) <= state.available - used;
+        return used <= state.available && pooledPlanRequiredFrames(entries) <= state.available - used;
     };
-    if (feasibleWith(steps))
-        return all;
-    // Plan order: the request with the least remaining growth finishes first.
-    const auto growthOf = [&](int slot) {
-        for (const auto &entry : state.entries)
-            if (entry.slot == slot) return entry.growth;
-        return std::size_t{0};
-    };
-    std::vector<Step> order = steps;
-    std::stable_sort(order.begin(), order.end(),
-        [&](const Step &a, const Step &b) { return growthOf(a.slot) < growthOf(b.slot); });
-    std::vector<Step> chosen;
-    for (const auto &step : order)
+    if (feasible(run)) return run; // The free frames are enough, whatever the cache holds.
+    state.available += cache_->idleFrames();
+    if (!feasible(run))
     {
-        chosen.push_back(step);
-        if (!feasibleWith(chosen))
-            chosen.pop_back();
+        const auto growthOf = [&](std::size_t index) {
+            for (const auto &entry : state.entries)
+                if (entry.slot == slots[index]) return entry.growth;
+            return std::size_t{0};
+        };
+        auto order = std::exchange(run, {});
+        std::stable_sort(order.begin(), order.end(),
+            [&](std::size_t a, std::size_t b) { return growthOf(a) < growthOf(b); });
+        for (const auto index : order)
+        {
+            run.push_back(index);
+            if (!feasible(run)) run.pop_back();
+        }
+        count("pooled_plan_held_rows", slots.size() - run.size());
     }
-    std::vector<std::size_t> allowed;
-    for (const auto &step : chosen)
-        allowed.push_back(step.index);
-    std::sort(allowed.begin(), allowed.end());
-    if (allowed.size() < steps.size())
-        PerfStatsCollector::addCounter("prefix_kv", "pooled_plan_held_rows",
-            static_cast<double>(steps.size() - allowed.size()), "pooled_prefix", "cpu");
-    return allowed;
+    std::size_t needed = 0;
+    for (const auto index : run) needed += fresh[index];
+    if (cache_->makeRoom(needed) != PooledPrefixCache::Room::Ready)
+    {
+        // Some frames are still on their way back. Rows that need none of them go ahead.
+        auto free = instance_.pool().unprotectedFrames();
+        std::erase_if(run, [&](std::size_t index) {
+            if (fresh[index] > free) return true;
+            free -= fresh[index];
+            return false;
+        });
+    }
+    std::sort(run.begin(), run.end());
+    return run;
 }
 
-PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const noexcept
+bool PooledServingSlotOwner::hasRoom(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows,
+    std::string &error) const
 {
-    if (!shifted_ || slot < 0 || slot >= slots_) return nullptr;
-    auto &seat = shifted_->forwardSeat(static_cast<std::size_t>(slot));
-    return seat.requestId() ? &seat : nullptr;
+    std::size_t needed = 0;
+    for (std::size_t i = 0; i < std::min(slots.size(), rows.size()); ++i)
+        if (const auto *binding = bindingFor(slots[i]); binding && !rows[i].empty())
+            needed += binding->freshFramesFor(static_cast<int>(rows[i].size()));
+    const auto free = instance_.pool().unprotectedFrames();
+    if (needed <= free) return true;
+    error = "the paged KV pool has " + std::to_string(free) + " free pages for a step that needs " + std::to_string(needed);
+    return false;
 }
 
-PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
+// ---------------------------------------------------------------------------
+// Seats
+// ---------------------------------------------------------------------------
+
+PooledCheckpointPolicy PooledServingSlotOwner::checkpointPolicy() const noexcept
 {
-    if (slot < 0 || slot >= slots_) return nullptr;
-    auto &seat = instance_.forwardSeat(static_cast<std::size_t>(slot));
-    return seat.requestId() ? &seat : nullptr;
+    return {static_cast<int>(page_tokens_), cache_->terminalEnabled()};
 }
 
-bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
-    std::string_view retention,
-    const std::vector<int32_t> &prompt, int &restored_tokens,
-    std::string &error, PooledServingObservation *observation)
+void PooledServingSlotOwner::close(int slot) noexcept
 {
-    restored_tokens = 0;
+    auto &seat = seats_[static_cast<std::size_t>(slot)];
+    if (seat.source) cache_->unpin(seat.source);
+    instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
+    if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
+    seat = {};
+}
+
+PooledSeatState PooledServingSlotOwner::open(const PooledSeatRequest &request, PooledServingObservation &seen,
+    std::string &error)
+{
+    seen = {};
     error.clear();
-    if (observation) *observation = PooledServingObservation{};
-    if (slot < 0 || slot >= slots_ || !request_id)
+    // Nothing changes for a request that is refused here.
+    const auto intent = RetentionClassMap::forValue(request.retention, &error);
+    if (!intent) return PooledSeatState::Refused;
+    if (request.slot < 0 || request.slot >= slots_ || !request.request_id || request.prompt.empty() ||
+        request.prompt.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) || request.peak_rows < 0)
     {
-        error = "pooled seat or request identity is invalid";
-        return false;
+        error = "a pooled seat needs a slot, a request and a prompt";
+        return PooledSeatState::Refused;
     }
-    const auto start = flow_->now();
-    // D1 correction: retention intent resolves BEFORE any mutation — the
-    // resolver gate applies to misses, disk hits AND ram stem hits.
-    const auto resolution = flow_->resolveIntent(retention);
-    if (!resolution.ok())
+    const auto slot = static_cast<std::size_t>(request.slot);
+    if (bindingFor(request.slot) || shiftedBindingFor(request.slot))
     {
-        error = resolution.refusal;
-        return false;
+        error = "pooled slot " + std::to_string(request.slot) + " still belongs to another request";
+        return PooledSeatState::Refused;
     }
-    if (prompt.empty() || prompt.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-    {
-        error = "pooled slot admission requires a representable nonempty prompt";
-        return false;
-    }
-    auto *binding = &instance_.forwardSeat(static_cast<std::size_t>(slot));
-    auto *shifted = shifted_ ? &shifted_->forwardSeat(static_cast<std::size_t>(slot)) : nullptr;
-    if (binding->requestId() || (shifted && shifted->requestId()))
-    {
-        error = "pooled slot is already live (release before re-admit)";
-        return false;
-    }
-    binding->open(request_id);
-    struct PendingSeat
-    {
-        PooledKVBlockForward *binding;
-        CPUServingRecurrentStateBank *recurrent;
-        int slot;
-        // Neither half of a refused hybrid restore may outlive the refusal.
-        ~PendingSeat()
-        {
-            if (!binding) return;
-            binding->clear();
-            if (recurrent) (void)recurrent->resetSeat(slot);
-        }
-    } pending{binding, recurrent_, slot};
-
-    if (reuse_ == PooledPrefixReuse::Disabled)
-    {
-        // Prefix caching is off: every request starts fresh and retires
-        // without retention. No record, holder or stem is ever created.
-        identities_[static_cast<std::size_t>(slot)] = {0, 0};
-        prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-        // Both page classes of the request open together; nothing below can fail.
-        if (shifted) shifted->open(request_id);
-        pending.binding = nullptr;
-        if (observation)
-            observation->source_tier = "-";
-        return true;
-    }
-
-    if (observation)
-        observation->lookup_enabled = true;
-
-    // Typed identity policy: one trust partition; prefix = prompt content hash. Ancestry is proven by
-    // exact token bytes, never by these hashes alone.
-    constexpr std::uint64_t ns = 0;
-    const auto prefix = contentHash(prompt.data(),
-        prompt.size() * sizeof(int32_t));
-
-    // Content-less record bookkeeping (LIVE refusal / pending quarantine)
-    // runs BEFORE the canonical stem path: a record that owns an unhealed
-    // quarantine is refused precisely and never served or removed silently.
-    const auto *rec = flow_->record(ns, prefix);
-    if (rec && rec->head_extents.empty() && rec->tail_extents.empty() &&
-        rec->stored_rows == 0 && rec->ram == nullptr)
-    {
-        if (rec->live)
-        {
-            // A LIVE seed has no resident record content yet (its rows live
-            // in the seat root); the LIVE-stem path below may still share it.
-            // Refusal happens only after that path fails to attach.
-            rec = nullptr; // Defer the live refusal post-stem.
-        }
-        else if (!rec->pending_retire.empty())
-        {
-            if (!flow_->retryPendingRetires(ns, prefix))
-            {
-                error = "pooled prefix has admitted quota pending retirement "
-                        "(a prior retire failed); same-prefix admission is "
-                        "refused until the pending retires succeed";
-                return false;
-            }
-            rec = flow_->record(ns, prefix);
-        }
-        if (rec != nullptr && !rec->live && rec->pending_retire.empty() &&
-            rec->head_extents.empty() && rec->tail_extents.empty() &&
-            rec->stored_rows == 0 && rec->ram == nullptr)
-        {
-            (void)flow_->removeRecord(ns, prefix);
-            rec = nullptr;
-        }
-    }
-
-    // Never overwrite a different prompt on a hash collision.
-    rec = flow_->record(ns, prefix);
-    if (rec && rec->record_tokens != prompt)
-    {
-        error = "pooled prefix identity conflicts with its recorded ancestry";
-        return false;
-    }
-
-    // Rank each source by its own matched, committed extent. A live seat
-    // deep into decode can share fewer tokens than a shorter idle record.
-    // Only the exact prompt owns its first-decision logits. A longer
-    // matching entry supplies KV, never the shorter prompt's decision.
-    bool exact = rec && flow_->terminalEnabled() &&
-        // A row dropped under pressure leaves a KV-only hit. A stored row is
-        // read only together with the stored pages of an idle prompt.
-        (rec->terminal || (!rec->live && !rec->ram && flow_->hasTerminal(*rec) &&
-                              rec->stored_rows == static_cast<int>(prompt.size()))) &&
-        flow_->reusableRows(*rec, prompt.size()) == prompt.size();
-    const auto need = exact ? prompt.size() : prompt.size() - 1;
-    std::size_t stored_rows = 0;
-    auto *stem = flow_->findSharedStem(ns, prompt, stored_rows);
-    if (exact)
-    {
-        stem = flow_->mutableRecord(ns, prefix);
-        stored_rows = stem->ram ? stem->ram_rows : stem->stored_rows;
-    }
-    auto attach_rows = std::min(stored_rows, need);
-    const PooledKVBlockForward *live = nullptr;
-    RetentionEntryKey live_key{};
-    for (const auto &entry : flow_->liveStems())
-    {
-        if (entry.namespace_id != ns || entry.slot == slot)
-            continue;
-        if (exact && entry.prefix_id != prefix) continue;
-        const auto *peer = bindingFor(entry.slot);
-        if (!peer || peer->position() <= 0) continue;
-        const auto limit = std::min({entry.tokens.size(), need,
-            static_cast<std::size_t>(peer->position())});
-        std::size_t matched = 0;
-        while (matched < limit && entry.tokens[matched] == prompt[matched]) ++matched;
-        // A running hybrid peer is reusable only up to a boundary it saved.
-        const auto *peer_record = flow_->record(entry.namespace_id, entry.prefix_id);
-        matched = peer_record ? flow_->reusableRows(*peer_record, matched) : 0;
-        if (matched > 0 && (matched > attach_rows || (!live && matched == attach_rows)))
-        {
-            live = peer;
-            live_key = {entry.namespace_id, entry.prefix_id};
-            attach_rows = matched;
-        }
-    }
-
-    if (exact && (attach_rows != need || !observation))
-    {
-        error = "pooled terminal checkpoint lacks a complete prompt or decision destination";
-        return false;
-    }
-    // A reclaim can compact the record array or take the source itself as its
-    // victim, so a retained source is pinned while frames are found for it.
-    struct SourcePin
-    {
-        PooledKVPrefixFlow &flow;
-        const RetentionEntryKey key;
-        const bool held;
-        SourcePin(PooledKVPrefixFlow &owner, RetentionEntryKey source)
-            : flow(owner), key(source), held(owner.takeHolder(source.namespace_id, source.entry_id)) {}
-        ~SourcePin() { if (held) (void)flow.dropHolder(key.namespace_id, key.entry_id); }
-        SourcePin(const SourcePin &) = delete;
-        SourcePin &operator=(const SourcePin &) = delete;
-    };
-    // A RAM hit shares whole pages and copies a clipped last one into a private
-    // frame; a disk hit needs a frame for every page. Idle prompts give those
-    // up. When running requests hold the rest, the hit ends earlier and the
-    // remaining tokens are computed: a full pool never fails a request.
-    const auto page = static_cast<std::size_t>(page_tokens_);
-    const bool resident = attach_rows > 0 && (live || stem->ram);
-    if (attach_rows > 0 && (!resident || attach_rows % page))
-    {
-        const auto source = live ? live_key : stem->owner_key;
-        const SourcePin pin(*flow_, source);
-        const auto frames = resident ? 1 : (attach_rows + page - 1) / page;
-        if (!flow_->reclaimIdleFrames(frames).satisfied)
-        {
-            const auto fits = resident ? attach_rows / page * page
-                                       : std::min(attach_rows, instance_.pool().unprotectedFrames() * page);
-            attach_rows = flow_->reusableRows(*flow_->record(source.namespace_id, source.entry_id), fits);
-            exact = false;
-        }
-        if (!live) stem = flow_->mutableRecord(source.namespace_id, source.entry_id);
-        rec = flow_->record(ns, prefix);
-    }
-    // Recurrent state is the second half of a hybrid hit: both halves come
-    // from one record at one boundary, or the seat stays closed.
-    std::vector<PooledRecurrentCheckpoint> inherited;
-    const auto restore_recurrent = [&](RetentionEntryKey source) {
-        if (!recurrent_) return true;
-        const auto boundary = static_cast<int>(attach_rows);
-        if (!flow_->restoreCheckpoint(source, boundary, slot, &error)) return false;
-        const PooledCheckpointPolicy policy{page_tokens_, flow_->terminalEnabled()};
-        for (const auto &checkpoint : flow_->record(source.namespace_id, source.entry_id)->checkpoints)
-            if (checkpoint.image && (checkpoint.tokens == boundary ||
-                    (checkpoint.tokens < boundary && policy.sparseFrontier(checkpoint.tokens))))
-                inherited.push_back(checkpoint);
-        return true;
-    };
-    bool hit = false;
-    bool disk = false;
-    if (attach_rows > 0 && (live || stem->ram))
-    {
-        const auto rows = static_cast<int>(attach_rows);
-        hit = live ? binding->attachPrefix(*live, rows) : binding->attachPrefix(*stem->ram, rows);
-        if (!hit)
-        {
-            error = "pooled prefix could not attach its matching rows";
-            return false;
-        }
-        const auto source = live ? live_key : stem->owner_key;
-        if (!restore_recurrent(source)) return false;
-        flow_->recordUse(source, start, *resolution.intent);
-    }
-    else if (attach_rows > 0 ||
-        (!recurrent_ && need == 0 && rec && !rec->head_extents.empty() && !rec->ram))
-    {
-        // A one-token hit authenticates zero rows.
-        const auto source = need ? stem->owner_key : RetentionEntryKey{ns, prefix};
-        bool restored = false;
-        {
-            const SourcePin pin(*flow_, source);
-            restored = flow_->restore(source.namespace_id, source.entry_id, *binding, &error, attach_rows,
-                           nullptr, start, *resolution.intent) &&
-                restore_recurrent(source);
-        }
-        if (!restored)
-        {
-            // This request needed the stored copy and reports why it is
-            // unusable. It can never become valid again, so it must not fail
-            // the next request for the same prompt too.
-            LOG_WARN("[PooledServingSlotOwner] Dropped an unreadable cached prompt from disk: " << error);
-            PerfStatsCollector::addCounter("prefix_kv", "pooled_damaged_discards", 1.0, "pooled_prefix", "cpu");
-            (void)flow_->discardStored(source);
-            return false;
-        }
-        hit = disk = true;
-    }
-    else if (!recurrent_ && need == 0 && rec && rec->ram)
-    {
-        flow_->recordUse(rec->owner_key, start, *resolution.intent);
-        hit = true;
-    }
-    // Without a usable source every holder of an identical prompt computes its
-    // own rows in its own seat. The record only counts its holders.
-
-    if (exact)
-    {
-        const auto *attached = flow_->record(ns, prefix);
-        if (!attached || flow_->terminalRow(*attached).empty())
-        {
-            error = "pooled full hit has no published terminal logits";
-            return false;
-        }
-        observation->terminal_logits = flow_->terminalRow(*attached);
-    }
-    // Attach first: the snapshot owns references to the shared frames.
-    // Admission may now evict the idle source even at capacity one. Only
-    // identical prompts share a record; each branch owns its own suffix.
-    if (!flow_->record(ns, prefix))
-    {
-        if (!flow_->admit(ns, prefix, retention, start))
-        {
-            error = "pooled retention admission refused (unsupported value, duplicate or full metadata)";
-            return false;
-        }
-        (void)flow_->setRecordTokens(ns, prefix, prompt);
-    }
-    if (!flow_->takeHolder(ns, prefix))
-    {
-        error = "pooled prefix could not be marked live";
-        return false;
-    }
-    if (recurrent_ && flow_->recurrent()->capacity())
-    {
-        // The new branch shares its source's images. After a disk hit the
-        // seat itself holds the restored state, so save it for the next hit.
-        const RetentionEntryKey own{ns, prefix};
-        if (flow_->record(ns, prefix)->checkpoints.empty())
-            (void)flow_->adoptCheckpoints(own, std::move(inherited));
-        if (attach_rows > 0)
-            (void)flow_->captureCheckpoint(own, static_cast<int>(attach_rows), slot);
-        checkpoint_plans_[static_cast<std::size_t>(slot)] =
-            PooledCheckpointPolicy{page_tokens_, flow_->terminalEnabled()}
-                .boundaries(static_cast<int>(prompt.size()), static_cast<int>(attach_rows));
-    }
-    identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
-    prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
-    flow_->registerLiveStem(ns, prefix, slot, prompt);
-    pending.binding = nullptr;
-    restored_tokens = static_cast<int>(attach_rows);
-    if (hit)
-        PerfStatsCollector::addCounter("prefix_kv", disk ? "pooled_hits_disk" : "pooled_hits_ram",
-            1.0, "pooled_prefix", "cpu");
-    if (observation)
-    {
-        observation->hit = hit;
-        observation->recurrent_restored = hit && recurrent_;
-        observation->restored_rows = restored_tokens;
-        observation->matched_blocks = static_cast<int>((attach_rows + page_tokens_ - 1) / page_tokens_);
-        observation->source_tier = hit ? (disk ? "disk" : "ram") : "-";
-    }
-    flow_->publishOccupancy(); // Admission may have evicted or restored a prefix.
-    return true;
+    auto &seat = seats_[slot] = {};
+    seat.content.tokens.assign(request.prompt.begin(), request.prompt.end());
+    seat.content.intent = *intent;
+    seat.content.used_seconds = cache_->now();
+    seat.peak_rows = request.peak_rows;
+    instance_.forwardSeat(slot).open(request.request_id);
+    if (shifted_) shifted_->forwardSeat(slot).open(request.request_id);
+    return reuse_ == PooledPrefixReuse::Enabled ? attach(request.slot, seen, error) : PooledSeatState::Ready;
 }
 
-void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images,
-    DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority)
+PooledSeatState PooledServingSlotOwner::resume(int slot, PooledServingObservation &seen, std::string &error)
 {
-    if (reuse_ != PooledPrefixReuse::Enabled || shifted_ || seats.seats() < slots_)
-        throw std::invalid_argument("Recurrent prefix reuse requires every serving seat and no MTP history");
-    flow_->bindRecurrent(seats, images, device, std::move(authority));
-    recurrent_ = &seats;
+    seen = {};
+    error.clear();
+    if (!bindingFor(slot) || bindingFor(slot)->position())
+    {
+        error = "pooled slot " + std::to_string(slot) + " is not waiting for a prefix";
+        return PooledSeatState::Refused;
+    }
+    return attach(slot, seen, error);
 }
 
-std::size_t PooledServingSlotOwner::prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const noexcept
+PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservation &seen, std::string &error)
+{
+    using Room = PooledPrefixCache::Room;
+    seen.lookup_enabled = true;
+    auto &seat = seats_[static_cast<std::size_t>(slot)];
+    auto &binding = instance_.forwardSeat(static_cast<std::size_t>(slot));
+    const std::span<const std::int32_t> prompt(seat.content.tokens);
+    if (seat.load)
+    {
+        if (!seat.load->finished) return PooledSeatState::Waiting;
+        // The entry stays pinned until its pages are attached below.
+        error = std::exchange(seat.load, nullptr)->error;
+        seat.loading_pages = seat.loading_frames = 0;
+        seat.from_disk = true;
+        if (!error.empty())
+        {
+            close(slot);
+            return PooledSeatState::Refused;
+        }
+    }
+    struct Unpin
+    {
+        PooledPrefixCache &cache;
+        std::uint64_t &source;
+        ~Unpin() { if (source) cache.unpin(std::exchange(source, 0)); }
+    };
+
+    if (!seat.reserved)
+    {
+        std::size_t running = 0;
+        for (int other = 0; other < slots_; ++other) running += bindingFor(other) != nullptr;
+        seat.reserved = cache_->reserve(running);
+        if (!seat.reserved) return PooledSeatState::Waiting; // Every entry is being moved or attached.
+    }
+
+    PrefixMatch best;
+    PooledPrefixCache::Entry *entry = nullptr;
+    int peer = -1;
+    for (bool resident_only = false;; resident_only = true)
+    {
+        entry = cache_->find(prompt, best, resident_only);
+        peer = -1;
+        // A running request shares what it has committed. It wins a tie against the disk.
+        for (int other = 0; other < slots_; ++other)
+        {
+            const auto *candidate = bindingFor(other);
+            if (other == slot || !candidate || !candidate->position()) continue;
+            const auto &content = seats_[static_cast<std::size_t>(other)].content;
+            const auto match = cache_->match(content, static_cast<std::size_t>(candidate->position()),
+                content.terminal != nullptr, prompt, true);
+            if (match.rows > best.rows || (match.rows && match.rows == best.rows && peer < 0 && !cache_->resident(*entry, best)))
+            {
+                best = match;
+                peer = other;
+            }
+        }
+        if (!best.rows || peer >= 0 || cache_->resident(*entry, best)) break;
+
+        // The best prefix is at least partly on disk.
+        const auto previous = std::exchange(seat.source, entry->id);
+        cache_->pin(*entry);
+        if (previous) cache_->unpin(previous);
+        auto room = Room::Ready;
+        if (!entry->load)
+        {
+            const auto missing = cache_->missingPages(*entry, best);
+            // The seat copies a partly used last page, so that takes one more.
+            const auto taken = missing + (best.rows % page_tokens_ != 0);
+            const auto pages = (best.rows + page_tokens_ - 1) / page_tokens_;
+            room = planAllows(slot, taken, pages) ? cache_->makeRoom(taken) : Room::Waiting;
+            if (room == Room::None) room = Room::Waiting; // The plan allows it, so the frames will come.
+            if (room == Room::Ready) room = cache_->imageRoom(*entry, best);
+            if (room == Room::Ready)
+            {
+                seat.loading_pages = pages;
+                seat.loading_frames = missing;
+            }
+        }
+        if (room == Room::Ready && (seat.load = cache_->load(*entry, best))) return PooledSeatState::Waiting;
+        seat.loading_pages = seat.loading_frames = 0;
+        // A seat that waits for room holds nothing, so that others can use it.
+        cache_->unpin(std::exchange(seat.source, 0));
+        if (room != Room::None) return PooledSeatState::Waiting;
+        // Running requests hold every recurrent image. Do not wait for one of
+        // them to end: use what is in RAM and compute the rest.
+    }
+
+    const Unpin unpin{*cache_, seat.source};
+    const auto &source = peer >= 0 ? seats_[static_cast<std::size_t>(peer)].content
+                                   : entry ? entry->content : seat.content;
+    if (best.rows % page_tokens_)
+    {
+        // The seat needs a private copy of a partly used last page. In a full
+        // pool the prefix ends at a whole page instead, and the tokens after it
+        // are computed. A hybrid boundary before it can again be inside a page.
+        const auto pages = (best.rows + page_tokens_ - 1) / page_tokens_;
+        if (peer < 0) cache_->pin(*entry);
+        const bool room = planAllows(slot, 1, pages) && cache_->makeRoom(1) == Room::Ready;
+        if (peer < 0) cache_->unpin(entry->id);
+        while (!room && best.rows % page_tokens_)
+            best = cache_->match(source, best.rows / page_tokens_ * page_tokens_, false, prompt, true);
+    }
+    const int rows = static_cast<int>(best.rows);
+    if (rows)
+    {
+        if (!(peer >= 0 ? binding.attachPrefix(instance_.forwardSeat(static_cast<std::size_t>(peer)), rows)
+                        : binding.attachPrefix(*entry->ram, rows)))
+        {
+            error = "the paged KV pool could not attach a cached prefix of " + std::to_string(rows) + " tokens";
+            close(slot);
+            return PooledSeatState::Refused;
+        }
+        for (const auto &checkpoint : source.checkpoints)
+        {
+            if (!recurrent_ || !checkpoint.image || checkpoint.tokens > rows) continue;
+            // Both halves of a hybrid hit come from one source at one boundary.
+            if (checkpoint.tokens == rows && !cache_->recurrent()->restore(slot, checkpoint.image))
+                throw std::logic_error("A recurrent checkpoint does not fit its seat");
+            if (checkpoint.tokens == rows || checkpointPolicy().sparseFrontier(checkpoint.tokens))
+                seat.content.checkpoints.push_back({checkpoint.tokens, checkpoint.image, false});
+        }
+        if (best.exact) seat.content.terminal = source.terminal;
+        if (peer < 0) cache_->use(*entry, seat.content.used_seconds, seat.content.intent);
+        else
+        {
+            // The peer's prompt enters the cache later, with the longer priority.
+            auto &shared = seats_[static_cast<std::size_t>(peer)].content;
+            if (seat.content.intent.priority_seconds > shared.intent.priority_seconds) shared.intent = seat.content.intent;
+            shared.used_seconds = std::max(shared.used_seconds, seat.content.used_seconds);
+        }
+        count(seat.from_disk ? "pooled_hits_disk" : "pooled_hits_ram");
+    }
+    if (recurrent_ && cache_->recurrent()->capacity())
+    {
+        seat.boundaries = checkpointPolicy().boundaries(static_cast<int>(prompt.size()), rows);
+        std::size_t wanted = 0;
+        for (int other = 0; other < slots_; ++other)
+            if (const auto *running_seat = bindingFor(other))
+                for (const int boundary : seats_[static_cast<std::size_t>(other)].boundaries)
+                    wanted += boundary > running_seat->position();
+        cache_->expectImages(wanted);
+    }
+    seen.hit = rows > 0;
+    seen.restored_rows = rows;
+    seen.matched_blocks = static_cast<int>((best.rows + page_tokens_ - 1) / page_tokens_);
+    seen.recurrent_restored = rows && recurrent_;
+    if (rows) seen.source_tier = seat.from_disk ? "disk" : "ram";
+    if (best.exact) seen.terminal_logits = cache_->terminalRow(seat.content.terminal);
+    cache_->publishOccupancy();
+    return PooledSeatState::Ready;
+}
+
+std::size_t PooledServingSlotOwner::prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const
 {
     if (slot >= 0 && slot < slots_)
-        for (const int boundary : checkpoint_plans_[static_cast<std::size_t>(slot)])
+        for (const int boundary : seats_[static_cast<std::size_t>(slot)].boundaries)
             if (static_cast<std::size_t>(boundary) > consumed)
                 return std::min(chunk, static_cast<std::size_t>(boundary) - consumed);
     return chunk;
@@ -610,106 +464,45 @@ std::size_t PooledServingSlotOwner::prefillChunk(int slot, std::size_t consumed,
 
 void PooledServingSlotOwner::captureBoundary(int slot)
 {
-    if (!recurrent_ || slot < 0 || slot >= slots_) return;
-    const auto &plan = checkpoint_plans_[static_cast<std::size_t>(slot)];
-    const auto *seat = bindingFor(slot);
-    if (!seat || !std::binary_search(plan.begin(), plan.end(), seat->position())) return;
-    const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    (void)flow_->captureCheckpoint({ns, prefix}, seat->position(), slot);
+    const auto *binding = bindingFor(slot);
+    if (!recurrent_ || !binding) return;
+    auto &seat = seats_[static_cast<std::size_t>(slot)];
+    if (std::binary_search(seat.boundaries.begin(), seat.boundaries.end(), binding->position()))
+        (void)cache_->capture(seat.content, binding->position(), slot);
 }
 
-bool PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> logits)
+void PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> logits)
 {
-    if (!flow_->terminalEnabled()) return true;
-    const auto *seat = bindingFor(slot);
-    if (!seat || seat->position() != static_cast<int>(prompt_tokens_[slot].size())) return false;
-    const auto [ns, prefix] = identities_[slot];
-    // A prompt whose boundary state was dropped is computed again under the
-    // same record. Its immutable terminal row may already exist.
-    if (const auto *record = flow_->record(ns, prefix); record && record->terminal)
-        return true;
-    return flow_->publishTerminal({ns, prefix}, logits);
+    const auto *binding = bindingFor(slot);
+    if (reuse_ == PooledPrefixReuse::Disabled || !cache_->terminalEnabled()) return;
+    auto &content = seats_.at(static_cast<std::size_t>(slot)).content;
+    if (!binding || binding->position() != static_cast<int>(content.tokens.size()))
+        throw std::logic_error("Terminal logits belong to the last token of a prompt");
+    if (!content.terminal) content.terminal = cache_->keepTerminal(logits);
 }
 
-bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
+bool PooledServingSlotOwner::retire(int slot, std::string &error)
 {
     error.clear();
-    if (slot < 0 || slot >= slots_)
-    {
-        error = "pooled slot out of range: " + std::to_string(slot);
-        return false;
-    }
-    auto *binding = bindingFor(slot);
+    const auto *binding = bindingFor(slot);
     if (!binding) return true;
-    const int rows = binding->position();
-    const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    // Only the PROMPT boundary is retained: retainRam() shares its complete
-    // pages and copies a clipped one, so generated rows stay private.
-    const int prompt_rows = static_cast<int>(prompt_tokens_[static_cast<std::size_t>(slot)].size());
-    if (prompt_rows <= 0 || prompt_rows > rows)
+    auto &content = seats_[static_cast<std::size_t>(slot)].content;
+    if (content.tokens.size() > static_cast<std::size_t>(binding->position()))
     {
-        error = "pooled demotion has no valid prompt boundary (" +
-                std::to_string(prompt_rows) + " of " + std::to_string(rows) + " rows)";
+        error = "a completed request holds " + std::to_string(binding->position()) + " of " +
+            std::to_string(content.tokens.size()) + " prompt tokens";
         return false;
     }
-    if (reuse_ == PooledPrefixReuse::Enabled)
-    {
-        // A clipped last page needs one frame of its own; an older idle
-        // prompt gives it up before this one is lost.
-        if (prompt_rows % page_tokens_) (void)flow_->reclaimIdleFrames(1);
-        if (!flow_->retainRam(ns, prefix,
-                prompt_tokens_[static_cast<std::size_t>(slot)], *binding, prompt_rows))
-        {
-            // The request itself is complete and correct. Retention is
-            // optional: under pressure the prompt is simply not cached.
-            PerfStatsCollector::addCounter("prefix_kv", "pooled_retain_skips", 1.0, "pooled_prefix", "cpu");
-            releaseSlot(slot);
-            return true;
-        }
-        (void)flow_->dropHolder(ns, prefix);
-    }
-    clearSeat(slot);
-    flow_->publishOccupancy();
+    if (reuse_ == PooledPrefixReuse::Enabled) cache_->retain(std::move(content), *binding);
+    close(slot);
+    cache_->publishOccupancy();
     return true;
-}
-
-void PooledServingSlotOwner::clearSeat(int slot) noexcept
-{
-    const auto [live_ns, live_prefix] = identities_[static_cast<std::size_t>(slot)];
-    if (live_ns || live_prefix)
-        flow_->unregisterLiveStem(live_ns, live_prefix, slot);
-    instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
-    if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
-    identities_[static_cast<std::size_t>(slot)] = {0, 0};
-    prompt_tokens_[static_cast<std::size_t>(slot)].clear();
-    peak_rows_[static_cast<std::size_t>(slot)] = 0;
-    checkpoint_plans_[static_cast<std::size_t>(slot)].clear();
 }
 
 void PooledServingSlotOwner::releaseSlot(int slot)
 {
-    if (slot < 0 || slot >= slots_)
-        return;
-    // Cancellation path: drop exactly this slot's holder (the record stays
-    // protected while co-holders remain) and close the seat.
-    const auto [record_ns, record_prefix] = identities_[static_cast<std::size_t>(slot)];
-    if (record_ns || record_prefix)
-    {
-        auto *rec = flow_->record(record_ns, record_prefix);
-        if (rec != nullptr)
-        {
-            (void)flow_->dropHolder(record_ns, record_prefix);
-            rec = flow_->record(record_ns, record_prefix);
-            // A cold record with no content and no holders is a zombie: close
-            // it so the same prefix re-admits fresh (never a duplicate
-            // refusal on retired metadata).
-            if (rec != nullptr && rec->holders == 0 && rec->head_extents.empty() &&
-                rec->tail_extents.empty() && rec->pending_retire.empty() &&
-                rec->stored_rows == 0 && !rec->ram)
-                (void)flow_->removeRecord(record_ns, record_prefix);
-        }
-    }
-    clearSeat(slot);
-    flow_->publishOccupancy();
+    if (!bindingFor(slot) && !shiftedBindingFor(slot)) return;
+    close(slot);
+    cache_->publishOccupancy();
 }
 } // namespace llaminar2

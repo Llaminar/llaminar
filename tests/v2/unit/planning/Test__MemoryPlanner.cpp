@@ -574,8 +574,9 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
         CPUStorageRoot<float>(3 * live / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes());
     EXPECT_LE(host + pool.total_bytes, limits.pool_cap_bytes);
     EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), pool.total_bytes);
-    EXPECT_GE(pool.disk_route->admitted_extent_membership, pool.pool_geometry.frames + 4 + 3 * 3 * 48u)
-        << "three records of three boundaries and 48 recurrent layers";
+    ASSERT_TRUE(pool.disk);
+    EXPECT_EQ(pool.disk->quota_bytes, limits.disk_cap_bytes);
+    EXPECT_EQ(pool.disk->directory, limits.disk_dir);
 
     // Idle prompts get roots of their own and share rows from 1/64 of the
     // budget; a small pool plans a shorter index.
@@ -650,7 +651,7 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
         EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
         EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::ServingResponsePool), *cfg.serving_pool_demand_bytes);
-        EXPECT_FALSE(packed->disk_route);
+        EXPECT_FALSE(packed->disk);
 
         auto &tiers = cfg.packed_cpu_serving_request->tiers;
         tiers.pool_cap_bytes = packed->total_bytes;
@@ -694,7 +695,7 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         const auto tiered = MemoryPlanner::plan(profile, {cfg});
         ASSERT_TRUE(tiered.fits());
         ASSERT_TRUE(tiered.packedCPUServingKV());
-        EXPECT_TRUE(tiered.packedCPUServingKV()->disk_route);
+        EXPECT_TRUE(tiered.packedCPUServingKV()->disk);
         EXPECT_EQ(tiered.packedCPUServingKV()->table_geometry.format, KVStorageFormat::Q16_1);
         EXPECT_EQ(tiered.devices.at(0).kv_cache_bytes(), packed->total_bytes);
         tiers.disk_cap_bytes = 1;

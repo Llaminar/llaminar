@@ -4,7 +4,6 @@
  */
 #include "execution/serving/PooledRecurrentCheckpoints.h"
 
-#include "kernels/cpu/attention/PagedKVSection.h"
 #include "memory/CPUStorageRoot.h"
 
 #include <algorithm>
@@ -69,42 +68,42 @@ namespace llaminar2
         for (std::size_t cell = images; cell-- > 0;) free_.push_back(cell);
     }
 
-    std::span<const float> PooledRecurrentCheckpointBank::image(std::size_t cell) const
-    {
-        return {slab_.data() + cell * floats_, floats_};
-    }
-
-    PooledRecurrentCheckpointBank::Image PooledRecurrentCheckpointBank::capture(int seat)
+    PooledRecurrentCheckpointBank::Image PooledRecurrentCheckpointBank::allocate()
     {
         if (free_.empty()) return {};
-        const auto cell = free_.back();
-        if (!seats_.copySeat(seat, {slab_.data() + cell * floats_, floats_}))
-            throw std::logic_error("Recurrent checkpoint capture names an unadmitted seat");
-        auto owned = std::make_unique<const std::size_t>(cell);
+        auto owned = std::unique_ptr<const Cell>(new Cell{free_.back(), {}});
         // From here the deleter owns the cell, even if the control block
         // allocation fails. free_ is reserved for every cell: no throw.
         free_.pop_back();
-        return Image(owned.release(), [this](const std::size_t *held) {
-            free_.push_back(*held);
+        return Image(owned.release(), [this](const Cell *held) {
+            free_.push_back(held->index);
             delete held;
         });
     }
 
+    PooledRecurrentCheckpointBank::Image PooledRecurrentCheckpointBank::capture(int seat)
+    {
+        auto image = allocate();
+        if (image && !seats_.copySeat(seat, {slab_.data() + image->index * floats_, floats_}))
+            throw std::logic_error("Recurrent checkpoint capture names an unadmitted seat");
+        return image;
+    }
+
+    std::span<std::byte> PooledRecurrentCheckpointBank::target(const Image &image)
+    {
+        if (!image || image.use_count() != 1)
+            throw std::logic_error("Recurrent checkpoint memory is already shared");
+        return std::as_writable_bytes(std::span(slab_.data() + image->index * floats_, floats_));
+    }
+
+    std::span<const std::byte> PooledRecurrentCheckpointBank::bytes(const Image &image) const
+    {
+        if (!image) throw std::invalid_argument("Recurrent checkpoint has no resident image");
+        return std::as_bytes(std::span(slab_.data() + image->index * floats_, floats_));
+    }
+
     bool PooledRecurrentCheckpointBank::restore(int seat, const Image &source)
     {
-        return source && seats_.loadSeat(seat, image(*source));
-    }
-
-    PagedKVSection PooledRecurrentCheckpointBank::section(const Image &source, int index,
-                                                          RecurrentPrefixBoundary boundary) const
-    {
-        if (!source) throw std::invalid_argument("Recurrent checkpoint has no resident image");
-        return seats_.packLayer(image(*source), index, boundary);
-    }
-
-    std::size_t PooledRecurrentCheckpointBank::sectionBytes(const Image &source, int index) const
-    {
-        if (!source) throw std::invalid_argument("Recurrent checkpoint has no resident image");
-        return PagedKVSectionHeader::kBytes + seats_.packedLayerBytes(image(*source), index);
+        return source && seats_.loadSeat(seat, {slab_.data() + source->index * floats_, floats_});
     }
 } // namespace llaminar2

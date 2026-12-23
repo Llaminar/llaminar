@@ -4,7 +4,7 @@
  *
  * Design §4.2/§4.3: the resident pool and its table metadata are one admitted
  * instance whose complete BOM must be checked and validated together before
- * PMA admission. This bundler combines the tier intent (optional disk route),
+ * PMA admission. This bundler combines the tier intent (optional disk tier),
  * the exact page geometry and the typed table geometry into a single
  * candidate and prices it overflow-checked. It performs NO accounting: PMA
  * remains the sole physical authority, and the caller re-validates the
@@ -15,7 +15,6 @@
  */
 #pragma once
 #include "execution/config/RuntimeConfig.h"
-#include "execution/prefix_cache/PagedKVDiskRoute.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "planning/PagedKVPoolGeometry.h"
 #include "planning/PhysicalPagePool.h"
@@ -24,6 +23,13 @@
 
 namespace llaminar2
 {
+/** @brief Where cached prompts go below RAM. */
+struct PooledDiskTier
+{
+    std::string directory;       ///< Engine-owned; one per model artifact, codec and KV geometry.
+    std::size_t quota_bytes = 0; ///< Largest size of everything the server keeps there.
+};
+
 /** @brief Startup-owned block-transaction seats for a CPU serving instance. */
 struct PagedKVForwardWorkspacePlan
 {
@@ -60,21 +66,8 @@ struct PagedKVInstancePlan
     CPUFP32PagedKVTableGeometry table_geometry;
     std::size_t total_bytes = 0; ///< Pool, table and enabled forward storage physical BOM.
     std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Sealed serving workspace geometry.
-    /**
-     * @brief The validated composed disk route (quota + membership + exact
-     * directory); present exactly when the tier's disk is enabled. The
-     * membership is checked against the planned geometry's typed need =
-     * frames + one in-flight write + one pending replacement + one retained
-     * old generation + one journal/rounding record; the quota is checked to
-     * hold at least one rounded extent of the admitted frame geometry.
-     * Quota floor note: the floor uses the pool frame bytes WITHOUT the
-     * archive header (a lower bound on the true serialized extent the store
-     * charges = header + payload, rounded). A per-section put can still
-     * refuse when the exact serialized size crosses the block boundary; that
-     * per-put refusal is precise and numeric — an impossible composed route
-     * still fails closed in planning, never at a silent boundary.
-     */
-    std::optional<PagedKVDiskRoute> disk_route;
+    /** @brief The disk tier, present exactly when one is configured. Its quota holds at least one page. */
+    std::optional<PooledDiskTier> disk;
     /** @brief Complete-seat recurrent images priced beside the pool on the
      * PrefixHostTier line (hybrid prefix reuse only). Zero is valid: every
      * request then prefills fresh. */
@@ -89,7 +82,7 @@ struct PagedKVInstancePlan
 
 /**
  * @brief Bundle one candidate from the typed tier intent and exact policy.
- * @param config Authoring tier intents (optional disk route).
+ * @param config Authoring tier intents (optional disk tier).
  * @param remaining PRef-resolved remaining budget (pool bytes after non-pool
  *        BOM; `capped` bounds it for planner-owned geometry tests).
  * @param policy Exact geometric policy for frames/table/banks.
@@ -109,7 +102,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
  * @param mandatory Fully merged non-KV demand for the original CPU allocator; no ring charge.
  * @param config Resolved limits: a positive pool cap is the exact complete
  *        instance bound and must fit the remaining bytes (never clamped);
- *        zero takes all remaining bytes. Optional disk route.
+ *        zero takes all remaining bytes. Optional disk tier.
  * @param geometry Physical block and compute chunk sizes.
  * @param seats Number of admitted serving seats.
  * @param context Maximum context rows per seat.
@@ -128,7 +121,7 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
 /** @brief The main and MTP-shifted pool instances of one CPU serving participant. */
 struct PackedCPUServingRolePlans
 {
-    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk route.
+    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk tier.
     PagedKVInstancePlan shifted; ///< MTP predictor history (role Shifted), RAM only.
 };
 

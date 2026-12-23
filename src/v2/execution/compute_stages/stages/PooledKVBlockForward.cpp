@@ -26,6 +26,16 @@ std::size_t cellBytes(std::size_t count)
     return count * sizeof(T);
 }
 
+/** @brief Add the bytes of the next layer, joined to the previous piece when memory continues. */
+template <typename Byte>
+void addPiece(std::vector<std::span<Byte>> &pieces, std::span<Byte> bytes)
+{
+    if (!pieces.empty() && pieces.back().data() + pieces.back().size() == bytes.data())
+        pieces.back() = {pieces.back().data(), pieces.back().size() + bytes.size()};
+    else
+        pieces.push_back(bytes);
+}
+
 /** @return Native K row width; one interleaved token row contains K followed by V. */
 std::size_t nativeRowWidth(int heads, int dimension)
 {
@@ -508,11 +518,99 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
 }
 
 PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward &owner,
-    CPUFP32PagedKVTable::Snapshot snapshot, int rows)
+    CPUFP32PagedKVTable::Snapshot snapshot, int rows, PagedKVSnapshotRef producer)
     : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
-      producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_),
+      producer_(producer), rows_(rows), heads_(owner.heads_),
       dimension_(owner.dimension_), block_(owner.block_), format_(owner.format()), role_(owner.role())
 {
+}
+
+PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const ResidentPrefix &like,
+    CPUFP32PagedKVTable::Snapshot snapshot, int rows)
+    : snapshot_(std::move(snapshot)), table_(like.table_), pool_(like.pool_),
+      producer_(like.producer_), rows_(rows), heads_(like.heads_),
+      dimension_(like.dimension_), block_(like.block_), format_(like.format_), role_(like.role_)
+{
+}
+
+std::vector<std::span<const std::byte>> PooledKVBlockForward::ResidentPrefix::pageBytes(std::size_t page) const
+{
+    const auto &content = *snapshot_.pageAt(page);
+    std::vector<std::span<const std::byte>> pieces;
+    for (std::size_t layer = 0; layer < pool_->geometry().layers; ++layer)
+        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}));
+    return pieces;
+}
+
+std::optional<PooledKVBlockForward::ResidentPrefix> PooledKVBlockForward::ResidentPrefix::firstPages(
+    std::size_t pages) const
+{
+    if (!pages || pages > static_cast<std::size_t>(rows() / block_))
+        throw std::invalid_argument("A resident prefix can be cut only to some of its whole pages");
+    auto update = table_->tryBeginUpdate();
+    if (!update) return std::nullopt;
+    update->retainFullPrefix(snapshot_, pages);
+    return ResidentPrefix(*this, update->commit(), static_cast<int>(pages) * block_);
+}
+
+std::optional<PooledKVBlockForward::ResidentImport> PooledKVBlockForward::importResident(
+    std::shared_ptr<const ResidentPrefix> head, int rows) const
+{
+    const int resident = head ? head->rows() : 0;
+    if (rows <= resident || resident % block_ ||
+        (head && (head->table_ != &table_ || head->pool_ != &pool_ || head->role() != role())))
+        throw std::invalid_argument("A resident import extends whole pages of the same pool");
+    ResidentImport import;
+    import.geometry_ = this;
+    import.head_ = std::move(head);
+    import.first_page_ = static_cast<std::size_t>(resident / block_);
+    import.rows_ = rows;
+    const auto pages = static_cast<std::size_t>(1 + (rows - 1) / block_) - import.first_page_;
+    import.grant_ = pool_.tryAdmit(pages);
+    if (!import.grant_) return std::nullopt;
+    import.writes_.reserve(pages);
+    for (int at = resident; at < rows; at += block_)
+    {
+        auto write = import.grant_->prepareFreshWrite(import.grant_->assignFrame(),
+            static_cast<std::size_t>(std::min(block_, rows - at)) * token_stride_);
+        if (!write) throw std::logic_error("A granted import frame cannot open its write");
+        import.writes_.push_back(std::move(*write));
+    }
+    return import;
+}
+
+std::vector<std::span<std::byte>> PooledKVBlockForward::ResidentImport::pageTarget(std::size_t page)
+{
+    auto &write = writes_.at(page - first_page_);
+    std::vector<std::span<std::byte>> pieces;
+    for (std::size_t layer = 0; layer < geometry_->pool_.geometry().layers; ++layer)
+        addPiece(pieces, write.transferTarget(PhysicalPagePool::FrameLayer{layer}));
+    return pieces;
+}
+
+std::optional<PooledKVBlockForward::ResidentPrefix> PooledKVBlockForward::ResidentImport::commit()
+{
+    const auto &seat = *geometry_;
+    auto update = seat.table_.tryBeginUpdate(writes_.size());
+    if (!update) return std::nullopt;
+    if (head_) update->retainFullPrefix(head_->snapshot(), first_page_);
+    int at = static_cast<int>(first_page_) * seat.block_;
+    for (auto &write : writes_)
+    {
+        write.completeTransfer();
+        auto page = write.commit();
+        at += seat.block_;
+        if (at <= rows_)
+            update->appendShared(page.share(), seat.heads_, seat.dimension_);
+        else
+            update->append(CPUNativeKVPage(std::move(page), seat.heads_, seat.dimension_, seat.format()));
+    }
+    ResidentPrefix backing(seat, update->commit(), rows_, {});
+    // The published root owns the frames now.
+    writes_.clear();
+    grant_.reset();
+    head_.reset();
+    return backing;
 }
 
 std::optional<PooledKVBlockForward::ResidentPrefix>
@@ -546,7 +644,7 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
         backing->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     auto snapshot = backing->commit();
-    auto result = ResidentPrefix(*this, std::move(snapshot), rows);
+    auto result = ResidentPrefix(*this, std::move(snapshot), rows, current_.ref);
     // The private clipped page is now owned by the snapshot; the transient
     // grant has no unassigned frames left.
     return result;

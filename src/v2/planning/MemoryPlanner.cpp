@@ -3167,11 +3167,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             packed->terminal_rows = terminal_rows;
             packed->recurrent_checkpoint_images = images;
             packed->retained_state_bytes = terminal_bytes + image_bytes;
-            // The disk index covers every retained record and one replacement.
-            if (packed->disk_route)
-                packed->disk_route->admitted_extent_membership += (cfg.batch_size + packed->idle_prefixes + 1) *
-                    (attention_layers + 2 + (images ? images_per_record : 0) *
-                        static_cast<std::size_t>(profile.mainLayerCount() - attention_layers));
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
         }

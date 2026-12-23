@@ -206,12 +206,14 @@ explicitly, and one device-free test covers the interim refusal.
    compatible combination that is shared under a lock, entries that survive a
    restart, and no disk I/O on the inference thread.
    State on this branch: item 3 is done (TTL, sharing across keys,
-   `cached_tokens`), and D1–D5 are closed. Entries survive a restart: each
-   record ends with a typed manifest, and startup adopts complete records of
-   the same build and removes the rest. Two parts are open. Servers with one
-   identity do not share a subdirectory: each locks its own numbered one.
-   Disk reads and writes still run on the inference thread, so a demotion or
-   a disk hit delays the other running requests.
+   `cached_tokens`), and D1–D5 are closed. `PooledPrefixStore` is one file of
+   page-sized slots per server. Its worker thread does all reads and writes,
+   directly between frames and the file. `PooledPrefixCache` owns the index,
+   the release order (exactly the missing pages, last page first, shared pages
+   once) and both directions of movement; a request that needs the disk waits
+   in its seat while the others run. Entries survive a restart. One part is
+   open: servers with one identity use one subdirectory but do not see each
+   other's entries.
 5. **Pressure (design §9).** The completion plan decides admission, and
    pressure ends in a wait or a refusal. At the pin the plan-based admission
    calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from
@@ -473,7 +475,8 @@ Added by this PR and used by no production code:
 | `suspendServingRequest`, `restoreServingRequest` | Defined on the runner; no call site |
 | `tryAdmitWithWitness` | Called only from `PageTableAdmission.cpp`, which nothing uses |
 | `extendWithWitness`, `tryAdmitTogether`, `closeReaders`, `ServingSession::setPressureProbe` | No call site |
-| `PooledKVPrefixFlow::demoteTail`, `planTailFirstDemotion`, `executePagedDemotionPlan`, `PagedKVArchiveStore::cleanOrphanedTemps` | No call site |
+| `PagedKVArchive.*`, `PagedKVSection.h`, `CPUFP32PagedKVTable::Update::attachArchivedPrefix`, `PooledKVBlockForward::exportLayer`/`importPrefix` | Only tests, since `PooledPrefixStore` moves page bytes |
+| `EffectiveUseOrdering.*` and the table's `touchEffectiveUse` family | Written by every prefix attach, read by nothing |
 
 Each of these gets its first production caller in the step that needs it, or
 is deleted now and returns with that caller. The check was by include and by

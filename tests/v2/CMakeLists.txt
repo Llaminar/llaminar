@@ -18797,7 +18797,7 @@ add_v2_test(V2_Integration_PrefixArchiveMaintenanceWriter
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixArchiveMaintenanceWriter)
 
-add_executable(v2_test_disk_prefix_storage_backend unit/prefix_cache/Test__DiskPrefixStorageBackend.cpp unit/prefix_cache/Test__DiskExtentQuota.cpp)
+add_executable(v2_test_disk_prefix_storage_backend unit/prefix_cache/Test__DiskPrefixStorageBackend.cpp)
 target_link_libraries(v2_test_disk_prefix_storage_backend llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_DiskPrefixStorageBackend
     COMMAND $<TARGET_FILE:v2_test_disk_prefix_storage_backend>
@@ -18806,39 +18806,20 @@ add_v2_test(V2_Unit_DiskPrefixStorageBackend
     NO_MODELS
 )
 
-add_executable(v2_test_paged_kv_disk_route unit/prefix_cache/Test__PagedKVDiskRoute.cpp)
-target_link_libraries(v2_test_paged_kv_disk_route llaminar2_core GTest::gtest GTest::gtest_main)
-
-add_executable(v2_test_paged_kv_archive_store unit/prefix_cache/Test__PagedKVArchiveStore.cpp)
-target_link_libraries(v2_test_paged_kv_archive_store llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_PagedKVArchiveStore
-    COMMAND $<TARGET_FILE:v2_test_paged_kv_archive_store>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Disk;Quota;Ownership;Regression"
-    MPI_PROCS 1
-    NO_MODELS
-)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVArchiveStore)
-add_v2_test(V2_Unit_PagedKVDiskRoute
-    COMMAND $<TARGET_FILE:v2_test_paged_kv_disk_route>
-    LABELS "V2;Unit;PrefixCache;Storage;Route;Tier"
-    MPI_PROCS 1
-    NO_MODELS
-)
-
-# Focused ProductionTestPreflight regression: zero-quota ledger must never
-# admit extents (checked arithmetic, no underflow admission) and impossible
-# configured disk routes must fail before any backend opens.
-add_v2_test(V2_Integration_PagedKVDiskRoute
-    COMMAND $<TARGET_FILE:v2_test_paged_kv_disk_route>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;Storage;Quota;Regression"
+# Disk tier of the pooled prefix cache: exact quota, crashes at any point,
+# restart, damage and failing I/O. The binary replaces the disk calls.
+add_executable(v2_test_pooled_prefix_store unit/prefix_cache/Test__PooledPrefixStore.cpp)
+target_include_directories(v2_test_pooled_prefix_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_pooled_prefix_store llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_PooledPrefixStore
+    COMMAND $<TARGET_FILE:v2_test_pooled_prefix_store>
+    LABELS "V2;Unit;PrefixCache;PagedKV;Disk;Quota;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-
-add_v2_test(V2_Integration_DiskExtentQuota
-    COMMAND $<TARGET_FILE:v2_test_disk_prefix_storage_backend>
-        --gtest_filter=DiskExtentQuota.*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;Storage;Quota;Regression"
+add_v2_test(V2_Integration_PooledPrefixStoreLifecycle
+    COMMAND $<TARGET_FILE:v2_test_pooled_prefix_store>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Disk;Quota;Lifecycle;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DiskExtentQuota)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledPrefixStoreLifecycle)
 add_v2_test(V2_Integration_PagedKVPoolGeometry
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
         --gtest_filter=PagedKVPoolGeometry.*
@@ -18857,13 +18838,6 @@ add_v2_test(V2_Integration_PagedKVInstanceContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;PagedKV;Instance;Admission;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVInstanceContract)
-add_executable(v2_test_pooled_kv_prefix_flow integration/prefix_cache/Test__PooledKVPrefixFlow.cpp)
-target_link_libraries(v2_test_pooled_kv_prefix_flow llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_PooledKVPrefixFlow
-    COMMAND $<TARGET_FILE:v2_test_pooled_kv_prefix_flow>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Pooled;Flow;Demotion;Restore;Trust;Ownership;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledKVPrefixFlow)
 add_executable(v2_test_pooled_binding_import unit/kernels/cpu/attention/Test__PooledBindingImport.cpp)
 target_link_libraries(v2_test_pooled_binding_import llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Integration_PooledBindingImport
@@ -18871,27 +18845,6 @@ add_v2_test(V2_Integration_PooledBindingImport
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PagedKV;Pooled;Import;Restore;Provenance;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledBindingImport)
-add_executable(v2_test_paged_kv_demotion_executor integration/prefix_cache/Test__PagedKVDemotionExecutor.cpp)
-target_link_libraries(v2_test_paged_kv_demotion_executor llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_PagedKVDemotionExecutor
-    COMMAND $<TARGET_FILE:v2_test_paged_kv_demotion_executor>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Demotion;Executor;MoveOnce;Rollback;Ownership;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVDemotionExecutor)
-add_executable(v2_test_paged_kv_retention_demotion integration/prefix_cache/Test__PagedKVRetentionDemotion.cpp)
-target_link_libraries(v2_test_paged_kv_retention_demotion llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_PagedKVRetentionDemotion
-    COMMAND $<TARGET_FILE:v2_test_paged_kv_retention_demotion>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Retention;Demotion;TailFirst;DeficitOnly;MoveOnce;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PagedKVRetentionDemotion)
-add_executable(v2_test_retention_intent_resolver unit/prefix_cache/Test__RetentionIntentResolver.cpp)
-target_link_libraries(v2_test_retention_intent_resolver llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_RetentionIntentResolver
-    COMMAND $<TARGET_FILE:v2_test_retention_intent_resolver>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;Retention;Ordering;Parser;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RetentionIntentResolver)
 add_executable(v2_test_retention_owner unit/prefix_cache/Test__RetentionOwner.cpp)
 target_link_libraries(v2_test_retention_owner llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Integration_RetentionOwner
@@ -18899,15 +18852,6 @@ add_v2_test(V2_Integration_RetentionOwner
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Retention;Ordering;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RetentionOwner)
-add_executable(v2_test_composed_paged_kv_ram_disk_route
-    integration/prefix_cache/Test__ComposedPagedKVRamDiskRoute.cpp)
-target_link_libraries(v2_test_composed_paged_kv_ram_disk_route
-    llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Integration_ComposedPagedKVRamDiskRoute
-    COMMAND $<TARGET_FILE:v2_test_composed_paged_kv_ram_disk_route>
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;PagedKV;Disk;Route;RAM;Composed;Ownership;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ComposedPagedKVRamDiskRoute)
 add_v2_test(V2_Integration_PagedKVInstanceFactory
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
         --gtest_filter=PagedKVInstanceFactory.*

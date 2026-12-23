@@ -13,12 +13,16 @@
  * is written once, by capture(), and is immutable until its last reference is
  * dropped. Prefix records of a conversation share an image by reference.
  *
- * An image is optional cache content. When the slab is full and no idle record
+ * An image is optional cache content. When the slab is full and no idle prompt
  * can give one back, a boundary is simply not reusable; a request never fails
  * and never recomputes history to invent a checkpoint.
+ *
+ * On disk an image keeps its complete physical bytes, inactive history slots
+ * included, so a restored state is byte-identical to one that stayed in RAM.
  */
 #pragma once
 
+#include "execution/prefix_cache/PooledPrefixStore.h"
 #include "execution/serving/CPUServingRecurrentStateBank.h"
 #include "tensors/AlignedVector.h"
 
@@ -55,8 +59,14 @@ namespace llaminar2
     class PooledRecurrentCheckpointBank final
     {
     public:
+        /** @brief One slab cell. Its bytes never change once a second owner can see it. */
+        struct Cell
+        {
+            const std::size_t index;
+            mutable std::weak_ptr<const StoredExtent> stored; ///< Copy of these bytes on disk, if any.
+        };
         /** @brief Shared reference to one image; the last one returns its slab cell. */
-        using Image = std::shared_ptr<const std::size_t>;
+        using Image = std::shared_ptr<const Cell>;
 
         /**
          * @param seats Live state bank the images are copied from and to; must outlive captures.
@@ -73,17 +83,20 @@ namespace llaminar2
         Image capture(int seat);
         /** @brief Copy an image into an exclusive seat. @return False for an invalid seat or image. */
         bool restore(int seat, const Image &image);
-        /** @return One layer of an image as a typed durable section. */
-        PagedKVSection section(const Image &image, int index, RecurrentPrefixBoundary boundary) const;
-        /** @return Serialized bytes of section(), without building it. */
-        std::size_t sectionBytes(const Image &image, int index) const;
+        /** @return A cell for a state that is about to be read from disk, or empty when the slab is full. */
+        Image allocate();
+        /** @return Memory of a cell that no other owner can see yet. */
+        std::span<std::byte> target(const Image &image);
+        /** @return Complete bytes of one image. */
+        std::span<const std::byte> bytes(const Image &image) const;
+        /** @return Bytes of every image. */
+        std::size_t imageBytes() const noexcept { return floats_ * sizeof(float); }
 
         CPUServingRecurrentStateBank &seats() const noexcept { return seats_; }
         std::size_t capacity() const noexcept { return capacity_; }
         std::size_t available() const noexcept { return free_.size(); }
 
     private:
-        std::span<const float> image(std::size_t cell) const;
         CPUServingRecurrentStateBank &seats_;
         const std::size_t capacity_;
         const std::size_t floats_; ///< Complete seat extent.

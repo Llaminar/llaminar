@@ -25,6 +25,10 @@
 #pragma once
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace llaminar2
 {
@@ -261,6 +265,12 @@ public:
         {
             return rows() ? (static_cast<std::size_t>(rows_) + block_ - 1) / static_cast<std::size_t>(block_) : 0;
         }
+        /** @return The pool frame that holds one page. */
+        PhysicalPagePool::FrameHandle frame(std::size_t page) const { return snapshot_.pageAt(page)->frameIdentity(); }
+        /** @return The valid bytes of one page in layer order; a full page is one span. */
+        std::vector<std::span<const std::byte>> pageBytes(std::size_t page) const;
+        /** @return The first @p pages whole pages as a backing of their own, or empty without a free root. */
+        std::optional<ResidentPrefix> firstPages(std::size_t pages) const;
         /**
          * @brief Export one named layer of the backing exactly.
          * @return A provenance-free section of the retained snapshot; the
@@ -270,15 +280,51 @@ public:
     private:
         friend class PooledKVBlockForward;
         ResidentPrefix(const PooledKVBlockForward &owner,
-            CPUFP32PagedKVTable::Snapshot snapshot, int rows);
+            CPUFP32PagedKVTable::Snapshot snapshot, int rows, PagedKVSnapshotRef producer);
+        /** @brief Another root with the geometry and producer of @p like. */
+        ResidentPrefix(const ResidentPrefix &like, CPUFP32PagedKVTable::Snapshot snapshot, int rows);
         CPUFP32PagedKVTable::Snapshot snapshot_;
-        const CPUFP32PagedKVTable *table_;
+        CPUFP32PagedKVTable *table_;
         const PhysicalPagePool *pool_;
         PagedKVSnapshotRef producer_;
         int rows_, heads_, dimension_, block_;
         KVStorageFormat format_;
         PagedKVPageRole role_;
     };
+    /**
+     * @brief Unpublished pages that extend a resident head, filled by another thread.
+     *
+     * The frames are private until commit() publishes the head and the new
+     * pages as one backing. Dropping the import returns them. It must outlive
+     * every transfer into pageTarget().
+     */
+    class ResidentImport final
+    {
+    public:
+        /** @return First page this import brings. */
+        std::size_t firstPage() const noexcept { return first_page_; }
+        /** @return Pages of the finished backing. */
+        std::size_t endPage() const noexcept { return first_page_ + writes_.size(); }
+        /** @return Memory for the valid bytes of one new page, in layer order. */
+        std::vector<std::span<std::byte>> pageTarget(std::size_t page);
+        /** @brief Publish after every page was filled. @return Empty without a free root. */
+        std::optional<ResidentPrefix> commit();
+    private:
+        friend class PooledKVBlockForward;
+        ResidentImport() = default;
+        const PooledKVBlockForward *geometry_ = nullptr; ///< Any admitted seat; only its fixed geometry is read.
+        std::shared_ptr<const ResidentPrefix> head_;
+        std::size_t first_page_ = 0;
+        int rows_ = 0;
+        std::optional<PhysicalPagePool::Grant> grant_;
+        std::vector<PhysicalPagePool::AppendPlan> writes_; ///< Declared last: every write retires before its grant.
+    };
+    /**
+     * @brief Take the frames that extend @p head to @p rows rows.
+     * @param head Whole resident pages, or null to start at the first row.
+     * @return Empty when the frames are not free; nothing changed then.
+     */
+    std::optional<ResidentImport> importResident(std::shared_ptr<const ResidentPrefix> head, int rows) const;
     /**
      * @brief Retain exactly @p rows of completed whole blocks, excluding all suffix frames.
      * @return An owned backing, or empty on invalid shape or root pressure; the seat is unchanged.

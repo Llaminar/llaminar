@@ -112,19 +112,10 @@ namespace llaminar2
 
         // The pool's completion plan decides which requests grow now, by the
         // verifier rows each round stages. Held requests keep their state.
-        std::vector<std::size_t> order(rows.size());
-        for (std::size_t i = 0; i < rows.size(); ++i) order[i] = i;
-        if (executor_.pooledConfigured())
-        {
-            std::vector<int> plan_slots;
-            std::vector<std::vector<int>> plan_rows;
-            for (std::size_t i = 0; i < rows.size(); ++i)
-            {
-                plan_slots.push_back(rows_[rows[i]].slot);
-                plan_rows.emplace_back(static_cast<std::size_t>(depths[i]) + 1, rows_[rows[i]].last_token);
-            }
-            order = executor_.pooledStepPlan(plan_slots, plan_rows);
-        }
+        std::vector<std::vector<int>> verifier_rows;
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            verifier_rows.emplace_back(static_cast<std::size_t>(depths[i]) + 1, rows_[rows[i]].last_token);
+        const auto order = planRows(rows, verifier_rows);
 
         std::vector<int32_t> drafts;
         std::vector<int32_t> verifier;

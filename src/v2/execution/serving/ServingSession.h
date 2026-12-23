@@ -13,7 +13,8 @@
  *
  * Step order (one call to step()):
  *  1. apply cancellations (queued requests finish at once);
- *  2. admit queued requests into free slots, restoring cached prefixes;
+ *  2. continue requests that waited for cached pages, then admit queued
+ *     requests into free slots, restoring cached prefixes;
  *  3. decide from retained logits where allowed (forced token, unpaced or
  *     granted), committing tokens and finishing on stop/length;
  *  4. one decode forward (one token per row), then one prefill transaction
@@ -22,6 +23,11 @@
  *  5. retire finished rows, freeing their slots.
  * A failed shared forward fails every resident and queued request and seals
  * the session.
+ *
+ * Disk work of the prefix cache runs beside the steps. A request whose cached
+ * pages are still being read, or whose next page is still being freed, skips
+ * steps while the others continue. When nobody can continue, the session has no
+ * runnable work until that disk work finishes.
  */
 #pragma once
 
@@ -82,63 +88,13 @@ namespace llaminar2
         virtual int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
                                             PrefixLookupResult &admission) = 0;
         /**
-         * @brief Whether this executor serves through the pooled paged-KV
-         * path (R52, F2): when TRUE the session uses ONLY pooledAdmit for
-         * prefix admission/restore — a pooled refusal is a precise request
-         * error, NEVER a silent ring-restore fallback inside a pooled
-         * session. When FALSE the ring path is used exclusively.
+         * @brief The seats of the paged KV pool, or null when each slot owns a ring.
+         *
+         * Fixed for the life of the session. With a pool, only its seats
+         * decide about admission, prefixes and the rows of a step; the ring
+         * prefix calls are never used, also not after a refusal.
          */
-        virtual bool pooledConfigured() const { return false; }
-
-        /**
-         * @brief POOLED slot admission (R52): when the runner serves through
-         * the composed paged-KV instance the session calls this INSTEAD of
-         * the ring prefix restore. The executor admits the retention record
-         * (flow.admit with the resolver's single typed path) and, on a hit,
-         * restores the stored prefix into the slot's pooled binding.
-         * @return true = the slot is pooled (set @p restored_tokens to the
-         *         restored prefix row count; the remaining prompt prefills
-         *         through the pooled single row-batch); false = pooled
-         *         serving is not configured on this executor and the caller
-         *         keeps the ring path (no fallback: the mode is chosen once
-         *         by configuration, never per request).
-         */
-        virtual bool pooledAdmit(int slot, std::uint64_t request_id,
-                                 std::string_view retention,
-                                 const std::vector<int32_t> &prompt,
-                                 int &restored_tokens,
-                                 PooledServingObservation &observation)
-        {
-            (void)slot; (void)request_id; (void)retention;
-            (void)prompt;
-            restored_tokens = 0;
-            observation = PooledServingObservation{};
-            return false;
-        }
-        /** @brief Publish real prefill logits, never a sampled token or decode row. */
-        virtual bool publishPooledTerminal(int, std::span<const float>) { return true; }
-
-        /** @brief Bound a prefill step so it ends where recurrent state must be saved. */
-        virtual std::size_t pooledPrefillChunk(int, std::size_t, std::size_t chunk) const { return chunk; }
-
-        /** @brief Retain the completed prompt before releasing a pooled seat. */
-        virtual bool pooledDemote(int slot) { (void)slot; return true; }
-
-        /**
-         * @brief Whether a queued request that can reach @p peak_rows KV rows may start now.
-         * @param reason Set when the request must wait or can never fit.
-         * An executor without a pool admits every request.
-         */
-        virtual PooledAdmission pooledAdmission(int peak_rows, std::string &reason) = 0;
-        /** @brief Record the peak KV rows of the request just admitted on @p slot. */
-        virtual void pooledBindPeak(int slot, int peak_rows) = 0;
-        /**
-         * @brief Rows of a shared forward that may run without breaking the pool's completion plan.
-         * @return Indices into @p slots in input order; an executor without a
-         *         pool returns everyRow(slots.size()).
-         */
-        virtual std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
-            const std::vector<std::vector<int>> &rows) = 0;
+        virtual IPooledServingSeats *pooledSeats() const = 0;
         /**
          * @brief True when the last forwardServingRows() refused before submitting anything.
          *
@@ -146,14 +102,6 @@ namespace llaminar2
          * request of that step instead of sealing the session.
          */
         virtual bool servingStepRefusedBeforeSubmission() const = 0;
-        /** @return The indices 0..@p rows-1: every row of a step runs. */
-        static std::vector<std::size_t> everyRow(std::size_t rows)
-        {
-            std::vector<std::size_t> all(rows);
-            for (std::size_t i = 0; i < rows; ++i) all[i] = i;
-            return all;
-        }
-
         /** @brief Archive a slot's consumed prompt; see IInferenceRunner. */
         virtual bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
                                              const std::vector<int32_t> &prompt) = 0;
@@ -340,6 +288,12 @@ namespace llaminar2
         bool restore(ServingContinuationManifest &&manifest, std::string &error);
 
         bool idle() const noexcept { return rows_.empty() && queue_.empty(); }
+        /**
+         * @brief Whether the next step can make progress.
+         *
+         * False while every request waits for a grant, for another request or
+         * for disk work. A command or finished disk work changes that.
+         */
         bool hasRunnableWork() const;
         ServingBatchOccupancy occupancy() const noexcept
         {
@@ -388,18 +342,30 @@ namespace llaminar2
             int grant = 0;                   ///< Paced tokens still allowed.
             std::deque<int32_t> forced;      ///< Tokens to commit instead of sampling.
             bool cancelled = false;
+            bool loading = false;            ///< The seat still waits for its cached prefix.
+            bool held = false;               ///< The pool left this row out of the last step.
+            std::string failure;             ///< Why the row ends at the next retirement; empty while healthy.
             int cached_prompt_tokens = 0;    ///< Prompt tokens restored from the prefix cache.
-            int prefix_matched_blocks = 0;   ///< §8.3 matched logical blocks.
+            int prefix_matched_blocks = 0;   ///< Matched cache pages.
             bool pooled_lookup_enabled = false; ///< Independent of the ring lookup/harvest contract.
-            bool pooled_hit = false;         ///< §8.3 pooled hit observation.
+            bool pooled_hit = false;         ///< The prefix came from the pool.
             bool recurrent_restored = false; ///< The hit restored recurrent state too.
-            std::string pooled_source_tier;  ///< §8.3 pooled source tier ("disk"/"-").
+            std::string pooled_source_tier;  ///< "ram", "disk" or "-".
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
             std::vector<int32_t> sampler_decisions; ///< Every committed decision (RNG history).
             Sampler::State sampler_state;           ///< Exact RNG/penalty/DRY state (P4).
             /// Per-request MTP state: seed authorship from admission, law and learner from the first round.
             MTPRequestState mtp;
         };
+
+        /**
+         * @brief Record what a ready seat restored, so that the row can continue from there.
+         * @return False when the reported prefix contradicts itself.
+         */
+        bool adoptPrefix(Row &row, const PooledServingObservation &seen);
+        /** @brief Let the pool choose which rows of a step run now, and mark the others as held. */
+        std::vector<std::size_t> planRows(const std::vector<std::size_t> &rows,
+                                          const std::vector<std::vector<int>> &tokens);
 
         /** @brief Step-local channels the MTP window writes (ServingMTPWindow.cpp). */
         struct MTPStepChannels
@@ -500,6 +466,7 @@ namespace llaminar2
         /// PMA claim backing decision_logits_ (released after the store is freed).
         std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage_;
         std::string failure_;
+        bool stalled_ = false; ///< The last step changed nothing, and no command arrived since.
         std::shared_ptr<IServingTraceRecorder> recorder_;
     };
 } // namespace llaminar2
