@@ -15,12 +15,10 @@ import textwrap
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = REPO_ROOT / "scripts" / "run_mtp_iteration_benchmark_matrix.sh"
-# The script notes `git status` in its metadata, which no test here reads. Its
-# search for untracked files takes a second per run on a slow checkout, such as
-# a bind mount, and these tests run the script about twenty times. It must not
-# lock the index either: a test killed at its time limit would leave the lock.
-os.environ.update(GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_COUNT="1",
-                  GIT_CONFIG_KEY_0="status.showUntrackedFiles", GIT_CONFIG_VALUE_0="no")
+# The script notes the commit and `git status` in its metadata, which no test
+# here reads. On a bind-mounted checkout one status can take seconds and lock
+# the index, so these tests use the script's path for a missing repository.
+os.environ["GIT_DIR"] = os.devnull
 
 
 class MTPIterationBenchmarkMatrixTest(unittest.TestCase):
