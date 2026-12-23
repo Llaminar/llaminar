@@ -14,8 +14,8 @@
  * and a longer queue would delay every short dependent request. Every value is computed by the chains and folds of the program with phases
  * (CUDADeepSeekV4DecodePreSum.inc), so all results keep their bits.
  *
- * Requires what DeepSeekV4DecodePreSum.h admits for DecodeAttentionLayout::HopperFlow: SM90, BF16 projections, four output groups and three
- * resident blocks on enough SMs. Included after the ingress, output and sparse operand definitions.
+ * Requires what DeepSeekV4DecodePreSum.h admits for DecodeAttentionLayout::HopperFlow: SM90, prepared FP8 planes, E4M3 index keys, four output
+ * groups and three resident blocks on enough SMs. Included after the ingress, output and sparse operand definitions.
  */
 #pragma once
 #include "CUDADeepSeekV4FlowShortlist.cuh"
@@ -29,7 +29,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
 {
     namespace held = held_columns;
     namespace sparse = cuda_detail::pre_sum;
-    enum class Keys { None, E4M3, MXFP4 };
     enum Event : unsigned
     {
         Hidden, QueryA, IndexState, RawState, States, IndexCommit, IndexQuery, IndexHeads, Scores, QueryB, Heads, Fold, Folded,
@@ -433,19 +432,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) bytes[lane + 32u * r] = qat::encodeE4M3(x[r] / scale);
     }
-    /** @brief Pack one finished index head in the layout that the scorers read. */
-    template <Keys Kind>
-    __device__ __forceinline__ void packIndexHead(float *partial, unsigned head, const cuda_detail::HeadNormRopeTileScratch &s)
-    {
-        if constexpr (Kind == Keys::E4M3)
-        {
-            if (threadIdx.x < 32)
-                cuda_detail::packHopperIndexerHead(s.head, reinterpret_cast<std::uint8_t *>(partial + sparse::kQueryCodes + head * 32),
-                                                   partial + sparse::kQueryScales + head);
-        }
-        else if constexpr (Kind == Keys::MXFP4)
-            sparse::packIntegerHead(s.head, partial, head);
-    }
     /** @brief Split one finished query head into the exact BF16 fragments of the key products. */
     __device__ __forceinline__ void splitQueryHead(const SparseAttentionArgs &a, unsigned task, const cuda_detail::HeadNormRopeTileScratch &s)
     {
@@ -521,7 +507,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     }
 
     // ---------------------------------------------------------------------------------------------- shortlist
-    template <Keys Kind> constexpr unsigned kKeysPerTask = Kind == Keys::MXFP4 ? 16u : 160u;
+    constexpr unsigned kKeysPerTask = 160u;
     struct ScoreBank
     {
         float dots[64][163]; // the same for the stores of the products
@@ -983,11 +969,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     }
 
     // ---------------------------------------------------------------------------------------------- the kernel
-    template <Keys Kind>
+    /** @tparam Selected Whether the layer reads a shortlist of its compressed pool. */
+    template <bool Selected>
     __device__ __forceinline__ void execute(const DecodeIngressArgs &args, const ResidentSparseDecode &sparseArgs, const DecodeOutputArgs &after,
                                             const Weights &exact, Bank &memory, std::uint8_t *storage)
     {
-        constexpr bool Selected = Kind != Keys::None;
         const auto &a = sparseArgs.attention;
         auto &scratch = *reinterpret_cast<IngressScratch *>(storage);
         auto &teams = *reinterpret_cast<held::TeamScratch *>(storage);
@@ -1023,7 +1009,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             if (args.priorFFN.write.output && args.priorFFN.sum.endpoints)
                 ::llaminar2::cuda::inline_rank_sum::retire(args.priorFFN.sum, args.priorFFN.write.hidden);
             __syncthreads();
-            phase.await(QueryB, roles.holders()); // Its readers normalized query A themselves; the declared output follows now.
+            phase.await(Hidden, residual::kWorkers); // Its readers normalize the hidden row and query A themselves; the declared outputs follow here.
+            residual::publishHidden(args.read, memory.residual, scratch.head.sum);
+            phase.await(QueryB, roles.holders());
             cuda_detail::executeHeadNormRopeTile(args.queryBottleneck, 0, scratch.head);
         }
         else if (b >= roles.early + roles.row)
@@ -1058,9 +1046,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const RowMatrices<Selected> matrices{args, exact};
             held::planTeams(matrices, teams, b - roles.early, roles.row);
             held::preloadTeams(matrices, teams);
+            const held::HeldGain gain(args.read.gain, teams);
             phase.await(Hidden, residual::kWorkers);
+            float2 x[16];
+            held::readTeamInput(memory.residual.collapsed, x);
+            gain.apply(x, residual::inverseRMS(args.read, x, teams.parts[0], teams.inverse), teams);
             static_assert(IndexState == QueryA + 1 && RawState == QueryA + 2 && States == QueryA + 3);
-            held::projectTeams<4>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, args.normalized.input, teams,
+            held::projectTeams<4>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
                                   [&](unsigned group) { phase.arrive(QueryA + group); });
         }
         else
@@ -1075,7 +1067,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 else residual::loadStreams(args.read.trunk, weights, b, bank);
                 residual::mix(memory.residual, tag, b, bank);
                 residual::collapse(args.read, memory.residual, tag, b, bank);
-                residual::normalize(args.read, memory.residual, tag, b, bank);
                 phase.arrive(Hidden);
             }
             // One early block holds no query columns and finishes the raw row. With a shortlist this is its leader, which has nothing to do before
@@ -1085,7 +1076,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 if constexpr (Selected)
                 {
                     phase.await(IndexState, roles.row);
-                    commitRow(fixedState<4, 128, CompressedStream::Indexer, Kind == Keys::MXFP4 ? IndexerStorage::MXFP4 : IndexerStorage::HopperE4M3>(args.compressedIndexer),
+                    commitRow(fixedState<4, 128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(args.compressedIndexer),
                               int(position), scratch.compressor);
                     phase.arrive(IndexCommit);
                 }
@@ -1107,51 +1098,32 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 const unsigned visible = position >= sparseArgs.shortlist.firstCompetitivePosition
                                              ? min((position + 1u) / 4u, static_cast<unsigned>(indexer.poolRows)) : 0u;
-                const unsigned scorers = roles.early - 1u, keys = kKeysPerTask<Kind>, busy = min(scorers, (visible + keys - 1u) / keys);
+                const unsigned scorers = roles.early - 1u, keys = kKeysPerTask, busy = min(scorers, (visible + keys - 1u) / keys);
                 if (b)
                 {
                     const unsigned own = (b - 1u) * keys; // first key of this scorer's first task
                     // Only the last key can be new in this step. Its scorer loads after the commit, all others while they wait for the query.
                     const bool fresh = completes(position) && visible && visible - 1u >= own && (visible - 1u - own) % (scorers * keys) < keys;
                     auto &bank = *reinterpret_cast<ScoreBank *>(storage);
-                    if constexpr (Kind == Keys::E4M3)
-                    {
-                        if (own < visible && !fresh) stageScoreKeys(indexer, visible, own, bank);
-                        const IndexRotation rotation(args.indexFinish);
-                        phase.await(IndexState, roles.row); // The scores need the head weights. They are ready before the query, so this wait costs nothing.
-                        phase.await(IndexQuery, roles.holders());
-                        if (threadIdx.x < 32u) finishIndexHead(args.indexFinish, b - 1u, rotation, a.partial, visible != 0u);
-                    }
-                    else
-                    {
-                        const HeadConstants constants = headConstants(args.indexFinish);
-                        phase.await(IndexState, roles.row);
-                        phase.await(IndexQuery, roles.holders());
-                        finishHead(fixedHead<128, false, ActivationQuant::HadamardFP4>(args.indexFinish), b - 1u, constants, scratch.head);
-                        if (visible) packIndexHead<Kind>(a.partial, b - 1u, scratch.head);
-                    }
+                    if (own < visible && !fresh) stageScoreKeys(indexer, visible, own, bank);
+                    const IndexRotation rotation(args.indexFinish);
+                    phase.await(IndexState, roles.row); // The scores need the head weights. They are ready before the query, so this wait costs nothing.
+                    phase.await(IndexQuery, roles.holders());
+                    if (threadIdx.x < 32u) finishIndexHead(args.indexFinish, b - 1u, rotation, a.partial, visible != 0u);
                     if (visible) phase.arrive(IndexHeads);
                     if (own < visible)
                     {
                         if (fresh)
                         {
                             phase.await(IndexCommit, 1u);
-                            if constexpr (Kind == Keys::E4M3) stageScoreKeys(indexer, visible, flow::again(own), bank);
+                            stageScoreKeys(indexer, visible, flow::again(own), bank);
                         }
                         phase.await(IndexHeads, indexHeads);
 #pragma unroll 1
                         for (unsigned first = own; first < visible; first += scorers * keys)
                         {
-                            if constexpr (Kind == Keys::E4M3)
-                            {
-                                if (first != own) stageScoreKeys(indexer, visible, first, bank);
-                                scoreWide(indexer, a.partial, visible, first, bank);
-                            }
-                            else
-                            {
-                                sparse::scoreInteger16(indexer, a.partial, visible, first, *reinterpret_cast<sparse::IntegerScores *>(storage));
-                                __syncthreads();
-                            }
+                            if (first != own) stageScoreKeys(indexer, visible, first, bank);
+                            scoreWide(indexer, a.partial, visible, first, bank);
                         }
                         phase.arrive(Scores);
                     }
@@ -1352,10 +1324,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         held::planTeams(matrix, teams, b, G);
         held::preloadTeams(matrix, teams);
         phase.await(LowRank, G);
+        float2 x[16];
+        held::readTeamInput(after.a.output, x);
         held::projectTeams<1>(matrix, [&](unsigned entry, float sum) {
             const unsigned column = entry >> 16, epoch = after.openSum(column);
             after.publish(column, sum, epoch);
-        }, after.a.output, teams);
+        }, x, teams);
         if (!b) phase.close(); // Every block has arrived at LowRank, so every block has read the launch number.
     }
 }

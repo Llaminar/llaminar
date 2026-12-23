@@ -23,6 +23,7 @@ namespace llaminar2::deepseek4
      * @param multiprocessors SMs of the device. The dataflow needs a resident block for every job.
      * @param exactWeights Whether the loader has prepared the FP8 planes of the attention projections. The arithmetic family that loads them admits
      *        CUDA participants only, so the previous FFN never arrives as an ordered broadcast of its routes, which the dataflow could not read.
+     *        It also writes E4M3 index keys, the only format that the dataflow scores.
      */
     [[nodiscard]] constexpr std::optional<DecodeAttentionLayout> decodeAttentionLayout(const DeepSeekV4MemoryGeometry &m,
         const DeepSeekV4AttentionShard &local, int ratio, int context, const DeepSeekV4StateLayout &state,
@@ -42,7 +43,7 @@ namespace llaminar2::deepseek4
             m.rope_dim != 64 || m.window != 128 ||
             (ratio == 4 && (m.index_heads != 64 || m.index_head_dim != 128 || m.index_topk != 512)))
             return DecodeAttentionLayout::GeneralPreSum;
-        if (exactWeights && static_cast<unsigned>(local.group_count) == decode_flow::PreAttentionSchedule::kGroups &&
+        if (exactWeights && (ratio != 4 || state.indexer.fp8()) && static_cast<unsigned>(local.group_count) == decode_flow::PreAttentionSchedule::kGroups &&
             decode_flow::admitsDevice(major, minor, multiprocessors)) return DecodeAttentionLayout::HopperFlow;
         return DecodeAttentionLayout::HopperPreSum;
     }

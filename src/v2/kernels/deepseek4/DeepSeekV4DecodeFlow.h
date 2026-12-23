@@ -62,7 +62,7 @@ namespace llaminar2::deepseek4::decode_flow
     {
         static constexpr unsigned kMixers = 24;
         Packet partial[kMixers + 1][kThreads]; ///< Chains of every mixer, then those of the RMS of all streams.
-        Packet square[kThreads];               ///< Chains of the RMS of the collapsed row.
+        float collapsed[4096];                 ///< Hidden row before its normalization. Every reader normalizes it itself.
     };
     /** @brief Persistent memory of the pre-attention flow. */
     struct PreAttentionBank

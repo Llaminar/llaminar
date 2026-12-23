@@ -12,16 +12,12 @@
 
 namespace llaminar2::deepseek4::cuda
 {
-    template <PreSumKeys Keys>
+    template <bool Selected>
     __device__ __forceinline__ void executePreAttentionFlow(const DecodeIngressArgs &before, const ResidentSparseDecode &a, const DecodeOutputArgs &after,
                                                             const decode_flow::PreAttentionWeights &exact, decode_flow::PreAttentionBank &memory, std::uint8_t *storage)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         visitGrid<GridRegion::PreSum>(a.visit, 1);
-        constexpr bool Selected = Keys != PreSumKeys::None;
-        constexpr auto Kind = Keys == PreSumKeys::E4M3    ? pre_attention_flow::Keys::E4M3
-                              : Keys == PreSumKeys::MXFP4 ? pre_attention_flow::Keys::MXFP4
-                                                          : pre_attention_flow::Keys::None;
         static_assert(cuda_detail::kThreads == decode_flow::kThreads && kDeepSeekV4SparseAttentionChunks == 4);
         const auto &read = before.read;
         const auto &sparse = a.attention;
@@ -38,10 +34,10 @@ namespace llaminar2::deepseek4::cuda
         if constexpr (Selected)
         {
             const auto &i = a.shortlist.indexer;
-            if (a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || i.format.fp8() != (Keys == PreSumKeys::E4M3) || i.topK != 512 ||
+            if (a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || !i.format.fp8() || i.topK != 512 ||
                 a.shortlist.work.interval != 4u) backend::invalidDeviceState();
         }
-        pre_attention_flow::execute<Kind>(before, a, after, exact, memory, storage);
+        pre_attention_flow::execute<Selected>(before, a, after, exact, memory, storage);
 #else
         backend::invalidDeviceState();
 #endif
@@ -52,21 +48,14 @@ namespace llaminar2::deepseek4::cuda
         const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::E4M3>(before, a, after, exact, *memory, storage);
-    }
-    extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionFlowCSAMXFP4(
-        const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
-        const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
-    {
-        extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::MXFP4>(before, a, after, exact, *memory, storage);
+        executePreAttentionFlow<true>(before, a, after, exact, *memory, storage);
     }
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionFlowWindowOrHCA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
         const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *memory)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionFlow<PreSumKeys::None>(before, a, after, exact, *memory, storage);
+        executePreAttentionFlow<false>(before, a, after, exact, *memory, storage);
     }
 }
 
@@ -89,6 +78,8 @@ namespace llaminar2::deepseek4::cuda
             const auto &wo = last.lowRank;
             if (!binding.flow || reinterpret_cast<std::uintptr_t>(binding.flow) % alignof(decode_flow::PreAttentionBank))
                 throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow requires its persistent bank");
+            if (binding.indexer && !binding.indexer->format.fp8())
+                throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow scores E4M3 index keys only");
             if (h.priorFFN.cohort.present())
                 throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow cannot read a route cohort");
             if (reinterpret_cast<std::uintptr_t>(wo.output) % sizeof(float2))

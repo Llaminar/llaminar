@@ -113,6 +113,7 @@ namespace llaminar2::deepseek4::cuda::held_columns
         unsigned char ring[2][kUnits][4096];
         float parts[2 * kRound][256];
         unsigned unit[2][TeamEntry::kMaxUnits], column[2][TeamEntry::kMaxColumns], end[2][TeamEntry::kGroups];
+        float inverse; ///< Normalization of an input row that this block reduces itself.
     };
     constexpr unsigned kAhead = 2; ///< Units that travel while a ring is streaming. More add no bandwidth, but every other request would wait behind them.
 
@@ -154,23 +155,59 @@ namespace llaminar2::deepseek4::cuda::held_columns
             if (n + 1u < TeamScratch::kUnits) awaitAllBut<0>();
         }
     }
+    /** @brief Read this thread's values of a row of 4096: chains 2t and 2t + 1, sixteen steps. */
+    __device__ __forceinline__ void readTeamInput(const float *row, float2 (&x)[16])
+    {
+        const auto *from = reinterpret_cast<const float2 *>(row) + (thread() & 127u);
+#pragma unroll
+        for (unsigned k = 0; k < 16; ++k) x[k] = from[k * 128u];
+    }
+    /**
+     * @brief Gains of the input row, held by a team block that normalizes the row itself.
+     * The row and all of its gains would need 64 registers per thread at once. Seven of the sixteen steps wait in the memory of the partials,
+     * which is idle until the first fold. The first partial row stays free for the reduction of the norm.
+     */
+    struct HeldGain
+    {
+        static constexpr unsigned kShared = 2u * TeamScratch::kRound - 1u;
+        float2 rest[16u - kShared];
+
+        __device__ __forceinline__ static float2 *shared(TeamScratch &s, unsigned step) { return reinterpret_cast<float2 *>(s.parts[1u + step]) + (thread() & 127u); }
+        __device__ __forceinline__ HeldGain(const float *gain, TeamScratch &s)
+        {
+            const auto *from = reinterpret_cast<const float2 *>(gain) + (thread() & 127u);
+            float2 early[kShared];
+#pragma unroll
+            for (unsigned k = 0; k < 16; ++k) (k < kShared ? early[k % kShared] : rest[(k - kShared) % (16u - kShared)]) = from[k * 128u];
+#pragma unroll
+            for (unsigned k = 0; k < kShared; ++k) *shared(s, k) = early[k];
+        }
+        /** @brief Normalize the row in the registers of the caller. Joins the block at its end, because the teams overwrite the partials at once. */
+        __device__ __forceinline__ void apply(float2 (&x)[16], float inverse, TeamScratch &s) const
+        {
+#pragma unroll
+            for (unsigned k = 0; k < 16; ++k)
+            {
+                const float2 gain = k < kShared ? *shared(s, k) : rest[(k - kShared) % (16u - kShared)];
+                x[k] = make_float2(x[k].x * inverse * gain.x, x[k].y * inverse * gain.y);
+            }
+            __syncthreads();
+        }
+    };
     struct NoGroup { __device__ __forceinline__ void operator()(unsigned) const {} };
     /**
      * @brief Project the columns of this block in order and report each group as soon as it is complete.
      * @param publish publish(matrix | number << 16, sum) stores one finished column.
-     * @param row The input row of 4096 values.
+     * @param x Input values of this thread: chains 2t and 2t + 1, sixteen steps. They return with the factors of the last block.
      * @param done done(g) runs behind the last fold of group g.
      */
     template <unsigned Groups, class Matrices, class Publish, class Done = NoGroup>
-    __device__ __forceinline__ void projectTeams(const Matrices &all, const Publish &publish, const float *row, TeamScratch &s,
+    __device__ __forceinline__ void projectTeams(const Matrices &all, const Publish &publish, float2 (&x)[16], TeamScratch &s,
                                                  const Done &done = {})
     {
         static_assert(Groups <= TeamEntry::kGroups);
         const unsigned t = thread() & 127u, team = thread() >> 7;
         const auto join = [&] { asm volatile("bar.sync %0,128;" :: "r"(team + 1u) : "memory"); };
-        float2 x[16];
-#pragma unroll
-        for (unsigned k = 0; k < 16; ++k) x[k] = reinterpret_cast<const float2 *>(row)[k * 128u + t];
         const std::uint8_t *factors = nullptr;
         const auto moveTo = [&](const std::uint8_t *next) {
             if (next == factors) return;

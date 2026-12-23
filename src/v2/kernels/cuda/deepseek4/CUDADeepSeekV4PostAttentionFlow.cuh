@@ -178,7 +178,7 @@ namespace
                             Expert expert; ///< In the last route slot: the others are filled while the half tile is computed.
                         } early;
                         Route ring[kRoutes]; ///< 51 KB. Follows the shared Gate and Up weights.
-                        unsigned char router[kRowsPerRouter][8192];
+                        struct { unsigned char router[kRowsPerRouter][8192]; float chains[256]; };
                         Team team;
                         pa::ScoredPostAttentionScratch<1024, 16, kThreads> routing;
                         rank_experts::plan_body::DescriptorTile selected;
@@ -215,12 +215,15 @@ namespace
             }
         }
         /** @brief Eight 32-lane folds, then the zero-extended warp fold: the router's own reduction tree. */
-        __device__ __forceinline__ void scoreRows(const float *hidden, unsigned first, Bank &memory, unsigned tag, Slab &s)
+        __device__ __forceinline__ void scoreRows(const HCReadArgs &h, const float (&gain)[16], unsigned first, Bank &memory, unsigned tag, Slab &s)
         {
             const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
             float x[16];
 #pragma unroll
-            for (unsigned j = 0; j < 16; ++j) x[j] = hidden[t + 256u * j];
+            for (unsigned j = 0; j < 16; ++j) x[j] = memory.residual.collapsed[t + 256u * j];
+            const float inverse = residual::inverseRMS(h, x, s.chains);
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j) x[j] = x[j] * inverse * gain[j];
             held_columns::awaitAllBut<0>();
             __syncthreads();
             const auto fold = [](float sum) {
@@ -247,13 +250,21 @@ namespace
             __syncthreads();
         }
         /** @brief quantizeDecodeRow() for the normalized row, on kPackers blocks. */
-        __device__ __forceinline__ void packHidden(const PackedDecodePostArguments &a, unsigned packer)
+        __device__ __forceinline__ void packHidden(const PackedDecodePostArguments &a, const float *collapsed, const float (&gain)[4], unsigned packer, Slab &s)
         {
             const unsigned lane = threadIdx.x & 31u, group = packer * 8u + (threadIdx.x >> 5);
             auto *const codes = reinterpret_cast<unsigned char *>(a.experts.routed.codes);
             float value[4], x[4], peak = 1e-4f;
 #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) value[i] = a.read.output[group * 128u + lane + i * 32u];
+            for (unsigned i = 0; i < 4; ++i) value[i] = collapsed[group * 128u + lane + i * 32u];
+            {
+                float all[16];
+#pragma unroll
+                for (unsigned k = 0; k < 16; ++k) all[k] = collapsed[threadIdx.x + 256u * k];
+                const float inverse = residual::inverseRMS(a.read, all, s.chains);
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) value[i] = value[i] * inverse * gain[i];
+            }
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
             {
@@ -730,7 +741,6 @@ namespace
                 residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, residual::Arriving{a.output.sum, a.output.hc.block});
                 residual::mix(memory.residual, tag, worker, s.residual);
                 residual::collapse(h, memory.residual, tag, worker, s.residual);
-                residual::normalize(h, memory.residual, tag, worker, s.residual);
                 phase.arrive(Hidden);
             }
             if (b == Schedule::kCoefficients)
@@ -738,17 +748,25 @@ namespace
                 residual::finish(h, memory.residual, tag, a.mix.output, s.fold);
                 if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
                 phase.arrive(Coefficients);
+                phase.await(Hidden, residual::kWorkers); // The readers normalize the row themselves; the declared output follows here.
+                residual::publishHidden(h, memory.residual, s.fold[0]);
             }
             if (b >= Schedule::kFirstPacker && b < Schedule::kFirstPacker + kPackers)
             {
+                float gain[4];
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) gain[i] = h.gain[((b - Schedule::kFirstPacker) * 8u + (t >> 5)) * 128u + (t & 31u) + i * 32u];
                 phase.await(Hidden, residual::kWorkers);
-                packHidden(a, b - Schedule::kFirstPacker);
+                packHidden(a, memory.residual.collapsed, gain, b - Schedule::kFirstPacker, s);
                 phase.arrive(Packed);
             }
             if (b >= Schedule::kFirstRouter && b < Schedule::kFirstRouter + kRouters)
             {
+                float gain[16];
+#pragma unroll
+                for (unsigned j = 0; j < 16; ++j) gain[j] = h.gain[t + 256u * j];
                 phase.await(Hidden, residual::kWorkers);
-                scoreRows(h.output, (b - Schedule::kFirstRouter) * kRowsPerRouter, memory, tag, s);
+                scoreRows(h, gain, (b - Schedule::kFirstRouter) * kRowsPerRouter, memory, tag, s);
             }
             if (b == Schedule::kRanker)
             {

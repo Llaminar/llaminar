@@ -79,7 +79,7 @@ namespace llaminar2::cuda::inline_rank_sum
                 for (unsigned spins = seen ? 0u : 1u;; ++spins)
                 {
                     std::uint64_t packet;
-                    if (!spins) packet = look->packet[epoch & 1u];
+                    if (!spins) packet = epoch & 1u ? look->packet[1] : look->packet[0]; // An index would force both words into local memory.
                     else asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(packet) : "l"(from) : "memory");
                     if (static_cast<unsigned>(packet >> 32) == epoch)
                     {

@@ -33,9 +33,11 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
             return decodeAttentionLayout(m, local, ratio, context, state, major, minor, sms, exact, ingress, a, b);
         };
         // Half of the output groups and enough SMs: the dataflow. Every other shard keeps the program with phases.
-        const auto hopper = count == 4 ? Layout::HopperFlow : Layout::HopperPreSum;
+        const auto dataflow = count == 4 ? Layout::HopperFlow : Layout::HopperPreSum;
         for (int ratio : {0, 4, 128})
         {
+            // MXFP4 index keys keep the program with phases, too: only the family with E4M3 keys loads the planes that the dataflow reads.
+            const auto hopper = ratio == 4 && !state.indexer.fp8() ? Layout::HopperPreSum : dataflow;
             EXPECT_EQ(layout(ratio), hopper);
             for (int sms : {-1, 0, 1, 114, 128}) EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, bf16, sms), Layout::HopperPreSum) << sms;
             for (int sms : {129, 132, 148}) EXPECT_EQ(layout(ratio, 9, 0, hot, bf16, bf16, sms), hopper) << sms;
@@ -64,8 +66,8 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         }
         --state.indexerScoreRows;
         EXPECT_FALSE(layout(4));
-        EXPECT_EQ(layout(0), hopper);
-        EXPECT_EQ(layout(128), hopper);
+        EXPECT_EQ(layout(0), dataflow);
+        EXPECT_EQ(layout(128), dataflow);
         ++state.indexerScoreRows;
         --state.csaPoolRows;
         EXPECT_FALSE(layout(4));

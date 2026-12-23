@@ -340,6 +340,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             const auto prepare = [&](const auto &in, const auto &middle, const auto &out) {
                 return backend::NativeAttentionProgram::preparePreSum(device, in, middle, out, 9u, reserve, layout);
             };
+            if (flow && !keyFmt.fp8())
+            {
+                // A complete and valid binding of the other key format. Its layers belong to the program with phases.
+                if (ratio == 4) ASSERT_THROW((void)prepare(inv, sparse, output), std::invalid_argument);
+                continue;
+            }
             auto bad = sparse;
             bad.phase = backend::NativeAttentionPhase::FixedDecodePosition;
             ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
@@ -434,9 +440,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             if (!general) ASSERT_EQ(params.sharedMemBytes, flow ? decode_flow::kSharedBytes : 46720u);
             const char *entry = nullptr;
             CUDA_OK(cudaFuncGetName(&entry, params.func));
-            if (flow) ASSERT_STREQ(entry, ratio != 4     ? "deepSeekV4PreAttentionFlowWindowOrHCA"
-                                          : keyFmt.fp8() ? "deepSeekV4PreAttentionFlowCSA"
-                                                         : "deepSeekV4PreAttentionFlowCSAMXFP4");
+            if (flow) ASSERT_STREQ(entry, ratio != 4 ? "deepSeekV4PreAttentionFlowWindowOrHCA" : "deepSeekV4PreAttentionFlowCSA");
             else ASSERT_STREQ(entry, general   ? "deepSeekV4GeneralPreSum"
                                 : ratio != 4     ? "deepSeekV4PreSumWindowOrHCA"
                                 : keyFmt.fp8() ? "deepSeekV4PreSumCSA"

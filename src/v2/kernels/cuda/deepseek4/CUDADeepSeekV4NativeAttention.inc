@@ -871,9 +871,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 validatePreAttentionFlow(std::get<PreSumArguments>(p.preSum), b, cut->projection);
                 p.flow = b.flow;
                 p.exact = b.exact;
-                function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowWindowOrHCA)
-                    : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSA)
-                                                      : reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSAMXFP4);
+                function = p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowCSA)
+                                     : reinterpret_cast<const void *>(&deepSeekV4PreAttentionFlowWindowOrHCA);
                 slab = decode_flow::kSharedBytes;
             }
             if (shared > slab) throw std::invalid_argument("DeepSeek-V4 pre-sum scratch obligation exceeds the strip bank");
