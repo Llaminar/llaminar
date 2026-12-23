@@ -321,6 +321,13 @@ public:
         /** @brief Copy the next exact fragment of the current named layer, rejecting holes and repeats. */
         void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
         /**
+         * @brief Memory of the next layer's complete write extent, to be filled in place.
+         * @throws std::logic_error When another layer is next or a part of this one was already copied.
+         */
+        std::span<std::byte> layerTarget(FrameLayer layer);
+        /** @brief Accept the bytes written into layerTarget(). */
+        void completeLayer(FrameLayer layer);
+        /**
          * @brief Memory of one layer's write extent, for a transfer on another thread.
          *
          * The plan keeps the frame exclusive, so it must outlive the transfer.

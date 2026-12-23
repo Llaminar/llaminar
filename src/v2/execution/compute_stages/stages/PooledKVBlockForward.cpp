@@ -3,7 +3,7 @@
  * @brief PMA-backed preparation, synchronous layer writes and one block-root commit.
  */
 #include "PooledKVBlockForward.h"
-#include "kernels/cpu/attention/CPUQ16PagedKVAppend.h"
+#include "kernels/cpu/attention/CPUPagedKVAppend.h"
 #include "kernels/kvcache/KVStorageLayout.h"
 #include "memory/CPUStorageRoot.h"
 #include <algorithm>
@@ -35,12 +35,6 @@ void addPiece(std::vector<std::span<Byte>> &pieces, std::span<Byte> bytes)
         pieces.push_back(bytes);
 }
 
-/** @return Native K row width; one interleaved token row contains K followed by V. */
-std::size_t nativeRowWidth(int heads, int dimension)
-{
-    return KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, heads, dimension,
-        "fp32", DeviceId::cpu()).pagePayload(1).k_bytes / sizeof(float);
-}
 }
 
 std::size_t PooledKVBlockForward::physicalBytes(std::size_t blocks, DeviceId device,
@@ -59,21 +53,15 @@ PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedK
     DeviceId device, CPUStoragePlacement placement, std::size_t max_suffix_blocks,
     int slot, int heads, int dimension)
     : pool_(pool), table_(table), max_suffix_blocks_(max_suffix_blocks), slot_(slot), heads_(heads), dimension_(dimension), block_(table.tableGeometry().page_tokens),
-      row_width_(nativeRowWidth(heads, dimension)),
-      token_stride_(KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-          heads, dimension, table.tableGeometry().format, device).pagePayload(1).totalBytes())
+      row_width_(static_cast<std::size_t>(heads) * dimension),
+      page_(KVNativeStorageLayout::forCPUPages(table.tableGeometry().format, heads, dimension).page()),
+      head_rotations_(format() == KVStorageFormat::TQ4 || format() == KVStorageFormat::TQ8 ? heads : 0)
 {
     const auto &authority = pool_.admissionAuthority();
-    const auto block_bytes = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-        heads, dimension, format(), device).pagePayload(block_).totalBytes();
-    if (format() == KVStorageFormat::Q16_1 &&
-        (dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
-            !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks()))
-        throw std::invalid_argument("Packed Q16_1 forward requires whole native head blocks within its CPU scratch bound");
     if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || slot_ < 0 ||
         max_suffix_blocks_ > table_.tableGeometry().page_capacity ||
         max_suffix_blocks_ > pool_.geometry().max_pages_per_request ||
-        pool_.geometry().layerBytes() != block_bytes)
+        pool_.geometry().layerBytes() != page_.bytes(block_))
         throw std::invalid_argument("Pooled block forward requires original authorities and exact native geometry");
     (void)physicalBytes(max_suffix_blocks_, device, placement);
     write_storage_ = CPUStorageRoot<std::byte>(cellBytes<WriteCell>(max_suffix_blocks_),
@@ -174,14 +162,13 @@ bool PooledKVBlockForward::prepare(int rows)
         }
         if (current_.live()) update_->retainFullPrefix(current_.snapshot, prior_full);
         int remaining = rows;
-        const auto stride = token_stride_;
         if (tail)
         {
             const int added = std::min(block_ - prefix_tail, remaining);
             if (extend)
             {
                 auto write = private_tail_grant_->prepareExclusiveTail(tail->frameIdentity(),
-                    *tail->privatePublication(), added * stride);
+                    *tail->privatePublication(), added * page_.rowBytes());
                 if (!write) throw std::logic_error("Admitted exclusive block tail became unavailable");
                 addWrite(std::move(*write), added, 0, std::nullopt);
                 extended_tail_ = true;
@@ -189,7 +176,7 @@ bool PooledKVBlockForward::prepare(int rows)
             else
             {
                 const auto frame = fresh_grant_->assignFrame();
-                auto write = fresh_grant_->prepareFreshWrite(frame, (prefix_tail + added) * stride);
+                auto write = fresh_grant_->prepareFreshWrite(frame, page_.bytes(prefix_tail + added));
                 if (!write) throw std::logic_error("Admitted private block copy destination became unavailable");
                 addWrite(std::move(*write), added, prefix_tail, frame);
                 copied_tail_ = tail;
@@ -200,7 +187,7 @@ bool PooledKVBlockForward::prepare(int rows)
         {
             const int added = std::min(block_, remaining);
             const auto frame = fresh_grant_->assignFrame();
-            auto write = fresh_grant_->prepareFreshWrite(frame, added * stride);
+            auto write = fresh_grant_->prepareFreshWrite(frame, page_.bytes(added));
             if (!write) throw std::logic_error("Admitted fresh block destination became unavailable");
             addWrite(std::move(*write), added, 0, frame);
             remaining -= added;
@@ -216,44 +203,62 @@ bool PooledKVBlockForward::prepare(int rows)
 }
 
 void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
-    std::span<const float> keys, std::span<const float> values, const ActivationRotation *rotation)
+    std::span<const float> keys, std::span<const float> values, const ActivationRotation *rotation,
+    const TurboQuantContext *value_rotations)
 {
     if (!update_ || native_view_ || layer.index != next_layer_ || layer.index >= pool_.geometry().layers)
         throw std::logic_error("Pooled block append requires the next named layer");
     if (keys.size() != static_cast<std::size_t>(step_rows_) * row_width_ || values.size() != keys.size())
         throw std::invalid_argument("Pooled block append requires exact live projection rows");
-    if (rotation && (format() != KVStorageFormat::Q16_1 || dimension_ % rotation->block_dim() != 0))
-        throw std::invalid_argument("Packed cache rotation requires supported Q16_1 block geometry");
-    std::size_t row = 0;
+    if (head_rotations_.empty() != !value_rotations || (value_rotations && value_rotations->head_dim() != dimension_))
+        throw std::invalid_argument("Pooled block append requires the value rotations of a tq4 or tq cache, and no others");
+    const TurboQuantContext *layer_rotations = nullptr;
+    if (value_rotations)
+    {
+        layer_rotations = &value_rotations->for_layer(static_cast<int>(layer.index));
+        layer_rotations->resolve_layer_contexts(heads_, head_rotations_.data(), head_rotations_.size());
+    }
+    // The first key of a request is the basis of all its pages, however its prompt was split.
+    std::span<const float> basis;
+    if (page_.basis_bytes)
+        basis = position_ ? std::span(reinterpret_cast<const float *>(
+            current_.snapshot.pageAt(0)->storage(layer, 0).data()), row_width_) : keys.first(row_width_);
     for (std::size_t i = 0; i < writes_; ++i)
     {
-        auto &cell = cells_[i];
-        auto &write = *cell.plan;
+        auto &write = *cells_[i].plan;
+        if (write.overlaps(std::as_bytes(keys)) || write.overlaps(std::as_bytes(values)))
+            throw std::invalid_argument("Pooled block append source aliases its exclusive destination");
+        auto target = write.layerTarget(layer);
+        const auto put = [&](std::span<const std::byte> bytes) {
+            std::memcpy(target.data(), bytes.data(), bytes.size());
+            target = target.subspan(bytes.size());
+        };
         if (i == 0 && copied_tail_)
         {
-            const auto prefix = copied_tail_->storage(layer);
-            write.copyLayerNext(layer, prefix);
-            staged_work_.copied_prefix_bytes += prefix.size();
+            put(copied_tail_->storage(layer));
+            staged_work_.copied_prefix_bytes += copied_tail_->storage(layer).size();
         }
-        if (format() == KVStorageFormat::Q16_1)
-        {
-            const auto width = static_cast<std::size_t>(cell.fresh_rows) * row_width_;
-            appendCPUQ16KVRows(write, layer, keys.subspan(row * row_width_, width),
-                values.subspan(row * row_width_, width), heads_, dimension_, rotation);
-            row += cell.fresh_rows;
-        }
-        else
-        {
-            for (int j = 0; j < cell.fresh_rows; ++j, ++row)
-            {
-                write.copyLayerNext(layer, std::as_bytes(keys.subspan(row * row_width_, row_width_)));
-                write.copyLayerNext(layer, std::as_bytes(values.subspan(row * row_width_, row_width_)));
-            }
-        }
-        staged_work_.projection_bytes += token_stride_ * cell.fresh_rows;
-        borrows_[i] = write.stagedLayer(layer);
+        else if (!basis.empty() && !(i == 0 && extended_tail_))
+            put(std::as_bytes(basis));
+        cells_[i].target = target.data();
     }
+    // Only the first write can hold fewer fresh rows than a page before the last one.
+    const int first_rows = cells_[0].fresh_rows;
+    appendCPUPagedKVRows({format(), heads_, dimension_, rotation, head_rotations_}, keys, values, basis,
+        [&](int row) {
+            const int later = row - first_rows;
+            return later < 0 ? cells_[0].target + static_cast<std::size_t>(row) * page_.rowBytes()
+                             : cells_[1 + later / block_].target +
+                                   static_cast<std::size_t>(later % block_) * page_.rowBytes();
+        });
+    for (std::size_t i = 0; i < writes_; ++i)
+    {
+        cells_[i].plan->completeLayer(layer);
+        borrows_[i] = cells_[i].plan->stagedLayer(layer);
+    }
+    staged_work_.projection_bytes += page_.rowBytes() * static_cast<std::size_t>(step_rows_);
     native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
+    native_view_->bindValueRotations(layer_rotations);
 }
 
 std::optional<PooledKVBlockForward::SpeculationScope> PooledKVBlockForward::speculate()
@@ -411,7 +416,8 @@ void PooledKVBlockForward::commit(int visible_rows)
         // its later bytes stay invalid and the next append overwrites them.
         auto committed = rows == cell.fresh_rows
             ? cell.plan->commit()
-            : cell.plan->commitVisible(static_cast<std::size_t>(cell.prefix_rows + rows) * token_stride_);
+            : cell.plan->commitVisible(static_cast<std::size_t>(cell.prefix_rows + rows) * page_.rowBytes() +
+                  (cell.fresh_frame ? page_.basis_bytes : 0));
         if (partial && i + 1 == visible_writes)
             update_->append(CPUNativeKVPage(std::move(committed), heads_, dimension_, format()));
         else
@@ -419,7 +425,7 @@ void PooledKVBlockForward::commit(int visible_rows)
     }
     install(update_->commit(), end);
     // Report what an accepted-rows-only transaction would have done.
-    staged_work_.projection_bytes = token_stride_ * static_cast<std::size_t>(visible_rows) * pool_.geometry().layers;
+    staged_work_.projection_bytes = page_.rowBytes() * static_cast<std::size_t>(visible_rows) * pool_.geometry().layers;
     staged_work_.fresh_frames = visible_writes - static_cast<std::size_t>(extended_tail_);
     staged_work_.block_entries = table_.descriptorLookupWork().page_entries_installed - prior_entries;
     published_work_ = staged_work_;
@@ -515,8 +521,7 @@ std::vector<std::span<const std::byte>> PooledKVBlockForward::ResidentPrefix::pa
     const auto &content = *snapshot_.pageAt(page);
     std::vector<std::span<const std::byte>> pieces;
     for (std::size_t layer = 0; layer < pool_->geometry().layers; ++layer)
-        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}).first(
-            static_cast<std::size_t>(rows) * content.tokenStrideBytes()));
+        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}, rows));
     return pieces;
 }
 
@@ -550,7 +555,7 @@ std::optional<PooledKVBlockForward::ResidentImport> PooledKVBlockForward::import
     for (int at = resident; at < rows; at += block_)
     {
         auto write = import.grant_->prepareFreshWrite(import.grant_->assignFrame(),
-            static_cast<std::size_t>(std::min(block_, rows - at)) * token_stride_);
+            page_.bytes(std::min(block_, rows - at)));
         if (!write) throw std::logic_error("A granted import frame cannot open its write");
         import.writes_.push_back(std::move(*write));
     }
@@ -611,13 +616,12 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
         auto grant = pool_.tryAdmit(1);
         if (!grant) return std::nullopt;
         const auto &src = *current_.snapshot.pageAt(full);
-        const auto stride = static_cast<std::size_t>(tail) * src.tokenStrideBytes();
-        auto write = grant->prepareFreshWrite(grant->assignFrame(), stride);
+        auto write = grant->prepareFreshWrite(grant->assignFrame(), page_.bytes(tail));
         if (!write) throw std::logic_error("Retained clipped backing could not open its original write");
         for (std::size_t layer = 0; layer < pool_.geometry().layers; ++layer)
         {
             const auto slice = PhysicalPagePool::FrameLayer{layer};
-            write->copyLayerNext(slice, src.storage(slice).first(stride));
+            write->copyLayerNext(slice, src.storage(slice, tail));
         }
         backing->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
@@ -681,13 +685,12 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
     if (tail_rows)
     {
         const auto &src = *source.pageAt(full);
-        const auto bytes = static_cast<std::size_t>(tail_rows) * src.tokenStrideBytes();
-        auto write = grant->prepareFreshWrite(grant->assignFrame(), bytes);
+        auto write = grant->prepareFreshWrite(grant->assignFrame(), page_.bytes(tail_rows));
         if (!write) throw std::logic_error("Protected clipped block cannot open its original write");
         for (std::size_t layer = 0; layer < pool_.geometry().layers; ++layer)
         {
             const auto slice = PhysicalPagePool::FrameLayer{layer};
-            write->copyLayerNext(slice, src.storage(slice).first(bytes));
+            write->copyLayerNext(slice, src.storage(slice, tail_rows));
         }
         replacement->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }

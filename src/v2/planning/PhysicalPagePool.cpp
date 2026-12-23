@@ -424,6 +424,18 @@ void PhysicalPagePool::AppendPlan::copyLayerNext(FrameLayer layer, std::span<con
     std::memcpy(pool_->layerData(handle_, layer) + start_ + frontier_.copied, source.data(), source.size());
     frontier_.advance(source.size(), count_);
 }
+std::span<std::byte> PhysicalPagePool::AppendPlan::layerTarget(FrameLayer layer)
+{
+    if (!pool_ || layer.index != frontier_.layer || layer.index >= pool_->geometry_.layers || frontier_.copied)
+        throw std::logic_error("Page append writes its layers in order, each of them once");
+    (void)pool_->requireWriter(handle_, version_);
+    return {pool_->layerData(handle_, layer) + start_, count_};
+}
+void PhysicalPagePool::AppendPlan::completeLayer(FrameLayer layer)
+{
+    (void)layerTarget(layer);
+    frontier_.advance(count_, count_);
+}
 std::span<std::byte> PhysicalPagePool::AppendPlan::transferTarget(FrameLayer layer)
 {
     if (!pool_ || frontier_.layer || frontier_.copied)

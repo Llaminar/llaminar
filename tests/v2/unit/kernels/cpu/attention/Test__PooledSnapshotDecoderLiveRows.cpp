@@ -16,7 +16,7 @@
  *    crosses a page boundary, then one decode row;
  *  - every live output row is byte-identical to the serial ring program
  *    (KVCacheAppendStage + compute_tensor over the ring cache) for the same
- *    rows, for `fp32` and `q16_1`;
+ *    rows, for every codec of a CPU cache;
  *  - output rows past the live rows keep their sentinel bits, and the query
  *    bank is not modified.
  *
@@ -46,7 +46,7 @@ namespace llaminar2
 {
 namespace
 {
-constexpr int kDimension = 32;
+constexpr int kDimension = 64;
 constexpr int kKVHeads = 2;
 constexpr int kQueryHeads = 4;
 constexpr int kWidth = kDimension * kKVHeads;
@@ -118,12 +118,26 @@ Request makeRequest()
     return request;
 }
 
+/** @brief A codec, and the ring cache that serves as its oracle. */
+struct Codec
+{
+    KVStorageFormat format;
+    ActivationPrecision ring;
+    KVCacheLayoutMode layout = KVCacheLayoutMode::POSITION_MAJOR;
+    /** @return The rotations of tq4 and tq values, or null. */
+    const TurboQuantContext *rotations() const
+    {
+        static const TurboQuantContext shared(kDimension);
+        return format == KVStorageFormat::TQ4 || format == KVStorageFormat::TQ8 ? &shared : nullptr;
+    }
+};
+
 /** @brief Serial ring oracle: exact-size Q per step, ring append, native ring attention. */
-template <typename Cache>
-std::vector<float> runRing(const Request &request, KVCacheLayoutMode layout)
+std::vector<float> runRing(const Request &request, const Codec &codec)
 {
     Participant fx;
-    Cache cache(fx.mpi, 1, 1, kContext, kKVHeads, kDimension, fx.cpu, layout);
+    const auto cache = createCPURingKVCache(codec.ring, fx.mpi, 1, 1, kContext, kKVHeads, kDimension, fx.cpu,
+        codec.layout, codec.rotations());
     CPUFlashAttentionKernelT<ActivationPrecision::FP32> attention;
     std::vector<float> result;
     int at = 0;
@@ -137,7 +151,8 @@ std::vector<float> runRing(const Request &request, KVCacheLayoutMode layout)
         append.device_id = fx.cpu;
         append.K = k.get();
         append.V = v.get();
-        append.kv_cache = &cache;
+        append.kv_cache = cache.get();
+        append.turboquant_ctx = codec.rotations();
         append.layer_idx = 0;
         append.seq_idx = 0;
         append.batch_size = 1;
@@ -146,10 +161,12 @@ std::vector<float> runRing(const Request &request, KVCacheLayoutMode layout)
         EXPECT_TRUE(KVCacheAppendStage(append).execute(&fx.context));
         const ITensor *key = nullptr, *value = nullptr;
         int visible = 0;
-        EXPECT_TRUE(cache.get_kv(0, 0, &key, &value, &visible));
+        EXPECT_TRUE(cache->get_kv(0, 0, &key, &value, &visible));
         EXPECT_EQ(visible, at + rows);
+        attention::AttentionExecutionPolicy policy;
+        if (codec.format == KVStorageFormat::Q8_1) policy.q81_hadamard = cache->q81HadamardPolicy();
         EXPECT_TRUE(attention.compute_tensor(q.get(), key, value, out.get(), 1, rows, visible,
-            kQueryHeads, kKVHeads, kDimension, true));
+            kQueryHeads, kKVHeads, kDimension, true, -1, nullptr, nullptr, nullptr, -1, 0, -1, -1, 0, policy));
         result.insert(result.end(), out->data(), out->data() + rows * kQueryWidth);
         at += rows;
     }
@@ -157,13 +174,13 @@ std::vector<float> runRing(const Request &request, KVCacheLayoutMode layout)
 }
 
 /** @brief Packed stage with oversized arena Q/output banks; checks guards after every step. */
-std::vector<float> runPackedWithArenaBanks(const Request &request, KVStorageFormat format)
+std::vector<float> runPackedWithArenaBanks(const Request &request, const Codec &codec)
 {
     Participant fx;
     constexpr std::size_t available = 4u << 20;
     const PhysicalMemoryResource resource{0, fx.cpu, available, available};
     const auto plan = planPackedCPUServingKV(PhysicalMemoryBOMBuilder(resource).build(), {}, {kPage, kChunk},
-        1, kContext, 1, kKVHeads, kDimension, format);
+        1, kContext, 1, kKVHeads, kDimension, codec.format);
     EXPECT_TRUE(plan.has_value());
     if (!plan)
         return {};
@@ -192,6 +209,7 @@ std::vector<float> runPackedWithArenaBanks(const Request &request, KVStorageForm
         append.forward = &forward;
         append.layer_idx = 0;
         append.live_rows = rows;
+        append.turboquant_ctx = codec.rotations();
         EXPECT_TRUE(PooledKVAppendStage(append).execute(&fx.context));
 
         const auto live_q = std::span(request.q).subspan(at * kQueryWidth, rows * kQueryWidth);
@@ -242,21 +260,23 @@ void expectSameBytes(const std::vector<float> &got, const std::vector<float> &wa
 }
 } // namespace
 
-/** @test fp32: live rows equal the serial ring and capacity rows stay untouched. */
-TEST(PooledSnapshotDecoderLiveRows, FP32ArenaBanksMatchSerialRing)
+class PooledSnapshotDecoderLiveRows : public testing::TestWithParam<Codec>
+{
+};
+
+/** @test Live rows equal the serial ring and capacity rows stay untouched. */
+TEST_P(PooledSnapshotDecoderLiveRows, ArenaBanksMatchSerialRing)
 {
     const auto request = makeRequest();
-    const auto ring = runRing<CPURingKVCacheFP32>(request, KVCacheLayoutMode::POSITION_MAJOR);
-    const auto packed = runPackedWithArenaBanks(request, KVStorageFormat::FP32);
-    expectSameBytes(packed, ring);
+    expectSameBytes(runPackedWithArenaBanks(request, GetParam()), runRing(request, GetParam()));
 }
 
-/** @test q16_1: same contract; before the fix every step was refused. */
-TEST(PooledSnapshotDecoderLiveRows, Q16ArenaBanksMatchSerialRing)
-{
-    const auto request = makeRequest();
-    const auto ring = runRing<CPURingKVCacheQ16_1>(request, KVCacheLayoutMode::HEAD_MAJOR);
-    const auto packed = runPackedWithArenaBanks(request, KVStorageFormat::Q16_1);
-    expectSameBytes(packed, ring);
-}
+INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledSnapshotDecoderLiveRows,
+    testing::Values(Codec{KVStorageFormat::FP32, ActivationPrecision::FP32},
+        Codec{KVStorageFormat::FP16, ActivationPrecision::FP16},
+        Codec{KVStorageFormat::Q8_1, ActivationPrecision::Q8_1},
+        Codec{KVStorageFormat::Q16_1, ActivationPrecision::Q16_1, KVCacheLayoutMode::HEAD_MAJOR},
+        Codec{KVStorageFormat::TQ4, ActivationPrecision::TQ4},
+        Codec{KVStorageFormat::TQ8, ActivationPrecision::TQ8}),
+    [](const auto &info) { return std::string(KVStorageFormatName(info.param.format)); });
 } // namespace llaminar2

@@ -19,6 +19,7 @@
 #include "backends/BackendManager.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "kernels/kvcache/KVStorageLayout.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/ServingStepTrace.h"
@@ -274,6 +275,39 @@ namespace llaminar2::test
                 unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
                 unsetenv("LLAMINAR_PERF_STATS_FILTER");
                 PerfStatsCollector::reset();
+            }
+
+            /** @brief Outcomes of the same requests on the ring session rows (oracle). */
+            std::map<std::uint64_t, Outcome> ringReference(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries)
+            {
+                auto pooled = std::move(runner_);
+                OrchestrationConfig config = pooled->config();
+                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                config.prefix_cache.enabled = false;
+                runner_ = TestOrchestrationHelper::create(config);
+                EXPECT_NE(runner_, nullptr);
+                std::map<std::uint64_t, Outcome> outcomes;
+                if (runner_ && runner_->initialize())
+                    outcomes = run(entries);
+                else
+                    ADD_FAILURE() << "ring reference runner failed: " << (runner_ ? runner_->lastError() : "");
+                runner_ = std::move(pooled);
+                return outcomes;
+            }
+
+            /** @brief Every request's tokens and decision-logit digests equal the oracle. */
+            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
+                              const std::map<std::uint64_t, Outcome> &want, const char *what)
+            {
+                ASSERT_EQ(got.size(), want.size()) << what;
+                for (const auto &[id, expected] : want)
+                {
+                    const auto &actual = got.at(id);
+                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
+                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
+                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
+                }
             }
 
             std::unique_ptr<IOrchestrationRunner> runner_;
@@ -653,6 +687,53 @@ namespace llaminar2::test
         {
             checkIdlePrefixReclaim(true);
         }
+
+        /** @brief The codecs without a suite of their own, with as many pages as the FP32 pool. */
+        class PooledCPUBatchingCodec : public PooledCPUBatchingTightPool,
+                                       public ::testing::WithParamInterface<const char *>
+        {
+        protected:
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingTightPool::adjust(config);
+                config.kv_cache_precision = GetParam();
+                // Qwen2.5-0.5B: 24 layers with 2 KV heads of 64 coordinates. Four terminal rows
+                // and the page table come on top of the pages.
+                const auto frame = 24 * KVNativeStorageLayout::forCPUPages(
+                    parseKVStorageFormat(GetParam()), 2, 64).archivePayload(8).totalBytes();
+                config.prefix_cache.ram_budget_bytes =
+                    146 * frame + kCapacity * 151936u * sizeof(float) + (256u << 10);
+            }
+        };
+
+        /** @test A prompt and one that shares its first 90 tokens get the logits of the same codec in a ring cache. */
+        TEST_P(PooledCPUBatchingCodec, PagesGiveTheLogitsOfTheRing)
+        {
+            auto first = makeRequest(1, 143, 6, 0.0f, 42);
+            auto second = makeRequest(2, 150, 6, 0.8f, 7);
+            std::copy_n(first.prompt.begin(), 90, second.prompt.begin());
+            ASSERT_NE(first.prompt[90], second.prompt[90]);
+            first.record_logit_digests = second.record_logit_digests = true;
+            const std::map<int, std::vector<ServingBatchRequest>> entries{{0, {first}}, {12, {second}}};
+            const auto pooled = run(entries);
+            ASSERT_EQ(pooled.at(1).logit_digests.size(), 6u);
+            EXPECT_EQ(pooled.at(1).pooled_source_tier, "-");
+            EXPECT_EQ(pooled.at(2).cached_prompt_tokens, 90);
+            expectSameAs(ringReference(entries), pooled, "ring oracle");
+        }
+
+        TEST_P(PooledCPUBatchingCodec, YoungestRequestsMoveOutAndFinishExactly)
+        {
+            checkOvercommittedPeaks(longRequests(4), Yields::MovesOut);
+        }
+
+        TEST_P(PooledCPUBatchingCodec, IdlePrefixesYieldFramesToRunningRequests)
+        {
+            checkIdlePrefixReclaim(true);
+        }
+
+        INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledCPUBatchingCodec, ::testing::Values("fp16", "q8_1", "tq4", "tq"),
+            [](const auto &info) { return std::string(info.param); });
 
         class PooledCPUBatchingTightPoolQ16Off : public PooledCPUBatchingTightPoolQ16
         {
@@ -1405,38 +1486,6 @@ namespace llaminar2::test
                 config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
             }
 
-            /** @brief Outcomes of the same requests on the ring session rows (oracle). */
-            std::map<std::uint64_t, Outcome> ringReference(
-                const std::map<int, std::vector<ServingBatchRequest>> &entries)
-            {
-                auto pooled = std::move(runner_);
-                OrchestrationConfig config = pooled->config();
-                config.serve_mode = false; // not HTTP serving: the facts select the ring
-                runner_ = TestOrchestrationHelper::create(config);
-                EXPECT_NE(runner_, nullptr);
-                std::map<std::uint64_t, Outcome> outcomes;
-                if (runner_ && runner_->initialize())
-                    outcomes = run(entries);
-                else
-                    ADD_FAILURE() << "ring reference runner failed: " << (runner_ ? runner_->lastError() : "");
-                runner_ = std::move(pooled);
-                return outcomes;
-            }
-
-            /** @brief Every request's tokens and decision-logit digests equal the oracle. */
-            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
-                              const std::map<std::uint64_t, Outcome> &want, const char *what)
-            {
-                ASSERT_EQ(got.size(), want.size()) << what;
-                for (const auto &[id, expected] : want)
-                {
-                    const auto &actual = got.at(id);
-                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
-                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
-                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
-                }
-            }
-
             /** @brief Admission order of a session: seat and step of every admitted request. */
             class SeatRecorder final : public IServingTraceRecorder
             {
@@ -1829,6 +1878,15 @@ namespace llaminar2::test
         runHybridPoolContract();
     }
 
+    /** @test The other codecs on the pool, same contract. */
+    class PooledCPUBatchingHybridCodec : public PooledCPUBatchingHybrid, public ::testing::WithParamInterface<const char *>
+    {
+        const char *codec() const override { return GetParam(); }
+    };
+    TEST_P(PooledCPUBatchingHybridCodec, RecurrentSeatsAndAttentionPagesMatchSoloAndRing) { runHybridPoolContract(); }
+    INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledCPUBatchingHybridCodec, ::testing::Values("fp16", "q8_1"),
+        [](const auto &info) { return std::string(info.param); });
+
     /** @test Hybrid q16_1 (the CPU default codec) on the pool, same contract. */
     TEST_F(PooledCPUBatchingHybridQ16, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
     {
@@ -2023,19 +2081,6 @@ namespace llaminar2::test
                 return outcomes;
             }
 
-            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
-                              const std::map<std::uint64_t, Outcome> &want, const char *what)
-            {
-                ASSERT_EQ(got.size(), want.size()) << what;
-                for (const auto &[id, expected] : want)
-                {
-                    const auto &actual = got.at(id);
-                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
-                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
-                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
-                }
-            }
-
             /** @brief Alone, grouped with seat reuse, and against MTP off: equal bytes; MTP rounds ran. */
             void runMTPPoolContract()
             {
@@ -2084,6 +2129,14 @@ namespace llaminar2::test
         {
         protected:
             const char *codec() const override { return "q16_1"; }
+            int fixedDepth() const override { return 0; }
+        };
+
+        /** @brief A codec whose pages start with a key basis, in both page classes. */
+        class PooledCPUBatchingMTPQ8 : public PooledCPUBatchingMTP
+        {
+        protected:
+            const char *codec() const override { return "q8_1"; }
             int fixedDepth() const override { return 0; }
         };
 
@@ -2141,6 +2194,8 @@ namespace llaminar2::test
     {
         runMTPPoolContract();
     }
+
+    TEST_F(PooledCPUBatchingMTPQ8, RoundsMatchSoloGroupedAndMTPOff) { runMTPPoolContract(); }
 
     /** @test Shared, extended, changed and repeated prompts reuse saved boundaries and keep cold bytes. */
     TEST_F(PooledCPUBatchingMTPPrefixFP32, RestoredBoundariesMatchColdRequests) { runRamContract(); }

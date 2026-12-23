@@ -6,9 +6,8 @@
  * paged pool whose seats are the serving slots. It is a serving-only owner:
  * ordinary single-request execution keeps the ring cache.
  *
- * The route requires HTTP serving on one original CPU participant, a graph
- * that binds serving pages for both append and attention, and a supported
- * pooled KV codec. Routed experts (MoE)
+ * The route requires HTTP serving on one original CPU participant and a graph
+ * that binds serving pages for both append and attention. Routed experts (MoE)
  * take the pool on that participant: every expert is resident there and its
  * placement is instance state that no seat, page or prefix carries; an
  * ExpertOverlay placement plan is not a single participant. A
@@ -23,11 +22,8 @@
  * the storage mode decides whether a disk tier exists, and disabling the
  * prefix cache turns prefix reuse off.
  *
- * Pooled and tier paths support only the needed codecs: FP32 is the oracle
- * and FP16 is the general production codec once its pooled view, append and
- * archive exist. Q16_1 is CPU-only (the CPU Auto default). Every codec a
- * user can select keeps a route: codecs whose pooled path has not landed yet
- * keep the ring. FP32 and Q16_1 preserve their native bytes on disk.
+ * Every KV codec a user can select has a page layout, and pages keep its
+ * native bytes in RAM and on disk.
  *
  * The codec is not chosen here. The planner seals the resolved KV precision
  * into the packed table geometry; this file only decides whether the packed
@@ -60,8 +56,6 @@ namespace llaminar2
         bool single_cpu_participant = false;
         /** GGUF architecture whose graph owns KV append and attention. */
         std::string_view architecture;
-        /** Resolved KV storage precision (never AUTO here). */
-        ActivationPrecision kv_storage = ActivationPrecision::FP32;
     };
 
     /** @brief KV owner selection; tier limits are admitted by the selected owner. */
@@ -73,18 +67,6 @@ namespace llaminar2
 
         bool packed() const noexcept { return route == PackedCPUServingRoute::Packed; }
     };
-
-    /**
-     * @brief Whether a resolved KV storage precision has a pooled route.
-     *
-     * The single admission set for pooled and tier paths. FP16 joins only
-     * when its pooled view, append and archive are implemented.
-     */
-    constexpr bool isPooledServingKVCodec(ActivationPrecision precision) noexcept
-    {
-        return precision == ActivationPrecision::FP32 ||
-               precision == ActivationPrecision::Q16_1; // CPU-only exception.
-    }
 
     /**
      * @brief Resolve the CPU serving KV route from typed startup facts.
@@ -101,9 +83,6 @@ namespace llaminar2
         else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)
             return {PackedCPUServingRoute::Ring,
                     "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages"};
-        else if (!isPooledServingKVCodec(facts.kv_storage))
-            ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
-                          "(the other codecs keep the ring until their pooled path lands)";
         if (ring_reason != nullptr)
             return {PackedCPUServingRoute::Ring, ring_reason};
         return {PackedCPUServingRoute::Packed, {}};

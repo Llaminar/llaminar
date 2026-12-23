@@ -43,7 +43,7 @@ bool PooledKVAppendStage::execute(IDeviceContext *)
     }
     const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.layer_idx)};
     owner->writeLayer(layer, {keys + first * width, rows * width}, {values + first * width, rows * width},
-        params_.kv_rotation);
+        params_.kv_rotation, params_.turboquant_ctx);
     // Without an attention reader the written layer is complete as is.
     if (params_.completes_layer && !owner->consumeLayer(layer, [](const CPUNativePagedKVView &) { return true; }))
     {

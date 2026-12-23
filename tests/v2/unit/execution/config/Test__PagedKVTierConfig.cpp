@@ -74,8 +74,7 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16UsesNativePool)
     ASSERT_EQ(prefix.storage_mode, PrefixCacheStorageMode::Tiered);
     ASSERT_TRUE(resolvePackedCPUServingLimits(prefix).diskEnabled());
     const PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .architecture = "qwen2", .kv_storage = resolveKVCacheStoragePrecision(KVCachePrecision::AUTO, true)};
-    ASSERT_EQ(facts.kv_storage, ActivationPrecision::Q16_1);
+        .architecture = "qwen2"};
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
     prefix.storage_mode = PrefixCacheStorageMode::Ram;
     EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).diskEnabled());
@@ -173,7 +172,6 @@ PackedCPUServingFacts eligibleServing()
         .serving = true,
         .single_cpu_participant = true,
         .architecture = "qwen2",
-        .kv_storage = ActivationPrecision::Q16_1,
     };
 }
 
@@ -185,16 +183,6 @@ bool selectsRing(const PackedCPUServingFacts &facts)
            !selection.ring_reason.empty();
 }
 } // namespace
-
-/** @test The packed pool follows from facts alone: dense single-participant
- * CPU HTTP serving with the production default Q16_1 codec or FP32. */
-TEST(PagedKVTierConfig, PackedRouteFollowsEligibleServingFacts)
-{
-    EXPECT_TRUE(resolvePackedCPUServingRoute(eligibleServing()).packed());
-    auto fp32 = eligibleServing();
-    fp32.kv_storage = ActivationPrecision::FP32;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
-}
 
 /** @test Every ineligible fact selects the ring with a diagnostic reason,
  * regardless of the pool controls. */
@@ -208,9 +196,6 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
     facts.architecture = "qwen4exp";
-    EXPECT_TRUE(selectsRing(facts));
-    facts = eligibleServing();
-    facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
 }
 
@@ -241,9 +226,6 @@ TEST(PagedKVTierConfig, DiskTierDoesNotSelectTheRoute)
     EXPECT_TRUE(resolvePackedCPUServingLimits(prefix).diskEnabled());
     auto facts = eligibleServing();
     facts.serving = false;
-    EXPECT_TRUE(selectsRing(facts));
-    facts = eligibleServing();
-    facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
     prefix.enabled = false;
     EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).diskEnabled());

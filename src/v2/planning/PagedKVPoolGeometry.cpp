@@ -13,7 +13,7 @@ PagedKVPoolBudget pricePagedKVAttentionFrames(std::size_t remaining_bytes,
 {
     if (page_tokens <= 0 || !layers || !request_records || !max_pages_per_request)
         throw std::invalid_argument("Paged KV attention frames require positive block and layer geometry");
-    const auto layer_bytes = layout.pagePayload(page_tokens).totalBytes();
+    const auto layer_bytes = layout.archivePayload(page_tokens).totalBytes();
     if (!layer_bytes || layers > std::numeric_limits<std::size_t>::max() / layer_bytes)
         throw std::overflow_error("Paged KV block frame byte cost overflows");
     return {.remaining_budget_bytes = remaining_bytes, .frame_bytes = layers * layer_bytes,

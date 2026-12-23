@@ -129,6 +129,18 @@ KVNativeStorageLayout KVNativeStorageLayout::resolve(KVCacheFamily family, int h
         multiply(h, key_block), multiply(h, value_block), multiply(dimensions, sizeof(float)));
 }
 
+KVNativeStorageLayout KVNativeStorageLayout::forCPUPages(KVStorageFormat format, int heads, int head_dim)
+{
+    if (format == KVStorageFormat::BF16)
+        throw std::invalid_argument("CPU serving pages have no bf16 codec");
+    if (format == KVStorageFormat::Q16_1 && (head_dim > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
+            !Q16KVBlockLayout::forHead(head_dim).wholeHeadBlocks()))
+        throw std::invalid_argument("CPU serving pages hold q16_1 heads of whole blocks up to " +
+            std::to_string(Q16KVBlockLayout::kMaxAttentionHeadDimension) + " coordinates, not " +
+            std::to_string(head_dim));
+    return resolve(KVCacheFamily::AttentionOnly, heads, head_dim, format, DeviceId::cpu());
+}
+
 LogicalKVPayload KVNativeStorageLayout::pagePayload(int tokens) const
 {
     if (tokens <= 0) throw std::invalid_argument("Native KV payload requires positive live tokens");

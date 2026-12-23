@@ -1,6 +1,6 @@
 /**
  * @file CPUFP32PagedKVTable.cpp
- * @brief One PMA-backed CPU page-table lifecycle shared by native FP32 and Q16_1.
+ * @brief One PMA-backed CPU page-table lifecycle shared by every native codec.
  */
 #include "CPUFP32PagedKVTable.h"
 #include <atomic>
@@ -15,7 +15,7 @@ void CPUFP32PagedKVTableGeometry::validate() const
 {
     if (!page_capacity || !bank_count || !readers_per_bank || page_tokens <= 0)
         throw std::invalid_argument("CPU page table requires positive exact metadata/concurrency geometry");
-    if (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1)
+    if (format == KVStorageFormat::BF16)
         throw std::invalid_argument("CPU page table requires an implemented native format");
     if (bank_count > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         bank_count > std::numeric_limits<std::size_t>::max() / readers_per_bank)
@@ -489,28 +489,21 @@ CPUNativePagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::F
             throw std::invalid_argument("CPU staged attention mismatches the retained prefix geometry");
     }
     const auto format = table_->geometry_.format;
-    if (format == KVStorageFormat::Q16_1 && !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks())
-        throw std::invalid_argument("CPU staged Q16 attention requires whole native head blocks");
-    const auto layout = KVNativeStorageLayout::resolve(
-        KVCacheFamily::AttentionOnly, heads, dimension, format, DeviceId::cpu());
-    const auto stride = layout.pagePayload(1).totalBytes();
+    const auto layout = KVNativeStorageLayout::forCPUPages(format, heads, dimension).page();
     int rows = state.rows;
     for (std::size_t i = 0; i < suffix.size(); ++i)
     {
         const auto &borrow = suffix[i];
-        const auto bank = borrow.bytes();
-        const auto count = bank.size() / stride;
+        const auto count = cpuPageRows(borrow.bytes(), layout);
         if (borrow.issuer() != table_->authority_.get() || borrow.layer().index != layer.index ||
-            count == 0 || count > static_cast<std::size_t>(block) || bank.size() % stride ||
-            reinterpret_cast<std::uintptr_t>(bank.data()) % alignof(float) ||
-            (i + 1 < suffix.size() && count != static_cast<std::size_t>(block)) ||
-            count > static_cast<std::size_t>(std::numeric_limits<int>::max() - rows))
+            !count || count > block || (i + 1 < suffix.size() && count != block) ||
+            count > std::numeric_limits<int>::max() - rows)
             throw std::invalid_argument("CPU staged attention suffix has foreign, incomplete or malformed layers");
-        rows += static_cast<int>(count);
+        rows += count;
     }
     return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
         table_->frames_bytes_, sizeof(FrameDescriptor), block, rows, layer, heads, dimension,
-        format, stride, state.pages, suffix);
+        format, layout, state.pages, suffix);
 }
 
 void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension)
@@ -603,7 +596,7 @@ CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::Frame
         throw std::out_of_range("CPU snapshot layer is outside the admitted block");
     return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
         table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer,
-        first.heads(), first.dimension(), first.format(), first.tokenStrideBytes());
+        first.heads(), first.dimension(), first.format(), first.layout());
 }
 const CPUNativeKVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {

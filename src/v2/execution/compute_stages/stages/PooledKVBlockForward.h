@@ -32,6 +32,7 @@
 namespace llaminar2
 {
 class ActivationRotation;
+class TurboQuantContext;
 
 class PooledKVBlockForward final
 {
@@ -76,9 +77,11 @@ public:
      * @param keys Exact FP32 K projection bank.
      * @param values Exact FP32 V projection bank.
      * @param rotation Original Q16_1 graph basis; null for an unrotated cache.
+     * @param value_rotations The model's rotations of tq4 and tq values; null for other codecs.
      */
     void writeLayer(PhysicalPagePool::FrameLayer layer, std::span<const float> keys,
-        std::span<const float> values, const ActivationRotation *rotation = nullptr);
+        std::span<const float> values, const ActivationRotation *rotation = nullptr,
+        const TurboQuantContext *value_rotations = nullptr);
     /**
      * @brief Non-copyable synchronous borrow cell, constructed empty in graph storage.
      *
@@ -359,6 +362,8 @@ public:
     int headDim() const noexcept { return dimension_; }
     /** @return Native tokens per packed block. */
     int pageTokens() const noexcept { return block_; }
+    /** @return Bytes that the first @p rows rows of one page take, over all layers. */
+    std::size_t pageBytes(int rows) const noexcept { return rows ? pool_.geometry().layers * page_.bytes(rows) : 0; }
     /** @return Codec fixed by the admitted table; no per-request precision substitution. */
     KVStorageFormat format() const noexcept { return table_.tableGeometry().format; }
     /** @return Page class fixed by the admitted table (main or MTP-shifted history). */
@@ -379,6 +384,7 @@ private:
         int fresh_rows = 0;
         int prefix_rows = 0; ///< Copied committed rows before the fresh rows (a copied tail).
         std::optional<PhysicalPagePool::FrameHandle> fresh_frame; ///< Frame assigned from the step's fresh grant.
+        std::byte *target = nullptr; ///< Where writeLayer() stores the first fresh row.
     };
     /** @brief The suffix plan shared by prepare() and freshFramesFor(). */
     struct SuffixPlan
@@ -413,7 +419,8 @@ private:
     std::uint64_t request_ = 0; ///< Zero means no request has custody of this admitted seat.
     const int slot_, heads_, dimension_, block_;
     const std::size_t row_width_; ///< FP32 projection coordinates per operand, not packed bytes.
-    const std::size_t token_stride_; ///< Admitted native K + V bytes for a single physical token.
+    const KVPageLayout page_;     ///< Where each layer of a page keeps its rows.
+    std::vector<const TurboQuantContext *> head_rotations_; ///< Of the layer being written, for tq4 and tq values.
     AlignedVector<std::byte> write_storage_, borrow_storage_;
     WriteCell *cells_ = nullptr;
     PhysicalPagePool::StagedLayer *borrows_ = nullptr;

@@ -28,6 +28,9 @@
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "planning/PagedKVInstance.h"
 
+#include "kernels/cpu/turboquant/TurboQuantContext.h"
+#include "kernels/kvcache/KVStorageLayout.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -40,7 +43,7 @@ namespace llaminar2
 {
 namespace
 {
-constexpr int kDimension = 32;
+constexpr int kDimension = 64;
 constexpr int kKVHeads = 2;
 constexpr int kWidth = kDimension * kKVHeads;
 constexpr int kPage = 8;
@@ -59,6 +62,13 @@ float projection(int row, int layer, int coordinate, bool value)
     seed *= 0x2c1b3c6du;
     seed ^= seed >> 12;
     return static_cast<float>(static_cast<int>(seed >> 23) - 256) / 512.0f;
+}
+
+/** @return The value rotations of a tq4 or tq cache, or null for other codecs. */
+const TurboQuantContext *rotationsOf(KVStorageFormat format)
+{
+    static const TurboQuantContext shared(kDimension);
+    return format == KVStorageFormat::TQ4 || format == KVStorageFormat::TQ8 ? &shared : nullptr;
 }
 
 /** @brief One PMA-admitted packed instance of a single page role. */
@@ -101,7 +111,7 @@ void stage(PooledKVBlockForward &seat, int rows)
                 values[static_cast<std::size_t>(row) * kWidth + i] = projection(first + row, layer, i, true);
             }
         const PhysicalPagePool::FrameLayer slice{static_cast<std::size_t>(layer)};
-        seat.writeLayer(slice, keys, values);
+        seat.writeLayer(slice, keys, values, nullptr, rotationsOf(seat.format()));
         ASSERT_TRUE(seat.consumeLayer(slice, [](const CPUNativePagedKVView &) { return true; }));
     }
     ASSERT_TRUE(seat.ready());
@@ -216,17 +226,51 @@ void scopeWithdrawsWithoutCopy(KVStorageFormat format)
 }
 } // namespace
 
-/** @test fp32: commit(visible) equals an accepted-rows-only run, for every visible count. */
-TEST(PooledKVSpeculation, FP32VisibleCommitEqualsAcceptedOnlyRun) { visibleCommitEqualsAcceptedOnly(KVStorageFormat::FP32); }
+class PooledKVSpeculationCodecs : public testing::TestWithParam<KVStorageFormat>
+{
+};
 
-/** @test q16_1: commit(visible) equals an accepted-rows-only run, for every visible count. */
-TEST(PooledKVSpeculation, Q16VisibleCommitEqualsAcceptedOnlyRun) { visibleCommitEqualsAcceptedOnly(KVStorageFormat::Q16_1); }
+/** @test commit(visible) equals an accepted-rows-only run, for every visible count. */
+TEST_P(PooledKVSpeculationCodecs, VisibleCommitEqualsAcceptedOnlyRun) { visibleCommitEqualsAcceptedOnly(GetParam()); }
 
-/** @test fp32: a speculation scope withdraws without a copy and leaves no trace. */
-TEST(PooledKVSpeculation, FP32ScopeWithdrawsWithoutCopy) { scopeWithdrawsWithoutCopy(KVStorageFormat::FP32); }
+/** @test A speculation scope withdraws without a copy and leaves no trace. */
+TEST_P(PooledKVSpeculationCodecs, ScopeWithdrawsWithoutCopy) { scopeWithdrawsWithoutCopy(GetParam()); }
 
-/** @test q16_1: a speculation scope withdraws without a copy and leaves no trace. */
-TEST(PooledKVSpeculation, Q16ScopeWithdrawsWithoutCopy) { scopeWithdrawsWithoutCopy(KVStorageFormat::Q16_1); }
+/**
+ * @test A request that starts from a cached prefix stores the bytes of a cold run.
+ *
+ * Every boundary inside and between pages is tried, and the backing outlives
+ * the seat that computed it.
+ */
+TEST_P(PooledKVSpeculationCodecs, AttachedPrefixContinuesLikeAColdRun)
+{
+    Pool pool(GetParam());
+    auto &first = pool.seat(0);
+    auto &second = pool.seat(1);
+    first.open(1);
+    append(first, 21);
+    const auto kept = first.retainResidentPrefix(21);
+    ASSERT_TRUE(kept);
+    first.clear();
+    for (int rows = 1; rows <= 21; ++rows)
+    {
+        SCOPED_TRACE(rows);
+        first.open(100 + static_cast<std::uint64_t>(rows));
+        append(first, rows);
+        append(first, 11);
+        second.open(200 + static_cast<std::uint64_t>(rows));
+        ASSERT_TRUE(second.attachPrefix(*kept, rows));
+        append(second, 11);
+        EXPECT_EQ(publishedBytes(second), publishedBytes(first));
+        first.clear();
+        second.clear();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledKVSpeculationCodecs,
+    testing::Values(KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::Q8_1, KVStorageFormat::Q16_1,
+        KVStorageFormat::TQ4, KVStorageFormat::TQ8),
+    [](const auto &info) { return std::string(KVStorageFormatName(info.param)); });
 
 /** @test Scope lifecycle edges: destruction closes, a cleared seat makes close a no-op, and a staged-free empty seat speculates from zero rows. */
 TEST(PooledKVSpeculation, ScopeLifecycleEdges)

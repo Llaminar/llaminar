@@ -4838,6 +4838,14 @@ add_v2_test(V2_Unit_Q16_1Tensor
     MPI_PROCS 1  # Quantized activation tests are CPU-only
 )
 
+# Test: the vectorized Q16_1 block encoder gives the bytes of its scalar definition.
+add_executable(v2_test_q16_adaptive_block_encoder unit/tensors/Test__Q16AdaptiveBlockEncoder.cpp)
+target_link_libraries(v2_test_q16_adaptive_block_encoder llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_Q16AdaptiveBlockEncoder
+    COMMAND $<TARGET_FILE:v2_test_q16_adaptive_block_encoder>
+    LABELS "V2;Unit;TensorOperations;Q16_1;Quantization;ByteExact"
+    MPI_PROCS 1 NO_MODELS)
+
 # Test: TensorLayout enum and layout tracking (Phase 3 tensor contracts)
 add_executable(v2_test_tensor_layout unit/tensors/Test__TensorLayout.cpp)
 target_link_libraries(v2_test_tensor_layout
@@ -22845,7 +22853,7 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 )
 add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingDense*.*:PooledCPUBatchingTerminalOff.*:PooledCPUBatchingTightPool*.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*:PooledCPUBatchingMTP*.*
+        --gtest_filter=ContinuousBatchingCPU*.*
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
@@ -22854,17 +22862,17 @@ add_v2_test(V2_Integration_ContinuousBatchingCPU
 # Keep these separate from the ordinary CPU integration registration above.
 add_v2_test(V2_Integration_PooledContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatching.*:PooledCPUBatchingDense*.*:PooledCPUBatchingTerminalOff.*:PooledCPUBatchingTightPool*.*
+        --gtest_filter=PooledCPUBatching.*:PooledCPUBatchingDense*.*:PooledCPUBatchingTerminalOff.*:PooledCPUBatchingTightPool*.*:EveryCodec/PooledCPUBatchingCodec.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Regression"
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
 
 # Hybrid (recurrent + attention) model on the paged KV pool: attention pages
 # in the pool, recurrent state in the request-owned bank. Byte-identical to
-# each request alone and to the ring session rows, for fp32 and q16_1.
+# each request alone and to the ring session rows, for fp32, fp16, q16_1 and q8_1.
 add_v2_test(V2_Integration_PooledHybridContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=PooledCPUBatchingHybrid*.*
+        --gtest_filter=PooledCPUBatchingHybrid*.*:EveryCodec/PooledCPUBatchingHybridCodec.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Hybrid;Regression"
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
@@ -22883,7 +22891,7 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
 # MTP rounds on the paged KV pool (main and shifted page classes): every
 # request's tokens and decision-logit digests equal itself alone, grouped with
 # seat reuse, from cached prefixes, after a suspension, and the same requests
-# with MTP off, for fp32 and q16_1. The model is Qwen3.5-0.8B with its predictor,
+# with MTP off, for fp32, q16_1 and q8_1. The model is Qwen3.5-0.8B with its predictor,
 # as ggml-org publishes it (LLAMINAR_CB_MTP_TEST_MODEL overrides it), and for
 # routed experts Qwen3.6-35B-A3B (LLAMINAR_CB_MOE_MTP_TEST_MODEL).
 add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
@@ -49643,7 +49651,7 @@ add_v2_test(V2_Integration_CPUServingMTPStateLifecycle
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
 # MTP verification on the pool: each row of one multi-row pooled attention
-# transaction equals the serial one-row decode of that row, fp32 and q16_1.
+# transaction equals the serial one-row decode of that row, for every codec.
 add_executable(v2_test_pooled_verifier_rows_decode_equivalence
     unit/kernels/cpu/attention/Test__PooledVerifierRowsDecodeEquivalence.cpp)
 target_link_libraries(v2_test_pooled_verifier_rows_decode_equivalence llaminar2_core GTest::gtest GTest::gtest_main)
@@ -49657,6 +49665,16 @@ add_v2_test(V2_Unit_PooledVerifierRowsDecodeEquivalence
 add_v2_test(V2_Integration_PooledVerifierRowsDecodeEquivalence
     COMMAND $<TARGET_FILE:v2_test_pooled_verifier_rows_decode_equivalence>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;MTP;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# A decode step of several requests gives each of them the bytes it gets alone,
+# for every codec, thread count and mix of history lengths.
+add_executable(v2_test_pooled_group_decode unit/kernels/cpu/attention/Test__PooledGroupDecode.cpp)
+target_link_libraries(v2_test_pooled_group_decode llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_pooled_group_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Integration_PooledGroupDecode
+    COMMAND $<TARGET_FILE:v2_test_pooled_group_decode>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
 # Request-owned recurrent state of a hybrid model on the paged KV pool: exact

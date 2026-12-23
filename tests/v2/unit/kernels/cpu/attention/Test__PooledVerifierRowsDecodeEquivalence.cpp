@@ -10,7 +10,7 @@
  *
  * Contract proven through the production `PooledKVAppendStage` and
  * `AttentionComputeStage` over a real PMA-admitted packed instance, for
- * `fp32` and `q16_1`, with the Qwen3.5 attention geometry (head_dim 256,
+ * every codec, with the Qwen3.5 attention geometry (head_dim 256,
  * GQA 4): after a committed prefix that ends inside a page, a verifier step
  * of R rows (R = 1..9, crossing a page boundary for some R) produces, for
  * every row, the bytes of the serial one-row decode of that row.
@@ -21,6 +21,7 @@
 #include "execution/compute_stages/stages/PooledKVAppendStage.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/local_execution/device/DeviceContext.h"
+#include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "planning/PagedKVInstance.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
@@ -82,6 +83,8 @@ public:
         instance_ = PagedKVInstance::create(authority, *plan, cpu_);
         if (!instance_)
             throw std::runtime_error("packed instance refused");
+        static const TurboQuantContext shared(kDimension);
+        if (format == KVStorageFormat::TQ4 || format == KVStorageFormat::TQ8) rotations_ = &shared;
         forward_ = &instance_->forwardSeat(0);
         forward_->open(11);
     }
@@ -103,6 +106,7 @@ public:
         append.forward = forward_;
         append.layer_idx = 0;
         append.live_rows = rows;
+        append.turboquant_ctx = rotations_;
         EXPECT_TRUE(PooledKVAppendStage(append).execute(&context_));
         AttentionComputeStage::Params attention;
         attention.device_id = cpu_;
@@ -139,6 +143,7 @@ private:
     TensorFactory factory_{mpi_};
     std::optional<PagedKVInstance> instance_;
     PooledKVBlockForward *forward_ = nullptr;
+    const TurboQuantContext *rotations_ = nullptr; ///< Of tq4 and tq values.
 };
 
 /** @brief Run the prefix, then the R verifier rows either as one step or as R one-row steps. */
@@ -184,15 +189,15 @@ void expectVerifierRowsEqualSerialDecode(KVStorageFormat format)
 }
 } // namespace
 
-/** @test fp32: every verifier row equals its serial one-row decode. */
-TEST(PooledVerifierRowsDecodeEquivalence, FP32RowsEqualSerialDecode)
+class PooledVerifierRowsDecodeEquivalence : public testing::TestWithParam<KVStorageFormat>
 {
-    expectVerifierRowsEqualSerialDecode(KVStorageFormat::FP32);
-}
+};
 
-/** @test q16_1: every verifier row equals its serial one-row decode. */
-TEST(PooledVerifierRowsDecodeEquivalence, Q16RowsEqualSerialDecode)
-{
-    expectVerifierRowsEqualSerialDecode(KVStorageFormat::Q16_1);
-}
+/** @test Every verifier row equals its serial one-row decode. */
+TEST_P(PooledVerifierRowsDecodeEquivalence, RowsEqualSerialDecode) { expectVerifierRowsEqualSerialDecode(GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledVerifierRowsDecodeEquivalence,
+    testing::Values(KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::Q8_1, KVStorageFormat::Q16_1,
+        KVStorageFormat::TQ4, KVStorageFormat::TQ8),
+    [](const auto &info) { return std::string(KVStorageFormatName(info.param)); });
 } // namespace llaminar2

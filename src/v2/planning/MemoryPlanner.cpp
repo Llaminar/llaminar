@@ -2077,7 +2077,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // (its shifted page class).
                 const bool pooled_mtp = mtp_verifier_rows > 0;
                 if (!cfg.device.is_cpu() ||
-                    (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
+                    format == KVStorageFormat::BF16 ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled != pooled_mtp ||
                     (pooled_mtp && (persistent_state.mtp_full_attention_layers != 1 ||

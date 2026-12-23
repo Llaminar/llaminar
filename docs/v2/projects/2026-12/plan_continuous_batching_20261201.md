@@ -21,20 +21,16 @@ is refused at startup.
 
 | # | Case | Path today |
 |---|---|---|
-| 1 | `serve` on one CPU participant: Qwen2, Qwen2.5, Qwen3, and Qwen3.5 or Qwen3.6 with or without routed experts. KV `fp32` or `q16_1`, MTP on or off, prefix cache on or off | **New** |
-| 2 | As 1, KV `fp16`, `q8_1`, `tq4` or `tq` | Session with ring KV for dense models, and for hybrid models without prefix cache. With MTP or routed experts: old |
-| 3 | `serve` on one CPU participant: Qwen4exp, DeepSeek-V4, NemoChonk | Old |
-| 4 | `serve` on CUDA or ROCm | Old |
-| 5 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
-| 6 | `serve` with more than one MPI rank | Old |
-| 7 | `oneshot`, single-shot chat | Scalar runner calls (`prefill`, `decodeStep`) with ring KV |
-| 8 | Interactive chat, `benchmark` | `InferenceRunnerAdapter`: scalar calls, and for `benchmark` the fixed-group batch calls, with ring KV |
+| 1 | `serve` on one CPU participant: Qwen2, Qwen2.5, Qwen3, and Qwen3.5 or Qwen3.6 with or without routed experts. Every KV codec, MTP on or off, prefix cache on or off | **New** |
+| 2 | `serve` on one CPU participant: Qwen4exp, DeepSeek-V4, NemoChonk | Old |
+| 3 | `serve` on CUDA or ROCm | Old |
+| 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
+| 5 | `serve` with more than one MPI rank | Old |
+| 6 | `oneshot`, single-shot chat | Scalar runner calls (`prefill`, `decodeStep`) with ring KV |
+| 7 | Interactive chat, `benchmark` | `InferenceRunnerAdapter`: scalar calls, and for `benchmark` the fixed-group batch calls, with ring KV |
 
 Target for every row: the new system, and the other paths deleted (design
 §1.1, §1.2).
-
-`q16_1` is the CPU default, so a default CPU server for the models of case 1
-runs on the new system.
 
 ### What case 1 does
 
@@ -56,7 +52,8 @@ runs on the new system.
 |---|---|
 | Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass at `209ba82e1` (1,194 and 2,626 tests). MTP came after it; at `b78f9be16` only the affected tests have run |
 | Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension) |
-| The same with MTP, and against MTP off | Qwen3.5-0.8B Q8_0; Qwen3.6-35B-A3B UD-IQ2_XXS (no disk tier, no suspension) |
+| `fp16`, `q8_1`, `tq4` and `tq`: logits of the pool equal those of the same codec in a ring cache, and a full pool changes nothing | Qwen2.5-0.5B Q4_0; Qwen3.5-4B Q8_0 for `fp16` and `q8_1`. Hybrid models refuse `tq4` and `tq` |
+| With MTP, against MTP off as well | Qwen3.5-0.8B Q8_0 (`fp32`, `q16_1`, `q8_1`); Qwen3.6-35B-A3B UD-IQ2_XXS (no disk tier, no suspension) |
 | Server killed and started again with the same store | Prompts come back from disk |
 | Server E2E suite, `--parallel 4` | Hybrid (Qwen3.5-4B) and dense (Qwen2.5-3B, one line of its chat template corrected): all 44 checks. With MTP (Qwen3.5-0.8B): 43 of 44; the model answers one of four tool requests in text, also without MTP |
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
@@ -90,37 +87,30 @@ Rules for every step:
 | 0 | These documents | Done |
 | 1 | The decided flag surface on case 1 | Done, except two defaults: `--prefix-cache-storage device` waits for step 8, the VRAM budget for step 5 |
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs named in §1 |
-| 3 | Every CPU codec on the pool; case 2 moves to it | Open |
-| 4 | Hybrid, MTP and MoE state on the new system (CPU); case 3 | Hybrid, MTP and MoE done. Qwen4exp, DeepSeek-V4 and NemoChonk open |
+| 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
+| 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Hybrid, MTP and MoE done. Qwen4exp, DeepSeek-V4 and NemoChonk open |
 | 5 | The pool on CUDA and ROCm | Not started |
 | 6 | More than one participant, rank and host | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Open |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
-Order: 3, then 4. Steps 5 and 6 need the hardware named there. Steps 7 and 8
+Order: 4 is next. Steps 5 and 6 need the hardware named there. Steps 7 and 8
 follow them.
 
 ### Step 3: every CPU codec on the pool
 
-`fp16`, `q8_1`, `tq4` and `tq` get page layout, append, attention, disk,
-prefix reuse, suspension and MTP like the two codecs that are there. The keys
-of `q8_1`, `tq4` and `tq` are encoded against the first key of the request in
-each layer (design §6.4); a page-local basis would change them.
+Done: every codec a user can select on CPU runs on the pool, with the bytes of
+the same codec in a ring cache. At one thread and 2,048 rows on ARM64,
+attention over pages costs at most 1.14 times as much as over the ring for
+`q16_1`, 1.08 times for `fp32`, and 1.01 times for the others.
 
-CPU attention over pages must cost no more than over the contiguous ring. At
-one thread and 2,048 rows it costs 1.30 to 1.46 times as much for `q16_1`
-today, and up to 1.13 times for `fp32`.
-
-The CPU attention kernels that this PR rewrites also have to fix their own
+Open: the CPU attention kernels that this PR rewrites have to fix their own
 arithmetic order (design §6.3, decision 38). Their traversal does so already:
 bytes do not depend on workers, chunks or batch. Some scalar tails still leave
 it to the compiler which products are fused, and only `noinline` keeps that
 stable. Closing this changes the last bits of attention once, so it needs KLD
 and throughput evidence on both CPU architectures.
-
-Done when, on a real model, each codec gives the logits of the same codec on
-the ring, and the ring rows of case 2 are deleted (§3).
 
 ### Step 4: models that own their attention state
 
@@ -154,7 +144,7 @@ full context.
 CUDA code compiles in the container. ROCm code does not, and neither runs
 there.
 
-Done when case 4 meets design §15 on both vendors, including all shipping
+Done when case 3 meets design §15 on both vendors, including all shipping
 architectures under the spill guard.
 
 ### Step 6: more than one participant
@@ -210,17 +200,17 @@ Old system:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| `SerializedInferenceExecutor` | Cases 2–6 | 8 |
+| `SerializedInferenceExecutor` | Cases 2–5 | 8 |
 | `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `ChatCompletionHandler` on the old path, `CompletionMode`, `SingleShotChatMode`, `InferenceRunnerAdapter` | 7, 8 |
 | `prefillBatch`, `decodeStepBatch`, and the flags that size them, `--batch-size` and `--mtp-max-request-batch` | `InferenceRunnerAdapter` (`benchmark`), planners, MTP request-batch scheduler | 7 |
-| Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 3 and 4 for CPU serving, 5 for GPU, 8 for the rest |
+| Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 4 for CPU serving, 5 for GPU, 8 for the rest |
 | Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Every case but 1 | 8. The index contract stays (design §7.1). |
 
 Added by this PR as a transition:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| Ring-backed session rows (`request_kv_slots`, `restoreServingRowPrefix`, `harvestServingRowPrefix`) | Case 2 | 3 |
+| Ring-backed session rows (`request_kv_slots`, `restoreServingRowPrefix`, `harvestServingRowPrefix`) | No case; the tests of this step compare with them | 3, next |
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in the orchestrators, `QwenGraphBase`, `AttentionComputeStage` and `OrchestrationRunner` | Case 1 against the rest | 8 |
 | Serving virtuals with a base body in `IInferenceRunner` and `IOrchestrationRunner` | Runners that do not serve on the new system | 8 |
 

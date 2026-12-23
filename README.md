@@ -452,11 +452,11 @@ including GPU and multi-rank configurations, still use single-request
 execution and reject larger values. Both use one HTTP route for JSON and SSE.
 
 On a single CPU participant running a dense, hybrid (Qwen3.5) or Qwen3.5 MoE
-model, with fp32 or q16_1 KV storage, the server keeps the KV cache of all requests in one shared
-paged pool instead of a separate cache per request. This choice follows from
-the topology and model alone. With MTP the pool also holds the predictor's
-history of every request; both are cached, shared and moved together. The
-prefix-cache flags size that pool:
+model, the server keeps the KV cache of all requests in one shared paged pool
+instead of a separate cache per request. This choice follows from the topology
+and model alone. With MTP the pool also holds the predictor's history of every
+request; both are cached, shared and moved together. The prefix-cache flags
+size that pool:
 
 | Flag | Meaning |
 |---|---|
@@ -476,10 +476,9 @@ prefix-cache flags size that pool:
 The table describes the shared pool. Runs that do not use it yet keep the
 previous prefix cache: `ram` and `tiered` behave as before, `device` leaves
 the cache off, and `disk` is refused. To disable prefix caching, use
-`--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool stores
-both FP32 and Q16_1 attention pages in their original encoding. The default
-`tiered` storage works with the default CPU Q16_1 codec; choose `ram` to
-keep all retained prefixes in memory.
+`--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool keeps
+the encoding of `--kv-cache-precision` in RAM and on disk; nothing is converted
+when a prefix moves. Choose `ram` to keep all retained prefixes in memory.
 
 A hybrid model also has recurrent state, which cannot be rewound. Its prefixes
 are therefore reusable only where that state was saved: at the last full page

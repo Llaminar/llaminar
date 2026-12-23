@@ -13,6 +13,7 @@
 namespace llaminar2
 {
 class ActivationRotation;
+class TurboQuantContext;
 class PooledKVBlockForward;
 
 class PooledKVAppendStage final : public IComputeStage
@@ -29,6 +30,7 @@ public:
         int live_rows = 1;  ///< Live token rows belonging to this request.
         int row_offset = 0; ///< First token row of this request in the projection.
         const ActivationRotation *kv_rotation = nullptr; ///< Original graph Q16_1 basis retained by its runner.
+        const TurboQuantContext *turboquant_ctx = nullptr; ///< Value rotations of a tq4 or tq cache.
         /**
          * The graph has no attention reader of this layer (a KV-only MTP
          * predictor row): the append completes the layer itself so the

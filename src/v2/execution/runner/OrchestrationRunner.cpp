@@ -3086,7 +3086,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
                 .architecture = profile.architecture,
-                .kv_storage = kv_storage,
             });
             // The zero-budget refusal belongs to the pool only; ring routes
             // keep develop's handling of small RAM budgets.

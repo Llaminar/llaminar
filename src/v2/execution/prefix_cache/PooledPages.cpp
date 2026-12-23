@@ -20,10 +20,10 @@ std::size_t rowsIn(std::size_t page, int rows, int page_tokens) noexcept
         static_cast<std::size_t>(page_tokens));
 }
 
-std::size_t bytesIn(const PagedKVInstance &instance, std::size_t page, int rows) noexcept
+/** @return Bytes that the rows of a history take in one page. */
+std::size_t bytesIn(const PooledKVBlockForward &seat, std::size_t page, int rows) noexcept
 {
-    const int page_tokens = instance.table().tableGeometry().page_tokens;
-    return instance.pool().geometry().frame_bytes / static_cast<std::size_t>(page_tokens) * rowsIn(page, rows, page_tokens);
+    return seat.pageBytes(static_cast<int>(rowsIn(page, rows, seat.pageTokens())));
 }
 
 template <typename Byte> void append(std::vector<std::span<Byte>> &pieces, std::vector<std::span<Byte>> more)
@@ -103,7 +103,7 @@ std::size_t PooledHistories::wholePages(PooledRows rows) const noexcept
 
 std::size_t PooledHistories::pageBytes(std::size_t page, PooledRows rows) const noexcept
 {
-    return bytesIn(main_, page, rows.main) + (shifted_ ? bytesIn(*shifted_, page, rows.shifted) : 0);
+    return bytesIn(seat(0), page, rows.main) + (shifted_ ? bytesIn(*shiftedSeat(0), page, rows.shifted) : 0);
 }
 
 std::size_t PooledHistories::frameBytes() const noexcept

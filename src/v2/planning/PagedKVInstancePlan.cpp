@@ -34,12 +34,8 @@ std::size_t PagedKVForwardWorkspacePlan::physicalBytes(int page_tokens, DeviceId
 void PagedKVForwardWorkspacePlan::validate(const PhysicalPagePoolGeometry &pool,
     const CPUFP32PagedKVTableGeometry &table, DeviceId device) const
 {
-    if (table.format == KVStorageFormat::Q16_1 &&
-        (dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
-            !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks()))
-        throw std::invalid_argument("Packed CPU Q16_1 KV head geometry exceeds its native block or scratch bound");
-    const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-        heads, dimension, table.format, device).pagePayload(table.page_tokens).totalBytes();
+    const auto native = KVNativeStorageLayout::forCPUPages(table.format, heads, dimension)
+        .archivePayload(table.page_tokens).totalBytes();
     const auto suffix = maxSuffixBlocks(table.page_tokens);
     if (!device.is_cpu() || !seats || seats > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         seats > pool.request_records || seats > table.bank_count / 2 ||
@@ -166,12 +162,6 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     std::string refusal;
     if (!in.config.valid(&refusal)) throw std::invalid_argument(refusal);
     if (!in.geometry.aligned(&refusal)) throw std::invalid_argument(refusal);
-    if (in.format != KVStorageFormat::FP32 && in.format != KVStorageFormat::Q16_1)
-        throw std::invalid_argument("Packed CPU serving supports native FP32 and Q16_1 KV only");
-    if (in.format == KVStorageFormat::Q16_1 &&
-        (in.dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
-            !Q16KVBlockLayout::forHead(in.dimension).wholeHeadBlocks()))
-        throw std::invalid_argument("Packed CPU Q16_1 KV head geometry exceeds its native block or scratch bound");
     const auto count = static_cast<std::size_t>(in.seats);
     if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
         throw std::overflow_error("Packed CPU serving seat envelope overflows");
@@ -193,8 +183,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             .role = role,
         };
     };
-    const auto native = KVNativeStorageLayout::resolve(
-        KVCacheFamily::AttentionOnly, in.heads, in.dimension, in.format, device);
+    const auto native = KVNativeStorageLayout::forCPUPages(in.format, in.heads, in.dimension);
     const auto context_blocks = 1 + static_cast<std::size_t>(in.context - 1) / page_tokens;
     // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
     // not just its payload frames. The BOM already accounts for retained credits.

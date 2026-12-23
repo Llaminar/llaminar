@@ -1088,6 +1088,7 @@ namespace llaminar2
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
                     .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
                     .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
+                    .turboquant_ctx = config_.turboquant_ctx,
                     // A KV-only predictor graph has no attention reader of the layer.
                     .completes_layer = mtp_kv_cache_only_graph_active_,
                 }), device);

@@ -39,6 +39,7 @@
 #include "../../utils/PlanningHostServiceFixture.h"
 #include "../models/qwen4exp/Qwen4ExpMetadataFixture.h"
 #include "planning/WorkspaceMemoryEstimator.h"
+#include "kernels/kvcache/KVStorageLayout.h"
 #include "kernels/rope/RoPEWorkspaceContract.h"
 #include "memory/CPUGroupedMoEStorageLayout.h"
 #include "memory/CPURouterQ8StorageLayout.h"
@@ -462,8 +463,18 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = 1;
         EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
         cfg.packed_cpu_serving_request->tiers = tiers;
-        cfg.kv_precision = "q8_1";
-        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
+        for (const char *codec : {"fp32", "fp16", "q16_1", "q8_1", "tq4", "tq"})
+        {
+            cfg.kv_precision = codec;
+            const auto plan = MemoryPlanner::plan(profile, {cfg});
+            ASSERT_TRUE(plan.packedCPUServingKV()) << codec;
+            const auto layer = KVNativeStorageLayout::forCPUPages(
+                parseKVStorageFormat(codec), profile.n_kv_heads, profile.head_dim).archivePayload(8);
+            EXPECT_EQ(plan.packedCPUServingKV()->pool_geometry.frame_bytes, 24 * layer.totalBytes()) << codec;
+            EXPECT_EQ(plan.packedCPUServingKV()->table_geometry.format, parseKVStorageFormat(codec));
+        }
+        cfg.kv_precision = "bf16";
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument) << "no user can select it for KV";
     }
 }
 

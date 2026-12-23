@@ -36,38 +36,109 @@ bool compute_aq8kv(
     const attention::AttentionExecutionPolicy &execution_policy,
     const attention::AttentionKVLogicalView &view)
 {
-    if (!Q || !K || !V || !output || seq_len <= 0 || kv_len <= 0 ||
-        n_heads <= 0 || n_kv_heads <= 0 || K->heads() != static_cast<size_t>(n_kv_heads) ||
+    if (!K || !V || K->heads() != static_cast<size_t>(n_kv_heads) ||
         K->head_dim() != head_dim || !view.validFor(kv_len) ||
-        static_cast<size_t>(kv_len) > K->positions() ||
-        (gqa_n_rep <= 0 && n_heads % n_kv_heads != 0))
+        static_cast<size_t>(kv_len) > K->positions())
         return false;
     if (!view.isContiguous() && static_cast<size_t>(view.physical_row_capacity) != K->positions())
         return false;
 
-    const auto launch = [&]<int D, typename ValueTensor>(const ValueTensor *values)
+    const auto with_values = [&]<TensorType Codec, typename ValueTensor>(const ValueTensor *values)
     {
         if (!values || values->shape() != K->shape()) return false;
         const TurboQuantContext *context = nullptr;
-        if constexpr (!std::is_same_v<ValueTensor, Q8_1Tensor>)
+        size_t value_bytes = 0;
+        if constexpr (Codec == TensorType::Q8_1)
+            value_bytes = (head_dim / Q8_1Block::BLOCK_SIZE) * sizeof(Q8_1Block);
+        else
         {
             context = values->turboquant_context();
-            if (!context || values->head_dim() != D) return false;
+            if (!context || values->head_dim() != head_dim) return false;
+            value_bytes = values->block_bytes();
         }
+        const auto rows_of = [&](const uint8_t *bank, size_t bytes) {
+            return [&view, K, bank, bytes](int head) {
+                return [&view, K, bank, bytes, head](int row) {
+                    return reinterpret_cast<const std::byte *>(bank + K->block_index(view.physicalRow(row), head) * bytes);
+                };
+            };
+        };
+        return run_aq8kv<Codec>(Q, output, seq_len, kv_len, n_heads, n_kv_heads, head_dim, causal, window_size,
+            position_offset, head_start, gqa_n_rep, execution_policy, K->anchor().data(), context,
+            rows_of(K->blocks(), K->block_bytes()),
+            rows_of(static_cast<const uint8_t *>(values->raw_data()), value_bytes));
+    };
+    switch (V->native_type())
+    {
+    case TensorType::Q8_1:
+        return with_values.template operator()<TensorType::Q8_1>(dynamic_cast<const Q8_1Tensor *>(V));
+    case TensorType::TQ4:
+        return with_values.template operator()<TensorType::TQ4>(dynamic_cast<const TQ4Tensor *>(V));
+    case TensorType::TQ8:
+        return with_values.template operator()<TensorType::TQ8>(dynamic_cast<const TQ8Tensor *>(V));
+    default: return false;
+    }
+}
+
+/**
+ * @brief The same attention over serving pages.
+ * @param pages Retained pages of a q8_1, tq4 or tq layer; TQ pages name their value rotations.
+ */
+bool compute_paged_aq8(
+    const float *Q, const CPUNativePagedKVView &pages, float *output, int seq_len, int n_heads,
+    bool causal, int window_size, int position_offset, int head_start, int gqa_n_rep,
+    const attention::AttentionExecutionPolicy &execution_policy)
+{
+    const auto run = [&]<TensorType Codec>()
+    {
+        if ((Codec == TensorType::Q8_1) != (pages.valueRotations() == nullptr)) return false;
+        auto policy = execution_policy;
+        if constexpr (Codec == TensorType::Q8_1)
+            policy.q81_hadamard.v_basis = kv_hadamard::resolveKVHadamardValueBasis(pages.dimension());
+        return run_aq8kv<Codec>(Q, output, seq_len, pages.rows(), n_heads, pages.heads(), pages.dimension(),
+            causal, window_size, position_offset, head_start, gqa_n_rep, policy, pages.basis(0),
+            pages.valueRotations(), [&](int head) { return pages.rowsOf(head, false); },
+            [&](int head) { return pages.rowsOf(head, true); });
+    };
+    switch (pages.format())
+    {
+    case KVStorageFormat::Q8_1: return run.template operator()<TensorType::Q8_1>();
+    case KVStorageFormat::TQ4: return run.template operator()<TensorType::TQ4>();
+    case KVStorageFormat::TQ8: return run.template operator()<TensorType::TQ8>();
+    default: return false;
+    }
+}
+
+/**
+ * @brief The arithmetic of compute_aq8kv() for any storage of the rows.
+ * @tparam Codec Value codec: Q8_1, TQ4 or TQ8.
+ * @param anchors Key basis of every KV head, one after the other.
+ * @param context Value rotations of this layer; null for Q8_1.
+ * @param key_rows Returns, for a KV head, the source of its key blocks by token.
+ * @param value_rows The same for value blocks. Every thread takes its own sources.
+ */
+template <TensorType Codec, typename KeyRows, typename ValueRows>
+bool run_aq8kv(
+    const float *Q, float *output, int seq_len, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+    bool causal, int window_size, int position_offset, int head_start, int gqa_n_rep,
+    const attention::AttentionExecutionPolicy &execution_policy, const float *anchors,
+    const TurboQuantContext *context, const KeyRows &key_rows, const ValueRows &value_rows)
+{
+    if (!Q || !output || seq_len <= 0 || kv_len <= 0 || n_heads <= 0 || n_kv_heads <= 0 ||
+        (gqa_n_rep <= 0 && n_heads % n_kv_heads != 0))
+        return false;
+    const auto launch = [&]<int D>()
+    {
         KERNEL_PROFILE_SCOPE(KernelType::ATTENTION);
-        constexpr bool q8_values = std::is_same_v<ValueTensor, Q8_1Tensor>;
-        const size_t value_bytes = [&]()
-        {
-            if constexpr (q8_values) return (D / Q8_1Block::BLOCK_SIZE) * sizeof(Q8_1Block);
-            else return values->block_bytes();
-        }();
-        const auto *vraw = static_cast<const uint8_t *>(values->raw_data());
-        const auto *blocks = reinterpret_cast<const AttentionKeyQ8Block<D> *>(K->blocks());
+        constexpr bool q8_values = Codec == TensorType::Q8_1;
+        using ValueBlock = std::conditional_t<Codec == TensorType::TQ4, TQ4Block<D>, TQ8Block<D>>;
+        constexpr size_t value_bytes = q8_values ? (D / Q8_1Block::BLOCK_SIZE) * sizeof(Q8_1Block)
+                                                 : sizeof(ValueBlock);
         const auto isa = cpu::attention_key_q8::resolveISA(cpu::attention_key_q8::ISA::Automatic);
         const int replicas = gqa_n_rep > 0 ? gqa_n_rep : n_heads / n_kv_heads;
         const float scale = 1.0f / std::sqrt(static_cast<float>(D));
         constexpr auto pair = q8_values ? cpu::fa2_policy::CPUFA2KVStoragePair::AQ8_Q8_1
-            : (std::is_same_v<ValueTensor, TQ4Tensor> ? cpu::fa2_policy::CPUFA2KVStoragePair::AQ8_TQ4
+            : (Codec == TensorType::TQ4 ? cpu::fa2_policy::CPUFA2KVStoragePair::AQ8_TQ4
                                                    : cpu::fa2_policy::CPUFA2KVStoragePair::AQ8_TQ8);
         const int tile = detail::selectCPUFlashKVTile(pair, D, kv_len,
             sizeof(AttentionKeyQ8Block<D>), value_bytes, launch_policy_.explicit_kv_tile);
@@ -88,7 +159,7 @@ bool compute_aq8kv(
         {
             scratch.query = Q + static_cast<size_t>(row) * D;
             scratch.head = head_for_row(row);
-            scratch.anchor = K->anchor().data() + static_cast<size_t>(scratch.head) * D;
+            scratch.anchor = anchors + static_cast<size_t>(scratch.head) * D;
         };
         const auto visible = [&](int row, int begin, int end)
         {
@@ -105,10 +176,11 @@ bool compute_aq8kv(
             const auto program = cpu::attention_key_q8::QueryDotTile<D, 1>::bind(
                 {std::span<const float>(scratch.query, D)},
                 std::span<const float>(scratch.anchor, D), isa);
+            auto keys = key_rows(scratch.head);
             for (int row = span.begin; row < span.end; ++row)
             {
-                const size_t index = K->block_index(view.physicalRow(row), scratch.head);
-                const float value = program.dot(blocks[index])[0] * scale;
+                const auto &block = *reinterpret_cast<const AttentionKeyQ8Block<D> *>(keys(row));
+                const float value = program.dot(block)[0] * scale;
                 scores[row - begin] = value;
                 maximum = std::max(maximum, value);
             }
@@ -117,11 +189,12 @@ bool compute_aq8kv(
                                     CPUFA2VisibleTile span, const float *scores,
                                     float maximum, float *partial, float &normalizer)
         {
+            auto values = value_rows(scratch.head);
             for (int row = span.begin; row < span.end; ++row)
             {
                 const float probability = std::exp(scores[row - begin] - maximum);
                 normalizer += probability;
-                const auto *value = vraw + K->block_index(view.physicalRow(row), scratch.head) * value_bytes;
+                const auto *value = reinterpret_cast<const uint8_t *>(values(row));
                 if constexpr (q8_values)
                 {
                     const auto *native = reinterpret_cast<const Q8_1Block *>(value);
@@ -129,7 +202,7 @@ bool compute_aq8kv(
                         accum_weighted_v_q8_1_block(partial + block * Q8_1Block::BLOCK_SIZE,
                                                    native + block, probability);
                 }
-                else if constexpr (std::is_same_v<ValueTensor, TQ4Tensor>)
+                else if constexpr (Codec == TensorType::TQ4)
                     tq4_accum_weighted(partial, value, probability, D);
                 else
                     tq8_accum_weighted(partial, value, probability, D);
@@ -159,21 +232,11 @@ bool compute_aq8kv(
                 sizeof(AttentionKeyQ8Block<D>), value_bytes),
             seq_len, n_heads, kv_len, D, tile, causal, execution_policy, prepare, visible, score, accumulate, finalize);
     };
-    const auto dimensions = [&]<typename ValueTensor>(const ValueTensor *values)
+    switch (head_dim)
     {
-        switch (head_dim)
-        {
-        case 64: return launch.template operator()<64>(values);
-        case 128: return launch.template operator()<128>(values);
-        case 256: return launch.template operator()<256>(values);
-        default: return false;
-        }
-    };
-    switch (V->native_type())
-    {
-    case TensorType::Q8_1: return dimensions(dynamic_cast<const Q8_1Tensor *>(V));
-    case TensorType::TQ4: return dimensions(dynamic_cast<const TQ4Tensor *>(V));
-    case TensorType::TQ8: return dimensions(dynamic_cast<const TQ8Tensor *>(V));
+    case 64: return launch.template operator()<64>();
+    case 128: return launch.template operator()<128>();
+    case 256: return launch.template operator()<256>();
     default: return false;
     }
 }

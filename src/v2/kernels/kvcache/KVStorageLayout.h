@@ -2,11 +2,12 @@
  * @file KVStorageLayout.h
  * @brief Native KV token/basis geometry shared by admission and paged cache construction.
  *
- * A request basis is not a page header: AQ8 keys keep the first serial key's
- * basis across every page, COW and prefix attachment. Archive payloads may
- * serialize it once per block, but that does not authorize reinitializing it
- * when a physical page is empty. Model codebooks/rotations and allocation
- * rounding are separate owners; this descriptor contains only native payload.
+ * AQ8 keys are stored relative to a basis: the first key of the request in
+ * that layer. All pages, copies and shared prefixes of a request use that one
+ * basis. A page starts with a copy of it, so a page can be read and moved
+ * alone; an empty page never gets a basis of its own. Model codebooks/rotations
+ * and allocation rounding are separate owners; this descriptor contains only
+ * native payload.
  */
 #pragma once
 #include "backends/DeviceId.h"
@@ -64,6 +65,17 @@ struct LogicalKVPayload
     /** @return Combined native payload; construction checks representability. */
     std::size_t totalBytes() const noexcept { return k_bytes + v_bytes; }
 };
+/** @brief Where one layer of a page keeps its rows: the key basis, then K and V of each token. */
+struct KVPageLayout
+{
+    std::size_t basis_bytes = 0; ///< Copy of the request's key basis; zero for codecs without one.
+    std::size_t key_bytes = 0;   ///< K of one token, all heads.
+    std::size_t value_bytes = 0; ///< V of one token, all heads.
+    /** @return Bytes from one token to the next. */
+    std::size_t rowBytes() const noexcept { return key_bytes + value_bytes; }
+    /** @return Bytes that the first @p rows rows take. */
+    std::size_t bytes(int rows) const noexcept { return basis_bytes + static_cast<std::size_t>(rows) * rowBytes(); }
+};
 /** @brief Immutable basis scope; page assignment cannot change this policy. */
 enum class KVKeyBasisScope { None, RequestFirstSerialKey };
 /** @brief Native per-position and separate request-basis bytes for one local layer. */
@@ -89,10 +101,17 @@ public:
     /** @copydoc resolve(KVCacheFamily,int,int,const std::string&,DeviceId) */
     static KVNativeStorageLayout resolve(KVCacheFamily family, int heads, int head_dim,
         KVStorageFormat precision, DeviceId device);
-    /** @brief Native page payload excluding the separately owned immutable request basis. */
+    /**
+     * @brief Resolve the layout of CPU serving pages.
+     * @throws std::invalid_argument For a codec or head size that CPU pages do not hold.
+     */
+    static KVNativeStorageLayout forCPUPages(KVStorageFormat format, int heads, int head_dim);
+    /** @brief Rows alone, without the request basis. */
     LogicalKVPayload pagePayload(int tokens) const;
-    /** @brief Canonical archive payload including its one serialized request basis. */
+    /** @brief Rows with one copy of the request basis; a page and an archive hold exactly this. */
     LogicalKVPayload archivePayload(int tokens) const;
+    /** @return Where these bytes lie inside one layer of a page. */
+    KVPageLayout page() const noexcept { return {request_basis_bytes, key_position_bytes, value_position_bytes}; }
 private:
     /** @brief Only the validated native factory may issue a layout. */
     KVNativeStorageLayout(KVStorageFormat codec, KVKeyBasisScope basis, std::size_t key,

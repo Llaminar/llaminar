@@ -515,13 +515,12 @@ Some codecs cannot decode a page from its bytes alone.
 - **Request basis.** `q8_1` on CPU and on attention-only GPU caches, and `tq4`
   and `tq`, encode keys against a basis that is fixed by the first key of the
   request, per layer and head, and never changes afterwards
-  (`KVKeyBasisScope::RequestFirstSerialKey`). The basis is an immutable record
-  that belongs to the history it was derived from. Every page, view, archive
-  and suspended request of that history references it, and it lives until the
-  last page encoded against it retires. A prefix always starts at token zero,
-  so a request that reuses a prefix reuses its basis with it. A new or empty
-  page never selects a new basis. Copy on write and tier moves copy bytes
-  under the same basis.
+  (`KVKeyBasisScope::RequestFirstSerialKey`). In every page, each layer starts
+  with a copy of that basis, so a page can be read, shared, moved and stored
+  alone. The copy is 3 to 4 % of a page of 64 tokens. A prefix always starts at
+  token zero, so a request that reuses a prefix reuses its basis with it. A new
+  or empty page never selects a new basis: it gets the one of the page before
+  it. Copy on write and tier moves copy bytes under the same basis.
 - **Instance-wide data.** Whatever a codec needs that is the same for every
   request, such as constant tables, belongs to the sealed plan and to prefix
   and archive identity.
@@ -1206,7 +1205,7 @@ The old path of a case is deleted in the change that closes it (§16).
 | Content states | Unwritten, tentative and committed; readers registered but not enqueued; late readers refused; rollback and re-append in one frame |
 | Completion plan | All requests need to grow; tiers off and full; shortage of staging or metadata; no circular dependency |
 | Admission | Pressure while fewer than N run; the waiting limit reached; cancel before a request runs; a slow client that does not hold one of the N; strict arrival order under mixed hits and sizes |
-| Sharing | Identical frames, diverging tails, surviving references, joined imports, basis records, refusal of incompatible, foreign-domain or corrupt content before payload access |
+| Sharing | Identical frames, diverging tails, surviving references, joined imports, the key basis of every page, refusal of incompatible, foreign-domain or corrupt content before payload access |
 | Arithmetic | Frames out of order, partial pages, every codec, live M/N/K, CPU ISA and thread counts, ordinary and MTP paths |
 | Continuation | Full state through suspend and restore, same-request restore against new-request attach, corrections exactly once, repeated moves without repeated output |
 | Tier order | Every route of §4.3 end to end, not its halves separately; reader → overwrite → reader edges with the edge removed as a negative control; cancelled and failed I/O; use ordering under forced eviction |
