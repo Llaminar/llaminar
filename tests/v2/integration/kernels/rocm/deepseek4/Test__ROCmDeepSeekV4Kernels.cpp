@@ -13,7 +13,6 @@
  *    a device-owned live count (rows beyond live stay byte-untouched),
  *  - sparseAttention monolithic, selected/all compressed access and split
  *    decode vs the CPU bundle within the documented tolerance,
- *  - captured cooperative decode output with byte-exact guarded HC publication,
  *  - image-bank expansion and zeroBank,
  *  - scored and hash routing through the shared softmax/top-k publisher,
  *  - QAT subnormals survive FTZ.
@@ -26,7 +25,6 @@
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/KernelFactory.h"
-#include "kernels/rocm/deepseek4/ROCmDeepSeekV4DecodeOutput.h"
 #include "kernels/rocm/moe/ROCmMoEKernelInternal.h"
 #include "kernels/rocm/moe/ROCmMoEScoredRouter.h"
 
@@ -126,127 +124,6 @@ protected:
     hipStream_t stream_ = nullptr;
     std::unique_ptr<IDeepSeekV4Kernels> cpu_, gpu_;
 };
-
-/** @test Replay the spill-repaired floating decode output with the exact original in-place HC boundary. */
-TEST_F(ROCmDeepSeekV4Kernels, FloatingDecodeOutputAndHCReplay)
-{
-    namespace backend = llaminar2::deepseek4::rocm;
-    using Encoding = backend::FloatingDecodeProjection::Encoding;
-    int ordinal = -1;
-    HIP_OK(hipGetDevice(&ordinal));
-    const auto device = llaminar2::DeviceId::rocm(ordinal);
-    ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
-
-    constexpr int groups = 3, rank = 17, width = 65, k = groups * rank, n = 47, hc = 4;
-    constexpr std::uint64_t generation = 7;
-    constexpr float guard = -913.125f;
-    const RowExtent row{1, nullptr};
-    DeviceBuffer<float> input(groups * width), low(k + 2), projection(n + 2), trunk(hc * n + 2),
-        post(hc), comb(hc * hc), weightA(k * width), weightF32(n * k);
-    DeviceBuffer<std::uint16_t> weight16(n * k);
-
-    // Retain each input and initial state across the three exact encodings.
-    // The bounded dyadic operands also make every partial and the scalar CPU
-    // sum exactly representable regardless of the backend's reduction order.
-    std::vector<float> a(weightA.count), b(weightF32.count), gains{0.25f, 0.5f, 0.125f, 0.75f};
-    std::vector<float> coefficients(comb.count);
-    std::vector<std::uint16_t> bFP16(b.size()), bBF16(b.size());
-    constexpr std::array<std::uint16_t, 4> positiveHalfBits{0x3400u, 0x3800u, 0x3a00u, 0x3c00u};
-    for (std::size_t i = 0; i < a.size(); ++i)
-        a[i] = static_cast<float>(static_cast<int>((i * 11u + i / width) % 9u) - 4) / 16.0f;
-    for (std::size_t i = 0; i < b.size(); ++i)
-    {
-        const auto magnitude = (i * 7u + i / k) % positiveHalfBits.size();
-        const bool negative = (i + i / k) % 3u == 0;
-        b[i] = static_cast<float>(magnitude + 1u) * (negative ? -0.25f : 0.25f);
-        bFP16[i] = positiveHalfBits[magnitude] | (negative ? 0x8000u : 0u);
-        bBF16[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(b[i]) >> 16u);
-    }
-    for (std::size_t i = 0; i < coefficients.size(); ++i)
-        coefficients[i] = static_cast<float>(i + 1u) / 64.0f;
-    upload(weightA, a);
-    upload(weightF32, b);
-    upload(post, gains);
-    upload(comb, coefficients);
-
-    for (const auto encoding : {Encoding::FP32, Encoding::FP16, Encoding::BF16})
-    {
-        SCOPED_TRACE(static_cast<int>(encoding));
-        const void *weights = weightF32.data;
-        if (encoding != Encoding::FP32)
-            weights = upload(weight16, encoding == Encoding::FP16 ? bFP16 : bBF16);
-        HIP_OK(hipStreamSynchronize(stream_));
-        const backend::DecodeOutputBinding binding{
-            .lowRank = {row, groups, rank, width, WeightFormat::FP32, weightA.data, input.data, low.data + 1},
-            .outputWeights = backend::FloatingDecodeProjection{encoding, weights, n, k},
-            .projection = projection.data + 1,
-            .trunk = {row, hc, n, projection.data + 1, post.data, comb.data, trunk.data + 1, trunk.data + 1},
-            .codes = {}, .scales = {}, .tables = {}};
-        const auto program = backend::DecodeOutputProgram::prepare(device, binding, generation,
-            llaminar2::NativeCoResidencyReservation::none());
-        EXPECT_THROW(program.record(stream_, generation + 1), std::logic_error);
-        CapturedGraph captured;
-        HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
-        program.record(stream_, generation);
-        HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
-        std::size_t nodeCount = 0;
-        HIP_OK(hipGraphGetNodes(captured.graph, nullptr, &nodeCount));
-        ASSERT_EQ(nodeCount, 1u);
-        hipGraphNode_t node{};
-        HIP_OK(hipGraphGetNodes(captured.graph, &node, &nodeCount));
-        hipKernelNodeParams params{};
-        HIP_OK(hipGraphKernelNodeGetParams(node, &params));
-        EXPECT_EQ(params.gridDim.x, program.blocks());
-        // The fixture needs cross-CTA synchronization, not a trivial one-CTA join.
-        EXPECT_GT(params.gridDim.x, 1u);
-        EXPECT_LE(params.gridDim.x, static_cast<unsigned>(n));
-        EXPECT_EQ(params.gridDim.y, 1u);
-        EXPECT_EQ(params.gridDim.z, 1u);
-        // HIP records cooperative submission in the native launch flags, not
-        // in the separately mutable graph-node attribute. The production
-        // entry checks grid.is_valid() on device before publishing any output;
-        // completing this multi-CTA replay is the cooperative-mode evidence.
-        HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
-
-        // Replay a fixed trace, including an all-zero activation and a return
-        // to the first input, on one graph without a recapture or buffer rebind.
-        for (const unsigned snapshot : {1u, 0u, 3u, 1u})
-        {
-            SCOPED_TRACE(snapshot);
-            std::vector<float> activation(input.count), initial(trunk.count, guard);
-            for (std::size_t i = 0; i < activation.size(); ++i)
-                activation[i] = snapshot ? static_cast<float>((i * 7u + i / width + snapshot) % 11u) / 16.0f : 0.0f;
-            for (std::size_t i = 1; i + 1 < initial.size(); ++i)
-                initial[i] = static_cast<float>(1u + (i * 19u + snapshot) % 29u) / 32.0f;
-            std::vector<float> expectedLow(low.count, guard), expectedProjection(projection.count, guard);
-            auto expectedTrunk = initial;
-            cpu_->groupedProjection({row, groups, rank, width, WeightFormat::FP32, a.data(),
-                activation.data(), expectedLow.data() + 1}, nullptr);
-            for (int col = 0; col < n; ++col)
-            {
-                float sum = 0.0f;
-                for (int j = 0; j < k; ++j)
-                    sum = std::fma(expectedLow[j + 1], b[col * k + j], sum);
-                expectedProjection[col + 1] = sum;
-            }
-            cpu_->hcWrite({row, hc, n, expectedProjection.data() + 1, gains.data(), coefficients.data(),
-                initial.data() + 1, expectedTrunk.data() + 1}, nullptr);
-            const std::vector<float> dirtyLow(low.count, guard), dirtyProjection(projection.count, guard);
-            upload(input, activation);
-            upload(trunk, initial);
-            upload(low, dirtyLow);
-            upload(projection, dirtyProjection);
-            HIP_OK(hipGraphLaunch(captured.exec, stream_));
-            const auto checkBytes = [](const auto &result, const auto &expected) {
-                ASSERT_EQ(result.size(), expected.size());
-                EXPECT_EQ(std::memcmp(result.data(), expected.data(), result.size() * sizeof(float)), 0);
-            };
-            checkBytes(download(low), expectedLow);
-            checkBytes(download(projection), expectedProjection);
-            checkBytes(download(trunk), expectedTrunk);
-        }
-    }
-}
 
 /** @test Match the CPU HC formula and reproduce the same native reductions byte-for-byte after capture. */
 TEST_F(ROCmDeepSeekV4Kernels, HyperConnectionArithmeticReplay)

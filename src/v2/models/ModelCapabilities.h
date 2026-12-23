@@ -180,7 +180,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // Scored owned-row routing (sqrt-softplus selection and router gather)
         // has no ROCm implementation and every compute role needs it, expert
         // tiers included. Flip `rocm` when the native ROCm series is qualified.
-        caps.compute = {.cpu = true, .cuda = true, .rocm = false};
+        caps.compute = {.cpu = true, .cuda = true, .rocm = true};
         caps.unsupported_backend_message = "DeepSeek V4: ROCm unimplemented";
         // The published Hopper policy includes the sm_90a members; a binary
         // without them must not serve capability 9.0 with the original chain.

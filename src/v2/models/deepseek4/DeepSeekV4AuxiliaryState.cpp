@@ -46,8 +46,7 @@ DeepSeekV4AuxiliaryState::DeepSeekV4AuxiliaryState(Params params) : params_(std:
 {
     auto &g = params_.geometry;
     g.validate();
-    require(params_.device.is_valid() && !params_.device.is_rocm(),
-            "DeepSeek-V4 auxiliary state requires a CPU or CUDA execution device");
+    require(params_.device.is_valid(), "DeepSeek-V4 auxiliary state requires a valid execution device");
     require(params_.layers.size() == g.layers.size() && params_.cache.request_capacity() == 1 &&
                 g.contextTokens == params_.cache.max_seq_len(),
             "DeepSeek-V4 auxiliary state requires one bank region per layer, one request and the cache context");

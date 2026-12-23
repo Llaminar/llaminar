@@ -883,6 +883,7 @@ if(HAVE_ROCM)
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
         kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE token grouping, prefill LLEP, floating MoE, pointer staging
         kernels/rocm/moe/ROCmMoEScoredRouter.hip             # sqrt(softplus) score/hash router transform and route scale
+        kernels/rocm/ROCmResidentTeam.hip                    # Resident work-group team state reset
         kernels/rocm/moe/ROCmMoERouterAndGatherKernels.hip   # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
         kernels/rocm/moe/ROCmMoERebalancePlannerKernels.hip  # MoE overlay rebalance planner & dynamic ownership controller
         kernels/rocm/moe/ROCmMoERebalanceProjectionKernels.hip # MoE overlay rebalance command projection & LLEP materialization
@@ -2311,6 +2312,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4ROCmLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp

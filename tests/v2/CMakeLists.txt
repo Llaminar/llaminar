@@ -1708,22 +1708,23 @@ if(HAVE_ROCM)
     # compiled for gfx906 (wave64) and gfx1100 (wave32).
     add_executable(v2_test_deepseek4_rocm_kernels
         integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4Kernels.cpp
-        integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4HeadNormRope.cpp)
+        integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4HeadNormRope.cpp
+        integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4ResidentLayer.cpp)
     target_link_libraries(v2_test_deepseek4_rocm_kernels PRIVATE llaminar2_core GTest::gtest_main hip::host)
     add_v2_test(V2_Integration_ROCm_DeepSeekV4KernelCorpus
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
-            --gtest_filter=ROCmDeepSeekV4Kernels.*-ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay:ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic:ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay:ROCmDeepSeekV4Kernels.HCExpandReadsMappedImageRowsReplay:ROCmDeepSeekV4Kernels.SparseAttentionMonolithicAndChunkedReplay:ROCmDeepSeekV4Kernels.QATPreservesSubnormalFP4Replay:ROCmDeepSeekV4Kernels.HyperConnectionArithmeticReplay
+            --gtest_filter=ROCmDeepSeekV4Kernels.*-ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic:ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay:ROCmDeepSeekV4Kernels.HCExpandReadsMappedImageRowsReplay:ROCmDeepSeekV4Kernels.SparseAttentionMonolithicAndChunkedReplay:ROCmDeepSeekV4Kernels.QATPreservesSubnormalFP4Replay:ROCmDeepSeekV4Kernels.HyperConnectionArithmeticReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4KernelCorpus)
-    add_v2_test(V2_Integration_ROCm_DeepSeekV4FloatingDecodeOutputReplay
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4ResidentLayerReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
-            --gtest_filter=ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay
+            --gtest_filter=*ROCmDeepSeekV4ResidentLayer.*
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;GraphCapture;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4FloatingDecodeOutputReplay)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4ResidentLayerReplay)
     add_v2_test(V2_Integration_ROCm_DeepSeekV4GroupedProjectionArithmetic
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
             --gtest_filter=ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic

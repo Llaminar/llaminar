@@ -1,21 +1,15 @@
 /**
  * @file ROCmDeepSeekV4NativeAttention.inc
- * @brief Device-issued shortlist, sparse attention and surviving raw-window writes (HIP).
+ * @brief Shortlist, sparse attention and surviving raw-window writes of one layer (HIP).
  *
- * The HIP program records its exact admitted class: counted prefill rows are
- * frozen at capture, and decode records the non-empty split prefix for its
- * position class. Kernels still read device-owned live counts and visible
- * prefixes (no host readback), and each captured grid covers exactly its
- * admitted class extent; the immutable scheduler ticket selects the retained
- * member at replay, since HIP graphs have no device-updated work nodes.
+ * HIP graphs cannot resize a node at replay. Prefill grids therefore cover the
+ * retained row bucket, and groups beyond the device-owned live count return at
+ * once. The shortlist is a resident team, so its groups share whatever score
+ * tiles the current position needs. Prefill and decode both refresh the
+ * shortlist before attention reads it.
  */
 #include "ROCmDeepSeekV4NativeAttention.h"
-#if defined(DSV4_HIP)
-#include <hip/hip_cooperative_groups.h>
-#else
-#include <cooperative_groups.h>
-#endif
-#include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/rocm/ROCmResidentTeam.cuh"
 #include "kernels/common/OrderedVisibleTileWork.h"
 
 #include <algorithm>
@@ -27,7 +21,7 @@ namespace llaminar2::deepseek4::rocm
 namespace
 {
     namespace backend = rocm_detail;
-    using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>;
+    using Native = ::llaminar2::rocm::ResidentTeamBoundary;
 
     /** @brief Exact original positive-count domain; positions are a chunk-owned contiguous publication. */
     struct AttentionRows
@@ -54,41 +48,29 @@ namespace
         return static_cast<unsigned>(start);
     }
 
-    /** @brief Largest useful score/selection wave across full passes and the possibly shorter final pass. */
-    __device__ __forceinline__ unsigned cooperativeShortlistBlocks(const CompetitiveShortlist &s,
-        unsigned start, unsigned rows, unsigned resident)
+    /** @return Most groups any position of @p rows rows can use, bounded by residency. */
+    unsigned shortlistGrid(const CompetitiveShortlist &s, unsigned rows, unsigned resident)
     {
-        if (!rows) return 0u;
-        const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
-        const auto last = (rows - 1u) / cap * cap;
-        auto peak = s.work.count(OrderedVisibleTileSpan::atOrAfter(start + last, rows - last,
-            s.firstCompetitivePosition));
-        if (last)
-        {
-            const auto prior = s.work.count(OrderedVisibleTileSpan::atOrAfter(start + last - cap, cap,
-                s.firstCompetitivePosition));
-            if (prior > peak) peak = prior;
-        }
-        const auto selection = rows < cap ? rows : cap;
-        if (selection > peak) peak = selection;
-        return peak < resident ? static_cast<unsigned>(peak) : resident;
+        const auto pass = std::min(rows, static_cast<unsigned>(s.indexer.scoreRows));
+        return static_cast<unsigned>(std::min<std::uint64_t>(resident,
+            static_cast<std::uint64_t>(pass) * std::max(1u, s.work.cap)));
     }
 
     /** @brief Original IMMA score tiles and ordered radix shortlists with one reused score window. */
     __global__ __launch_bounds__(backend::kThreads) void competitiveShortlistKernel(
-#if defined(DSV4_HIP)
         const CompetitiveShortlist s,
-#else
-        const __grid_constant__ CompetitiveShortlist s,
-#endif
-        unsigned resident)
+        ::llaminar2::rocm::ResidentTeamState *state)
     {
         const auto rows = static_cast<unsigned>(backend::liveRows(s.indexer.extent));
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
-        // HIP retained family: the admitted bucket covers the exact needed class.
-        if (!gridDim.x || cooperativeShortlistBlocks(s, start, rows, resident) > gridDim.x) backend::invalidDeviceState();
-        const auto grid = cooperative_groups::this_grid();
+        __shared__ unsigned roster[2];
+        const auto grid = ::llaminar2::rocm::ResidentTeam::join(state, roster);
+        if (!grid.size)
+        {
+            grid.leave();
+            return;
+        }
         const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
         for (unsigned base = 0u; base < rows;)
         {
@@ -98,7 +80,7 @@ namespace
             // CTA ownership is uniform. Compute these small index proofs once
             // per CTA and retain the exact original score scratch row pitch.
             __shared__ unsigned row, keyTile;
-            for (std::uint64_t task = blockIdx.x; task < tiles; task += gridDim.x)
+            for (std::uint64_t task = grid.rank; task < tiles; task += grid.size)
             {
                 if (threadIdx.x == 0u && !s.work.locate(span, task, row, keyTile)) backend::invalidDeviceState();
                 __syncthreads();
@@ -112,7 +94,7 @@ namespace
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
             if (tiles) grid.sync();
-            for (auto k = blockIdx.x; k < count; k += gridDim.x)
+            for (auto k = grid.rank; k < count; k += grid.size)
             {
                 const auto visible = min((start + base + k + 1u) / s.work.interval,
                     static_cast<unsigned>(s.indexer.poolRows));
@@ -123,20 +105,17 @@ namespace
             base += count;
             if (base < rows && tiles) grid.sync(); // Last readers release reusable score storage.
         }
+        grid.leave();
     }
 
     /** @brief Pack just the suffix that survives in the original raw window, after all readers. */
     __global__ __launch_bounds__(backend::kThreads) void prefillSurvivingRawRowsKernel(
-#if defined(DSV4_HIP)
-        const RawStoreArgs a
-#else
-        const __grid_constant__ RawStoreArgs a
-#endif
-        )
+        const RawStoreArgs a)
     {
         const auto rows = static_cast<unsigned>(backend::liveRows(a.extent));
         const auto keep = min(rows, static_cast<unsigned>(a.window));
-        if (!rows || gridDim.x != keep) backend::invalidDeviceState();
+        if (!rows) backend::invalidDeviceState();
+        if (blockIdx.x >= keep) return; // The retained bucket is wider than this live chunk.
         const auto r = rows - keep + blockIdx.x;
         backend::packRawRingRow(a, static_cast<int>(r), static_cast<int>(checkedStart(a.positions, rows) + r));
     }
@@ -152,7 +131,7 @@ struct NativeAttentionProgram::Impl
     std::optional<NativeCooperativeKernelAdmission> cooperative;
     std::uint64_t generation;
     NativeAttentionPhase phase;
-    unsigned admittedRows = 0u; ///< Host-frozen count of the captured class (prefill counted rows, decode 1).
+    ::llaminar2::rocm::ResidentTeamState *team;
 };
 
 NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const NativeAttentionBinding &b,
@@ -166,7 +145,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     const bool prefill = b.phase == NativeAttentionPhase::CountedPrefill;
     if (!device.is_rocm() || !generation || identity.count_capacity != m ||
         (prefill ? !identity.count || a.keyChunks != 1 || a.partial : b.phase != NativeAttentionPhase::FixedDecodePosition ||
-            identity.count || m != 1 || a.keyChunks != kDeepSeekV4SparseAttentionChunks || !a.partial) ||
+            identity.count || m != 1 || (a.partial ? a.keyChunks != kDeepSeekV4SparseAttentionChunks : a.keyChunks != 1)) ||
         identity.first_physical_row != 0 || identity.repeats_per_row != 1 || !same(a.extent) || !same(raw.extent) ||
         !a.positions || raw.positions != a.positions || !a.query || !a.chunkKV || raw.kv != a.chunkKV || !a.rawRing ||
         raw.ring != a.rawRing || !a.output || !a.sinks || !a.format.valid() || a.format.headDim > kMaxHeadDim ||
@@ -185,7 +164,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
         throw std::invalid_argument("DeepSeek-V4 prefill attention exceeds native CTA extent");
     Impl p{.rows = {b.rows, a.positions, groups, static_cast<unsigned>(a.window)}, .attention = a,
         .raw = raw, .generation = generation, .phase = b.phase,
-        .admittedRows = 0u};
+        .team = b.team};
     if (b.indexer)
     {
         const auto &i = *b.indexer;
@@ -200,71 +179,47 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
         const auto threshold = i.poolRows <= i.topK || first >= INT_MAX ? INT_MAX : static_cast<unsigned>(first);
         p.indexed = CompetitiveShortlist{i, {static_cast<unsigned>(i.ratio), backend::kThreads,
             static_cast<unsigned>(deepSeekV4IndexerScoreGridX(i.poolRows))}, threshold};
+        if (!b.team) throw std::invalid_argument("DeepSeek-V4 native CSA has no team state");
         p.cooperative.emplace(Native::prepare(device, reinterpret_cast<const void *>(competitiveShortlistKernel),
-            backend::kThreads, scratch, generation));
+            backend::kThreads, generation, NativeCoResidencyReservation::none(), scratch));
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
 }
 
-void NativeAttentionProgram::record(void *stream, std::uint64_t generation, const NativeAttentionClass &cls) const
+void NativeAttentionProgram::record(void *stream, std::uint64_t generation) const
 {
     const auto native = static_cast<hipStream_t>(stream);
-    if (!impl_ || generation != impl_->generation || !native || native == hipStreamLegacy || native == hipStreamPerThread ||
-        !cls.chunks || cls.chunks > kDeepSeekV4SparseAttentionChunks ||
-        (!impl_->indexed && cls.scoreBlocks) || (impl_->indexed && !cls.scoreBlocks) ||
-        (impl_->phase != NativeAttentionPhase::FixedDecodePosition && !cls.rows))
-        throw std::invalid_argument("DeepSeek-V4 prefill attention requires its original stream and storage generation");
+    if (!impl_ || generation != impl_->generation || !native || native == hipStreamLegacy || native == hipStreamPerThread)
+        throw std::invalid_argument("DeepSeek-V4 native attention requires its original stream and storage generation");
     const auto &impl = *impl_;
-    auto attention = impl.attention;
-    auto raw = impl.raw;
-    hipError_t ec = hipSuccess;
-    if (impl.phase == NativeAttentionPhase::FixedDecodePosition)
-    {
-        // One decode row: the split prefix for the admitted chunk class and
-        // the surviving raw row. The chunk class is part of the captured graph
-        // identity (see the family admission in the stage); no node is edited.
-        backend::sparseAttentionChunkedKernel<true><<<dim3(impl.rows.groups, cls.chunks, 1),
-            dim3(backend::kThreads), 0u, native>>>(attention);
-        ec = hipGetLastError();
-        if (ec == hipSuccess)
-        {
-            backend::sparseAttentionCombineKernel<true><<<dim3(impl.rows.groups, 1, 1), dim3(backend::kThreads),
-                0u, native>>>(attention);
-            ec = hipGetLastError();
-        }
-        if (ec == hipSuccess)
-        {
-            prefillSurvivingRawRowsKernel<<<1u, backend::kThreads, 0u, native>>>(raw);
-            ec = hipGetLastError();
-        }
-        if (ec != hipSuccess)
-            throw std::runtime_error(std::string("DeepSeek-V4 decode attention recording: ") + hipGetErrorString(ec));
-        return;
-    }
-    // Counted prefill: grids admit the counted class exactly; cooperative
-    // membership is frozen at capture (HIP has no device-updated work nodes).
-    const auto rows = impl.phase == NativeAttentionPhase::FixedDecodePosition ? 1u : cls.rows;
-    if (!rows) throw std::invalid_argument("DeepSeek-V4 native attention class lacks its row bucket");
-    const auto windowBlocks = std::min(rows, static_cast<unsigned>(impl.rows.window));
+    const auto checked = [](const char *role) {
+        if (const auto status = hipGetLastError(); status != hipSuccess)
+            throw std::runtime_error(std::string("DeepSeek-V4 native attention ") + role + ": " + hipGetErrorString(status));
+    };
+    const auto rows = static_cast<unsigned>(impl.rows.rows.physicalRows());
+    const auto rowGroups = rows * impl.rows.groups;
     if (impl.indexed)
     {
         auto indexed = *impl.indexed;
-        auto resident = impl.cooperative->maximumGrid();
-        void *args[]{&indexed, &resident};
-        { Native::launch(*impl.cooperative, args, cls.scoreBlocks, native, generation); ec = hipSuccess; }
+        auto *team = impl.team;
+        void *args[]{&indexed, &team};
+        Native::launch(*impl.cooperative, args, shortlistGrid(indexed, rows, impl.cooperative->maximumGrid()), native, generation);
     }
-    if (ec == hipSuccess)
+    if (impl.attention.partial)
     {
-        backend::sparseAttentionKernel<true><<<dim3(rows * impl.rows.groups, 1, 1), dim3(backend::kThreads), 0u, native>>>(
-            attention);
-        ec = hipGetLastError();
+        backend::sparseAttentionChunkedKernel<false><<<rowGroups * kDeepSeekV4SparseAttentionChunks, backend::kThreads, 0u,
+            native>>>(impl.attention);
+        checked("split decode");
+        backend::sparseAttentionCombineKernel<false><<<rowGroups, backend::kThreads, 0u, native>>>(impl.attention);
+        checked("decode merge");
     }
-    if (ec == hipSuccess && windowBlocks)
+    else
     {
-        prefillSurvivingRawRowsKernel<<<windowBlocks, backend::kThreads, 0u, native>>>(raw);
-        ec = hipGetLastError();
+        backend::sparseAttentionKernel<false><<<rowGroups, backend::kThreads, 0u, native>>>(impl.attention);
+        checked("rows");
     }
-    if (ec != hipSuccess)
-        throw std::runtime_error(std::string("DeepSeek-V4 prefill attention recording: ") + hipGetErrorString(ec));
+    // The window is overwritten only after every reader of its previous rows.
+    prefillSurvivingRawRowsKernel<<<std::min(rows, impl.rows.window), backend::kThreads, 0u, native>>>(impl.raw);
+    checked("raw window");
 }
 } // namespace llaminar2::deepseek4::rocm

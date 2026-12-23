@@ -4,14 +4,11 @@
  *
  * The shared implementation lives in kernels/deepseek4/GPUDeepSeekV4Kernels.cuh
  * and this translation unit compiles the same arithmetic plus the backend-owned
- * HIP megakernel programs (retained prefill/decode families, post-attention,
- * hosted ticket leaves, grouped and decode expert tiles).
+ * HIP programs of one resident layer: everything before attention, attention
+ * itself, and everything after it.
  */
 #define DSV4_HIP 1
 #include "ROCmDeepSeekV4Primitives.cuh"
-#include "ROCmDeepSeekV4DecodeOutput.inc"
-#include "ROCmDeepSeekV4DecodeIngress.inc"
-#include "ROCmDeepSeekV4PrefillIngress.inc"
+#include "ROCmDeepSeekV4ResidentIngress.inc"
+#include "ROCmDeepSeekV4ResidentPost.inc"
 #include "ROCmDeepSeekV4NativeAttention.inc"
-#include "ROCmDeepSeekV4PrefillPostAttentionProgram.inc"
-#include "ROCmDeepSeekV4PackedDecodePostAttention.inc"

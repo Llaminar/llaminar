@@ -13,6 +13,7 @@
 
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
+#include "kernels/rocm/ROCmResidentTeam.cuh"
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -387,9 +388,9 @@ namespace llaminar2::deepseek4::rocm::post_attention
      */
     template<int Experts, int TopK, int Threads>
     __device__ __forceinline__ void publishScoredPostAttentionRoutes(const ScoredPostAttentionRoutes &a,
-        unsigned rows, ScoredPostAttentionScratch<Experts, TopK, Threads> &scratch, cooperative_groups::grid_group grid)
+        unsigned rows, ScoredPostAttentionScratch<Experts, TopK, Threads> &scratch, ::llaminar2::rocm::ResidentTeam grid)
     {
-        for (auto row = blockIdx.x; row < rows; row += gridDim.x)
+        for (auto row = grid.rank; row < rows; row += grid.size)
         {
             auto *const logits = a.logits + static_cast<std::size_t>(row) * a.selection.experts;
             const auto first = static_cast<std::size_t>(row) * a.selection.topK;

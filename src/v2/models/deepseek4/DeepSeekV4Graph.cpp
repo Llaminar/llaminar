@@ -58,6 +58,7 @@
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4CompressedStatePublication.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4ROCmLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
 #include "DeepSeekV4ResidentAdmission.h"
@@ -299,8 +300,11 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
 {
     if (!core_.config().deepseek_v4)
         throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
-    if (core_.config().default_device.is_rocm())
-        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
+    // ROCm runs one resident participant. Sharded attention, hosted experts and
+    // drafters still belong to CUDA and are rejected before any graph is built.
+    if (core_.config().default_device.is_rocm() && (hasDenseAttentionTP() || core_.config().deepseek_v4_verifier ||
+            core_.config().moe.routed_expert_plan))
+        throw std::invalid_argument("DeepSeek V4: ROCm implements one resident device only");
     // The original directory has already resolved the arithmetic family.
     // Freeze it on the CUDA owner before any graph or prefix identity is
     // built; host execution keeps its ordinary original-weight arithmetic.
@@ -1175,8 +1179,6 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     (void)sequence_lengths_device; // Row counts come from modelExtensionRows (one row authority).
     if (batch_size != 1)
         throw std::invalid_argument("DeepSeek-V4 graphs currently admit exactly one request per graph");
-    if (device.is_rocm())
-        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
     const auto &m = *core_.config().deepseek_v4;
     const auto &policy = m.layer(layer_idx);
     const int rows = seq_len * batch_size;
@@ -1345,8 +1347,12 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         core_.activeForwardInputConstruction() && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
         core_.modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
     const bool standaloneFrontier = kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier;
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     const GraphComposer composer(graph);
+    std::optional<deepseek4::DecodeIngressRegion> ingress;
+    std::optional<GraphNodeRef> shortlist;
+#endif
+#ifdef HAVE_CUDA
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
     using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
@@ -1444,13 +1450,21 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         deepseek4::declareCountedAttentionIngressWorkspace(graph, core_.modelForwardInput(), composer.ref(normalized),
             composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats);
     }
-    std::optional<deepseek4::DecodeIngressRegion> ingress;
-    std::optional<GraphNodeRef> shortlist;
-    if (decode_row || prefill_rows)
-        ingress = deepseek4::DecodeIngressRegion{composer.ref(normalized), composer.ref(q_a), composer.ref(q_a_norm),
-            composer.ref(q_b), composer.ref(q_rope), composer.ref(kv), composer.ref(kv_rope), std::nullopt, std::nullopt};
+    bool lowersIngress = device.is_cuda() && (decode_row || prefill_rows);
 #else
     const bool frontierAfterWo = tp && decode_row;
+    [[maybe_unused]] bool lowersIngress = false;
+#endif
+#ifdef HAVE_ROCM
+    // One resident ROCm device: the same typed region, bound to its own HIP programs.
+    const auto rocm_rows = deepseek4::ROCmPrefillRows::from(
+        core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
+    lowersIngress = lowersIngress || (device.is_rocm() && (decode_row || rocm_rows));
+#endif
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+    if (lowersIngress)
+        ingress = deepseek4::DecodeIngressRegion{composer.ref(normalized), composer.ref(q_a), composer.ref(q_a_norm),
+            composer.ref(q_b), composer.ref(q_rope), composer.ref(kv), composer.ref(kv_rope), std::nullopt, std::nullopt};
 #endif
     const auto compressedBank = [&](const std::string &name, const std::string &kv_dependency,
                                     const std::string &score_dependency, Stage::CompressorPool operation) {
@@ -1472,7 +1486,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto pool_offset = layout.compPoolWordOffset(m, layer_idx);
         const auto c_kv = gemm(prefix + "comp_kv", w.compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_COMP_KV, normalized);
         const auto c_sc = gemm(prefix + "comp_gate", w.compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_COMP_SCORE, normalized);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
         if (ingress) ingress->compressor = deepseek4::DecodeCompressorRegion{composer.ref(c_kv), composer.ref(c_sc)};
 #endif
         const auto ape = gain(w.compressor.ape, "attn_compressor_ape");
@@ -1481,7 +1495,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             f32(BufferId::DSV4_COMP_RING_KV, state_offset), f32(BufferId::DSV4_COMP_RING_SCORE, state_offset),
             gain(w.compressor.norm, "attn_compressor_norm"), eps, policy.rope,
             i32at(BufferId::DSV4_COMP_POOL, pool_offset)});
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
         if (ingress)
             ingress->compressor->publication = deepseek4::CompactStateRegion{
                 composer.ref(compressed.pool), composer.ref(compressed.carry)};
@@ -1504,7 +1518,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, BufferId::DSV4_IDX_W, normalized);
             const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_IDX_KV, normalized);
             const auto i_sc = gemm(prefix + "idx_gate", w.indexer_compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_IDX_SCORE, normalized);
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             if (ingress) ingress->indexer = deepseek4::DecodeIndexerRegion{
                 {composer.ref(i_kv), composer.ref(i_sc)}, composer.ref(i_w), composer.ref(i_q), composer.ref(i_q_rope)};
 #endif
@@ -1514,7 +1528,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 f32(BufferId::DSV4_IDX_RING_KV, istate), f32(BufferId::DSV4_IDX_RING_SCORE, istate),
                 gain(w.indexer_compressor.norm, "indexer_compressor_norm"), eps, policy.rope,
                 i32at(BufferId::DSV4_IDX_POOL, ipool)});
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             if (ingress)
                 ingress->indexer->compressor.publication = deepseek4::CompactStateRegion{
                     composer.ref(indexer.pool), composer.ref(indexer.carry)};
@@ -1527,7 +1541,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
                 f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), scores,
                 i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len}, {i_q_rope, i_w, indexer.pool});
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             frontiers.shortlist_node = topk;
             shortlist = composer.ref(topk);
 #endif
@@ -1618,7 +1632,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     }
     if (workspace_declaration && tp && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
         deepseek4::declareCountedDecodedKVWorkspace(graph, device, composer.ref(prefix + "attention"));
-    if (ingress)
+    if (ingress && device.is_cuda())
         deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             std::move(*ingress));
@@ -1632,7 +1646,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const bool standalone_counted_output = prefill_rows && !resident_layer;
     // Dense TP contracts only after attaching the previous reduced FFN
     // publication. Keep the original roles until that boundary is known.
-    if (!tp && (prefill_rows || (decode_row && resident_layer)))
+    if (device.is_cuda() && !tp && (prefill_rows || (decode_row && resident_layer)))
         frontiers.attention_node = deepseek4::lowerNativeAttention(graph,
             decode_row ? deepseek4::AttentionIngressRows{*decode_row} : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
@@ -1641,8 +1655,17 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (standalone_counted_output)
         deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
             {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});
-    else if (decode_row && !resident_layer)
+    else if (device.is_cuda() && decode_row && !resident_layer)
         deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
+#endif
+#ifdef HAVE_ROCM
+    if (ingress && device.is_rocm())
+    {
+        const auto resident = decode_row ? deepseek4::ROCmResidentRows{*decode_row} : deepseek4::ROCmResidentRows{*rocm_rows};
+        deepseek4::lowerROCmAttentionIngress(graph, resident, std::move(*ingress));
+        frontiers.attention_node = deepseek4::lowerROCmAttention(graph, resident,
+            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)}).name();
+    }
 #endif
     graph.setTerminalNode(terminal);
     return graph;
@@ -1655,8 +1678,8 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExpertsFamily(DeviceId device) c
     // Dense TP is excluded through the same authority postAttentionBoundaryFamily
     // uses (the retained TP partition), not only through the communicator, so the
     // two families stay disjoint whichever is bound first.
-#ifdef HAVE_CUDA
-    if (!device.is_cuda() || core_.config().moe.routed_expert_plan ||
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+    if (!(device.is_cuda() || device.is_rocm()) || core_.config().moe.routed_expert_plan ||
         core_.config().pp_layer_offset != 0 || !core_.config().pp_contexts.empty() ||
         (core_.config().tp_ctx && core_.config().tp_ctx->degree() != 1) || hasDenseAttentionTP() || core_.config().moe.owner_participant_count > 1 || !core_.config().deepseek_v4 || core_.config().n_layers != core_.config().deepseek_v4->layers())
         return false;
@@ -1670,7 +1693,7 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExpertsFamily(DeviceId device) c
 
 bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 {
-#ifdef HAVE_CUDA
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     if (!declaresResidentLocalWholeExpertsFamily(device) || !core_.activeForwardInputConstruction())
         return false;
     if (core_.config().deepseek_v4_verifier)
@@ -1730,6 +1753,25 @@ std::optional<deepseek4::DSparkPrefillHCTapeBinding> DeepSeekV4Graph::layerTape(
 
 void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const ParticipantLayerComposition &layer)
 {
+#ifdef HAVE_ROCM
+    if (layer.device.is_rocm())
+    {
+        const auto &input = core_.modelForwardInput();
+        const auto rows = core_.modelExtensionRows(input.seq_len, layer.device);
+        const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
+        const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
+        const auto prefill = deepseek4::ROCmPrefillRows::from(&input, layer.device, rows, positions);
+        const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        if (!decode && !prefill && !declaration) return;
+        const auto &recorded = layer_frontiers_.at(layer.layer);
+        const GraphComposer composer(graph);
+        const deepseek4::ROCmPostRegion region{composer.ref(recorded.wo_a_node), composer.ref(recorded.wo_b_node),
+            composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)};
+        if (declaration) deepseek4::declareROCmPostAttention(graph, layer.device, input.seq_len, region);
+        else deepseek4::lowerROCmPostAttention(graph, decode ? deepseek4::ROCmResidentRows{*decode} : deepseek4::ROCmResidentRows{*prefill}, region);
+        return;
+    }
+#endif
 #ifdef HAVE_CUDA
     if (core_.config().deepseek_v4_verifier && layer.device.is_cuda())
     {
