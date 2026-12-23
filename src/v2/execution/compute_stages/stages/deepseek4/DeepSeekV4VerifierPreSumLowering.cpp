@@ -48,6 +48,11 @@ namespace
 
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
         std::string name() const override { return "deepseek4_verifier_pre_sum"; }
+        /** @return With CPU experts the absorbed ingress also publishes the routed return of the previous layer to its sibling. */
+        bool isCollectiveStage() const override { return ingress_->isCollectiveStage(); }
+        bool requiresAllreduce() const override { return ingress_->requiresAllreduce(); }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        { return ingress_->collectiveGraphCaptureAuthority(); }
         bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
         std::size_t estimatedFlops() const override { return ingress_->estimatedFlops() + output_->estimatedFlops(); }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
