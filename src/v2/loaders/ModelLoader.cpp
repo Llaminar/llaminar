@@ -33,7 +33,6 @@
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
-#include <array>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -601,23 +600,26 @@ namespace llaminar2
     namespace
     {
         /**
-         * @brief Normalize llama.cpp fused 2D row-concatenated Qwen4Exp GGUF tensors into
+         * @brief Normalize llama.cpp fused 2D row-concatenated Qwen GGUF tensors into
          *        exact disjoint canonical row-slice directory entries without copying bytes.
          *
-         * Upstream llama.cpp Qwen4Exp exports (e.g. IQ4_NL) pack four adjacent 2D projections
-         * contiguously along the output-row axis:
-         *   - blk.<L>.hc_attn_down_inject.weight -> [0:R) hc_attn_down + [R:R+B) hc_attn_inject
-         *   - blk.<L>.hc_ffn_down_inject.weight  -> [0:R) hc_ffn_down  + [R:R+B) hc_ffn_inject
+         * Upstream llama.cpp exports of Qwen3.5, Qwen3.5-MoE and Qwen4Exp pack adjacent
+         * 2D projections contiguously along the output-row axis:
          *   - blk.<L>.attn_qkv_gate.weight       -> [0:N_qkv) attn_qkv + [N_qkv:N_qkv+N_z) attn_gate
          *   - blk.<L>.ssm_beta_alpha.weight      -> [0:n_v) ssm_beta   + [n_v:2*n_v) ssm_alpha
+         * and, for Qwen4Exp only:
+         *   - blk.<L>.hc_attn_down_inject.weight -> [0:R) hc_attn_down + [R:R+B) hc_attn_inject
+         *   - blk.<L>.hc_ffn_down_inject.weight  -> [0:R) hc_ffn_down  + [R:R+B) hc_ffn_inject
          *
          * Row counts are derived strictly from authenticated GGUF metadata (no hardcoded
          * constants). Dimension, byte-extent, alignment, or duplicate-name mismatches fail
          * closed with std::invalid_argument.
          */
-        void normalizeQwen4ExpFusedTensors(GGUFModel &model)
+        void normalizeFusedRowTensors(GGUFModel &model)
         {
-            if (model.architecture != "qwen4exp")
+            const std::string &arch = model.architecture;
+            const bool hyper_connected = arch == "qwen4exp";
+            if (!hyper_connected && arch != "qwen35" && arch != "qwen35moe")
                 return;
 
             struct FusedPairSpec
@@ -647,9 +649,9 @@ namespace llaminar2
                 return true;
             };
 
-            auto isFusedSuffix = [](std::string_view suffix) noexcept -> bool {
-                return suffix == "hc_attn_down_inject.weight" ||
-                       suffix == "hc_ffn_down_inject.weight" ||
+            auto isFusedSuffix = [&](std::string_view suffix) noexcept -> bool {
+                return (hyper_connected && (suffix == "hc_attn_down_inject.weight" ||
+                                            suffix == "hc_ffn_down_inject.weight")) ||
                        suffix == "attn_qkv_gate.weight" ||
                        suffix == "ssm_beta_alpha.weight";
             };
@@ -672,39 +674,42 @@ namespace llaminar2
                 if (it == model.metadata.end())
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor normalization requires metadata key: " + key);
+                        "[ModelLoader] " + arch + " fused tensor normalization requires metadata key: " + key);
                 }
                 const uint64_t v = it->second.asUInt64Checked();
                 if (v == 0)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor normalization requires positive metadata key: " + key);
+                        "[ModelLoader] " + arch + " fused tensor normalization requires positive metadata key: " + key);
                 }
                 return v;
             };
 
-            const uint64_t low_rank = requirePositiveMeta("qwen4exp.hyper_connection.low_rank");
-            const uint64_t hc_branches = requirePositiveMeta("qwen4exp.hyper_connection.count");
-            const uint64_t ssm_k_heads = requirePositiveMeta("qwen4exp.ssm.group_count");
-            const uint64_t ssm_state = requirePositiveMeta("qwen4exp.ssm.state_size");
-            const uint64_t ssm_inner = requirePositiveMeta("qwen4exp.ssm.inner_size");
-            const uint64_t ssm_v_heads = requirePositiveMeta("qwen4exp.ssm.time_step_rank");
+            const uint64_t ssm_k_heads = requirePositiveMeta(arch + ".ssm.group_count");
+            const uint64_t ssm_state = requirePositiveMeta(arch + ".ssm.state_size");
+            const uint64_t ssm_inner = requirePositiveMeta(arch + ".ssm.inner_size");
+            const uint64_t ssm_v_heads = requirePositiveMeta(arch + ".ssm.time_step_rank");
 
             if (ssm_k_heads > std::numeric_limits<uint64_t>::max() / 2u ||
                 (2u * ssm_k_heads) > std::numeric_limits<uint64_t>::max() / ssm_state ||
                 (2u * ssm_k_heads * ssm_state) > std::numeric_limits<uint64_t>::max() - ssm_inner)
             {
                 throw std::invalid_argument(
-                    "[ModelLoader] qwen4exp fused GDN metadata dimensions overflow uint64");
+                    "[ModelLoader] " + arch + " fused GDN metadata dimensions overflow uint64");
             }
             const uint64_t qkv_rows = 2u * ssm_k_heads * ssm_state + ssm_inner;
 
-            const std::array<FusedPairSpec, 4> specs = {{
-                {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", low_rank, hc_branches},
-                {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", low_rank, hc_branches},
+            std::vector<FusedPairSpec> specs{
                 {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", qkv_rows, ssm_inner},
                 {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", ssm_v_heads, ssm_v_heads},
-            }};
+            };
+            if (hyper_connected)
+            {
+                const uint64_t low_rank = requirePositiveMeta(arch + ".hyper_connection.low_rank");
+                const uint64_t hc_branches = requirePositiveMeta(arch + ".hyper_connection.count");
+                specs.push_back({"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", low_rank, hc_branches});
+                specs.push_back({"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", low_rank, hc_branches});
+            }
 
             std::unordered_set<std::string> seen_names;
             seen_names.reserve(model.tensors.size() * 2u);
@@ -739,7 +744,7 @@ namespace llaminar2
                 if (t.dimensions.size() != 2u)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' must be 2D");
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name + "' must be 2D");
                 }
                 const uint64_t rows = t.dimensions[0];
                 const uint64_t cols = t.dimensions[1];
@@ -747,7 +752,7 @@ namespace llaminar2
                 if (rows != expected_rows || cols == 0)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' row count " +
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name + "' row count " +
                         std::to_string(rows) + " disagrees with metadata split " +
                         std::to_string(matched->first_rows) + "+" + std::to_string(matched->second_rows));
                 }
@@ -757,7 +762,7 @@ namespace llaminar2
                 if (block_size == 0 || type_size == 0 || (cols % block_size) != 0)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name +
                         "' columns (" + std::to_string(cols) + ") are not aligned to block size " +
                         std::to_string(block_size));
                 }
@@ -765,14 +770,14 @@ namespace llaminar2
                 if (blocks_per_row > std::numeric_limits<uint64_t>::max() / type_size)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' row byte stride overflows");
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name + "' row byte stride overflows");
                 }
                 const uint64_t row_bytes = blocks_per_row * type_size;
                 if (rows > std::numeric_limits<uint64_t>::max() / row_bytes ||
                     rows * row_bytes != t.size_bytes)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name +
                         "' byte extent disagrees with row_bytes * rows");
                 }
 
@@ -781,7 +786,7 @@ namespace llaminar2
                 if (t.offset > std::numeric_limits<uint64_t>::max() - first_bytes)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' slice offset overflows");
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name + "' slice offset overflows");
                 }
 
                 std::string name_a(prefix);
@@ -791,7 +796,7 @@ namespace llaminar2
                 if (seen_names.count(name_a) != 0 || seen_names.count(name_b) != 0)
                 {
                     throw std::invalid_argument(
-                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "[ModelLoader] " + arch + " fused tensor '" + t.name +
                         "' collides with existing canonical tensor '" + name_a + "' or '" + name_b + "'");
                 }
                 seen_names.insert(name_a);
@@ -817,7 +822,7 @@ namespace llaminar2
             model.tensors = std::move(expanded);
             model.tensor_count = model.tensors.size();
             LOG_INFO("[ModelLoader] Normalized " << split_count
-                     << " fused qwen4exp GGUF tensors into exact disjoint canonical row slices (total tensors="
+                     << " fused " << arch << " GGUF tensors into exact disjoint canonical row slices (total tensors="
                      << model.tensors.size() << ")");
         }
 
@@ -1418,7 +1423,7 @@ namespace llaminar2
                 throw std::runtime_error("[ModelLoader] Failed to load split files for multi-part GGUF: " + file_path);
             }
         }
-        normalizeQwen4ExpFusedTensors(model_);
+        normalizeFusedRowTensors(model_);
         normalizeNemoChonkGDPTensors(model_);
         model_.rebuildTensorIndex();
 
