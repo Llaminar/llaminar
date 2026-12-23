@@ -20,6 +20,7 @@
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "planning/CapturedGraphMemoryEstimator.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "planning/ResolvedRankOrchestration.h"
@@ -2070,4 +2071,72 @@ TEST(AutomaticOrchestrationCandidates, Track85HeterogeneousKStagePipelineDPAndWi
     for (const auto &p : tri_props)
         if (p.config.pp_stage_definitions.size() == 3u) saw_three_stage = true;
     EXPECT_TRUE(saw_three_stage);
+}
+
+/**
+ * @test Mapped 2xCUDA + 2xCPU QFN ExpertOverlay admits capture-enforced BoundedMegakernel
+ *       graph reservations instead of multi-GiB General slots on the CUDA continuation tier.
+ */
+TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMegakernel)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = inventory.ranks[1].hostname = "shared-host";
+    inventory.ranks[0].node_id = inventory.ranks[1].node_id = 0;
+    inventory.ranks[0].cpu.numa_node = 0;
+    inventory.ranks[1].cpu.numa_node = 1;
+    cards(inventory, 0, DeviceType::CUDA, 2);
+    for (auto &gpu : inventory.ranks[0].gpus) gpu.native_isa = "sm_86";
+
+    auto config = request({DeviceType::CUDA, DeviceType::CPU}, {OrchestrationStrategy::ExpertOverlay});
+    config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::CPU, 2}};
+    config.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+
+    std::size_t checked = 0;
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        if (proposal.strategy != OrchestrationStrategy::ExpertOverlay) return;
+        ExecutionPlanBuilder builder;
+        const auto resolved = ResolvedRankOrchestration::resolve(
+            proposal.config, qfn, proposal.membership.inventory(), builder, 0);
+        ASSERT_TRUE(resolved.overlayExecution().has_value());
+        const auto &cfg = resolved.config();
+        if (!cfg.moe_routed_expert_plan) return;
+        const auto &overlay = *cfg.moe_routed_expert_plan;
+        if (!hasMappedGPUCPUIntermediateShardTopology(overlay)) return;
+        ++checked;
+
+        const auto policy = resolveMoEOverlayCapacityAdmissionPolicy(
+            overlay, cfg, proposal.membership.inventory().world_size,
+            qfn.memoryProfile().n_layers, qfn.memoryProfile().expert_count);
+        const MoEOverlayInferenceGraphFamilyIdentity family{
+            .graph_family_generation = 1,
+            .main_layer_count = qfn.memoryProfile().n_layers,
+            .mtp_source_layers = {},
+            .max_graph_rows = 512,
+            .max_decode_rows = 1,
+            .max_request_count = 1,
+            .max_mtp_draft_depth = 0,
+            .first_model_layer = 0};
+        const std::vector<int> buckets{64, 128, 512};
+        const auto inputs = buildMoEOverlayMemoryPlanInputs({
+            .model = qfn.memoryProfile(),
+            .rank_plan = resolved.rankPlan(),
+            .config = cfg,
+            .inventory = proposal.membership.inventory(),
+            .execution = *resolved.overlayExecution(),
+            .capacity_policy = policy,
+            .retained_mtp = resolved.rankPlan().runtime.mtp,
+            .graph_family = family,
+            .prefill = {.bucket_rows = buckets, .minimum_sequence_rows = 1, .maximum_cached_buckets = 16},
+            .gpu_weight_load = {.maximum_source_bytes = 4096}}, 512);
+        const auto &execs = inputs.local_capacity.captured_graph_plan.resident_executables;
+        EXPECT_GT(execs.bounded_megakernel_executable_count, 0u);
+        const std::size_t graph_bytes = estimateCapturedGraphExecutableBytes(DeviceId::cuda(0), execs);
+        EXPECT_LT(graph_bytes, 1536ULL * 1024ULL * 1024ULL)
+            << "Mapped 2xCUDA+2xCPU QFN must reserve BoundedMegakernel, not multi-GiB General slots";
+    });
+    EXPECT_GT(checked, 0u);
 }

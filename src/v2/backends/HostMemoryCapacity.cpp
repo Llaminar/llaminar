@@ -85,22 +85,49 @@ namespace llaminar2
         /** @brief Finalize the one conservative admission-memory definition. */
         void finalizeObservation(
             HostMemoryCapacityObservation &observation,
-            bool saw_inactive_file) noexcept
+            bool saw_file_lru,
+            std::size_t dirty_bytes,
+            std::size_t writeback_bytes) noexcept
         {
             std::size_t available = observation.free_bytes;
-            if (saw_inactive_file)
+            if (saw_file_lru)
             {
                 /*
                  * Linux classifies regular filesystem-backed folios on the file
                  * LRU and swap-backed tmpfs/shmem folios on the anonymous LRU.
-                 * Inactive(file) is therefore already the discardable cache
-                 * class. Subtracting the independently reported Shmem counter
-                 * would double-charge every ramdisk page and collapse a node's
-                 * admission authority to raw MemFree under a large tmpfs model.
+                 * Inactive(file) and Active(file) therefore already exclude
+                 * non-discardable tmpfs pages (and mlocked/unevictable pages
+                 * live on the Unevictable LRU). Subtracting Shmem would
+                 * double-charge ramdisk pages and collapse admission to raw
+                 * MemFree under a large tmpfs model.
+                 *
+                 * Repeated reads of container binaries/libraries/models promote
+                 * clean page cache from Inactive(file) to Active(file). Admit
+                 * 100% of Inactive(file) plus a conservative 50% of clean
+                 * Active(file) (excluding Dirty + Writeback), never letting
+                 * active-file credit exceed kernel MemAvailable when reported.
                  */
-                available = saturatedAdd(
+                const std::size_t base_available = saturatedAdd(
                     observation.free_bytes,
                     observation.inactive_file_bytes);
+                available = base_available;
+                if (observation.active_file_bytes > 0)
+                {
+                    const std::size_t non_reclaimable_file =
+                        saturatedAdd(dirty_bytes, writeback_bytes);
+                    const std::size_t clean_active_file =
+                        observation.active_file_bytes > non_reclaimable_file
+                            ? observation.active_file_bytes - non_reclaimable_file
+                            : 0;
+                    available = saturatedAdd(available, clean_active_file / 2);
+                    if (observation.kernel_available_bytes > 0)
+                    {
+                        const std::size_t upper = std::max(
+                            base_available,
+                            observation.kernel_available_bytes);
+                        available = std::min(available, upper);
+                    }
+                }
             }
             else if (observation.kernel_available_bytes > 0)
             {
@@ -120,7 +147,9 @@ namespace llaminar2
         std::string_view text)
     {
         HostMemoryCapacityObservation observation;
-        bool saw_inactive_file = false;
+        bool saw_file_lru = false;
+        std::size_t dirty_bytes = 0;
+        std::size_t writeback_bytes = 0;
         std::istringstream lines(std::string{text});
         std::string line;
         while (std::getline(lines, line))
@@ -155,13 +184,26 @@ namespace llaminar2
             else if (field == "Inactive(file)")
             {
                 observation.inactive_file_bytes = bytes;
-                saw_inactive_file = true;
+                saw_file_lru = true;
             }
+            else if (field == "Active(file)")
+            {
+                observation.active_file_bytes = bytes;
+                saw_file_lru = true;
+            }
+            else if (field == "Dirty")
+                dirty_bytes = bytes;
+            else if (field == "Writeback")
+                writeback_bytes = bytes;
             else if (field == "Shmem")
                 observation.shared_memory_bytes = bytes;
         }
 
-        finalizeObservation(observation, saw_inactive_file);
+        finalizeObservation(
+            observation,
+            saw_file_lru,
+            dirty_bytes,
+            writeback_bytes);
         return observation;
     }
 

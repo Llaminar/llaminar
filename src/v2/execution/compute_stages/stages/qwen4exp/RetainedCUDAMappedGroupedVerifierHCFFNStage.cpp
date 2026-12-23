@@ -19,7 +19,9 @@
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "execution/compute_stages/stages/MoEOverlayActivationPacketStages.h"
+#include "execution/compute_stages/stages/MoEOverlayTicketPublishStage.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
@@ -213,6 +215,8 @@ namespace
         Qwen4ExpStageRows hc_rows{};
         mapped_gv::MappedRoutePublicationMode route_publication =
             mapped_gv::MappedRoutePublicationMode::Preweighted;
+        mapped_gv::MappedRuntimeProjectionKind runtime_projection =
+            mapped_gv::MappedRuntimeProjectionKind::WholeExpert;
         bool publish_runtime_route_ledger = false;
         bool filter_to_local_runtime_experts = true;
         bool retain_routes_for_deferred_commit = false;
@@ -230,6 +234,7 @@ namespace
         GEMMStage::Params hc_down;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
+        std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
         std::optional<AbsorbedDispatchSpec> dispatch;
         std::optional<AbsorbedNodeLocalPublishSpec> node_local_publish;
         std::string terminal_name;
@@ -302,7 +307,9 @@ namespace
         bool supportsPaddedPrefillRealLengthContract() const override { return true; }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
         {
-            return GraphLaunchPreparationPolicy::CaptureOnly;
+            return decl_.ticket_publish.has_value()
+                       ? GraphLaunchPreparationPolicy::CaptureAndReplay
+                       : GraphLaunchPreparationPolicy::CaptureOnly;
         }
         CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
         bool isCollectiveStage() const override { return decl_.dispatch.has_value(); }
@@ -610,6 +617,14 @@ namespace
                 workspace_->device() != device() || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
                 isGraphCaptureActive())
                 throw std::logic_error("RetainedCUDAMappedGroupedVerifierHCFFN requires valid participant, workspace, and cold stream");
+            if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+            {
+                std::string publication_error;
+                if (!decl_.ticket_publish->ticket_storage->armCapturedPublication(&publication_error))
+                    throw std::runtime_error(
+                        "RetainedCUDAMappedGroupedVerifierHCFFN failed to arm captured ticket publication: " +
+                        publication_error);
+            }
             if (admission_)
             {
                 validateStorage(stream);
@@ -649,7 +664,7 @@ namespace
             inv.hc_eps = decl_.hc_eps;
             inv.norm_topk_prob = decl_.router.norm_topk_prob;
             inv.route_publication = decl_.route_publication;
-            inv.runtime_projection = mapped_gv::MappedRuntimeProjectionKind::WholeExpert;
+            inv.runtime_projection = decl_.runtime_projection;
             inv.publish_runtime_route_ledger = decl_.publish_runtime_route_ledger;
             inv.filter_to_local_runtime_experts = decl_.filter_to_local_runtime_experts;
             inv.retain_routes_for_deferred_commit = decl_.retain_routes_for_deferred_commit;
@@ -747,6 +762,48 @@ namespace
             inv.routed_down_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::down_k_partitions, decl_.routed_intermediate / 32);
             inv.route_partials = static_cast<float *>(decl_.compute.canonical_route_contributions->gpu_data_ptr());
 
+            if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+            {
+                const auto &tp = *decl_.ticket_publish;
+                const auto aliases = tp.ticket_storage->capturedDeviceAliases();
+                if (!aliases.valid())
+                    throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN ticket device aliases unavailable");
+                const bool allow_ticket_exact_q8 =
+                    (inv.routed_gate_up_codebook_mask != 0u &&
+                     inv.routed_down_codebook_mask != 0u &&
+                     (tp.d_model & 31) == 0);
+                const cuda::mapped_overlay::MappedTicketPublishBinding host_tp{
+                    .logical_row_count_dst = aliases.logical_row_count,
+                    .logical_row_count_src = tp.active_row_count_device ? tp.active_row_count_device : inv.live_rows,
+                    .residency_epoch_dst = aliases.residency_epoch,
+                    .residency_epoch_src = aliases.captured_request_epoch,
+                    .routing_indices_dst = aliases.routing_indices,
+                    .routing_indices_src = inv.routing_indices_out,
+                    .routing_weights_dst = aliases.routing_weights,
+                    .routing_weights_src = inv.routing_weights_out,
+                    .hidden_rows_dst = aliases.hidden_rows,
+                    .hidden_rows_src = inv.hc_mixed_out,
+                    .hidden_wire_encoding_dst = allow_ticket_exact_q8 ? aliases.hidden_wire_encoding : nullptr,
+                    .publication_signal_dst = aliases.publication_signal,
+                    .bucket_rows = tp.bucket_rows,
+                    .top_k = tp.top_k,
+                    .d_model = tp.d_model,
+                };
+                static_assert(sizeof(host_tp) % sizeof(std::int32_t) == 0u);
+                ticket_publish_storage_ = std::make_shared<MoEOverlayPersistentGraphStorage>(
+                    MoEOverlayPersistentGraphStorage::Config{
+                        .device = device(),
+                        .type = MoEOverlayGraphStorageType::Int32,
+                        .shape = {sizeof(host_tp) / sizeof(std::int32_t)},
+                        .immutable_input = true,
+                        .identity = "cuda_mapped_gv_hcffn_ticket_pub_l" + std::to_string(decl_.layer),
+                    });
+                if (!ticket_publish_storage_->publishImmutableBytes(&host_tp, sizeof(host_tp), stream) ||
+                    !ticket_publish_storage_->deviceData())
+                    throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN failed to publish ticket descriptor");
+                inv.ticket_publish = static_cast<const cuda::mapped_overlay::MappedTicketPublishBinding *>(
+                    ticket_publish_storage_->deviceData());
+            }
             if (decl_.dispatch)
             {
                 prepareInlineDispatchDescriptors(inv, stream);
@@ -790,6 +847,8 @@ namespace
             validateStorage(execution.nativeStream());
             if (dispatch_storage_ && !dispatch_storage_->requireInput(execution.nativeStream()))
                 throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN dispatch descriptor join failed");
+            if (ticket_publish_storage_ && !ticket_publish_storage_->requireInput(execution.nativeStream()))
+                throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN ticket descriptor join failed");
             for (const auto &in : inputs_) execution.requirePreparedInput(in.tensor);
             for (const auto &out : outputs_) execution.requirePreparedOutput(out.tensor);
             mapped_gv::launchCUDAMappedGroupedVerifierHCFFN(*admission_, execution.nativeStream(), workspace_id_);
@@ -816,6 +875,8 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.routed_intermediate));
             mix(static_cast<std::uint64_t>(decl_.top_k));
             mix(static_cast<std::uint64_t>(decl_.route_publication));
+            mix(static_cast<std::uint64_t>(decl_.runtime_projection));
+            mix(static_cast<std::uint64_t>(decl_.ticket_publish.has_value()));
             mix(decl_.routed_gate_up_codebook_mask);
             mix(decl_.routed_down_codebook_mask);
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
@@ -857,6 +918,7 @@ namespace
             admission_.reset();
             scratch_.reset();
             dispatch_storage_.reset();
+            ticket_publish_storage_.reset();
             for (auto &in : inputs_) in.lease.reset();
             for (auto &out : outputs_) out.lease.reset();
             prepared_stream_ = nullptr;
@@ -1094,6 +1156,7 @@ namespace
         DeviceWorkspaceManager *workspace_ = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> scratch_;
         std::shared_ptr<MoEOverlayPersistentGraphStorage> dispatch_storage_;
+        std::shared_ptr<MoEOverlayPersistentGraphStorage> ticket_publish_storage_;
         std::unique_ptr<IMoEKernel> histogram_kernel_;
         void *prepared_stream_ = nullptr;
         std::uint64_t workspace_id_ = 0;
@@ -1117,8 +1180,13 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         !std::holds_alternative<HC::ResidualWrite>(boundary_prim->getParams().operation))
         return false;
 
-    if (requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
-        return reject("heterogeneous_ticket_segmented");
+    const auto waveAbsorbable = [](const ComputeNode *n) -> bool {
+        if (!n || n->heterogeneous_ticket_unit_contract)
+            return false;
+        if (!n->graph_capture_wave)
+            return true;
+        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
+    };
 
     const auto order = graph.getExecutionOrder();
     const auto depends = [](const ComputeNode &node, const std::string &producer) {
@@ -1173,15 +1241,31 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
     }
     if (!router_stage) return reject("missing_router");
 
-    // Discover optional mapped dispatch pack (batch or 1..N chained single-lane) right after router.
+    // Discover optional colocated CPU ticket publish + mapped dispatch pack (batch or 1..N chained single-lane).
+    std::optional<MoEOverlayTicketPublishStage::Params> absorbed_ticket;
+    std::string ticket_publish_name;
     std::vector<const ComputeNode *> dispatch_nodes;
     for (const auto &name : order)
     {
         const auto *node = graph.getNode(name);
-        if (!node || node->device != read_node->device) continue;
-        if (node->stage->type() == ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK)
+        if (!node || node->device != read_node->device || !waveAbsorbable(node)) continue;
+        if (node->stage->type() == ComputeStageType::MOE_OVERLAY_TICKET_PUBLISH &&
+            depends(*node, router_name))
         {
-            const bool follows_router = depends(*node, router_name);
+            const auto *tp = dynamic_cast<const MoEOverlayTicketPublishStage *>(node->stage.get());
+            if (!tp || absorbed_ticket || tp->params().retained_hosted_dispatch.has_value() ||
+                !tp->params().ticket_storage ||
+                tp->params().hidden != mixed.tensor ||
+                tp->params().routing_indices != router_stage->declaration().output_indices ||
+                tp->params().routing_weights != router_stage->declaration().output_weights)
+                return reject("unsupported_cpu_ticket_publish");
+            absorbed_ticket = tp->params();
+            ticket_publish_name = name;
+        }
+        else if (node->stage->type() == ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK)
+        {
+            const bool follows_router = depends(*node, router_name) ||
+                (!ticket_publish_name.empty() && depends(*node, ticket_publish_name));
             const bool follows_prev_dispatch = !dispatch_nodes.empty() &&
                 depends(*node, dispatch_nodes.back()->name);
             if (follows_router || follows_prev_dispatch)
@@ -1197,26 +1281,33 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
                 dispatch_nodes.push_back(node);
             }
         }
-        else if (node->stage->type() == ComputeStageType::MOE_OVERLAY_TICKET_PUBLISH &&
-                 depends(*node, router_name))
-        {
-            return reject("cpu_ticket_publish_present");
-        }
     }
     const ComputeNode *const dispatch_terminal =
         dispatch_nodes.empty() ? nullptr : dispatch_nodes.back();
 
-    // Discover continuation-local MoEExpertComputeStage (Apportioned DenseOriginalRouteSlots).
+    // Discover continuation-local MoEExpertComputeStage (Apportioned) OR MoEIntermediateShardStage (TensorSharded RouteSlots).
     const MoEExpertComputeStage *compute_stage = nullptr;
+    std::optional<MoEIntermediateShardRouteSlotStageInfo> shard_info;
     std::string compute_name;
     for (const auto &name : order)
     {
         const auto *node = graph.getNode(name);
         if (!node || node->device != read_node->device) continue;
         const bool feeds_compute = depends(*node, router_name) ||
+            (!ticket_publish_name.empty() && depends(*node, ticket_publish_name)) ||
             (dispatch_terminal && depends(*node, dispatch_terminal->name));
         if (!feeds_compute) continue;
-        if (const auto *comp = dynamic_cast<const MoEExpertComputeStage *>(node->stage.get());
+        if (const auto info = inspectMoEIntermediateShardRouteSlotStage(node->stage.get());
+            info && info->params &&
+            info->weight_format == DeviceMoEWeightFormat::NativeQuantised &&
+            info->params->router_node == router_name &&
+            info->params->rows >= 1 && info->params->rows <= mapped_gv::kMaxVerifierRows)
+        {
+            if (compute_stage || shard_info) return reject("multiple_local_compute");
+            shard_info = *info;
+            compute_name = name;
+        }
+        else if (const auto *comp = dynamic_cast<const MoEExpertComputeStage *>(node->stage.get());
             comp && comp->declaration().input == mixed.tensor &&
             comp->declaration().moe_runtime_table != nullptr &&
             comp->declaration().canonical_route_contributions != nullptr &&
@@ -1224,21 +1315,22 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
             (comp->declaration().weight_descriptor_source == MoEDecodeDescriptorSource::RuntimePlacementTable ||
              comp->declaration().weight_descriptor_source == MoEDecodeDescriptorSource::StaticDescriptorTable))
         {
-            if (compute_stage) return reject("multiple_local_compute");
+            if (compute_stage || shard_info) return reject("multiple_local_compute");
             compute_stage = comp;
             compute_name = name;
         }
     }
-    if (!compute_stage) return reject("no_mapped_continuation_compute");
+    if (!compute_stage && !shard_info) return reject("no_mapped_continuation_compute");
 
-    // Also detect shared_stage if it depended on dispatch_terminal rather than read_node directly.
-    if (!shared_stage && dispatch_terminal)
+    // Also detect shared_stage if it depended on ticket_publish or dispatch_terminal rather than read_node directly.
+    if (!shared_stage && (dispatch_terminal || !ticket_publish_name.empty()))
     {
         for (const auto &name : order)
         {
             const auto *node = graph.getNode(name);
             if (!node || node->device != read_node->device) continue;
-            if (depends(*node, dispatch_terminal->name))
+            if ((dispatch_terminal && depends(*node, dispatch_terminal->name)) ||
+                (!ticket_publish_name.empty() && depends(*node, ticket_publish_name)))
             {
                 if (const auto *s = dynamic_cast<const SharedExpertFFNStage *>(node->stage.get());
                     s && s->declaration().input == mixed.tensor)
@@ -1251,8 +1343,32 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         }
     }
 
-    const auto &cp = compute_stage->declaration();
     const auto &rp = router_stage->declaration();
+    MoEExpertComputeStage::Params synthetic_cp{};
+    if (shard_info)
+    {
+        const auto &sp = *shard_info->params;
+        synthetic_cp.device_id = read_node->device;
+        synthetic_cp.layer_idx = shard_info->layer;
+        synthetic_cp.seq_len = sp.rows;
+        synthetic_cp.d_model = shard_info->d_model;
+        synthetic_cp.expert_intermediate = shard_info->local_intermediate;
+        synthetic_cp.num_experts = rp.num_experts;
+        synthetic_cp.top_k = sp.top_k;
+        synthetic_cp.input = dynamic_cast<TensorBase *>(sp.hidden.tensor);
+        synthetic_cp.input_buffer_id = sp.hidden.id;
+        synthetic_cp.moe_runtime_table = sp.runtime;
+        synthetic_cp.canonical_route_contributions = dynamic_cast<TensorBase *>(sp.route_partials.tensor);
+        synthetic_cp.canonical_route_contributions_buffer_id = sp.route_partials.id;
+        synthetic_cp.canonical_route_layout = MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots;
+        synthetic_cp.canonical_route_arithmetic = MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA;
+        synthetic_cp.routed_row_execution_policy = sp.row_policy;
+        synthetic_cp.use_runtime_row_grouping = (sp.rows > 1);
+        synthetic_cp.grouped_verifier_histogram_role = rp.grouped_verifier_histogram_role;
+        if (!synthetic_cp.input || !synthetic_cp.canonical_route_contributions || !synthetic_cp.moe_runtime_table)
+            return reject("shard_binding_incomplete");
+    }
+    const auto &cp = compute_stage ? compute_stage->declaration() : synthetic_cp;
     const int M = cp.seq_len;
     const int H = cp.d_model;
     const int Fr = cp.expert_intermediate;
@@ -1283,22 +1399,30 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
 
     // Resolve all prepared routed expert codebooks (complete 19-codebook + Q8_0 coverage).
     std::uint64_t gu_mask = 0u, dn_mask = 0u;
-    for (std::size_t e = 0; e < cp.prepared_gate_gemm.size(); ++e)
+    if (shard_info)
     {
-        if (!cp.prepared_gate_gemm[e] || !cp.prepared_up_gemm[e] || !cp.prepared_down_gemm[e])
-            continue;
-        DeviceMoEExpertDescriptor desc{};
-        if (!exportDeviceMoEExpertWeightDescriptors(
-                cp.prepared_gate_gemm[e], cp.prepared_up_gemm[e], cp.prepared_down_gemm[e],
-                H, Fr, desc) ||
-            desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
-            !isSupportedNativeCodebook(desc.gate.codebook_id) ||
-            !isSupportedNativeCodebook(desc.up.codebook_id) ||
-            !isSupportedNativeCodebook(desc.down.codebook_id))
-            return reject("unsupported_routed_expert_format");
-        gu_mask |= (1ULL << desc.gate.codebook_id);
-        gu_mask |= (1ULL << desc.up.codebook_id);
-        dn_mask |= (1ULL << desc.down.codebook_id);
+        gu_mask = shard_info->routed_gate_up_codebook_mask;
+        dn_mask = shard_info->routed_down_codebook_mask;
+    }
+    else
+    {
+        for (std::size_t e = 0; e < cp.prepared_gate_gemm.size(); ++e)
+        {
+            if (!cp.prepared_gate_gemm[e] || !cp.prepared_up_gemm[e] || !cp.prepared_down_gemm[e])
+                continue;
+            DeviceMoEExpertDescriptor desc{};
+            if (!exportDeviceMoEExpertWeightDescriptors(
+                    cp.prepared_gate_gemm[e], cp.prepared_up_gemm[e], cp.prepared_down_gemm[e],
+                    H, Fr, desc) ||
+                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
+                !isSupportedNativeCodebook(desc.gate.codebook_id) ||
+                !isSupportedNativeCodebook(desc.up.codebook_id) ||
+                !isSupportedNativeCodebook(desc.down.codebook_id))
+                return reject("unsupported_routed_expert_format");
+            gu_mask |= (1ULL << desc.gate.codebook_id);
+            gu_mask |= (1ULL << desc.up.codebook_id);
+            dn_mask |= (1ULL << desc.down.codebook_id);
+        }
     }
     if (gu_mask == 0u || dn_mask == 0u)
     {
@@ -1445,14 +1569,17 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
     }
 
     // Optionally absorb non-root MappedSparse peer publish if directly chained after local compute.
+    // Preserve BeforeManualBoundary on compute_node when heterogeneous ticket segmentation is active.
+    const ComputeNode *compute_node = graph.getNode(compute_name);
     std::optional<AbsorbedNodeLocalPublishSpec> absorbed_nl_pub;
     std::string nl_pub_name;
-    if (!absorbed_dispatch)
+    if (!absorbed_dispatch && !absorbed_ticket &&
+        compute_node && !compute_node->heterogeneous_ticket_unit_contract)
     {
         for (const auto &name : order)
         {
             const auto *node = graph.getNode(name);
-            if (!node || node->device != read_node->device) continue;
+            if (!node || node->device != read_node->device || !waveAbsorbable(node)) continue;
             const auto *red = dynamic_cast<const MoECanonicalRouteReduceStage *>(node->stage.get());
             if (!red || !depends(*node, compute_name)) continue;
             const auto &rrp = red->params();
@@ -1493,6 +1620,9 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
              MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd)
                 ? mapped_gv::MappedRoutePublicationMode::Preweighted
                 : mapped_gv::MappedRoutePublicationMode::Raw,
+        .runtime_projection = shard_info
+            ? mapped_gv::MappedRuntimeProjectionKind::IntermediateShard
+            : mapped_gv::MappedRuntimeProjectionKind::WholeExpert,
         .publish_runtime_route_ledger = publish_ledger,
         .filter_to_local_runtime_experts =
             (cp.routed_row_execution_policy == RoutedExpertRowExecutionPolicy::FullyReplicatedLocal) ||
@@ -1511,6 +1641,7 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         .hc_down = dp,
         .hc_up = up,
         .read = *read_op,
+        .ticket_publish = std::move(absorbed_ticket),
         .dispatch = std::move(absorbed_dispatch),
         .node_local_publish = std::move(absorbed_nl_pub),
         .terminal_name = terminal_name,
@@ -1521,6 +1652,7 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         router_name, compute_name};
     if (!region.injection.empty()) member_names.push_back(region.injection);
     if (!shared_name.empty()) member_names.push_back(shared_name);
+    if (!ticket_publish_name.empty()) member_names.push_back(ticket_publish_name);
     for (const auto *dn : dispatch_nodes) member_names.push_back(dn->name);
     if (!nl_pub_name.empty()) member_names.push_back(nl_pub_name);
 

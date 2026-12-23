@@ -28,6 +28,42 @@ namespace llaminar2::cuda::mapped_overlay
         MoEOverlayActivationTimelinePublishDeviceBinding publish{};
     };
 
+    /** @brief Immutable colocated-CPU dispatch ticket binding consumed inside Region-1 megakernels. */
+    struct MappedTicketPublishBinding
+    {
+        std::int32_t *logical_row_count_dst = nullptr;
+        const std::int32_t *logical_row_count_src = nullptr;
+        std::uint64_t *residency_epoch_dst = nullptr;
+        const std::uint64_t *residency_epoch_src = nullptr;
+        float *routing_indices_dst = nullptr;
+        const float *routing_indices_src = nullptr;
+        float *routing_weights_dst = nullptr;
+        const float *routing_weights_src = nullptr;
+        float *hidden_rows_dst = nullptr;
+        const float *hidden_rows_src = nullptr;
+        std::uint32_t *hidden_wire_encoding_dst = nullptr;
+        std::uint64_t *publication_signal_dst = nullptr;
+        int bucket_rows = 0;
+        int top_k = 0;
+        int d_model = 0;
+        int reserved_pad = 0;
+
+#if defined(__CUDACC__)
+        __host__ __device__ __forceinline__
+#else
+        inline
+#endif
+        bool valid() const noexcept
+        {
+            return routing_indices_dst != nullptr &&
+                   routing_weights_dst != nullptr &&
+                   hidden_rows_dst != nullptr &&
+                   hidden_rows_src != nullptr &&
+                   publication_signal_dst != nullptr &&
+                   bucket_rows > 0 && top_k > 0 && d_model > 0;
+        }
+    };
+
     /**
      * @brief Device-resident immutable overlay descriptor passed as a single pointer into Region 1.
      *
@@ -48,6 +84,7 @@ namespace llaminar2::cuda::mapped_overlay
         const int *live_rows_device = nullptr;     ///< Optional device live-row scalar (nullptr -> `row_capacity`).
         void *cta_scratch = nullptr;       ///< Overlaid workspace slice (`>= num_ctas * 16 KB + 64 B`).
         std::uint64_t *epoch_slot = nullptr; ///< Device scalar holding acquired peer `next_epoch`.
+        MappedTicketPublishBinding ticket_publish{}; ///< Optional inline colocated-CPU dispatch ticket publication.
         std::uint32_t mapped_dispatch_lane_count = 0u;
         int row_capacity = 0;
         int top_k = 0;
@@ -57,7 +94,9 @@ namespace llaminar2::cuda::mapped_overlay
         std::uint8_t record_prefill_demand = 0u;
         std::uint8_t skip_nonlocal_zero = 0u;
         std::uint8_t direct_peer_shared_down = 0u; ///< When 1, Phase 5b SharedDown writes directly to peer `lane.shared_payload`.
-        std::uint8_t reserved_pad[3] = {0u, 0u, 0u};
+        std::uint8_t intermediate_shard_runtime = 0u; ///< When 1, resolve route participants via `rt->intermediate_shard` (`TensorSharded` TieredOverlay).
+        std::uint8_t prefolded_cohort_rows = 0u; ///< When 1, ContinuationCohort peer pre-folds GPU-owned weighted slots into `[M, H]` row sums (5.6-10x less P2P traffic, 0-ULP serial-vs-grouped).
+        std::uint8_t reserved_pad = 0u;
     };
 
     static_assert(sizeof(Region1OverlayBinding) % sizeof(std::int32_t) == 0u);
@@ -85,6 +124,15 @@ namespace llaminar2::cuda::mapped_overlay
 
     /** @brief Phase 4c-3 (leaf): Single system-fence + mapped 64-bit timeline release. */
     extern __device__ void phaseMappedDispatchRelease(
+        const Region1OverlayBinding *overlay) noexcept;
+
+    /** @brief Phase 4c-4 (leaf): Cooperatively publish colocated-CPU dispatch ticket payload (ExactQ8 or FP32). */
+    extern __device__ void phaseMappedTicketPublishPayload(
+        const Region1OverlayBinding *overlay,
+        int live_rows) noexcept;
+
+    /** @brief Phase 4c-5 (leaf): System-fence + release colocated-CPU ticket publication signal. */
+    extern __device__ void phaseMappedTicketPublishRelease(
         const Region1OverlayBinding *overlay) noexcept;
 
     /** @brief Phase 9+10a (leaf): Publish local canonical route slots + acquire peer epoch. */

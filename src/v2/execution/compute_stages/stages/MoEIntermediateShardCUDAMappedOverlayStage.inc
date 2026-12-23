@@ -135,6 +135,7 @@ struct CUDAMappedOverlayReturnFoldGateDeclaration
     const std::int32_t *live_rows = nullptr;
     bool slot_publication = false; ///< Publish raw participant sums in place, never a dense output.
     std::optional<CUDAMappedOverlayAbsorbedReturnLanes> return_lanes;
+    std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
     std::optional<MoECanonicalRouteReduceStage::Params> route_reduce;
     std::optional<SharedExpertGateStage::Params> shared_gate;
     std::optional<CUDAMappedOverlayDirectP2PBroadcast> direct_p2p_broadcast;
@@ -169,10 +170,26 @@ public:
             addPort(inouts_, decl_.return_lanes->canonical_route_contributions,
                     decl_.return_lanes->canonical_route_contributions_buffer_id, uM * uK * uH);
         }
+        if (!decl_.canonical_tickets.empty())
+        {
+            if (decl_.canonical_tickets.size() > cuda_return_fold_gate::kMaxInlineCanonicalTickets)
+                throw std::invalid_argument("CUDAMappedOverlayReturnFoldGate exceeded max inline canonical tickets");
+            for (const auto &tk : decl_.canonical_tickets)
+            {
+                if (!tk.canonical_route_ticket_storage)
+                    throw std::invalid_argument("CUDAMappedOverlayReturnFoldGate canonical ticket requires storage");
+                if (tk.output)
+                {
+                    addPort(inouts_, tk.output,
+                            tk.output_buffer_id.value_or(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS),
+                            uM * uK * uH);
+                }
+            }
+        }
         if (decl_.route_reduce)
         {
             const auto &rr = *decl_.route_reduce;
-            if (!decl_.return_lanes)
+            if (!decl_.return_lanes && decl_.canonical_tickets.empty())
             {
                 addPort(inputs_, rr.canonical_route_contributions,
                         rr.canonical_route_contributions_buffer_id, uM * uK * uH);
@@ -371,6 +388,38 @@ public:
             }
         }
 
+        if (!decl_.canonical_tickets.empty())
+        {
+            inv.canonical_ticket_count = static_cast<std::uint32_t>(decl_.canonical_tickets.size());
+            for (std::uint32_t t = 0u; t < inv.canonical_ticket_count; ++t)
+            {
+                const auto &tk = decl_.canonical_tickets[t];
+                const auto &storage = *tk.canonical_route_ticket_storage;
+                if (tk.output && !tk.output->gpu_data_ptr())
+                    throw std::runtime_error("CUDAMappedOverlayReturnFoldGate canonical ticket output not device-resident");
+                inv.canonical_tickets[t] = MoEOverlayCanonicalRouteTicketConsumeLaunch{
+                    .control = storage.controlDeviceAlias(),
+                    .original_route_slots =
+                        storage.metadataOnly() ? nullptr : storage.originalRouteSlotsDeviceAlias(),
+                    .compact_route_slots =
+                        storage.metadataOnly() ? nullptr : storage.compactRouteSlotsDeviceAlias(),
+                    .compact_preweighted_contributions_fp32 =
+                        storage.contributionRowsDeviceAlias(),
+                    .canonical_route_contributions_fp32 =
+                        tk.output ? static_cast<float *>(tk.output->gpu_data_ptr()) : nullptr,
+                    .route_capacity = storage.routeCapacity(),
+                    .d_model = tk.d_model,
+                    .payload = storage.metadataOnly()
+                                   ? MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion
+                                   : MoEOverlayCanonicalRouteTicketPayload::CanonicalRows,
+                    .output_fixed_point_int32_bits = tk.output_fixed_point_int32_bits ? 1u : 0u,
+                    .work = tk.canonical_work,
+                };
+                if (!inv.canonical_tickets[t].valid())
+                    throw std::runtime_error("CUDAMappedOverlayReturnFoldGate invalid inline canonical ticket");
+            }
+        }
+
         if (decl_.route_reduce)
         {
             const auto &rr = *decl_.route_reduce;
@@ -411,6 +460,8 @@ public:
                 inv.cohort_slot_sums = static_cast<float *>(rr.canonical_route_contributions->gpu_data_ptr());
             const bool raw_cohort =
                 (rr.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort);
+            inv.prefolded_cohort_rows =
+                (raw_cohort && rr.top_k > 0 && rr.top_k <= 32 && rr.runtime_route_weights.weights != nullptr);
             inv.route_consume = MoENodeLocalRouteConsumeLaunch{
                 .peers = peers_ptr,
                 .peer_count = peer_count,
@@ -535,6 +586,7 @@ public:
         if (decl_.return_lanes)
             mix(static_cast<std::uint64_t>(decl_.return_lanes->lanes.size()));
         mix(decl_.slot_publication);
+        mix(static_cast<std::uint64_t>(decl_.canonical_tickets.size()));
         mix(static_cast<std::uint64_t>(decl_.route_reduce.has_value()));
         mix(static_cast<std::uint64_t>(decl_.shared_gate.has_value()));
         mix(static_cast<std::uint64_t>(decl_.direct_p2p_broadcast.has_value()));
@@ -560,6 +612,7 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(inv_.combined_output));
             mix(static_cast<std::uint64_t>(inv_.fuse_direct_p2p_broadcast));
             mix(static_cast<std::uint64_t>(inv_.direct_p2p_broadcast_fp16));
+            mix(static_cast<std::uint64_t>(inv_.prefolded_cohort_rows));
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.control));
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.peers));
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.direct_p2p_root_mailbox));
@@ -574,7 +627,7 @@ public:
     {
         prepared_ = false;
         prepared_stream_ = nullptr;
-        inv_ = {};
+        inv_ = cuda_return_fold_gate::MappedOverlayReturnFoldGateInvocation{};
         for (auto &p : inputs_) p.lease.reset();
         for (auto &p : inouts_) p.lease.reset();
         for (auto &p : outputs_) p.lease.reset();
@@ -659,6 +712,7 @@ struct CUDAMappedOverlayPeerReceiveCombinedDeclaration
     BufferId combined_output_buffer_id = BufferId::ATTN_PROJ;
     std::shared_ptr<MoEOverlayNodeLocalRouteExchange> exchange;
     bool use_fp16 = false;
+    std::optional<MoECanonicalRouteReduceStage::Params> peer_publish;
     std::string terminal_name;
 };
 
@@ -678,6 +732,25 @@ public:
         }
         output_bytes_ = static_cast<std::size_t>(decl_.row_capacity) *
                         static_cast<std::size_t>(decl_.d_model) * sizeof(float);
+        if (decl_.peer_publish)
+        {
+            const auto &pp = *decl_.peer_publish;
+            if (pp.reduction_role != MoECanonicalRouteReductionRole::NonRootParticipant ||
+                !pp.node_local_route_exchange || !pp.canonical_route_contributions ||
+                pp.seq_len <= 0 || pp.top_k <= 0 || pp.d_model <= 0)
+            {
+                throw std::invalid_argument(
+                    "CUDAMappedOverlayPeerReceiveCombined invalid fused peer_publish params");
+            }
+            routes_bytes_ = static_cast<std::size_t>(pp.seq_len) *
+                            static_cast<std::size_t>(pp.top_k) *
+                            static_cast<std::size_t>(pp.d_model) * sizeof(float);
+            if (pp.node_local_shared_expert_output)
+            {
+                shared_bytes_ = static_cast<std::size_t>(pp.seq_len) *
+                                static_cast<std::size_t>(pp.d_model) * sizeof(float);
+            }
+        }
     }
 
     ComputeStageType type() const override { return ComputeStageType::ROOTED_COLLECTIVE; }
@@ -697,11 +770,20 @@ public:
     {
         return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
     }
-    CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
+    CoherencePolicy coherencePolicy() const override
+    {
+        return decl_.peer_publish ? CoherencePolicy::FULL : CoherencePolicy::OUTPUT;
+    }
 
     StageBufferContract bufferContract() const override
     {
         StageBufferContract contract;
+        if (decl_.peer_publish)
+        {
+            contract.addInput(decl_.peer_publish->canonical_route_contributions_buffer_id);
+            if (decl_.peer_publish->node_local_shared_expert_output)
+                contract.addInput(decl_.peer_publish->node_local_shared_expert_output_buffer_id);
+        }
         contract.addOutput(decl_.combined_output_buffer_id);
         return contract;
     }
@@ -709,6 +791,12 @@ public:
     StageBufferRequirements getBufferRequirements() const override
     {
         StageBufferRequirements req;
+        if (decl_.peer_publish)
+        {
+            req.addInput("canonical_routes", decl_.peer_publish->canonical_route_contributions->shape(), BufferTensorType::FP32);
+            if (decl_.peer_publish->node_local_shared_expert_output)
+                req.addInput("shared_partial", decl_.peer_publish->node_local_shared_expert_output->shape(), BufferTensorType::FP32);
+        }
         req.addOutput("tensor", decl_.combined_output->shape(), BufferTensorType::FP32);
         return req;
     }
@@ -741,6 +829,60 @@ public:
         inv.use_fp16 = decl_.use_fp16;
         if (!inv.dense_pub.hasDirectP2PMailbox())
             throw std::runtime_error("CUDAMappedOverlayPeerReceiveCombined missing VRAM mailbox binding");
+        if (decl_.peer_publish)
+        {
+            const auto &pp = *decl_.peer_publish;
+            routes_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+                *pp.canonical_route_contributions, device(), routes_bytes_);
+            if (pp.node_local_shared_expert_output)
+            {
+                shared_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+                    *pp.node_local_shared_expert_output, device(), shared_bytes_);
+            }
+            if (!pp.node_local_route_exchange->materialized())
+                throw std::runtime_error("CUDAMappedOverlayPeerReceiveCombined peer publish exchange not materialized");
+            const auto prod = pp.node_local_route_exchange->producerBinding(device());
+            if (!prod.valid() || prod.producer_participant != pp.route_participant_id)
+                throw std::runtime_error("CUDAMappedOverlayPeerReceiveCombined invalid peer publish producer binding");
+            if (!epoch_slot_storage_)
+            {
+                epoch_slot_storage_ = std::make_shared<MoEOverlayPersistentGraphStorage>(
+                    MoEOverlayPersistentGraphStorage::Config{
+                        .device = device(),
+                        .type = MoEOverlayGraphStorageType::Int32,
+                        .shape = {4u},
+                        .immutable_input = false,
+                        .identity = "cuda_overlay_peer_publish_recv_epoch_slot",
+                    });
+            }
+            if (!epoch_slot_storage_->requireOutput(stream))
+                throw std::runtime_error("CUDAMappedOverlayPeerReceiveCombined epoch slot not ready");
+            inv.has_peer_publish = true;
+            inv.peer_publish.publish = MoENodeLocalRoutePublishLaunch{
+                .lane = prod,
+                .canonical_route_contributions =
+                    static_cast<const float *>(pp.canonical_route_contributions->gpu_data_ptr()),
+                .domain_assignment = pp.domain_route_assignment,
+                .live_route_slots = static_cast<std::uint32_t>(pp.seq_len * pp.top_k),
+                .ownership = pp.node_local_route_ownership,
+                .payload_precision = pp.node_local_route_precision,
+            };
+            inv.peer_publish.peer_shared_output = pp.node_local_shared_expert_output
+                ? static_cast<const float *>(pp.node_local_shared_expert_output->gpu_data_ptr())
+                : nullptr;
+            inv.peer_publish.cohort_route_weights =
+                (pp.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort)
+                    ? pp.runtime_route_weights.weights
+                    : nullptr;
+            inv.peer_publish.live_rows = decl_.live_rows;
+            inv.peer_publish.epoch_slot = static_cast<std::uint64_t *>(epoch_slot_storage_->deviceData());
+            inv.peer_publish.row_capacity = pp.seq_len;
+            inv.peer_publish.top_k = pp.top_k;
+            inv.peer_publish.d_model = pp.d_model;
+            inv.peer_publish.prefolded_cohort_rows =
+                (pp.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                 pp.top_k > 0 && pp.top_k <= 32 && inv.peer_publish.cohort_route_weights != nullptr);
+        }
         if (!cuda_return_fold_gate::prepareCUDAMappedOverlayPeerReceiveCombined(device(), inv, 0u))
             throw std::runtime_error("CUDAMappedOverlayPeerReceiveCombined kernel preparation failed");
         inv_ = inv;
@@ -756,6 +898,12 @@ public:
             throw std::logic_error("CUDAMappedOverlayPeerReceiveCombined executed without valid preparation");
         const auto execution = gpuExecution();
         validateStorage(execution.nativeStream());
+        if (decl_.peer_publish)
+        {
+            execution.requirePreparedInput(decl_.peer_publish->canonical_route_contributions);
+            if (decl_.peer_publish->node_local_shared_expert_output)
+                execution.requirePreparedInput(decl_.peer_publish->node_local_shared_expert_output);
+        }
         execution.requirePreparedOutput(decl_.combined_output);
         if (!cuda_return_fold_gate::launchCUDAMappedOverlayPeerReceiveCombined(
                 device(), inv_, execution.nativeStream()))
@@ -769,6 +917,7 @@ public:
             device().toString(),
             {{"layer", std::to_string(decl_.layer_idx)},
              {"rows", std::to_string(decl_.row_capacity)},
+             {"fused_pub", inv_.has_peer_publish ? "1" : "0"},
              {"p2p_bcast", inv_.use_fp16 ? "fp16" : "fp32"}});
         return true;
     }
@@ -783,6 +932,14 @@ public:
         mix(static_cast<std::uint64_t>(decl_.d_model));
         mix(reinterpret_cast<std::uintptr_t>(decl_.live_rows));
         mix(static_cast<std::uint64_t>(decl_.use_fp16));
+        mix(static_cast<std::uint64_t>(decl_.peer_publish.has_value()));
+        if (decl_.peer_publish)
+        {
+            mix(static_cast<std::uint64_t>(decl_.peer_publish->node_local_route_precision));
+            mix(static_cast<std::uint64_t>(decl_.peer_publish->node_local_route_ownership));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.peer_publish->canonical_route_contributions));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.peer_publish->node_local_shared_expert_output));
+        }
         if (prepared_)
         {
             mix(reinterpret_cast<std::uintptr_t>(inv_.combined_output));
@@ -790,6 +947,11 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.local_peer));
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.direct_p2p_root_mailbox));
             mix(reinterpret_cast<std::uintptr_t>(inv_.dense_pub.direct_p2p_peer_mailbox));
+            if (inv_.has_peer_publish)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(inv_.peer_publish.epoch_slot));
+                mix(static_cast<std::uint64_t>(inv_.peer_publish.prefolded_cohort_rows));
+            }
         }
         return h ? h : 1u;
     }
@@ -798,8 +960,11 @@ public:
     {
         prepared_ = false;
         prepared_stream_ = nullptr;
-        inv_ = {};
+        inv_ = cuda_return_fold_gate::MappedOverlayPeerReceiveCombinedInvocation{};
         output_lease_.reset();
+        routes_lease_.reset();
+        shared_lease_.reset();
+        epoch_slot_storage_.reset();
         setGPUStream(nullptr);
     }
 
@@ -808,6 +973,7 @@ public:
         StageDumpInfo info;
         info.addScalarInt("cuda_mapped_overlay_peer_receive_combined", 1);
         info.addScalarInt("layer", decl_.layer_idx);
+        info.addScalarInt("fused_peer_publish", decl_.peer_publish ? 1 : 0);
         info.addOutput("tensor", decl_.combined_output, decl_.row_capacity, decl_.d_model);
         return info;
     }
@@ -819,12 +985,252 @@ private:
             throw std::logic_error("CUDAMappedOverlayPeerReceiveCombined stream identity changed");
         TransferEngine::instance().requireCapturedDeviceStorage(
             *output_lease_, *decl_.combined_output, device(), output_bytes_);
+        if (decl_.peer_publish)
+        {
+            TransferEngine::instance().requireCapturedDeviceStorage(
+                *routes_lease_, *decl_.peer_publish->canonical_route_contributions, device(), routes_bytes_);
+            if (decl_.peer_publish->node_local_shared_expert_output)
+            {
+                TransferEngine::instance().requireCapturedDeviceStorage(
+                    *shared_lease_, *decl_.peer_publish->node_local_shared_expert_output, device(), shared_bytes_);
+            }
+            if (!epoch_slot_storage_ || !epoch_slot_storage_->requireOutput(stream))
+                throw std::logic_error("CUDAMappedOverlayPeerReceiveCombined epoch slot invalid");
+        }
     }
 
     CUDAMappedOverlayPeerReceiveCombinedDeclaration decl_;
     std::size_t output_bytes_ = 0u;
+    std::size_t routes_bytes_ = 0u;
+    std::size_t shared_bytes_ = 0u;
     std::shared_ptr<const CapturedDeviceStorageLease> output_lease_;
+    std::shared_ptr<const CapturedDeviceStorageLease> routes_lease_;
+    std::shared_ptr<const CapturedDeviceStorageLease> shared_lease_;
+    std::shared_ptr<MoEOverlayPersistentGraphStorage> epoch_slot_storage_;
     cuda_return_fold_gate::MappedOverlayPeerReceiveCombinedInvocation inv_{};
+    void *prepared_stream_ = nullptr;
+    bool prepared_ = false;
+};
+
+/** @brief One-kernel persistent cooperative CUDA NonRootParticipant peer sparse publish stage. */
+class CUDAMappedOverlayPeerPublishStage final : public IComputeStage
+{
+public:
+    CUDAMappedOverlayPeerPublishStage(
+        MoECanonicalRouteReduceStage::Params params,
+        std::string node_name)
+        : IComputeStage(params.device_id),
+          params_(std::move(params)),
+          name_(std::move(node_name))
+    {
+        if (!device().is_cuda() ||
+            params_.reduction_role != MoECanonicalRouteReductionRole::NonRootParticipant ||
+            !params_.node_local_route_exchange ||
+            !params_.canonical_route_contributions ||
+            params_.seq_len <= 0 || params_.top_k <= 0 || params_.d_model <= 0)
+            throw std::invalid_argument("CUDAMappedOverlayPeerPublishStage requires valid CUDA NonRootParticipant");
+        routes_bytes_ = static_cast<std::size_t>(params_.seq_len) *
+                        static_cast<std::size_t>(params_.top_k) *
+                        static_cast<std::size_t>(params_.d_model) * sizeof(float);
+        if (params_.node_local_shared_expert_output)
+        {
+            shared_bytes_ = static_cast<std::size_t>(params_.seq_len) *
+                            static_cast<std::size_t>(params_.d_model) * sizeof(float);
+        }
+    }
+
+    ComputeStageType type() const override { return ComputeStageType::MOE_CANONICAL_ROUTE_REDUCE; }
+    std::string name() const override { return name_; }
+    bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_CUDA; }
+    bool isCollectiveStage() const override { return true; }
+    CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+    {
+        return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
+    }
+    bool isGraphCapturable() const override { return prepared_; }
+    bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+    bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
+    bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+    bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+    {
+        return GraphLaunchPreparationPolicy::CaptureOnly;
+    }
+    CoherencePolicy coherencePolicy() const override { return CoherencePolicy::FULL; }
+
+    StageBufferContract bufferContract() const override
+    {
+        StageBufferContract c;
+        c.addInput(params_.canonical_route_contributions_buffer_id);
+        if (params_.node_local_shared_expert_output)
+            c.addInput(params_.node_local_shared_expert_output_buffer_id);
+        return c;
+    }
+
+    StageBufferRequirements getBufferRequirements() const override
+    {
+        StageBufferRequirements req;
+        req.addInput("canonical_routes", params_.canonical_route_contributions->shape(), BufferTensorType::FP32);
+        if (params_.node_local_shared_expert_output)
+            req.addInput("shared_partial", params_.node_local_shared_expert_output->shape(), BufferTensorType::FP32);
+        return req;
+    }
+
+    bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+    {
+        if (!ctx || ctx->deviceId() != device() || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
+            isGraphCaptureActive())
+            throw std::logic_error("CUDAMappedOverlayPeerPublishStage requires valid CUDA device and cold stream");
+        if (prepared_)
+        {
+            validateStorage(stream);
+            return true;
+        }
+        setGPUStream(stream);
+        routes_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+            *params_.canonical_route_contributions, device(), routes_bytes_);
+        if (params_.node_local_shared_expert_output)
+        {
+            shared_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+                *params_.node_local_shared_expert_output, device(), shared_bytes_);
+        }
+        if (!params_.node_local_route_exchange->materialized())
+            throw std::runtime_error("CUDAMappedOverlayPeerPublishStage exchange not materialized");
+        const auto prod = params_.node_local_route_exchange->producerBinding(device());
+        if (!prod.valid() || prod.producer_participant != params_.route_participant_id)
+            throw std::runtime_error("CUDAMappedOverlayPeerPublishStage invalid producer binding");
+        if (!epoch_slot_storage_)
+        {
+            epoch_slot_storage_ = std::make_shared<MoEOverlayPersistentGraphStorage>(
+                MoEOverlayPersistentGraphStorage::Config{
+                    .device = device(),
+                    .type = MoEOverlayGraphStorageType::Int32,
+                    .shape = {4u},
+                    .immutable_input = false,
+                    .identity = "cuda_overlay_peer_publish_epoch_slot",
+                });
+        }
+        if (!epoch_slot_storage_->requireOutput(stream))
+            throw std::runtime_error("CUDAMappedOverlayPeerPublishStage epoch slot not ready");
+
+        cuda_return_fold_gate::MappedOverlayPeerPublishInvocation inv{};
+        inv.publish = MoENodeLocalRoutePublishLaunch{
+            .lane = prod,
+            .canonical_route_contributions =
+                static_cast<const float *>(params_.canonical_route_contributions->gpu_data_ptr()),
+            .domain_assignment = params_.domain_route_assignment,
+            .live_route_slots = static_cast<std::uint32_t>(params_.seq_len * params_.top_k),
+            .ownership = params_.node_local_route_ownership,
+            .payload_precision = params_.node_local_route_precision,
+        };
+        inv.peer_shared_output = params_.node_local_shared_expert_output
+            ? static_cast<const float *>(params_.node_local_shared_expert_output->gpu_data_ptr())
+            : nullptr;
+        inv.cohort_route_weights =
+            (params_.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort)
+                ? params_.runtime_route_weights.weights
+                : nullptr;
+        inv.live_rows = nullptr;
+        inv.epoch_slot = static_cast<std::uint64_t *>(epoch_slot_storage_->deviceData());
+        inv.row_capacity = params_.seq_len;
+        inv.top_k = params_.top_k;
+        inv.d_model = params_.d_model;
+        inv.prefolded_cohort_rows =
+            (params_.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+             params_.top_k > 0 && params_.top_k <= 32 && inv.cohort_route_weights != nullptr);
+        if (!cuda_return_fold_gate::prepareCUDAMappedOverlayPeerPublish(device(), inv, 0u))
+            throw std::runtime_error("CUDAMappedOverlayPeerPublishStage kernel preparation failed");
+        inv_ = inv;
+        prepared_stream_ = stream;
+        prepared_ = true;
+        validateStorage(stream);
+        return true;
+    }
+
+    bool execute(IDeviceContext *ctx) override
+    {
+        if (!ctx || ctx->deviceId() != device() || !prepared_)
+            throw std::logic_error("CUDAMappedOverlayPeerPublishStage executed without preparation");
+        const auto execution = gpuExecution();
+        validateStorage(execution.nativeStream());
+        execution.requirePreparedInput(params_.canonical_route_contributions);
+        if (params_.node_local_shared_expert_output)
+            execution.requirePreparedInput(params_.node_local_shared_expert_output);
+        if (!cuda_return_fold_gate::launchCUDAMappedOverlayPeerPublish(
+                device(), inv_, execution.nativeStream()))
+            return false;
+        PerfStatsCollector::addCounter(
+            "qfn_cuda_megakernel",
+            "cuda_mapped_overlay_peer_publish_launched",
+            1.0,
+            "graph_capture",
+            device().toString(),
+            {{"rows", std::to_string(params_.seq_len)}});
+        return true;
+    }
+
+    std::uint64_t graphCaptureVariantSignature() const override
+    {
+        std::uint64_t h = kFNV1a64OffsetBasis ^ 0x5045455250554243ull;
+        auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
+        mix(static_cast<std::uint64_t>(device().ordinal));
+        mix(static_cast<std::uint64_t>(params_.seq_len));
+        mix(static_cast<std::uint64_t>(params_.top_k));
+        mix(static_cast<std::uint64_t>(params_.d_model));
+        mix(static_cast<std::uint64_t>(params_.node_local_route_precision));
+        mix(static_cast<std::uint64_t>(params_.node_local_route_ownership));
+        mix(reinterpret_cast<std::uintptr_t>(params_.canonical_route_contributions));
+        mix(reinterpret_cast<std::uintptr_t>(params_.node_local_shared_expert_output));
+        if (prepared_)
+        {
+            mix(reinterpret_cast<std::uintptr_t>(inv_.epoch_slot));
+            mix(static_cast<std::uint64_t>(inv_.prefolded_cohort_rows));
+        }
+        return h ? h : 1u;
+    }
+
+    void invalidateKernelDynamicState() override
+    {
+        prepared_ = false;
+        prepared_stream_ = nullptr;
+        inv_ = cuda_return_fold_gate::MappedOverlayPeerPublishInvocation{};
+        routes_lease_.reset();
+        shared_lease_.reset();
+        epoch_slot_storage_.reset();
+        setGPUStream(nullptr);
+    }
+
+    StageDumpInfo buildDumpInfoImpl() const override
+    {
+        StageDumpInfo info;
+        info.addScalarInt("cuda_mapped_overlay_peer_publish", 1);
+        return info;
+    }
+
+private:
+    void validateStorage(void *stream) const
+    {
+        if (!prepared_ || prepared_stream_ != stream)
+            throw std::logic_error("CUDAMappedOverlayPeerPublishStage stream identity changed");
+        TransferEngine::instance().requireCapturedDeviceStorage(
+            *routes_lease_, *params_.canonical_route_contributions, device(), routes_bytes_);
+        if (params_.node_local_shared_expert_output)
+        {
+            TransferEngine::instance().requireCapturedDeviceStorage(
+                *shared_lease_, *params_.node_local_shared_expert_output, device(), shared_bytes_);
+        }
+        if (!epoch_slot_storage_ || !epoch_slot_storage_->requireOutput(stream))
+            throw std::logic_error("CUDAMappedOverlayPeerPublishStage epoch slot invalid");
+    }
+
+    MoECanonicalRouteReduceStage::Params params_;
+    std::string name_;
+    std::size_t routes_bytes_ = 0u;
+    std::size_t shared_bytes_ = 0u;
+    std::shared_ptr<const CapturedDeviceStorageLease> routes_lease_;
+    std::shared_ptr<const CapturedDeviceStorageLease> shared_lease_;
+    std::shared_ptr<MoEOverlayPersistentGraphStorage> epoch_slot_storage_;
+    cuda_return_fold_gate::MappedOverlayPeerPublishInvocation inv_{};
     void *prepared_stream_ = nullptr;
     bool prepared_ = false;
 };
