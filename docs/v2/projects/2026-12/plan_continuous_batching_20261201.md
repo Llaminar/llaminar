@@ -70,6 +70,7 @@ processes that this container cannot provide.
 - An MTP step runs one verifier forward per request, not one grouped forward
   over the rows of all requests (`AGENTS.md`, maxim 21).
 - The graph of a serving forward is rebuilt at every step.
+- Encoding an image on the host stops the other requests while it runs.
 - For models whose wide projections stay in floating point it is not proved
   that a prompt gives the same bytes at every split.
 

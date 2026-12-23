@@ -33,6 +33,7 @@
 #include <future>
 #include <atomic>
 #include <stdexcept>
+#include <thread>
 #include <chrono>
 
 using namespace llaminar2;
@@ -764,6 +765,7 @@ public:
     multimodal::ExpandedPrompt expand(const std::vector<std::int32_t> &tokens,
                                       const std::vector<std::vector<std::uint8_t>> &images) const override
     {
+        encoded_on = std::this_thread::get_id();
         multimodal::ExpandedPrompt out;
         auto rows = std::make_shared<PromptEmbeddingRows>();
         rows->width = 1;
@@ -784,6 +786,8 @@ public:
         out.rows = rows;
         return out;
     }
+
+    mutable std::thread::id encoded_on; ///< Thread of the last expand().
 
 private:
     std::string text_ = "<IMG>";
@@ -810,7 +814,9 @@ TEST_F(Test__ChatCompletionHandler, ImagePartsWithoutProjectorAre400)
 /** @test Images render as placeholders, expand after encoding and reach the runner with their rows before prefill. */
 TEST_F(Test__ChatCompletionHandler, ImagePartsExpandAndStageRowsBeforePrefill)
 {
-    auto handler = makeHandler("", std::make_shared<FakePromptImageEncoder>());
+    const auto encoder = std::make_shared<FakePromptImageEncoder>();
+    std::thread::id computed_on;
+    auto handler = makeHandler("", encoder);
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Invoke([](const std::vector<ChatMessage> &messages, bool, const std::string &) {
             // The placeholder text sits in the image's content part.
@@ -829,6 +835,7 @@ TEST_F(Test__ChatCompletionHandler, ImagePartsExpandAndStageRowsBeforePrefill)
     EXPECT_CALL(*runner_, prefill(_))
         .WillOnce(Invoke([&](const std::vector<int32_t> &tokens) {
             order.push_back("prefill");
+            computed_on = std::this_thread::get_id();
             EXPECT_EQ(tokens, (std::vector<int32_t>{1, 7, 7, 7, 2}));
             return true;
         }));
@@ -843,6 +850,7 @@ TEST_F(Test__ChatCompletionHandler, ImagePartsExpandAndStageRowsBeforePrefill)
     const auto response = handler->handleRequest(*request);
     EXPECT_TRUE(response.ok) << response.json_body;
     EXPECT_EQ(order, (std::vector<std::string>{"rows", "prefill"}));
+    EXPECT_EQ(encoder->encoded_on, computed_on) << "one image at a time, with the workers of the model";
     ASSERT_TRUE(staged);
     EXPECT_EQ(staged->rows, (std::vector<float>{3, 3, 3}));
     EXPECT_EQ(staged->position_rows, (std::vector<std::int32_t>{0, 1, 2, 3, 0}));

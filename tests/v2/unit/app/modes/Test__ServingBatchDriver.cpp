@@ -52,6 +52,7 @@ namespace llaminar2::test
             std::atomic<bool> in_step{false};
             std::atomic<int> steps{0};
             std::atomic<bool> ended{false};
+            std::atomic<int> team_size{0}; ///< OpenMP workers of the thread that opened the session.
 
             void releaseSteps()
             {
@@ -78,6 +79,7 @@ namespace llaminar2::test
                                    std::function<void()> on_disk_work) override
             {
                 if (throw_on_begin) throw std::runtime_error("fake begin failure");
+                team_size = omp_get_max_threads();
                 wakeup = std::move(on_disk_work);
                 return true;
             }
@@ -291,6 +293,19 @@ namespace llaminar2::test
         EXPECT_FALSE(driver.start(error));
         EXPECT_NE(error.find("fake begin failure"), std::string::npos) << error;
         EXPECT_TRUE(driver.closed());
+    }
+
+    /** @test --threads reaches the serving thread. Regression: it computed with the default team, for which
+     * the workspaces of the runner were too small. */
+    TEST(ServingBatchDriverLifecycle, ServingThreadHasTheTeamOfTheStartingThread)
+    {
+        const int workers = omp_get_max_threads() + 3;
+        const llaminar::v2::ThreadCountGuard requested(workers);
+        FakeServingRunner runner;
+        ServingBatchDriver driver(runner, 1, kContext);
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        EXPECT_EQ(runner.team_size, workers);
     }
 
     TEST(ServingBatchDriverLifecycle, LaneStreamsGrantedTokensAndCompletesAtLength)

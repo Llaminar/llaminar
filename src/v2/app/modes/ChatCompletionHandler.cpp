@@ -1469,8 +1469,10 @@ namespace llaminar2
             multimodal::ExpandedPrompt expanded;
             try
             {
-                expanded = image_encoder_->expand(
-                    std::vector<std::int32_t>(token_ids.begin(), token_ids.end()), images);
+                runner_reads_([&](IOrchestrationRunner &) {
+                    expanded = image_encoder_->expand(
+                        std::vector<std::int32_t>(token_ids.begin(), token_ids.end()), images);
+                });
             }
             catch (const std::invalid_argument &error)
             {

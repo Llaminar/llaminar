@@ -378,7 +378,8 @@ namespace llaminar2
         /**
          * @brief Connect the handler to the serving session, before the first request.
          * @param factory Makes the lane of one request into the session.
-         * @param serializer Runs a read of live runner state on the thread that owns the runner.
+         * @param serializer Runs a function on the thread that owns the runner: reads of live runner
+         *        state, and image encoding, which computes with the same worker team.
          */
         void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
         {

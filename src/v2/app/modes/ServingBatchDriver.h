@@ -20,6 +20,7 @@
 #include "app/modes/ServingResponseLeasePool.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "utils/Logger.h"
+#include "utils/OpenMPUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -197,7 +198,8 @@ namespace llaminar2
         {
             std::promise<std::string> opened;
             auto result = opened.get_future();
-            thread_ = std::thread([this, &opened] {
+            thread_ = std::thread([this, &opened, team = llaminar::v2::OpenMPTeamSettings()] {
+                team.adopt(); // The runner has sized its workspaces for the team of the starting thread.
                 std::string refusal;
                 try
                 {
