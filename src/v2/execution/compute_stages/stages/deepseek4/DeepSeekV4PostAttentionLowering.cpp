@@ -841,6 +841,8 @@ namespace
                 contract_.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL, "INT32");
             }
             if (tape_) contract_.addPreallocatedOutput(tape_->root.buffer, "FP32");
+            // The rows keep their argument images, scratch and banks in the verifier's root.
+            if (decodeRows()) contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
             // Needed by the original dense and grouped operators. Construct
             // no extra descriptor arrays, named scratch or private memory pool.
             if (shard_)

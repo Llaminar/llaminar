@@ -54,6 +54,8 @@ namespace
             (void)external.observeStage(contract_);
             for (const auto &bank : banks_) appendResidentAttentionStage(contract_, external, bank->bufferContract());
             appendResidentAttentionStage(contract_, external, output_->bufferContract());
+            // Replaced state and the dataflow bank of decode rows live in the verifier's own root.
+            if (decodeRows_) contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
         }
 
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
@@ -129,6 +131,7 @@ namespace
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.requirePreparedOutput(root);
             if (rows_)
             {
+                execution.requirePreparedOutput(decodeRows_->replaced);
                 rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
                 if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,
@@ -138,6 +141,7 @@ namespace
             ingress_->publishOutputs(execution);
             for (const auto &bank : banks_) bank->publishOutputs(execution);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.publish(root);
+            if (rows_) execution.publish(decodeRows_->replaced);
             return true;
         }
 
