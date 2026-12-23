@@ -1254,7 +1254,7 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             }
         }
         template <int Lanes, int Strip, int CB, Policy P>
-        [[gnu::noinline, gnu::optimize("no-tree-slp-vectorize")]]
+        [[gnu::noinline, gnu::optimize("no-tree-slp-vectorize", "fp-contract=off", "no-associative-math")]]
         void indexedPooledChunk(const CPUNativeQuantisedWeightView &w, const Q8_1Block *const *row_ptrs,
                                 float (*output)[64], int rows, int parts, int chunk, float *panel)
         {
