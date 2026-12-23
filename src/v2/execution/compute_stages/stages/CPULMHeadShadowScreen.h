@@ -56,9 +56,12 @@ namespace llaminar2::cpu::lm_head_shadow
     struct CPULMHeadShadowCompactResult
     {
         static constexpr std::uint64_t kValidMagic = 0x53484457434D5034ULL;
+        static constexpr std::uint32_t kProducerMain = 1u;
+        static constexpr std::uint32_t kProducerMTP0 = 2u;
         static constexpr int kMaxEntries = 256;
 
         std::uint64_t magic = 0;
+        std::uint32_t producer_tag = 0;
         std::int32_t local_count = 0;
         std::int32_t local_vocab_limit = 0;
         std::int32_t gathered_count = 0;
@@ -139,6 +142,8 @@ namespace llaminar2::cpu::lm_head_shadow
         int refine_top_k = 64;                    ///< Top-K candidates refined in exact native arithmetic (`<= 64`).
         int serial_partition_width = 0;           ///< Optional mirrored serial partition width (0 = shard width `N`).
         CPULMHeadShadowCompactResult *compact_result = nullptr; ///< Optional workspace compact ID list for O(K) greedy sampling.
+        std::uint32_t compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMTP0; ///< Producer identity tag for compact_result.
+        bool skip_dense_logits_write = false;     ///< Skip `-inf` init and dense writes when consumer reads `compact_result` only.
         std::optional<ISALevel> isa_override = std::nullopt; ///< Optional ISA override for parity tests (`nullopt` = `activeISALevel()`).
     };
 
@@ -227,6 +232,9 @@ namespace llaminar2::cpu::lm_head_shadow
         std::array<float, kMaxTPDegree * kMaxRefineTopK * 2> recv_pairs_{};
         std::array<float, 2> seed_send_{};
         std::array<float, kMaxTPDegree * 2> seed_recv_{};
+        std::array<std::int32_t, 4> exact_seed_cols_{};
+        std::array<float, 4> exact_seed_vals_{};
+        int exact_seed_cnt_ = 0;
         float global_tau_ = -3.402823466e+38f;
         int total_survivors_ = 0;
 

@@ -11,9 +11,11 @@
 #endif
 #include "../../config/PipelineConfig.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
+#include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../execution/local_execution/graph/GraphBuildUtils.h"
 #include "../../execution/mtp/MTPSpecDecodeMetadata.h"
 #include "../../execution/prefix_cache/ResidualRowGeometry.h"
@@ -1324,6 +1326,42 @@ namespace llaminar2
                 lm_params.serial_equivalent_partition_width,
                 lm_params.bias_tensor);
         bool terminal_allgather_fused = false;
+        const bool use_cpu_ordinary_shadow_screen =
+            !device.is_gpu() &&
+            input.cpu_ordinary_greedy_shadow_argmax &&
+            input.execution_role == ForwardExecutionRole::MainInference &&
+            !lm_layout.compute_all_positions &&
+            lm_layout.seq_len == 1 &&
+            !input.mtp_main_terminal_logits &&
+            (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+            lm_params.bias_tensor == nullptr &&
+            lm_params.serial_equivalent_partition_width == 0 &&
+            lm_params.vocab_size >= kLMHeadShadowMinVocabShard &&
+            lm_params.lm_head_weight != nullptr &&
+            lm_params.prepared_store != nullptr &&
+            lm_params.prepared_ref.has_value() &&
+            native_quantised_formats::forQuantType(
+                tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr &&
+            (!use_column_parallel ||
+             (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
+              config_.tp_ctx != nullptr &&
+              config_.tp_ctx->degree() > 1));
+        if (use_cpu_ordinary_shadow_screen)
+        {
+            lm_params.cpu_shadow_screen = LMHeadStage::CPUShadowScreenConfig{
+                .mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified),
+                .gathered_logits = nullptr,
+                .gathered_logits_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                .full_vocab = config_.vocab_size,
+                .prefix_cols = 0,
+                .refine_top_k = 1,
+                .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+                .skip_dense_logits_write = true,
+                .compact_producer_tag = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMain,
+            };
+            terminal_allgather_fused = use_column_parallel;
+        }
         if (use_cpu_verifier_shard_argmax)
         {
             lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
@@ -1746,6 +1784,42 @@ namespace llaminar2
                     lm_params.serial_equivalent_partition_width,
                     lm_params.bias_tensor);
             bool terminal_allgather_fused = false;
+            const bool use_cpu_ordinary_shadow_screen =
+                !device.is_gpu() &&
+                input.cpu_ordinary_greedy_shadow_argmax &&
+                input.execution_role == ForwardExecutionRole::MainInference &&
+                !lm_layout.compute_all_positions &&
+                lm_layout.seq_len == 1 &&
+                !input.mtp_main_terminal_logits &&
+                (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+                lm_params.bias_tensor == nullptr &&
+                lm_params.serial_equivalent_partition_width == 0 &&
+                lm_params.vocab_size >= kLMHeadShadowMinVocabShard &&
+                lm_params.lm_head_weight != nullptr &&
+                lm_params.prepared_store != nullptr &&
+                lm_params.prepared_ref.has_value() &&
+                native_quantised_formats::forQuantType(
+                    tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr &&
+                (!use_column_parallel ||
+                 (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
+                  config_.tp_ctx != nullptr &&
+                  config_.tp_ctx->degree() > 1));
+            if (use_cpu_ordinary_shadow_screen)
+            {
+                lm_params.cpu_shadow_screen = LMHeadStage::CPUShadowScreenConfig{
+                    .mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified),
+                    .gathered_logits = nullptr,
+                    .gathered_logits_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                    .full_vocab = config_.vocab_size,
+                    .prefix_cols = 0,
+                    .refine_top_k = 1,
+                    .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+                    .skip_dense_logits_write = true,
+                    .compact_producer_tag = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMain,
+                };
+                terminal_allgather_fused = use_column_parallel;
+            }
             if (use_cpu_verifier_shard_argmax)
             {
                 lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{

@@ -235,6 +235,8 @@ namespace llaminar2
         void setMTPAllPositionVerifierSyncDeferralAll(bool enabled);
         /** @brief Forward hosted main-forward ordering without borrowing a remote vocabulary owner. */
         void setMTPMainDecodeSyncDeferralAll(bool enabled);
+        /** @brief Forward scoped CPU ordinary greedy shadow-argmax policy to every local runner. */
+        void setCPUOrdinaryGreedyShadowArgmaxAll(bool enabled);
         /** @copydoc IInferenceRunner::setSkipLogitsGatherDecode */
         void setSkipLogitsGatherDecodeAll(bool skip);
         /** @copydoc IInferenceRunner::setSkipLogitsGatherPrefill */
@@ -1089,6 +1091,8 @@ namespace llaminar2
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::setMTPMainDecodeSyncDeferralEnabled */
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        /** @copydoc IInferenceRunner::setCPUOrdinaryGreedyShadowArgmaxEnabled */
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome */
         bool commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,

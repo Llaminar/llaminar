@@ -575,6 +575,20 @@ namespace llaminar2
         }
     }
 
+    void RankOrchestrator::setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+    {
+        for (auto &runner : device_runners_)
+        {
+            if (runner)
+                runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        }
+        for (auto &runner : pp_stage_runners_)
+        {
+            if (runner)
+                runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        }
+    }
+
     void RankOrchestrator::applyLogitsGatherSkipFlags()
     {
         if (logits_gatherer_)

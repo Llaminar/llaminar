@@ -5030,6 +5030,18 @@ namespace llaminar2
 
         if (all_local_logits)
         {
+            if (!device_runners_.empty() && device_runners_[0])
+            {
+                if (auto tok = device_runners_[0]->consumeCPUOrdinaryShadowTop1())
+                {
+                    for (size_t i = 1; i < device_runners_.size(); ++i)
+                    {
+                        if (device_runners_[i])
+                            (void)device_runners_[i]->consumeCPUOrdinaryShadowTop1();
+                    }
+                    return *tok;
+                }
+            }
             /*
              * CPU LocalTP has no graph-stream handoff to consume: the current
              * LOGITS_LOCAL tensors are ordinary host-resident shard rows.  Use

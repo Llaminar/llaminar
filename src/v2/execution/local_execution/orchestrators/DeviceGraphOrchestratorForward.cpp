@@ -724,6 +724,16 @@ namespace llaminar2
         }
         input.device = state_.device_id;
         input.kv_cache = state_.kv_cache.get();
+        input.cpu_ordinary_greedy_shadow_argmax =
+            !state_.device_id.is_gpu() &&
+            cpu_ordinary_greedy_shadow_argmax_enabled_ &&
+            execution_role == ForwardExecutionRole::MainInference &&
+            input.execution_phase == ForwardExecutionPhase::Decode &&
+            input.state_transaction == ForwardStateTransaction::Ordinary &&
+            batch_size == 1 &&
+            seq_len == 1 &&
+            !compute_all_position_logits_ &&
+            !live_mtp_request_batch_condition_;
 
         /*
          * Pipeline prefill binds each non-embedding participant's persistent

@@ -3273,6 +3273,28 @@ namespace llaminar2
                     sequence_error;
                 return result;
             }
+            struct ScopedCPUOrdinaryGreedyShadowArgmax
+            {
+                IInferenceRunner *runner = nullptr;
+                bool armed = false;
+                ScopedCPUOrdinaryGreedyShadowArgmax(IInferenceRunner *r, bool enable)
+                    : runner(r), armed(r != nullptr && enable)
+                {
+                    if (armed)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(true);
+                }
+                ~ScopedCPUOrdinaryGreedyShadowArgmax()
+                {
+                    if (armed && runner)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(false);
+                }
+            };
+            const bool use_cpu_ordinary_greedy_shadow =
+                !runner_->primaryDeviceId().is_gpu() &&
+                active_sampling_params_.is_greedy() &&
+                !active_sampling_params_.has_penalties();
+            ScopedCPUOrdinaryGreedyShadowArgmax cpu_ordinary_shadow_scope(
+                runner_.get(), use_cpu_ordinary_greedy_shadow);
             if (!runner_->forward(&last_token_, 1))
             {
                 runner_->setMTPMainDecodeSyncDeferralEnabled(false);
