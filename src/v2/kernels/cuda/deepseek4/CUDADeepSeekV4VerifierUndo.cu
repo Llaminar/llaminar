@@ -41,6 +41,43 @@ namespace
     }
 }
 
+namespace
+{
+    struct TapeArguments
+    {
+        const float *streams;
+        float *slice; ///< bank + ordinal * hidden; rows are layers * hidden apart.
+        unsigned rows, hc, hidden, pitch;
+    };
+    /** @brief One thread per row and column. The streams are added in their order, as the HC write does. */
+    __global__ void observeVerifierRows(TapeArguments a)
+    {
+        const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= std::size_t(a.rows) * a.hidden) return; // Last block only.
+        const std::size_t row = i / a.hidden, column = i % a.hidden;
+        const float *const x = a.streams + row * a.hc * a.hidden + column;
+        float sum = x[0];
+#pragma unroll 1
+        for (unsigned lane = 1; lane < a.hc; ++lane) sum = __fadd_rn(sum, x[std::size_t(lane) * a.hidden]);
+        a.slice[row * a.pitch + column] = __fdiv_rn(sum, float(a.hc));
+    }
+}
+
+void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    const auto cells = static_cast<std::size_t>(rows > 0 ? rows : 0) * static_cast<std::size_t>(hidden > 0 ? hidden : 0);
+    const auto first = reinterpret_cast<std::uintptr_t>(streams), last = first + cells * static_cast<std::size_t>(hc > 0 ? hc : 0) * sizeof(float);
+    const auto begin = reinterpret_cast<std::uintptr_t>(bank.data()), end = begin + bank.size_bytes();
+    if (!streams || !cells || hc <= 0 || hc > 4 || layers <= 0 || ordinal < 0 || ordinal >= layers || bank.size() != cells * static_cast<std::size_t>(layers) ||
+        !native || native == cudaStreamLegacy || native == cudaStreamPerThread || !(last <= begin || end <= first))
+        throw std::invalid_argument("DeepSeek-V4 verifier rows tape: wrong bank size, ordinal, stream or overlapping memory");
+    const TapeArguments a{streams, bank.data() + static_cast<std::size_t>(ordinal) * hidden, static_cast<unsigned>(rows), static_cast<unsigned>(hc),
+        static_cast<unsigned>(hidden), static_cast<unsigned>(layers) * static_cast<unsigned>(hidden)};
+    observeVerifierRows<<<static_cast<unsigned>((cells + 255u) / 256u), 256, 0, native>>>(a);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier rows tape could not be recorded");
+}
+
 struct VerifierUndoProgram::Impl
 {
     const VerifierUndoLayer *table;

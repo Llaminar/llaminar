@@ -2346,6 +2346,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
     models/deepseek4/DeepSeekV4NextNCPUGraph.cpp
     models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
+    models/deepseek4/DeepSeekV4VerifierUndoStage.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp
     models/deepseek4/DeepSeekV4DeviceVisionTower.cpp

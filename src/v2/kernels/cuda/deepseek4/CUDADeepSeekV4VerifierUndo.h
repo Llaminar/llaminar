@@ -40,4 +40,15 @@ namespace llaminar2::deepseek4::cuda
         explicit VerifierUndoProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;
     };
+
+    /**
+     * @brief Record the DSpark observation of complete residual streams: per row and column the mean of the streams, added in stream order.
+     *
+     * The grids of ordinary decode rows complete the streams of a tapped layer without observing them. This launch reads the finished
+     * streams and writes the same words that the HC write of the grouped programs publishes (CUDADeepSeekV4DSparkHCTape.cuh).
+     * @param streams [rows, hc, hidden] finished residual streams.
+     * @param bank Whole [rows, layers, hidden] feature bank. Only the slice @p ordinal is written.
+     * @throws std::invalid_argument For a bank of another size, a foreign stream or overlapping memory.
+     */
+    void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream);
 }

@@ -11,12 +11,18 @@
 #include "DeepSeekV4PostAttentionLowering.h"
 #include "DeepSeekV4PreSumIngress.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
+#include "DeepSeekV4DecodeFlowWorkspace.h"
 #include "DeepSeekV4VerifierBankStage.h"
+#include "DeepSeekV4VerifierRowSlices.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
+#include "tensors/Tensors.h"
 
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,10 +41,12 @@ namespace
     public:
         using Bank = DeepSeekV4VerifierBankStage;
         RetainedVerifierPreSum(DeviceId device, std::unique_ptr<PreSumIngressOwner> ingress,
-            std::vector<std::unique_ptr<Bank>> banks, std::unique_ptr<FusedWoProjectionOwner> output)
+            std::vector<std::unique_ptr<Bank>> banks, std::unique_ptr<FusedWoProjectionOwner> output, std::optional<VerifierDecodeRows> decodeRows)
             : IComputeStage(device), ingress_(std::move(ingress)), banks_(std::move(banks)), output_(std::move(output)),
-              contract_(ingress_->bufferContract())
+              contract_(ingress_->bufferContract()), decodeRows_(std::move(decodeRows))
         {
+            requireRegion(!decodeRows_ || (decodeRows_->replaced && decodeRows_->registry &&
+                decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes()), "decode rows need their admitted bank for replaced state");
             // Reads of values that an earlier member writes are internal to the grid.
             GraphArenaDependencyTracker external;
             (void)external.observeStage(contract_);
@@ -57,7 +65,7 @@ namespace
         std::size_t estimatedFlops() const override { return ingress_->estimatedFlops() + output_->estimatedFlops(); }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
-        bool isGraphCapturable() const override { return program_.has_value(); }
+        bool isGraphCapturable() const override { return program_.has_value() || rows_.has_value(); }
         /** @return Before the first complete interval, compressor outputs are legitimately absent. */
         bool allowsZeroOutput() const override { return true; }
         StageBufferContract bufferContract() const override { return contract_; }
@@ -70,11 +78,13 @@ namespace
         {
             auto out = ingress_->getWorkspaceRequirements(1, 1, 1);
             out.merge(output_->getWorkspaceRequirements(1, 1, 1));
+            // The rows launch one after the other, so they share the bank of ordinary decode.
+            if (decodeRows_) out.buffers.push_back(decodeFlowDescriptor<decode_flow::PreAttentionBank>(kPreAttentionFlowBank));
             return out;
         }
         void bindWorkspace(DeviceWorkspaceManager *workspace) override
         {
-            requireRegion(!program_ || workspace == workspace_, "a recorded program cannot change its workspace");
+            requireRegion((!program_ && !rows_) || workspace == workspace_, "a recorded program cannot change its workspace");
             ingress_->bindWorkspace(workspace);
             output_->bindWorkspace(workspace);
             workspace_ = workspace;
@@ -87,7 +97,7 @@ namespace
         {
             requireRegion(context && context->deviceId() == device() && workspace_ && workspace_->device() == device() &&
                 reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(), "preparation needs the cold CUDA worker and its stream");
-            if (program_) { verify(stream); return true; }
+            if (program_ || rows_) { verify(stream); return true; }
             const auto reserve = sealCoResidentProcessors();
             ingress_->bindCoResidentProcessors(reserve);
             requireRegion(ingress_->prepareGraphLaunch(context, stream) && output_->prepareGraphLaunch(context, stream), "a projection owner is not ready");
@@ -98,7 +108,8 @@ namespace
                 std::visit([&](const auto &operation) { assign(binding, operation); }, bank->nativeOperation());
             }
             generation_ = workspace_->id();
-            program_.emplace(cuda::VerifierPreSumProgram::prepare(device(), ingress_->operands(stream), ingress_->priorTape(stream),
+            if (decodeRows_) prepareDecodeRows(binding, reserve, stream);
+            else program_.emplace(cuda::VerifierPreSumProgram::prepare(device(), ingress_->operands(stream), ingress_->priorTape(stream),
                 binding, output_->preSumCut(stream), generation_, reserve));
             stream_ = stream;
             return true;
@@ -112,7 +123,14 @@ namespace
             ingress_->requireInputs(execution);
             for (const auto &bank : banks_) bank->requireOperands(execution, contract_);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.requirePreparedOutput(root);
-            program_->record(execution.nativeStream(), generation_);
+            if (rows_)
+            {
+                rows_->record(execution.nativeStream(), generation_);
+                // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
+                if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,
+                    tape_->ordinal, execution.nativeStream());
+            }
+            else program_->record(execution.nativeStream(), generation_);
             ingress_->publishOutputs(execution);
             for (const auto &bank : banks_) bank->publishOutputs(execution);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.publish(root);
@@ -121,9 +139,10 @@ namespace
 
         std::uint64_t graphCaptureVariantSignature() const override
         {
-            if (program_) verify(stream_);
+            if (program_ || rows_) verify(stream_);
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            mix(decodeRows_ ? 0x726f7773ull + decodeRows_->byteOffset : 0ull);
             mix(ingress_->graphCaptureVariantSignature());
             for (const auto &bank : banks_) mix(bank->graphCaptureVariantSignature());
             mix(output_->graphCaptureVariantSignature());
@@ -132,6 +151,9 @@ namespace
         void invalidateKernelDynamicState() override
         {
             program_.reset();
+            rows_.reset();
+            tape_.reset();
+            planes_ = {};
             ingress_->invalidateKernelDynamicState();
             output_->invalidateKernelDynamicState();
             stream_ = nullptr;
@@ -150,10 +172,96 @@ namespace
         /** @brief Fail on another stream, workspace or address than the recorded ones. */
         void verify(void *stream) const
         {
-            requireRegion(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_, "the capture identity changed");
+            requireRegion((program_ || rows_) && stream && stream == stream_ && workspace_ && workspace_->id() == generation_, "the capture identity changed");
+            requireRegion(!rows_ || decodeRows_->replaced->gpu_data_ptr() == replacedBase_, "the bank for replaced state moved");
             (void)ingress_->operands(stream);
             (void)output_->preSumCut(stream);
             for (const auto &bank : banks_) bank->validateStorage();
+        }
+
+        /**
+         * @brief Seal every row as the one-row dataflow of ordinary decode, on the committed state of the layer.
+         *
+         * The verifier binds [rows, width] banks and the committed banks as read-only views beside pending ones. A row here takes its slice of
+         * the activations, the position word of its row and the committed ring, pools and carries themselves, which it writes like a decode step.
+         */
+        void prepareDecodeRows(const cuda::VerifierBankBinding &bank, NativeCoResidencyReservation reserve, void *stream)
+        {
+            using namespace verifier_rows;
+            const auto &all = ingress_->operands(stream);
+            const auto &cut = output_->preSumCut(stream);
+            const auto in = ingress_->exactPlanes();
+            const auto out = output_->exactPlanes();
+            planes_ = {in[0], in[1], in[2], in[3], out[0], out[1]};
+            const auto &s = bank.sparse;
+            requireRegion(planes_[0] && planes_[1] && planes_[2] && planes_[4] && planes_[5] && (!bank.select || planes_[3]),
+                "decode rows need the FP8 planes of every attention projection");
+            requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows && !all.read.extent.liveRows && all.queryFinish.positions &&
+                bank.attention.has_value() == (s.ratio != 0) && bank.indexer.has_value() == (s.ratio == 4) && bank.select.has_value() == (s.ratio == 4),
+                "decode rows need exact rows, their position words and the banks of the layer kind");
+            const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };
+            const decode_flow::PreAttentionWeights weights{of(planes_[0]), of(planes_[1]), of(planes_[2]), of(planes_[3]), of(planes_[4]), of(planes_[5])};
+            auto *const flow = armDecodeFlowBank<decode_flow::PreAttentionBank>(*workspace_, kPreAttentionFlowBank, device(), stream);
+            const auto heads = static_cast<std::size_t>(s.heads), dim = static_cast<std::size_t>(s.format.headDim);
+            const auto access = s.ratio == 4 ? CompressedAccess::Selected : s.ratio ? CompressedAccess::All : CompressedAccess::None;
+            std::vector<cuda::NativeAttentionProgram> rows;
+            rows.reserve(static_cast<std::size_t>(s.rows));
+            for (std::size_t r = 0; r < static_cast<std::size_t>(s.rows); ++r)
+            {
+                auto first = slice(all, r);
+                const auto *const position = first.queryFinish.positions;
+                const auto committed = [&](const DeepSeekV4CUDAVerifierCompressor &c, const cuda::DecodeCompressorInputs &projected, const std::uint8_t *pool) {
+                    requireRegion(pool && c.stateKV && c.stateScore, "decode rows lost the committed state of a compressor");
+                    return cuda::IngressCompactStateBinding{CompressorPoolArgs{kOneRow, c.geometry, position, projected.kv.output, projected.score.output,
+                        c.ape, c.stateKV, c.stateScore, c.gain, c.eps, c.rope, const_cast<std::uint8_t *>(pool)},
+                        const_cast<float *>(c.stateKV), const_cast<float *>(c.stateScore)};
+                };
+                if (bank.attention)
+                {
+                    requireRegion(first.compressor.has_value(), "decode rows lost the projections of the attention compressor");
+                    first.compressor->state = committed(*bank.attention, *first.compressor, s.pool);
+                }
+                if (bank.indexer)
+                {
+                    requireRegion(first.indexer.has_value(), "decode rows lost the projections of the index compressor");
+                    first.indexer->compressor.state = committed(*bank.indexer, first.indexer->compressor, bank.select->pool);
+                }
+                const auto *const key = at(s.chunkKV, r, dim);
+                cuda::NativeAttentionBinding native{DeviceRowRange::fullyActive(1),
+                    SparseAttentionArgs{.extent = kOneRow, .heads = s.heads, .format = s.format, .window = s.window, .ratio = s.ratio, .topK = s.topK,
+                        .access = access, .scale = s.scale, .rope = s.rope, .positions = position, .query = at(s.query, r, heads * dim), .chunkKV = key,
+                        .rawRing = s.rawRing, .pool = s.pool, .selected = at(s.selected, r, static_cast<std::size_t>(s.topK)), .sinks = s.sinks,
+                        .output = at(s.output, r, heads * dim), .partial = at(s.partial, r, deepSeekV4SparseAttentionPartialElements(heads, dim)),
+                        .keyChunks = kDeepSeekV4SparseAttentionChunks},
+                    RawStoreArgs{kOneRow, s.format, s.window, position, key, const_cast<std::uint8_t *>(s.rawRing)},
+                    std::nullopt, cuda::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw};
+                if (const auto &i = bank.select)
+                {
+                    const auto slots = static_cast<std::size_t>(i->contextLimit / 4);
+                    native.indexer = IndexerTopKArgs{kOneRow, i->heads, i->format, 4, i->topK, static_cast<int>(slots), 1, position,
+                        at(i->query, r, static_cast<std::size_t>(i->heads) * i->format.headDim), at(i->weights, r, static_cast<std::size_t>(i->heads)),
+                        i->weightScale, i->pool, at(i->scores, r, slots), at(i->selected, r, static_cast<std::size_t>(i->topK))};
+                    native.admittedContext = i->contextLimit;
+                }
+                native.flow = flow;
+                native.exact = weights;
+                auto last = slice(cut, r);
+                last.raw = native.raw;
+                rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, reserve, DecodeAttentionLayout::HopperFlow));
+            }
+            replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
+            requireRegion(replacedBase_ != nullptr, "the bank for replaced state is not on the device");
+            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows,
+                std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_));
+            decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
+            if (auto tape = ingress_->priorTape(stream))
+            {
+                requireRegion(all.priorFFN && all.priorFFN->write.output && tape->retainedRows == s.rows, "decode rows observe the completed streams of every row");
+                tapeStreams_ = all.priorFFN->write.output;
+                tapeHC_ = all.priorFFN->write.hc;
+                tapeHidden_ = all.priorFFN->write.hidden;
+                tape_ = std::move(tape);
+            }
         }
 
         std::unique_ptr<PreSumIngressOwner> ingress_;
@@ -161,6 +269,13 @@ namespace
         std::unique_ptr<FusedWoProjectionOwner> output_;
         StageBufferContract contract_;
         std::optional<cuda::VerifierPreSumProgram> program_;
+        const std::optional<VerifierDecodeRows> decodeRows_;
+        std::optional<cuda::NativeAttentionRowsProgram> rows_;
+        std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 6> planes_{}; ///< Kept while a capture embeds their addresses.
+        std::optional<cuda::DSparkHCTape> tape_;
+        const float *tapeStreams_ = nullptr;
+        int tapeHC_ = 0, tapeHidden_ = 0;
+        void *replacedBase_ = nullptr;
         DeviceWorkspaceManager *workspace_ = nullptr;
         void *stream_ = nullptr;
         std::uint64_t generation_ = 0u;
@@ -193,7 +308,7 @@ void lowerVerifierPreSum(ComputeGraph &graph, DeviceId device, int width, const 
     auto output = makePreSumProjection(graph, device, width, region.lowRank, region.output);
     members.insert(members.end(), {region.lowRank, region.output});
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = region.output,
-        .replacement = std::make_unique<RetainedVerifierPreSum>(device, std::move(ingress), std::move(banks), std::move(output))});
+        .replacement = std::make_unique<RetainedVerifierPreSum>(device, std::move(ingress), std::move(banks), std::move(output), region.decodeRows)});
 }
 } // namespace llaminar2::deepseek4
 #endif
