@@ -345,7 +345,6 @@ TEST(HeldRowProjection, CUDA)
                     }
     });
 }
-#ifdef HAVE_CUDA
 /** @test CUDA short projection groups retain exact bytes with one native node. */
 TEST(FixedHalfProjectionGroup, CUDA) { proveHalfBackend(DeviceId::cuda(0)); }
 #endif
