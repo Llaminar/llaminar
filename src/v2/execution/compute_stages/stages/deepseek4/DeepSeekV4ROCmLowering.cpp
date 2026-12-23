@@ -47,6 +47,16 @@ std::optional<ROCmPrefillRows> ROCmPrefillRows::from(const ForwardInput *forward
     return ROCmPrefillRows{device, DeviceRowRange::deviceCounted(stage.capacity, count->data), positions};
 }
 
+std::optional<ROCmResidentRows> requireROCmResidentRows(const ForwardInput *forward, DeviceId device,
+    const StageRows &stage, const std::int32_t *positions)
+{
+    if (!forward || !executableForwardSubmissionIntent(forward->graph_submission_intent)) return std::nullopt;
+    if (const auto row = ExactDecodeRow::from(forward, device, stage, positions)) return *row;
+    if (const auto rows = ROCmPrefillRows::from(forward, device, stage, positions)) return *rows;
+    throw std::invalid_argument("DeepSeek-V4 ROCm: an executable forward needs the counted prefill chunk or the exact decode "
+                                "row of ordinary inference; there is no unfused path");
+}
+
 namespace
 {
     using Primitive = DeepSeekV4PrimitiveStage;

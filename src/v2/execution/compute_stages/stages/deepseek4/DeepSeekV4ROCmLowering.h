@@ -31,6 +31,18 @@ namespace llaminar2::deepseek4
 
     using ROCmResidentRows = std::variant<ExactDecodeRow, ROCmPrefillRows>;
 
+    /**
+     * @brief Row owner of an executable ROCm forward.
+     *
+     * The resident programs are the only production path. An executable forward
+     * without its original owner is an error; it never keeps the unfused stages.
+     * @return Nothing for a workspace declaration or a graph built without a forward.
+     * @throws std::invalid_argument If an executable forward is neither the counted
+     *         prefill chunk nor the exact decode row of ordinary inference.
+     */
+    [[nodiscard]] std::optional<ROCmResidentRows> requireROCmResidentRows(const ForwardInput *forward, DeviceId device,
+        const StageRows &stage, const std::int32_t *positions);
+
     /** @brief Attention of one layer with the shortlist it reads and the window store that must follow it. */
     struct ROCmAttentionRegion
     {
