@@ -44,6 +44,21 @@ namespace
     }
 }
 
+/** @test A boot-time carve-out is dedicated; a device allocator that can spill into GTT is not. */
+TEST(PhysicalMemoryRankHostPool, IntegratedCarveOutOwnsDedicatedMemory)
+{
+    constexpr std::size_t GiB = std::size_t{1} << 30;
+    using Backing = PhysicalMemoryBacking;
+    // Recorded from a Strix Halo APU: 160 GiB reserved at boot, 31 GiB left to the host.
+    static_assert(acceleratorMemoryBacking(true, 160 * GiB, 160 * GiB) == Backing::Dedicated);
+    // Small reservation whose allocator mostly draws on host memory.
+    static_assert(acceleratorMemoryBacking(true, 64 * GiB, GiB / 2) == Backing::RankHostPool);
+    // Unified-memory devices publish no reservation.
+    static_assert(acceleratorMemoryBacking(true, 120 * GiB, std::nullopt) == Backing::RankHostPool);
+    static_assert(acceleratorMemoryBacking(true, 0, 160 * GiB) == Backing::RankHostPool);
+    static_assert(acceleratorMemoryBacking(false, 32 * GiB, std::nullopt) == Backing::Dedicated);
+}
+
 /** @test CPU60 + integrated GPU60 over a pool of 100 is rejected although each fits alone. */
 TEST(PhysicalMemoryRankHostPool, JointDemandOverSharedPoolIsRejected)
 {

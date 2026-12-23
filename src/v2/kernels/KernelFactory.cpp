@@ -1860,8 +1860,10 @@ namespace llaminar
                 if (device.is_cuda())
                     return ::llaminar2::deepseek4::createCUDADeepSeekV4Kernels();
 #endif
+#ifdef HAVE_ROCM
                 if (device.is_rocm())
-                    throw std::invalid_argument(::llaminar2::deepseek4::kROCmUnimplemented);
+                    return ::llaminar2::deepseek4::createROCmDeepSeekV4Kernels();
+#endif
                 throw std::invalid_argument("DeepSeek V4 kernels are not compiled for " + device.toString());
             }
 

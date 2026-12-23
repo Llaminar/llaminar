@@ -46,7 +46,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | ExpertOverlay: one dense continuation (CPU or CUDA) plus routed-expert tiers on GPUs and/or CPU, static or dynamic residency | Supported. Expert-only tiers may span any number of participants, for example two NUMA endpoints. |
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts can be tensor-sharded on these GPUs alone or distributed between this cohort and an aligned, same-host CPU expert tier (below). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
-| ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
+| One ROCm participant (`--device rocm:N`) | Supported for text on one GPU that holds the whole model, with BF16/FP32 dense weights and one quantised codebook per layer for the routed experts. Every layer records three resident programs (before attention, attention, after attention) plus the shortlist: 158 prefill nodes per bucket for 43 layers. Any split with another device, a ROCm expert tier or hosted experts is rejected at plan admission: `DeepSeek V4: ROCm runs the whole model on one GPU; …`. `--mmproj`, drafters and prefix snapshots are not qualified on ROCm. |
 | Speculative decoding | One CPU participant, with either drafter: DSpark (Vision-Exp) or learned NextN (V4-Flash). An embedded drafter is used automatically; on every other placement the target runs without it and a warning says why, and an explicit `--mtp` or `--mtp-model` is a startup error. Methods, export and evidence: [speculative decoding](DEEPSEEK_V4_SPECULATIVE.md). |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
@@ -597,6 +597,28 @@ responses returned the expected six IDs. Both CPU shards served all 43 layers. S
 demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
 a controlled estimate of net savings or a comparison to GPU-only throughput.
 
+### ROCm, one whole-model GPU (2026-12-23)
+
+Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, Release, no prefix cache, no
+drafter, average of three rounds:
+
+| Prompt | Prefill | Decode |
+|---|---:|---:|
+| 1,769 tokens | 202 tok/s | 10.8 tok/s (93 ms/token) |
+| 7,095 tokens | 197 tok/s | 10.7 tok/s (94 ms/token) |
+
+A decode token reads 17.1 GB of layer weights. The dense decode tile streams about 215 GB/s on this device, so layer
+weights alone take 80 ms; decode runs at about 85% of that bound. No equivalent bound was established for prefill.
+
+First eight layers with original weights, three histories (6, 40 and 240 tokens, eight decode rows each), against the
+FP32 PyTorch reference: top-1 27 of 27, prefill mean KL 1.4e-4, decode mean KL 7.4e-3, byte-identical reset replay, and
+all 14 compared decode rows byte-identical to a prefill of the same tokens. One decode row carries KL 0.14: an expert
+near-tie in layer 4 (score gap 2e-3) that int8 activation rounding alone also flips in 3 of 8 dithered reference runs.
+
+`V2_Integration_ROCm_DeepSeekV4ResidentLayerReplay` compares each layer program with single-row replay and an
+independent host model. Not run: the full-model KLD panel, gfx906 hardware (the kernels compile for it without spills)
+and prompts beyond 7,095 tokens.
+
 ## Open items
 
 - Speculation beyond one CPU participant ([#94](https://github.com/Llaminar/llaminar/issues/94)): DSpark and NextN are
@@ -613,7 +635,7 @@ a controlled estimate of net savings or a comparison to GPU-only throughput.
 - [Automatic dense TP](https://github.com/Llaminar/llaminar/issues/100): resolve the
   #84 byte mismatch above. Matching the current
   authored run does not satisfy the historical arithmetic gate.
-- ROCm graph, PP, CPU dense TP, per-sequence state and batching, multi-rank image requests and an
+- ROCm tensor parallelism, expert tiers, drafters and vision tower, PP, CPU dense TP, per-sequence state and batching, multi-rank image requests and an
   eight-image GPU-tower workspace.
 - Image follow-ups after prefix restore (above) and partial-stem prefix reuse.
 - Nonfinite FFN-norm snapshot words in layers 39–42 were seen in an early CUDA checkpoint diagnostic; a CPU

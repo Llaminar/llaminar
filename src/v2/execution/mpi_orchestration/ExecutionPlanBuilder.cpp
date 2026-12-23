@@ -22,6 +22,7 @@
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
 #include "../../backends/ComputeBackend.h"
+#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -533,6 +534,18 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        if (caps.rocm_whole_model_only)
+        {
+            std::optional<GlobalDeviceAddress> rocm;
+            (void)any_device([&](const GlobalDeviceAddress &device) {
+                if (device.device_type == DeviceType::ROCm) rocm = device;
+                return rocm.has_value();
+            });
+            if (rocm && (plans.size() != 1u || any_device([&](const GlobalDeviceAddress &device) {
+                    return device.device_type != DeviceType::ROCm || device.device_ordinal != rocm->device_ordinal;
+                })))
+                throw std::invalid_argument(std::string(caps.rocm_whole_model_message));
+        }
         // The vision tower runs on the dense continuation; expert-only tiers
         // never execute it. Reject an unsupported continuation backend here,
         // before the tower or any weight loads.

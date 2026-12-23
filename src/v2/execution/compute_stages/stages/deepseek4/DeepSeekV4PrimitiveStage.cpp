@@ -105,8 +105,6 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
     : IComputeStage(params.device_id), params_(std::move(params))
 {
     require(params_.device_id.is_valid(), "requires an explicit valid participant device");
-    if (params_.device_id.is_rocm())
-        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
     require(params_.rows.capacity > 0, "requires a positive admitted row capacity");
     if (params_.hcWork == Params::HCWork::NativeCounted)
     {
@@ -203,8 +201,8 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             const bool commit = a.carry == CompressorCarry::CommitOriginalDecodeRow;
             const auto carry_alias = commit ? AliasPolicy::ExactOutputAliasAllowed : AliasPolicy::Disjoint;
             if (commit)
-                require(device().is_cuda() && rows == 1u && !params_.rows.liveRows,
-                        "fused carry replacement requires the original fixed CUDA decode row");
+                require((device().is_cuda() || device().is_rocm()) && rows == 1u && !params_.rows.liveRows,
+                        "fused carry replacement requires the original fixed GPU decode row");
             add(a.stateKV, sz(g.stateRows()), w, Access::Input, "state_kv", carry_alias);
             add(a.stateScore, sz(g.stateRows()), w, Access::Input, "state_score", carry_alias);
             if (commit)
@@ -496,7 +494,8 @@ std::size_t DeepSeekV4PrimitiveStage::estimatedMemoryBytes() const
 bool DeepSeekV4PrimitiveStage::supportsBackend(ComputeBackendType backend) const
 {
     return (device().is_cpu() && backend == ComputeBackendType::CPU) ||
-           (device().is_cuda() && backend == ComputeBackendType::GPU_CUDA);
+           (device().is_cuda() && backend == ComputeBackendType::GPU_CUDA) ||
+           (device().is_rocm() && backend == ComputeBackendType::GPU_ROCM);
 }
 
 StageBufferContract DeepSeekV4PrimitiveStage::bufferContract() const
