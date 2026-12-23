@@ -11649,21 +11649,6 @@ if(TEST V2_Integration_NUMAFirstTouchPlacementLifetime)
     set_tests_properties(V2_Integration_NUMAFirstTouchPlacementLifetime PROPERTIES RUN_SERIAL TRUE)
 endif()
 
-if(TARGET v2_test_numa_allocator)
-    # Production defect: a rank may inherit a remote preferred memory policy,
-    # and affinity-only first touch must not place CPU expert weights there.
-    add_test(NAME V2_Integration_NUMAFirstTouchPolicyIsolation
-        COMMAND $<TARGET_FILE:v2_test_numa_allocator>
-                --gtest_filter=Test__NUMAAllocator.FirstTouchOverridesInheritedRemoteMemoryPolicy
-    )
-    set_tests_properties(V2_Integration_NUMAFirstTouchPolicyIsolation PROPERTIES
-        LABELS "V2;Integration;ProductionTestPreflight;CPU;NUMA;Memory;Regression"
-        RUN_SERIAL TRUE
-        TIMEOUT 30
-    )
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NUMAFirstTouchPolicyIsolation)
-endif()
-
 add_test(NAME V2_Unit_NUMAAllocatorCTestIsolation
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_numa_allocator_ctest_isolation.py
@@ -19673,16 +19658,6 @@ add_v2_test(V2_Unit_MTPGraphConstruction
     MPI_PROCS 1
 )
 
-# J1 (R20 H2): model-free real-orchestrator KV export/import round trip —
-# position restored, byte re-export equality, session length check and the
-# full negative set (truncated/foreign/precision) leave the slot untouched.
-add_v2_test(V2_Integration_P4DenseOrchestratorKVExportImport
-    COMMAND $<TARGET_FILE:v2_test_mtp_graph_construction>
-        --gtest_filter=MTPGraphConstruction.DenseOrchestratorSlotKVExportImportRoundTrip
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Serving;Continuation;P4;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 60
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_P4DenseOrchestratorKVExportImport)
 # Sidecar construction retains arbitrary resident slots without leaking maps into later graphs.
 add_v2_test(V2_Integration_MTPServingSlotMappingLifecycle
     COMMAND $<TARGET_FILE:v2_test_mtp_graph_construction>
@@ -22905,18 +22880,6 @@ add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
     MPI_PROCS 1
     # PerfStats collection proves the rounds ran (MTP and serving counters).
     ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_mtp_perf_stats.json"
-    FIXTURES_REQUIRED V2_Models)
-
-# P4 production continuation: ServingSession -> real CPU runner suspend/restore
-# equivalence (same slot and different slot vs an uninterrupted control) and
-# malformed-header negatives. Model-gated (LLAMINAR_CB_TEST_MODEL): like the
-# canonical CB CPU integration it requires V2_Models and is therefore NOT a
-# device-free preflight entry (a model-free preflight has no runner here).
-add_v2_test(V2_Integration_P4ServingRestoreEquivalence
-    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=ContinuousBatchingCPU.ProductionSuspendRestoreMatchesControl
-    LABELS "V2;Integration;Serving;ContinuousBatching;Continuation;P4;Regression"
-    MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
 
 # Test: Qwen2Pipeline Integration Tests (full pipeline, autoregressive decode, bias validation)

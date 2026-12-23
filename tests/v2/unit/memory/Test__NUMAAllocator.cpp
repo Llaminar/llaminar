@@ -719,19 +719,6 @@ TEST(Test__NUMAAllocator, PrepareExternalReceiveRangeUsesCertifiedFirstTouch)
     }
 }
 
-// RETIRED (approved design v3 relocation): the old
-// FirstTouchOverridesInheritedRemoteMemoryPolicy case used a
-// memoryless allowed node as the "remote" policy node — on
-// single-RAM-node machines it cannot even find a distinct allowed
-// memory node, and on multi-node machines an allowed-but-memoryless
-// node proves nothing about remote placement. The genuine obligation
-// now lives in V2_Integration_NUMAFirstTouchRemoteRAMPlacement_
-// MultiRAMNode (memory-node contract: >= 2 allowed RAM-bearing nodes,
-// strict-remote positive control, per-page placement proof, omit-bind
-// negative) and the deterministic transition proof lives in
-// V2_Unit_NUMAFirstTouchBoundary +
-// V2_Integration_NUMAFirstTouchBoundaryNativeSingleNode.
-
 TEST(Test__NUMAAllocator, DedicatedMappingsSurviveAlternatingNodeChurn)
 {
     NUMAAllocator &allocator = NUMAAllocator::instance();
