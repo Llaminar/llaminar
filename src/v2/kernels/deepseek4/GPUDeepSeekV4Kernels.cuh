@@ -655,8 +655,25 @@ struct alignas(16) SparsePartitionScratch
 
 /** @brief Checked tentative row and original frontier, resolved by the owning CTA. */
 struct VerifierSparseRow { int row, frontier, activeChunks; };
-inline constexpr int kSparseSplitTailStep = kAttentionSliceDims / 32;
-inline constexpr int kSparseSplitTailWords = (kAttentionSliceDims / 16 - kSparseSplitTailStep) * 4 * kThreads;
+inline constexpr int kSparseStagedWords = (kAttentionSliceDims / 16) * kAttentionSplitTerms * 4 * kThreads;
+
+/**
+ * @brief Whether a verifier thread reads one split query fragment from shared memory instead of a register.
+ * @details On most targets this is the last term of the upper steps. The attention tile of SM80 needs nearly every register
+ * by itself, so there the joined verifier grid stages all fragments. One block fills an SM either way.
+ */
+__host__ __device__ constexpr bool sparseFragmentStaged([[maybe_unused]] int step, [[maybe_unused]] int term)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    return true;
+#else
+    return term == kAttentionSplitTerms - 1 && step >= kAttentionSliceDims / 32;
+#endif
+}
+
+/** @return Word of fragment @p i of one step and term in the staged bank of a block. */
+__host__ __device__ constexpr int sparseStagedWord(int step, int term, int i, int thread)
+{ return ((step * kAttentionSplitTerms + term) * 4 + i) * kThreads + thread; }
 
 /** @brief Fixed row and issued split count from the admitted resident decode invocation. */
 struct ResidentSparseDecodeRow
@@ -792,9 +809,9 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
                 if constexpr (verifier)
-                    if (k == kAttentionSplitTerms - 1 && ks >= kSparseSplitTailStep)
+                    if (sparseFragmentStaged(ks, k))
                     {
-                        tail[((ks - kSparseSplitTailStep) * 4 + i) * kThreads + threadIdx.x] = terms[k];
+                        tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))] = terms[k];
                         continue;
                     }
                 qf[ks][k][i] = terms[k];
@@ -1072,12 +1089,12 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                     for (int k = 0; k < kAttentionSplitTerms; ++k)
                     {
                         if constexpr (verifier)
-                            if (k == kAttentionSplitTerms - 1 && ks >= kSparseSplitTailStep)
+                            if (sparseFragmentStaged(ks, k))
                             {
                                 std::uint32_t fragment[4];
 #pragma unroll
                                 for (int i = 0; i < 4; ++i)
-                                    fragment[i] = tail[((ks - kSparseSplitTailStep) * 4 + i) * kThreads + threadIdx.x];
+                                    fragment[i] = tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))];
                                 mmaBF16(s[nt], fragment, b0, b1);
                                 continue;
                             }

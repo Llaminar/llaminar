@@ -53,6 +53,7 @@ struct DeepSeekV4VerifierBankProducers
 {
     std::string raw, attention;
     std::optional<std::string> attentionCompressor, indexerCompressor;
+    std::optional<std::string> selection; ///< Index selection of a ratio-4 layer.
     /** @brief Two original projection predecessors of one pending compressor. */
     struct ProjectionEdges { std::string kv, score; };
     std::optional<ProjectionEdges> attentionProjection, indexerProjection;
@@ -115,11 +116,6 @@ struct DeepSeekV4VerifierBankProducers
             throw std::invalid_argument(std::string("DeepSeek-V4 verifier lost its original arena root ") + bufferIdName(id));
         return *root;
     };
-    const auto offsets = [&]() -> std::optional<IntBinding> {
-        if (!device.is_cuda()) return std::nullopt;
-        constexpr auto id = BufferId::DSPARK_VERIFY_WORK_OFFSETS;
-        return IntBinding(tensor(id), id);
-    }();
     const auto partial = [&]() -> std::optional<FloatBinding> {
         if (!device.is_cuda()) return std::nullopt;
         constexpr auto id = BufferId::DSPARK_VERIFY_ATTN_PARTIALS;
@@ -230,11 +226,12 @@ struct DeepSeekV4VerifierBankProducers
         selected.emplace(tensor(ids), ids);
         const float scale = 1.f / std::sqrt(static_cast<float>(model.indexerHeadDim()) * static_cast<float>(model.indexerHeads()));
         const auto name = prefix + "idx_select";
+        out.selection = name;
         nodes.push_back({name, {idx.queryReady, idx.weightsReady, *out.indexerCompressor},
             std::make_unique<Stage>(device, arena, frame, Stage::Select{
                 model.indexerHeads(), layout.geometry().indexerTopK, idxFormat, scale, idx.query, idx.weights,
                 pool(Bank::IndexerPool, idxFormat.entryBytes(), original.idxPool, BufferId::DSV4_IDX_POOL),
-                *selected, FloatBinding(tensor(scratch), scratch), offsets})});
+                *selected, FloatBinding(tensor(scratch), scratch)})});
         attentionDeps.push_back(name);
     }
     const float scale = 1.f / std::sqrt(static_cast<float>(model.headDim()));
@@ -244,7 +241,7 @@ struct DeepSeekV4VerifierBankProducers
             ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor),
             records(original.ring, BufferId::DSV4_RAW_RING), liveRows > 1 || device.is_cuda() ? raw : std::nullopt,
             pool(Bank::AttentionPool, format.entryBytes(), original.compPool, BufferId::DSV4_COMP_POOL), selected, query.output,
-            partial, offsets})});
+            partial})});
     for (const auto &node : nodes) require(!graph.getNode(node.name), "duplicate verifier attention producer");
     for (auto &node : nodes)
     {

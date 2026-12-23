@@ -31,7 +31,7 @@ inline void sealDSparkCUDAExactTargetBody(IGPUGraphCapture &owner, const IGPUGra
         GPUOrderedTimelineStep{.name = "dspark.target_decide", .capture = &decide}};
     if (!computeBudget || !owner.buildOrderedTimelineTransaction(steps))
         throw std::runtime_error("DeepSeek-V4 failed to record an exact CUDA target body");
-    if (owner.nodeCount() > computeBudget)
+    if (owner.computeNodeCount() > computeBudget) // The kernels inside the child graphs, not the two children.
         throw std::runtime_error("DeepSeek-V4 exact CUDA target body exceeds its native graph budget");
 }
 /**

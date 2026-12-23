@@ -1,15 +1,13 @@
 /**
  * @file CUDADeepSeekV4SpeculativeBankPublish.cu
- * @brief Exact-width CUDA packing and device-sized publication of tentative DeepSeek-V4 records.
+ * @brief Device-sized CUDA publication of accepted DeepSeek-V4 records.
  *
  * Slot and pool coordinates come from the original controller receipt. A
  * scan of actual surviving copy tiles sets the retained work node's grid;
  * neither an empty bank nor an empty commit submits a copy CTA.
  */
-#include "CUDADeepSeekV4VerifierRawPack.cuh"
 #include "../../../backends/cuda/CUDADeferredKernelLaunch.h"
 #include "../../deepseek4/DeepSeekV4SpeculativeBankPublish.h"
-#include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
 #include <cuda_runtime.h>
 #include <cub/block/block_scan.cuh>
@@ -24,14 +22,6 @@ namespace llaminar2::deepseek4
 namespace
 {
 constexpr unsigned kWordsPerBlock = kDeepSeekV4VerifierBankCopyTileWords;
-constexpr unsigned kRawPackThreads = 128; ///< Four coalesced warp owners of independent 64-value scale groups.
-static_assert(kFP8BlockSize == 64);
-
-/** @brief Standalone original CUDA replay of the exact pending raw codec. */
-__global__ void packPendingRaw(DeepSeekV4CUDAVerifierPackRaw a)
-{
-    cuda_detail::packPendingRawRow<kRawPackThreads>(a, blockIdx.x);
-}
 
 #if CUDART_VERSION >= 13000
 /** @brief Bound device-owned receipt coordinates before they can address a physical native row. */
@@ -112,26 +102,6 @@ __global__ void publishAcceptedBanks(DeepSeekV4CUDACommitBanks a)
 }
 #endif
 } // namespace
-
-void runCUDADeepSeekV4VerifierPackRaw(const DeepSeekV4CUDAVerifierPackRaw &a, void *stream)
-{
-    const auto native = static_cast<cudaStream_t>(stream);
-    if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
-        throw std::invalid_argument("DeepSeek-V4 verifier raw packing requires an exact non-default CUDA stream");
-    if (a.rows <= 0 || !a.format.valid() || a.format.headDim > kMaxHeadDim || !a.currentKeys || !a.pendingRaw)
-        throw std::invalid_argument("DeepSeek-V4 verifier raw packing requires exact live rows and original packed format");
-    const auto input = reinterpret_cast<std::uintptr_t>(a.currentKeys), output = reinterpret_cast<std::uintptr_t>(a.pendingRaw);
-    const auto inputBytes = static_cast<std::uint64_t>(a.rows) * a.format.headDim * sizeof(float);
-    const auto outputBytes = static_cast<std::uint64_t>(a.rows) * a.format.entryBytes();
-    constexpr auto addressMax = std::numeric_limits<std::uintptr_t>::max();
-    if (input % alignof(float) || inputBytes > addressMax - input || outputBytes > addressMax - output ||
-        (input < output + outputBytes && output < input + inputBytes))
-        throw std::invalid_argument("DeepSeek-V4 verifier raw packing must own a disjoint pending byte interval");
-    packPendingRaw<<<a.rows, kRawPackThreads, 0, native>>>(a);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        throw std::runtime_error(std::string("DeepSeek-V4 verifier raw packing: ") + cudaGetErrorString(error));
-}
 
 void runCUDADeepSeekV4SpeculativeBankPublish(const DeepSeekV4CUDACommitBanks &a, void *stream)
 {

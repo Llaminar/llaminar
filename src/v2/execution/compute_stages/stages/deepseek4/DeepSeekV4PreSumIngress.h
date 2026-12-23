@@ -6,6 +6,8 @@
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include <optional>
 namespace llaminar2::deepseek4
 {
     class PreSumIngressOwner : public IComputeStage, public IWorkspaceConsumer, public ICapturedCoResidentStage
@@ -13,10 +15,14 @@ namespace llaminar2::deepseek4
       public:
         using IComputeStage::IComputeStage;
         virtual const cuda::DecodeIngressBinding &operands(void *) const = 0;
+        /** @return DSpark observation of the trunk that the absorbed FFN completes, if this layer follows a tap. */
+        virtual std::optional<cuda::DSparkHCTape> priorTape(void *) const = 0;
         virtual void requireInputs(const StageGPUExecution &) const = 0;
         virtual void publishOutputs(const StageGPUExecution &) const = 0;
     };
     /** @brief Absorb the declared counted ingress after the previous FFN publication is attached. */
     std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &, const ExactPrefillIngressRows &, const GraphNodeRef &);
     std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &, const ExactDecodeRow &, const GraphNodeRef &);
+    /** @brief Absorb the projections of one verifier width, after the previous FFN has been attached. */
+    std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &, DeviceId device, int width, const GraphNodeRef &);
 }

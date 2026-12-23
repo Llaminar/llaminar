@@ -63,7 +63,6 @@ public:
         std::optional<PackedPool> pool;
         IntBinding selected;
         FloatBinding scores; ///< CPU heap or original CUDA score plane.
-        std::optional<IntBinding> offsets; ///< CUDA live score prefix.
     };
     /** @brief Compute original-order sparse attention over the read-only causal view. */
     struct Attend
@@ -80,7 +79,6 @@ public:
         std::optional<IntBinding> selected; ///< CSA only.
         FloatBinding output;
         std::optional<FloatBinding> partial; ///< CUDA original serial split layout.
-        std::optional<IntBinding> offsets; ///< CUDA live split prefix.
     };
     using Operation = std::variant<PackRaw, Compress, Select, Attend>;
 
@@ -93,7 +91,27 @@ public:
      */
     DeepSeekV4VerifierBankStage(DeviceId participant, const BufferArena &arena, Frame frame, Operation operation);
 
-    /** @brief Evaluate exactly the selected grouped operation without changing committed state. */
+#ifdef HAVE_CUDA
+    /** @brief Operands of one CUDA verifier kernel. */
+    using NativeOperation = std::variant<DeepSeekV4CUDAVerifierPackRaw, DeepSeekV4CUDAVerifierCompressor,
+        DeepSeekV4CUDAVerifierIndexer, DeepSeekV4CUDAVerifierSparseAttention>;
+    /** @return A new cold owner of the same declaration, for the grid that absorbs this stage. */
+    [[nodiscard]] std::unique_ptr<DeepSeekV4VerifierBankStage> forPreSum() const;
+    /** @return Sealed native operands. Valid after prepareGraphLaunch. */
+    [[nodiscard]] NativeOperation nativeOperation() const;
+    /** @brief Check every root that @p region reads from outside or writes through this member. */
+    void requireOperands(const StageGPUExecution &execution, const StageBufferContract &region) const;
+    /** @brief Publish the tentative roots that this member wrote. */
+    void publishOutputs(const StageGPUExecution &execution) const;
+    /** @brief Fail if a sealed address changed. */
+    void validateStorage() const { storage_->validate(); }
+#endif
+    /** @return Whether this stage has the operation @p Role. */
+    template <class Role> [[nodiscard]] bool holds() const noexcept { return std::holds_alternative<Role>(operation_); }
+    /** @return Exact rows of this leaf. */
+    [[nodiscard]] int rows() const noexcept { return frame_.rows; }
+
+    /** @brief Evaluate the grouped operation on the CPU without changing committed state. On CUDA the layer's joined grid does it. */
     bool execute(IDeviceContext *context) override;
     /** @brief Seal physical storage on the exact native recording stream. */
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
@@ -162,11 +180,15 @@ private:
     void run(const Attend &) const;
 
 #ifdef HAVE_CUDA
-    /** @brief Record only the selected typed operation, never publish the frontier. */
-    void recordCUDA(const PackRaw &, void *) const;
-    void recordCUDA(const Compress &, void *) const;
-    void recordCUDA(const Select &, void *) const;
-    void recordCUDA(const Attend &, void *) const;
+    struct ColdCopy {};
+    DeepSeekV4VerifierBankStage(const DeepSeekV4VerifierBankStage &cold, ColdCopy)
+        : IComputeStage(cold.device()), frame_(cold.frame_), operation_(cold.operation_), ports_(cold.ports_),
+          weights_(cold.weights_), storage_(cold.storage_) {}
+    /** @brief Bind the typed operation to its sealed addresses. */
+    NativeOperation native(const PackRaw &) const;
+    NativeOperation native(const Compress &) const;
+    NativeOperation native(const Select &) const;
+    NativeOperation native(const Attend &) const;
 #endif
     /** @brief Authenticate materialized bank addresses and exclude frontier aliasing before recording. */
     void sealStorage();

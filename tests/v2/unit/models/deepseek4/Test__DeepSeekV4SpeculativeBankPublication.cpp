@@ -274,7 +274,7 @@ TEST(DeepSeekV4VerifierWorkspaceContract, QuotesDistinctPendingRootsAndOneSerial
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(5)})
     {
         const DeepSeekV4VerifierWorkspace workspace(target, {device, rows, heads, depth, topK});
-        ASSERT_EQ(workspace.entries().size(), device.is_cpu() ? 9u : 11u);
+        ASSERT_EQ(workspace.entries().size(), device.is_cpu() ? 9u : 10u);
         std::set<BufferId> registered;
         const auto find = [&](BufferId id) -> const GraphArenaStorageEntry & {
             const auto entries = workspace.entries();
@@ -313,13 +313,11 @@ TEST(DeepSeekV4VerifierWorkspaceContract, QuotesDistinctPendingRootsAndOneSerial
             rows * (device.is_cpu() ? topK : target.contextTokens / 4) * sizeof(float));
         if (device.is_cuda())
         {
-            EXPECT_EQ(find(BufferId::DSPARK_VERIFY_WORK_OFFSETS).descriptor.sizeBytes(), (rows + 1) * sizeof(std::int32_t));
             EXPECT_EQ(find(BufferId::DSPARK_VERIFY_ATTN_PARTIALS).descriptor.sizeBytes(),
                 rows * 2 * 4 * 16 * (depth + 2) * sizeof(float));
         }
         else
         {
-            EXPECT_FALSE(registered.contains(BufferId::DSPARK_VERIFY_WORK_OFFSETS));
             EXPECT_FALSE(registered.contains(BufferId::DSPARK_VERIFY_ATTN_PARTIALS));
         }
     }

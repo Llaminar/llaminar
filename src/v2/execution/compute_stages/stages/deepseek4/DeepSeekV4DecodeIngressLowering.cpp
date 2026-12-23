@@ -357,6 +357,20 @@ namespace
             next->role_ = Role::PreSum;
             return next;
         }
+        /** @brief New cold operand owner of the same verifier rows, with the attached previous FFN. */
+        std::unique_ptr<PreSumIngressOwner> forPreSum(int width) const
+        {
+            require(verifier() && verifier()->width == width && !workspace_ && !program_ && !cut_,
+                "DeepSeek-V4 verifier pre-sum needs the cold ingress of its own rows");
+            auto next = std::make_unique<RetainedAttentionIngress>(device(), rows_, decl_);
+            next->role_ = Role::PreSum;
+            return next;
+        }
+        std::optional<cuda::DSparkHCTape> priorTape(void *stream) const override
+        {
+            verify(stream);
+            return tapeBinding();
+        }
         const cuda::DecodeIngressBinding &operands(void *stream) const override
         {
             verify(stream);
@@ -534,7 +548,8 @@ namespace
             else if (verifier())
             {
                 if (decl_.priorFFN) inv.priorFFN = priorBinding(row);
-                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_, tapeBinding()));
+                if (role_ == Role::PreSum) cut_.emplace(inv);
+                else program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_, tapeBinding()));
             }
             else
             {
@@ -1145,6 +1160,15 @@ std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph,
     const auto *owner = dynamic_cast<const RetainedAttentionIngress *>(node->stage.get());
     require(owner && node->device == row.device(), "DeepSeek-V4 pre-sum cannot absorb a foreign ingress");
     return owner->forPreSum(row);
+}
+
+std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph, DeviceId device, int width, const GraphNodeRef &role)
+{
+    GraphComposer(graph).requireMember(role, "DeepSeek-V4 verifier pre-sum ingress");
+    const auto *node = graph.getNode(role.name());
+    const auto *owner = dynamic_cast<const RetainedAttentionIngress *>(node->stage.get());
+    require(owner && node->device == device, "DeepSeek-V4 verifier pre-sum cannot absorb a foreign ingress");
+    return owner->forPreSum(width);
 }
 
 void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,

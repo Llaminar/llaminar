@@ -38,6 +38,8 @@ namespace llaminar2::deepseek4::cuda
         std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
     };
 
+    class VerifierPreSumProgram;
+
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */
     class PrefillIngressProgram final
     {
@@ -72,6 +74,7 @@ namespace llaminar2::deepseek4::cuda
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         friend class DenseTPPrefillGridControl;
+        friend class VerifierPreSumProgram;
         struct Impl;
         /** @brief Validate the common operands and admit the selected compiled entry. */
         [[nodiscard]] static PrefillIngressProgram seal(DeviceId device, const PrefillIngressBinding &invocation,

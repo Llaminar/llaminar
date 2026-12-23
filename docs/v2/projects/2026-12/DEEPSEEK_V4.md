@@ -560,8 +560,8 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | Vision | `V2_Unit_DeepSeekV4ImagePreprocess`, `V2_Integration_PromptEmbeddingMapLifecycle` |
 | Expert clamp | `V2_Integration_CUDA_MoEClampedExpertArithmetic_Limit{7,10}`, `V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit{7,10}Group{0,1,2}` (22 source formats), `V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats` |
 | CUDA prefill kernels | Window191 passed `CountedWindowReplay` and `CountedHCAReplay`. Compact210 adds indexed CSA, peer exchange, terminal CSA and exact pre-sums. Grouped212 adds terminal window/HCA and interior K16 HCA/CSA. Cohort213 adds the interior mixed shared/routed FP32 sum to ingress. Head214 adds the final HC write, optional selection, mixer and normalized read in one separate head grid. Fold215 moves mixed slot weighting and rooted publication into these consumers. `HeadIngressReplay`, `CountedPeerCSAReplay` and `CUDAMappedOverlayPrefillHCFFNReplay` cover the new endpoints and transfer. These endpoint replays passed on H100 ([scope](DEEPSEEK_V4_PREFILL.md#kernel-architecture-and-limits)). Also `V2_Integration_DeepSeek4GroupedBarrierLifetime`. |
-| CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier and verifier bank publication |
-| CUDA speculation (real-model lane) | `V2_Integration_CUDA_DeepSeekV4Speculation_*` on the [generated fixture](DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures): both drafters, fixed and adaptive depth, top-1 and seeded top-4 sampling, each across a reset. **Not run yet.** The previous greedy DSpark-only version passed on RTX 3090 and H100 NVL |
+| CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier, verifier bank publication and `…VerifierPreSumReplay` |
+| CUDA speculation (real-model lane) | `V2_Integration_CUDA_DeepSeekV4Speculation_*` on the [generated fixture](DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures): both drafters, fixed and adaptive depth, top-1 and seeded top-4 sampling, each across a reset. Passed on one H100 NVL on December 22 ([scope](DEEPSEEK_V4_SPECULATIVE.md#gpu-runs-december-22)); the verifier's joined pre-sum grid is newer and has not run |
 | Speculation, device-free (preflight) | `V2_Integration_DeepSeekV4NextNReplay`, `V2_Integration_DeepSeekV4DSpark{Sampler,BlockAttention,Verification}Replay`, `V2_Integration_DeepSeek4ExportDrafterGguf` |
 | Speculation, CPU programs | `V2_Integration_DeepSeekV4CPUSpeculation_{dspark,nextn}_*` on the [generated fixture](DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures), `V2_Integration_DeepSeekV4RealDrafterCPU_*` on real checkpoints |
 | Accuracy tooling | `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay`, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |
@@ -597,8 +597,8 @@ a controlled estimate of net savings or a comparison to GPU-only throughput.
 
 ## Open items
 
-- Speculation beyond one CPU participant ([#94](https://github.com/Llaminar/llaminar/issues/94)): qualify CUDA
-  DSpark on a GPU and admit it, implement CUDA NextN, then both methods on CUDA TP and on 2 CUDA + 2 CPU
+- Speculation beyond one CPU participant ([#94](https://github.com/Llaminar/llaminar/issues/94)): DSpark and NextN are
+  implemented on one CUDA device, on CUDA TP and on 2 CUDA + 2 CPU. Qualify them on GPUs, then admit them
   ([placement support](DEEPSEEK_V4_SPECULATIVE.md#placement-support)).
 - CUDA DSpark controller replay (with #94): a model-free preflight replay of the recorded transactions (proposal ids,
   verifier rows, accept counts, committed tokens and bank state, then reset) through the CUDA

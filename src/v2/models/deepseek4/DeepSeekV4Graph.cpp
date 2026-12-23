@@ -1255,6 +1255,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
              id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
              id(BufferId::ATTN_PROJ)}, normalized);
         auto attended = projected.output;
+        if (device.is_cuda())
+            layer_frontiers_[layer_idx].verifier = std::make_shared<const deepseek4::DeepSeekV4VerifierAttentionLayerEdges>(projected);
         if (tp)
         {
             // Same FP32 rank-order sum as a sharded decode row. The HC write
@@ -1735,7 +1737,13 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     {
         const auto &input = core_.modelForwardInput();
         const GraphComposer composer(graph);
-        const auto projection = deepseek4::deepSeekV4VerifierProjectionPrefix(layer.layer) + "wo_b";
+        const auto declared = layer_frontiers_.at(layer.layer).verifier;
+        if (!declared) throw std::invalid_argument("DeepSeek-V4 verifier layer lost its declared members");
+        const auto &edges = *declared;
+        const auto &projection = edges.output;
+        const auto joinFirstHalf = [&] {
+            deepseek4::joinDeepSeekV4VerifierFirstHalf(graph, layer.device, input.seq_len, edges);
+        };
         if (hasDenseAttentionTP())
         {
             const auto &recorded = layer_frontiers_.at(layer.layer);
@@ -1748,6 +1756,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                     composer.ref(recorded.q_norm_rope_node),
                     mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{},
                     layerTape(layer.layer - 1));
+            joinFirstHalf();
             deepseek4::PostAttentionFrontier frontiers{
                 .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
                 .projectionSum = composer.ref(recorded.projection_sum_node), .ffnSum = composer.ref(recorded.ffn_sum_node)};
@@ -1760,6 +1769,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, DeviceRowRange::fullyActive(input.seq_len));
             return;
         }
+        joinFirstHalf();
         deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
             {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)},
             layerTape(layer.layer));

@@ -60,8 +60,9 @@ namespace llaminar2::deepseek4
     std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &,
         const ExactDecodeRow &, const AttentionProjectionFrontier &);
 
-    /** @brief Contract the verifier's original local Wo pair without committing residual or cache state. */
-    void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection);
+    /** @brief Take over the output projection pair of one verifier width for its joined first-half grid. */
+    std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph, DeviceId device, int width,
+        const GraphNodeRef &grouped, const GraphNodeRef &projection);
 
     /**
      * @brief Fuse a counted whole output projection and raw publication before external FFN service.

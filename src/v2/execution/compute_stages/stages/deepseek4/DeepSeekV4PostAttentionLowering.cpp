@@ -276,8 +276,8 @@ namespace
                 static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && output_ && (!sum || !sum->request_rows) &&
                 grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
                 "DeepSeek-V4 output partial must retain the exact disjoint local operands and native sum");
-            requirePost((capture_ == Capture::Whole) == !sum,
-                "DeepSeek-V4 TP output must be owned by its cooperative pre-sum");
+            requirePost(std::holds_alternative<int>(rows_) ? capture_ == Capture::PreSum : (capture_ == Capture::Whole) == !sum,
+                "DeepSeek-V4 verifier and TP outputs must be owned by their cooperative pre-sum");
             if (prefill() && !sum)
                 requirePost(!prefill()->denseGrid && raw_, "DeepSeek-V4 whole output requires locally counted raw publication");
             else if (const auto *p = prefill())
@@ -1578,7 +1578,8 @@ void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput 
     }
 }
 
-void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection)
+std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph, DeviceId device, int width,
+    const GraphNodeRef &grouped, const GraphNodeRef &projection)
 {
     const GraphComposer composer(graph);
     composer.requireMember(grouped, "verifier wo_a");
@@ -1591,9 +1592,8 @@ void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, G
         cut.grouped->getParams().rows.capacity == width && !cut.grouped->getParams().rows.liveRows &&
         std::holds_alternative<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
         "DeepSeek-V4 verifier output requires the original fixed-width Wo region");
-    (void)lowerLocalMegakernelRegion(graph, {.members = {grouped, projection}, .terminal = projection,
-        .replacement = std::make_unique<RetainedOutputProjection>(device,
-            std::variant<ExactDecodeRow, ExactPrefillIngressRows, int>{width}, cut)});
+    return std::make_unique<RetainedOutputProjection>(device,
+        std::variant<ExactDecodeRow, ExactPrefillIngressRows, int>{width}, cut, RetainedOutputProjection::Capture::PreSum);
 }
 
 std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,

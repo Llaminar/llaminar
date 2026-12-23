@@ -39,7 +39,7 @@ namespace llaminar2
 {
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
-namespace deepseek4 { struct DSparkPrefillHCTapeBinding; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
+namespace deepseek4 { struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -200,6 +200,7 @@ private:
         std::string shared_partial_node;
         std::string ordered_return_node;
         std::string combine_node;
+        std::shared_ptr<const deepseek4::DeepSeekV4VerifierAttentionLayerEdges> verifier; ///< Members of the verifier's first-half grid.
     };
 
     ParticipantForwardHooks makeForwardHooks();

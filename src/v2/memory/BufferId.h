@@ -272,7 +272,6 @@ namespace llaminar2
         DSPARK_VERIFY_PENDING_ATTN_SCORE, ///< Original tentative compressor score rows, with APE after publication.
         DSPARK_VERIFY_PENDING_IDX_KV, ///< Original tentative indexer compressor KV projection rows.
         DSPARK_VERIFY_PENDING_IDX_SCORE, ///< Original tentative indexer compressor score rows, with APE after publication.
-        DSPARK_VERIFY_WORK_OFFSETS, ///< One CUDA row-prefix schedule, reused across ordered indexer/attention phases.
         DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
         DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
         DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
@@ -715,7 +714,6 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_PENDING_ATTN_SCORE: return "DSPARK_VERIFY_PENDING_ATTN_SCORE";
         case BufferId::DSPARK_VERIFY_PENDING_IDX_KV: return "DSPARK_VERIFY_PENDING_IDX_KV";
         case BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE: return "DSPARK_VERIFY_PENDING_IDX_SCORE";
-        case BufferId::DSPARK_VERIFY_WORK_OFFSETS: return "DSPARK_VERIFY_WORK_OFFSETS";
         case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
         case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
         case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";

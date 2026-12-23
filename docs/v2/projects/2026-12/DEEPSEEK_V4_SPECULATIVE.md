@@ -151,16 +151,10 @@ llama.cpp at `15fcfc7357f8de73671d39e7d8c594e1beb3052d`, and the weights are dra
 
 The CPU results are from one NUMA node (32 cores, AVX-512).
 
-Published weights, greedy, 48 tokens after "Binary search on a sorted array works by", adaptive depth:
+Published weights with their embedded drafters: V4-Flash `60d8d707` with NextN, Vision-Exp UD-Q8_K_XL with DSpark. Greedy
+`oneshot` gives the same 48 tokens with and without `--no-mtp`.
 
-| Target and drafter | Output with and without `--no-mtp` | Transactions | Proposals accepted |
-|---|---|---|---|
-| V4-Flash `60d8d707` with its embedded NextN layer | Identical | 20 | 28 of 28 |
-| Vision-Exp UD-Q8_K_XL with its embedded DSpark stages | Identical | 22 | 26 of 26 |
-
-That is one easy prompt per model, without a rejection. It is no estimate of the usual acceptance rate.
-
-`V2_Integration_DeepSeekV4RealDrafterCPU_*` on the same weights at `152a4c8b7`: cold, fully cached and partly cached
+`V2_Integration_DeepSeekV4RealDrafterCPU_*` on these weights at `152a4c8b7`: cold, fully cached and partly cached
 requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats itself after a
 cache hit. Six requests of 24 tokens each, seven with a picture:
 
@@ -206,15 +200,18 @@ All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has
 - **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
   evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode. The kernel replay of BF16 and FP32
   passed on an H100 at a small shape (`V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay`); no model has run it.
-- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width has 606 nodes,
+- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width had 606 nodes,
   the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
 - Pinning host memory failed during the two-card runs, so they give no load or first-token times.
 
-Compiled, not yet run on a GPU: `V2_Integration_CUDA_DeepSeekV4DSparkParentReplay` (every loop iteration selects its own
-verifier width), `V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at
-the published two-card shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
+Since then a verifier layer records two persistent grids on every CUDA placement, like ordinary decode. The one before the
+attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compression, index selection, attention and output
+projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
+sm_80, 86, 89, 90, 120 and 121 without spills.
 
-Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs, the mixed placement, and one grid for the first half
-of a verifier layer. Ordinary decode runs one persistent grid before the attention sum and one after it. The verifier has the
-second one, but before the sum it launches ingress, key packing, compression, index selection, attention and output
-separately: 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer.
+Compiled, not yet run on a GPU: that grid with its replay against serial decode (`V2_Integration_CUDA_DeepSeekV4VerifierPreSumReplay`),
+`V2_Integration_CUDA_DeepSeekV4DSparkParentReplay` (every loop iteration selects its own verifier width),
+`V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at the published two-card
+shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
+
+Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs and the mixed placement.

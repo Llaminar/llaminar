@@ -1,6 +1,6 @@
 /**
  * @file DeepSeekV4VerifierScratchGeometry.h
- * @brief Admission-time exact per-row scratch quotes shared by verifier launchers and workspace.
+ * @brief Admission-time exact per-row scratch quotes shared by the verifier grid and its workspace.
  *
  * These quotes size the reusable storage of one participant, not the live grid.
  */

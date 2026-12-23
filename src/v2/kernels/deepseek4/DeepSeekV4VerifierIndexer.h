@@ -51,16 +51,5 @@ struct DeepSeekV4CUDAVerifierIndexer
     const std::uint8_t *pendingPool; ///< Newly completed records beginning at floor(frontier/4).
     float *scores;                ///< [rows, floor(contextLimit/4)] scratch; only visible scores are written.
     std::int32_t *selected;       ///< [rows, topK], only the live ascending block-ID prefix is written.
-    std::int32_t *scoreOffsets;   ///< [rows + 1] compact device score tile schedule, not a live frontier.
 };
-
-/**
- * @brief Record exact live CUDA score CTAs and original stable radix selection.
- * @param args Original local inputs and disjoint admitted workspace.
- * @param exactStream Non-null non-default stream of the owning native CUDA capture.
- * @details Score and selection launch geometry is device-selected. Empty
- * rows submit neither score nor selection CTAs; inactive output bytes are
- * never produced, transmitted, or used by the verifier attention.
- */
-void runCUDADeepSeekV4VerifierIndexer(const DeepSeekV4CUDAVerifierIndexer &args, void *exactStream);
 } // namespace llaminar2::deepseek4

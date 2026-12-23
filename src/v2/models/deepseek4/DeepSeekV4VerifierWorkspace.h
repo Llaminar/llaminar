@@ -68,7 +68,6 @@ public:
         }
         if (geometry.device.is_cuda())
         {
-            add(BufferId::DSPARK_VERIFY_WORK_OFFSETS, 1, rows + 1, BufferTensorType::INT32);
             add(BufferId::DSPARK_VERIFY_ATTN_PARTIALS, 1,
                 quoteCUDADeepSeekV4VerifierSparsePartialFloats(geometry.maxRows, geometry.heads, geometry.headDim),
                 BufferTensorType::FP32);

@@ -2311,6 +2311,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
     models/deepseek4/DeepSeekV4DrafterManifest.cpp
     models/deepseek4/DeepSeekV4DrafterWeightPlan.cpp

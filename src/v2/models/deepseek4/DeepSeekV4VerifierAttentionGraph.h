@@ -12,7 +12,7 @@
 #include "DeepSeekV4VerifierBankGraph.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
-#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.h"
 #endif
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 
@@ -38,11 +38,12 @@ struct DeepSeekV4VerifierAttentionRoots
     BufferId output;
 };
 
-/** @brief Native attention completion plus tentative state receipts used by the enclosing layer. */
+/** @brief Native attention completion, tentative producers and CUDA grid members used by the enclosing layer. */
 struct DeepSeekV4VerifierAttentionLayerEdges
 {
     DeepSeekV4VerifierBankProducers tentative;
     std::string output;
+    std::string ingress, lowRank; ///< CUDA: the joined projections and the first half of the output projection.
 };
 
 /**
@@ -216,10 +217,35 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         .n = model.hidden(), .k = static_cast<int>(shape[1]), .a_buffer_id = roots.lowRankOutput,
         .c_buffer_id = roots.output, .prepared_ref = wo.prepared, .prepared_store = &store}), device);
     graph.addDependency(out, low);
-    const GraphComposer composer(graph);
-    lowerExactVerifierOutput(graph, device, rows, composer.ref(low), composer.ref(out));
-    return {std::move(pending), out};
+    // The layer joins these stages into one grid as soon as the previous FFN is attached to the ingress.
+    return {std::move(pending), out, queryReady, low};
 #else
+    throw std::logic_error("CUDA verifier output is not compiled");
+#endif
+}
+
+/**
+ * @brief Join the first half of an appended CUDA layer into its one cooperative grid.
+ * @param graph Cold graph that still holds every member of the layer.
+ * @param device CUDA participant of the layer.
+ * @param rows Exact rows of this verifier graph.
+ * @param layer Edges returned by appendDeepSeekV4VerifierAttentionLayer().
+ * @note The grid completes the previous layer's FFN. Attach that FFN to the ingress before this call.
+ */
+inline void joinDeepSeekV4VerifierFirstHalf(ComputeGraph &graph, DeviceId device, int rows,
+    const DeepSeekV4VerifierAttentionLayerEdges &layer)
+{
+#ifdef HAVE_CUDA
+    const GraphComposer composer(graph);
+    const auto optional = [&](const std::optional<std::string> &name) {
+        return name ? std::optional{composer.ref(*name)} : std::nullopt;
+    };
+    const auto &banks = layer.tentative;
+    lowerVerifierPreSum(graph, device, rows, {composer.ref(layer.ingress), composer.ref(banks.raw),
+        optional(banks.attentionCompressor), optional(banks.indexerCompressor), optional(banks.selection),
+        composer.ref(banks.attention), composer.ref(layer.lowRank), composer.ref(layer.output)});
+#else
+    (void)graph; (void)device; (void)rows; (void)layer;
     throw std::logic_error("CUDA verifier output is not compiled");
 #endif
 }

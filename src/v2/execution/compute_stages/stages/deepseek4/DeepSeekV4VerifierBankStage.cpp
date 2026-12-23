@@ -155,12 +155,6 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Select
     require(op.selected.buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED && op.scores.buffer == BufferId::DSPARK_VERIFY_IDX_SCORES,
             "selector cannot publish into another stage's workspace");
     add(arena, op.selected, rows * op.topK * sizeof(std::int32_t), Access::Write);
-    require(op.offsets.has_value() == device().is_cuda(), "selector schedule belongs only to CUDA");
-    if (op.offsets)
-    {
-        require(op.offsets->buffer == BufferId::DSPARK_VERIFY_WORK_OFFSETS, "foreign selector schedule");
-        add(arena, *op.offsets, (rows + 1) * sizeof(std::int32_t), Access::Write);
-    }
     const auto slots = device().is_cuda() ? quoteCUDADeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit) : rows * op.topK;
     if (slots) add(arena, op.scores, slots * sizeof(float), Access::Write);
 }
@@ -192,13 +186,10 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Attend
         require(op.selected->buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED, "sparse reader needs the original tentative shortlist");
         add(arena, *op.selected, rows * op.topK * sizeof(std::int32_t), Access::Read);
     }
-    require(op.offsets.has_value() == device().is_cuda() && op.partial.has_value() == device().is_cuda(),
-        "split operands belong only to CUDA");
-    if (op.offsets)
+    require(op.partial.has_value() == device().is_cuda(), "split summaries belong only to CUDA");
+    if (op.partial)
     {
-        require(op.offsets->buffer == BufferId::DSPARK_VERIFY_WORK_OFFSETS &&
-            op.partial->buffer == BufferId::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
-        add(arena, *op.offsets, (rows + 1) * sizeof(std::int32_t), Access::Write);
+        require(op.partial->buffer == BufferId::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
         add(arena, *op.partial, quoteCUDADeepSeekV4VerifierSparsePartialFloats(frame_.rows, op.heads, op.format.headDim) * sizeof(float), Access::Write);
     }
     add(arena, op.output, queryBytes, Access::Write);
@@ -221,27 +212,9 @@ const float *DeepSeekV4VerifierBankStage::address(ImmutableWeightBinding weight)
 bool DeepSeekV4VerifierBankStage::execute(IDeviceContext *context)
 {
     if (!ensureContext(context, "DeepSeek-V4 verifier bank stage")) return false;
+    require(device().is_cpu(), "a CUDA verifier bank runs only inside its layer's joined grid");
     storage_->validate();
-    if (device().is_cpu())
-        std::visit([&](const auto &op) { run(op); }, operation_);
-    else
-    {
-#ifdef HAVE_CUDA
-        const auto ex = gpuExecution();
-        require(isGraphCaptureActive() && recordingStream_ && ex.nativeStream() == recordingStream_,
-            "CUDA bank execution requires its exact retained timeline");
-        for (const auto &p : ports_)
-        {
-            if (p.access != Access::Write) ex.requirePreparedInput(p.root);
-            if (p.access != Access::Read) ex.requirePreparedOutput(p.root);
-        }
-        for (const auto *w : weights_) ex.requirePreparedInput(const_cast<TensorBase *>(w));
-        std::visit([&](const auto &op) { recordCUDA(op, recordingStream_); }, operation_);
-        for (const auto &p : ports_) if (p.access != Access::Read) ex.publish(p.root);
-#else
-        throw std::logic_error("CUDA verifier bank kernels are not compiled");
-#endif
-    }
+    std::visit([&](const auto &op) { run(op); }, operation_);
     return true;
 }
 
@@ -275,40 +248,69 @@ bool DeepSeekV4VerifierBankStage::supportsGraphCaptureAfterLaunchPreparation() c
 bool DeepSeekV4VerifierBankStage::isGraphCapturable() const { return device().is_cuda() && recordingStream_; }
 
 #ifdef HAVE_CUDA
-void DeepSeekV4VerifierBankStage::recordCUDA(const PackRaw &op, void *stream) const
+std::unique_ptr<DeepSeekV4VerifierBankStage> DeepSeekV4VerifierBankStage::forPreSum() const
 {
-    runCUDADeepSeekV4VerifierPackRaw({frame_.rows, op.format, address<const float>(op.current),
-        address<std::uint8_t>(op.pending)}, stream);
+    require(device().is_cuda() && !recordingStream_ && !storage_->isSealed(), "only a cold CUDA declaration can join a grid");
+    return std::unique_ptr<DeepSeekV4VerifierBankStage>(new DeepSeekV4VerifierBankStage(*this, ColdCopy{}));
 }
 
-void DeepSeekV4VerifierBankStage::recordCUDA(const Compress &op, void *stream) const
+DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::nativeOperation() const
 {
-    runCUDADeepSeekV4VerifierCompressor({frame_.rows, frame_.contextLimit, op.geometry, frame_.originalFrontier.data,
+    require(recordingStream_ && storage_->isSealed(), "native operands need sealed storage");
+    return std::visit([&](const auto &op) { return native(op); }, operation_);
+}
+
+void DeepSeekV4VerifierBankStage::requireOperands(const StageGPUExecution &execution, const StageBufferContract &region) const
+{
+    const auto external = [&](BufferId id) {
+        const auto named = [&](const BufferBinding &b) { return b.id == id; };
+        return std::ranges::any_of(region.inputs, named) || std::ranges::any_of(region.inouts, named);
+    };
+    for (const auto &p : ports_)
+    {
+        if (p.access != Access::Write && external(p.id)) execution.requirePreparedInput(p.root);
+        if (p.access != Access::Read) execution.requirePreparedOutput(p.root);
+    }
+    for (const auto *w : weights_) execution.requirePreparedInput(const_cast<TensorBase *>(w));
+}
+
+void DeepSeekV4VerifierBankStage::publishOutputs(const StageGPUExecution &execution) const
+{
+    for (const auto &p : ports_) if (p.access != Access::Read) execution.publish(p.root);
+}
+
+DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::native(const PackRaw &op) const
+{
+    return DeepSeekV4CUDAVerifierPackRaw{frame_.rows, op.format, address<const float>(op.current), address<std::uint8_t>(op.pending)};
+}
+
+DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::native(const Compress &op) const
+{
+    return DeepSeekV4CUDAVerifierCompressor{frame_.rows, frame_.contextLimit, op.geometry, frame_.originalFrontier.data,
         address<const float>(op.pendingKV), address<float>(op.pendingGate), address(op.ape),
         address<const float>(op.committedKV), address<const float>(op.committedScore), address(op.gain),
-        op.epsilon, op.rope, op.pendingPool ? address<std::uint8_t>(*op.pendingPool) : nullptr}, stream);
+        op.epsilon, op.rope, op.pendingPool ? address<std::uint8_t>(*op.pendingPool) : nullptr};
 }
 
-void DeepSeekV4VerifierBankStage::recordCUDA(const Select &op, void *stream) const
+DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::native(const Select &op) const
 {
-    runCUDADeepSeekV4VerifierIndexer({frame_.rows, frame_.contextLimit, op.heads, op.format, op.topK, op.weightScale,
+    return DeepSeekV4CUDAVerifierIndexer{frame_.rows, frame_.contextLimit, op.heads, op.format, op.topK, op.weightScale,
         frame_.originalFrontier.data, address<const float>(op.query), address<const float>(op.weights),
         op.pool ? address<const std::uint8_t>(op.pool->committed) : nullptr,
         op.pool ? address<const std::uint8_t>(op.pool->pending) : nullptr,
-        frame_.contextLimit >= 4 ? address<float>(op.scores) : nullptr, address<std::int32_t>(op.selected),
-        address<std::int32_t>(*op.offsets)}, stream);
+        frame_.contextLimit >= 4 ? address<float>(op.scores) : nullptr, address<std::int32_t>(op.selected)};
 }
 
-void DeepSeekV4VerifierBankStage::recordCUDA(const Attend &op, void *stream) const
+DeepSeekV4VerifierBankStage::NativeOperation DeepSeekV4VerifierBankStage::native(const Attend &op) const
 {
-    runCUDADeepSeekV4VerifierSparseAttention({frame_.rows, frame_.contextLimit, frame_.window, op.heads, op.format,
+    return DeepSeekV4CUDAVerifierSparseAttention{frame_.rows, frame_.contextLimit, frame_.window, op.heads, op.format,
         op.scale, op.rope, op.ratio, op.topK, frame_.originalFrontier.data, address<const float>(op.query),
         address<const float>(op.currentKeys), address(op.sinks), address<const std::uint8_t>(op.committedRaw),
         address<const std::uint8_t>(*op.pendingRaw),
         op.pool ? address<const std::uint8_t>(op.pool->committed) : nullptr,
         op.pool ? address<const std::uint8_t>(op.pool->pending) : nullptr,
         op.selected ? address<const std::int32_t>(*op.selected) : nullptr, address<float>(op.output),
-        address<float>(*op.partial), address<std::int32_t>(*op.offsets)}, stream);
+        address<float>(*op.partial)};
 }
 #endif
 
