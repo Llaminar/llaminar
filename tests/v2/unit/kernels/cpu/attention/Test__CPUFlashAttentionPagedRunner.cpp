@@ -239,4 +239,3 @@ TEST(CPUFlashAttentionPagedRunner, TwoPooledRequestsShareOneForwardByteExactPerR
     EXPECT_EQ(std::memcmp(expected_short.data(), actual_short.data(), actual_short.size() * sizeof(float)), 0);
     EXPECT_EQ(std::memcmp(expected_long.data(), actual_long.data(), actual_long.size() * sizeof(float)), 0);
 }
-

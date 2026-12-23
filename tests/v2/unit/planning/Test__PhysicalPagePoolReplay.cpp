@@ -552,4 +552,3 @@ TEST(PhysicalMemoryAuthority, PagePoolReplayRejectsIncompleteInitialState)
         EXPECT_THROW(replay(input), std::exception);
     }
 }
-
