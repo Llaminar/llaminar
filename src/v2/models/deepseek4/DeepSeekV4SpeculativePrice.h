@@ -31,14 +31,15 @@ inline constexpr int kMaxPricedProposals = 15;
  */
 [[nodiscard]] inline DSparkVerificationPrice speculativeTransactionPrice(DrafterMethod method, DeviceType backend)
 {
-    // CPU: provisional linear model, one unit per target row. DSpark pays its
-    // whole block once; NextN pays one layer and one output head per proposal.
-    static constexpr auto curve = [](std::uint64_t fixed, std::uint64_t perProposal) {
-        std::array<std::uint64_t, kMaxPricedProposals + 1> cost{};
-        for (std::size_t k = 0; k < cost.size(); ++k) cost[k] = 1000 + fixed + k * perProposal;
-        return cost;
-    };
-    static constexpr auto cpuBlock = curve(250, 700), cpuNextN = curve(0, 760);
+    // CPU: stage times of real layers at every fixed depth from zero to five on 32 AVX-512 cores, scaled to the 43-layer target
+    // (docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md). Entry zero still pays the draft that was not worth
+    // verifying. Entries above five continue the linear fit of the measured ones.
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuBlock{
+        1000, 1090, 1230, 1345, 1601, 1701, 1848, 1995,
+        2142, 2289, 2436, 2583, 2730, 2877, 3024, 3171};
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuNextN{
+        1000, 1129, 1449, 1651, 1987, 2200, 2451, 2702,
+        2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
     if (!hasSpeculativeTransactionPrice(method, backend))
         throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this backend; use --mtp-depth-policy fixed");
     const auto &table = method == DrafterMethod::DSparkBlock ? cpuBlock : cpuNextN;

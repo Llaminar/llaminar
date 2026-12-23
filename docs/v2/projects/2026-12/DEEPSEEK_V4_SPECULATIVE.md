@@ -111,8 +111,9 @@ There is no serial verifier replay. A correction or bonus becomes the next ancho
 The adaptive depth (`--mtp-depth-policy dynamic`, the default) takes the K with the most expected progress per cost.
 It stops at the first proposal that does not improve the ratio. A search over the whole block would let a proposal's
 value decide whether it is tested, which changes the sampled distribution. Costs are a fixed table in
-`DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. **The CPU
-table is provisional.** CUDA has no table yet, so planning asks for `--mtp-depth-policy fixed` there.
+`DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. The CPU
+table is [measured](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#cost-of-a-transaction-on-the-cpu). CUDA has no table yet, so planning
+asks for `--mtp-depth-policy fixed` there.
 
 On the CPU the first token comes straight from the prompt's logits and every later step publishes one transaction. CUDA
 publishes windows of at most 16 tokens; one that cannot hold another whole transaction ends early. So a seeded request
@@ -147,71 +148,4 @@ llama.cpp at `15fcfc7357f8de73671d39e7d8c594e1beb3052d`, and the weights are dra
 
 `python/reference/deepseek4_nextn.py` is the independent PyTorch reference of the NextN method.
 
-## Evidence
-
-The CPU results are from one NUMA node (32 cores, AVX-512).
-
-Published weights with their embedded drafters: V4-Flash `60d8d707` with NextN, Vision-Exp UD-Q8_K_XL with DSpark. Greedy
-`oneshot` gives the same 48 tokens with and without `--no-mtp`.
-
-`V2_Integration_DeepSeekV4RealDrafterCPU_*` on these weights at `152a4c8b7`: cold, fully cached and partly cached
-requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats itself after a
-cache hit. Six requests of 24 tokens each, seven with a picture:
-
-| Test | Transactions | Proposals accepted | Transactions with a rejection |
-|---|---|---|---|
-| `DSPARK_Text`, Vision-Exp | 70 | 74 of 82 | 8 |
-| `DSPARK_Vision`, Vision-Exp with a picture | 103 | 63 of 76 | 13 |
-| `NEXTN_Text`, V4-Flash | 78 | 64 of 76 | 10 |
-
-`V2_Integration_DeepSeekV4FrozenVerifier_{DSPARK,NEXTN}` passed at `152a4c8b7` on the three histories of the accuracy
-panel: for every width from one to three rows and every number of committed rows, the grouped logits over the whole
-vocabulary and all committed banks equal serial decode bit for bit. Against CPU/FP32 PyTorch on the same GGUF, their
-prompt-balanced prefill / decode KL is 0.0159 / 0.0129 nats for Vision-Exp and 0.0250 / 0.0206 for V4-Flash, with the
-same top token on 9 of 10 rows each.
-
-Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
-banks equal serial decode bit for bit at the same history, for every width from one to six rows and every number of
-committed rows, across a wrap of the target and drafter windows; public generation equals ordinary decode; RAM and SSD
-prefixes restore to cold results, and a prefix saved with one drafter is not used with the other or with none; planning,
-admission and the prepared program charge and retire the drafter exactly. `V2_Integration_DeepSeekV4NextNReplay` and
-`V2_Integration_DeepSeekV4DSparkVerificationReplay` are in `ProductionTestPreflight`.
-
-`V2_Integration_DeepSeekV4CPUSpeculation_*_PublicServer` compares complete and streamed HTTP answers with ordinary
-decoding: five output limits, a stop string, a seeded request and a request after a disconnect. `*_PublicServerImages`
-does the same with pictures: another picture of the same size, text after a picture and the first picture again. The grouped
-comparison also runs on the BF16 target for both methods, and the picture test for DSpark.
-
-The `RealDrafter` checks also run on the tiny `public/` targets within seconds: `V2_Integration_DeepSeekV4TinyDrafter_cpu_*`
-passes. For the GPU placements there are `V2_Integration_CUDA_DeepSeekV4{Real,Tiny}Drafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`. They
-fail until `ModelCapabilities.h` admits the placement, and none has run. The mixed cases skip the prefix requests.
-
-Device-free, in `ProductionTestPreflight`: `V2_Integration_DeepSeekV4SpeculativeDomainReplay` (members run together and
-must agree) and `V2_Integration_DeepSeekV4SpeculativeTicketReplay` (every accepted and rejected ticket sequence).
-
-### GPU runs, December 22
-
-All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
-
-- **One card, tiny models (`73cae250c` without its prefill-chunk fix):** 9 of 9 `V2_Integration_CUDA_DeepSeekV4Speculation_*` cases passed.
-  Fixed and adaptive greedy output, and the sampled program restricted to one token, equal serial decode for both drafters.
-- **Two cards, V4-Flash with NextN (`73cae250c`):** 96 readable tokens in 30 transactions, 65 of 90 proposals
-  accepted. The same request with `--no-mtp` was not run, so equality with ordinary decode is unproven.
-- **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
-  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode. The kernel replay of BF16 and FP32
-  passed on an H100 at a small shape (`V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay`); no model has run it.
-- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width had 606 nodes,
-  the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
-- Pinning host memory failed during the two-card runs, so they give no load or first-token times.
-
-Since then a verifier layer records two persistent grids on every CUDA placement, like ordinary decode. The one before the
-attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compression, index selection, attention and output
-projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
-sm_80, 86, 89, 90, 120 and 121 without spills.
-
-Compiled, not yet run on a GPU: that grid with its replay against serial decode (`V2_Integration_CUDA_DeepSeekV4VerifierPreSumReplay`),
-`V2_Integration_CUDA_DeepSeekV4DSparkParentReplay` (every loop iteration selects its own verifier width),
-`V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at the published two-card
-shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
-
-Open: speed against `--no-mtp`, the CPU cost table, equality on two GPUs and the mixed placement.
+Tests, measurements and what is still open are in [`DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md`](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md).

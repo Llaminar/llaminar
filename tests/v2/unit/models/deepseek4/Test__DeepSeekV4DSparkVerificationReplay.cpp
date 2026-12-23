@@ -11,6 +11,7 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkVerification.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -532,5 +533,32 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, LaterConfidenceCannotDecideWhetherAPr
         shorterThanGlobalOptimum += chosen < optimum;
     }
     EXPECT_GT(shorterThanGlobalOptimum, 0);
+}
+
+/**
+ * @test The measured CPU prices are usable at every depth, for both drafters.
+ * @details Costs grow with every proposal, so a hopeless draft is not verified and a certain one uses the whole width. A
+ * backend without a measurement has no price instead of borrowing the CPU's.
+ */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredCPUPricesCoverEveryDepth)
+{
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    {
+        const auto price = speculativeTransactionPrice(method, DeviceType::CPU);
+        ASSERT_EQ(price.entries, kMaxPricedProposals + 1);
+        for (int k = 0; k < kMaxPricedProposals; ++k)
+            EXPECT_LT(price.transactionNanoseconds[k], price.transactionNanoseconds[k + 1]) << "proposal " << k + 1;
+        std::array<float, kMaxPricedProposals> confidence;
+        const DSparkVerificationDepthInput live{kMaxPricedProposals, kMaxPricedProposals, 64, 64, DSparkAnchorVisibility::PendingOutput, false, 64};
+        for (const auto [logit, depth] : {std::pair{-20.f, 0}, std::pair{20.f, kMaxPricedProposals}})
+        {
+            confidence.fill(logit);
+            const auto chosen = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live, confidence.data(), price);
+            EXPECT_TRUE(chosen.valid());
+            EXPECT_EQ(chosen.proposals, depth);
+        }
+        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, DeviceType::CUDA));
+        EXPECT_THROW((void)speculativeTransactionPrice(method, DeviceType::CUDA), std::invalid_argument);
+    }
 }
 } // namespace llaminar2::test
