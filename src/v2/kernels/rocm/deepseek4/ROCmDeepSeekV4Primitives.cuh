@@ -147,10 +147,36 @@ struct HCReadScratch
 {
     float sum[kThreads];
     float pre[4];
-    // Lane 0 solves Sinkhorn in the original order; keep the indexed matrix
-    // in the CTA's scratch, not a per-thread local frame in cooperative grids.
-    float comb[16];
+    float rms; ///< Reciprocal trunk RMS shared by the mix lanes.
 };
+
+/**
+ * @brief math::sinkhorn with one lane per matrix cell.
+ * @details Every sum adds the same cells in the same order as the scalar
+ * routine, so the result has the same bits; only the 40 rounds of cells run
+ * side by side. Lanes at and beyond hc * hc carry unused values.
+ */
+__device__ __forceinline__ float sinkhornCell(float cell, int hc, int iters, float eps)
+{
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const bool live = lane < hc * hc;
+    const int j = live ? lane / hc : 0, k = live ? lane % hc : 0;
+    const auto normalized = [&](float x, int first, int stride, float inner, float outer) {
+        float sum = 0.0f;
+        for (int i = 0; i < hc; ++i) sum += DSV4_SHFL(x, first + i * stride);
+        return x / (sum + inner) + outer;
+    };
+    float most = DSV4_SHFL(cell, j * hc);
+    for (int i = 1; i < hc; ++i) most = fmaxf(most, DSV4_SHFL(cell, j * hc + i));
+    cell = normalized(expf(cell - most), j * hc, 1, 0.0f, eps);
+    cell = normalized(cell, k, hc, eps, 0.0f);
+    for (int it = 1; it < iters; ++it)
+    {
+        cell = normalized(cell, j * hc, 1, eps, 0.0f);
+        cell = normalized(cell, k, hc, eps, 0.0f);
+    }
+    return cell;
+}
 
 /**
  * @brief Execute the original HC read for one live row independently of grid shape.
@@ -177,13 +203,17 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
         {
             float *post = a.post + static_cast<std::size_t>(r) * hc;
             for (int j = 0; j < hc; ++j) post[j] = 2.0f * math::sigmoid(m[hc + j] * rs * a.scale[1] + a.base[hc + j]);
-            for (int i = 0; i < hc * hc; ++i) scratch.comb[i] = m[2 * hc + i] * rs * a.scale[2] + a.base[2 * hc + i];
-            math::sinkhorn(scratch.comb, hc, a.sinkhornIters, a.hcEps);
-            float *dst = a.comb + static_cast<std::size_t>(r) * hc * hc;
-            for (int i = 0; i < hc * hc; ++i) dst[i] = scratch.comb[i];
         }
+        scratch.rms = rs;
     }
     __syncthreads();
+    if (!a.head && threadIdx.x < 32u)
+    {
+        const int i = min(static_cast<int>(threadIdx.x), hc * hc - 1);
+        const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth + 2 * hc;
+        const float cell = sinkhornCell(m[i] * scratch.rms * a.scale[2] + a.base[2 * hc + i], hc, a.sinkhornIters, a.hcEps);
+        if (static_cast<int>(threadIdx.x) == i) a.comb[static_cast<std::size_t>(r) * hc * hc + i] = cell;
+    }
     float *out = a.output + static_cast<std::size_t>(r) * a.hidden;
     float sq = 0.0f;
     for (int d = threadIdx.x; d < a.hidden; d += kThreads)

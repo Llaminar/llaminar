@@ -97,6 +97,23 @@ namespace
         }
     };
 
+    /** @brief Named scratch of the attention program. All layers of a participant share it. */
+    struct AttentionScratch
+    {
+        static constexpr const char *kBank = "rocm_dsv4_key_bank", *kLists = "rocm_dsv4_key_lists",
+            *kScores = "rocm_dsv4_attention_scores", *kFolds = "rocm_dsv4_attention_folds";
+
+        static rocm::AttentionLayout layout(bool single, int rows, const Primitive::SparseAttention &a)
+        { return rocm::AttentionLayout::of(single, rows, a.heads, a.format.headDim, a.window, a.access, a.poolRows, a.topK); }
+        template<class Add> static void each(const rocm::AttentionLayout &l, Add add)
+        {
+            add(kBank, l.bankCells() * sizeof(float));
+            add(kLists, l.listCells() * sizeof(std::uint32_t));
+            add(kScores, l.scoreCells() * sizeof(float));
+            add(kFolds, l.foldCells() * sizeof(float));
+        }
+    };
+
     /** @brief Team state stays zero between launches, so no other scratch may overlay it. */
     WorkspaceDescriptor teamDescriptor()
     {
@@ -558,8 +575,8 @@ namespace
     {
     public:
         ROCmAttentionStage(DeviceId device, const ROCmResidentRows &rows, Primitive::SparseAttention attention,
-            Primitive::RawStore raw, std::optional<Primitive::IndexerTopK> indexer, size_t flops)
-            : ROCmResidentStage(device, rows, flops), a_(std::move(attention)), raw_(std::move(raw)), i_(std::move(indexer))
+            Primitive::RawStore raw, std::optional<Primitive::IndexerTopK> indexer, int outputGroupHeads, size_t flops)
+            : ROCmResidentStage(device, rows, flops), a_(std::move(attention)), raw_(std::move(raw)), i_(std::move(indexer)), outputGroupHeads_(outputGroupHeads)
         {
             require((a_.access == CompressedAccess::Selected) == i_.has_value() && (a_.access == CompressedAccess::None || a_.pool) &&
                 !a_.splitDecodePartial && sameView(raw_.kv, a_.chunkKV) && raw_.ring.tensor == a_.rawRing.tensor &&
@@ -583,8 +600,11 @@ namespace
             rowsView(a_.chunkKV, a_.format.headDim, "raw_kv", Access::Read);
             if (a_.pool) bankView(*a_.pool, std::size_t(a_.poolRows) * a_.format.entryBytes(), "attention_pool", Access::Read);
             bankView(a_.rawRing, std::size_t(a_.window) * a_.format.entryBytes(), "raw_ring", Access::ReadWrite);
-            rowsView(a_.output, width, "attention", Access::Write);
+            // Grouped rows, not token rows: no per-row dump. See NativeAttentionBinding::outputGroupHeads.
+            bankView(a_.output, rowCount * width, "attention", Access::Write);
             weight(a_.sinks.tensor, TensorType::FP32);
+            AttentionScratch::each(AttentionScratch::layout(!prefill(), extent().rows, a_),
+                [&](const char *name, std::size_t bytes) { scratch(name, bytes); });
         }
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
         std::string name() const override { return "deepseek4_rocm_attention"; }
@@ -601,7 +621,9 @@ namespace
                     a_.selected ? reinterpret_cast<const std::int32_t *>(ptr(*a_.selected)) : nullptr, ptr(a_.sinks), ptr(a_.output),
                     nullptr, 1, tokens ? tokens->data : nullptr, a_.imageIds},
                 {rows, raw_.format, raw_.window, positions(), ptr(raw_.kv), ptr(raw_.ring)}, std::nullopt,
-                prefill() ? rocm::NativeAttentionPhase::CountedPrefill : rocm::NativeAttentionPhase::FixedDecodePosition, team()};
+                prefill() ? rocm::NativeAttentionPhase::CountedPrefill : rocm::NativeAttentionPhase::FixedDecodePosition, team(),
+                a_.poolRows, outputGroupHeads_, scratchSpan<float>(AttentionScratch::kBank), scratchSpan<std::uint32_t>(AttentionScratch::kLists),
+                scratchSpan<float>(AttentionScratch::kScores), scratchSpan<float>(AttentionScratch::kFolds)};
             if (i_)
                 b.indexer = IndexerTopKArgs{rows, i_->heads, i_->format, i_->ratio, i_->topK, i_->poolRows, i_->scoreRows, positions(),
                     ptr(i_->query), ptr(i_->weights), i_->weightScale, ptr(i_->pool), ptr(*i_->scores),
@@ -613,7 +635,7 @@ namespace
         void mixPolicy(Signature &s) const override
         {
             s.mix(a_.heads); s.mix(a_.format.headDim); s.mix(a_.window); s.mix(a_.ratio); s.mix(a_.topK);
-            s.mix(static_cast<unsigned>(a_.access)); s.real(a_.scale); s.rope(a_.rope); s.mix(i_.has_value());
+            s.mix(static_cast<unsigned>(a_.access)); s.mix(a_.poolRows); s.mix(outputGroupHeads_); s.real(a_.scale); s.rope(a_.rope); s.mix(i_.has_value());
             if (const auto *t = a_.tokens ? std::get_if<NativeIntInput>(&a_.tokens->value) : nullptr) s.address(t->data);
             if (i_) { s.mix(i_->heads); s.mix(i_->format.headDim); s.mix(i_->scoreRows); s.real(i_->weightScale); }
         }
@@ -621,6 +643,7 @@ namespace
         const Primitive::SparseAttention a_;
         const Primitive::RawStore raw_;
         const std::optional<Primitive::IndexerTopK> i_;
+        const int outputGroupHeads_;
         std::optional<rocm::NativeAttentionProgram> program_;
     };
 
@@ -931,7 +954,13 @@ GraphNodeRef lowerROCmAttention(ComputeGraph &graph, const ROCmResidentRows &row
     const auto &attention = r.primitive<Primitive::SparseAttention>(region.attention);
     const auto &raw = r.primitive<Primitive::RawStore>(region.rawStore);
     r.follows(region.rawStore, region.attention);
-    auto stage = std::make_unique<ROCmAttentionStage>(r.device(), rows, attention, raw, std::move(indexer), r.flops());
+    const auto *const consumer = dynamic_cast<const Primitive *>(graph.getNode(region.grouped.name())->stage.get());
+    const auto *const grouped = consumer ? std::get_if<Primitive::GroupedProjection>(&consumer->getParams().operation) : nullptr;
+    require(grouped && sameView(grouped->input, attention.output) && grouped->groupWidth % attention.format.headDim == 0 &&
+        grouped->groups * grouped->groupWidth == attention.heads * attention.format.headDim, "attention does not feed the grouped projection");
+    r.follows(region.grouped, region.attention);
+    auto stage = std::make_unique<ROCmAttentionStage>(r.device(), rows, attention, raw, std::move(indexer),
+        grouped->groupWidth / attention.format.headDim, r.flops());
     return lowerLocalMegakernelRegion(graph, {.members = std::move(r.members), .terminal = region.rawStore, .replacement = std::move(stage)});
 }
 
@@ -1014,6 +1043,15 @@ void declareROCmPostAttention(ComputeGraph &graph, DeviceId device, int rows, co
     require(rows > 0, "the declaration graph has no rows");
     WorkspaceRequirements requirements;
     PostScratch::each(std::size_t(rows), roles.routed->declaration(),
+        [&](const char *name, std::size_t bytes) { requirements.buffers.push_back({name, bytes, 256u, true}); });
+    // The attention that feeds this region keeps its original stage in the declaration
+    // graph; its resident scratch is declared here with the rest of the layer.
+    const Primitive::SparseAttention *attention = nullptr;
+    for (const auto &producer : graph.getNode(region.grouped.name())->dependencies)
+        if (const auto *p = dynamic_cast<const Primitive *>(graph.getNode(producer)->stage.get()))
+            if (const auto *a = std::get_if<Primitive::SparseAttention>(&p->getParams().operation)) attention = a;
+    require(attention, "the declaration graph has no attention before its output projection");
+    AttentionScratch::each(AttentionScratch::layout(false, rows, *attention),
         [&](const char *name, std::size_t bytes) { requirements.buffers.push_back({name, bytes, 256u, true}); });
     requirements.buffers.push_back(teamDescriptor());
     StageBufferContract contract;

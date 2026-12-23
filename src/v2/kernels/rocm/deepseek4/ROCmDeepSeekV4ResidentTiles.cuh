@@ -119,13 +119,12 @@ namespace llaminar2::deepseek4::rocm::tiles
     };
 
     /**
-     * @brief Dot products of one column per lane with up to 8 * Halves token rows.
-     * @param input First row of the tile, @p pitch FP32 words apart.
-     * @param live Rows that exist; missing rows repeat the last one and must not be published.
+     * @brief Dot products of one column per lane with 8 * Halves token rows.
+     * @param row Offset of each row from @p input in FP32 words; equal in all lanes.
      */
     template<DenseEncoding Encoding, unsigned Halves>
     __device__ __forceinline__ void denseTile(const DenseMatrix &matrix, unsigned column, const float *input,
-        unsigned pitch, unsigned live, float (&total)[kHalfRows * Halves])
+        const unsigned (&row)[kHalfRows * Halves], float (&total)[kHalfRows * Halves])
     {
         using Step = DenseStep<Encoding>;
         constexpr unsigned kRows = kHalfRows * Halves;
@@ -134,13 +133,8 @@ namespace llaminar2::deepseek4::rocm::tiles
         const auto *const weights = static_cast<const std::uint32_t *>(matrix.weights) +
             static_cast<std::size_t>(column) * (Encoding == DenseEncoding::FP32 ? reduction : reduction / 2u);
         float part[kRows], group[kRows];
-        unsigned row[kRows];
 #pragma unroll
-        for (unsigned r = 0u; r < kRows; ++r)
-        {
-            total[r] = group[r] = part[r] = 0.0f;
-            row[r] = min(r, live - 1u) * pitch;
-        }
+        for (unsigned r = 0u; r < kRows; ++r) total[r] = group[r] = part[r] = 0.0f;
         unsigned left = segment, segments = 0u; // Terms left in this segment, segments in this group.
         Step now, next;
         now.load(weights, 0u);
@@ -304,7 +298,10 @@ namespace llaminar2::deepseek4::rocm::tiles
         const unsigned column = firstColumn + threadIdx.x % kLanes;
         const auto run = [&]<unsigned Halves>() {
             float total[kHalfRows * Halves];
-            denseTile<Encoding, Halves>(matrix, min(column, columns - 1u), input, pitch, live, total);
+            unsigned row[kHalfRows * Halves]; // Missing rows repeat the last one and are not published.
+#pragma unroll
+            for (unsigned r = 0u; r < kHalfRows * Halves; ++r) row[r] = min(r, live - 1u) * pitch;
+            denseTile<Encoding, Halves>(matrix, min(column, columns - 1u), input, row, total);
             if (column >= columns) return;
 #pragma unroll
             for (unsigned r = 0u; r < kHalfRows * Halves; ++r)
@@ -312,6 +309,109 @@ namespace llaminar2::deepseek4::rocm::tiles
         };
         if (live > kHalfRows) run.template operator()<2u>();
         else run.template operator()<1u>();
+    }
+
+    /** @brief One dense projection in either row mode; returns its task count. */
+    template<bool SingleRow, DenseEncoding Encoding, class Publish>
+    __device__ __forceinline__ unsigned projectDense(const DenseMatrix &matrix, const float *input, unsigned pitch,
+        unsigned rows, WaveWorker worker, unsigned before, DenseRowScratch &scratch, Publish publish)
+    {
+        if constexpr (SingleRow)
+            return denseRow<Encoding>(matrix, input, worker, before, scratch,
+                [&](unsigned column, float value) { publish(0u, column, value); });
+        else
+        {
+            const unsigned rowTiles = tileCount(rows, kTileRows);
+            const unsigned tasks = rowTiles * tileCount(static_cast<unsigned>(matrix.columns), kLanes);
+            worker.each(tasks, before, [&](unsigned task) {
+                const unsigned first = task % rowTiles * kTileRows;
+                denseTask<Encoding>(matrix, task / rowTiles * kLanes,
+                    input + static_cast<std::size_t>(first) * pitch, pitch, min(rows - first, kTileRows),
+                    [&](unsigned r, unsigned column, float value) { publish(first + r, column, value); });
+            });
+            return tasks;
+        }
+    }
+
+    /** @brief Ordered group sums of one mix tile: [segment group][row][column]. */
+    struct MixScratch { float group[kSegmentGroup][kHalfRows][kLanes / 2u]; };
+
+    /**
+     * @brief The small FP32 hyper-connection mix: few columns over a very long row.
+     *
+     * One tile would keep a single wave busy for the whole reduction. The four
+     * waves of a group therefore evaluate two segment groups each, and the group
+     * adds them in the order of denseRow(), so both row modes agree bit for bit.
+     * @pre At most half a wave of columns.
+     */
+    template<bool SingleRow>
+    __device__ __forceinline__ void projectMixes(const DenseMatrix &matrix, const float *input, unsigned rows, float *output,
+        MixScratch &scratch, DenseRowScratch &rowScratch, ::llaminar2::rocm::ResidentTeam team)
+    {
+        if constexpr (SingleRow)
+        {
+            (void)denseRow<DenseEncoding::FP32>(matrix, input, WaveWorker(team), 0u, rowScratch,
+                [&](unsigned column, float value) { output[column] = value; });
+            return;
+        }
+        const auto columns = static_cast<unsigned>(matrix.columns), reduction = static_cast<unsigned>(matrix.reduction);
+        const unsigned segment = denseSegment(reduction), span = segment * kSegmentGroup, groups = tileCount(reduction, span);
+        const unsigned lane = threadIdx.x % kLanes, wave = uniform(threadIdx.x / kLanes);
+        const auto *const weights = static_cast<const float *>(matrix.weights) + static_cast<std::size_t>(min(lane, columns - 1u)) * reduction;
+        const auto *const source = uniform(input);
+#pragma unroll 1
+        for (unsigned first = team.rank * kHalfRows; first < rows; first += team.size * kHalfRows)
+        {
+            const unsigned live = min(rows - first, kHalfRows);
+#pragma unroll 1
+            for (unsigned g = wave; g < groups; g += kWaves)
+            {
+                float sum[kHalfRows], part[kHalfRows];
+#pragma unroll
+                for (unsigned r = 0u; r < kHalfRows; ++r) sum[r] = part[r] = 0.0f;
+                const unsigned end = min((g + 1u) * span, reduction);
+                unsigned left = segment;
+#pragma unroll 1
+                for (unsigned k = g * span; k < end; k += 8u)
+                {
+                    typedef float Eight __attribute__((ext_vector_type(8), aligned(4)));
+                    Eight x[kHalfRows];
+#pragma unroll
+                    for (unsigned r = 0u; r < kHalfRows; ++r)
+                        x[r] = scalarLoad<8u>(source + static_cast<std::size_t>(first + min(r, live - 1u)) * reduction + k);
+                    const float4 a = *reinterpret_cast<const float4 *>(weights + k), b = *reinterpret_cast<const float4 *>(weights + k + 4u);
+#pragma unroll
+                    for (unsigned t = 0u; t < 8u; ++t)
+                    {
+                        const float4 &q = t < 4u ? a : b;
+                        const float w = t % 4u == 0u ? q.x : t % 4u == 1u ? q.y : t % 4u == 2u ? q.z : q.w;
+#pragma unroll
+                        for (unsigned r = 0u; r < kHalfRows; ++r) part[r] = fmaf(w, x[r][t], part[r]);
+                    }
+                    left -= 8u;
+                    if (left && k + 8u < end) continue;
+                    left = segment;
+#pragma unroll
+                    for (unsigned r = 0u; r < kHalfRows; ++r)
+                    {
+                        sum[r] = __fadd_rn(sum[r], part[r]);
+                        part[r] = 0.0f;
+                    }
+                }
+                if (lane < columns)
+#pragma unroll
+                    for (unsigned r = 0u; r < kHalfRows; ++r) scratch.group[g][r][lane] = sum[r];
+            }
+            __syncthreads();
+#pragma unroll 1
+            for (unsigned cell = threadIdx.x; cell < live * columns; cell += kGroupThreads)
+            {
+                float value = 0.0f;
+                for (unsigned g = 0u; g < groups; ++g) value = __fadd_rn(value, scratch.group[g][cell / columns][cell % columns]);
+                output[first * columns + cell] = value;
+            }
+            __syncthreads();
+        }
     }
 
     // ------------------------------------------------------------------ routed experts

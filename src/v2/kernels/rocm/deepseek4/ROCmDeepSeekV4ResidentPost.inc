@@ -54,33 +54,11 @@ namespace
 
     union ResidentPostScratch
     {
-        float tree[::llaminar2::rocm::floating_projection::kOriginalBlockThreads];
         rocm_detail::HCReadScratch hc;
         tiles::DenseRowScratch rows;
+        tiles::MixScratch mixes;
         post_attention::ScoredPostAttentionScratch<kMaxPostExperts, kMaxPostTopK, rocm_detail::kThreads> routing;
     };
-
-    /** @brief One dense projection in either row mode; returns its task count. */
-    template<bool SingleRow, DenseEncoding Encoding, class Publish>
-    __device__ __forceinline__ unsigned projectDense(const DenseMatrix &matrix, const float *input, unsigned pitch,
-        unsigned rows, tiles::WaveWorker worker, unsigned before, tiles::DenseRowScratch &scratch, Publish publish)
-    {
-        if constexpr (SingleRow)
-            return tiles::denseRow<Encoding>(matrix, input, worker, before, scratch,
-                [&](unsigned column, float value) { publish(0u, column, value); });
-        else
-        {
-            const unsigned rowTiles = tiles::tileCount(rows, tiles::kTileRows);
-            const unsigned tasks = rowTiles * tiles::tileCount(static_cast<unsigned>(matrix.columns), tiles::kLanes);
-            worker.each(tasks, before, [&](unsigned task) {
-                const unsigned first = task % rowTiles * tiles::kTileRows;
-                tiles::denseTask<Encoding>(matrix, task / rowTiles * tiles::kLanes,
-                    input + static_cast<std::size_t>(first) * pitch, pitch, min(rows - first, tiles::kTileRows),
-                    [&](unsigned r, unsigned column, float value) { publish(first + r, column, value); });
-            });
-            return tasks;
-        }
-    }
 
     /** @brief Grouped low-rank and full output projection, with the hyper-connection write of each finished cell. */
     template<bool SingleRow, DenseEncoding Encoding>
@@ -95,15 +73,15 @@ namespace
         unsigned before = 0u;
 #pragma unroll 1
         for (unsigned g = 0u; g < groups; ++g)
-            before += projectDense<SingleRow, Encoding>(
+            before += tiles::projectDense<SingleRow, Encoding>(
                 {static_cast<const std::uint8_t *>(low.weight) + g * weightBytes, low.rank, low.groupWidth, Encoding},
-                low.input + static_cast<std::size_t>(g) * width, groups * width, rows, worker, before, scratch,
+                low.input + static_cast<std::size_t>(g) * static_cast<std::size_t>(a.rows.rows) * width, width, rows, worker, before, scratch,
                 [&](unsigned row, unsigned column, float value) {
                     low.output[static_cast<std::size_t>(row) * reduced + g * rank + column] = value;
                 });
         team.sync();
         const auto hidden = static_cast<unsigned>(a.output.columns);
-        (void)projectDense<SingleRow, Encoding>(a.output, low.output, reduced, rows, worker, 0u, scratch,
+        (void)tiles::projectDense<SingleRow, Encoding>(a.output, low.output, reduced, rows, worker, 0u, scratch,
             [&](unsigned row, unsigned column, float value) {
                 a.projection[static_cast<std::size_t>(row) * hidden + column] = value;
                 rocm_detail::publishHCColumn(a.attentionWrite, row, static_cast<int>(column), value);
@@ -112,10 +90,12 @@ namespace
     }
 
     /** @brief Feed-forward hyper-connection read; also quantises each normalized row for the experts. */
+    template<bool SingleRow>
     __device__ __forceinline__ void publishFeedForwardRead(const ResidentPostArgs &a, unsigned rows,
         ResidentPostScratch &scratch, ResidentTeam team)
     {
-        projectMixes({a.mix, const_cast<float *>(a.read.mixes)}, a.read.trunk, rows, scratch.tree, team);
+        tiles::projectMixes<SingleRow>(a.mix, a.read.trunk, rows, const_cast<float *>(a.read.mixes), scratch.mixes, scratch.rows, team);
+        team.sync();
         const auto hidden = static_cast<unsigned>(a.read.hidden);
         for (unsigned row = team.rank; row < rows; row += team.size)
         {
@@ -355,17 +335,17 @@ namespace
         const auto hidden = static_cast<unsigned>(a.read.hidden);
         const auto &s = a.shared;
         publishAttentionOutput<SingleRow, Encoding>(a, rows, scratch.rows, team);
-        publishFeedForwardRead(a, rows, scratch, team);
+        publishFeedForwardRead<SingleRow>(a, rows, scratch, team);
 
         // Router scores and the shared expert's first half read the same normalized rows.
-        unsigned before = projectDense<SingleRow, Encoding>(a.gate, a.read.output, hidden, rows, worker, 0u, scratch.rows,
+        unsigned before = tiles::projectDense<SingleRow, Encoding>(a.gate, a.read.output, hidden, rows, worker, 0u, scratch.rows,
             [&](unsigned row, unsigned expert, float value) { a.routes.logits[static_cast<std::size_t>(row) * a.experts + expert] = value; });
         const auto sharedWidth = static_cast<unsigned>(s.gate.columns);
         if (s.output)
         {
-            before += projectDense<SingleRow, Encoding>(s.gate, a.read.output, hidden, rows, worker, before, scratch.rows,
+            before += tiles::projectDense<SingleRow, Encoding>(s.gate, a.read.output, hidden, rows, worker, before, scratch.rows,
                 [&](unsigned row, unsigned column, float value) { s.gateRows[static_cast<std::size_t>(row) * sharedWidth + column] = value; });
-            (void)projectDense<SingleRow, Encoding>(s.up, a.read.output, hidden, rows, worker, before, scratch.rows,
+            (void)tiles::projectDense<SingleRow, Encoding>(s.up, a.read.output, hidden, rows, worker, before, scratch.rows,
                 [&](unsigned row, unsigned column, float value) { s.upRows[static_cast<std::size_t>(row) * sharedWidth + column] = value; });
         }
         team.sync();
@@ -380,7 +360,7 @@ namespace
         // The shared expert's second half fills the phase of the routed first half.
         before = 0u;
         if (s.output)
-            before = projectDense<SingleRow, Encoding>(s.down, s.gateRows, sharedWidth, rows, worker, 0u, scratch.rows,
+            before = tiles::projectDense<SingleRow, Encoding>(s.down, s.gateRows, sharedWidth, rows, worker, 0u, scratch.rows,
                 [&](unsigned row, unsigned column, float value) { s.output[static_cast<std::size_t>(row) * hidden + column] = value; });
         projectRoutedGateUp<SingleRow, FourBit>(a, tileTotal, worker, before);
         team.sync();
@@ -517,7 +497,7 @@ ResidentPostProgram ResidentPostProgram::prepare(DeviceId device, const Resident
     const auto expertWaves = static_cast<std::size_t>(std::min<std::size_t>(routes, x.count + routes / tiles::kTileRows)) * outer / tiles::kLanes;
     const auto denseWaves = single ? outer / 2u
         : static_cast<std::size_t>(tiles::tileCount(static_cast<unsigned>(rows), tiles::kTileRows)) * (outer + 2u * sharedColumns) / tiles::kLanes;
-    const auto work = std::max({expertWaves / tiles::kWaves, denseWaves / tiles::kWaves, rows * b.mix.columns, std::size_t{1}});
+    const auto work = std::max({expertWaves / tiles::kWaves, denseWaves / tiles::kWaves, rows, std::size_t{1}});
     return ResidentPostProgram(std::make_shared<const Impl>(Impl{a, native, b.team,
         static_cast<unsigned>(std::min<std::size_t>(work, native.maximumGrid()))}));
 }

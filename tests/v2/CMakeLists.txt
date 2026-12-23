@@ -1720,7 +1720,7 @@ if(HAVE_ROCM)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4KernelCorpus)
     add_v2_test(V2_Integration_ROCm_DeepSeekV4ResidentLayerReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
-            --gtest_filter=*ROCmDeepSeekV4ResidentLayer.*
+            --gtest_filter=*ROCmDeepSeekV4Resident*
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;GraphCapture;Replay;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)

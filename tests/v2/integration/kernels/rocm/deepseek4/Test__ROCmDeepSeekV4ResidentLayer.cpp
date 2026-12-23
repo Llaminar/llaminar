@@ -113,7 +113,7 @@ private:
     std::size_t nodes_ = 0;
 };
 
-class ROCmDeepSeekV4ResidentLayer : public ::testing::TestWithParam<DenseEncoding>
+class ROCmDeepSeekV4ResidentFixture : public ::testing::Test
 {
 protected:
     static constexpr int kCapacity = 40, kLive = 23, kHC = 4, kHidden = 256;
@@ -204,6 +204,9 @@ protected:
     std::vector<std::shared_ptr<void>> owned_;
     std::mt19937 rng_{20261223u};
 };
+
+class ROCmDeepSeekV4ResidentLayer : public ROCmDeepSeekV4ResidentFixture, public ::testing::WithParamInterface<DenseEncoding> {};
+class ROCmDeepSeekV4ResidentAttention : public ROCmDeepSeekV4ResidentFixture {};
 
 /** @test Layer start with both compact streams: a counted chunk equals its rows decoded one by one. */
 TEST_P(ROCmDeepSeekV4ResidentLayer, IngressChunkEqualsSingleRowsAndHostModel)
@@ -424,7 +427,13 @@ TEST_P(ROCmDeepSeekV4ResidentLayer, PostChunkEqualsSingleRowsAndHostModel)
         const auto part = [&](const std::vector<float> &all, std::size_t width) {
             return std::vector<float>(all.begin() + std::ptrdiff_t(from * width), all.begin() + std::ptrdiff_t((from + rows) * width));
         };
-        b.attention.set(part(hAttention, groups * groupWidth));
+        // The attention program stores its output group by group.
+        std::vector<float> grouped(std::size_t(rows) * groups * groupWidth);
+        for (int r = 0; r < rows; ++r)
+            for (int g = 0; g < groups; ++g)
+                std::copy_n(hAttention.begin() + (std::ptrdiff_t(from + r) * groups + g) * groupWidth, groupWidth,
+                    grouped.begin() + (std::ptrdiff_t(g) * rows + r) * groupWidth);
+        b.attention.set(grouped);
         b.trunk.set(part(hTrunk, flat));
         b.post.set(part(hPostIn, kHC));
         b.comb.set(part(hCombIn, kHC * kHC));
@@ -562,6 +571,121 @@ TEST_P(ROCmDeepSeekV4ResidentLayer, PostChunkEqualsSingleRowsAndHostModel)
     expectNear(shared, hShared, 1e-3f, "shared expert");
     // Activation codes are discrete, so a rounding difference can move one code by one step.
     expectNear(routed, hRouted, 0.02f * routedSize, "routed experts");
+}
+
+/** @test Shortlist, attention and window writes: a counted chunk equals its rows decoded one by one, and the CPU kernels. */
+TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
+{
+    // Two head tiles with the second one partly empty, a window that wraps inside the chunk, and more blocks than the shortlist keeps.
+    constexpr int heads = 96, dim = 128, ropeDim = 64, window = 16, start = 37, ratio = 4, poolRows = 32, groupHeads = 12, indexHeads = 4;
+    const PackedKVEntryFormat format{dim, ropeDim};
+    const PackedIndexerKeyFormat keyFormat{128};
+    const RopePolicy rope{.ropeDim = ropeDim};
+    std::vector<std::int32_t> hPositions(kCapacity);
+    std::iota(hPositions.begin(), hPositions.end(), start);
+    const std::vector<std::int32_t> still(std::size_t(start) + kCapacity, 0);
+    /** Values that survive packing exactly. */
+    const auto stored = [&](int rows, int width, int tail, ActivationQuant quant) {
+        auto v = noise(std::size_t(rows) * width, 1.0f);
+        cpu_->headNormRope({{rows, nullptr}, 1, width, false, 1e-6f, nullptr, {.ropeDim = tail}, false, quant, still.data(), v.data()}, nullptr);
+        return v;
+    };
+    const auto history = stored(start, dim, ropeDim, ActivationQuant::FP8NopeBF16Rope), chunkKV = stored(kCapacity, dim, ropeDim, ActivationQuant::FP8NopeBF16Rope);
+    const auto blocks = stored(poolRows, dim, ropeDim, ActivationQuant::FP8NopeBF16Rope), keys = stored(poolRows, 128, 0, ActivationQuant::HadamardFP4);
+    const auto indexQuery = stored(kCapacity * indexHeads, 128, 0, ActivationQuant::HadamardFP4);
+    const auto query = noise(std::size_t(kCapacity) * heads * dim, 0.5f), sinks = noise(heads, 1.0f), indexWeights = noise(kCapacity * indexHeads, 1.0f);
+    std::vector<std::uint8_t> ring0(std::size_t(window) * format.entryBytes()), pool(std::size_t(poolRows) * format.entryBytes()), keyPool(std::size_t(poolRows) * keyFormat.entryBytes());
+    for (int p = start - window; p < start; ++p) qat::packKVEntry(format, history.data() + std::size_t(p) * dim, ring0.data() + std::size_t(p % window) * format.entryBytes());
+    for (int b = 0; b < poolRows; ++b)
+    {
+        qat::packKVEntry(format, blocks.data() + std::size_t(b) * dim, pool.data() + std::size_t(b) * format.entryBytes());
+        qat::packIndexerKey(keyFormat, keys.data() + std::size_t(b) * 128, keyPool.data() + std::size_t(b) * keyFormat.entryBytes());
+    }
+    Device<float> dSinks(sinks, stream_);
+    Device<std::uint8_t> dPool(pool, stream_), dKeyPool(keyPool, stream_);
+
+    for (const auto access : {CompressedAccess::None, CompressedAccess::All, CompressedAccess::Selected})
+    {
+        SCOPED_TRACE("access " + std::to_string(static_cast<int>(access)));
+        const int topK = access == CompressedAccess::Selected ? 6 : 0;
+        struct Bank
+        {
+            native::AttentionLayout layout;
+            Device<float> query, kv, output, indexQuery, indexWeights, indexScores, bank, scores, folds;
+            Device<std::uint8_t> ring;
+            Device<std::int32_t> positions, selected;
+            Device<std::uint32_t> lists;
+            Bank(int rows, const native::AttentionLayout &l, const std::vector<std::uint8_t> &ring0, hipStream_t s)
+                : layout(l), query(std::size_t(rows) * heads * dim, s), kv(rows * dim, s), output(std::size_t(rows) * heads * dim, s),
+                  indexQuery(rows * indexHeads * 128, s), indexWeights(rows * indexHeads, s), indexScores(8 * poolRows, s), bank(l.bankCells(), s),
+                  scores(l.scoreCells(), s), folds(l.foldCells(), s), ring(ring0, s), positions(rows, s), selected(rows * 6, s), lists(l.listCells(), s) {}
+        };
+        const auto args = [&](RowExtent rows, auto *positions, auto *q, auto *kv, auto *ring, auto *poolRecords, auto *selected, auto *sink, auto *out) {
+            return SparseAttentionArgs{.extent = rows, .heads = heads, .format = format, .window = window, .ratio = access == CompressedAccess::None ? 0 : ratio,
+                .topK = topK, .access = access, .scale = 0.1f, .rope = rope, .positions = positions, .query = q, .chunkKV = kv, .rawRing = ring,
+                .pool = access == CompressedAccess::None ? nullptr : poolRecords, .selected = topK ? selected : nullptr, .sinks = sink, .output = out};
+        };
+        const auto shortlist = [&](RowExtent rows, auto *positions, auto *q, auto *w, auto *records, auto *scores, auto *selected, int scoreRows) {
+            return IndexerTopKArgs{.extent = rows, .heads = indexHeads, .format = keyFormat, .ratio = ratio, .topK = topK, .poolRows = poolRows, .scoreRows = scoreRows,
+                .positions = positions, .query = q, .weights = w, .weightScale = 0.1f, .pool = records, .scores = scores, .selected = selected};
+        };
+        const auto bind = [&](Bank &b, int rows, bool counted) {
+            const RowExtent extent{rows, counted ? live_->data() : nullptr};
+            const auto span = [](auto &d) { return std::span{d.data(), d.size()}; };
+            native::NativeAttentionBinding out{.rows = counted ? DeviceRowRange::deviceCounted(rows, *live_) : DeviceRowRange::fullyActive(1),
+                .attention = args(extent, b.positions.data(), b.query.data(), b.kv.data(), b.ring.data(), dPool.data(), b.selected.data(), dSinks.data(), b.output.data()),
+                .raw = {extent, format, window, b.positions, b.kv, b.ring}, .indexer = {},
+                .phase = counted ? native::NativeAttentionPhase::CountedPrefill : native::NativeAttentionPhase::FixedDecodePosition, .team = *team_,
+                .poolRows = access == CompressedAccess::None ? 0 : poolRows, .outputGroupHeads = groupHeads, .bank = span(b.bank), .lists = span(b.lists),
+                .scores = span(b.scores), .folds = span(b.folds)};
+            if (topK) out.indexer = shortlist(extent, b.positions.data(), b.indexQuery.data(), b.indexWeights.data(), dKeyPool.data(), b.indexScores.data(), b.selected.data(), counted ? 8 : 1);
+            return out;
+        };
+        const auto load = [&](Bank &b, int from, int rows) {
+            const auto part = [&](const auto &all, std::size_t width) {
+                return std::remove_cvref_t<decltype(all)>(all.begin() + std::ptrdiff_t(from * width), all.begin() + std::ptrdiff_t((from + rows) * width));
+            };
+            b.query.set(part(query, heads * dim)); b.kv.set(part(chunkKV, dim)); b.positions.set(part(hPositions, 1));
+            b.indexQuery.set(part(indexQuery, indexHeads * 128)); b.indexWeights.set(part(indexWeights, indexHeads));
+        };
+        const auto layout = [&](bool single, int rows) { return native::AttentionLayout::of(single, rows, heads, dim, window, access, poolRows, topK); };
+        Bank chunk(kCapacity, layout(false, kCapacity), ring0, stream_), row(1, layout(true, 1), ring0, stream_);
+        const auto prefill = native::NativeAttentionProgram::prepare(device_, bind(chunk, kCapacity, true), kGeneration);
+        const auto decode = native::NativeAttentionProgram::prepare(device_, bind(row, 1, false), kGeneration);
+        const Captured prefillGraph(stream_, [&] { prefill.record(stream_, kGeneration); }), decodeGraph(stream_, [&] { decode.record(stream_, kGeneration); });
+        load(chunk, 0, kCapacity);
+        prefillGraph.replay();
+        const auto stored_ = chunk.output.get();
+        std::vector<float> output(std::size_t(kLive) * heads * dim), single;
+        for (int r = 0; r < kLive; ++r)
+            for (int h = 0; h < heads; ++h)
+                std::copy_n(stored_.begin() + ((std::ptrdiff_t(h / groupHeads) * kCapacity + r) * groupHeads + h % groupHeads) * dim, dim,
+                    output.begin() + (std::ptrdiff_t(r) * heads + h) * dim);
+        for (int r = 0; r < kLive; ++r)
+        {
+            load(row, r, 1);
+            decodeGraph.replay();
+            const auto v = row.output.get();
+            single.insert(single.end(), v.begin(), v.end());
+        }
+        expectBytes(output, single, "attention output");
+        expectBytes(chunk.ring.get(), row.ring.get(), "raw window");
+
+        std::vector<std::int32_t> hSelected(std::size_t(kLive) * std::max(topK, 1), -1);
+        const RowExtent all{kLive, nullptr};
+        if (topK)
+        {
+            std::vector<float> hScores(std::size_t(kLive) * poolRows);
+            cpu_->indexerTopK(shortlist(all, hPositions.data(), indexQuery.data(), indexWeights.data(), keyPool.data(), hScores.data(), hSelected.data(), kLive), nullptr);
+            expectBytes(chunk.selected.get(hSelected.size()), hSelected, "shortlist");
+        }
+        std::vector<float> expected(output.size());
+        cpu_->sparseAttention(args(all, hPositions.data(), query.data(), chunkKV.data(), ring0.data(), pool.data(), hSelected.data(), sinks.data(), expected.data()), nullptr);
+        expectNear(output, expected, 2e-5f, "attention output against the CPU");
+        auto ring = ring0;
+        cpu_->rawStore({all, format, window, hPositions.data(), chunkKV.data(), ring.data()}, nullptr);
+        expectBytes(chunk.ring.get(), ring, "raw window against the CPU");
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Encodings, ROCmDeepSeekV4ResidentLayer, ::testing::Values(DenseEncoding::FP32, DenseEncoding::BF16),

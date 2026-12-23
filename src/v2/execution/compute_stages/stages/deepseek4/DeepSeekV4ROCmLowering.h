@@ -36,6 +36,7 @@ namespace llaminar2::deepseek4
     {
         std::optional<GraphNodeRef> shortlist;
         GraphNodeRef attention, rawStore;
+        GraphNodeRef grouped; ///< Only reader of the attention output; fixes its row order.
     };
 
     /** @brief The output projections and both residual writes that bound the post-attention region. */

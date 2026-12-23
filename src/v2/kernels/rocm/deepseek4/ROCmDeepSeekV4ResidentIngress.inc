@@ -4,7 +4,6 @@
  */
 #include "ROCmDeepSeekV4ResidentIngress.h"
 #include "ROCmDeepSeekV4ResidentTiles.cuh"
-#include "kernels/rocm/gemm/ROCmOriginalFloatingProjectionTile.cuh"
 
 #include <algorithm>
 #include <stdexcept>
@@ -41,29 +40,11 @@ namespace
 
     union ResidentIngressScratch
     {
-        float tree[::llaminar2::rocm::floating_projection::kOriginalBlockThreads];
         rocm_detail::HCReadScratch hc;
         rocm_detail::HeadNormRopeTileScratch head;
         tiles::DenseRowScratch rows;
+        tiles::MixScratch mixes;
     };
-
-    /** @brief The small FP32 hyper-connection mix: one group per (row, output), fixed 256-lane tree. */
-    __device__ __forceinline__ void projectMixes(const IngressProjection &mix, const float *input, unsigned rows,
-        float (&scratch)[::llaminar2::rocm::floating_projection::kOriginalBlockThreads], ResidentTeam team)
-    {
-        namespace fp = ::llaminar2::rocm::floating_projection;
-        const auto columns = static_cast<unsigned>(mix.matrix.columns), reduction = static_cast<unsigned>(mix.matrix.reduction);
-        for (unsigned task = team.rank; task < rows * columns; task += team.size)
-        {
-            const float *const x = input + static_cast<std::size_t>(task / columns) * reduction;
-            const auto weight = static_cast<std::size_t>(task % columns) * reduction;
-            const float value = fp::originalBlockDot(static_cast<int>(reduction), [&](int k) { return x[k]; },
-                [&](int k) { return static_cast<const float *>(mix.matrix.weights)[weight + k]; }, scratch);
-            if (!threadIdx.x) mix.output[task] = value;
-            __syncthreads();
-        }
-        team.sync();
-    }
 
     /** @brief Evaluate all projections of one phase. */
     template<bool SingleRow, DenseEncoding Encoding, unsigned Slots>
@@ -76,27 +57,90 @@ namespace
         for (unsigned i = 0u; i < wave.count; ++i)
         {
             const auto &p = wave.work[i];
-            if constexpr (SingleRow)
-                before += tiles::denseRow<Encoding>(p.matrix, input, worker, before, scratch,
-                    [&](unsigned column, float value) { p.output[column] = value; });
-            else
-            {
-                const unsigned rowTiles = tiles::tileCount(rows, tiles::kTileRows);
-                const auto pitch = static_cast<unsigned>(p.matrix.reduction), columns = static_cast<unsigned>(p.matrix.columns);
-                const unsigned tasks = rowTiles * tiles::tileCount(columns, tiles::kLanes);
-                worker.each(tasks, before, [&](unsigned task) {
-                    // Neighbouring tasks share weights, so all rows meet a column tile while it is cached.
-                    const unsigned first = task % rowTiles * tiles::kTileRows;
-                    tiles::denseTask<Encoding>(p.matrix, task / rowTiles * tiles::kLanes,
-                        input + static_cast<std::size_t>(first) * pitch, pitch, min(rows - first, tiles::kTileRows),
-                        [&](unsigned r, unsigned column, float value) {
-                            p.output[static_cast<std::size_t>(first + r) * columns + column] = value;
-                        });
-                });
-                before += tasks;
-            }
+            const auto columns = static_cast<std::size_t>(p.matrix.columns);
+            before += tiles::projectDense<SingleRow, Encoding>(p.matrix, input, static_cast<unsigned>(p.matrix.reduction), rows, worker,
+                before, scratch, [&](unsigned row, unsigned column, float value) { p.output[row * columns + column] = value; });
         }
         team.sync();
+    }
+
+    /** @return Whether one wave can transform a head with its channels spread over the lanes. */
+    __device__ __host__ inline bool transformsByWave(const HeadNormRopeArgs &h)
+    {
+        const auto lanes = static_cast<int>(tiles::kLanes);
+        if (h.headDim % lanes || h.rope.ropeDim % lanes) return false;
+        return h.quant == ActivationQuant::None || (h.quant == ActivationQuant::HadamardFP4 && h.headDim == 2 * lanes && !h.normalize);
+    }
+
+    /** @brief Rotate the channel pair that two neighbouring lanes hold. */
+    __device__ __forceinline__ float rotateChannel(const HeadNormRopeArgs &h, unsigned row, float x, unsigned tailChannel)
+    {
+        const float other = __shfl_xor_sync(~0ull, x, 1, tiles::kLanes);
+        const float angle = static_cast<float>(h.positions[row]) * math::ropeFrequency(h.rope, static_cast<int>(tailChannel / 2u));
+        const float c = cosf(angle), s = h.inverse ? -sinf(angle) : sinf(angle);
+        return tailChannel % 2u ? other * s + x * c : x * c - other * s;
+    }
+
+    /** @brief RMS norm, gain and RoPE of one head. */
+    __device__ __forceinline__ void transformHead(const HeadNormRopeArgs &h, unsigned row, unsigned head)
+    {
+        const auto dim = static_cast<unsigned>(h.headDim), plain = dim - static_cast<unsigned>(h.rope.ropeDim);
+        const unsigned lane = threadIdx.x % tiles::kLanes;
+        auto *const values = h.data + (static_cast<std::size_t>(row) * h.heads + head) * dim;
+        float inverse = 1.0f;
+        if (h.normalize)
+        {
+            float sum = 0.0f;
+#pragma unroll 4
+            for (unsigned d = lane; d < dim; d += tiles::kLanes) sum = fmaf(values[d], values[d], sum);
+#pragma unroll
+            for (int stride = static_cast<int>(tiles::kLanes) / 2; stride > 0; stride /= 2)
+                sum = __fadd_rn(sum, __shfl_xor_sync(~0ull, sum, stride, tiles::kLanes));
+            inverse = rocm_detail::originalRMSInverse(sum, h.headDim, h.eps);
+        }
+#pragma unroll 1
+        for (unsigned d = lane; d < dim; d += tiles::kLanes)
+        {
+            float x = values[d];
+            if (h.normalize) x = x * inverse * (h.gain ? h.gain[d] : 1.0f);
+            if (d >= plain) x = rotateChannel(h, row, x, d - plain); // Whole waves: plain is a multiple of the lanes.
+            values[d] = x;
+        }
+    }
+
+    /** @brief RoPE, Hadamard and FP4 rounding of one index head; the butterflies stay inside the wave. */
+    __device__ __forceinline__ void transformIndexHead(const HeadNormRopeArgs &h, unsigned row, unsigned head)
+    {
+        constexpr auto kWave = ~0ull;
+        const unsigned lane = threadIdx.x % tiles::kLanes, plain = static_cast<unsigned>(h.headDim - h.rope.ropeDim);
+        auto *const values = h.data + (static_cast<std::size_t>(row) * h.heads + head) * h.headDim;
+        const auto turned = [&](unsigned channel) __attribute__((always_inline)) {
+            const float x = values[channel];
+            return channel < plain ? x : rotateChannel(h, row, x, channel - plain);
+        };
+        float low = turned(lane), high = turned(lane + tiles::kLanes);
+#pragma unroll
+        for (unsigned width = 1u; width < tiles::kLanes; width *= 2u)
+        {
+            const auto fly = [&](float x) __attribute__((always_inline)) {
+                const float other = __shfl_xor_sync(kWave, x, width, tiles::kLanes);
+                return lane & width ? qat::subRn(other, x) : qat::addRn(x, other);
+            };
+            low = fly(low);
+            high = fly(high);
+        }
+        const float sum = qat::addRn(low, high), difference = qat::subRn(low, high), scale = qat::hadamardScale(h.headDim);
+        const auto publish = [&](float x, unsigned channel) __attribute__((always_inline)) {
+            x = qat::mulRn(x, scale);
+            float most = fabsf(x);
+#pragma unroll
+            for (int stride = static_cast<int>(kFP4BlockSize) / 2; stride > 0; stride /= 2)
+                most = fmaxf(most, __shfl_xor_sync(kWave, most, stride, tiles::kLanes));
+            const int k = qat::fp4ScaleExponent(most);
+            values[channel] = qat::mulRn(qat::decodeE2M1(qat::encodeE2M1(qat::mulRn(x, qat::exp2i(-k)))), qat::exp2i(k));
+        };
+        publish(sum, lane);
+        publish(difference, lane + tiles::kLanes);
     }
 
     /** @brief Publish completed blocks from the old carry, then replace the surviving carry slots. */
@@ -145,7 +189,8 @@ namespace
             team.leave();
             return;
         }
-        projectMixes(a.mixes, a.read.trunk, rows, scratch.tree, team);
+        tiles::projectMixes<SingleRow>(a.mixes.matrix, a.read.trunk, rows, a.mixes.output, scratch.mixes, scratch.rows, team);
+        team.sync();
         for (unsigned row = team.rank; row < rows; row += team.size)
         {
             rocm_detail::executeHCReadRow(a.read, static_cast<int>(row), scratch.hc);
@@ -162,8 +207,19 @@ namespace
         }
         team.sync();
         projectWave<SingleRow, Encoding>(a.narrow, a.bottleneck.data, rows, scratch.rows, team);
-        const unsigned primary = rows * static_cast<unsigned>(a.queryFinish.heads);
-        const unsigned heads = primary + rows * static_cast<unsigned>(a.indexFinish.heads);
+        const bool byWave = transformsByWave(a.queryFinish), indexByWave = transformsByWave(a.indexFinish);
+        const auto queryHeads = static_cast<unsigned>(a.queryFinish.heads), indexHeads = static_cast<unsigned>(a.indexFinish.heads);
+        const tiles::WaveWorker worker(team);
+        if (byWave)
+            worker.each(rows * queryHeads, 0u, [&](unsigned task) __attribute__((always_inline))
+                { transformHead(a.queryFinish, task / queryHeads, task % queryHeads); });
+        if (indexByWave)
+            worker.each(rows * indexHeads, byWave ? rows * queryHeads : 0u, [&](unsigned task) __attribute__((always_inline))
+                { transformIndexHead(a.indexFinish, task / indexHeads, task % indexHeads); });
+        __syncthreads();
+        // Head shapes without a wave transform use one whole group per head.
+        const unsigned primary = byWave ? 0u : rows * queryHeads;
+        const unsigned heads = primary + (indexByWave ? 0u : rows * indexHeads);
         for (unsigned task = team.rank; task < heads; task += team.size)
         {
             const bool index = task >= primary;
@@ -259,7 +315,9 @@ ResidentIngressProgram ResidentIngressProgram::prepare(DeviceId device, const Re
     else select.template operator()<false>();
     const auto native = ResidentTeamBoundary::prepare(device, fn, rocm_detail::kThreads, workspaceGeneration, reserve);
     const auto rows = static_cast<unsigned>(b.rows.rows);
-    unsigned work = rows * std::max(static_cast<unsigned>(b.mixes.matrix.columns), static_cast<unsigned>(a.queryFinish.heads + a.indexFinish.heads));
+    unsigned work = 2u * rows;
+    for (const auto *h : {&a.queryFinish, &a.indexFinish})
+        work = std::max(work, rows * static_cast<unsigned>(h->heads) / (transformsByWave(*h) ? tiles::kWaves : 1u));
     const auto waves = [&](const auto &wave) {
         unsigned tasks = 0u;
         for (unsigned i = 0u; i < wave.count; ++i)

@@ -1664,7 +1664,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto resident = decode_row ? deepseek4::ROCmResidentRows{*decode_row} : deepseek4::ROCmResidentRows{*rocm_rows};
         deepseek4::lowerROCmAttentionIngress(graph, resident, std::move(*ingress));
         frontiers.attention_node = deepseek4::lowerROCmAttention(graph, resident,
-            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)}).name();
+            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store), composer.ref(wo_a)}).name();
     }
 #endif
     graph.setTerminalNode(terminal);

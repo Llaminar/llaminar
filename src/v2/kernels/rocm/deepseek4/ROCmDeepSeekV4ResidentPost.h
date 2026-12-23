@@ -72,7 +72,7 @@ namespace llaminar2::deepseek4::rocm
     struct ResidentPostBinding
     {
         RowExtent rows; ///< One exact row, or a retained bucket with a device-owned live count.
-        GroupedProjectionArgs lowRank;
+        GroupedProjectionArgs lowRank; ///< Input order is [groups, row capacity, groupWidth], as the attention program stores it.
         DenseMatrix output;
         float *projection = nullptr;
         HCWriteArgs attentionWrite;
