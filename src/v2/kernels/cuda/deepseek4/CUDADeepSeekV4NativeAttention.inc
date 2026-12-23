@@ -901,6 +901,36 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
 }
 
+VerifierUndoLayer NativeAttentionProgram::committedAttentionState() const
+{
+    const auto &p = *impl_;
+    if (!std::holds_alternative<PreSumArguments>(p.preSum)) throw std::logic_error("DeepSeek-V4 attention: only a fixed decode row names its committed state");
+    const auto &ingress = std::get<PreSumArguments>(p.preSum).ingress;
+    VerifierUndoLayer u{.ring = const_cast<std::uint8_t *>(reinterpret_cast<const std::uint8_t *>(p.attention.rawRing)),
+        .entryBytes = static_cast<std::uint32_t>(p.attention.format.entryBytes()), .window = static_cast<std::uint32_t>(p.attention.window)};
+    if (const auto &s = ingress.compressedAttention; s.pool.pool)
+    {
+        u.attentionKV = s.stateKV;
+        u.attentionScore = s.stateScore;
+        u.attentionRows = static_cast<std::uint32_t>(s.pool.geometry.stateRows());
+        u.attentionWidth = static_cast<std::uint32_t>(s.pool.geometry.projectionWidth());
+    }
+    if (const auto &s = ingress.compressedIndexer; s.pool.pool)
+    {
+        u.indexerKV = s.stateKV;
+        u.indexerScore = s.stateScore;
+        u.indexerRows = static_cast<std::uint32_t>(s.pool.geometry.stateRows());
+        u.indexerWidth = static_cast<std::uint32_t>(s.pool.geometry.projectionWidth());
+    }
+    return u;
+}
+
+const std::int32_t *NativeAttentionProgram::decodePosition() const
+{
+    if (!std::holds_alternative<PreSumArguments>(impl_->preSum)) throw std::logic_error("DeepSeek-V4 attention: only a fixed decode row has one position");
+    return impl_->attention.positions;
+}
+
 void NativeAttentionProgram::record(void *stream, std::uint64_t generation) const
 {
 #if CUDART_VERSION >= 13000

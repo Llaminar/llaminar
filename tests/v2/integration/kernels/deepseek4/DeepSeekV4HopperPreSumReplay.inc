@@ -38,8 +38,9 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionFlowReplay)
 }
 
 /**
- * @test The pre-attention dataflow for several rows against serial decode: one launch for rows at consecutive positions must leave every result
- *       of every row and the whole committed state exactly as the one-row dataflow leaves them when it is launched once per row.
+ * @test The pre-attention grids of several rows against serial decode: one recorded forward for rows at consecutive positions must leave every
+ *       result of every row and the whole committed state exactly as the one-row dataflow leaves them when it is launched once per row, and
+ *       after the restore of rejected rows the committed state must be the one that serial decode of the kept rows leaves.
  *
  * The rows share the weights, the raw ring and the compressor state of one layer, and each has its own activations, position and bank. The
  * start positions make the rows cross the ends of 4-row and 128-row intervals, the wrap of the raw ring and the end of the context. All three
@@ -138,7 +139,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         }
     };
     DeviceBuffer<std::int32_t> positions(most);
-    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank)), table(backend::NativeAttentionRowsProgram::tableBytes(most));
+    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank));
     DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
 
     for (const int ratio : {0, 128, 4})
@@ -298,7 +299,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 }
             return image;
         };
-        const auto undoBytes = backend::NativeAttentionRowsProgram::committedState(programs[0]).bytes(most);
+        const auto undoBytes = programs[0].committedAttentionState().bytes(most);
         DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
         DeviceBuffer<std::int32_t> kept(1);
         for (const unsigned count : {1u, 3u, most})
@@ -306,14 +307,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
             const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count),
-                std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count},
-                std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, stream_, generation);
+                std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, generation);
             ASSERT_EQ(program.rows(), count);
             llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
             ASSERT_TRUE(grouped.beginCapture());
             program.record(stream_, generation);
             ASSERT_TRUE(grouped.endCapture());
-            ASSERT_EQ(grouped.computeNodeCount(), 1u);
             ASSERT_TRUE(grouped.instantiate());
             for (const int start : {0, 2, 123, 2045, 32764, context - int(most)})
             {
