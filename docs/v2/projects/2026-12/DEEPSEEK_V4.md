@@ -608,10 +608,13 @@ a controlled estimate of net savings or a comparison to GPU-only throughput.
 
 ### Expert movement on mixed placement, timed (2026-12-23)
 
-**Dynamic placement is not shown to pay for itself.** It saved HTTP time in 22 of 24 pairs over two
-campaigns, but the pre-registered test (dynamic faster than static in all six pairs of each
-workload, measured from the first request to process exit) failed in both campaigns: in both
-workloads of the first, in the changing workload of the second. Neither campaign ran on an idle host.
+**Dynamic placement is not shown to pay for itself by the test set in advance.** It saved HTTP
+time in 34 of 36 pairs over three campaigns and time from the first request to process exit in 31
+of 36. The pre-registered test asked for all six pairs of each workload on the second measure and
+failed in every campaign: both workloads in the first, the changing one in the second, the stable
+one in the third. No campaign ran on an idle host. The measure also contained a cost of the test
+harness that only the dynamic servers paid (see "Statistics file" below); a fourth campaign
+without it is running.
 
 Setup: `72141030a`, two H100 for the dense layers and 192 experts per layer, two CPU ranks for the
 other 64, context 33,024, no prefix cache, no MTP. Each service is a fresh Release process under an
@@ -646,9 +649,33 @@ static services took 119 to 148 s instead of 93 to 99 s, and the last dynamic on
 large savings and the one large loss are therefore load on the CPU expert ranks, not movement.
 The three undisturbed pairs saved 0.7 to 9.4 s (stable) and 0.5 to 6.2 s (changing).
 
-- **Shutdown costs more with movement.** A dynamic server needs 8.2 to 14.7 s between its last
-  answer and its exit, a static one 4.7 to 6.9 s. The saving in the requests has to cover that,
-  so short services gain little or lose.
+A third campaign, with its test and one more rule stated before it started (no build of this
+session beside it; host load and compiler processes recorded every 10 s):
+
+| Workload | Measure | Pairs 0 to 5 | Positive | Median |
+|---|---|---|---:|---:|
+| Stable | First request to exit | +4.28, +10.46, +7.52, +5.98, +5.67, −2.55 | 5 of 6 | +5.83 |
+| Stable | HTTP requests only | +7.59, +14.22, +10.68, +9.14, +9.43, +2.61 | 6 of 6 | +9.28 |
+| Changing | First request to exit | +23.71, +8.17, +2.47, +2.09, +20.91, +5.23 | 6 of 6 | +6.70 |
+| Changing | HTTP requests only | +27.48, +11.53, +5.31, +5.90, +24.01, +9.64 | 6 of 6 | +10.59 |
+
+Another session compiled during half of it (compiler processes in 287 of 575 samples). The one
+loss, stable pair 5, had a compiler process in one sample of twenty per service, so load does not
+explain it. Its dynamic service gained only in the last of four requests (22.4, 22.3, 22.8,
+18.9 s against 22.0 to 22.6 s static): when the placement takes effect differs between runs.
+
+- **Statistics file: a cost of the harness inside the measure.** A dynamic server needs 8.2 to
+  14.7 s between its last answer and its exit, a static one 4.7 to 6.9 s. The difference is not
+  shutdown work. All services ran with `LLAMINAR_PERF_STATS_JSON`, and the file is written after
+  the server has shut down, before the process exits. With movement it holds 458,475 records
+  (344 to 415 MB) instead of 51,164 (33 to 71 MB), because the residency counters
+  `economy_cycle_service_before_ns` and `..._after_ns` add one record per scored cycle. Writing
+  takes 2.5 to 5.2 s in a dynamic server and up to 1.5 s in a static one. From the shutdown
+  request to the last runtime log line both need the same time (3.8 to 5.8 s static, 4.0 to 7.3 s
+  dynamic).
+- **Without that file, read afterwards from the same logs (not the registered measure):** time
+  from the first request to the last runtime log line was shorter with movement in 4 and 5 of 6
+  pairs in the first campaign, 6 and 5 in the second, 6 and 6 in the third.
 - **Pair 2 of the changing workload is not a movement result.** Every request of its dynamic
   service ran four to five times slower, including the 307-token prompts (18 s instead of 0.9 s).
   Another session compiled on the host at that time, and the CPU expert ranks held no CPU
