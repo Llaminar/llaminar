@@ -72,6 +72,20 @@ TEST_F(DeepSeekV4CUDAKernels, CountedInteriorCSAReplay)
     replayGroupedPost(GroupedReplay::InteriorCSA);
 }
 
+/**
+ * @test A grouped layer behind a tap layer of a DSpark target: its ingress completes the preceding FFN on the BF16 trunk and
+ * publishes the mean of the four finished streams for the rows that the drafter keeps. Trunk and tape against a host model.
+ */
+TEST_F(DeepSeekV4CUDAKernels, CountedTapedHCAReplay)
+{
+    replayGroupedPost(GroupedReplay::JoinedHCA, 256, WoReplay::Split, true);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, CountedTapedCSAReplay)
+{
+    replayGroupedPost(GroupedReplay::InteriorCSA, 256, WoReplay::Split, true);
+}
+
 /** @test FP32-trunk pre-sums paired with the mapped unweighted route-slot producer. */
 TEST_F(DeepSeekV4CUDAKernels, CountedExactWindowReplay)
 {
@@ -175,7 +189,7 @@ TEST_F(DeepSeekV4CUDAKernels, MappedVerifierPostReplay)
     replayGroupedPost(GroupedReplay::MappedVerifier, 6);
 }
 
-void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity, WoReplay woMode)
+void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capacity, WoReplay woMode, bool priorTape)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -413,7 +427,7 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         binding.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
             device, binding, span(rounded), generation, reserve);
-        replayCountedPreSum(scenario, woMode, trunk, joinedPost, oraclePost, visits, binding.rows, live, ordinal, generation);
+        replayCountedPreSum(scenario, woMode, trunk, joinedPost, oraclePost, visits, binding.rows, live, ordinal, generation, priorTape);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold

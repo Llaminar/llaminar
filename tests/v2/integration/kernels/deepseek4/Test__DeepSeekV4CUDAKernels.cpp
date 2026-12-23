@@ -163,11 +163,11 @@ protected:
             scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA || scenario == GroupedReplay::MappedVerifier;
     }
     enum class WoReplay { Split, NativeDirect, NativeQ8 };
-    void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split);
+    void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split, bool priorTape = false);
     void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation);
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false);
 #endif
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */

@@ -10,7 +10,7 @@
 void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation)
+    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -209,6 +209,39 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             {extent, copies, hidden, priorShared.data, factors.data, comb.data, trunk.data, trunk.data}, priorRoutes.data};
         auto bad = source;
         bad.priorFFN->routed = trunk.data;
+        EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+    }
+    // A layer behind a tap layer of a DSpark target: the ingress completes the preceding FFN on the BF16 trunk, then publishes
+    // the mean of the finished streams. Three tape layers; this one is the middle one, so both neighbours must stay untouched.
+    constexpr int tapeKept = 100, tapeLayers = 3, tapeOrdinal = 1;
+    constexpr float tapePoison = -41.f;
+    ASSERT_TRUE(!priorTape || (!exact && !nativeWo && !peer_ && capacity == 256));
+    DeviceBuffer<std::uint16_t> priorBlock(priorTape ? 2 * capacity * hidden : 0); // sized like an FP32 block: the seal checks that extent
+    DeviceBuffer<float> tapeBank(priorTape ? tapeKept * tapeLayers * hidden + 2 : 0);
+    std::vector<std::uint16_t> priorBlockInput(priorBlock.count);
+    std::vector<float> tapedTrunkInput, tapedFactors, tapedComb;
+    const auto widen16 = [](std::uint16_t w) { return std::bit_cast<float>(std::uint32_t(w) << 16); };
+    if (priorTape)
+    {
+        const auto bf16 = [](float v) { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16); };
+        const auto block = randomVector(std::size_t(capacity) * hidden, 741, 0.25f);
+        for (std::size_t i = 0; i < block.size(); ++i) priorBlockInput[i] = bf16(block[i]);
+        stage(priorBlock, priorBlockInput);
+        // BF16 streams in the first half of every row; the row pitch stays four FP32 streams.
+        tapedTrunkInput.assign(trunk.count, std::bit_cast<float>(0x42424242u));
+        auto *const words = reinterpret_cast<std::uint16_t *>(tapedTrunkInput.data());
+        for (int r = 0; r < capacity; ++r)
+            for (int i = 0; i < copies * hidden; ++i) words[std::size_t(r) * 2 * copies * hidden + i] = bf16(trunkInput[std::size_t(r) * copies * hidden + i]);
+        tapedFactors = randomVector(factors.count, 742, 0.75f);
+        tapedComb = randomVector(comb.count, 743, 0.5f);
+        source.priorFFN = backend::IngressFFN{
+            {extent, copies, hidden, reinterpret_cast<float *>(priorBlock.data), factors.data, comb.data, trunk.data, trunk.data}};
+        source.priorTape = backend::DSparkHCTape{{tapeBank.data + 1, tapeBank.count - 2}, tapeKept, tapeLayers, tapeOrdinal};
+        auto bad = source;
+        bad.priorTape->retainedRows = capacity + 1;
+        EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
+        bad = source;
+        bad.priorFFN.reset();
         EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device, bad, generation, reserve), std::invalid_argument);
     }
     const auto ingress = backend::PrefillIngressProgram::prepare(device, source, generation, reserve);
@@ -500,7 +533,14 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             stage(positions, pos);
             stage(live, std::vector<int>{int(count)});
             stage(visits, std::vector<int>(visits.count));
-            stage(trunk, trunkInput);
+            stage(trunk, priorTape ? tapedTrunkInput : trunkInput);
+            if (priorTape)
+            {
+                // The coefficients of the preceding layer. This launch reads them first and then overwrites them with its own.
+                stage(factors, tapedFactors);
+                stage(comb, tapedComb);
+                stage(tapeBank, std::vector<float>(tapeBank.count, tapePoison));
+            }
             // Reset the independent in-place HC input before each launch. In
             // particular, a terminal FP32 result is not another BF16 input.
             if (!exact) CUDA_OK(cudaMemsetAsync(postTrunk.data, 0, postTrunk.count * sizeof(float), stream_));
@@ -605,6 +645,50 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
                 const auto backing = download(attention);
                 ASSERT_TRUE(std::all_of(backing.begin() + backing.size() / 2, backing.end(),
                     [](float x) { return x == -29.f; }));
+            }
+            if (priorTape)
+            {
+                // Host model of the HC write: per stream post * block, then the four old streams added by FMA in stream order,
+                // rounded once to BF16 (nearest, ties to even). Then the tape: finished streams widened, added in stream order, / 4.
+                const auto now = download(trunk);
+                const auto tape = download(tapeBank);
+                const auto *const got = reinterpret_cast<const std::uint16_t *>(now.data());
+                const auto *const old = reinterpret_cast<const std::uint16_t *>(tapedTrunkInput.data());
+                const std::size_t pitch = std::size_t(2) * copies * hidden;
+                const unsigned skip = count > unsigned(tapeKept) ? count - unsigned(tapeKept) : 0u;
+                std::vector<float> expected(tapeBank.count, tapePoison);
+                std::size_t wrongTrunk = 0;
+                for (unsigned r = 0; r < physical; ++r)
+                    for (int c = 0; c < hidden; ++c)
+                    {
+                        std::uint16_t want[copies];
+                        for (int k = 0; k < copies; ++k) want[k] = old[r * pitch + std::size_t(k) * hidden + c];
+                        if (r < count)
+                        {
+                            const float block = widen16(priorBlockInput[std::size_t(r) * hidden + c]);
+                            for (int k = 0; k < copies; ++k)
+                            {
+                                float y = tapedFactors[std::size_t(r) * copies + k] * block;
+                                for (int j = 0; j < copies; ++j)
+                                    y = std::fmaf(tapedComb[std::size_t(r) * copies * copies + j * copies + k], widen16(old[r * pitch + std::size_t(j) * hidden + c]), y);
+                                const auto bits = std::bit_cast<std::uint32_t>(y);
+                                want[k] = static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+                            }
+                        }
+                        for (int k = 0; k < copies; ++k) wrongTrunk += got[r * pitch + std::size_t(k) * hidden + c] != want[k];
+                        if (r >= skip && r < count)
+                        {
+                            float sum = widen16(want[0]);
+                            for (int k = 1; k < copies; ++k) sum += widen16(want[k]);
+                            expected[1 + (std::size_t(r - skip) * tapeLayers + tapeOrdinal) * hidden + c] = sum / 4.0f;
+                        }
+                    }
+                ASSERT_EQ(wrongTrunk, 0u) << "BF16 trunk after the HC write of the preceding FFN";
+                // The second half of every row is not part of a BF16 trunk.
+                for (unsigned r = 0; r < physical; ++r)
+                    ASSERT_EQ(std::memcmp(got + r * pitch + pitch / 2, old + r * pitch + pitch / 2, pitch), 0) << r;
+                ASSERT_EQ(std::memcmp(tape.data(), expected.data(), tape.size() * sizeof(float)), 0)
+                    << "DSpark tape: kept rows " << (count - skip) << " of " << count;
             }
             auto image = snapshot();
             if (!pass)
