@@ -445,6 +445,46 @@ namespace llaminar2::deepseek4::cuda::hc_row
         }
     }
     /**
+     * @brief DSpark observation of a BF16 trunk that writeBF16() has just completed: for every retained row and column the mean
+     * of the four streams as the next layer reads them. Each stream is widened to FP32; they are added in stream order,
+     * starting with stream zero, and the sum is divided by four.
+     *
+     * The columns are dealt to the threads exactly as in writeBF16(), so a thread reads only what it stored itself and no
+     * barrier stands between the two passes. Only tap layers bind a tape; every other layer keeps writeBF16() alone.
+     * @param rows Active rows. The last min(rows, tape.retainedRows) of them are kept, the first of these in tape row zero.
+     * @tparam Tape DSparkHCTapeView: bank, retainedRows, layers, ordinal.
+     */
+    template <class Tape>
+    __device__ __forceinline__ void tapeBF16(const HCWriteArgs &h, unsigned rows, const Tape &tape)
+    {
+        if (h.hc != 4 || h.hidden != static_cast<int>(kHidden) || tape.retainedRows <= 0) cuda_detail::invalidDeviceState();
+        constexpr unsigned quads = kHidden / 4u;
+        const unsigned kept = static_cast<unsigned>(tape.retainedRows), skip = rows > kept ? rows - kept : 0u;
+        for (auto q = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; q < std::size_t(rows) * quads;
+             q += std::size_t(gridDim.x) * blockDim.x)
+        {
+            const std::size_t r = q / quads;
+            if (r < skip) continue;
+            const unsigned d = static_cast<unsigned>(q % quads) * 4u;
+            const auto *const base = row16(h.trunk, r) + d;
+            float4 sum;
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j)
+            {
+                const uint2 w = *reinterpret_cast<const uint2 *>(base + j * kHidden);
+                const float4 x = make_float4(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u),
+                    __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
+                // Stream zero is taken as it is: adding it to zero would turn a negative zero into a positive one.
+                sum = j ? make_float4(__fadd_rn(sum.x, x.x), __fadd_rn(sum.y, x.y), __fadd_rn(sum.z, x.z), __fadd_rn(sum.w, x.w)) : x;
+            }
+            float *const out = tape.bank + ((r - skip) * static_cast<std::size_t>(tape.layers) + tape.ordinal) * kHidden + d;
+            out[0] = __fdiv_rn(sum.x, 4.0f);
+            out[1] = __fdiv_rn(sum.y, 4.0f);
+            out[2] = __fdiv_rn(sum.z, 4.0f);
+            out[3] = __fdiv_rn(sum.w, 4.0f);
+        }
+    }
+    /**
      * @brief Terminal HC write: BF16 streams in, the original FP32 trunk out, in place.
      * The 256 logical threads land the row in shared memory before any of them publishes over it.
      */

@@ -1481,7 +1481,7 @@ if(HAVE_CUDA)
             foreach(reader IN ITEMS ExactWindow ExactHCA ExactCSA GeneralWindow GeneralHCA GeneralCSA
                     NativeWoWindow NativeWoHCA NativeWoCSA GroupedWoWindow GroupedWoHCA GroupedWoCSA
                     VariableWindow VariableHCA VariableCSA
-                    TerminalWindow TerminalHCA InteriorHCA InteriorCSA)
+                    TerminalWindow TerminalHCA InteriorHCA InteriorCSA TapedHCA TapedCSA)
                 add_v2_test(V2_Integration_CUDA_DeepSeekV4Counted${reader}Replay
                     COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                         --gtest_filter=DeepSeekV4CUDAKernels.Counted${reader}Replay

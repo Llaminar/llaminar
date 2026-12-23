@@ -806,7 +806,11 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         // The first layer has no preceding FFN and still reads the FP32 embedding.
         if (!hc_row::admits(a.read) || a.mix.reduction != 16384u || a.mix.input != a.read.trunk ||
             (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
-        if (prior.output) hc_row::writeBF16(prior, rows, true);
+        if (prior.output)
+        {
+            hc_row::writeBF16(prior, rows, true);
+            if (a.priorTape.bank) hc_row::tapeBF16(prior, rows, a.priorTape); // tap layers of a DSpark target only
+        }
     }
     else if (prior.output)
     {
