@@ -32,8 +32,17 @@ namespace llaminar2::deepseek4::cuda::flow
         return v;
     }
 
-    /** @return Nonzero number of this launch for its packets. Read it before this block reports anything: the launch may be closed soon after. */
-    __device__ __forceinline__ unsigned launchTag(const Signals &s) { return decode_flow::tagOf(loadAcquire(&s.launches.value)); }
+    /**
+     * @return Nonzero number of this launch for its packets. Read it before this block reports anything: the launch may be closed soon after.
+     * The previous launch has ended before this one began, so nothing has to be acquired. An acquiring load would keep back all other first
+     * requests of the kernel for one memory trip.
+     */
+    __device__ __forceinline__ unsigned launchTag(const Signals &s)
+    {
+        unsigned finished;
+        asm volatile("ld.relaxed.gpu.global.u32 %0,[%1];" : "=r"(finished) : "l"(&s.launches.value) : "memory");
+        return decode_flow::tagOf(finished);
+    }
 
     __device__ __forceinline__ void send(Packet *to, unsigned tag, float value)
     {

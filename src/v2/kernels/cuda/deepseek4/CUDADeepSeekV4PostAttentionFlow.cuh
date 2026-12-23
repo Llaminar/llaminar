@@ -199,19 +199,6 @@ namespace
         static_assert(sizeof(DeviceNativeQuantisedMatrixDesc) <= 80 && sizeof(DeviceNativeQuantisedMatrixDesc) % 8 == 0);
         static_assert(sizeof(Slab) <= decode_flow::kSharedBytes);
         static_assert(offsetof(Slab, early.expert) - offsetof(Slab, ring) == (kRoutes - 1u) * sizeof(Slab::Route));
-        /** @brief The attention output of all ranks, or the finished local row. */
-        struct AttentionOutput
-        {
-            const DecodeOutputArgs &a;
-            __device__ __forceinline__ unsigned open(unsigned column) const { return a.sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::epochOf(a.sum, column) : 0u; }
-            __device__ __forceinline__ float own(unsigned column) const { return a.hc.block[column]; }
-            __device__ __forceinline__ float receive(unsigned column, float own, unsigned epoch) const
-            {
-                if (!a.sum.endpoints) return own;
-                return ::llaminar2::cuda::inline_rank_sum::receive(a.sum, column, own, epoch);
-            }
-        };
-
         // ------------------------------------------------------------------------------------------ router
         __device__ __forceinline__ void holdRouterRows(const __nv_bfloat16 *gate, unsigned first, Slab &s)
         {
@@ -740,7 +727,7 @@ namespace
             if (b >= Schedule::kFirstWorker && b < Schedule::kFirstWorker + residual::kWorkers)
             {
                 const unsigned worker = b - Schedule::kFirstWorker;
-                residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, AttentionOutput{a.output});
+                residual::update(a.output.hc, static_cast<const float *>(a.mix.floatingWeights), worker, s.residual, residual::Arriving{a.output.sum, a.output.hc.block});
                 residual::mix(memory.residual, tag, worker, s.residual);
                 residual::collapse(h, memory.residual, tag, worker, s.residual);
                 residual::normalize(h, memory.residual, tag, worker, s.residual);

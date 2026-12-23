@@ -44,8 +44,28 @@ namespace llaminar2::cuda::inline_rank_sum
                              :: "l"(reinterpret_cast<std::uint64_t *>(b.endpoints[peer].inbox) + at), "l"(packet) : "memory");
     }
 
-    /** @return The complete sum of one column in ascending rank order. Traps when the communicator aborts. */
-    __device__ __forceinline__ float receive(const PeerPushBinding &b, unsigned column, float own, unsigned epoch)
+    /** Packets of the lowest-ranked peer in both slots, requested before the epoch is known. */
+    struct FirstLook
+    {
+        std::uint64_t packet[2];
+    };
+    /**
+     * @brief Request both possible packets together with the epoch that tells which one is current.
+     * One after the other they cost two memory trips at the start of the receiving kernel, where everything waits for them. A packet that has not
+     * arrived yet carries an older epoch, and receive() polls it as usual.
+     */
+    __device__ __forceinline__ FirstLook firstLook(const PeerPushBinding &b, unsigned column)
+    {
+        const auto *inbox = reinterpret_cast<const std::uint64_t *>(b.endpoints[b.rank].inbox);
+        FirstLook look;
+#pragma unroll
+        for (unsigned slot = 0; slot < 2; ++slot)
+            asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(look.packet[slot]) : "l"(inbox + slotOf(b, slot, b.rank ? 0 : 1) + column) : "memory");
+        return look;
+    }
+
+    /** @return The complete sum of one column in ascending rank order. Traps when the communicator aborts. @param look Optional result of firstLook(). */
+    __device__ __forceinline__ float receive(const PeerPushBinding &b, unsigned column, float own, unsigned epoch, const FirstLook *look = nullptr)
     {
         const auto *inbox = reinterpret_cast<const std::uint64_t *>(b.endpoints[b.rank].inbox);
         float sum = 0.f;
@@ -55,16 +75,18 @@ namespace llaminar2::cuda::inline_rank_sum
             if (peer != b.rank)
             {
                 const auto *from = inbox + slotOf(b, epoch, peer) + column;
-                for (unsigned spins = 1u;; ++spins)
+                const bool seen = look && peer == (b.rank ? 0 : 1);
+                for (unsigned spins = seen ? 0u : 1u;; ++spins)
                 {
                     std::uint64_t packet;
-                    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(packet) : "l"(from) : "memory");
+                    if (!spins) packet = look->packet[epoch & 1u];
+                    else asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(packet) : "l"(from) : "memory");
                     if (static_cast<unsigned>(packet >> 32) == epoch)
                     {
                         value = __uint_as_float(static_cast<unsigned>(packet));
                         break;
                     }
-                    if ((spins & 63u) == 0u)
+                    if (spins && (spins & 63u) == 0u)
                     {
                         __nanosleep(32u);
                         if ((spins & 4095u) == 0u && *b.abort != 0u) __trap();

@@ -60,30 +60,48 @@ namespace llaminar2::deepseek4::cuda::residual
         for (unsigned i = 0; i < 12; ++i) held_columns::copy16(to + i * 4u, from + (i >> 1) * 16384u + (i & 1u) * 4u);
     }
 
-    /** @brief Output of the preceding FFN: a finished row, or partials of all ranks when the graph declared their sum inline. */
-    struct FFNOutput
+    /** @brief The block that the streams receive next: a finished row, or partials of all ranks when the graph declared their sum inline. */
+    struct Arriving
     {
-        const IngressFFN &prior;
-        __device__ __forceinline__ unsigned open(unsigned column) const
+        const PeerPushBinding &sum;
+        const float *row;
+        const float *routed = nullptr; ///< Second addend of a finished FFN row. Never together with a declared sum.
+        /** Everything that the first memory trip of the kernel brings for one column. */
+        struct Request
         {
-            if (prior.cohort.topK) cuda_detail::invalidDeviceState(); // Admission sends route cohorts to the program with phases.
-            return prior.sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::epochOf(prior.sum, column) : 0u;
+            float own;
+            unsigned epoch;
+            ::llaminar2::cuda::inline_rank_sum::FirstLook look;
+        };
+        __device__ __forceinline__ Request request(unsigned column) const
+        {
+            Request r;
+            r.own = routed ? __fadd_rn(row[column], routed[column]) : row[column];
+            if (sum.endpoints)
+            {
+                r.epoch = ::llaminar2::cuda::inline_rank_sum::epochOf(sum, column);
+                r.look = ::llaminar2::cuda::inline_rank_sum::firstLook(sum, column);
+            }
+            return r;
         }
-        __device__ __forceinline__ float own(unsigned column) const { return prior.sum.endpoints ? prior.write.block[column] : prior.column(column); }
-        __device__ __forceinline__ float receive(unsigned column, float own, unsigned epoch) const
+        __device__ __forceinline__ float receive(unsigned column, const Request &r) const
         {
-            if (!prior.sum.endpoints) return own;
-            return ::llaminar2::cuda::inline_rank_sum::receive(prior.sum, column, own, epoch);
+            return sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::receive(sum, column, r.own, r.epoch, &r.look) : r.own;
         }
     };
+    /** @return Output of the preceding FFN. */
+    __device__ __forceinline__ Arriving arrivingFFN(const IngressFFN &prior)
+    {
+        if (prior.cohort.topK) cuda_detail::invalidDeviceState(); // Admission sends route cohorts to the program with phases.
+        return {prior.sum, prior.write.block, prior.routed};
+    }
 
     /** @brief Update this worker's 128 columns of all four streams, and start its weight copies behind the critical requests. */
-    template <class Block>
-    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Block &block)
+    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block)
     {
         const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
-        float x[4], own = 0.f, coefficient = 0.f;
-        unsigned epoch = 0;
+        float x[4], coefficient = 0.f;
+        Arriving::Request request;
         // Everything is requested before the first store: a possible alias would cost one round trip per stream. The twenty
         // coefficients are the same for every column; one thread each brings them into shared memory.
         if (t < 20u) coefficient = t < 4u ? a.post[t] : a.comb[t - 4u];
@@ -91,8 +109,7 @@ namespace llaminar2::deepseek4::cuda::residual
         {
 #pragma unroll
             for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
-            own = block.own(column);
-            epoch = block.open(column);
+            request = block.request(column);
         }
         preload(weights, worker, s);
         const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
@@ -100,7 +117,7 @@ namespace llaminar2::deepseek4::cuda::residual
         __syncthreads();
         if (t < 128u)
         {
-            const float value = block.receive(column, own, epoch);
+            const float value = block.receive(column, request);
             float y[4];
 #pragma unroll
             for (unsigned k = 0; k < 4; ++k)

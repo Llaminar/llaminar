@@ -1071,7 +1071,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
                 const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::FFNOutput{args.priorFFN});
+                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::arrivingFFN(args.priorFFN));
                 else residual::loadStreams(args.read.trunk, weights, b, bank);
                 residual::mix(memory.residual, tag, b, bank);
                 residual::collapse(args.read, memory.residual, tag, b, bank);
