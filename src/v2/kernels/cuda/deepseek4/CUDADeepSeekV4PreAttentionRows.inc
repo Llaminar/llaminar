@@ -9,10 +9,12 @@
  * block has arrived at the event LowRank of that row, and every write of committed state (raw ring, compressor state, pool entries) precedes
  * the arrival of its block. So the state of row r is complete before any block reads anything for row r + 1.
  *
- * The rows write the committed state directly. The caller keeps what the rows after the first one replace and restores it for rejected rows,
- * see DeepSeekV4VerifierUndo. Included after CUDADeepSeekV4NativeAttention.inc.
+ * The rows write the committed state directly. Before the first row, block 0 keeps what the later rows will replace
+ * (DeepSeekV4VerifierUndo.h): it also takes part in the first event of every row, so no later row can write before the copy is complete.
+ * VerifierUndoProgram writes the copies back for rejected rows. Included after CUDADeepSeekV4NativeAttention.inc.
  */
 #include "CUDADeepSeekV4RowArguments.cuh"
+#include "CUDADeepSeekV4VerifierUndo.cuh"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include <vector>
 
@@ -29,9 +31,16 @@ namespace llaminar2::deepseek4::cuda
 
     template <bool Selected>
     __device__ __forceinline__ void executePreAttentionRowsFlow(const PreAttentionRowArguments *table, const decode_flow::PreAttentionWeights &exact,
-                                                                decode_flow::PreAttentionBank *banks, unsigned rows, std::uint8_t *storage)
+                                                                decode_flow::PreAttentionBank *banks, unsigned rows, const VerifierUndoLayer &undo,
+                                                                std::uint8_t *storage)
     {
         if (!rows || rows > decode_flow::PreAttentionRowsSchedule::kMaxRows) backend::invalidDeviceState();
+        if (undo.saved && !decode_flow::logicalBlock(blockIdx.x, gridDim.x))
+        {
+#pragma unroll 1
+            for (unsigned row = 1; row < rows; ++row) verifier_undo::save(undo, row, unsigned(*table[row].a.attention.positions));
+            __syncthreads();
+        }
 #pragma unroll 1
         for (unsigned row = 0; row < rows; ++row)
         {
@@ -41,16 +50,18 @@ namespace llaminar2::deepseek4::cuda
     }
 
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowCSA(
-        const PreAttentionRowArguments *table, const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *banks, unsigned rows)
+        const PreAttentionRowArguments *table, const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *banks, unsigned rows,
+        const __grid_constant__ VerifierUndoLayer undo)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionRowsFlow<true>(table, exact, banks, rows, storage);
+        executePreAttentionRowsFlow<true>(table, exact, banks, rows, undo, storage);
     }
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowWindowOrHCA(
-        const PreAttentionRowArguments *table, const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *banks, unsigned rows)
+        const PreAttentionRowArguments *table, const __grid_constant__ decode_flow::PreAttentionWeights exact, decode_flow::PreAttentionBank *banks, unsigned rows,
+        const __grid_constant__ VerifierUndoLayer undo)
     {
         extern __shared__ __align__(16) std::uint8_t storage[];
-        executePreAttentionRowsFlow<false>(table, exact, banks, rows, storage);
+        executePreAttentionRowsFlow<false>(table, exact, banks, rows, undo, storage);
     }
 
     struct NativeAttentionRowsProgram::Impl
@@ -60,14 +71,39 @@ namespace llaminar2::deepseek4::cuda
         decode_flow::PreAttentionWeights exact;     ///< The weights of the layer, the same for every row.
         decode_flow::PreAttentionBank *banks;       ///< One bank per row.
         unsigned rows, blocks;
+        VerifierUndoLayer undo;                     ///< Fifth argument. Its bank is null when the caller keeps nothing.
         std::uint64_t generation;
         std::vector<NativeAttentionProgram> sealed; ///< Keep what the rows borrowed alive.
     };
 
     std::size_t NativeAttentionRowsProgram::tableBytes(unsigned rows) noexcept { return std::size_t(rows) * sizeof(PreAttentionRowArguments); }
 
+    VerifierUndoLayer NativeAttentionRowsProgram::committedState(const NativeAttentionProgram &row)
+    {
+        const auto &p = *row.impl_;
+        if (!std::holds_alternative<PreSumArguments>(p.preSum)) throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the row is no fixed one-row program");
+        const auto &ingress = std::get<PreSumArguments>(p.preSum).ingress;
+        VerifierUndoLayer u{.ring = const_cast<std::uint8_t *>(reinterpret_cast<const std::uint8_t *>(p.attention.rawRing)),
+            .entryBytes = static_cast<std::uint32_t>(p.attention.format.entryBytes()), .window = static_cast<std::uint32_t>(p.attention.window)};
+        if (const auto &s = ingress.compressedAttention; s.pool.pool)
+        {
+            u.attentionKV = s.stateKV;
+            u.attentionScore = s.stateScore;
+            u.attentionRows = static_cast<std::uint32_t>(s.pool.geometry.stateRows());
+            u.attentionWidth = static_cast<std::uint32_t>(s.pool.geometry.projectionWidth());
+        }
+        if (const auto &s = ingress.compressedIndexer; s.pool.pool)
+        {
+            u.indexerKV = s.stateKV;
+            u.indexerScore = s.stateScore;
+            u.indexerRows = static_cast<std::uint32_t>(s.pool.geometry.stateRows());
+            u.indexerWidth = static_cast<std::uint32_t>(s.pool.geometry.projectionWidth());
+        }
+        return u;
+    }
+
     NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows, std::span<std::byte> table,
-        void *stream, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+        std::span<std::byte> saved, void *stream, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
     {
         const auto count = static_cast<unsigned>(rows.size());
         if (!count || rows.size() > decode_flow::PreAttentionRowsSchedule::kMaxRows || !stream || table.size() < tableBytes(count) ||
@@ -92,6 +128,13 @@ namespace llaminar2::deepseek4::cuda
             NativeResidentLaunchPolicy::Cooperative, reserve);
         if (admitted.maximumGrid() < first.liveOutputBlocks)
             throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the device does not keep the grid of the one-row dataflow resident");
+        auto undo = committedState(rows[0]);
+        if (!saved.empty())
+        {
+            if (!undo.valid(count) || saved.size() < undo.bytes(count) || reinterpret_cast<std::uintptr_t>(saved.data()) % 16u)
+                throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the bank for replaced state is too small, unaligned or the state cannot be copied");
+            undo.saved = reinterpret_cast<std::uint8_t *>(saved.data());
+        }
         auto *const images = reinterpret_cast<PreAttentionRowArguments *>(table.data());
         for (unsigned r = 0; r < count; ++r)
         {
@@ -102,7 +145,7 @@ namespace llaminar2::deepseek4::cuda
                 bound.output};
             row_arguments::store(image, images + r, stream);
         }
-        return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{admitted, images, first.exact, first.flow, count, first.liveOutputBlocks,
+        return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{admitted, images, first.exact, first.flow, count, first.liveOutputBlocks, undo,
             workspaceGeneration, {rows.begin(), rows.end()}}));
     }
 
@@ -115,9 +158,11 @@ namespace llaminar2::deepseek4::cuda
         auto exact = impl_->exact;
         auto *banks = impl_->banks;
         auto rows = impl_->rows;
-        void *params[]{&table, &exact, &banks, &rows};
+        auto undo = impl_->undo;
+        void *params[]{&table, &exact, &banks, &rows, &undo};
         Native::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
     }
 
     unsigned NativeAttentionRowsProgram::rows() const noexcept { return impl_->rows; }
+    const VerifierUndoLayer &NativeAttentionRowsProgram::undo() const noexcept { return impl_->undo; }
 }

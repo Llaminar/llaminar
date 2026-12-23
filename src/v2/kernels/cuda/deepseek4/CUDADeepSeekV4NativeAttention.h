@@ -11,6 +11,8 @@
 #include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include <cstddef>
 #include <span>
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierUndo.h"
 #include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
@@ -139,11 +141,17 @@ namespace llaminar2::deepseek4::cuda
          * @param rows One sealed one-row dataflow per row, in the order of their positions. Each names its own bank, and the banks follow each
          *             other in memory. The rows share the weights and the committed state of one layer.
          * @param table Persistent device memory of tableBytes(rows.size()), aligned to 16 bytes. The images are stored on @p stream here.
+         * @param saved Persistent device memory of committedState(rows[0]).bytes(rows.size()), aligned to 16 bytes: every launch keeps there what
+         *              the rows after the first one replace. Empty: nothing is kept, and no row may be rejected afterwards.
          * @throws std::invalid_argument For rows that are no dataflow, belong to different layers or exceed the schedule, and for foreign memory.
          */
         [[nodiscard]] static NativeAttentionRowsProgram prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-            std::span<std::byte> table, void *stream, std::uint64_t workspaceGeneration,
+            std::span<std::byte> table, std::span<std::byte> saved, void *stream, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /** @return The committed attention state that @p row writes, without a bank. Its bytes() size the bank. */
+        [[nodiscard]] static VerifierUndoLayer committedState(const NativeAttentionProgram &row);
+        /** @return The state and the bank of this program, for VerifierUndoProgram. */
+        [[nodiscard]] const VerifierUndoLayer &undo() const noexcept;
         /** @brief Record exactly one native cooperative compute definition for all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         [[nodiscard]] unsigned rows() const noexcept;

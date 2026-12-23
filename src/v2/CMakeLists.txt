@@ -490,6 +490,7 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
         kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.cu # restore of what rejected verifier rows replaced
         kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel

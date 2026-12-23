@@ -14,6 +14,7 @@
 #include <cstdio>
 #include "backends/BackendManager.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
@@ -255,12 +256,58 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             ASSERT_TRUE(serial.back()->endCapture());
             ASSERT_TRUE(serial.back()->instantiate());
         }
+        // The committed state of the layer and the inputs of all rows, as they are before a forward at `start`.
+        const auto seed = [&](int start) {
+            upload(ring, ringSeed);
+            for (int i = 0; i < 2; ++i)
+                if (auto *carry = carries[i])
+                {
+                    upload(carry->kv, randomVector(carry->kv.count, 4116, 0.125f));
+                    upload(carry->score, randomVector(carry->score.count, 4117, 0.125f));
+                    upload(carry->pool, poolSeeds[i]);
+                }
+            std::vector<std::int32_t> at(most);
+            for (unsigned r = 0; r < most; ++r) at[r] = start + int(r);
+            upload(positions, at);
+            for (unsigned r = 0; r < most; ++r)
+            {
+                auto &row = *rows[r];
+                for (int j = 0; j < RegionCount; ++j)
+                    upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : -911.125f));
+                for (auto *b : {&row.attention, &row.partial, &row.low, &row.sum, &row.scores}) upload(*b, std::vector<float>(b->count, poison));
+                upload(row.ids, std::vector<std::int32_t>(row.ids.count, 117527));
+                upload(row.trunk, randomVector(row.trunk.count, 4349 + start + 7 * r, 0.23f));
+                upload(row.prior, randomVector(row.prior.count, 4449 + start + 7 * r, 0.125f));
+            }
+            CUDA_OK(cudaStreamSynchronize(stream_));
+        };
+        /** @return Ring, carries and the pool entries that a position below `end` can read. Later entries are not state yet. */
+        const auto committed = [&](int end) {
+            std::vector<std::uint8_t> image = download(ring);
+            for (int i = 0; i < 2; ++i)
+                if (auto *carry = carries[i])
+                {
+                    for (auto *b : {&carry->kv, &carry->score})
+                    {
+                        const auto values = download(*b);
+                        const auto *const bytes = reinterpret_cast<const std::uint8_t *>(values.data());
+                        image.insert(image.end(), bytes, bytes + values.size() * sizeof(float));
+                    }
+                    const auto pool = download(carry->pool);
+                    image.insert(image.end(), pool.begin(), pool.begin() + std::size_t(end / ratio) * (i ? keyFmt.entryBytes() : fmt.entryBytes()));
+                }
+            return image;
+        };
+        const auto undoBytes = backend::NativeAttentionRowsProgram::committedState(programs[0]).bytes(most);
+        DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
+        DeviceBuffer<std::int32_t> kept(1);
         for (const unsigned count : {1u, 3u, most})
         {
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
             const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count),
-                std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count}, stream_, generation);
+                std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count},
+                std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, stream_, generation);
             ASSERT_EQ(program.rows(), count);
             llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
             ASSERT_TRUE(grouped.beginCapture());
@@ -274,28 +321,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 std::vector<std::uint8_t> expected;
                 for (const bool together : {false, true})
                 {
-                    upload(ring, ringSeed);
-                    for (int i = 0; i < 2; ++i)
-                        if (auto *carry = carries[i])
-                        {
-                            upload(carry->kv, randomVector(carry->kv.count, 4116, 0.125f));
-                            upload(carry->score, randomVector(carry->score.count, 4117, 0.125f));
-                            upload(carry->pool, poolSeeds[i]);
-                        }
-                    std::vector<std::int32_t> at(most);
-                    for (unsigned r = 0; r < most; ++r) at[r] = start + int(r);
-                    upload(positions, at);
-                    for (unsigned r = 0; r < most; ++r)
-                    {
-                        auto &row = *rows[r];
-                        for (int j = 0; j < RegionCount; ++j)
-                            upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : -911.125f));
-                        for (auto *b : {&row.attention, &row.partial, &row.low, &row.sum, &row.scores}) upload(*b, std::vector<float>(b->count, poison));
-                        upload(row.ids, std::vector<std::int32_t>(row.ids.count, 117527));
-                        upload(row.trunk, randomVector(row.trunk.count, 4349 + start + 7 * r, 0.23f));
-                        upload(row.prior, randomVector(row.prior.count, 4449 + start + 7 * r, 0.125f));
-                    }
-                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    seed(start);
                     if (together) ASSERT_TRUE(grouped.launch());
                     else
                         for (unsigned r = 0; r < count; ++r) ASSERT_TRUE(serial[r]->launch());
@@ -335,6 +361,31 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     const auto [x, y] = std::mismatch(image.begin(), image.end(), expected.begin());
                     ASSERT_TRUE(x == image.end()) << "the rows differ from serial decode first in byte " << (x - image.begin()) << " of " << image.size();
                 }
+            }
+            if (count > 1u)
+            {
+                // Rejected rows: after the restore the committed state is the one that serial decode of the kept rows leaves.
+                const auto restore = backend::VerifierUndoProgram::prepare(device, std::span(&program.undo(), 1), count, kept.data,
+                    std::span<std::byte>{reinterpret_cast<std::byte *>(undoTable.data), undoTable.count}, stream_);
+                for (const int start : {2, 123, 2045, 32764})
+                    for (unsigned keep = 1; keep <= count; ++keep)
+                    {
+                        SCOPED_TRACE(start);
+                        SCOPED_TRACE(keep);
+                        seed(start);
+                        for (unsigned r = 0; r < keep; ++r) ASSERT_TRUE(serial[r]->launch());
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                        const auto expected = committed(start + int(keep));
+                        seed(start);
+                        upload(kept, std::vector<std::int32_t>{std::int32_t(keep)});
+                        ASSERT_TRUE(grouped.launch());
+                        restore.record(stream_);
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                        const auto actual = committed(start + int(keep));
+                        ASSERT_EQ(actual.size(), expected.size());
+                        const auto [x, y] = std::mismatch(actual.begin(), actual.end(), expected.begin());
+                        ASSERT_TRUE(x == actual.end()) << "the restored state differs from serial decode of the kept rows first in byte " << (x - actual.begin());
+                    }
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work on the state that it left.
             constexpr unsigned repeats = 200;
