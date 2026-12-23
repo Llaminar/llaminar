@@ -1984,3 +1984,251 @@ TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_Prefill_SPHC_TP4_LocalLive107_Oracl
         (void)hipGraphDestroy(graph);
     }
 }
+
+TEST(ROCmQwen435BMegakernelReplay, Qwen4_35B_GDN_Compact1_TP4_Nv8_RaceStressReplay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+    const bool is_60cu_gfx9 = vqsa::supportsROCm60CUWave64GFX9InlinePeerPush(kTestDeviceOrdinal);
+
+    constexpr int kNk = 4;
+    constexpr int kNv = 8;
+    constexpr int kNz = kNv * 128;
+    constexpr int kNqkv = kNk * 256 + kNz;
+    constexpr int kIters = 100;
+
+    const auto hc_dn = prepareMatrix("Q8_0", kLowRank, 4 * kHidden, 9101u, dev, "q4_race_hc_dn");
+    const auto hc_up = prepareMatrix("Q8_0", 4 * kHidden, kLowRank, 9102u, dev, "q4_race_hc_up");
+    DeviceBuf<float> d_hc_gamma(4u * kHidden);
+    d_hc_gamma.upload(makeFloats(4u * kHidden, 9103u, 0.25f), stream.stream);
+    DeviceBuf<float> d_hc_inj(4u * 4u * kHidden);
+    d_hc_inj.upload(makeFloats(4u * 4u * kHidden, 9104u, 0.05f), stream.stream);
+    DeviceBuf<float> d_ssm_gamma(128u);
+    d_ssm_gamma.upload(makeFloats(128u, 9105u, 0.4f), stream.stream);
+
+    const auto h_conv_w = makeFloats(static_cast<std::size_t>(kNqkv) * 4u, 9106u, 0.15f);
+    const auto h_A_log = makeFloats(static_cast<std::size_t>(kNv), 9107u, 0.5f);
+    const auto h_dt_bias = makeFloats(static_cast<std::size_t>(kNv), 9108u, 0.25f);
+    const auto h_trunk = makeFloats(4u * kHidden, 9109u, 0.2f);
+    const auto h_conv_init = makeFloats(static_cast<std::size_t>(kNqkv) * 3u, 9110u, 0.12f);
+    const auto h_rec_init = makeFloats(static_cast<std::size_t>(kNv) * 128u * 128u, 9111u, 0.08f);
+
+    DeviceBuf<float> d_conv_w(h_conv_w.size()), d_A_log(h_A_log.size()), d_dt_bias(h_dt_bias.size());
+    d_conv_w.upload(h_conv_w, stream.stream);
+    d_A_log.upload(h_A_log, stream.stream);
+    d_dt_bias.upload(h_dt_bias, stream.stream);
+
+    struct RaceCase
+    {
+        const char *label;
+        const char *qkv_fmt;
+        const char *z_fmt;
+        const char *out_fmt;
+    };
+    const std::array<RaceCase, 2> cases{{
+        {"Q8_0_All", "Q8_0", "Q8_0", "Q8_0"},
+        {"Q6K_Q6K_Q8_0", "Q6_K", "Q6_K", "Q8_0"},
+    }};
+
+    uint32_t seed = 9200u;
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.label);
+        const auto w_qkv = prepareMatrix(c.qkv_fmt, kNqkv, kHidden, seed + 1u, dev, std::string(c.label) + "_wqkv");
+        const auto w_z = prepareMatrix(c.z_fmt, kNz, kHidden, seed + 2u, dev, std::string(c.label) + "_wz");
+        const auto w_a = prepareMatrix("Q8_0", kNv, kHidden, seed + 3u, dev, std::string(c.label) + "_wa");
+        const auto w_b = prepareMatrix("Q8_0", kNv, kHidden, seed + 4u, dev, std::string(c.label) + "_wb");
+        const auto w_out = prepareMatrix(c.out_fmt, kHidden, kNz, seed + 5u, dev, std::string(c.label) + "_wout");
+        seed += 10u;
+
+        // Build independent reference via row_capacity=2, live=1.
+        std::vector<float> ref_proj, ref_attn;
+        {
+            constexpr int kRefCap = 2;
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(kRefCap) * 4u * kHidden);
+            d_trunk.zero(stream.stream);
+            ASSERT_EQ(hipMemcpyAsync(d_trunk.ptr, h_trunk.data(), h_trunk.size() * sizeof(float),
+                                     hipMemcpyHostToDevice, stream.stream), hipSuccess);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(kRefCap) * 4u * kHidden);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(kRefCap) * kHidden);
+            DeviceBuf<float> d_qkv(static_cast<std::size_t>(kRefCap) * kNqkv);
+            DeviceBuf<float> d_z(static_cast<std::size_t>(kRefCap) * kNz);
+            DeviceBuf<float> d_a(static_cast<std::size_t>(kRefCap) * kNv);
+            DeviceBuf<float> d_b(static_cast<std::size_t>(kRefCap) * kNv);
+            DeviceBuf<float> d_conv_state(h_conv_init.size());
+            d_conv_state.upload(h_conv_init, stream.stream);
+            DeviceBuf<float> d_gdn_in(static_cast<std::size_t>(kRefCap) * kNqkv);
+            DeviceBuf<float> d_rec_state(h_rec_init.size());
+            d_rec_state.upload(h_rec_init, stream.stream);
+            DeviceBuf<float> d_attn_out(static_cast<std::size_t>(kRefCap) * kNz);
+            DeviceBuf<float> d_proj_out(static_cast<std::size_t>(kRefCap) * kHidden);
+            DeviceBuf<std::int32_t> d_live(1);
+            d_live.upload({1}, stream.stream);
+            const std::size_t sb = vgdn::groupedVerifierGDNScratchBytes(kRefCap, kHidden, kLowRank, kNv);
+            DeviceBuf<std::uint8_t> d_scratch(sb);
+            d_scratch.zero(stream.stream);
+
+            vgdn::GroupedVerifierGDNInvocation inv{};
+            inv.row_capacity = kRefCap;
+            inv.live_rows = d_live.ptr;
+            inv.hc.has_previous_write = false;
+            inv.hc.trunk_out = d_trunk.ptr;
+            inv.hc.norm_gain = d_hc_gamma.ptr;
+            inv.hc.normalized_out = d_norm_out.ptr;
+            inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+            inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+            inv.hc.injection.encoding = gv::WeightEncoding::FP32;
+            inv.hc.injection.floating_weights = d_hc_inj.ptr;
+            inv.hc.injection.n = 4;
+            inv.hc.injection.k = 4 * kHidden;
+            inv.hc.mixed_out = d_mixed.ptr;
+            inv.hc.hidden = kHidden;
+            inv.hc.low_rank = kLowRank;
+            inv.hc.hc_eps = 1e-6f;
+            inv.hc.optional_read_logits_omittable = true;
+            inv.w_qkv = makeQOp(w_qkv.desc, kNqkv, kHidden, 16);
+            inv.w_z = makeQOp(w_z.desc, kNz, kHidden, 16);
+            inv.w_a = makeQOp(w_a.desc, kNv, kHidden, 16);
+            inv.w_b = makeQOp(w_b.desc, kNv, kHidden, 16);
+            inv.qkv_out = d_qkv.ptr;
+            inv.z_out = d_z.ptr;
+            inv.a_out = d_a.ptr;
+            inv.b_out = d_b.ptr;
+            inv.conv_weight = d_conv_w.ptr;
+            inv.conv_state = d_conv_state.ptr;
+            inv.conv_state_mut = d_conv_state.ptr;
+            inv.gdn_recurrence_in = d_gdn_in.ptr;
+            inv.A_log = d_A_log.ptr;
+            inv.dt_bias = d_dt_bias.ptr;
+            inv.rec_state_mut = d_rec_state.ptr;
+            inv.compact_transaction.initial_state = d_rec_state.ptr;
+            inv.compact_transaction.storage = nullptr;
+            inv.attn_output = d_attn_out.ptr;
+            inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+            inv.ssm_norm_eps = 1e-6f;
+            inv.ssm_norm_activation = GatedNormActivation::SiLU;
+            inv.n_k_heads = kNk;
+            inv.n_v_heads = kNv;
+            inv.use_qk_l2norm = true;
+            inv.w_out = makeQOp(w_out.desc, kHidden, kNz, 16);
+            inv.attn_proj_out = d_proj_out.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = sb;
+
+            vgdn::GroupedVerifierGDNAdmission adm{};
+            ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv, kTestDeviceOrdinal, adm), hipSuccess);
+            hipGraph_t g = nullptr;
+            hipGraphExec_t ex = nullptr;
+            ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(adm, stream.stream), hipSuccess);
+            ASSERT_EQ(hipStreamEndCapture(stream.stream, &g), hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&ex, g, nullptr, nullptr, 0), hipSuccess);
+            ASSERT_EQ(hipGraphLaunch(ex, stream.stream), hipSuccess);
+            ref_proj = d_proj_out.download(stream.stream);
+            ref_attn = d_attn_out.download(stream.stream);
+            (void)hipGraphExecDestroy(ex);
+            (void)hipGraphDestroy(g);
+        }
+
+        // Capture M=1 Compact1Fast (Nv==8) once and hammer 100 consecutive reset+launches.
+        DeviceBuf<float> d_trunk(4u * kHidden);
+        d_trunk.upload(h_trunk, stream.stream);
+        DeviceBuf<float> d_norm_out(4u * kHidden);
+        DeviceBuf<float> d_mixed(kHidden);
+        DeviceBuf<float> d_qkv(kNqkv);
+        DeviceBuf<float> d_z(kNz);
+        DeviceBuf<float> d_a(kNv);
+        DeviceBuf<float> d_b(kNv);
+        DeviceBuf<float> d_conv_state(h_conv_init.size());
+        DeviceBuf<float> d_gdn_in(kNqkv);
+        DeviceBuf<float> d_rec_state(h_rec_init.size());
+        DeviceBuf<float> d_attn_out(kNz);
+        DeviceBuf<float> d_proj_out(kHidden);
+        DeviceBuf<std::int32_t> d_live(1);
+        d_live.upload({1}, stream.stream);
+        const std::size_t sb = vgdn::groupedVerifierGDNScratchBytes(1, kHidden, kLowRank, kNv);
+        DeviceBuf<std::uint8_t> d_scratch(sb);
+        d_scratch.zero(stream.stream);
+
+        vgdn::GroupedVerifierGDNInvocation inv{};
+        inv.row_capacity = 1;
+        inv.live_rows = d_live.ptr;
+        inv.hc.has_previous_write = false;
+        inv.hc.trunk_out = d_trunk.ptr;
+        inv.hc.norm_gain = d_hc_gamma.ptr;
+        inv.hc.normalized_out = d_norm_out.ptr;
+        inv.hc.hc_down = makeQOp(hc_dn.desc, kLowRank, 4 * kHidden, 16);
+        inv.hc.hc_up = makeQOp(hc_up.desc, 4 * kHidden, kLowRank, 1);
+        inv.hc.injection.encoding = gv::WeightEncoding::FP32;
+        inv.hc.injection.floating_weights = d_hc_inj.ptr;
+        inv.hc.injection.n = 4;
+        inv.hc.injection.k = 4 * kHidden;
+        inv.hc.mixed_out = d_mixed.ptr;
+        inv.hc.hidden = kHidden;
+        inv.hc.low_rank = kLowRank;
+        inv.hc.hc_eps = 1e-6f;
+        inv.hc.optional_read_logits_omittable = true;
+        inv.w_qkv = makeQOp(w_qkv.desc, kNqkv, kHidden, 16);
+        inv.w_z = makeQOp(w_z.desc, kNz, kHidden, 16);
+        inv.w_a = makeQOp(w_a.desc, kNv, kHidden, 16);
+        inv.w_b = makeQOp(w_b.desc, kNv, kHidden, 16);
+        inv.qkv_out = d_qkv.ptr;
+        inv.z_out = d_z.ptr;
+        inv.a_out = d_a.ptr;
+        inv.b_out = d_b.ptr;
+        inv.conv_weight = d_conv_w.ptr;
+        inv.conv_state = d_conv_state.ptr;
+        inv.conv_state_mut = d_conv_state.ptr;
+        inv.gdn_recurrence_in = d_gdn_in.ptr;
+        inv.A_log = d_A_log.ptr;
+        inv.dt_bias = d_dt_bias.ptr;
+        inv.rec_state_mut = d_rec_state.ptr;
+        inv.compact_transaction.initial_state = d_rec_state.ptr;
+        inv.compact_transaction.storage = nullptr;
+        inv.attn_output = d_attn_out.ptr;
+        inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+        inv.ssm_norm_eps = 1e-6f;
+        inv.ssm_norm_activation = GatedNormActivation::SiLU;
+        inv.n_k_heads = kNk;
+        inv.n_v_heads = kNv;
+        inv.use_qk_l2norm = true;
+        inv.w_out = makeQOp(w_out.desc, kHidden, kNz, 16);
+        inv.attn_proj_out = d_proj_out.ptr;
+        inv.scratch = d_scratch.ptr;
+        inv.scratch_bytes = sb;
+
+        vgdn::GroupedVerifierGDNAdmission adm{};
+        ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv, kTestDeviceOrdinal, adm), hipSuccess);
+        if (is_60cu_gfx9)
+            EXPECT_EQ(adm.block_threads, 1024u) << c.label << " must admit 1024-thread Compact1Fast";
+
+        hipGraph_t g = nullptr;
+        hipGraphExec_t ex = nullptr;
+        ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+        ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(adm, stream.stream), hipSuccess);
+        ASSERT_EQ(hipStreamEndCapture(stream.stream, &g), hipSuccess);
+        ASSERT_EQ(hipGraphInstantiate(&ex, g, nullptr, nullptr, 0), hipSuccess);
+
+        for (int iter = 0; iter < kIters; ++iter)
+        {
+            d_conv_state.upload(h_conv_init, stream.stream);
+            d_rec_state.upload(h_rec_init, stream.stream);
+            d_attn_out.fillByte(0x5A ^ (iter & 0xFF), stream.stream);
+            d_proj_out.fillByte(0xA5 ^ (iter & 0xFF), stream.stream);
+            ASSERT_EQ(hipGraphLaunch(ex, stream.stream), hipSuccess);
+            const auto got_proj = d_proj_out.download(stream.stream);
+            const auto got_attn = d_attn_out.download(stream.stream);
+            expectBitExact(got_proj, ref_proj, static_cast<std::size_t>(kHidden),
+                           std::string(c.label) + "_iter" + std::to_string(iter) + "_attn_proj_out");
+            expectBitExact(got_attn, ref_attn, static_cast<std::size_t>(kNz),
+                           std::string(c.label) + "_iter" + std::to_string(iter) + "_attn_output");
+        }
+
+        (void)hipGraphExecDestroy(ex);
+        (void)hipGraphDestroy(g);
+    }
+}

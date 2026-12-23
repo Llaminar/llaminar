@@ -4685,7 +4685,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     }
                 }
             }
-            gridBarrier1024<false>(bar, kGrid, bp, bid < n_heads);
+            gridBarrier1024<false>(
+                bar, kGrid, bp,
+                (bid < n_heads) || (inv.has_fused_commit_partial && bid == kGrid - 1));
         }
         else
         {

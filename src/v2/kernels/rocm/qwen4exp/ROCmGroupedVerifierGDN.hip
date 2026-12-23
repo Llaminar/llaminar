@@ -135,9 +135,15 @@ std::size_t groupedVerifierGDNScratchBytes(
     const std::size_t m = static_cast<std::size_t>(scratch_rows);
     const std::size_t n_z = static_cast<std::size_t>(n_v_heads > 0 ? n_v_heads : 1) * 128u;
     std::size_t off = hcPrefixScratchBytes(scratch_rows, hidden, low_rank);
-    off += align64(m * n_z * sizeof(std::int8_t));
-    off += align64(m * (n_z / 32u) * sizeof(float2));
-    return off;
+    std::size_t tail_bytes = align64(m * n_z * sizeof(std::int8_t)) +
+                             align64(m * (n_z / 32u) * sizeof(float2));
+    if (row_capacity <= 1 && n_v_heads == 8)
+    {
+        // Compact1Fast Nv==8 stages raw recurrence outputs into a disjoint FP32 slice at tail_off
+        // so all 56 CTAs read immutable raw outputs in Phase 6b while CTA 0 writes gated-norm attn_output.
+        tail_bytes = std::max(tail_bytes, align64(n_z * sizeof(float)));
+    }
+    return off + tail_bytes;
 }
 
 hipError_t prepareROCmGroupedVerifierGDN(

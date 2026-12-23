@@ -5455,8 +5455,20 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     }
                     if (gl == 7)
                     {
-                        asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>())[
-                            static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)] = out_7;
+                        if constexpr (Nv == 8)
+                        {
+                            constexpr std::size_t kTailOff = hcPrefixScratchBytes(1, H, R);
+                            auto *raw_attn_g1 = asG1(reinterpret_cast<float *>(
+                                static_cast<std::uint8_t *>(
+                                    phaseKernargField<Inv, void *, offsetof(Inv, scratch)>()) +
+                                kTailOff));
+                            raw_attn_g1[static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)] = out_7;
+                        }
+                        else
+                        {
+                            asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>())[
+                                static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)] = out_7;
+                        }
                     }
                     if (in_place_rec || write_cp)
                     {
@@ -5786,19 +5798,25 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             shared.rec.loop_rec = cur_rec + kGrid;
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                     }
-                    gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+                    gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (wave < 4) || (wave >= 12));
                 }
             }
             else
             {
                 if (bid < kTotalRecChunks)
                     runRecChunk(bid, false);
-                gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (bid < kTotalRecChunks) && (wave < 4));
+                const bool has_compact_storage =
+                    (phaseKernargField<Inv, float *,
+                        offsetof(Inv, compact_transaction) + offsetof(gdn::GDNDenseCompactTransaction, storage)>() != nullptr);
+                gridBarrier1024<false>(
+                    bar_ptr, kGrid, barrier_phase,
+                    (bid < kTotalRecChunks) && ((wave < 4) || (has_compact_storage && wave >= 12)));
             }
         }
 
         // Phase 6b + 7:
-        //   - Nv == 8 (4xMI50, Nz=1024): In-CTA 8-wave GatedRMSNorm -> lds_q8/sc directly (ZERO Bar #5, ZERO global round-trip!)
+        //   - Nv == 8 (4xMI50, Nz=1024): In-CTA 8-wave GatedRMSNorm reading immutable raw_attn at tail_off
+        //     -> lds_q8/sc directly while bid==0 writes disjoint attn_output (ZERO Bar #5, ZERO in-place race!)
         //   - Nv != 8: Nv-CTA 1-wave GatedRMSNorm -> gdn_out_q8 -> Bar #5 -> LDS stage
         auto *raw_scratch = hc_sc.raw;
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
@@ -5808,16 +5826,16 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         {
             if (wave < 8)
             {
-                auto *attn_p = phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>();
-                auto *attn_g1 = asG1(attn_p);
+                const auto *raw_attn_p = reinterpret_cast<const float *>(raw_scratch + tail_off);
+                auto *attn_g1 = asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>());
                 const auto *z_p = phaseKernargField<Inv, float *, offsetof(Inv, z_out)>();
                 const auto *gam_p = phaseKernargField<Inv, const float *, offsetof(Inv, ssm_norm_gamma)>();
                 const float eps = phaseKernargField<Inv, float, offsetof(Inv, ssm_norm_eps)>();
                 const bool sub1 = phaseKernargField<Inv, bool, offsetof(Inv, ssm_norm_subtract_one)>();
                 const auto act = phaseKernargField<Inv, GatedNormActivation, offsetof(Inv, ssm_norm_activation)>();
                 const std::size_t head_off = static_cast<std::size_t>(wave) * 128u;
-                const float v0 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane)));
-                const float v1 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane + 64)));
+                const float v0 = __uint_as_float(fast_cb::loadG32<false>(raw_attn_p + head_off + static_cast<std::size_t>(lane)));
+                const float v1 = __uint_as_float(fast_cb::loadG32<false>(raw_attn_p + head_off + static_cast<std::size_t>(lane + 64)));
                 const float gv0 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane)));
                 const float gv1 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane + 64)));
                 const float gr0 = __uint_as_float(fast_cb::loadG32<false>(gam_p + lane));
