@@ -1961,8 +1961,14 @@ namespace llaminar2
             deepseek4::SharedArithmetic::HopperFP8K128V2;
         if (groupedFP8)
         {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
             const auto &hardware = cudaHardwareMetadata().at(target_device.ordinal);
             const bool dataflow = deepseek4::decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count);
+#else
+            // Unreachable: resolveSharedArithmetic() selects the grouped FP8 weights only when the Hopper objects are linked.
+            // The observed CUDA hardware is declared only then, so builds without them must not name it.
+            constexpr bool dataflow = false;
+#endif
             const auto planPlane = [&](const DenseGemmJob &job, deepseek4::ProjectionFP8Identity identity) {
                 if (!job.binding || !job.binding->immutable || !job.tensor ||
                     job.binding->identity.layer != identity.layer || job.tensor->native_type() != TensorType::BF16)
