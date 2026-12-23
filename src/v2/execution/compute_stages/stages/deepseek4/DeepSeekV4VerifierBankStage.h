@@ -11,6 +11,7 @@
 #include "execution/compute_stages/StageValueBindings.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierDecodeRows.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
@@ -80,7 +81,43 @@ public:
         FloatBinding output;
         std::optional<FloatBinding> partial; ///< CUDA original serial split layout.
     };
-    using Operation = std::variant<PackRaw, Compress, Select, Attend>;
+    /**
+     * @brief All attention state of a layer whose rows run as ordinary decode rows (DeepSeekV4VerifierDecodeRows.h). CUDA only.
+     *
+     * The committed ring, pools and carries are written by the rows themselves. No tentative record exists.
+     */
+    struct DecodeRows
+    {
+        struct Carry
+        {
+            CompressorGeometry geometry;
+            RopePolicy rope;
+            float epsilon;
+            FloatBinding projectedKV, projectedScore;
+            ImmutableWeightBinding ape, gain;
+            FloatBinding committedKV, committedScore;
+            IntBinding committedPool;
+        };
+        struct Index
+        {
+            int heads, topK;
+            PackedIndexerKeyFormat format;
+            float weightScale;
+            FloatBinding query, weights, scores;
+            IntBinding selected;
+        };
+        int heads, ratio;
+        PackedKVEntryFormat format;
+        float scale;
+        RopePolicy rope;
+        FloatBinding query, currentKeys;
+        ImmutableWeightBinding sinks;
+        IntBinding ring;
+        std::optional<Carry> attention, indexer;
+        std::optional<Index> index;
+        FloatBinding output, partial;
+    };
+    using Operation = std::variant<PackRaw, Compress, Select, Attend, DecodeRows>;
 
     /**
      * @brief Authenticate all cold views and seal original addresses before executing a leaf.
@@ -94,7 +131,7 @@ public:
 #ifdef HAVE_CUDA
     /** @brief Operands of one CUDA verifier kernel. */
     using NativeOperation = std::variant<DeepSeekV4CUDAVerifierPackRaw, DeepSeekV4CUDAVerifierCompressor,
-        DeepSeekV4CUDAVerifierIndexer, DeepSeekV4CUDAVerifierSparseAttention>;
+        DeepSeekV4CUDAVerifierIndexer, DeepSeekV4CUDAVerifierSparseAttention, DeepSeekV4CUDAVerifierDecodeRows>;
     /** @return A new cold owner of the same declaration, for the grid that absorbs this stage. */
     [[nodiscard]] std::unique_ptr<DeepSeekV4VerifierBankStage> forPreSum() const;
     /** @return Sealed native operands. Valid after prepareGraphLaunch. */
@@ -162,6 +199,8 @@ private:
     void declare(const BufferArena &, const Select &);
     /** @brief Declare source-owned sparse operands and a disjoint output. */
     void declare(const BufferArena &, const Attend &);
+    /** @brief Declare the committed state of the layer as written by its rows, and their activations. */
+    void declare(const BufferArena &, const DecodeRows &);
     /** @return Exact native address of an already authenticated interval. */
     template<class T, TensorType Type> T *address(ArenaBinding<Type>) const;
     /** @return Native FP32 address of the original immutable operand. */
@@ -178,6 +217,8 @@ private:
     void run(const Select &) const;
     /** @brief Execute exact causal sparse work in the original serial arithmetic order. */
     void run(const Attend &) const;
+    /** @brief Never on the CPU: its verifier keeps tentative banks. */
+    void run(const DecodeRows &) const;
 
 #ifdef HAVE_CUDA
     struct ColdCopy {};
@@ -189,6 +230,7 @@ private:
     NativeOperation native(const Compress &) const;
     NativeOperation native(const Select &) const;
     NativeOperation native(const Attend &) const;
+    NativeOperation native(const DecodeRows &) const;
 #endif
     /** @brief Authenticate materialized bank addresses and exclude frontier aliasing before recording. */
     void sealStorage();

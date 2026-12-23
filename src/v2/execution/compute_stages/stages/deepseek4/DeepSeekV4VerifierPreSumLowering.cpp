@@ -102,13 +102,17 @@ namespace
             ingress_->bindCoResidentProcessors(reserve);
             requireRegion(ingress_->prepareGraphLaunch(context, stream) && output_->prepareGraphLaunch(context, stream), "a projection owner is not ready");
             cuda::VerifierBankBinding binding{};
+            std::optional<DeepSeekV4CUDAVerifierDecodeRows> state;
             for (const auto &bank : banks_)
             {
-                requireRegion(bank->prepareGraphLaunch(context, stream), "a pending bank is not ready");
-                std::visit([&](const auto &operation) { assign(binding, operation); }, bank->nativeOperation());
+                requireRegion(bank->prepareGraphLaunch(context, stream), "a bank of the layer is not ready");
+                auto operation = bank->nativeOperation();
+                if (auto *rows = std::get_if<DeepSeekV4CUDAVerifierDecodeRows>(&operation)) state = *rows;
+                else std::visit([&](const auto &pending) { assign(binding, pending); }, operation);
             }
+            requireRegion(state.has_value() == decodeRows_.has_value(), "the layer state and the row mode of the grid disagree");
             generation_ = workspace_->id();
-            if (decodeRows_) prepareDecodeRows(binding, reserve, stream);
+            if (decodeRows_) prepareDecodeRows(*state, reserve, stream);
             else program_.emplace(cuda::VerifierPreSumProgram::prepare(device(), ingress_->operands(stream), ingress_->priorTape(stream),
                 binding, output_->preSumCut(stream), generation_, reserve));
             stream_ = stream;
@@ -168,6 +172,7 @@ namespace
         { (op.geometry.stream == CompressedStream::Indexer ? b.indexer : b.attention) = op; }
         static void assign(cuda::VerifierBankBinding &b, const DeepSeekV4CUDAVerifierIndexer &op) { b.select = op; }
         static void assign(cuda::VerifierBankBinding &b, const DeepSeekV4CUDAVerifierSparseAttention &op) { b.sparse = op; }
+        static void assign(cuda::VerifierBankBinding &, const DeepSeekV4CUDAVerifierDecodeRows &) {}
 
         /** @brief Fail on another stream, workspace or address than the recorded ones. */
         void verify(void *stream) const
@@ -185,7 +190,7 @@ namespace
          * The verifier binds [rows, width] banks and the committed banks as read-only views beside pending ones. A row here takes its slice of
          * the activations, the position word of its row and the committed ring, pools and carries themselves, which it writes like a decode step.
          */
-        void prepareDecodeRows(const cuda::VerifierBankBinding &bank, NativeCoResidencyReservation reserve, void *stream)
+        void prepareDecodeRows(const DeepSeekV4CUDAVerifierDecodeRows &s, NativeCoResidencyReservation reserve, void *stream)
         {
             using namespace verifier_rows;
             const auto &all = ingress_->operands(stream);
@@ -193,12 +198,11 @@ namespace
             const auto in = ingress_->exactPlanes();
             const auto out = output_->exactPlanes();
             planes_ = {in[0], in[1], in[2], in[3], out[0], out[1]};
-            const auto &s = bank.sparse;
-            requireRegion(planes_[0] && planes_[1] && planes_[2] && planes_[4] && planes_[5] && (!bank.select || planes_[3]),
+            requireRegion(planes_[0] && planes_[1] && planes_[2] && planes_[4] && planes_[5] && (!s.index || planes_[3]),
                 "decode rows need the FP8 planes of every attention projection");
             requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows && !all.read.extent.liveRows && all.queryFinish.positions &&
-                bank.attention.has_value() == (s.ratio != 0) && bank.indexer.has_value() == (s.ratio == 4) && bank.select.has_value() == (s.ratio == 4),
-                "decode rows need exact rows, their position words and the banks of the layer kind");
+                all.compressor.has_value() == s.attentionCarry && all.indexer.has_value() == s.index && s.indexerCarry == s.index,
+                "decode rows need exact rows, their position words and the projections of the layer kind");
             const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };
             const decode_flow::PreAttentionWeights weights{of(planes_[0]), of(planes_[1]), of(planes_[2]), of(planes_[3]), of(planes_[4]), of(planes_[5])};
             auto *const flow = armDecodeFlowBank<decode_flow::PreAttentionBank>(*workspace_, kPreAttentionFlowBank, device(), stream);
@@ -210,38 +214,34 @@ namespace
             {
                 auto first = slice(all, r);
                 const auto *const position = first.queryFinish.positions;
-                const auto committed = [&](const DeepSeekV4CUDAVerifierCompressor &c, const cuda::DecodeCompressorInputs &projected, const std::uint8_t *pool) {
-                    requireRegion(pool && c.stateKV && c.stateScore, "decode rows lost the committed state of a compressor");
+                const auto committed = [&](const DeepSeekV4CUDADecodeRowsCarry &c, const cuda::DecodeCompressorInputs &projected) {
+                    // The projections of a row are the ones that its ingress writes: the stage and the ingress name the same bank.
+                    requireRegion(projected.kv.output == at(c.projectedKV, r, static_cast<std::size_t>(c.geometry.projectionWidth())) &&
+                        projected.score.output == at(c.projectedScore, r, static_cast<std::size_t>(c.geometry.projectionWidth())),
+                        "decode rows and their ingress disagree on the projections of a compressor");
                     return cuda::IngressCompactStateBinding{CompressorPoolArgs{kOneRow, c.geometry, position, projected.kv.output, projected.score.output,
-                        c.ape, c.stateKV, c.stateScore, c.gain, c.eps, c.rope, const_cast<std::uint8_t *>(pool)},
-                        const_cast<float *>(c.stateKV), const_cast<float *>(c.stateScore)};
+                        c.ape, c.stateKV, c.stateScore, c.gain, c.epsilon, c.rope, c.pool}, c.stateKV, c.stateScore};
                 };
-                if (bank.attention)
-                {
-                    requireRegion(first.compressor.has_value(), "decode rows lost the projections of the attention compressor");
-                    first.compressor->state = committed(*bank.attention, *first.compressor, s.pool);
-                }
-                if (bank.indexer)
-                {
-                    requireRegion(first.indexer.has_value(), "decode rows lost the projections of the index compressor");
-                    first.indexer->compressor.state = committed(*bank.indexer, first.indexer->compressor, bank.select->pool);
-                }
-                const auto *const key = at(s.chunkKV, r, dim);
+                if (s.attentionCarry) first.compressor->state = committed(s.attention, *first.compressor);
+                if (s.indexerCarry) first.indexer->compressor.state = committed(s.indexer, first.indexer->compressor);
+                const auto *const key = at(s.currentKeys, r, dim);
                 cuda::NativeAttentionBinding native{DeviceRowRange::fullyActive(1),
-                    SparseAttentionArgs{.extent = kOneRow, .heads = s.heads, .format = s.format, .window = s.window, .ratio = s.ratio, .topK = s.topK,
-                        .access = access, .scale = s.scale, .rope = s.rope, .positions = position, .query = at(s.query, r, heads * dim), .chunkKV = key,
-                        .rawRing = s.rawRing, .pool = s.pool, .selected = at(s.selected, r, static_cast<std::size_t>(s.topK)), .sinks = s.sinks,
+                    SparseAttentionArgs{.extent = kOneRow, .heads = s.heads, .format = s.format, .window = s.window, .ratio = s.ratio,
+                        .topK = s.index ? s.shortlist.topK : 0, .access = access, .scale = s.scale, .rope = s.rope, .positions = position,
+                        .query = at(s.query, r, heads * dim), .chunkKV = key, .rawRing = s.ring, .pool = s.attentionCarry ? s.attention.pool : nullptr,
+                        .selected = s.index ? at(s.shortlist.selected, r, static_cast<std::size_t>(s.shortlist.topK)) : nullptr, .sinks = s.sinks,
                         .output = at(s.output, r, heads * dim), .partial = at(s.partial, r, deepSeekV4SparseAttentionPartialElements(heads, dim)),
                         .keyChunks = kDeepSeekV4SparseAttentionChunks},
-                    RawStoreArgs{kOneRow, s.format, s.window, position, key, const_cast<std::uint8_t *>(s.rawRing)},
+                    RawStoreArgs{kOneRow, s.format, s.window, position, key, s.ring},
                     std::nullopt, cuda::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw};
-                if (const auto &i = bank.select)
+                if (s.index)
                 {
-                    const auto slots = static_cast<std::size_t>(i->contextLimit / 4);
-                    native.indexer = IndexerTopKArgs{kOneRow, i->heads, i->format, 4, i->topK, static_cast<int>(slots), 1, position,
-                        at(i->query, r, static_cast<std::size_t>(i->heads) * i->format.headDim), at(i->weights, r, static_cast<std::size_t>(i->heads)),
-                        i->weightScale, i->pool, at(i->scores, r, slots), at(i->selected, r, static_cast<std::size_t>(i->topK))};
-                    native.admittedContext = i->contextLimit;
+                    const auto &i = s.shortlist;
+                    const auto slots = static_cast<std::size_t>(i.contextLimit / 4);
+                    native.indexer = IndexerTopKArgs{kOneRow, i.heads, i.format, 4, i.topK, static_cast<int>(slots), 1, position,
+                        at(i.query, r, static_cast<std::size_t>(i.heads) * i.format.headDim), at(i.weights, r, static_cast<std::size_t>(i.heads)),
+                        i.weightScale, s.indexer.pool, at(i.scores, r, slots), at(i.selected, r, static_cast<std::size_t>(i.topK))};
+                    native.admittedContext = i.contextLimit;
                 }
                 native.flow = flow;
                 native.exact = weights;
@@ -296,14 +296,24 @@ void lowerVerifierPreSum(ComputeGraph &graph, DeviceId device, int width, const 
         banks.push_back(stage->forPreSum());
         members.push_back(ref);
     };
-    absorb.template operator()<Bank::PackRaw>(region.raw);
-    if (region.attentionCompressor) absorb.template operator()<Bank::Compress>(*region.attentionCompressor);
-    if (region.indexerCompressor) absorb.template operator()<Bank::Compress>(*region.indexerCompressor);
-    if (region.selection) absorb.template operator()<Bank::Select>(*region.selection);
-    absorb.template operator()<Bank::Attend>(region.attention);
-    requireRegion(graph.hasDependency(region.attention.name(), region.raw.name()) &&
-        graph.hasDependency(region.lowRank.name(), region.attention.name()) && graph.hasDependency(region.output.name(), region.lowRank.name()),
-        "the layer lost its order of banks, attention and output projection");
+    if (region.decodeRows)
+    {
+        // One member names the whole committed state of the layer. No tentative bank exists.
+        requireRegion(!region.raw && !region.attentionCompressor && !region.indexerCompressor && !region.selection, "decode rows keep no pending bank stages");
+        absorb.template operator()<Bank::DecodeRows>(region.attention);
+    }
+    else
+    {
+        requireRegion(region.raw.has_value(), "the layer lost its pending raw records");
+        absorb.template operator()<Bank::PackRaw>(*region.raw);
+        if (region.attentionCompressor) absorb.template operator()<Bank::Compress>(*region.attentionCompressor);
+        if (region.indexerCompressor) absorb.template operator()<Bank::Compress>(*region.indexerCompressor);
+        if (region.selection) absorb.template operator()<Bank::Select>(*region.selection);
+        absorb.template operator()<Bank::Attend>(region.attention);
+        requireRegion(graph.hasDependency(region.attention.name(), region.raw->name()), "the layer lost its order of banks and attention");
+    }
+    requireRegion(graph.hasDependency(region.lowRank.name(), region.attention.name()) && graph.hasDependency(region.output.name(), region.lowRank.name()),
+        "the layer lost its order of attention and output projection");
     auto ingress = makePreSumIngress(graph, device, width, region.ingress);
     auto output = makePreSumProjection(graph, device, width, region.lowRank, region.output);
     members.insert(members.end(), {region.lowRank, region.output});

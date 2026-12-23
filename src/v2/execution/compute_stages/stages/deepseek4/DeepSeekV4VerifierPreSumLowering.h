@@ -34,9 +34,9 @@ namespace llaminar2::deepseek4
     struct VerifierPreSumRegion
     {
         GraphNodeRef ingress; ///< Projections, with the previous FFN attached where that layer ended in a sum.
-        GraphNodeRef raw;     ///< Pending raw records.
+        std::optional<GraphNodeRef> raw; ///< Pending raw records. Absent with decodeRows.
         std::optional<GraphNodeRef> attentionCompressor, indexerCompressor, selection;
-        GraphNodeRef attention;
+        GraphNodeRef attention; ///< Sparse attention over pending banks, or with decodeRows the one stage that names the committed state.
         GraphNodeRef lowRank, output; ///< The output projection pair. The second one keeps its name.
         std::optional<VerifierDecodeRows> decodeRows; ///< Absent: the rows read pending banks, and the accepted prefix is published afterwards.
     };
