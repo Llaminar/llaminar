@@ -608,9 +608,10 @@ a controlled estimate of net savings or a comparison to GPU-only throughput.
 
 ### Expert movement on mixed placement, timed (2026-12-23)
 
-**Dynamic placement is not shown to pay for itself.** It saved HTTP time in 11 of 12 pairs, but the
-pre-registered test (dynamic faster than static in all six pairs of each workload, measured from
-the first request to process exit) failed in both workloads.
+**Dynamic placement is not shown to pay for itself.** It saved HTTP time in 22 of 24 pairs over two
+campaigns, but the pre-registered test (dynamic faster than static in all six pairs of each
+workload, measured from the first request to process exit) failed in both campaigns: in both
+workloads of the first, in the changing workload of the second. Neither campaign ran on an idle host.
 
 Setup: `72141030a`, two H100 for the dense layers and 192 experts per layer, two CPU ranks for the
 other 64, context 33,024, no prefix cache, no MTP. Each service is a fresh Release process under an
@@ -631,6 +632,20 @@ Static minus dynamic in seconds; positive means that movement saved time:
 
 A static service takes 94 to 121 s from the first request to exit.
 
+A second, separate campaign of the same 24 services on the same binary, not pooled with the first:
+
+| Workload | Measure | Pairs 0 to 5 | Positive | Median |
+|---|---|---|---:|---:|
+| Stable | First request to exit | +0.74, +9.41, +4.15, +21.45, +57.53, +11.59 | 6 of 6 | +10.50 |
+| Stable | HTTP requests only | +4.60, +13.00, +7.40, +25.31, +59.65, +15.40 | 6 of 6 | +14.20 |
+| Changing | First request to exit | +0.51, +6.20, +1.34, +1.45, +2.33, −17.73 | 5 of 6 | +1.39 |
+| Changing | HTTP requests only | +3.72, +9.81, +5.30, +4.95, +5.78, −13.84 | 5 of 6 | +5.12 |
+
+Pairs 3 to 5 of this campaign ran beside a 28-job build of this session on the same host: three
+static services took 119 to 148 s instead of 93 to 99 s, and the last dynamic one 116 s. Their
+large savings and the one large loss are therefore load on the CPU expert ranks, not movement.
+The three undisturbed pairs saved 0.7 to 9.4 s (stable) and 0.5 to 6.2 s (changing).
+
 - **Shutdown costs more with movement.** A dynamic server needs 8.2 to 14.7 s between its last
   answer and its exit, a static one 4.7 to 6.9 s. The saving in the requests has to cover that,
   so short services gain little or lose.
@@ -641,7 +656,7 @@ A static service takes 94 to 121 s from the first request to exit.
 - **Other noise:** server start took 82 to 142 s depending on the page cache, which is why process
   lifetime is not used as a measure here.
 - **Not measured:** longer services, more than six requests, other prompt lengths, a host without
-  other load.
+  other load. A campaign with nothing else on the host is still owed.
 
 ### ROCm, one whole-model GPU (2026-12-23)
 
