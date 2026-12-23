@@ -36771,6 +36771,15 @@ foreach(V2_HALF_BACKEND CUDA ROCm)
     endif()
 endforeach()
 
+# The one-row vocabulary-head schedule holds its input row; its reduction must stay that of the one-column kernel.
+if(HAVE_CUDA)
+    add_v2_test(V2_Integration_HeldRowProjection_CUDA
+        COMMAND $<TARGET_FILE:v2_integration_moe_live_rows> --gtest_filter=HeldRowProjection.CUDA --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;BF16;FP16;LMHead;Capture;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeldRowProjection_CUDA)
+endif()
+
 # First-quantization router rotation keeps the expert publication in original coordinates.
 foreach(V2_ROUTER_BACKEND CUDA ROCm)
     if((V2_ROUTER_BACKEND STREQUAL "CUDA" AND HAVE_CUDA) OR (V2_ROUTER_BACKEND STREQUAL "ROCm" AND HAVE_ROCM))

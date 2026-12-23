@@ -297,6 +297,129 @@ namespace
         }
     }
 
+    /** Widest input row the streaming one-row schedule holds in one CTA's shared memory. */
+    constexpr int TINY_PROJECTION_HELD_ROW = 4096;
+    /** Columns one CTA projects at a time: two per warp. */
+    constexpr int TINY_PROJECTION_STREAM_COLUMNS = 2 * TINY_PROJECTION_WARPS;
+    /** Persistent CTAs per processor. Three already reach the memory rate; the held rows then use 48 KiB. */
+    constexpr int TINY_PROJECTION_STREAM_RESIDENTS = 3;
+
+    /** @return Whether a row of @p k values fits the held row and splits into whole pairs of stride-256 steps. */
+    constexpr bool streams_held_row(int k)
+    {
+        return k > 0 && k <= TINY_PROJECTION_HELD_ROW && k % (2 * TINY_FP32_BLOCK) == 0;
+    }
+
+    /** @brief Two adjacent native 16-bit weights as one word. @tparam Aligned The matrix starts on a 4-byte boundary. */
+    template <bool Aligned>
+    __device__ __forceinline__ unsigned load_weight_pair(const uint16_t *weights)
+    {
+        if constexpr (Aligned)
+        {
+            unsigned pair;
+            // Issue now. The compiler must not sink the load to its use behind the other loads of the batch.
+            asm volatile("ld.global.u32 %0,[%1];" : "=r"(pair) : "l"(weights));
+            return pair;
+        }
+        else
+            return unsigned(weights[0]) | (unsigned(weights[1]) << 16);
+    }
+
+    /** @brief Exactly expand one half of a loaded pair. @tparam Upper Select the weight with the higher index. */
+    template <int WeightDtype, bool Upper>
+    __device__ __forceinline__ float widen_weight_half(unsigned pair)
+    {
+        static_assert(WeightDtype == TINY_PROJECTION_WEIGHT_BF16 || WeightDtype == TINY_PROJECTION_WEIGHT_FP16);
+        if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_BF16)
+            return __uint_as_float(Upper ? pair & 0xffff0000u : pair << 16);
+        else
+            return __half2float(__ushort_as_half(static_cast<unsigned short>(Upper ? pair >> 16 : pair)));
+    }
+
+    /**
+     * @brief M=1 projection by persistent warps around one held input row (0-ULP against the 4-column kernel).
+     *
+     * An FP32 input row is twice as large as one column of 16-bit weights. Blocks that load it again for every few
+     * columns spend most of their memory operations on it, and each 256-weight step waits for the previous one. Here a
+     * CTA copies the row once. Each warp then streams two columns, two steps at a time, and goes on to its next two
+     * columns without a new launch. A lane owns two adjacent chains of each quarter, so every column keeps its 256
+     * stride-256 chains and the 128/64/32/16/8/4/2/1 fold. A 129,280 x 4,096 BF16 vocabulary head on an H100 NVL
+     * streams at 3.47 instead of 2.86 TB/s.
+     * @param N Number of output columns. @param K Reduction width accepted by streams_held_row().
+     */
+    template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, TINY_PROJECTION_STREAM_RESIDENTS)
+    void floating_tiny_block_m1_streaming_projection_kernel(
+        const float *const *d_A_array, const float *const *d_B_array,
+        float *const *d_C_array, int N, int K,
+        const __grid_constant__ Rows row_range)
+    {
+        if (!row_range.rowIsActiveUniform(0)) return;
+        const int batch = static_cast<int>(blockIdx.z);
+        const float *a = d_A_array[batch];
+        const auto *b = reinterpret_cast<const uint16_t *>(d_B_array[batch]);
+        float *c = d_C_array[batch];
+        if (!a || !b || !c) return;
+
+        __shared__ __align__(8) float held[TINY_PROJECTION_HELD_ROW];
+#pragma unroll 16
+        for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
+            held[k] = projection_activation<HalfActivation>(a, static_cast<size_t>(k));
+        __syncthreads();
+
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const auto stream = [&]<bool Aligned>() {
+            for (int col = (static_cast<int>(blockIdx.x) * TINY_PROJECTION_WARPS + warp) * 2; col < N;
+                 col += static_cast<int>(gridDim.x) * TINY_PROJECTION_STREAM_COLUMNS)
+            {
+                // An odd N ends with one column: its warp reads that column twice and publishes it once.
+                const uint16_t *weights[2] = {
+                    b + static_cast<size_t>(col) * K + 2 * lane,
+                    b + static_cast<size_t>(col + 1 < N ? col + 1 : col) * K + 2 * lane};
+                float chain[2][4][2] = {};
+#pragma unroll 1
+                for (int base = 0; base < K; base += 2 * TINY_FP32_BLOCK)
+                {
+                    unsigned pair[2][8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+#pragma unroll
+                        for (int n = 0; n < 2; ++n)
+                            pair[n][j] = load_weight_pair<Aligned>(weights[n] + base + 64 * j);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                    {
+                        const float2 x = *reinterpret_cast<const float2 *>(held + base + 64 * j + 2 * lane);
+#pragma unroll
+                        for (int n = 0; n < 2; ++n)
+                        {
+                            chain[n][j & 3][0] += x.x * widen_weight_half<WeightDtype, false>(pair[n][j]);
+                            chain[n][j & 3][1] += x.y * widen_weight_half<WeightDtype, true>(pair[n][j]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+                {
+                    // Strides 128 and 64 are private to the lane, 32 to 2 cross the warp, stride 1 joins the two halves.
+                    float low = (chain[n][0][0] + chain[n][2][0]) + (chain[n][1][0] + chain[n][3][0]);
+                    float high = (chain[n][0][1] + chain[n][2][1]) + (chain[n][1][1] + chain[n][3][1]);
+#pragma unroll
+                    for (int stride = 16; stride > 0; stride >>= 1)
+                    {
+                        low += __shfl_down_sync(0xffffffffu, low, stride);
+                        high += __shfl_down_sync(0xffffffffu, high, stride);
+                    }
+                    if (lane == 0 && col + n < N) c[col + n] = low + high;
+                }
+            }
+        };
+        if (reinterpret_cast<uintptr_t>(b) & 3u)
+            stream.template operator()<false>();
+        else
+            stream.template operator()<true>();
+    }
+
     /** @brief Exact 256-lane warp-32 reduction tree matching `floating_tiny_block_projection_kernel` (0-ULP). */
     __device__ __forceinline__ float reduce_tiny_block_256_warp(const float *p, int lane)
     {
@@ -967,6 +1090,21 @@ namespace
             }
             else if (m == 1 && n >= 256)
             {
+                if constexpr (WeightDtype != TINY_PROJECTION_WEIGHT_FP32)
+                    if (streams_held_row(k))
+                    {
+                        // A failed query stays in cudaGetLastError(), which every public bridge checks after this launch.
+                        int device = 0, processors = 0;
+                        if (cudaGetDevice(&device) != cudaSuccess ||
+                            cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
+                            return;
+                        const int live = (n + TINY_PROJECTION_STREAM_COLUMNS - 1) / TINY_PROJECTION_STREAM_COLUMNS;
+                        const int resident = TINY_PROJECTION_STREAM_RESIDENTS * processors;
+                        floating_tiny_block_m1_streaming_projection_kernel<WeightDtype, HalfActivation, Rows>
+                            <<<dim3(live < resident ? live : resident, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(
+                                a, b, c, n, k, row_range);
+                        return;
+                    }
                 const int grid_cols = (n + 3) / 4;
                 floating_tiny_block_m1_4col_projection_kernel<WeightDtype, HalfActivation, Rows>
                     <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, n, k, row_range);
