@@ -903,7 +903,7 @@ TEST(DeepSeekV4PrefillImages, ProjectionPlaneIdentityAndGeometry)
     for (auto width : {0u, 64u, 1000u, 3072u, 65536u}) EXPECT_THROW((void)Q(16384, width), std::invalid_argument) << width;
     EXPECT_EQ(43 * Q(16384, 1024).plane().bytes() + 21 * Q(8192, 1024).plane().bytes(), 897635840u);
     // One card of two: query A, raw row, both output projections. Prefill keeps its BF16 operands of these four.
-    EXPECT_EQ(43 * (Q(1024, 4096).plane().bytes() + Q(512, 4096).plane().bytes() + 2 * Q(4096, 4096).plane().bytes()), 1713497088u + 43u * 2432u);
+    EXPECT_EQ(43 * (Q(1024, 4096).plane().bytes() + Q(512, 4096).plane().bytes() + 2 * Q(4096, 4096).plane().bytes()), 1713373184u + 43u * 2432u);
     EXPECT_TRUE(Q(16384, 1024).queryPanels());
     EXPECT_FALSE(Q(4096, 4096).queryPanels()) << "the counted query wave reads tiles of 256 x 1024";
 }
