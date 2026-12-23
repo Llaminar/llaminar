@@ -2723,7 +2723,7 @@ namespace llaminar2
             serving_session_->end();
         serving_session_.reset();
         serving_rows_adapter_.reset();
-        if (healthy)
+        if (healthy && pooled_slots_)
             pooled_slots_->cache().persist();
         releasePooledServing();
     }

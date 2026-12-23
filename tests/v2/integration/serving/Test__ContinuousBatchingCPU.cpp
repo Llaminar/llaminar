@@ -297,7 +297,7 @@ namespace llaminar2::test
                     ADD_FAILURE() << "scalar reference runner: " << (runner_ ? runner_->lastError() : "");
                     return outcomes;
                 }
-                EXPECT_EQ(runner_->servingBatchCapacity(), 0) << "the oracle must not run on the pool";
+                EXPECT_FALSE(runner_->servingBatchUnsupportedReason().empty()) << "the oracle must not run on the pool";
                 for (const auto &request : requests)
                 {
                     auto &outcome = outcomes[request.id];
