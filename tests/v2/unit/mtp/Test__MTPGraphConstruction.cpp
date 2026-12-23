@@ -9335,5 +9335,3 @@ INSTANTIATE_TEST_SUITE_P(CUDA,MTPNativeGraphConstruction,::testing::Values(Devic
 #ifdef HAVE_ROCM
 INSTANTIATE_TEST_SUITE_P(ROCm,MTPNativeGraphConstruction,::testing::Values(DeviceId::rocm(0)));
 #endif
-
-

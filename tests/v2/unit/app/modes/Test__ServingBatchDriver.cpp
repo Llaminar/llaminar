@@ -46,8 +46,10 @@ namespace llaminar2::test
             std::atomic<int> resident_capacity{4};
             std::atomic<bool> reject_submissions{false};
             std::atomic<bool> throw_on_step{false};
+            std::atomic<bool> throw_on_begin{false};
             std::atomic<bool> fail_forward{false};
             std::atomic<bool> block_steps{false};
+            std::atomic<bool> in_step{false};
             std::atomic<int> steps{0};
             std::atomic<bool> ended{false};
 
@@ -74,6 +76,7 @@ namespace llaminar2::test
             bool beginServingBatch(int, std::shared_ptr<PhysicalMemorySuballocationLease>,
                                    std::function<void()> on_disk_work) override
             {
+                if (throw_on_begin) throw std::runtime_error("fake begin failure");
                 wakeup = std::move(on_disk_work);
                 return true;
             }
@@ -137,6 +140,7 @@ namespace llaminar2::test
             std::vector<ServingBatchEvent> stepServingBatch() override
             {
                 {
+                    in_step = true;
                     std::unique_lock lock(gate_mutex_);
                     gate_.wait(lock, [&] { return !block_steps; });
                 }
@@ -264,6 +268,17 @@ namespace llaminar2::test
             return future.get();
         }
     } // namespace
+
+    TEST(ServingBatchDriverLifecycle, AnExceptionWhileOpeningIsAStartupError)
+    {
+        FakeServingRunner runner;
+        runner.throw_on_begin = true;
+        ServingBatchDriver driver(runner, 1, kContext);
+        std::string error;
+        EXPECT_FALSE(driver.start(error));
+        EXPECT_NE(error.find("fake begin failure"), std::string::npos) << error;
+        EXPECT_TRUE(driver.closed());
+    }
 
     TEST(ServingBatchDriverLifecycle, LaneStreamsGrantedTokensAndCompletesAtLength)
     {
@@ -496,6 +511,48 @@ namespace llaminar2::test
         EXPECT_FALSE(driver.closed()); // a failed read does not seal serving
         driver.stop();
         EXPECT_THROW(driver.call([](IOrchestrationRunner &) {}), std::runtime_error);
+    }
+
+    /** @test A caller whose command is dropped gets an error. It must not wait for a
+     * command that nobody will run any more. */
+    TEST(ServingBatchDriverLifecycle, RunnerAccessReturnsWhenTheDriverClosesFirst)
+    {
+        for (const bool failure : {false, true})
+        {
+            SCOPED_TRACE(failure ? "failed step" : "shutdown");
+            FakeServingRunner runner;
+            runner.block_steps = true;
+            ServingBatchDriver driver(runner, 1, kContext);
+            std::string error;
+            ASSERT_TRUE(driver.start(error)) << error;
+            auto lane = driver.makeLane();
+            const auto request = std::async(std::launch::async, [&] { return lane->prefill(prompt(4)); });
+            while (!runner.in_step) std::this_thread::yield(); // The driver thread is busy from here on.
+            auto calling = std::make_shared<std::atomic<bool>>(false);
+            auto outcome = std::make_shared<std::promise<std::string>>();
+            auto result = outcome->get_future();
+            std::thread([&driver, calling, outcome] {
+                *calling = true;
+                try
+                {
+                    driver.call([](IOrchestrationRunner &) {});
+                    outcome->set_value("ran");
+                }
+                catch (const std::exception &closed)
+                {
+                    outcome->set_value(closed.what());
+                }
+            }).detach();
+            while (!*calling) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); // Let it queue its command.
+            runner.throw_on_step = failure;
+            std::thread closing([&] { if (!failure) driver.stop(); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            runner.releaseSteps();
+            closing.join();
+            ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "the caller waits forever";
+            EXPECT_NE(result.get().find("serving session closed"), std::string::npos);
+        }
     }
 
     TEST(ServingBatchDriverLifecycle, FinishedDiskWorkWakesTheSleepingLoop)

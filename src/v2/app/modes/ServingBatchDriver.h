@@ -195,14 +195,19 @@ namespace llaminar2
             std::promise<std::string> opened;
             auto result = opened.get_future();
             thread_ = std::thread([this, &opened] {
-                // An empty command makes the loop look again for runnable work.
-                if (!runner_.beginServingBatch(capacity_, decision_storage_, [this] { (void)post([] {}); }))
+                std::string refusal;
+                try
                 {
-                    opened.set_value(runner_.lastError().empty() ? "serving batch rejected"
-                                                                 : runner_.lastError());
-                    return;
+                    // An empty command makes the loop look again for runnable work.
+                    if (!runner_.beginServingBatch(capacity_, decision_storage_, [this] { (void)post([] {}); }))
+                        refusal = runner_.lastError().empty() ? "serving batch rejected" : runner_.lastError();
                 }
-                opened.set_value({});
+                catch (const std::exception &failure)
+                {
+                    refusal = std::string("serving batch rejected: ") + failure.what();
+                }
+                opened.set_value(refusal);
+                if (!refusal.empty()) return;
                 loop();
                 runner_.endServingBatch();
             });
@@ -341,9 +346,11 @@ namespace llaminar2
          */
         void call(const std::function<void(IOrchestrationRunner &)> &access)
         {
-            auto done = std::make_shared<std::promise<void>>();
-            auto result = done->get_future();
-            if (!post([this, &access, done] {
+            auto promise = std::make_shared<std::promise<void>>();
+            auto result = promise->get_future();
+            // The command must own the only reference: when stop() or seal()
+            // drops it before it runs, the future resolves as a broken promise.
+            if (!post([this, &access, done = std::move(promise)] {
                     try
                     {
                         access(runner_);
@@ -355,8 +362,6 @@ namespace llaminar2
                     }
                 }))
                 throw std::runtime_error("serving session closed: " + closeReason());
-            // The command alone owns the promise: if stop()/seal() drops it
-            // before it runs, the future resolves as a broken promise.
             try
             {
                 result.get();
