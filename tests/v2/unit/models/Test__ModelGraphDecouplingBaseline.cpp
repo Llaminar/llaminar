@@ -212,6 +212,11 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4SchemaShardingAndArenaLayoutPinned)
 
     const auto sharding = schema_factory.getWeightShardingConfig();
     EXPECT_EQ(sharding.getMode("blk.0.hc_attn_fn.weight"), WeightShardingMode::Replicate);
+    // Without an engine for these the graph cannot mix its residual streams.
+    for (const char *projection : {"blk.0.hc_attn_fn.weight", "blk.0.hc_ffn_fn.weight", "output_hc_fn.weight", "blk.0.attn_q_a.weight"})
+        EXPECT_FALSE(sharding.isNonGemmWeight(projection)) << projection;
+    for (const char *operand : {"blk.0.hc_attn_base.weight", "blk.0.hc_ffn_scale.weight", "blk.0.hc_attn_read.weight", "blk.0.hc_moe_mix.weight"})
+        EXPECT_TRUE(sharding.isNonGemmWeight(operand)) << operand;
     EXPECT_EQ(sharding.getMode("blk.0.attn_q_a.weight"), WeightShardingMode::Replicate);
     EXPECT_EQ(sharding.getMode("blk.0.attn_kv.weight"), WeightShardingMode::Replicate);
     EXPECT_EQ(sharding.getMode("blk.1.indexer.attn_q_b.weight"), WeightShardingMode::Replicate);
