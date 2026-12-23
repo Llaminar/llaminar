@@ -650,8 +650,8 @@ namespace
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
               decodeRoutedFormat_((prefill() || groupedVerifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
-              attentionSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.sum)),
-              ffnSum_(prefill() || verifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
+              attentionSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.sum)),
+              ffnSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
                                   : std::nullopt), tape_(std::move(tape))
         {
@@ -1633,8 +1633,9 @@ namespace
                     rowShared.gateScratch = gate;
                     rowShared.upScratch = up;
                     rowShared.output = std::span{sharedOutput() + r * width, width};
+                    const auto channel = [&](const PeerPushBinding &sum) { return sum.endpoints ? sum.channel(r) : PeerPushBinding{}; };
                     rows.push_back({
-                        .attention = backend::ReducedAttentionHCBinding{slice(attentionAll.trunk, r), {}, {}, {}},
+                        .attention = backend::ReducedAttentionHCBinding{slice(attentionAll.trunk, r), {}, {}, channel(boundAttentionSum_)},
                         .ffnMix = {mix, mixOutput + r * mix_.n, mix_.n}, .ffnRead = slice(read, r, static_cast<std::size_t>(mix_.n)),
                         .mixCodes = usesPack(mix) ? code(mixCells).subspan(r * mix_.k, mix_.k) : std::span<std::int8_t>{},
                         .mixScales = usesPack(mix) ? scale(mixCells).subspan(r * mix_.k / 32u, mix_.k / 32u) : std::span<float>{}, .router = rowRoute,
@@ -1642,7 +1643,7 @@ namespace
                         .demand = backend::DecodeDemandPublication::None, .hiddenCodes = hiddenCodes, .hiddenScales = hiddenScales,
                         .routedScratch = backend::PackedDecodeExpertWorkspace{middleCodes, middleScales, routedIntermediate(), activation},
                         .shared = rowShared, .canonical = {}, .routed = routed.subspan(r * width, width), .combined = combined.subspan(r * width, width),
-                        .terminal = slice(finalHC, r), .boundary = endpoints, .visit = GridVisit{}, .flow = banks + r, .ffnSum = {}});
+                        .terminal = slice(finalHC, r), .boundary = endpoints, .visit = GridVisit{}, .flow = banks + r, .ffnSum = channel(boundFFNSum_)});
                 }
                 program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows,
                     std::span<std::byte>{base + memory->argumentsOffset, m * decode_flow::kPostRowArgumentBytes}, stream, generation_, sealCoResidentProcessors());

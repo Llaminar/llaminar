@@ -54,10 +54,11 @@ namespace llaminar2::deepseek4::verifier_rows
         a.output = at(a.output, row, hc * hidden);
         return a;
     }
-    /** @throws std::invalid_argument For a preceding FFN that arrives through a collective inside the kernel: rows receive complete blocks. */
+    /** @brief The preceding FFN of one row. An inline sum gives every row a channel of its own. @throws std::invalid_argument For a cohort broadcast. */
     [[nodiscard]] inline cuda::IngressFFN slice(cuda::IngressFFN f, std::size_t row)
     {
-        if (f.sum.endpoints || f.cohort.present()) throw std::invalid_argument("DeepSeek-V4 verifier rows read the preceding FFN as complete rows only");
+        if (f.cohort.present()) throw std::invalid_argument("DeepSeek-V4 verifier rows do not receive routed experts of a cohort");
+        if (f.sum.endpoints) f.sum = f.sum.channel(row);
         const auto hidden = static_cast<std::size_t>(f.write.hidden);
         f.write = slice(f.write, row);
         f.routed = at(f.routed, row, hidden);
@@ -87,8 +88,8 @@ namespace llaminar2::deepseek4::verifier_rows
     /** @brief The output projection of row @p row. The caller names the raw retirement of that row. */
     [[nodiscard]] inline cuda::AttentionOutputPartialBinding slice(const cuda::AttentionOutputPartialBinding &all, std::size_t row)
     {
-        if (all.sum.endpoints) throw std::invalid_argument("DeepSeek-V4 verifier rows publish complete partial rows, not an inline sum");
         cuda::AttentionOutputPartialBinding one = all;
+        if (all.sum.endpoints) one.sum = all.sum.channel(row);
         const auto columns = static_cast<std::size_t>(all.columns);
         if (all.partial.size() < (row + 1u) * columns) throw std::invalid_argument("DeepSeek-V4 verifier rows: the output partial has fewer rows");
         one.lowRank.extent = kOneRow;

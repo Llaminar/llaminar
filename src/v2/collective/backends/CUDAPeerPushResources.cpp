@@ -5,6 +5,7 @@
 #include "CUDAPeerPushResources.h"
 #include "utils/Logger.h"
 
+#include <vector>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -37,7 +38,7 @@ namespace llaminar2
 
     CUDAPeerPushResources::CUDAPeerPushResources(DeviceId device, PeerPushLayout layout, int rank,
         const volatile std::uint32_t *abort, void *stream)
-        : device_(device), stream_(stream), binding_{nullptr, layout, abort, rank}
+        : device_(device), stream_(stream), binding_{nullptr, layout, abort, rank, static_cast<int>(layout.inlineChannels())}
     {}
 
     std::unique_ptr<CUDAPeerPushResources> CUDAPeerPushResources::create(DeviceId device,
@@ -60,7 +61,7 @@ namespace llaminar2
             new CUDAPeerPushResources(device, layout, rank, abort, stream));
         owner->slab_lease_ = reserve.claimAllocation(layout.inboxBytes() + layout.flagBytes());
         requireCUDA(cudaMalloc(&owner->slab_, owner->slab_lease_.bytes()), "inbox allocation");
-        owner->table_lease_ = reserve.claimAllocation(layout.endpointBytes());
+        owner->table_lease_ = reserve.claimAllocation(layout.channelTableBytes());
         requireCUDA(cudaMalloc(&owner->table_, owner->table_lease_.bytes()), "endpoint table allocation");
         owner->endpoint_ = {
             static_cast<float *>(owner->slab_),
@@ -109,8 +110,13 @@ namespace llaminar2
                 if (peers[i].inbox == peers[j].inbox || peers[i].flags == peers[j].flags)
                     throw std::invalid_argument("CUDA peer push contains an aliased participant");
         }
+        // One directory per inline channel. The first is the original one.
+        std::vector<PeerPushEndpoint> tables;
+        tables.reserve(peers.size() * static_cast<std::size_t>(binding_.channels));
+        for (std::size_t row = 0; row < static_cast<std::size_t>(binding_.channels); ++row)
+            for (const auto &peer : peers) tables.push_back(inlineChannelEndpoint(peer, row));
         state_ = State::Publishing;
-        requireCUDA(cudaMemcpyAsync(table_, peers.data(), binding_.layout.endpointBytes(),
+        requireCUDA(cudaMemcpyAsync(table_, tables.data(), binding_.layout.channelTableBytes(),
             cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)), "peer directory publication");
         if (const auto result = cudaStreamSynchronize(static_cast<cudaStream_t>(stream)); result != cudaSuccess)
         {

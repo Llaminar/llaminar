@@ -151,6 +151,7 @@ namespace
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(decodeRows_ ? 0x726f7773ull + decodeRows_->byteOffset : 0ull);
+            mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
             mix(ingress_->graphCaptureVariantSignature());
             for (const auto &bank : banks_) mix(bank->graphCaptureVariantSignature());
             mix(output_->graphCaptureVariantSignature());
@@ -162,6 +163,7 @@ namespace
             rows_.reset();
             tape_.reset();
             planes_ = {};
+            attentionSum_ = {};
             ingress_->invalidateKernelDynamicState();
             output_->invalidateKernelDynamicState();
             stream_ = nullptr;
@@ -183,6 +185,7 @@ namespace
         {
             requireRegion((program_ || rows_) && stream && stream == stream_ && workspace_ && workspace_->id() == generation_, "the capture identity changed");
             requireRegion(!rows_ || decodeRows_->replaced->gpu_data_ptr() == replacedBase_, "the bank for replaced state moved");
+            if (decodeRows_ && decodeRows_->attentionSum) decodeRows_->attentionSum->verify(device(), attentionSum_);
             (void)ingress_->operands(stream);
             (void)output_->preSumCut(stream);
             for (const auto &bank : banks_) bank->validateStorage();
@@ -198,7 +201,8 @@ namespace
         {
             using namespace verifier_rows;
             const auto &all = ingress_->operands(stream);
-            const auto &cut = output_->preSumCut(stream);
+            auto cut = output_->preSumCut(stream);
+            if (decodeRows_->attentionSum) cut.sum = attentionSum_ = decodeRows_->attentionSum->bind(device());
             const auto in = ingress_->exactPlanes();
             const auto out = output_->exactPlanes();
             planes_ = {in[0], in[1], in[2], in[3], out[0], out[1]};
@@ -284,6 +288,7 @@ namespace
         const float *tapeStreams_ = nullptr;
         int tapeHC_ = 0, tapeHidden_ = 0;
         void *replacedBase_ = nullptr;
+        PeerPushBinding attentionSum_{}; ///< Original endpoint; a row uses its channel.
         DeviceWorkspaceManager *workspace_ = nullptr;
         void *stream_ = nullptr;
         std::uint64_t generation_ = 0u;

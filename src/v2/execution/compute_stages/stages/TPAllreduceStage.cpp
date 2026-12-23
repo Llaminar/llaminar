@@ -15,6 +15,7 @@
  * @date February 2026
  */
 
+#include "collective/PeerPushReduction.h"
 #include "collective/RankOrderedNativeResources.h"
 #include "TPAllreduceStage.h"
 #include "../../../collective/AllreducePrecisionPolicy.h"
@@ -487,15 +488,16 @@ namespace llaminar2
     // IComputeStage Implementation
     // =========================================================================
 
-    bool TPAllreduceStage::declareInlineTransport()
+    bool TPAllreduceStage::declareInlineTransport(std::size_t rows)
     {
-        // In-band packets are the small-payload form of the peer push. Above this size the bulk form wins.
-        constexpr std::size_t kInlineMaxElements = 4096u;
+        // In-band packets are the small-payload form of the peer push. Above this size per row the bulk form wins.
+        constexpr std::size_t kInlineMaxElements = PeerPushLayout::inline_channel_columns;
         const auto *local = dynamic_cast<const ILocalTPContext *>(params_.tp_ctx);
         const auto count = params_.count ? params_.count : params_.tensor ? params_.tensor->numel() : 0u;
         if (!params_.device_id.is_cuda() || !local || local->degree() < 2 ||
             local->backend() != CollectiveBackendType::NCCL || !local->hasRankOrderedPeerPush() ||
-            !params_.tensor || params_.tensor->native_type() != TensorType::FP32 || !count || count > kInlineMaxElements ||
+            !params_.tensor || params_.tensor->native_type() != TensorType::FP32 || !count || !rows || rows > PeerPushLayout::inline_channels ||
+            count % rows || count / rows > kInlineMaxElements ||
             effectiveTransportPrecision(params_, count) != "fp32" || params_.live_rows || params_.request_rows ||
             !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() ||
             params_.sideband_device_index < 0 || params_.sideband_device_index >= local->degree())

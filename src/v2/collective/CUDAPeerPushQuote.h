@@ -40,7 +40,7 @@ namespace llaminar2
         if (ordinals.size() > std::size_t(std::numeric_limits<int>::max()))
             throw std::overflow_error("CUDA peer-push participant count overflow");
         const auto layout = PeerPushLayout::create(rankOrderedPushMaxElements, static_cast<int>(ordinals.size()), residency);
-        const auto bytes = layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes();
+        const auto bytes = layout.inboxBytes() + layout.flagBytes() + layout.channelTableBytes();
         std::vector<RankOrderedNativeResources> resources;
         resources.reserve(ordinals.size());
         for (const int ordinal : ordinals)

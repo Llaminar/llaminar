@@ -525,7 +525,8 @@ namespace
             if (decl_.priorFFN && decl_.priorFFN->cohort) cohort_ = decl_.priorFFN->cohort->bind(device());
             if (decl_.priorFFN && decl_.priorFFN->sum)
             {
-                require(!prefill() && !verifier(), "DeepSeek-V4 only one decode row receives its prior sum inline");
+                // The rows of a verifier are sliced from this cut, each with the channel of its row. No other multi-row form reads packets.
+                require(!prefill() && (!verifier() || role_ == Role::PreSum), "DeepSeek-V4 only decode rows receive their prior sum inline");
                 priorSum_ = decl_.priorFFN->sum->bind(device());
             }
             if (const auto *p = prefill())

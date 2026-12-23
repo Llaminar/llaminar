@@ -188,9 +188,10 @@ namespace llaminar2
          *
          * The stage keeps its place in the graph, its ordering and its bill of materials, and launches nothing.
          * The caller must bind the same communicator endpoint into the producer and the only consumer.
-         * @return False when the sum is not one small fixed FP32 row on a native peer-push communicator.
+         * @param rows Rows of the sum. Each travels in an inline channel of its own (PeerPushBinding::channel()).
+         * @return False when the sum is not that many small fixed FP32 rows on a native peer-push communicator.
          */
-        bool declareInlineTransport();
+        bool declareInlineTransport(std::size_t rows = 1);
         /** @return Whether the adjacent kernels transport this sum. */
         bool transportsInline() const noexcept { return inline_transport_; }
         /** @brief Seal the physical packed row image independently of the FP32 allocation. */

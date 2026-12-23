@@ -2223,7 +2223,7 @@ namespace llaminar2
                 if (nccl::nativeCompletionAuthority(static_cast<nccl::ncclComm_t>(comms_[i]), &original) != nccl::ncclSuccess ||
                     !original.abortFlag)
                     throw std::runtime_error("NCCL peer push lost the original native abort authority");
-                if (layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes() != rank_ordered_resources_[i].device_bytes)
+                if (layout.inboxBytes() + layout.flagBytes() + layout.channelTableBytes() != rank_ordered_resources_[i].device_bytes)
                     throw std::logic_error("NCCL peer-push layout changed after admission");
                 auto storage = CUDAPeerPushResources::create(device, owned.device_reservations[i],
                     layout, static_cast<int>(i), original.abortFlag, streams_[i]);

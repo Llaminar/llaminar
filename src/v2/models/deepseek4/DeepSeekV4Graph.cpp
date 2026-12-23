@@ -1816,6 +1816,19 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             secondRows = deepseek4::VerifierPostDecodeRows{root, arguments.byteOffset, arguments.bytes, scratch.byteOffset, scratch.bytes,
                 banks.byteOffset, banks.bytes};
         }
+        if (firstRows && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
+        {
+            // As in ordinary decode, the two adjacent kernels carry the sums, here with one channel per row. The FFN sum of the last layer feeds the head.
+            const auto &recorded = layer_frontiers_.at(layer.layer);
+            const auto inlineRows = [&](const std::string &name) {
+                auto *stage = dynamic_cast<TPAllreduceStage *>(graph.getNode(name)->stage.get());
+                if (!stage) throw std::logic_error("DeepSeek-V4 verifier rows lost their collective stage " + name);
+                (void)stage->declareInlineTransport(static_cast<std::size_t>(input.seq_len));
+                return stage;
+            };
+            firstRows->attentionSum = deepseek4::InlineSum::of(inlineRows(recorded.projection_sum_node));
+            if (layer.layer != core_.config().pp_layer_offset + core_.config().n_layers - 1) (void)inlineRows(recorded.ffn_sum_node);
+        }
         const auto joinFirstHalf = [&] {
             deepseek4::joinDeepSeekV4VerifierFirstHalf(graph, layer.device, input.seq_len, edges, firstRows);
         };

@@ -45,7 +45,7 @@ namespace llaminar2::deepseek4
         {
             const auto now = bind(device);
             if (now.endpoints != bound.endpoints || now.abort != bound.abort || now.layout.blocks != bound.layout.blocks ||
-                now.layout.bank_elements != bound.layout.bank_elements || now.rank != bound.rank)
+                now.layout.bank_elements != bound.layout.bank_elements || now.channels != bound.channels || now.rank != bound.rank)
                 throw std::logic_error("DeepSeek-V4 inline sum endpoint changed during a captured lifetime");
         }
 

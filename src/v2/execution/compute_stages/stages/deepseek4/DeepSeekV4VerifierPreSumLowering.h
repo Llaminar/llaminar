@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4InlineSum.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierUndo.h"
 
@@ -29,6 +30,7 @@ namespace llaminar2::deepseek4
         std::size_t byteOffset, bytes;                  ///< The interval of this layer in that root.
         std::size_t bankOffset, bankBytes;              ///< The bank of the pre-attention dataflow in that root, shared by all layers.
         std::shared_ptr<VerifierUndoRegistry> registry; ///< Receives the descriptor of this layer for the restore launch.
+        std::optional<InlineSum> attentionSum{};        ///< Present when the rows push their attention partials to the peers.
     };
 
     /** @brief The cold stages between the previous layer's FFN and this layer's attention sum, by role. */
