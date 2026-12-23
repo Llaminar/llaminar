@@ -2073,15 +2073,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             {
                 const auto format = parseKVStorageFormat(cfg.kv_precision);
                 const int mtp_verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows;
-                // Pooled MTP: an attention-only main model with one learned
-                // predictor attention layer (its shifted page class).
+                // Pooled MTP: one learned predictor with one attention layer
+                // (its shifted page class).
                 const bool pooled_mtp = mtp_verifier_rows > 0;
                 if (!cfg.device.is_cpu() ||
                     (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled != pooled_mtp ||
-                    (pooled_mtp && (persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
-                                    persistent_state.mtp_full_attention_layers != 1 ||
+                    (pooled_mtp && (persistent_state.mtp_full_attention_layers != 1 ||
                                     mtp_local_kv_heads != profile.n_kv_heads)) ||
                     persistent_state.main_full_attention_layers <= 0 ||
                     !modelCapabilitiesOf(profile.architecture).packed_cpu_kv ||
@@ -3083,25 +3082,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
             attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
         PhysicalMemoryBOMBuilder complete(allocator->bom());
-        if (request.mtp_verifier_rows > 0)
-        {
-            // Main and MTP-shifted histories are separate page classes: each
-            // has its own instance, priced as its own contribution, and the
-            // budget is split between them by per-token frame bytes.
-            auto roles = planPackedCPUServingRoleKV(allocator->bom(), request.tiers, request.geometry,
-                cfg.batch_size, allocator->max_seq_len(), attention_layers, /*shifted_layers=*/1,
-                profile.n_kv_heads, profile.head_dim, parseKVStorageFormat(cfg.kv_precision));
-            if (!roles)
-                throw PhysicalMemoryCapacityExhausted(
-                    "Packed CPU KV cannot hold one full-context request in both the main and the MTP-shifted "
-                    "history within --prefix-cache-ram-budget-mb and the remaining physical capacity");
-            complete.add(PhysicalMemoryOwner::KVCache, roles->main.total_bytes);
-            complete.add(PhysicalMemoryOwner::KVCache, roles->shifted.total_bytes);
-            result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(roles->main));
-            result.packed_cpu_serving_shifted_kv_ =
-                std::make_shared<const PagedKVInstancePlan>(std::move(roles->shifted));
-        }
-        else
         {
             // Recurrent checkpoints of a hybrid model are optional cache
             // content. They take at most a quarter of what the pool could
@@ -3117,16 +3097,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.prefix_cache.terminal_state == PrefixCacheTerminalStateMode::On;
             if (terminal && (cfg.batch_size <= 0 || profile.vocab_size <= 0))
                 throw std::invalid_argument("Pooled terminal logits require positive CPU vocabulary and seats");
-            const std::size_t row_bytes = terminal ? profile.vocab_size * sizeof(float) : 0;
+            // With MTP the hidden state of the last token is kept with its logits.
+            const bool mtp = request.mtp_verifier_rows > 0;
+            const std::size_t row_floats = terminal ? profile.vocab_size + (mtp ? profile.d_model : 0) : 0;
             const std::size_t terminal_rows = terminal
-                ? std::min(records, cfg.batch_size + pool_budget / 64 / row_bytes) : 0;
+                ? std::min(records, cfg.batch_size + pool_budget / 64 / (row_floats * sizeof(float))) : 0;
             const std::size_t terminal_bytes = terminal ? CPUStorageRoot<float>(
-                checkedMultiply(terminal_rows, profile.vocab_size, "pooled terminal logits"),
+                checkedMultiply(terminal_rows, row_floats, "pooled terminal logits"),
                 PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0;
             const std::size_t seat_bytes = cfg.prefix_cache.enabled
                 ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size)
                 : 0u;
-            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal};
+            const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal, mtp};
             const std::size_t images_per_record = seat_bytes
                 ? checkpoint_policy.imagesPerRecord(allocator->max_seq_len()) : 0u;
             std::size_t images = seat_bytes
@@ -3134,6 +3116,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                                "pooled recurrent checkpoints"), pool_budget / 4 / seat_bytes)
                 : 0u;
             std::optional<PagedKVInstancePlan> packed;
+            std::optional<PagedKVInstancePlan> shifted; ///< The predictor's page class, with MTP only.
             std::size_t image_bytes = 0;
             for (;; images = 0)
             {
@@ -3153,15 +3136,31 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     limits.pool_cap_bytes = limits.pool_cap_bytes > retained
                         ? limits.pool_cap_bytes - retained : 1;
                 }
-                packed = planPackedCPUServingKV(with_checkpoints.build(), limits, request.geometry,
-                    cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
-                    parseKVStorageFormat(cfg.kv_precision));
+                if (mtp)
+                {
+                    // Main and MTP-shifted histories are separate page classes: each
+                    // has its own instance, priced as its own contribution, and the
+                    // budget is split between them by per-token frame bytes.
+                    auto roles = planPackedCPUServingRoleKV(with_checkpoints.build(), limits, request.geometry,
+                        cfg.batch_size, allocator->max_seq_len(), attention_layers, /*shifted_layers=*/1,
+                        profile.n_kv_heads, profile.head_dim, parseKVStorageFormat(cfg.kv_precision));
+                    if (roles)
+                    {
+                        packed = std::move(roles->main);
+                        shifted = std::move(roles->shifted);
+                    }
+                }
+                else
+                    packed = planPackedCPUServingKV(with_checkpoints.build(), limits, request.geometry,
+                        cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
+                        parseKVStorageFormat(cfg.kv_precision));
                 if (packed || !images) break;
             }
             if (!packed)
                 throw PhysicalMemoryCapacityExhausted(
-                    "Packed CPU KV cannot hold one full-context request within "
-                    "--prefix-cache-ram-budget-mb and the remaining physical capacity");
+                    std::string("Packed CPU KV cannot hold one full-context request ") +
+                    (mtp ? "in both the main and the MTP-shifted history " : "") +
+                    "within --prefix-cache-ram-budget-mb and the remaining physical capacity");
             if (terminal_bytes + image_bytes)
                 complete.add(PhysicalMemoryOwner::PrefixHostTier, terminal_bytes + image_bytes);
             packed->terminal_rows = terminal_rows;
@@ -3169,6 +3168,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             packed->retained_state_bytes = terminal_bytes + image_bytes;
             complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
             result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+            if (shifted)
+            {
+                complete.add(PhysicalMemoryOwner::KVCache, shifted->total_bytes);
+                result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
+            }
         }
         *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
     }

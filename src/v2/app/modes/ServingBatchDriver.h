@@ -57,6 +57,7 @@ namespace llaminar2
         bool pooled_hit = false;
         bool recurrent_restored = false;
         std::string pooled_source_tier;
+        std::optional<ServingMTPReport> mtp; ///< With the terminal event of a server that runs MTP.
         /// Response lease whose execution claim ends at the terminal event.
         std::shared_ptr<ServingResponseLeasePool::Lease> lease;
 
@@ -531,6 +532,7 @@ namespace llaminar2
             mailbox->pooled_hit = event.pooled_hit;
             mailbox->recurrent_restored = event.recurrent_restored;
             mailbox->pooled_source_tier = event.pooled_source_tier;
+            if (event.mtp) mailbox->mtp = event.mtp;
             if (event.finished() && mailbox->finish == ServingFinishReason::None)
             {
                 mailbox->finish = event.finish;
@@ -730,6 +732,14 @@ namespace llaminar2
                 mailbox_->cached_prompt_tokens == mailbox_->prompt_tokens;
             prefix.terminal_logits_restored = prefix.hit;
             prefix.hybrid_state_restored = mailbox_->recurrent_restored;
+            if (const auto &mtp = mailbox_->mtp)
+            {
+                prefix.mtp_state_restored = mailbox_->pooled_hit;
+                prefix.terminal_hidden_restored = prefix.hit;
+                summary.mtp_request = mtp->summary;
+                summary.mtp_verifier_runs = mtp->verifier_runs;
+                summary.mtp_verifier_token_count = mtp->verifier_tokens;
+            }
             prefix.partial_hit = !prefix.hit && (mailbox_->pooled_hit || mailbox_->cached_prompt_tokens > 0);
             prefix.storage_tier = mailbox_->pooled_hit
                 ? mailbox_->pooled_source_tier

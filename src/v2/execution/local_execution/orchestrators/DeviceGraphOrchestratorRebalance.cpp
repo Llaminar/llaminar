@@ -2576,19 +2576,24 @@ namespace llaminar2
             // Routed experts need no seat state: one participant holds every
             // expert and its placement is instance state. MTP keeps its
             // shifted history in a second page class owned by the serving
-            // seats; it is admitted for dense attention-only models (no
-            // recurrent rollback for rejected verifier rows yet).
+            // seats, and a verifier leaves the recurrent bank unchanged.
             if (!device.is_cpu() || !packed.forward_workspaces ||
                 config.flash_next || pp_stage_config_ ||
-                (retainsMTPGraphCapacity(config.mtp) &&
-                 (hybrid || config.isMoE() || config.prefix_cache.enabled)) ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
                 attention_layers <= 0 ||
                 packed.pool_geometry.layers != static_cast<std::size_t>(attention_layers) ||
                 packed.forward_workspaces->heads != config.n_kv_heads ||
                 packed.forward_workspaces->dimension != config.head_dim)
-                throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry");
+                throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry: " +
+                    std::to_string(packed.pool_geometry.layers) + " planned attention layers for " +
+                    std::to_string(attention_layers) + " of the graph" +
+                    (packed.forward_workspaces ? ", " + std::to_string(packed.forward_workspaces->seats) + " seats of " +
+                        std::to_string(packed.forward_workspaces->heads) + " x " +
+                        std::to_string(packed.forward_workspaces->dimension) + " for " + std::to_string(batch_size) +
+                        " of " + std::to_string(config.n_kv_heads) + " x " + std::to_string(config.head_dim)
+                        : std::string(", no seats")) +
+                    (config.prefix_cache.enabled ? ", with a prefix cache of its own" : ""));
             if (state_.kv_cache || serving_recurrent_bank_)
                 throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache or recurrent bank");
             if (hybrid)

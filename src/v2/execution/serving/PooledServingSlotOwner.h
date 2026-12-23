@@ -30,10 +30,10 @@
  * all running requests fit. Until then no later request takes a frame.
  */
 #pragma once
-#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/prefix_cache/PooledPages.h"
 #include "execution/prefix_cache/PooledPrefixCache.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "execution/serving/PooledCompletionPlan.h"
-#include "planning/PagedKVInstance.h"
 
 #include <cstdint>
 #include <map>
@@ -155,14 +155,15 @@ public:
      * @param instance Pool, table and seats; must outlive the owner.
      * @param slots Requests served at the same time.
      * @param prompts Admitted number of prompts, running and cached together.
-     * @param shifted The MTP-shifted history when MTP runs on the pool, else null.
-     *        Its seat `s` belongs to the request on slot `s`; both open and
-     *        close together. MTP runs with prefix reuse disabled.
+     * @param shifted The MTP-shifted history when MTP runs on the pool, else
+     *        null. bindMTP() then follows, before the first request.
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots, std::size_t prompts,
         PooledPrefixReuse reuse = PooledPrefixReuse::Enabled, PagedKVInstance *shifted = nullptr,
         PooledPrefixCache::Clock clock = PooledPrefixCache::wallSeconds);
 
+    /** @brief Bind the hidden states that wait for their next token, one seat each. */
+    void bindMTP(CPUServingMTPState &state);
     /**
      * @brief Bind the recurrent seats of a hybrid model, before the first request.
      *
@@ -277,8 +278,10 @@ private:
     PooledCheckpointPolicy checkpointPolicy() const noexcept;
     void close(int slot) noexcept;
 
-    PagedKVInstance &instance_;
-    PagedKVInstance *const shifted_;
+    PhysicalPagePool &pool() const noexcept { return histories_.main().pool(); }
+
+    PooledHistories histories_;
+    CPUServingMTPState *mtp_state_ = nullptr;
     const int slots_;
     const std::size_t page_tokens_;
     const PooledPrefixReuse reuse_;

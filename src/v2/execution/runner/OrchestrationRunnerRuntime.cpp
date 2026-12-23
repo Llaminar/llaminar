@@ -2367,9 +2367,9 @@ namespace llaminar2
          * The step plan made room for the verifier rows. If their frames are
          * missing after all, the round is refused before anything is submitted,
          * which fails only that request. Proposals
-         * and settlement go straight to the runner. The shifted page class has
-         * no step plan of its own yet: its demand is covered by the shifted
-         * pool's sizing (at least as many frames as the main pool).
+         * and settlement go straight to the runner. The shifted page class needs
+         * no step plan of its own: room in the main pool is room for both
+         * (pooledShiftedSpareFrames).
          */
         class PooledServingMTPRounds final : public IServingMTPExecutor
         {
@@ -2604,9 +2604,11 @@ namespace llaminar2
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled,
                 shifted.get());
+            if (mtp_state) slots->bindMTP(*mtp_state);
             const auto &prefix = plan_.runtime.prefix_cache;
             if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
-                slots->cache().bindTerminalRows(vocabSize(), packed->terminal_rows,
+                slots->cache().bindTerminalRows(vocabSize(), mtp_state ? mtp_state->geometry().residual_width : 0,
+                    packed->terminal_rows,
                     runner_->primaryDeviceId(), physical_memory_authority_);
             if (auto *recurrent = runner_->servingRecurrentStateBank(); recurrent && prefix.enabled)
                 slots->bindRecurrent(*recurrent, packed->recurrent_checkpoint_images,

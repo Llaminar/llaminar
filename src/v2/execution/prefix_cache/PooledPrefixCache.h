@@ -30,12 +30,11 @@
  */
 #pragma once
 
-#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/prefix_cache/PooledPages.h"
 #include "execution/prefix_cache/PooledPrefixStore.h"
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "execution/prefix_cache/RetentionOwner.h"
 #include "execution/serving/PooledRecurrentCheckpoints.h"
-#include "planning/PagedKVInstance.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -60,24 +59,31 @@ struct PrefixContent
         bool stored = false;                        ///< On disk with the rest of its entry.
     };
     std::vector<std::int32_t> tokens;
-    std::shared_ptr<const std::size_t> terminal; ///< Row with the unsampled logits of the last token, or null.
+    std::shared_ptr<const std::size_t> terminal; ///< Row with what follows the last token (PromptEnd), or null.
     std::vector<Checkpoint> checkpoints;         ///< In increasing token order (hybrid models only).
     RetentionIntent intent;
     std::uint64_t used_seconds = 0;              ///< Wall time from which the retention priority runs.
+};
+
+/** @brief What a forward of the last prompt token leaves for the first decision. */
+struct PromptEnd
+{
+    std::span<const float> logits; ///< Unsampled.
+    std::span<const float> hidden; ///< With MTP: the hidden state that waits for the next token.
 };
 
 /** @brief How much of a cached or running prompt a new request can use. */
 struct PrefixMatch
 {
     std::size_t rows = 0;
-    bool exact = false; ///< The same prompt, with the logits of its last token.
+    bool end = false;   ///< The whole other prompt, with its PromptEnd.
+    bool exact = false; ///< That is also the whole new prompt, so no token has to be computed.
 };
 
 class PooledPrefixCache final
 {
 public:
     using Clock = std::uint64_t (*)() noexcept;
-    using ResidentPrefix = PooledKVBlockForward::ResidentPrefix;
     static std::uint64_t wallSeconds() noexcept;
 
     /** @brief Whether space exists now, after disk work in progress, or not at all. */
@@ -95,7 +101,7 @@ public:
     {
         std::uint64_t id = 0;
         PrefixContent content;
-        std::shared_ptr<const ResidentPrefix> ram; ///< Whole leading pages or the complete prompt; null when all left.
+        std::shared_ptr<const PooledPages> ram; ///< Whole leading pages or the complete prompt; null when all left.
         std::optional<std::uint32_t> stored;       ///< Entry of the store while the complete prompt is on disk.
         SharedPromptRef shared;                    ///< The same prompt in another server's file, or null.
         std::shared_ptr<Load> load;                ///< The read in flight that extends `ram`.
@@ -104,7 +110,7 @@ public:
         bool unsavable = false;                    ///< The last write failed.
         bool fresh_copy = false;                   ///< The disk copy was written for the pages that leave next.
 
-        int residentRows() const noexcept { return ram ? ram->rows() : 0; }
+        PooledRows residentRows() const noexcept { return ram ? ram->rows() : PooledRows{}; }
         std::size_t residentPages() const noexcept { return ram ? ram->framePages() : 0; }
         bool onDisk() const noexcept { return stored || shared; }
     };
@@ -120,9 +126,9 @@ public:
     struct Suspended
     {
         std::uint64_t age = 0;                     ///< Admission order. The youngest yields first.
-        int rows = 0;
+        PooledRows rows;
         int page_tokens = 0;
-        std::shared_ptr<const ResidentPrefix> ram; ///< All rows, or whole leading pages; null when all left.
+        std::shared_ptr<const PooledPages> ram; ///< All rows, or whole leading pages; null when all left.
         std::vector<StoredExtentRef> copies;       ///< By page; null where none exists.
         std::size_t saving = 0;                    ///< Pages whose write is in flight. They have their place already.
         bool returning = false;                    ///< The request gets its pages back, so they are held.
@@ -139,10 +145,10 @@ public:
     };
 
     /**
-     * @param instance Pool and table that hold the pages; must outlive the cache.
+     * @param histories The pool's page classes; their instances must outlive the cache.
      * @param capacity Admitted number of prompts, running and cached together.
      */
-    PooledPrefixCache(PagedKVInstance &instance, std::size_t capacity, Clock clock = wallSeconds);
+    PooledPrefixCache(PooledHistories histories, std::size_t capacity, Clock clock = wallSeconds);
     /** @brief Finish writes in flight. RAM content ends here; stored prompts stay. */
     ~PooledPrefixCache();
     PooledPrefixCache(const PooledPrefixCache &) = delete;
@@ -150,8 +156,10 @@ public:
 
     // ----- Setup: once each, before the first request -----
 
-    /** @brief Keep the logits of prompt ends in @p rows admitted rows, at least one per seat. */
-    void bindTerminalRows(int vocab, std::size_t rows, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> authority);
+    /** @brief Keep prompt ends in @p rows admitted rows, at least one per seat.
+     * @param hidden Width of the hidden state that MTP needs besides the logits; zero without MTP. */
+    void bindTerminalRows(int vocab, int hidden, std::size_t rows, DeviceId device,
+        std::shared_ptr<PhysicalMemoryAuthority> authority);
     /** @brief Require a recurrent state at every reused boundary. Zero images reuse nothing. */
     void bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
         std::shared_ptr<PhysicalMemoryAuthority> authority);
@@ -169,10 +177,10 @@ public:
     // ----- Content of running prompts -----
 
     bool terminalEnabled() const noexcept { return vocab_ != 0; }
-    /** @brief Copy the logits of a prompt end into a kept row. @return Null when every row is in use. */
-    std::shared_ptr<const std::size_t> keepTerminal(std::span<const float> logits);
-    /** @return The kept logits; valid while @p row is held. */
-    std::span<const float> terminalRow(const std::shared_ptr<const std::size_t> &row) const noexcept;
+    /** @brief Copy a prompt end into a kept row. @return Null when every row is in use. */
+    std::shared_ptr<const std::size_t> keepTerminal(PromptEnd end);
+    /** @return The kept prompt end; valid while @p row is held. */
+    PromptEnd terminalRow(const std::shared_ptr<const std::size_t> &row) const noexcept;
     /** @return The recurrent images of a hybrid model, else null. */
     PooledRecurrentCheckpointBank *recurrent() const noexcept { return recurrent_.get(); }
     /** @brief Save the committed recurrent state of a seat after @p tokens tokens of its prompt.
@@ -185,11 +193,11 @@ public:
 
     /**
      * @brief The longest boundary of @p content that @p prompt can start from.
-     * @param available Tokens of @p content whose KV exists.
-     * @param terminal Whether the logits of its last token exist.
+     * @param available Rows of @p content that exist.
+     * @param terminal Whether its PromptEnd exists.
      * @param resident_only Ignore recurrent states that are only on disk.
      */
-    PrefixMatch match(const PrefixContent &content, std::size_t available, bool terminal,
+    PrefixMatch match(const PrefixContent &content, PooledRows available, bool terminal,
         std::span<const std::int32_t> prompt, bool resident_only) const;
     /**
      * @brief The entry that covers most of @p prompt; content in RAM wins a tie.
@@ -210,8 +218,8 @@ public:
     /** @brief Remove the lowest-ranked entries until @p running requests fit beside the rest.
      * @return False when too many entries are pinned or moving. */
     bool reserve(std::size_t running);
-    /** @brief Keep a finished prompt. What does not fit is not kept; nothing fails. */
-    void retain(PrefixContent content, const PooledKVBlockForward &seat);
+    /** @brief Keep the prompt of a seat. What does not fit is not kept; nothing fails. */
+    void retain(PrefixContent content, std::size_t slot);
 
     // ----- Movement -----
 
@@ -247,7 +255,7 @@ public:
      * @param age Its admission order.
      * @param copies Disk copies of its first full pages that are still valid; may be empty.
      */
-    std::shared_ptr<Suspended> suspend(ResidentPrefix rows, std::uint64_t age, std::vector<StoredExtentRef> copies);
+    std::shared_ptr<Suspended> suspend(PooledPages rows, std::uint64_t age, std::vector<StoredExtentRef> copies);
     /** @return The suspended requests, youngest first. */
     std::vector<std::shared_ptr<Suspended>> suspended() const;
     /** @brief Read the missing pages of a returning request. Its `load` ends when all rows are in RAM.
@@ -305,7 +313,7 @@ private:
      * @return False when the disk tier has no place for it. */
     bool save(Entry &entry);
     /** @return Whether somebody besides @p self is writing the page in this frame now. */
-    bool beingWritten(PhysicalPagePool::FrameHandle frame, std::size_t page, const Suspended *self) const;
+    bool beingWritten(const PooledFrame &frame, std::size_t page, const Suspended *self) const;
     /** @brief Evict stored prompts until @p slots are free, or none at all.
      * @param entry Only those that rank below it; null for any. */
     bool makeDiskRoom(std::size_t slots, const Entry *entry);
@@ -322,7 +330,7 @@ private:
     /** @return Whether the logits after the last token are on disk, in the size this server uses. */
     bool storedTerminal(const Entry &entry) const
     {
-        return entry.onDisk() && vocab_ && stored(entry).terminal && stored(entry).terminal->bytes == vocab_ * sizeof(float);
+        return entry.onDisk() && vocab_ && stored(entry).terminal && stored(entry).terminal->bytes == terminalFloats() * sizeof(float);
     }
     /** @return Bytes of an entry's pages, logits and recurrent states on disk. */
     std::size_t storedBytes(const Entry &entry) const;
@@ -334,27 +342,31 @@ private:
     bool dropImage(bool clean, bool for_prompt_end);
 
     /** @return The disk copy of a full page in this frame, or null. */
-    StoredExtentRef copyOf(PhysicalPagePool::FrameHandle frame) const;
-    /** @brief Remember which disk extents hold the full pages of @p ram. */
-    void noteCopies(const ResidentPrefix &ram, const std::vector<StoredExtentRef> &pages);
-    std::size_t pageBytes(std::size_t rows) const noexcept;
+    StoredExtentRef copyOf(const PooledFrame &frame) const;
+    /** @brief Remember which disk extents hold the pages of @p ram.
+     * @param rows Rows that @p pages hold. Only pages that are full there are copies for others too. */
+    void noteCopies(const PooledPages &ram, const std::vector<StoredExtentRef> &pages, PooledRows rows);
+    std::size_t terminalFloats() const noexcept { return vocab_ + hidden_; }
 
     void observeRam(PrefixTierEvent event, std::size_t bytes) const;
     void observeDisk(PrefixTierEvent event, std::size_t bytes) const;
 
-    PagedKVInstance &instance_;
+    /** @return The pool whose frames decide about room. */
+    PhysicalPagePool &pool() const noexcept { return histories_.main().pool(); }
+
+    PooledHistories histories_;
     const std::size_t capacity_;
     const std::size_t page_tokens_;
     const Clock clock_;
     RetentionOwner owner_;
     std::uint64_t next_id_ = 1;
-    /** @brief The disk copy of each pool frame's content, valid for one frame generation. */
-    std::vector<std::pair<std::uint64_t, std::weak_ptr<const StoredExtent>>> copies_;
+    /** @brief By main frame: a full page that starts there, and its disk copy. */
+    std::vector<std::pair<PooledFrame, std::weak_ptr<const StoredExtent>>> copies_;
     std::shared_ptr<PrefixCacheTierTelemetry> ram_telemetry_, disk_telemetry_;
 
     // Rows, images and pages are released by their last reference, so their
     // owners are declared before everything that can hold one.
-    std::size_t vocab_ = 0;
+    std::size_t vocab_ = 0, hidden_ = 0;
     AlignedVector<float> terminal_rows_;
     std::vector<std::size_t> free_terminal_rows_;
     std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;

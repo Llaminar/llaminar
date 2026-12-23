@@ -22,6 +22,10 @@
  *    publishes the accepted prefix and appends the pairs of the accepted
  *    drafts, leaving the last accepted row's hidden state pending.
  *
+ * Recurrent layers of a hybrid model read the seat's live state during the
+ * verifier and leave it unchanged. Their stages keep the state after every row,
+ * and settlement makes the one after the last accepted row live.
+ *
  * Arithmetic. Every call addresses one seat with its own rows, positions and
  * pages, so a request computes the same bytes alone and in company. The
  * verifier runs in the grouped-verifier role, whose projections use the
@@ -31,10 +35,10 @@
 #include "DeviceGraphOrchestrator.h"
 #include "MTPGraphPolicyScopes.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/mtp/MTPSpecStatePublisher.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "utils/Logger.h"
-#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -106,6 +110,8 @@ namespace llaminar2
         serving_verifier_rows_ = 0;
         // Graphs bound to the previous session's seats never outlive them.
         retireServingShiftedSidecarGraphs();
+        if (forward_engine_)
+            forward_engine_->clearLastAllPositionVerifierForwardGraph();
         if (!seats && !state)
         {
             serving_mtp_seats_ = nullptr;
@@ -197,11 +203,14 @@ namespace llaminar2
         }
         auto *shifted = serving_mtp_seats_->shiftedBindingFor(slot);
         const auto vocab = static_cast<std::size_t>(state_.vocab_size);
+        bool more = true;
         const auto draft_from_logits = [&](int index) -> bool {
             const float *logits = mtpLogits();
             if (!logits) return false;
-            drafts.push_back(select(index, std::span<const float>(logits, vocab)));
-            return drafts.back() >= 0 && drafts.back() < state_.vocab_size;
+            const auto draft = select(index, std::span<const float>(logits, vocab));
+            drafts.push_back(draft.token);
+            more = draft.more;
+            return draft.token >= 0 && draft.token < state_.vocab_size;
         };
         // The pair (h_{M-1}, fed token) is committed history: the fed token
         // is decided output. Its predictor row also yields the first draft.
@@ -209,7 +218,7 @@ namespace llaminar2
         if (!runServingShiftedRows(slot, serving_mtp_state_->pending(slot), fed, false) || !draft_from_logits(0))
             return false;
         serving_mtp_state_->keepPending(slot, 0);
-        if (depth > 1)
+        if (depth > 1 && more)
         {
             // Later drafts chain on the predictor's own hidden state. Their
             // rows are seat-private and withdrawn when the scope closes.
@@ -223,7 +232,7 @@ namespace llaminar2
             if (found == state_.extension_buffers.end() || !found->second)
                 throw std::logic_error("Pooled MTP proposal has no predictor hidden output");
             ScopedPooledShiftedBinding binding(pooled_shifted_binding_, shifted);
-            for (int index = 1; index < depth; ++index)
+            for (int index = 1; index < depth && more; ++index)
             {
                 const int32_t token = drafts.back();
                 if (!executeMTPDepth0Batched(&token, 1, found->second.get(), shifted->position() + 1,
@@ -233,8 +242,6 @@ namespace llaminar2
             }
             scope->close();
         }
-        PerfStatsCollector::addCounter("mtp", "pooled_serving_proposals", 1.0, "decode", "cpu");
-        PerfStatsCollector::addCounter("mtp", "pooled_serving_drafts", static_cast<double>(depth), "decode", "cpu");
         return true;
     }
 
@@ -243,7 +250,7 @@ namespace llaminar2
         serving_row_error_.clear();
         serving_verifier_rows_ = 0;
         auto *seat = serving_mtp_seats_ ? serving_mtp_seats_->bindingFor(slot) : nullptr;
-        if (!seat || serving_verifier_slot_ >= 0 || rows.empty() ||
+        if (!seat || serving_verifier_slot_ >= 0 || rows.size() < 2 ||
             rows.size() > static_cast<std::size_t>(mtp_max_verifier_rows_) ||
             serving_mtp_state_->pendingRows(slot) != 0 ||
             seat->position() + static_cast<int>(rows.size()) > state_.max_seq_len)
@@ -292,8 +299,6 @@ namespace llaminar2
             std::span<const float>(state_.hidden->fp32_data(), static_cast<std::size_t>(count) * width));
         serving_verifier_slot_ = slot;
         serving_verifier_rows_ = count;
-        PerfStatsCollector::addCounter("mtp", "pooled_serving_verifier_rows", static_cast<double>(count),
-                                       "decode", "cpu");
         return true;
     }
 
@@ -317,6 +322,22 @@ namespace llaminar2
         // rejected rows were never published.
         seat->commit(accepted_rows);
         serving_verifier_slot_ = -1;
+        if (serving_recurrent_bank_)
+        {
+            const MTPSpecStepPlan plan{.request_index = 0, .request_id = slot, .draft_count = serving_verifier_rows_,
+                .target_rows = serving_verifier_rows_ + 1, .accepted_count = accepted_rows};
+            auto *graph = forward_engine_->uncachedVerifierGraph();
+            if (!graph)
+                throw std::logic_error("Pooled MTP settlement has no verifier graph with the recurrent states of its rows");
+            const auto published = publishAcceptedMTPSpecStateFromVerifierRow(plan, accepted_rows - 1, *graph,
+                state_.device_id, nullptr, /*require_captured_stage=*/true);
+            if (!published.ok)
+            {
+                serving_row_error_ = published.error;
+                return false;
+            }
+        }
+        forward_engine_->clearLastAllPositionVerifierForwardGraph();
         // Pairs (h_{M+i}, accepted draft i + 1) complete the shifted history;
         // the last accepted row's hidden state waits for the next fed token.
         const auto width = static_cast<std::size_t>(graph_builder_->config().residualWidth());
@@ -326,8 +347,6 @@ namespace llaminar2
             return false;
         const auto last = serving_mtp_state_->pending(slot).subspan(pairs * width, width);
         serving_mtp_state_->setPending(slot, last);
-        PerfStatsCollector::addCounter("mtp", "pooled_serving_accepted_drafts", static_cast<double>(pairs),
-                                       "decode", "cpu");
         return true;
     }
 } // namespace llaminar2

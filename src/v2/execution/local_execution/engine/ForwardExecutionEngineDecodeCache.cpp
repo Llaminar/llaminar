@@ -2132,6 +2132,7 @@ namespace llaminar2
     void ForwardExecutionEngine::clearLastAllPositionVerifierForwardGraph()
     {
         last_all_position_verifier_graph_ = {};
+        uncached_verifier_graph_.reset();
     }
 
     std::optional<ForwardExecutionEngine::LastExecutedForwardGraphView>

@@ -16,6 +16,7 @@
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/mtp/MTPForwardConstruction.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include <gtest/gtest.h>
 #include "planning/MemoryPlanner.h"
@@ -609,6 +610,54 @@ TEST(Test__MemoryPlanner, PackedCPUHybridPricesRecurrentCheckpointsInsideTheBudg
     EXPECT_LT(tight.packedCPUServingKV()->idle_prefixes, 256u);
     EXPECT_EQ(tight.packedCPUServingKV()->recurrent_checkpoint_images, 0u);
     EXPECT_EQ(tight.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
+}
+
+/** @test With MTP the pool has two page classes, and a kept prompt end also has the hidden
+ * state that waits for the next token. Everything stays inside the authored budget. */
+TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
+{
+    const auto profile = createQwen36HybridMTPStateProfile();
+    const auto cpu = DeviceId::cpu();
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = cpu;
+    cfg.device_total_bytes = 256ull << 30;
+    cfg.device_free_bytes = cfg.device_total_bytes;
+    cfg.max_seq_len = 4096;
+    cfg.batch_size = 2;
+    cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    cfg.device_compute_units = 4;
+    cfg.kv_precision = "Q16_1";
+    cfg.last_layer = profile.mainLayerCount() - 1;
+    cfg.mtp_enabled = true;
+    cfg.mtp_target_query_rows = 8;
+    cfg.prefix_cache.enabled = true;
+    PagedKVTierLimits limits;
+    limits.pool_cap_bytes = 32ull << 30;
+    limits.pool_cap_exact = true;
+    limits.idle_prefixes = 30;
+    limits.disk_cap_bytes = 1ull << 30;
+    limits.disk_dir = "/unused-packed-mtp-route";
+    cfg.packed_cpu_serving_request = PackedCPUServingRequest{limits, ServingGeometry{64, 512}, 4};
+    const auto plan = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(plan.fits());
+    const auto main = plan.packedCPUServingKV(), shifted = plan.packedCPUServingShiftedKV();
+    ASSERT_TRUE(main && shifted);
+    EXPECT_EQ(shifted->pool_geometry.layers, 1u);
+    EXPECT_GT(main->pool_geometry.layers, 1u);
+    EXPECT_GE(shifted->pool_geometry.frames, main->pool_geometry.frames + pooledShiftedSpareFrames(2 + main->idle_prefixes));
+    EXPECT_TRUE(main->disk && !shifted->disk);
+    const auto *bom = plan.physicalPlan().find({0, cpu});
+    EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), main->total_bytes + shifted->total_bytes);
+    EXPECT_EQ(main->terminal_rows, 32u);
+    const auto host = CPUStorageRoot<float>(main->terminal_rows * static_cast<std::size_t>(profile.vocab_size + profile.d_model),
+        PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes() + CPUStorageRoot<float>(main->recurrent_checkpoint_images *
+        bom->bytes(PhysicalMemoryOwner::RecurrentLiveState) / 2 / sizeof(float), PhysicalMemoryOwner::PrefixHostTier, cpu).physicalBytes();
+    EXPECT_GT(main->recurrent_checkpoint_images, 0u);
+    EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::PrefixHostTier), host);
+    EXPECT_LE(host + main->total_bytes + shifted->total_bytes, limits.pool_cap_bytes);
+    EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::RecurrentCheckpointState),
+        (CPUServingMTPGeometry{.seats = 2, .verifier_rows = 4, .residual_width = profile.d_model}.physicalBytes()));
 }
 
 /** @test Native Q16_1 uses one KV owner with or without a disk route. */

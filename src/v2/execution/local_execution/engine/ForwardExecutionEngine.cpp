@@ -1426,12 +1426,17 @@ namespace llaminar2
         // publishes validity. Failure erasure retires segment/source borrowers
         // before graph destruction (ForwardGraphCache declaration order).
         // Uncached execution retains its original stack allocation/lifetime.
+        // Only a verifier outlives it: its stages own the state after each row
+        // until the orchestrator has published the accepted one.
         std::optional<ComputeGraph> uncached_graph;
         if (should_cache && build_cache)
             build_cache->graph = std::make_unique<ComputeGraph>(build_result.takeGraph());
+        else if (effective_input.execution_role == ForwardExecutionRole::GroupedMTPVerifier)
+            uncached_verifier_graph_ = std::make_unique<ComputeGraph>(build_result.takeGraph());
         else
             uncached_graph.emplace(build_result.takeGraph());
-        ComputeGraph &graph = should_cache && build_cache ? *build_cache->graph : *uncached_graph;
+        ComputeGraph &graph = should_cache && build_cache ? *build_cache->graph
+            : uncached_graph ? *uncached_graph : *uncached_verifier_graph_;
 
         // Native pipeline transport is an explicit graph operation. The
         // surrounding chunk/verifier prelude still owns local positions/real lengths;

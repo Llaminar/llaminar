@@ -67,6 +67,12 @@ void require(bool ok, const char *why)
     if (!ok) throw std::logic_error(why);
 }
 
+/** @return The live rows of one page. */
+int rowsIn(const PooledKVBlockForward::ResidentPrefix &prefix, std::size_t page)
+{
+    return std::min(prefix.pageTokens(), prefix.rows() - static_cast<int>(page) * prefix.pageTokens());
+}
+
 /** @brief Strict FP32 bank reader: no defaulted values, sizes, or partial data. */
 std::vector<float> readBank(std::istream &input, const char *name, std::size_t count)
 {
@@ -267,7 +273,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
             prompt.tokens.assign(static_cast<std::size_t>(trace[i].prefix), i + 1);
             for (std::size_t page = 0; page < original->framePages(); ++page)
             {
-                auto parts = original->pageBytes(page);
+                auto parts = original->pageBytes(page, rowsIn(*original, page));
                 auto &bytes = expected.emplace_back();
                 for (const auto &part : parts) bytes.insert(bytes.end(), part.begin(), part.end());
                 writes.push_back({disk->allocate(bytes.size()), std::move(parts)});
@@ -292,7 +298,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
             for (std::size_t page = 0; page < expected.size(); ++page)
             {
                 std::vector<std::byte> bytes;
-                for (const auto &part : restored->pageBytes(page)) bytes.insert(bytes.end(), part.begin(), part.end());
+                for (const auto &part : restored->pageBytes(page, rowsIn(*restored, page))) bytes.insert(bytes.end(), part.begin(), part.end());
                 require(bytes == expected[page] && !(restored->frame(page) == original->frame(page)), "Q16 disk payload changed");
             }
             require(seat.attachPrefix(*restored, trace[i].prefix) && seat.position() == trace[i].prefix,
@@ -311,7 +317,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
     for (std::size_t page = 0; page < backing->framePages(); ++page)
     {
         std::vector<std::byte> retained, direct;
-        for (const auto part : backing->pageBytes(page)) retained.insert(retained.end(), part.begin(), part.end());
+        for (const auto part : backing->pageBytes(page, rowsIn(*backing, page))) retained.insert(retained.end(), part.begin(), part.end());
         const auto &live = *source.publication().snapshot.pageAt(page);
         for (std::size_t layer = 0; layer < instance->pool().geometry().layers; ++layer)
         {

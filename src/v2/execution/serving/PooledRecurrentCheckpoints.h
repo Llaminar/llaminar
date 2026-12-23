@@ -41,15 +41,21 @@ namespace llaminar2
      * generation marker behind it), sparse frontiers from 4096 tokens at
      * doubling distance for clients that rewrite history, and the prompt end
      * itself when its terminal logits are retained.
+     *
+     * With MTP a prefix can end only before a token that is equal too, because
+     * its last shifted pair contains that token. A prompt that was cut at a
+     * page end does not know the next token, so page boundaries lie one token
+     * before the page end.
      */
     struct PooledCheckpointPolicy
     {
         int page_tokens = 0;          ///< Positive prefix page size.
         bool prompt_end = false;      ///< Terminal logits are retained, so the exact end is reusable.
+        bool mtp = false;             ///< The prompt has a shifted history.
 
         /** @return Strictly increasing boundaries after @p restored, at most @p prompt. */
         std::vector<int> boundaries(int prompt, int restored) const;
-        /** @return Whether @p tokens is a sparse frontier, stable across growing prompts. */
+        /** @return Whether @p tokens is the boundary of a sparse frontier, stable across growing prompts. */
         bool sparseFrontier(int tokens) const noexcept;
         /** @return Images one record can hold: sparse, inherited, tail and prompt end. */
         std::size_t imagesPerRecord(int context) const;

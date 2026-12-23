@@ -509,12 +509,14 @@ PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const ResidentPrefix &like,
 {
 }
 
-std::vector<std::span<const std::byte>> PooledKVBlockForward::ResidentPrefix::pageBytes(std::size_t page) const
+std::vector<std::span<const std::byte>> PooledKVBlockForward::ResidentPrefix::pageBytes(std::size_t page,
+    int rows) const
 {
     const auto &content = *snapshot_.pageAt(page);
     std::vector<std::span<const std::byte>> pieces;
     for (std::size_t layer = 0; layer < pool_->geometry().layers; ++layer)
-        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}));
+        addPiece(pieces, content.storage(PhysicalPagePool::FrameLayer{layer}).first(
+            static_cast<std::size_t>(rows) * content.tokenStrideBytes()));
     return pieces;
 }
 

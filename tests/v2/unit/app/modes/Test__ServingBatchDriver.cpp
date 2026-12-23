@@ -72,6 +72,7 @@ namespace llaminar2::test
             std::function<void()> wakeup;
             std::atomic<bool> disk_finished{false};
             std::atomic<int> looks{0};
+            std::optional<ServingMTPReport> mtp; ///< Reported with every finish. Set before start().
 
             bool beginServingBatch(int, std::shared_ptr<PhysicalMemorySuballocationLease>,
                                    std::function<void()> on_disk_work) override
@@ -214,7 +215,10 @@ namespace llaminar2::test
                         ++it->produced;
                     }
                     if (it->produced >= it->request.max_new_tokens)
+                    {
                         event.finish = ServingFinishReason::Length;
+                        event.mtp = mtp;
+                    }
                     if (!event.tokens.empty() || event.finished())
                         events.push_back(std::move(event));
                     if (it->produced >= it->request.max_new_tokens)
@@ -303,6 +307,31 @@ namespace llaminar2::test
         EXPECT_EQ(tokens.size(), 4u);
         driver.stop();
         EXPECT_TRUE(runner.ended);
+    }
+
+    TEST(ServingBatchDriverLifecycle, LaneReportsTheMTPRoundsOfItsRequest)
+    {
+        FakeServingRunner runner;
+        runner.mtp = ServingMTPReport{.verifier_runs = 4, .verifier_tokens = 13};
+        runner.mtp->summary.enabled = true;
+        runner.mtp->summary.draft_steps = 9;
+        runner.mtp->summary.accepted_tokens = 5;
+        ServingBatchDriver driver(runner, 4, kContext);
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        auto lane = driver.makeLane();
+        lane->beginRequest("24h", "exact");
+        ASSERT_TRUE(lane->prefill(prompt(60)));
+        EXPECT_FALSE(lane->requestRuntimeSummary().mtp_request.enabled) << "nothing is known before it ends";
+        while (!bounded([&] { return lane->decodeStep(2); }).reached_context_limit) {}
+        const auto summary = lane->requestRuntimeSummary();
+        EXPECT_TRUE(summary.mtp_request.enabled);
+        EXPECT_EQ(summary.mtp_request.draft_steps, 9u);
+        EXPECT_EQ(summary.mtp_request.accepted_tokens, 5u);
+        EXPECT_EQ(summary.mtp_verifier_runs, 4u);
+        EXPECT_EQ(summary.mtp_verifier_token_count, 13u);
+        EXPECT_TRUE(summary.prefix_request.mtp_state_restored);
+        EXPECT_TRUE(summary.prefix_request.terminal_hidden_restored);
     }
 
     TEST(ServingBatchDriverLifecycle, StopFailsAPendingSubmission)

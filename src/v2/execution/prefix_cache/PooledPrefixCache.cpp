@@ -54,12 +54,12 @@ std::uint64_t PooledPrefixCache::wallSeconds() noexcept
     return static_cast<std::uint64_t>(duration_cast<seconds>(system_clock::now().time_since_epoch()).count());
 }
 
-PooledPrefixCache::PooledPrefixCache(PagedKVInstance &instance, std::size_t capacity, Clock clock)
-    : instance_(instance), capacity_(capacity),
-      page_tokens_(static_cast<std::size_t>(instance.table().tableGeometry().page_tokens)),
-      clock_(clock), owner_(capacity), copies_(instance.pool().geometry().frames)
+PooledPrefixCache::PooledPrefixCache(PooledHistories histories, std::size_t capacity, Clock clock)
+    : histories_(histories), capacity_(capacity),
+      page_tokens_(static_cast<std::size_t>(histories.main().table().tableGeometry().page_tokens)),
+      clock_(clock), owner_(capacity), copies_(histories.main().pool().geometry().frames)
 {
-    if (!clock_ || !instance_.forwardSeatCount())
+    if (!clock_ || !histories_.seats())
         throw std::invalid_argument("The prefix cache needs a clock and an instance with serving seats");
 }
 
@@ -74,14 +74,17 @@ PooledPrefixCache::~PooledPrefixCache()
 // Setup
 // ---------------------------------------------------------------------------
 
-void PooledPrefixCache::bindTerminalRows(int vocab, std::size_t rows, DeviceId device,
+void PooledPrefixCache::bindTerminalRows(int vocab, int hidden, std::size_t rows, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
-    if (!entries_.empty() || store_ || vocab_ || vocab <= 0 || !rows || rows > SIZE_MAX / static_cast<std::size_t>(vocab))
-        throw std::invalid_argument("Terminal rows need an unused cache, a vocabulary and at least one row");
-    terminal_rows_ = CPUStorageRoot<float>(rows * static_cast<std::size_t>(vocab),
-        PhysicalMemoryOwner::PrefixHostTier, device).allocate(std::move(authority));
+    const auto floats = static_cast<std::size_t>(vocab) + static_cast<std::size_t>(hidden);
+    if (!entries_.empty() || store_ || vocab_ || vocab <= 0 || hidden < 0 || (hidden > 0) != histories_.mtp() ||
+        !rows || rows > SIZE_MAX / floats)
+        throw std::invalid_argument("Prompt ends need an unused cache, a vocabulary, the MTP width and at least one row");
+    terminal_rows_ = CPUStorageRoot<float>(rows * floats, PhysicalMemoryOwner::PrefixHostTier, device)
+        .allocate(std::move(authority));
     vocab_ = static_cast<std::size_t>(vocab);
+    hidden_ = static_cast<std::size_t>(hidden);
     free_terminal_rows_.reserve(rows);
     for (std::size_t row = rows; row-- > 0;) free_terminal_rows_.push_back(row);
 }
@@ -90,7 +93,7 @@ void PooledPrefixCache::bindRecurrent(CPUServingRecurrentStateBank &seats, std::
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
     if (!entries_.empty() || store_ || recurrent_ ||
-        static_cast<std::size_t>(seats.attentionLayers()) != instance_.pool().geometry().layers)
+        static_cast<std::size_t>(seats.attentionLayers()) != pool().geometry().layers)
         throw std::invalid_argument("Recurrent checkpoints need an unused cache with the same attention layers");
     recurrent_ = std::make_unique<PooledRecurrentCheckpointBank>(seats, images, device, std::move(authority));
 }
@@ -109,12 +112,12 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
     std::chrono::milliseconds look_interval)
 {
     if (!entries_.empty() || store_) throw std::logic_error("The disk tier binds once, before the first prompt");
-    const auto &pool = instance_.pool().geometry();
-    const auto &seat = instance_.forwardSeat(0);
+    const auto &frames = pool().geometry();
+    const auto &seat = histories_.seat(0);
     // Everything besides the program and the model that gives stored bytes their
     // meaning. The model artifact is part of the directory name.
-    std::vector<std::uint64_t> layout{static_cast<std::uint64_t>(seat.format()), page_tokens_, pool.layers,
-        pool.frame_bytes, static_cast<std::uint64_t>(seat.kvHeads()), static_cast<std::uint64_t>(seat.headDim())};
+    std::vector<std::uint64_t> layout{static_cast<std::uint64_t>(seat.format()), page_tokens_, frames.layers,
+        frames.frame_bytes, histories_.frameBytes(), hidden_, static_cast<std::uint64_t>(seat.kvHeads()), static_cast<std::uint64_t>(seat.headDim())};
     if (recurrent_)
     {
         layout.push_back(recurrent_->imageBytes());
@@ -124,7 +127,7 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
     store_ = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{
         .directory = tier.directory,
         .quota = tier.quota_bytes,
-        .page_bytes = pool.frame_bytes,
+        .page_bytes = histories_.frameBytes(),
         .producer = producer,
         .layout = hashPrefixBytes(layout.data(), layout.size() * sizeof(layout.front())),
         .wakeup = std::move(wakeup),
@@ -165,7 +168,7 @@ bool PooledPrefixCache::fits(std::size_t tokens, const StoredPrompt &prompt) con
     bool fits = prompt.pages.size() == pagesFor(tokens) && prompt.checkpoints.empty() == !recurrent_ &&
         (!recurrent_ || recurrent_->capacity());
     for (std::size_t page = 0; fits && page < prompt.pages.size(); ++page)
-        fits = prompt.pages[page]->bytes == pageBytes(std::min(page_tokens_, tokens - page * page_tokens_));
+        fits = prompt.pages[page]->bytes == histories_.pageBytes(page, histories_.promptRows(static_cast<int>(tokens)));
     for (const auto &checkpoint : prompt.checkpoints)
         fits = fits && checkpoint.state->bytes == recurrent_->imageBytes();
     return fits;
@@ -189,7 +192,7 @@ void PooledPrefixCache::syncShared()
         }
     }
     // They never displace an entry of this server.
-    const auto room = capacity_ - std::min(capacity_, instance_.forwardSeatCount());
+    const auto room = capacity_ - std::min(capacity_, histories_.seats());
     for (const auto &prompt : store_->shared())
     {
         if (known.contains(prompt.get()) || !fits(prompt->tokens.size(), prompt->parts)) continue;
@@ -274,19 +277,23 @@ std::shared_ptr<const std::size_t> PooledPrefixCache::takeTerminalRow()
     }};
 }
 
-std::shared_ptr<const std::size_t> PooledPrefixCache::keepTerminal(std::span<const float> logits)
+std::shared_ptr<const std::size_t> PooledPrefixCache::keepTerminal(PromptEnd end)
 {
     if (!vocab_) return {};
-    if (logits.size() != vocab_) throw std::invalid_argument("Terminal logits do not cover the vocabulary");
+    if (end.logits.size() != vocab_ || end.hidden.size() != hidden_)
+        throw std::invalid_argument("A prompt end has the logits of the vocabulary and the hidden state MTP needs");
     auto row = takeTerminalRow();
-    if (row) std::copy(logits.begin(), logits.end(), terminal_rows_.data() + *row * vocab_);
+    if (row)
+        std::copy(end.hidden.begin(), end.hidden.end(),
+            std::copy(end.logits.begin(), end.logits.end(), terminal_rows_.data() + *row * terminalFloats()));
     return row;
 }
 
-std::span<const float> PooledPrefixCache::terminalRow(const std::shared_ptr<const std::size_t> &row) const noexcept
+PromptEnd PooledPrefixCache::terminalRow(const std::shared_ptr<const std::size_t> &row) const noexcept
 {
     if (!row) return {};
-    return {terminal_rows_.data() + *row * vocab_, vocab_};
+    const auto *start = terminal_rows_.data() + *row * terminalFloats();
+    return {{start, vocab_}, {start + vocab_, hidden_}};
 }
 
 bool PooledPrefixCache::dropImage(bool clean, bool for_prompt_end)
@@ -385,10 +392,11 @@ PooledPrefixCache::Room PooledPrefixCache::imageRoom(const Entry &entry, PrefixM
 // Index
 // ---------------------------------------------------------------------------
 
-PrefixMatch PooledPrefixCache::match(const PrefixContent &content, std::size_t available, bool terminal,
+PrefixMatch PooledPrefixCache::match(const PrefixContent &content, PooledRows available, bool terminal,
     std::span<const std::int32_t> prompt, bool resident_only) const
 {
-    const auto shared = std::min(commonPrefix(content.tokens, prompt), available);
+    const auto common = commonPrefix(content.tokens, prompt);
+    const auto main = static_cast<std::size_t>(available.main);
     const auto boundary = [&](std::size_t limit) {
         if (!recurrent_) return limit;
         std::size_t rows = 0;
@@ -397,15 +405,20 @@ PrefixMatch PooledPrefixCache::match(const PrefixContent &content, std::size_t a
                 rows = static_cast<std::size_t>(checkpoint.tokens);
         return rows;
     };
-    if (terminal && shared == prompt.size() && shared == content.tokens.size() && boundary(shared) == shared)
-        return {shared, true};
+    // The next token of the new prompt completes the pair that waits at the end of the other one.
+    const bool exact = common == prompt.size();
+    if (terminal && common == content.tokens.size() && main >= common && (exact || histories_.mtp()) && boundary(common) == common)
+        return {common, true, exact};
     // Without its logits the last token is computed again.
-    return {boundary(std::min(shared, prompt.size() - 1)), false};
+    auto rows = std::min({common, main, prompt.size() - 1});
+    // The last pair of any other shifted prefix contains the token behind it.
+    if (histories_.mtp()) rows = std::min({rows, common - std::min<std::size_t>(common, 1), static_cast<std::size_t>(available.shifted)});
+    return {boundary(rows)};
 }
 
 bool PooledPrefixCache::resident(const Entry &entry, PrefixMatch match) const
 {
-    if (match.rows > static_cast<std::size_t>(entry.residentRows()) || (match.exact && !entry.content.terminal)) return false;
+    if (match.rows > static_cast<std::size_t>(entry.residentRows().main) || (match.end && !entry.content.terminal)) return false;
     if (!recurrent_ || !match.rows) return true;
     const auto at = checkpointAt(entry.content.checkpoints, static_cast<int>(match.rows));
     return at != entry.content.checkpoints.end() && at->tokens == static_cast<int>(match.rows) && at->image;
@@ -418,8 +431,9 @@ PooledPrefixCache::Entry *PooledPrefixCache::find(std::span<const std::int32_t> 
     for (auto &[id, entry] : entries_)
     {
         const auto candidate = resident_only
-            ? match(entry.content, static_cast<std::size_t>(entry.residentRows()), entry.content.terminal != nullptr, prompt, true)
-            : match(entry.content, entry.content.tokens.size(), entry.content.terminal || storedTerminal(entry), prompt, false);
+            ? match(entry.content, entry.residentRows(), entry.content.terminal != nullptr, prompt, true)
+            : match(entry.content, histories_.promptRows(static_cast<int>(entry.content.tokens.size())),
+                  entry.content.terminal || storedTerminal(entry), prompt, false);
         if (candidate.rows > best.rows || (found && candidate.rows == best.rows && candidate.rows &&
                                               !resident(*found, best) && resident(entry, candidate)))
         {
@@ -476,14 +490,15 @@ bool PooledPrefixCache::reserve(std::size_t running)
     return true;
 }
 
-void PooledPrefixCache::retain(PrefixContent content, const PooledKVBlockForward &seat)
+void PooledPrefixCache::retain(PrefixContent content, std::size_t slot)
 {
     auto rows = content.tokens.size();
-    std::optional<ResidentPrefix> backing;
+    std::optional<PooledPages> backing;
+    const auto keep = [&] { backing = histories_.retain(slot, histories_.promptRows(static_cast<int>(rows))); };
     // The last page still belongs to the request when it is partly filled: it
     // needs a frame for its copy. Without one the prompt ends a page earlier.
-    if (rows % page_tokens_ && makeRoom(1, /*suspended=*/false) == Room::Ready) backing = seat.retainResidentPrefix(static_cast<int>(rows));
-    if (!backing && (rows -= rows % page_tokens_)) backing = seat.retainResidentPrefix(static_cast<int>(rows));
+    if (rows % page_tokens_ && makeRoom(1, /*suspended=*/false) == Room::Ready) keep();
+    if (!backing && (rows -= rows % page_tokens_)) keep();
     if (backing && rows < content.tokens.size())
     {
         content.tokens.resize(rows);
@@ -495,15 +510,17 @@ void PooledPrefixCache::retain(PrefixContent content, const PooledKVBlockForward
         count("pooled_retain_skips");
         return;
     }
-    auto ram = std::make_shared<const ResidentPrefix>(std::move(*backing));
+    auto ram = std::make_shared<const PooledPages>(std::move(*backing));
     // The names that server certification looks for on every backend.
     PerfStatsCollector::addCounter("prefix_cache", "harvest_inserts", 1.0, "harvest", "cpu",
-        {{"includes_hybrid_state", content.checkpoints.empty() ? "false" : "true"}, {"includes_mtp_state", "false"},
-         {"terminal_logits", content.terminal ? "true" : "false"}});
+        {{"includes_hybrid_state", content.checkpoints.empty() ? "false" : "true"},
+         {"includes_mtp_state", histories_.mtp() ? "true" : "false"},
+         {"terminal_logits", content.terminal ? "true" : "false"},
+         {"terminal_hidden", content.terminal && histories_.mtp() ? "true" : "false"}});
     for (auto &[id, existing] : entries_)
         if (existing.content.tokens == content.tokens)
         {
-            if (!existing.load && existing.residentRows() < ram->rows()) existing.ram = std::move(ram);
+            if (!existing.load && existing.residentRows().main < ram->rows().main) existing.ram = std::move(ram);
             if (!existing.content.terminal) existing.content.terminal = std::move(content.terminal);
             auto &known = existing.content.checkpoints;
             for (auto &checkpoint : content.checkpoints)
@@ -532,15 +549,15 @@ void PooledPrefixCache::retain(PrefixContent content, const PooledKVBlockForward
 
 std::vector<std::uint32_t> PooledPrefixCache::frameReaders() const
 {
-    std::vector<std::uint32_t> readers(instance_.pool().geometry().frames);
-    for (std::size_t slot = 0; slot < instance_.forwardSeatCount(); ++slot)
-        if (const auto &live = instance_.forwardSeat(slot).publication(); live.live() && live.snapshot.valid())
+    std::vector<std::uint32_t> readers(pool().geometry().frames);
+    for (std::size_t slot = 0; slot < histories_.seats(); ++slot)
+        if (const auto &live = histories_.seat(slot).publication(); live.live() && live.snapshot.valid())
             for (std::size_t page = 0; page < live.snapshot.pageCount(); ++page)
                 readers[live.snapshot.pageAt(page)->frameIdentity().index] = kHeld;
-    const auto read = [&](const ResidentPrefix &ram, bool held) {
+    const auto read = [&](const PooledPages &ram, bool held) {
         for (std::size_t page = 0; page < ram.framePages(); ++page)
         {
-            auto &frame = readers[ram.frame(page).index];
+            auto &frame = readers[ram.frame(page).main.index];
             if (held) frame = kHeld;
             else if (frame != kHeld) ++frame;
         }
@@ -561,7 +578,7 @@ std::size_t PooledPrefixCache::idleFrames() const
 
 PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames, bool suspended)
 {
-    const auto &pool = instance_.pool();
+    const auto &pool = this->pool();
     if (pool.unprotectedFrames() >= frames) return Room::Ready;
     auto missing = frames - pool.unprotectedFrames();
     const auto readers = frameReaders();
@@ -570,11 +587,11 @@ PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames, bool sus
     {
         std::uint64_t id;
         std::shared_ptr<Suspended> request;
-        std::shared_ptr<const ResidentPrefix> ram;
+        std::shared_ptr<const PooledPages> ram;
         std::size_t pages;
     };
     std::vector<Release> releases;
-    const auto yield = [&](std::uint64_t id, std::shared_ptr<Suspended> request, std::shared_ptr<const ResidentPrefix> ram) {
+    const auto yield = [&](std::uint64_t id, std::shared_ptr<Suspended> request, std::shared_ptr<const PooledPages> ram) {
         if (!missing || !ram) return;
         const auto pages = ram->framePages();
         releases.push_back({id, std::move(request), std::move(ram), pages});
@@ -582,10 +599,10 @@ PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames, bool sus
         while (missing && own.pages)
         {
             const auto page = own.pages - 1;
-            const auto frame = own.ram->frame(page).index;
+            const auto frame = own.ram->frame(page).main.index;
             // Entries can share a frame only as the same page of the same prefix.
             const auto reads = [&](const Release &release) {
-                return release.pages > page && release.ram->frame(page).index == frame;
+                return release.pages > page && release.ram->frame(page).main.index == frame;
             };
             if (static_cast<std::ptrdiff_t>(readers[frame]) != std::count_if(releases.begin(), releases.end(), reads))
                 break; // A running request or an entry that ranks higher needs this page and all before it.
@@ -612,11 +629,11 @@ PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames, bool sus
                 waiting = true;
                 continue;
             }
-            std::optional<ResidentPrefix> head;
+            std::optional<PooledPages> head;
             if (pages && !(head = request->ram->firstPages(pages)))
                 throw std::logic_error("The page table has no root for a suspended request");
-            request->ram = head ? std::make_shared<const ResidentPrefix>(std::move(*head)) : nullptr;
-            observeRam(PrefixTierEvent::Demotion, leaving * pool.geometry().frame_bytes);
+            request->ram = head ? std::make_shared<const PooledPages>(std::move(*head)) : nullptr;
+            observeRam(PrefixTierEvent::Demotion, leaving * histories_.frameBytes());
             count("pooled_suspended_frames_demoted", leaving);
             released = true;
             continue;
@@ -640,12 +657,11 @@ PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames, bool sus
 
 void PooledPrefixCache::cut(Entry &entry, std::size_t pages)
 {
-    const auto &pool = instance_.pool();
-    const auto free = pool.unprotectedFrames();
-    const auto bytes = (entry.residentPages() - pages) * pool.geometry().frame_bytes;
-    std::optional<ResidentPrefix> head;
+    const auto free = pool().unprotectedFrames();
+    const auto bytes = (entry.residentPages() - pages) * histories_.frameBytes();
+    std::optional<PooledPages> head;
     if (pages) head = entry.ram->firstPages(pages);
-    entry.ram = head ? std::make_shared<const ResidentPrefix>(std::move(*head)) : nullptr;
+    entry.ram = head ? std::make_shared<const PooledPages>(std::move(*head)) : nullptr;
     const bool stored = entry.onDisk();
     if (stored)
     {
@@ -657,13 +673,13 @@ void PooledPrefixCache::cut(Entry &entry, std::size_t pages)
         observeRam(PrefixTierEvent::Eviction, bytes);
         truncate(entry);
     }
-    count(stored ? "pooled_reclaim_frames_demoted" : "pooled_reclaim_frames_dropped", pool.unprotectedFrames() - free);
+    count(stored ? "pooled_reclaim_frames_demoted" : "pooled_reclaim_frames_dropped", pool().unprotectedFrames() - free);
 }
 
 void PooledPrefixCache::truncate(Entry &entry)
 {
     auto &content = entry.content;
-    std::size_t rows = static_cast<std::size_t>(entry.residentRows());
+    std::size_t rows = static_cast<std::size_t>(entry.residentRows().main);
     if (recurrent_)
     {
         // Pages behind the last saved state cannot be used again.
@@ -674,7 +690,7 @@ void PooledPrefixCache::truncate(Entry &entry)
         if (rows && pagesFor(rows) < entry.residentPages())
         {
             auto head = entry.ram->firstPages(pagesFor(rows));
-            entry.ram = head ? std::make_shared<const ResidentPrefix>(std::move(*head)) : nullptr;
+            entry.ram = head ? std::make_shared<const PooledPages>(std::move(*head)) : nullptr;
         }
     }
     if (!rows || !entry.ram)
@@ -682,9 +698,9 @@ void PooledPrefixCache::truncate(Entry &entry)
         remove(entry);
         return;
     }
-    if (static_cast<std::size_t>(entry.residentRows()) < content.tokens.size())
+    if (static_cast<std::size_t>(entry.residentRows().main) < content.tokens.size())
     {
-        content.tokens.resize(static_cast<std::size_t>(entry.residentRows()));
+        content.tokens.resize(static_cast<std::size_t>(entry.residentRows().main));
         content.terminal.reset();
     }
 }
@@ -706,7 +722,7 @@ void PooledPrefixCache::leaveDisk(Entry &entry)
 void PooledPrefixCache::remove(Entry &entry)
 {
     const auto id = entry.id;
-    if (entry.ram) observeRam(PrefixTierEvent::Eviction, entry.residentPages() * instance_.pool().geometry().frame_bytes);
+    if (entry.ram) observeRam(PrefixTierEvent::Eviction, entry.residentPages() * histories_.frameBytes());
     if (entry.stored)
     {
         observeDisk(PrefixTierEvent::Eviction, storedBytes(entry));
@@ -720,22 +736,16 @@ void PooledPrefixCache::remove(Entry &entry)
 // Disk
 // ---------------------------------------------------------------------------
 
-std::size_t PooledPrefixCache::pageBytes(std::size_t rows) const noexcept
+StoredExtentRef PooledPrefixCache::copyOf(const PooledFrame &frame) const
 {
-    return instance_.pool().geometry().frame_bytes / page_tokens_ * rows;
+    const auto &[known, stored] = copies_[frame.main.index];
+    return known == frame ? stored.lock() : nullptr;
 }
 
-StoredExtentRef PooledPrefixCache::copyOf(PhysicalPagePool::FrameHandle frame) const
+void PooledPrefixCache::noteCopies(const PooledPages &ram, const std::vector<StoredExtentRef> &pages, PooledRows rows)
 {
-    const auto &[generation, stored] = copies_[frame.index];
-    return generation == frame.generation ? stored.lock() : nullptr;
-}
-
-void PooledPrefixCache::noteCopies(const ResidentPrefix &ram, const std::vector<StoredExtentRef> &pages)
-{
-    // A partly filled page is private to its entry, so only full ones are shared.
-    for (std::size_t page = 0; page < static_cast<std::size_t>(ram.rows()) / page_tokens_; ++page)
-        if (pages[page]) copies_[ram.frame(page).index] = {ram.frame(page).generation, pages[page]};
+    for (std::size_t page = 0; page < std::min(ram.framePages(), histories_.wholePages(rows)); ++page)
+        if (pages[page]) copies_[ram.frame(page).main.index] = {ram.frame(page), pages[page]};
 }
 
 bool PooledPrefixCache::makeDiskRoom(std::size_t slots, const Entry *entry)
@@ -761,9 +771,9 @@ bool PooledPrefixCache::makeDiskRoom(std::size_t slots, const Entry *entry)
     return true;
 }
 
-bool PooledPrefixCache::beingWritten(PhysicalPagePool::FrameHandle frame, std::size_t page, const Suspended *self) const
+bool PooledPrefixCache::beingWritten(const PooledFrame &frame, std::size_t page, const Suspended *self) const
 {
-    const auto writes = [&](const std::shared_ptr<const ResidentPrefix> &ram) {
+    const auto writes = [&](const std::shared_ptr<const PooledPages> &ram) {
         return ram && page < ram->framePages() && ram->frame(page) == frame;
     };
     const auto requests = suspended();
@@ -780,7 +790,7 @@ bool PooledPrefixCache::save(Entry &entry)
     {
         std::uint64_t id;
         PrefixContent content;
-        std::shared_ptr<const ResidentPrefix> ram;
+        std::shared_ptr<const PooledPages> ram;
         std::uint32_t entry = 0;
         std::size_t bytes = 0;
     };
@@ -803,13 +813,15 @@ bool PooledPrefixCache::save(Entry &entry)
         listed += store_->slotsFor(bytes);
         saving->bytes += known ? 0 : bytes;
     };
-    const auto rowsOf = [&](std::size_t page) { return std::min(page_tokens_, content.tokens.size() - page * page_tokens_); };
-    for (std::size_t page = 0; page < saving->ram->framePages(); ++page)
+    const auto rows = histories_.promptRows(static_cast<int>(content.tokens.size()));
+    const auto whole = histories_.wholePages(rows);
+    for (std::size_t page = 0; page < whole; ++page)
         if (!copyOf(saving->ram->frame(page)) && beingWritten(saving->ram->frame(page), page, nullptr))
             return true; // That write brings a copy for this entry too. Its own turn comes then.
     for (std::size_t page = 0; page < saving->ram->framePages(); ++page)
-        need(prompt.pages.emplace_back(copyOf(saving->ram->frame(page))), pageBytes(rowsOf(page)));
-    if (content.terminal) need(nullptr, vocab_ * sizeof(float));
+        need(prompt.pages.emplace_back(page < whole ? copyOf(saving->ram->frame(page)) : nullptr),
+            histories_.pageBytes(page, rows));
+    if (content.terminal) need(nullptr, terminalFloats() * sizeof(float));
     for (const auto &checkpoint : content.checkpoints)
         need(prompt.checkpoints.emplace_back(checkpoint.tokens, checkpoint.image->stored.lock()).state, recurrent_->imageBytes());
     const auto extents = prompt.pages.size() + prompt.checkpoints.size() + (content.terminal ? 1 : 0);
@@ -821,14 +833,15 @@ bool PooledPrefixCache::save(Entry &entry)
         return writes.emplace_back(store_->allocate(bytes), std::move(source)).extent;
     };
     for (std::size_t page = 0; page < prompt.pages.size(); ++page)
-        if (!prompt.pages[page]) prompt.pages[page] = write(saving->ram->pageBytes(page), pageBytes(rowsOf(page)));
+        if (!prompt.pages[page]) prompt.pages[page] = write(saving->ram->pageBytes(page, rows), histories_.pageBytes(page, rows));
     if (content.terminal)
-        prompt.terminal = write({std::as_bytes(terminalRow(content.terminal))}, vocab_ * sizeof(float));
+        prompt.terminal = write({std::as_bytes(terminalRow(content.terminal).logits), std::as_bytes(terminalRow(content.terminal).hidden)},
+            terminalFloats() * sizeof(float));
     for (std::size_t i = 0; i < prompt.checkpoints.size(); ++i)
         if (auto &state = prompt.checkpoints[i].state; !state)
             state = write({recurrent_->bytes(content.checkpoints[i].image)}, recurrent_->imageBytes());
 
-    const auto stored = store_->write(std::move(writes), std::move(prompt), [this, saving](const PooledPrefixStore::Outcome &outcome) {
+    const auto stored = store_->write(std::move(writes), std::move(prompt), [this, saving, rows](const PooledPrefixStore::Outcome &outcome) {
         auto &entry = *this->entry(saving->id); // It cannot leave while it is being saved.
         entry.saving = false;
         if (!outcome.ok())
@@ -850,7 +863,7 @@ bool PooledPrefixCache::save(Entry &entry)
                 at->stored = true;
             else known.insert(at, {checkpoint.tokens, {}, true}); // Its image left RAM during the write.
         }
-        noteCopies(*saving->ram, this->stored(entry).pages);
+        noteCopies(*saving->ram, this->stored(entry).pages, rows);
         observeDisk(PrefixTierEvent::Write, saving->bytes);
         count("pooled_ram_evictions");
     });
@@ -873,7 +886,7 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
     /** @brief The memory the read fills, invisible until it has finished. */
     struct Incoming
     {
-        std::optional<PooledKVBlockForward::ResidentImport> pages;
+        std::optional<PooledPagesImport> pages;
         std::shared_ptr<const std::size_t> terminal;
         PrefixContent::Checkpoint checkpoint;
         std::size_t bytes = 0;
@@ -886,17 +899,18 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
     };
     if (missingPages(entry, match))
     {
-        const auto rows = std::min(pagesFor(match.rows) * page_tokens_, entry.content.tokens.size());
-        incoming->pages = instance_.forwardSeat(0).importResident(entry.ram, static_cast<int>(rows));
+        const auto rows = static_cast<int>(pagesFor(match.rows) * page_tokens_);
+        const auto all = histories_.promptRows(static_cast<int>(entry.content.tokens.size()));
+        incoming->pages = histories_.import(entry.ram, rows < all.main ? histories_.prefixRows(rows) : all);
         if (!incoming->pages) return {};
         for (auto page = incoming->pages->firstPage(); page < incoming->pages->endPage(); ++page)
             read(stored(entry).pages[page], incoming->pages->pageTarget(page));
     }
-    if (match.exact && !entry.content.terminal)
+    if (match.end && !entry.content.terminal)
     {
         incoming->terminal = takeTerminalRow();
         if (!incoming->terminal) return {};
-        read(stored(entry).terminal, {std::as_writable_bytes(std::span(terminal_rows_.data() + *incoming->terminal * vocab_, vocab_))});
+        read(stored(entry).terminal, {std::as_writable_bytes(std::span(terminal_rows_.data() + *incoming->terminal * terminalFloats(), terminalFloats()))});
     }
     if (recurrent_ && match.rows)
         if (const auto at = checkpointAt(entry.content.checkpoints, static_cast<int>(match.rows)); !at->image)
@@ -930,8 +944,8 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
         {
             auto ram = incoming->pages->commit();
             if (!ram) throw std::logic_error("The page table has no root for a loaded prompt");
-            entry.ram = std::make_shared<const ResidentPrefix>(std::move(*ram));
-            if (!from) noteCopies(*entry.ram, stored(entry).pages);
+            entry.ram = std::make_shared<const PooledPages>(std::move(*ram));
+            if (!from) noteCopies(*entry.ram, stored(entry).pages, histories_.promptRows(static_cast<int>(entry.content.tokens.size())));
         }
         if (incoming->terminal) entry.content.terminal = std::move(incoming->terminal);
         if (auto &[tokens, image, on_disk] = incoming->checkpoint; image)
@@ -983,16 +997,16 @@ std::vector<std::shared_ptr<PooledPrefixCache::Suspended>> PooledPrefixCache::su
     return requests;
 }
 
-std::shared_ptr<PooledPrefixCache::Suspended> PooledPrefixCache::suspend(ResidentPrefix rows, std::uint64_t age,
+std::shared_ptr<PooledPrefixCache::Suspended> PooledPrefixCache::suspend(PooledPages rows, std::uint64_t age,
     std::vector<StoredExtentRef> copies)
 {
     auto request = std::make_shared<Suspended>();
     request->age = age;
     request->rows = rows.rows();
-    request->page_tokens = rows.pageTokens();
+    request->page_tokens = static_cast<int>(page_tokens_);
     request->copies = std::move(copies);
     request->copies.resize(rows.framePages());
-    request->ram = std::make_shared<const ResidentPrefix>(std::move(rows));
+    request->ram = std::make_shared<const PooledPages>(std::move(rows));
     std::erase_if(suspended_, [](const auto &held) { return held.expired(); });
     suspended_.push_back(request);
     return request;
@@ -1004,21 +1018,21 @@ bool PooledPrefixCache::save(const std::shared_ptr<Suspended> &request, std::siz
     std::vector<std::size_t> pages;
     std::size_t bytes = 0;
     bool waiting = false;
+    const auto whole = histories_.wholePages(request->rows);
     for (std::size_t page = first; page < request->residentPages(); ++page)
     {
-        const auto rows = std::min(page_tokens_, static_cast<std::size_t>(request->rows) - page * page_tokens_);
-        // A page that somebody else has on disk needs no second copy.
-        if (!request->copies[page] && rows == page_tokens_) request->copies[page] = copyOf(request->ram->frame(page));
+        // A full page that somebody else has on disk needs no second copy.
+        if (!request->copies[page] && page < whole) request->copies[page] = copyOf(request->ram->frame(page));
         if (request->copies[page]) continue;
         if (beingWritten(request->ram->frame(page), page, request.get()))
         {
             waiting = true; // That write brings a copy for this request too.
             continue;
         }
-        const auto size = pageBytes(rows);
+        const auto size = histories_.pageBytes(page, request->rows);
         auto extent = store_->allocate(size, /*reserved=*/true);
         if (!extent) throw std::logic_error("A suspended request has no reserved disk space");
-        writes.push_back({std::move(extent), request->ram->pageBytes(page)});
+        writes.push_back({std::move(extent), request->ram->pageBytes(page, request->rows)});
         pages.push_back(page);
         bytes += size;
     }
@@ -1027,7 +1041,7 @@ bool PooledPrefixCache::save(const std::shared_ptr<Suspended> &request, std::siz
     for (const auto &write : writes) extents.push_back(write.extent);
     request->saving = pages.size();
     store_->write(std::move(writes), [this, held = std::weak_ptr(request), ram = request->ram, pages = std::move(pages),
-                                         extents = std::move(extents), bytes](const PooledPrefixStore::Outcome &outcome) {
+                                         extents = std::move(extents), bytes, whole](const PooledPrefixStore::Outcome &outcome) {
         const auto request = held.lock();
         if (!request) return; // It has continued or ended meanwhile.
         request->saving = 0;
@@ -1041,8 +1055,7 @@ bool PooledPrefixCache::save(const std::shared_ptr<Suspended> &request, std::siz
         for (std::size_t i = 0; i < pages.size(); ++i)
         {
             request->copies[pages[i]] = extents[i];
-            if (const auto frame = ram->frame(pages[i]); (pages[i] + 1) * page_tokens_ <= static_cast<std::size_t>(request->rows))
-                copies_[frame.index] = {frame.generation, extents[i]};
+            if (pages[i] < whole) copies_[ram->frame(pages[i]).main.index] = {ram->frame(pages[i]), extents[i]};
         }
         observeDisk(PrefixTierEvent::Write, bytes);
     });
@@ -1058,9 +1071,9 @@ bool PooledPrefixCache::load(const std::shared_ptr<Suspended> &request)
         request->load = std::move(load);
         return true;
     }
-    auto incoming = instance_.forwardSeat(0).importResident(request->ram, request->rows);
+    auto incoming = histories_.import(request->ram, request->rows);
     if (!incoming) return false;
-    const auto pages = std::make_shared<PooledKVBlockForward::ResidentImport>(std::move(*incoming));
+    const auto pages = std::make_shared<PooledPagesImport>(std::move(*incoming));
     std::vector<PooledPrefixStore::Read> reads;
     std::size_t bytes = 0;
     for (auto page = pages->firstPage(); page < pages->endPage(); ++page)
@@ -1081,8 +1094,8 @@ bool PooledPrefixCache::load(const std::shared_ptr<Suspended> &request)
         }
         auto ram = pages->commit();
         if (!ram) throw std::logic_error("The page table has no root for a returning request");
-        request->ram = std::make_shared<const ResidentPrefix>(std::move(*ram));
-        noteCopies(*request->ram, request->copies);
+        request->ram = std::make_shared<const PooledPages>(std::move(*ram));
+        noteCopies(*request->ram, request->copies, request->rows);
         observeDisk(PrefixTierEvent::Read, bytes);
         count("pooled_restore_bytes", bytes);
     });
@@ -1093,12 +1106,13 @@ void PooledPrefixCache::shareResident(Suspended &request) const
 {
     // Equal copies on disk prove equal content. Only full pages are shared,
     // from the first one on.
-    const auto full = static_cast<std::size_t>(request.rows) / page_tokens_;
+    const auto whole = [&](PooledRows rows) { return histories_.wholePages(rows); };
     auto most = request.residentPages();
-    std::optional<ResidentPrefix> head;
+    std::optional<PooledPages> head;
     const auto consider = [&](std::size_t pages, const auto &frame, const auto &take) {
         std::size_t page = 0;
-        while (page < std::min(full, pages) && ((page < request.residentPages() && request.ram->frame(page) == frame(page)) ||
+        while (page < std::min(whole(request.rows), pages) &&
+               ((page < request.residentPages() && request.ram->frame(page) == frame(page)) ||
                    (request.copies[page] && copyOf(frame(page)) == request.copies[page])))
             ++page;
         if (page <= most) return;
@@ -1108,18 +1122,17 @@ void PooledPrefixCache::shareResident(Suspended &request) const
             most = page;
         }
     };
-    const auto from = [&](const std::shared_ptr<const ResidentPrefix> &ram) {
-        if (ram) consider(ram->framePages(), [&](auto page) { return ram->frame(page); }, [&](auto pages) { return ram->firstPages(pages); });
+    const auto from = [&](const std::shared_ptr<const PooledPages> &ram) {
+        if (ram) consider(whole(ram->rows()), [&](auto page) { return ram->frame(page); }, [&](auto pages) { return ram->firstPages(pages); });
     };
     for (const auto &[id, entry] : entries_) from(entry.ram);
     for (const auto &other : suspended())
         if (other.get() != &request) from(other->ram);
-    for (std::size_t slot = 0; slot < instance_.forwardSeatCount(); ++slot)
-        if (const auto &seat = instance_.forwardSeat(slot); seat.publication().live() && seat.publication().snapshot.valid())
-            consider(seat.publication().snapshot.pageCount(),
-                [&](auto page) { return seat.publication().snapshot.pageAt(page)->frameIdentity(); },
-                [&](auto pages) { return seat.retainResidentPrefix(static_cast<int>(pages * page_tokens_)); });
-    if (head) request.ram = std::make_shared<const ResidentPrefix>(std::move(*head));
+    for (std::size_t slot = 0; slot < histories_.seats(); ++slot)
+        if (const auto rows = histories_.rows(slot); rows.main)
+            consider(whole(rows), [&](auto page) { return histories_.frame(slot, page); },
+                [&](auto pages) { return histories_.retain(slot, histories_.prefixRows(static_cast<int>(pages * page_tokens_))); });
+    if (head) request.ram = std::make_shared<const PooledPages>(std::move(*head));
 }
 
 std::size_t PooledPrefixCache::framesToReturn(const Suspended &request) const
@@ -1127,7 +1140,7 @@ std::size_t PooledPrefixCache::framesToReturn(const Suspended &request) const
     const auto readers = frameReaders();
     auto frames = request.missingPages();
     for (std::size_t page = 0; page < request.residentPages(); ++page)
-        frames += readers[request.ram->frame(page).index] != kHeld;
+        frames += readers[request.ram->frame(page).main.index] != kHeld;
     return frames;
 }
 
@@ -1176,18 +1189,18 @@ void PooledPrefixCache::publishOccupancy()
 {
     if (ram_telemetry_)
     {
-        std::vector<bool> cached(instance_.pool().geometry().frames);
+        std::vector<bool> cached(pool().geometry().frames);
         std::size_t prompts = 0;
         for (const auto &[id, entry] : entries_)
         {
             prompts += entry.ram != nullptr;
-            for (std::size_t page = 0; page < entry.residentPages(); ++page) cached[entry.ram->frame(page).index] = true;
+            for (std::size_t page = 0; page < entry.residentPages(); ++page) cached[entry.ram->frame(page).main.index] = true;
         }
         const auto pages = static_cast<std::size_t>(std::count(cached.begin(), cached.end(), true));
-        const auto rows = vocab_ ? terminal_rows_.size() / vocab_ - free_terminal_rows_.size() : 0;
+        const auto rows = vocab_ ? terminal_rows_.size() / terminalFloats() - free_terminal_rows_.size() : 0;
         const auto images = recurrent_ ? (recurrent_->capacity() - recurrent_->available()) * recurrent_->imageBytes() : 0;
         ram_telemetry_->publishUsage(
-            pages * instance_.pool().geometry().frame_bytes + rows * vocab_ * sizeof(float) + images, prompts);
+            pages * histories_.frameBytes() + rows * terminalFloats() * sizeof(float) + images, prompts);
     }
     if (disk_telemetry_ && store_)
         disk_telemetry_->publishUsage(store_->usedBytes(), static_cast<std::size_t>(std::count_if(

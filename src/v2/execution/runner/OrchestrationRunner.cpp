@@ -3086,10 +3086,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
                 .architecture = profile.architecture,
-                .routed_experts = profile.expert_count > 0,
-                .mtp = device_configs.front().mtp_enabled,
-                .recurrent_layers = attention_layers != profile.mainLayerCount(),
-                .prefix_reuse = prefix.enabled,
                 .kv_storage = kv_storage,
             });
             // The zero-budget refusal belongs to the pool only; ring routes
@@ -3117,7 +3113,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 limits.disk_dir = (std::filesystem::path(limits.disk_dir) /
                     packedCPUServingDiskSubdirectory(*identity, kv_storage,
                         attention_layers, profile.n_kv_heads,
-                        profile.head_dim, serving_geometry.page_tokens)).string();
+                        profile.head_dim, serving_geometry.page_tokens,
+                        device_configs.front().mtp_enabled)).string();
             }
             if (selection.packed())
             {

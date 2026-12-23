@@ -118,11 +118,24 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 
+/**
+ * @return Pages the shifted pool has beyond those of the main pool.
+ *
+ * A main page can be shared although its shifted half is not, because that half
+ * ends with the first token of the next page. This costs one page per request
+ * that starts from a prompt which ends at a page boundary, and one per kept
+ * prompt, or two while a newer copy replaces one that is still being written.
+ * The drafts of a proposal need two more: they never change the last page of
+ * their request, and they can reach the next one.
+ * @param prompts Admitted number of prompts, running and cached together.
+ */
+constexpr std::size_t pooledShiftedSpareFrames(std::size_t prompts) noexcept { return 2 * prompts + 2; }
+
 /** @brief The main and MTP-shifted pool instances of one CPU serving participant. */
 struct PackedCPUServingRolePlans
 {
-    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk tier.
-    PagedKVInstancePlan shifted; ///< MTP predictor history (role Shifted), RAM only.
+    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk tier of both.
+    PagedKVInstancePlan shifted; ///< MTP predictor history (role Shifted).
 };
 
 /**
@@ -132,9 +145,8 @@ struct PackedCPUServingRolePlans
  * adaptive default, or all remaining bytes, exactly as for one instance) is
  * split between the roles by their per-token frame bytes: the main instance
  * gets the largest share for which the shifted instance, priced in the rest,
- * still has at least as many frames (a shifted history never has more rows
- * than its main history). Each holds at least one full-context request, and
- * the two totals together never exceed the budget.
+ * has as many frames and pooledShiftedSpareFrames() more. Each holds at least
+ * one full-context request, and the two totals together never exceed the budget.
  * @param shifted_layers Attention layers of the MTP predictor (positive).
  * @return Both candidates, or empty when either cannot hold one full-context request.
  */

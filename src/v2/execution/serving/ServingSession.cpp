@@ -829,6 +829,7 @@ namespace llaminar2
             Row &row = rows_[r];
             auto &event = event_of(row);
             event.finish = finish[r];
+            event.mtp = mtpReport(row);
             if (finish[r] == ServingFinishReason::Error)
                 event.error = finish_error[r];
             // Only a successful request owns a complete prompt checkpoint.

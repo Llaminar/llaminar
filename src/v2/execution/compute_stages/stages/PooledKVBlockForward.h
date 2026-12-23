@@ -262,8 +262,8 @@ public:
         }
         /** @return The pool frame that holds one page. */
         PhysicalPagePool::FrameHandle frame(std::size_t page) const { return snapshot_.pageAt(page)->frameIdentity(); }
-        /** @return The valid bytes of one page in layer order; a full page is one span. */
-        std::vector<std::span<const std::byte>> pageBytes(std::size_t page) const;
+        /** @return The first @p rows rows of one page in layer order; a full page is one span. */
+        std::vector<std::span<const std::byte>> pageBytes(std::size_t page, int rows) const;
         /** @return The first @p pages whole pages as a backing of their own, or empty without a free root. */
         std::optional<ResidentPrefix> firstPages(std::size_t pages) const;
     private:

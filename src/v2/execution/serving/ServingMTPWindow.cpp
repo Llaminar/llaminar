@@ -11,9 +11,10 @@
  *     context and pacing grant (mtpRoundDepth);
  *  2. the pool's step plan decides whether the request grows now, with its
  *     real verifier row count k + 1;
- *  3. propose k drafts (each chosen by the request's law from the predictor
- *     logits, keyed by the request's seed and the logical position it
- *     proposes for);
+ *  3. propose up to k drafts (each chosen by the request's law from the
+ *     predictor logits, keyed by the request's seed and the logical position it
+ *     proposes for); with the dynamic depth policy the learner ends the chain
+ *     after a draft that is unlikely to pay for another one;
  *  4. stage the verifier rows [fed, d1..dk]: row j's logits decide the token
  *     at logical position P + j + 1, exactly the serial decode row;
  *  5. decide rows in order with the serial decide, stopping at the first
@@ -34,6 +35,7 @@
  */
 #include "execution/serving/ServingSession.h"
 
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "execution/mtp/MTPRejectionSampler.h"
 #include "kernels/common/SamplingMath.h"
 #include "utils/PerfStatsCollector.h"
@@ -65,7 +67,53 @@ namespace llaminar2
         {
             return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         }
+
+        /** @return How far the predictor's first choice is ahead of its second, from 0 to 1. */
+        float draftConfidence(std::span<const float> logits)
+        {
+            float first = -std::numeric_limits<float>::infinity(), second = first;
+            for (const float value : logits)
+                if (value > first) second = std::exchange(first, value);
+                else if (value > second) second = value;
+            return mtp2::mtpConfidenceFromLogitMargin(first, second);
+        }
+
+        /** @return Whether the depth policy decides after each draft if another one follows. */
+        bool decidesPerDraft(const MTPDepthController &learner)
+        {
+            const auto &policy = learner.resolvedConfig();
+            return policy.mode == MTPDepthPolicyMode::Dynamic && policy.min_depth > 0 && policy.use_generated_policy;
+        }
     } // namespace
+
+    std::optional<ServingMTPReport> ServingSession::mtpReport(const Row &row) const
+    {
+        const ServingMTPBinding *binding = executor_.servingMTP();
+        if (!binding)
+            return std::nullopt;
+        auto report = row.mtp.rounds;
+        auto &summary = report.summary;
+        summary.enabled = true;
+        summary.adaptive_depth_enabled = binding->depth_policy.mode != MTPDepthPolicyMode::Fixed;
+        summary.depth_policy_mode = mtpDepthPolicyModeToString(binding->depth_policy.mode);
+        summary.stochastic_verify = !row.request.sampling.is_greedy();
+        summary.verify_mode = mtpVerifyModeToString(
+            summary.stochastic_verify ? MTPVerifyMode::SpeculativeSampling : MTPVerifyMode::Greedy);
+        if (const auto &learner = row.mtp.learner)
+        {
+            summary.current_depth = learner->currentDepth();
+            summary.min_depth = learner->minDepth();
+            summary.max_depth = learner->maxDepth();
+            summary.depth_policy_updates = learner->stats().updates;
+            summary.last_depth_policy_reason = toString(learner->lastDecision().reason);
+        }
+        const auto rate = [](std::uint64_t part, std::uint64_t whole) {
+            return whole ? static_cast<double>(part) / static_cast<double>(whole) : 0.0;
+        };
+        summary.acceptance_rate = rate(summary.accepted_tokens, summary.draft_steps);
+        summary.stochastic_acceptance_rate = rate(summary.stochastic_accepts, summary.stochastic_accept_tests);
+        return report;
+    }
 
     int ServingSession::mtpRoundDepth(Row &row)
     {
@@ -126,7 +174,7 @@ namespace llaminar2
                 continue;
             const std::size_t r = rows[index];
             Row &row = rows_[r];
-            const int depth = depths[index];
+            const int planned = depths[index];
             const int base = row.cached_tokens; // KV length P before the fed token
             const int32_t fed = row.last_token;
             const MTPLaw law = row.mtp.law;
@@ -134,10 +182,13 @@ namespace llaminar2
             const std::size_t vocab = static_cast<std::size_t>(vocab_);
 
             // 3. Proposals, chosen by the request's law from the predictor.
-            draft_distributions.assign(law == MTPLaw::Rejection ? static_cast<std::size_t>(depth) : 0u, {});
-            const ServingDraftSelector select = [&](int j, std::span<const float> logits) -> int32_t {
+            draft_distributions.assign(law == MTPLaw::Rejection ? static_cast<std::size_t>(planned) : 0u, {});
+            auto &learner = *row.mtp.learner;
+            const bool per_draft = decidesPerDraft(learner);
+            const ServingDraftSelector select = [&](int j, std::span<const float> logits) -> ServingDraft {
+                const bool more = !per_draft || learner.afterDraftHop(j, draftConfidence(logits));
                 if (law == MTPLaw::Greedy)
-                    return argmax(logits);
+                    return {argmax(logits), more};
                 // Draft j proposes the token decided at position P + j + 1:
                 // the serial sample threshold of that position.
                 auto distribution = row.sampler.compute_distribution(logits.data(), vocab, params);
@@ -145,11 +196,13 @@ namespace llaminar2
                     distribution, keyedThreshold(params, base + j + 1, MTPDraw::Sample));
                 if (law == MTPLaw::Rejection)
                     draft_distributions[static_cast<std::size_t>(j)] = std::move(distribution);
-                return drafted;
+                return {drafted, more};
             };
-            if (!mtp.proposeServingDrafts(row.slot, fed, depth, select, drafts) ||
-                drafts.size() != static_cast<std::size_t>(depth))
+            learner.beginDraftTransaction();
+            if (!mtp.proposeServingDrafts(row.slot, fed, planned, select, drafts) ||
+                drafts.empty() || drafts.size() > static_cast<std::size_t>(planned))
                 return false;
+            const int depth = static_cast<int>(drafts.size());
 
             // 4. Verifier rows: the fed token, then the drafts.
             verifier.assign(1, fed);
@@ -172,6 +225,9 @@ namespace llaminar2
             // 5. Decide each verifier row as serial decode would.
             int published = 0; // verifier rows whose token is history (fed + accepted drafts)
             int decided = 0;
+            auto &rounds = row.mtp.rounds;
+            const auto rejected_before = rounds.summary.rejected_tokens;
+            const auto windows_before = learner.stats().windows;
             for (int j = 0; j <= depth; ++j)
             {
                 const float *logits = mtp.servingVerifierLogits(j);
@@ -207,6 +263,13 @@ namespace llaminar2
                 ++decided;
                 if (law != MTPLaw::Rejection)
                     accepted = j < depth && committed == drafts[static_cast<std::size_t>(j)];
+                if (law != MTPLaw::Greedy && j < depth)
+                {
+                    ++rounds.summary.stochastic_accept_tests;
+                    ++(accepted ? rounds.summary.stochastic_accepts : rounds.summary.stochastic_residual_samples);
+                }
+                else if (law != MTPLaw::Greedy)
+                    ++rounds.summary.stochastic_terminal_samples;
                 if (channels.finish[r] != ServingFinishReason::None || !accepted)
                     break;
                 // The committed token is draft j, already in verifier row j + 1.
@@ -217,29 +280,44 @@ namespace llaminar2
             if (!mtp.settleServingVerifier(row.slot, published))
                 return false;
             const int accepted_drafts = published - 1;
+            ++rounds.verifier_runs;
+            rounds.verifier_tokens += verifier.size();
+            rounds.summary.draft_steps += drafts.size();
+            rounds.summary.accepted_tokens += static_cast<std::uint64_t>(accepted_drafts);
+            // A round is rejected when a draft is wrong, not when the request ended or has to wait.
+            if (accepted_drafts < depth && decided == published && channels.finish[r] == ServingFinishReason::None)
+            {
+                ++rounds.summary.rejected_tokens;
+                ++rounds.summary.rollbacks;
+            }
             if (decided > 0)
             {
                 MTPPublicationWitness publication;
                 if (MTPPublicationWitness::fromCounts(1 + decided, 1, published,
                         channels.finish[r] == ServingFinishReason::Stop, &publication))
                 {
-                    const int requested = row.mtp.learner->requestedDepthForStep();
-                    row.mtp.learner->recordStep(MTPDepthObservation{
+                    const int requested = learner.requestedDepthForStep();
+                    learner.recordStep(MTPDepthObservation{
                         .requested_depth = requested,
                         .effective_depth = depth,
                         .accepted_speculative_prefix = accepted_drafts,
-                        .budget_limited = depth < requested,
+                        .budget_limited = planned < requested,
                         .rollback = accepted_drafts < depth,
                         .newly_emitted_tokens = publication.newlyEmittedTokens(),
                         .publication = publication,
                     });
                 }
             }
-            PerfStatsCollector::addCounter("serving", "mtp_rounds", 1.0, "serving_rows", "cpu");
-            PerfStatsCollector::addCounter("serving", "mtp_accepted_drafts", static_cast<double>(accepted_drafts),
-                                           "serving_rows", "cpu");
-            PerfStatsCollector::addCounter("serving", "mtp_proposed_drafts", static_cast<double>(depth),
-                                           "serving_rows", "cpu");
+            // The names that server certification looks for on every backend.
+            const auto counted = [](const char *name, std::size_t value) {
+                if (value) PerfStatsCollector::addCounter("mtp", name, static_cast<double>(value), "decode", "cpu");
+            };
+            counted("verifier_runs", 1);
+            counted("verifier_tokens", verifier.size());
+            counted("draft_steps", drafts.size());
+            counted("accepted_tokens", static_cast<std::size_t>(accepted_drafts));
+            counted("rejected_tokens", rounds.summary.rejected_tokens - rejected_before);
+            counted("depth_policy_windows", learner.stats().windows - windows_before);
         }
         return true;
     }

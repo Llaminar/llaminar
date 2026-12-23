@@ -31,8 +31,8 @@ namespace llaminar2
         std::vector<int> result;
         const int tail = (prompt - 1) / page_tokens * page_tokens;
         for (auto frontier = firstFrontier(page_tokens); frontier < tail; frontier *= 2)
-            if (frontier > restored) result.push_back(static_cast<int>(frontier));
-        if (tail > restored) result.push_back(tail);
+            if (frontier - mtp > restored) result.push_back(static_cast<int>(frontier) - mtp);
+        if (tail - mtp > restored) result.push_back(tail - mtp);
         if (prompt_end && prompt > restored) result.push_back(prompt);
         return result;
     }
@@ -40,8 +40,8 @@ namespace llaminar2
     bool PooledCheckpointPolicy::sparseFrontier(int tokens) const noexcept
     {
         if (page_tokens <= 0) return false;
-        for (auto frontier = firstFrontier(page_tokens); frontier <= tokens; frontier *= 2)
-            if (frontier == tokens) return true;
+        for (auto frontier = firstFrontier(page_tokens); frontier - mtp <= tokens; frontier *= 2)
+            if (frontier - mtp == tokens) return true;
         return false;
     }
 

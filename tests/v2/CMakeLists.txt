@@ -21303,6 +21303,18 @@ add_v2_test(V2_Integration_PooledServingSlotOwner
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledServingSlotOwner)
 
+# MTP rounds of the serving session on a model that is a hash of its input:
+# greedy and seeded requests decode like without MTP, the others keep the
+# distribution of the model.
+add_executable(v2_test_serving_mtp_window unit/execution/serving/Test__ServingMTPWindow.cpp)
+target_include_directories(v2_test_serving_mtp_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_serving_mtp_window llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Integration_ServingMTPWindow
+    COMMAND $<TARGET_FILE:v2_test_serving_mtp_window>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;MTP;Sampling;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingMTPWindow)
+
 add_executable(v2_test_serving_step_replay unit/execution/serving/Test__ServingStepReplay.cpp unit/execution/serving/Test__ServingSubmissionOutcome.cpp)
 target_include_directories(v2_test_serving_step_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(v2_test_serving_step_replay PRIVATE
@@ -22870,9 +22882,10 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
 
 # MTP rounds on the paged KV pool (main and shifted page classes): every
 # request's tokens and decision-logit digests equal itself alone, grouped with
-# seat reuse, and the same requests with MTP off, for fp32 and q16_1. The
-# model is an attention-only qwen35 test model derived from Qwen3.5-0.8B
-# (LLAMINAR_CB_MTP_TEST_MODEL overrides it).
+# seat reuse, from cached prefixes, after a suspension, and the same requests
+# with MTP off, for fp32 and q16_1. The model is Qwen3.5-0.8B with its predictor,
+# as ggml-org publishes it (LLAMINAR_CB_MTP_TEST_MODEL overrides it), and for
+# routed experts Qwen3.6-35B-A3B (LLAMINAR_CB_MOE_MTP_TEST_MODEL).
 add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
         --gtest_filter=PooledCPUBatchingMTP*.*

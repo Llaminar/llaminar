@@ -72,7 +72,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     if (!raw_pool) return std::nullopt;
 
     // Raw payload only bounds the search. Materialized table/map, pool
-    // frame handles, witness storage and allocator rounding are monotone
+    // frame handles and allocator rounding are monotone
     // with frame count. Find the largest legal seat against their exact BOM
     // rather than applying a marginal-cost estimate to a rounded root.
     auto pool_geometry = raw_pool->geometry;
@@ -172,8 +172,6 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
         (in.dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
             !Q16KVBlockLayout::forHead(in.dimension).wholeHeadBlocks()))
         throw std::invalid_argument("Packed CPU Q16_1 KV head geometry exceeds its native block or scratch bound");
-    if (in.shifted_layers > 0 && in.config.diskEnabled())
-        throw std::invalid_argument("Packed CPU MTP serving keeps no disk tier: its shifted history has no archive");
     const auto count = static_cast<std::size_t>(in.seats);
     if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
         throw std::overflow_error("Packed CPU serving seat envelope overflows");
@@ -203,12 +201,13 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     const auto remaining = in.mandatory.remainingBytes();
     // Every candidate must hold at least one full-context request
     // (max_pages_per_request); planPagedKVInstance returns empty otherwise.
+    // The main instance owns the disk tier. Its slots hold both halves of a page.
     const auto plan_role = [&](std::size_t limit, int layers, PagedKVPageRole role,
-                               bool disk) -> std::optional<PagedKVInstancePlan> {
+                               std::optional<std::size_t> prompts = {}) -> std::optional<PagedKVInstancePlan> {
         if (!limit) return std::nullopt;
         auto bounded = in.config;
         bounded.pool_cap_bytes = 0; // The limit below is the complete bound.
-        if (!disk)
+        if (role != PagedKVPageRole::Main)
         {
             bounded.disk_cap_bytes = 0;
             bounded.disk_dir.clear();
@@ -218,8 +217,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             static_cast<std::size_t>(layers), records, context_blocks + 4);
         // An idle prompt worth keeping spans several pages. Scaling the index
         // with the pool keeps its metadata negligible in a small one.
-        const auto idle = role == PagedKVPageRole::Main
-            ? std::min(in.config.idle_prefixes, limit / budget.frame_bytes / 8) : 0;
+        const auto idle = prompts.value_or(std::min(in.config.idle_prefixes, limit / budget.frame_bytes / 8));
         auto plan = planPagedKVInstance(bounded, budget, policy_for(role, idle), device, in.placement);
         if (plan) plan->idle_prefixes = idle;
         return plan;
@@ -228,30 +226,30 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
         if (!limit) return std::nullopt;
         if (!in.shifted_layers)
         {
-            auto main = plan_role(limit, in.layers, PagedKVPageRole::Main, true);
+            auto main = plan_role(limit, in.layers, PagedKVPageRole::Main);
             if (!main) return std::nullopt;
             return PackedCPUServingRolePlans{.main = std::move(*main), .shifted = {}};
         }
         // Split by per-token frame bytes: give the main history the largest
         // share for which the shifted history, priced in the rest, still
-        // has at least as many frames. A shifted history never has more rows
-        // than the main history of the same request, so the shifted pool can
-        // never run out before the main pool does; fixed per-instance
+        // has as many frames and the spare ones it needs. The shifted pool
+        // then never runs out before the main pool does. Fixed per-instance
         // metadata is why the split is searched rather than proportional.
         const auto split = [&](std::size_t main_limit) -> std::optional<PackedCPUServingRolePlans> {
-            auto main = plan_role(main_limit, in.layers, PagedKVPageRole::Main, false);
+            auto main = plan_role(main_limit, in.layers, PagedKVPageRole::Main);
             if (!main || main->total_bytes > limit) return std::nullopt;
-            auto shifted = plan_role(limit - main->total_bytes, in.shifted_layers, PagedKVPageRole::Shifted, false);
-            if (!shifted || shifted->pool_geometry.frames < main->pool_geometry.frames) return std::nullopt;
+            auto shifted = plan_role(limit - main->total_bytes, in.shifted_layers, PagedKVPageRole::Shifted, main->idle_prefixes);
+            const auto needed = main->pool_geometry.frames + pooledShiftedSpareFrames(count + main->idle_prefixes);
+            if (!shifted || shifted->pool_geometry.frames < needed) return std::nullopt;
             return PackedCPUServingRolePlans{.main = std::move(*main), .shifted = std::move(*shifted)};
         };
         // The smallest main bound that holds one full-context request.
-        if (!plan_role(limit, in.layers, PagedKVPageRole::Main, false)) return std::nullopt;
+        if (!plan_role(limit, in.layers, PagedKVPageRole::Main)) return std::nullopt;
         std::size_t low = 0, high = limit; // main plan absent at low, present at high
         while (high - low > 1)
         {
             const auto mid = low + (high - low) / 2;
-            if (plan_role(mid, in.layers, PagedKVPageRole::Main, false))
+            if (plan_role(mid, in.layers, PagedKVPageRole::Main))
                 high = mid;
             else
                 low = mid;

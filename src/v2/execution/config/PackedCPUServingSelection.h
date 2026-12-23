@@ -15,12 +15,9 @@
  * hybrid model (recurrent layers beside attention) takes the pool too: the
  * pool holds its attention layers and a request-owned bank holds its recurrent
  * state. Its prefixes are reusable only at boundaries where a recurrent
- * checkpoint was saved. MTP takes the pool
- * on an attention-only model with prefix reuse off: the predictor's shifted
- * history is a second page class beside the main history. MTP with prefix
- * reuse needs the shifted history retained with each prefix entry, and MTP on
- * a hybrid model needs the recurrent state rewound per rejected verifier row;
- * neither exists yet, so both keep the old path. No configuration value picks
+ * checkpoint was saved. With MTP the predictor's shifted history is a second
+ * page class whose pages are kept, shared and moved with those of the main
+ * history. No configuration value picks
  * between the ring and the packed pool. The prefix-cache configuration sizes
  * either route: on the packed pool the RAM budget bounds all KV in the pool,
  * the storage mode decides whether a disk tier exists, and disabling the
@@ -63,14 +60,6 @@ namespace llaminar2
         bool single_cpu_participant = false;
         /** GGUF architecture whose graph owns KV append and attention. */
         std::string_view architecture;
-        /** The model has routed experts (MoE). */
-        bool routed_experts = false;
-        /** MTP speculative decoding is enabled (the model has an admitted predictor). */
-        bool mtp = false;
-        /** The model has recurrent (GDN) layers beside its attention layers. */
-        bool recurrent_layers = false;
-        /** Prefix reuse is enabled (the prefix cache is on). */
-        bool prefix_reuse = false;
         /** Resolved KV storage precision (never AUTO here). */
         ActivationPrecision kv_storage = ActivationPrecision::FP32;
     };
@@ -112,15 +101,6 @@ namespace llaminar2
         else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)
             return {PackedCPUServingRoute::Ring,
                     "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages"};
-        else if (facts.mtp && facts.routed_experts)
-            ring_reason = "the packed pool does not yet serve MTP rounds of a routed-expert model, "
-                          "so MTP on a MoE model keeps the ring";
-        else if (facts.mtp && facts.recurrent_layers)
-            ring_reason = "the packed pool does not yet rewind recurrent state for rejected MTP verifier rows, "
-                          "so MTP on a hybrid model keeps the ring";
-        else if (facts.mtp && facts.prefix_reuse)
-            ring_reason = "the packed pool does not yet retain the shifted MTP history with prefix entries, "
-                          "so MTP with prefix reuse keeps the ring";
         else if (!isPooledServingKVCodec(facts.kv_storage))
             ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
                           "(the other codecs keep the ring until their pooled path lands)";
@@ -175,9 +155,10 @@ namespace llaminar2
      * default directory must never share an extent namespace: one instance
      * owns exactly the directory named by its model artifact identity, codec
      * and KV geometry, and teardown retires only its own typed extents.
+     * With MTP a page also holds the predictor's history.
      */
     inline std::string packedCPUServingDiskSubdirectory(std::string_view model_identity,
-        ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens)
+        ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens, bool mtp = false)
     {
         std::string codec_name = activationPrecisionToString(codec);
         for (auto &c : codec_name)
@@ -185,7 +166,7 @@ namespace llaminar2
         return "pooled-kv." + std::string(model_identity) + "." +
                codec_name + ".l" + std::to_string(layers) +
                ".h" + std::to_string(kv_heads) + ".d" + std::to_string(head_dim) +
-               ".p" + std::to_string(page_tokens);
+               ".p" + std::to_string(page_tokens) + (mtp ? ".mtp" : "");
     }
 
     /**

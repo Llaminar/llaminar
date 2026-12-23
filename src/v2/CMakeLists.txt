@@ -1933,6 +1933,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/BlockHash.cpp
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
+    execution/prefix_cache/PooledPages.cpp
     execution/prefix_cache/PooledPrefixCache.cpp
     execution/prefix_cache/PooledPrefixStore.cpp
     execution/prefix_cache/PrefixArchivePersistence.cpp

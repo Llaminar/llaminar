@@ -42,32 +42,40 @@ void count(const char *name, std::size_t value = 1)
 
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance, int slots, std::size_t prompts,
     PooledPrefixReuse reuse, PagedKVInstance *shifted, PooledPrefixCache::Clock clock)
-    : instance_(instance), shifted_(shifted), slots_(slots),
+    : histories_(instance, shifted), slots_(slots),
       page_tokens_(static_cast<std::size_t>(instance.table().tableGeometry().page_tokens)), reuse_(reuse)
 {
-    if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount() ||
+    if (slots_ <= 0 || static_cast<std::size_t>(slots_) > histories_.seats() ||
         prompts < static_cast<std::size_t>(slots_))
         throw std::invalid_argument("Pooled serving needs one admitted seat and prompt per slot");
-    const auto &main = instance_.table().tableGeometry();
+    const auto &main = instance.table().tableGeometry();
     if (main.role != PagedKVPageRole::Main)
         throw std::invalid_argument("Pooled serving needs an instance for the main history");
-    if (shifted_)
+    if (shifted)
     {
-        const auto &history = shifted_->table().tableGeometry();
-        if (static_cast<std::size_t>(slots_) > shifted_->forwardSeatCount() || history.role != PagedKVPageRole::Shifted ||
-            history.format != main.format || history.page_tokens != main.page_tokens || reuse != PooledPrefixReuse::Disabled)
-            throw std::invalid_argument("Pooled MTP needs a shifted instance with the same codec, page size and seats, "
-                                        "and no prefix reuse");
+        const auto &history = shifted->table().tableGeometry();
+        if (static_cast<std::size_t>(slots_) > shifted->forwardSeatCount() || history.role != PagedKVPageRole::Shifted ||
+            history.format != main.format || history.page_tokens != main.page_tokens ||
+            shifted->pool().geometry().frames < instance.pool().geometry().frames)
+            throw std::invalid_argument("Pooled MTP needs a shifted instance with the same codec, page size and seats "
+                                        "and at least as many pages");
     }
-    cache_ = std::make_unique<PooledPrefixCache>(instance_, prompts, clock);
+    cache_ = std::make_unique<PooledPrefixCache>(histories_, prompts, clock);
     seats_.resize(static_cast<std::size_t>(slots_));
+}
+
+void PooledServingSlotOwner::bindMTP(CPUServingMTPState &state)
+{
+    if (!histories_.mtp() || state.geometry().seats < slots_)
+        throw std::invalid_argument("Waiting hidden states belong to the seats of a pool with a shifted history");
+    mtp_state_ = &state;
 }
 
 void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, std::size_t images, DeviceId device,
     std::shared_ptr<PhysicalMemoryAuthority> authority)
 {
-    if (reuse_ != PooledPrefixReuse::Enabled || shifted_ || seats.seats() < slots_)
-        throw std::invalid_argument("Recurrent prefix reuse needs every serving seat and no MTP history");
+    if (reuse_ != PooledPrefixReuse::Enabled || seats.seats() < slots_)
+        throw std::invalid_argument("Recurrent prefix reuse needs every serving seat");
     cache_->bindRecurrent(seats, images, device, std::move(authority));
     recurrent_ = &seats;
 }
@@ -75,15 +83,15 @@ void PooledServingSlotOwner::bindRecurrent(CPUServingRecurrentStateBank &seats, 
 PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
 {
     if (slot < 0 || slot >= slots_) return nullptr;
-    auto &seat = instance_.forwardSeat(static_cast<std::size_t>(slot));
+    auto &seat = histories_.seat(static_cast<std::size_t>(slot));
     return seat.requestId() ? &seat : nullptr;
 }
 
 PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const noexcept
 {
-    if (!shifted_ || slot < 0 || slot >= slots_) return nullptr;
-    auto &seat = shifted_->forwardSeat(static_cast<std::size_t>(slot));
-    return seat.requestId() ? &seat : nullptr;
+    if (!histories_.mtp() || slot < 0 || slot >= slots_) return nullptr;
+    auto *seat = histories_.shiftedSeat(static_cast<std::size_t>(slot));
+    return seat->requestId() ? seat : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +101,7 @@ PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const 
 /** @return Frames that a returning request needs besides its pages: a partly used last page is copied. */
 static std::size_t copiesLastPage(const PooledPrefixCache::Suspended &request)
 {
-    return request.copies.size() * static_cast<std::size_t>(request.page_tokens) != static_cast<std::size_t>(request.rows);
+    return request.copies.size() * static_cast<std::size_t>(request.page_tokens) != static_cast<std::size_t>(request.rows.main);
 }
 
 PooledServingSlotOwner::PoolState PooledServingSlotOwner::poolState() const
@@ -118,7 +126,7 @@ PooledServingSlotOwner::PoolState PooledServingSlotOwner::poolState() const
             request.growth += copiesLastPage(*suspended);
             request.unsaved = suspended->unsavedPages();
             for (std::size_t page = 0; page < suspended->residentPages(); ++page)
-                request.frames.push_back(keyOf(suspended->ram->frame(page)));
+                request.frames.push_back(keyOf(suspended->ram->frame(page).main));
         }
         else
         {
@@ -133,7 +141,7 @@ PooledServingSlotOwner::PoolState PooledServingSlotOwner::poolState() const
         state.running.push_back(std::move(request));
     }
     std::sort(state.running.begin(), state.running.end(), [](const auto &a, const auto &b) { return a.age < b.age; });
-    state.available = instance_.pool().unprotectedFrames() + cache_->idleFrames();
+    state.available = pool().unprotectedFrames() + cache_->idleFrames();
     return state;
 }
 
@@ -168,7 +176,7 @@ std::optional<PooledServingSlotOwner::CompletionPlan> PooledServingSlotOwner::co
         return taking + pooledPlanRequiredFrames(order) <= available;
     };
     if (finishes()) return plan;
-    if (!cache_->disk() || shifted_) return std::nullopt;
+    if (!cache_->disk()) return std::nullopt;
     // The youngest requests can move out, one after another, as far as the disk
     // has room for them. They continue when the older ones have finished. The
     // oldest never moves, so that there is always one that finishes.
@@ -235,7 +243,7 @@ PooledAdmission PooledServingSlotOwner::admissionVerdict(int prompt_rows, int pe
     // One private copy of a partly used page can follow a prefix hit.
     const auto pages = [&](int rows) { return (static_cast<std::size_t>(rows) + page_tokens_ - 1) / page_tokens_; };
     const auto growth = pages(peak_rows) + 1;
-    const auto frames = instance_.pool().geometry().frames;
+    const auto frames = pool().geometry().frames;
     if (growth > frames)
     {
         reason = "the request can reach " + std::to_string(peak_rows) + " KV rows (" + std::to_string(growth) +
@@ -299,7 +307,7 @@ PooledPrefixCache::Room PooledServingSlotOwner::makeRoom(std::size_t frames, int
 void PooledServingSlotOwner::suspend(int slot)
 {
     auto &seat = seats_[static_cast<std::size_t>(slot)];
-    seat.suspended = cache_->suspend(instance_.forwardSeat(static_cast<std::size_t>(slot)).detach(), seat.age,
+    seat.suspended = cache_->suspend(histories_.detach(static_cast<std::size_t>(slot)), seat.age,
         std::exchange(seat.copies, {}));
     ++suspensions_;
     count("pooled_suspensions");
@@ -339,7 +347,7 @@ void PooledServingSlotOwner::returnSuspended()
                     beside = true;
                 }
             if (beside) needed += nextFrames(slot);
-            if (needed > instance_.pool().unprotectedFrames() + cache_->idleFrames()) return;
+            if (needed > pool().unprotectedFrames() + cache_->idleFrames()) return;
             request.returning = true;
             if (!mayTake({slot, missing, missing, 0}))
             {
@@ -353,11 +361,11 @@ void PooledServingSlotOwner::returnSuspended()
             return;
         if (!request.load->finished || !request.error.empty()) return;
         if (cache_->makeRoom(copied) != PooledPrefixCache::Room::Ready) return;
-        if (!instance_.forwardSeat(static_cast<std::size_t>(slot)).attachPrefix(*request.ram, request.rows))
+        if (!histories_.attach(static_cast<std::size_t>(slot), *request.ram, request.rows))
             throw std::logic_error("A suspended request does not fit its seat");
         // Full pages never change again. Their copies stay valid for the next time.
         seat.copies = std::move(request.copies);
-        seat.copies.resize(static_cast<std::size_t>(request.rows) / page_tokens_);
+        seat.copies.resize(histories_.wholePages(request.rows));
         seat.suspended.reset();
         count("pooled_returns");
     }
@@ -447,7 +455,7 @@ bool PooledServingSlotOwner::hasRoom(const std::vector<int> &slots, const std::v
     for (std::size_t i = 0; i < std::min(slots.size(), rows.size()); ++i)
         if (const auto *binding = bindingFor(slots[i]); binding && !rows[i].empty())
             needed += binding->freshFramesFor(static_cast<int>(rows[i].size()));
-    const auto free = instance_.pool().unprotectedFrames();
+    const auto free = pool().unprotectedFrames();
     if (needed <= free) return true;
     error = "the paged KV pool has " + std::to_string(free) + " free pages for a step that needs " + std::to_string(needed);
     return false;
@@ -459,15 +467,14 @@ bool PooledServingSlotOwner::hasRoom(const std::vector<int> &slots, const std::v
 
 PooledCheckpointPolicy PooledServingSlotOwner::checkpointPolicy() const noexcept
 {
-    return {static_cast<int>(page_tokens_), cache_->terminalEnabled()};
+    return {static_cast<int>(page_tokens_), cache_->terminalEnabled(), histories_.mtp()};
 }
 
 void PooledServingSlotOwner::close(int slot) noexcept
 {
     auto &seat = seats_[static_cast<std::size_t>(slot)];
     if (seat.source) cache_->unpin(seat.source);
-    instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
-    if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
+    histories_.clear(static_cast<std::size_t>(slot));
     seat = {};
     for (int other = 0; other < slots_; ++other)
         if (bindingFor(other)) return;
@@ -500,8 +507,7 @@ PooledSeatState PooledServingSlotOwner::open(const PooledSeatRequest &request, P
     seat.content.used_seconds = cache_->now();
     seat.peak_rows = request.peak_rows;
     seat.age = ++admissions_;
-    instance_.forwardSeat(slot).open(request.request_id);
-    if (shifted_) shifted_->forwardSeat(slot).open(request.request_id);
+    histories_.open(slot, request.request_id);
     return reuse_ == PooledPrefixReuse::Enabled ? attach(request.slot, seen, error) : PooledSeatState::Ready;
 }
 
@@ -523,7 +529,6 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     seen.lookup_enabled = true;
     cache_->lookAround();
     auto &seat = seats_[static_cast<std::size_t>(slot)];
-    auto &binding = instance_.forwardSeat(static_cast<std::size_t>(slot));
     const std::span<const std::int32_t> prompt(seat.content.tokens);
     if (seat.load)
     {
@@ -572,7 +577,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
             const auto *candidate = bindingFor(other);
             if (other == slot || !candidate || !candidate->position()) continue;
             const auto &content = seats_[static_cast<std::size_t>(other)].content;
-            const auto match = cache_->match(content, static_cast<std::size_t>(candidate->position()),
+            const auto match = cache_->match(content, histories_.rows(static_cast<std::size_t>(other)),
                 content.terminal != nullptr, prompt, true);
             if (match.rows > best.rows || (match.rows && match.rows == best.rows && peer < 0 && !cache_->resident(*entry, best)))
             {
@@ -616,15 +621,28 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
                                    : entry ? entry->content : seat.content;
     if (best.rows % page_tokens_)
     {
-        // The seat needs a private copy of a partly used last page. In a full
-        // pool the prefix ends at a whole page instead, and the tokens after it
-        // are computed. A hybrid boundary before it can again be inside a page.
+        // The seat needs a private copy of a partly used last page.
         const auto pages = (best.rows + page_tokens_ - 1) / page_tokens_;
         if (peer < 0) cache_->pin(*entry);
-        const bool room = mayTake({slot, 1, pages, pages}) && cache_->makeRoom(1) == Room::Ready;
+        const auto room = mayTake({slot, 1, pages, pages}) ? cache_->makeRoom(1) : Room::None;
         if (peer < 0) cache_->unpin(entry->id);
-        while (!room && best.rows % page_tokens_)
-            best = cache_->match(source, best.rows / page_tokens_ * page_tokens_, false, prompt, true);
+        if (room != Room::Ready)
+        {
+            // In a full pool the prefix ends at a whole page instead, and the
+            // tokens after it are computed. A hybrid boundary before it can
+            // again be inside a page, and the next usable one far away. Then it
+            // is better to wait for the frame.
+            auto shorter = best;
+            while (shorter.rows % page_tokens_)
+            {
+                const int whole = static_cast<int>(shorter.rows / page_tokens_ * page_tokens_);
+                shorter = cache_->match(source, histories_.prefixRows(whole), false, prompt, true);
+            }
+            bool comes = room == Room::Waiting;
+            for (int other = 0; other < slots_; ++other) comes |= other != slot && holdsPages(other);
+            if (comes && best.rows - shorter.rows > page_tokens_) return PooledSeatState::Waiting;
+            best = shorter;
+        }
     }
     const int rows = static_cast<int>(best.rows);
     if (rows)
@@ -636,8 +654,9 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
         const bool allowed = mayTake({slot, rows % static_cast<int>(page_tokens_) != 0, pages, pages});
         if (peer < 0) cache_->unpin(entry->id);
         if (!allowed) return PooledSeatState::Waiting;
-        if (!(peer >= 0 ? binding.attachPrefix(instance_.forwardSeat(static_cast<std::size_t>(peer)), rows)
-                        : binding.attachPrefix(*entry->ram, rows)))
+        const auto taken = best.end ? histories_.promptRows(rows) : histories_.prefixRows(rows);
+        if (!(peer >= 0 ? histories_.attach(static_cast<std::size_t>(slot), static_cast<std::size_t>(peer), taken)
+                        : histories_.attach(static_cast<std::size_t>(slot), *entry->ram, taken)))
         {
             error = "the paged KV pool could not attach a cached prefix of " + std::to_string(rows) + " tokens";
             close(slot);
@@ -652,6 +671,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
             if (checkpoint.tokens == rows || checkpointPolicy().sparseFrontier(checkpoint.tokens))
                 seat.content.checkpoints.push_back({checkpoint.tokens, checkpoint.image, false});
         }
+        if (mtp_state_ && best.end) mtp_state_->setPending(slot, cache_->terminalRow(source.terminal).hidden);
         if (best.exact) seat.content.terminal = source.terminal;
         if (peer < 0) cache_->use(*entry, seat.content.used_seconds, seat.content.intent);
         else
@@ -662,8 +682,11 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
             shared.used_seconds = std::max(shared.used_seconds, seat.content.used_seconds);
         }
         PerfStatsCollector::addCounter("prefix_cache", "populate_restores", 1.0, "restore", "cpu",
-            {{"includes_hybrid_state", recurrent_ ? "true" : "false"}, {"includes_mtp_state", "false"},
-             {"terminal_logits", best.exact ? "true" : "false"}, {"storage_tier", seat.from_disk ? "disk" : "ram"}});
+            {{"includes_hybrid_state", recurrent_ ? "true" : "false"},
+             {"includes_mtp_state", histories_.mtp() ? "true" : "false"},
+             {"terminal_logits", best.exact ? "true" : "false"},
+             {"terminal_hidden", best.end && histories_.mtp() ? "true" : "false"},
+             {"storage_tier", seat.from_disk ? "disk" : "ram"}});
     }
     if (recurrent_ && cache_->recurrent()->capacity())
     {
@@ -679,7 +702,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     seen.restored_rows = rows;
     seen.recurrent_restored = rows && recurrent_;
     if (rows) seen.source_tier = seat.from_disk ? "disk" : "ram";
-    if (best.exact) seen.terminal_logits = cache_->terminalRow(seat.content.terminal);
+    if (best.exact) seen.terminal_logits = cache_->terminalRow(seat.content.terminal).logits;
     cache_->publishOccupancy();
     return PooledSeatState::Ready;
 }
@@ -709,7 +732,8 @@ void PooledServingSlotOwner::publishTerminal(int slot, std::span<const float> lo
     auto &content = seats_.at(static_cast<std::size_t>(slot)).content;
     if (!binding || binding->position() != static_cast<int>(content.tokens.size()))
         throw std::logic_error("Terminal logits belong to the last token of a prompt");
-    if (!content.terminal) content.terminal = cache_->keepTerminal(logits);
+    if (!content.terminal)
+        content.terminal = cache_->keepTerminal({logits, mtp_state_ ? mtp_state_->pending(slot) : std::span<const float>{}});
 }
 
 bool PooledServingSlotOwner::retire(int slot, std::string &error)
@@ -729,7 +753,7 @@ bool PooledServingSlotOwner::retire(int slot, std::string &error)
             std::to_string(content.tokens.size()) + " prompt tokens";
         return false;
     }
-    if (reuse_ == PooledPrefixReuse::Enabled) cache_->retain(std::move(content), *binding);
+    if (reuse_ == PooledPrefixReuse::Enabled) cache_->retain(std::move(content), static_cast<std::size_t>(slot));
     close(slot);
     cache_->publishOccupancy();
     return true;

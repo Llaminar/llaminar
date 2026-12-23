@@ -853,6 +853,16 @@ role map to the main history is defined by the model
 - Depth, seed, sampler and learner stay per request inside one grouped
   verification, and grouped verification is byte-identical to verifying each
   row alone.
+- The main page and the shifted page of the same tokens are kept, shared,
+  moved and dropped as one. On disk they share one slot.
+- The last pair of a shifted history needs the token that follows it. The
+  hidden state of the last token waits for that token, and a kept prompt end
+  carries it beside the logits. So a prompt that continues exactly where a
+  cached one ended reuses all of it. Any other shared prefix ends one token
+  before the first difference.
+- Recurrent layers of a hybrid model leave their live state unchanged during
+  verification. The state after the last accepted row becomes live when the
+  round settles, so a rejected draft leaves nothing behind.
 
 Reasoning phases and thinking budgets have one authority, in execution. Text
 parsing in a front end never forces model tokens. A change to today's

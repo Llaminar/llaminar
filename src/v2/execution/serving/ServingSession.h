@@ -157,6 +157,8 @@ namespace llaminar2
             MTPLaw law = MTPLaw::Greedy;
             /// Engaged on the request's first MTP round.
             std::optional<MTPDepthController> learner;
+            /// Counters of its rounds so far; mtpReport() adds what the learner knows.
+            ServingMTPReport rounds;
         };
         /** @brief Max prompt tokens one entering request adds per shared step. */
         // R55d (review-sealed geometry): the per-request prefill compute chunk
@@ -285,6 +287,8 @@ namespace llaminar2
          * one decision only. Lazily creates the request's MTP state.
          */
         int mtpRoundDepth(Row &row);
+        /** @return What the request's rounds did, or empty when the server runs no MTP. */
+        std::optional<ServingMTPReport> mtpReport(const Row &row) const;
         /**
          * @brief One MTP round for each listed row, through the pool's step plan.
          * @param rows Indices into rows_ of requests ready to feed their last token.

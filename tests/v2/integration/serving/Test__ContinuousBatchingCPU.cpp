@@ -9,8 +9,9 @@
  * a prompt that streams in over several chunks and a cancellation.
  *
  * Requires LLAMINAR_CB_TEST_MODEL (a dense GGUF without MTP heads). The
- * hybrid and routed-expert fixtures use LLAMINAR_CB_HYBRID_TEST_MODEL and
- * LLAMINAR_CB_MOE_TEST_MODEL.
+ * hybrid, routed-expert and MTP fixtures use LLAMINAR_CB_HYBRID_TEST_MODEL,
+ * LLAMINAR_CB_MOE_TEST_MODEL, LLAMINAR_CB_MTP_TEST_MODEL and
+ * LLAMINAR_CB_MOE_MTP_TEST_MODEL.
  */
 
 #include <gtest/gtest.h>
@@ -142,7 +143,7 @@ namespace llaminar2::test
                     // processes, which would make a "cold" request warm.
                     char dir[] = "/tmp/llaminar-cb-prefix-XXXXXX";
                     ASSERT_NE(::mkdtemp(dir), nullptr);
-                    config.prefix_cache.disk_dir = dir;
+                    config.prefix_cache.disk_dir = store_directory_ = dir;
                 }
                 runner_ = TestOrchestrationHelper::create(config);
                 ASSERT_NE(runner_, nullptr);
@@ -151,11 +152,21 @@ namespace llaminar2::test
                     << "runner does not serve continuous batches";
             }
 
-            /** @brief Remove the prompts that earlier sessions left on disk. */
+            void TearDown() override
+            {
+                runner_.reset(); // Its shutdown still writes there.
+                if (!store_directory_.empty()) std::filesystem::remove_all(store_directory_);
+            }
+
+            /** @brief Remove the prompts that earlier sessions of the pool left on disk.
+             * The archive of a ring cache belongs to the live runner. */
             void clearStore()
             {
-                if (const auto &directory = runner_->config().prefix_cache.disk_dir; prefixCache())
-                    std::filesystem::remove_all(directory);
+                if (!prefixCache()) return;
+                std::vector<std::filesystem::path> stores;
+                for (const auto &entry : std::filesystem::directory_iterator(store_directory_))
+                    if (entry.path().filename().string().starts_with("pooled-kv.")) stores.push_back(entry.path());
+                for (const auto &store : stores) std::filesystem::remove_all(store);
             }
 
             /** Run requests through a session of their own; `entries[step]` submits at that step.
@@ -266,6 +277,7 @@ namespace llaminar2::test
             }
 
             std::unique_ptr<IOrchestrationRunner> runner_;
+            std::string store_directory_;
             /** Call maybeApplyMoERebalance after each committing step, as the HTTP driver does. */
             bool drive_moe_maintenance_ = false;
         };
@@ -1382,7 +1394,7 @@ namespace llaminar2::test
             void adjust(OrchestrationConfig &config) const override
             {
                 config.serve_mode = true;
-                config.mtp.enabled = false; // as --no-mtp: MTP on the pool is a later step-4 slice
+                config.mtp.enabled = false; // as --no-mtp; PooledCPUBatchingMTP runs with it
                 config.mtp_activation_policy = MTPActivationPolicy::Disabled;
                 config.kv_cache_precision = codec();
                 // Explicit page/chunk geometry and pool budget, as in PooledCPUBatching.
@@ -1554,6 +1566,7 @@ namespace llaminar2::test
                 unsetenv("LLAMINAR_PERF_STATS_FILTER");
                 PerfStatsCollector::reloadConfigurationFromEnvironment();
                 PerfStatsCollector::reset();
+                PooledCPUBatchingHybrid::TearDown();
             }
 
             /** @brief seq_len tags of grouped CPU MoE rows recorded since the last reset. */
@@ -1691,12 +1704,16 @@ namespace llaminar2::test
         protected:
             const char *codec() const override { return kQ16 ? "q16_1" : "fp32"; }
             bool prefixCache() const override { return true; }
+            /** @brief Boundary at the last page end of a 150-token prompt with pages of 16. */
+            virtual int pageEnd() const { return 144; }
+            /** @brief A pool that has room for about two recurrent images. */
+            virtual std::size_t smallPoolMB() const { return 320; }
             void adjust(OrchestrationConfig &config) const override
             {
                 Base::adjust(config);
                 // RAM: room for every record's images. Disk: about two images,
                 // so a third prompt moves the oldest idle prefix down.
-                config.prefix_cache.ram_budget_bytes = (kDisk ? 320ull : 2048ull) << 20;
+                config.prefix_cache.ram_budget_bytes = (kDisk ? smallPoolMB() : std::size_t{2048}) << 20;
                 config.prefix_cache.storage_mode =
                     kDisk ? PrefixCacheStorageMode::Tiered : PrefixCacheStorageMode::Ram;
                 config.prefix_cache.disk_budget_bytes = 2ull << 30;
@@ -1748,7 +1765,7 @@ namespace llaminar2::test
 
             void runRamContract()
             {
-                auto a = makeRequest(1, 150, 6, 0.0f, 1); // Pages of 16: saved at 144 and 150.
+                auto a = makeRequest(1, 150, 6, 0.0f, 1); // Saved at its last page end and at 150.
                 a.record_logit_digests = true;
                 const auto duplicate = branch(2, a, 150, 150, 0.8f, 9);
                 const auto next_turn = branch(3, a, 150, 190, 0.0f, 3);
@@ -1757,7 +1774,7 @@ namespace llaminar2::test
                 const auto again = branch(6, a, 150, 150, 0.9f, 6);
                 const auto got = this->run({{0, {a, duplicate}}, {30, {next_turn, question}}, {60, {early, again}}});
                 ASSERT_EQ(got.size(), 6u);
-                const std::map<std::uint64_t, int> reused{{1, 0}, {2, 150}, {3, 150}, {4, 144}, {5, 0}, {6, 150}};
+                const std::map<std::uint64_t, int> reused{{1, 0}, {2, 150}, {3, 150}, {4, pageEnd()}, {5, 0}, {6, 150}};
                 for (const auto &[id, tokens] : reused)
                 {
                     EXPECT_EQ(got.at(id).cached_prompt_tokens, tokens) << "request " << id;
@@ -1766,7 +1783,10 @@ namespace llaminar2::test
                 const std::vector<ServingBatchRequest> all{a, duplicate, next_turn, question, early, again};
                 expectCold(got, all);
                 expectCacheOff(got, all);
+                afterRamContract(got, all);
             }
+            /** @brief Another oracle for the same requests. */
+            virtual void afterRamContract(const std::map<std::uint64_t, Outcome> &, const std::vector<ServingBatchRequest> &) {}
 
             void runDiskContract()
             {
@@ -1778,12 +1798,12 @@ namespace llaminar2::test
                 const auto got = this->run({{0, {a}}, {20, {b}}, {40, {c}}, {60, {question}}}, {}, 4);
                 ASSERT_EQ(got.size(), 4u);
                 EXPECT_EQ(got.at(4).pooled_source_tier, "disk");
-                EXPECT_EQ(got.at(4).cached_prompt_tokens, 144);
+                EXPECT_EQ(got.at(4).cached_prompt_tokens, pageEnd());
 
                 // A new session opens the store as a restarted server does.
                 const auto again = this->run({{0, {question}}}, {}, kCapacity, Store::Kept);
                 EXPECT_EQ(again.at(4).pooled_source_tier, "disk");
-                EXPECT_GE(again.at(4).cached_prompt_tokens, 144);
+                EXPECT_GE(again.at(4).cached_prompt_tokens, pageEnd());
                 EXPECT_EQ(again.at(4).logit_digests, got.at(4).logit_digests);
 
                 expectCold(got, {a, b, c, question});
@@ -1945,14 +1965,13 @@ namespace llaminar2::test
     namespace
     {
         /**
-         * @brief MTP rounds on the paged KV pool (step 4 slice M1.a).
+         * @brief MTP rounds on the paged KV pool.
          *
-         * The model is an attention-only qwen35 GGUF with a trained nextn head,
-         * derived from the real Qwen3.5-0.8B checkpoint (its full-attention
-         * blocks and its MTP block; a mechanism-test model, not a supported
-         * case). With prefix reuse off, HTTP serving of an MTP model selects the
-         * packed route: the main and the MTP-shifted histories are two page
-         * classes of the pool, and every request decodes in speculative rounds.
+         * The model is Qwen3.5-0.8B as ggml-org publishes it, with its trained
+         * predictor. It has attention and recurrent layers, so a rejected draft
+         * must leave neither pages nor recurrent state behind. The main and the
+         * MTP-shifted histories are two page classes of the pool, and every
+         * request decodes in speculative rounds.
          *
          * Oracle: the same model and codec served on the pool with MTP off. For
          * greedy and authored-seed requests MTP commits exactly the serial
@@ -1965,7 +1984,7 @@ namespace llaminar2::test
             virtual const char *codec() const = 0;
             /** @brief Pin a fixed draft depth (positive), or keep the default dynamic learner (zero). */
             virtual int fixedDepth() const = 0;
-            std::string defaultModel() const override { return "models/Qwen3.5-0.8B-attn-only-mtp-Q8_0.gguf"; }
+            std::string defaultModel() const override { return "models/Qwen3.5-0.8B-Q8_0.gguf"; }
             const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MTP_TEST_MODEL"; }
             void adjust(OrchestrationConfig &config) const override
             {
@@ -2036,10 +2055,9 @@ namespace llaminar2::test
                     EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
                 }
                 // MTP proof: rounds ran, drafts were proposed and accepted.
-                EXPECT_GT(perfCounter("serving", "mtp_rounds"), 0.0);
-                EXPECT_GT(perfCounter("serving", "mtp_proposed_drafts"), 0.0);
-                EXPECT_GT(perfCounter("serving", "mtp_accepted_drafts"), 0.0);
-                EXPECT_GT(perfCounter("mtp", "pooled_serving_verifier_rows"), 0.0);
+                EXPECT_GT(perfCounter("mtp", "verifier_runs"), 0.0);
+                EXPECT_GT(perfCounter("mtp", "draft_steps"), 0.0);
+                EXPECT_GT(perfCounter("mtp", "accepted_tokens"), 0.0);
 
                 // Two seats: A and B fill them, C waits and takes B's retired
                 // seat while A is still decoding.
@@ -2068,6 +2086,48 @@ namespace llaminar2::test
             const char *codec() const override { return "q16_1"; }
             int fixedDepth() const override { return 0; }
         };
+
+        /** @brief Prefix reuse with MTP: shifted pages and the waiting hidden state come back too. */
+        template <class Base, bool kQ16, bool kDisk>
+        class PooledMTPPrefix : public PooledPrefix<Base, kQ16, kDisk>
+        {
+        protected:
+            int pageEnd() const override { return 143; } // One token earlier: the last pair contains the next token.
+            std::size_t smallPoolMB() const override { return 160; }
+            void afterRamContract(const std::map<std::uint64_t, Outcome> &got,
+                                  const std::vector<ServingBatchRequest> &requests) override
+            {
+                std::map<int, std::vector<ServingBatchRequest>> each;
+                for (const auto &request : requests) each[static_cast<int>(each.size()) * 60].push_back(request);
+                this->expectSameAs(this->mtpOffReference(each, 1), got, "MTP off oracle");
+            }
+        };
+        using PooledCPUBatchingMTPPrefixFP32 = PooledMTPPrefix<PooledCPUBatchingMTPFP32, false, false>;
+        using PooledCPUBatchingMTPPrefixQ16 = PooledMTPPrefix<PooledCPUBatchingMTPQ16, true, false>;
+        using PooledCPUBatchingMTPDiskQ16 = PooledMTPPrefix<PooledCPUBatchingMTPQ16, true, true>;
+
+        /** @brief The same with routed experts, whose placement no seat carries. */
+        class PooledCPUBatchingMTPMoE : public PooledCPUBatchingMTPPrefixQ16
+        {
+        protected:
+            std::string defaultModel() const override { return "models/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MOE_MTP_TEST_MODEL"; }
+        };
+
+        /** @brief Room for one full context of 256 tokens and little more. */
+        class PooledCPUBatchingMTPTightPool : public PooledCPUBatchingMTPQ16
+        {
+            bool prefixCache() const override { return true; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingMTPQ16::adjust(config);
+                config.max_seq_len = 256;
+                config.prefix_cache.ram_budget_bytes = 6ull << 20;
+                config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+                config.prefix_cache.disk_budget_bytes = 2ull << 30;
+            }
+        };
     } // namespace
 
     /** @test fp32: MTP rounds on the pool commit the serial decoder's bytes alone, grouped and in a reused seat. */
@@ -2080,5 +2140,22 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingMTPQ16, RoundsMatchSoloGroupedAndMTPOff)
     {
         runMTPPoolContract();
+    }
+
+    /** @test Shared, extended, changed and repeated prompts reuse saved boundaries and keep cold bytes. */
+    TEST_F(PooledCPUBatchingMTPPrefixFP32, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMTPPrefixQ16, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    TEST_F(PooledCPUBatchingMTPMoE, RoundsMatchSoloGroupedAndMTPOff) { runMTPPoolContract(); }
+    TEST_F(PooledCPUBatchingMTPMoE, RestoredBoundariesMatchColdRequests) { runRamContract(); }
+    /** @test A prefix with both histories moves to disk and back. */
+    TEST_F(PooledCPUBatchingMTPDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
+
+    /** @test Both histories of the youngest request move out and come back. Its recurrent
+     * state and the hidden state that waits for the next token stay in its seat. All
+     * prompts fit, but not all of what the four requests produce. */
+    TEST_F(PooledCPUBatchingMTPTightPool, YoungestRequestsMoveOutAndFinishExactly)
+    {
+        checkOvercommittedPeaks({makeRequest(1, 60, 60, 0.0f, 1), makeRequest(2, 60, 60, 0.0f, 2),
+                                    makeRequest(3, 60, 60, 0.0f, 3), makeRequest(4, 60, 60, 0.8f, 4)}, Yields::MovesOut);
     }
 } // namespace llaminar2::test

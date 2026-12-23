@@ -265,6 +265,9 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     PagedKVTierLimits limits;
     limits.pool_cap_bytes = (6u << 20) + 12345; // odd authored budget
     limits.pool_cap_exact = true;
+    limits.idle_prefixes = 9;
+    limits.disk_cap_bytes = 64u << 20;
+    limits.disk_dir = "/tmp/llaminar-role-pair";
     const auto roles = planPackedCPUServingRoleKV(PhysicalMemoryBOMBuilder(resource).build(), limits,
         {kPage, kChunk}, kSeats, kContext, /*layers=*/6, /*shifted_layers=*/1, kKVHeads, kDimension,
         KVStorageFormat::FP32);
@@ -272,7 +275,10 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     EXPECT_EQ(roles->main.table_geometry.role, PagedKVPageRole::Main);
     EXPECT_EQ(roles->shifted.table_geometry.role, PagedKVPageRole::Shifted);
     EXPECT_LE(roles->main.total_bytes + roles->shifted.total_bytes, limits.pool_cap_bytes);
-    EXPECT_GE(roles->shifted.pool_geometry.frames, roles->main.pool_geometry.frames);
+    EXPECT_GE(roles->shifted.pool_geometry.frames,
+        roles->main.pool_geometry.frames + pooledShiftedSpareFrames(kSeats + roles->main.idle_prefixes));
+    EXPECT_EQ(roles->shifted.idle_prefixes, roles->main.idle_prefixes) << "a prompt is kept in both or in neither";
+    EXPECT_TRUE(roles->main.disk && !roles->shifted.disk) << "one store holds both halves of a page";
     EXPECT_EQ(roles->main.pool_geometry.layers, 6u);
     EXPECT_EQ(roles->shifted.pool_geometry.layers, 1u);
     // Most of the budget is main history: six layers against one.

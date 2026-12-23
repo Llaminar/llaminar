@@ -9,9 +9,10 @@
  *  1. `proposeServingDrafts(s, fed, depth, select)` pairs the seat's pending
  *     main hidden row with the fed token (the token the session just decided
  *     and will feed next) in the predictor's shifted history, then proposes
- *     `depth` drafts. The session's selector chooses every draft from the
+ *     up to `depth` drafts. The session's selector chooses every draft from the
  *     predictor logits (argmax, or its law's keyed sample), so proposals
- *     never consume another request's random draws. Chained proposal rows are
+ *     never consume another request's random draws, and it ends the chain when
+ *     another draft is not worth its time. Chained proposal rows are
  *     seat-private and withdrawn before return.
  *  2. `forwardServingVerifier(s, rows)` stages `rows` = [fed token, drafts]
  *     on the main history, with every row computed by the serial one-row
@@ -42,13 +43,18 @@ namespace llaminar2
     class PooledServingSlotOwner;
     class CPUServingMTPState;
 
+    /** @brief One proposed token, and whether the request wants another one behind it. */
+    struct ServingDraft
+    {
+        int32_t token = -1;
+        bool more = true;
+    };
     /**
      * @brief Chooses draft @p depth_index of a seat from the predictor logits.
      * @param depth_index Zero for the first proposal of the round.
      * @param mtp_logits Vocabulary-wide predictor logits of that proposal.
-     * @return The proposed token.
      */
-    using ServingDraftSelector = std::function<int32_t(int depth_index, std::span<const float> mtp_logits)>;
+    using ServingDraftSelector = std::function<ServingDraft(int depth_index, std::span<const float> mtp_logits)>;
 
     /** @brief Seat-addressed MTP rounds on the pooled CPU serving route. */
     class IServingMTPExecutor
@@ -69,9 +75,10 @@ namespace llaminar2
          * @brief Pair the fed token with the seat's pending row and propose drafts.
          * @param slot Serving seat.
          * @param fed_token The decided token the verifier will feed first.
-         * @param depth Drafts to propose (positive, at most maxServingDraftDepth()).
+         * @param depth Most drafts to propose (positive, at most maxServingDraftDepth()).
          * @param select The session's draft selector for this request.
-         * @param drafts Receives exactly @p depth proposals.
+         * @param drafts Receives the proposals: at least one, and fewer than @p depth
+         *        only when the selector ended the chain.
          * @return False on a model or page failure (the seat is then unusable).
          */
         virtual bool proposeServingDrafts(int slot, int32_t fed_token, int depth,

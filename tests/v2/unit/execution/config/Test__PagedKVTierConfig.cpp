@@ -209,16 +209,13 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts = eligibleServing();
     facts.architecture = "qwen4exp";
     EXPECT_TRUE(selectsRing(facts));
-    facts.mtp = true;
-    EXPECT_TRUE(selectsRing(facts)) << "Qwen4exp sparse attention keeps the ring with or without MTP";
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
 }
 
-/** @test Disabling prefix reuse and MTP must not admit a model whose graph
- * never consumes the pool. A disk request must not trigger a pooled-codec
- * refusal on the model's own storage path. */
+/** @test The graph of a model decides, and nothing else about the model: recurrent
+ * layers, routed experts, MTP and prefix reuse all work on the pool. */
 TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
 {
     auto facts = eligibleServing();
@@ -233,46 +230,6 @@ TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)
         EXPECT_TRUE(selectsRing(facts)) << architecture;
         EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find(architecture), std::string::npos);
     }
-}
-
-/** @test A hybrid model (recurrent layers beside attention) takes the pool on
- * both pooled codecs, with and without prefix reuse: its prefixes end at
- * saved recurrent checkpoints. */
-TEST(PagedKVTierConfig, HybridModelTakesThePoolWithAndWithoutPrefixReuse)
-{
-    auto facts = eligibleServing();
-    facts.recurrent_layers = true;
-    for (const bool reuse : {false, true})
-        for (const auto codec : {ActivationPrecision::Q16_1, ActivationPrecision::FP32})
-        {
-            facts.prefix_reuse = reuse;
-            facts.kv_storage = codec;
-            EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-        }
-}
-
-/** @test Routed experts are not a model refusal: a hybrid MoE model (qwen35moe)
- * presents the same facts as a hybrid model and follows the same rule, the
- * graph refusal identifies the unsupported architecture, and MTP on a
- * routed-expert model keeps the ring with its own reason. */
-TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
-{
-    auto facts = eligibleServing();
-    facts.recurrent_layers = true;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-    facts.prefix_reuse = true;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-    facts = eligibleServing();
-    facts.routed_experts = true;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "a dense MoE model takes the pool";
-    facts.mtp = true;
-    ASSERT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("MoE"), std::string::npos);
-    facts = eligibleServing();
-    facts.architecture = "qwen4exp";
-    const auto reason = resolvePackedCPUServingRoute(facts).ring_reason;
-    EXPECT_EQ(reason.find("routed experts"), std::string::npos) << reason;
-    EXPECT_NE(reason.find("qwen4exp"), std::string::npos) << reason;
 }
 
 /** @test Disk retention is independent of the graph's choice of KV owner.
@@ -329,31 +286,4 @@ TEST(PagedKVTierConfig, PackedMTPKeepsNoRingCheckpointPool)
     EXPECT_FALSE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/true, /*packed=*/true));
     EXPECT_TRUE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/true, /*packed=*/false));
     EXPECT_FALSE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/false, /*packed=*/false));
-}
-
-/** @test MTP takes the pool on an attention-only model with prefix reuse
- * off, on both pooled codecs. With prefix reuse (the shifted history is not
- * retained with prefix entries yet) or recurrent layers (no rollback of
- * recurrent state for rejected verifier rows yet) it keeps the ring with its
- * reason, whether or not a hybrid model also reuses prefixes. */
-TEST(PagedKVTierConfig, MTPTakesThePoolOnlyForAttentionModelsWithoutPrefixReuse)
-{
-    auto facts = eligibleServing();
-    facts.mtp = true;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-    facts.kv_storage = ActivationPrecision::FP32;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
-
-    facts.prefix_reuse = true;
-    ASSERT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("shifted MTP history"), std::string::npos);
-
-    facts.prefix_reuse = false;
-    facts.recurrent_layers = true;
-    ASSERT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("rewind recurrent state"), std::string::npos);
-
-    facts.prefix_reuse = true;
-    ASSERT_TRUE(selectsRing(facts));
-    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("rewind recurrent state"), std::string::npos);
 }

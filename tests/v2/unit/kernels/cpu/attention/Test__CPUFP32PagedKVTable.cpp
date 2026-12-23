@@ -190,11 +190,11 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     for (std::size_t page = 0; page < partial->framePages(); ++page)
     {
         std::vector<std::byte> copied, original_bytes;
-        for (const auto part : partial->pageBytes(page)) copied.insert(copied.end(), part.begin(), part.end());
+        const auto rows = std::min(block, 7 - static_cast<int>(page) * block);
+        for (const auto part : partial->pageBytes(page, rows)) copied.insert(copied.end(), part.begin(), part.end());
         for (std::size_t layer = 0; layer < layers; ++layer)
         {
             const auto all = producer.publication().snapshot.pageAt(page)->storage(Layer{layer});
-            const auto rows = std::min(block, 7 - static_cast<int>(page) * block);
             const auto part = all.first(static_cast<std::size_t>(rows * 2 * dimension) * sizeof(float));
             original_bytes.insert(original_bytes.end(), part.begin(), part.end());
         }

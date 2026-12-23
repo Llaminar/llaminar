@@ -11,9 +11,11 @@
  */
 #pragma once
 
+#include "execution/prefix_cache/PrefixCacheStats.h"
 #include "utils/Sampler.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,7 +71,14 @@ namespace llaminar2
         Error      ///< Admission or execution failed for this request.
     };
 
-    /** @brief Output of one request during one shared execution step. */
+    /** @brief What the MTP rounds of one request did. */
+    struct ServingMTPReport
+    {
+        MTPRequestSummary summary;
+        std::uint64_t verifier_runs = 0;
+        std::uint64_t verifier_tokens = 0; ///< Fed tokens and drafts that these runs computed.
+    };
+
     /** @brief Serving session occupancy (resident slots in use, waiting requests). */
     struct ServingBatchOccupancy
     {
@@ -79,6 +88,7 @@ namespace llaminar2
         std::uint64_t suspensions = 0; ///< How often that has happened in this session.
     };
 
+    /** @brief Output of one request during one shared execution step. */
     struct ServingBatchEvent
     {
         std::uint64_t id = 0;
@@ -101,6 +111,7 @@ namespace llaminar2
         /// (only with ServingBatchRequest::record_logit_digests).
         std::vector<std::uint64_t> logit_digests;
         int completion_tokens = 0;    ///< Total committed output tokens so far.
+        std::optional<ServingMTPReport> mtp; ///< With the finish of a request, when the server runs MTP.
         std::string error;            ///< Diagnostic when finish == Error.
 
         [[nodiscard]] bool finished() const noexcept
