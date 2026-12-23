@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <pthread.h>
 #include <stdexcept>
@@ -41,6 +42,7 @@ constexpr std::size_t kBlock = 4096;
 constexpr std::size_t kSector = 512; ///< Changes atomically, also when the power fails.
 constexpr std::size_t kEntries = 1024;
 constexpr std::size_t kManifestSlots = 116;
+constexpr std::size_t kSharedPrompts = 256; ///< Most prompts listed from one other file.
 constexpr std::uint64_t kFirstSlot = kBlock + kEntries * kSector;
 
 struct FileHeader
@@ -194,6 +196,42 @@ std::optional<RetentionIntent> knownIntent(std::uint64_t cls, std::uint64_t seco
     return std::nullopt;
 }
 
+/** @brief Serializes the servers that choose or remove files in one directory. */
+class DirectoryLock final
+{
+public:
+    DirectoryLock(const std::string &directory, bool wait)
+        : fd_(::open((directory + "/prefixes.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
+    {
+        while (fd_ >= 0 && ::flock(fd_, LOCK_EX | (wait ? 0 : LOCK_NB)) != 0)
+            if (errno != EINTR) ::close(std::exchange(fd_, -1));
+    }
+    ~DirectoryLock() { if (fd_ >= 0) ::close(fd_); }
+    DirectoryLock(const DirectoryLock &) = delete;
+    DirectoryLock &operator=(const DirectoryLock &) = delete;
+    explicit operator bool() const noexcept { return fd_ >= 0; }
+
+private:
+    int fd_;
+};
+
+/** @return The store files in a directory, sorted by name. */
+std::vector<std::string> storeFiles(const std::string &directory)
+{
+    std::vector<std::string> paths;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator entry(directory, ec), end; !ec && entry != end; entry.increment(ec))
+    {
+        const auto name = entry->path().filename().string();
+        if (!name.starts_with("prefixes") || !name.ends_with(".kv")) continue;
+        const auto number = name.substr(8, name.size() - 11); // "" or ".2" and up
+        if (number.empty() || (number.size() > 1 && number[0] == '.' && number.find_first_not_of("0123456789", 1) == std::string::npos))
+            paths.push_back(entry->path().string());
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
+}
+
 #if defined(__linux__)
 /** @brief GNU build ID of the loaded module that contains this function. */
 struct BuildIdQuery
@@ -241,6 +279,35 @@ int findBuildId(dl_phdr_info *info, std::size_t, void *data)
 #endif
 } // namespace
 
+struct PrefixStoreFile
+{
+    const int fd;
+    const std::string path;
+    std::size_t bytes = 0;  ///< Size when it was opened.
+    std::uint64_t inode = 0;
+
+    PrefixStoreFile(int descriptor, std::string name) : fd(descriptor), path(std::move(name))
+    {
+        struct stat status{};
+        if (fd >= 0 && ::fstat(fd, &status) == 0)
+        {
+            bytes = static_cast<std::size_t>(status.st_size);
+            inode = status.st_ino;
+        }
+    }
+    ~PrefixStoreFile() { if (fd >= 0) (void)::close(fd); } // Closing the descriptor releases its lock.
+    PrefixStoreFile(const PrefixStoreFile &) = delete;
+    PrefixStoreFile &operator=(const PrefixStoreFile &) = delete;
+
+    /** @return Whether this build can read the file. */
+    bool matches(const FileHeader &expected) const
+    {
+        FileHeader header;
+        return expected.producer && bytes >= kFirstSlot && readAt(fd, std::as_writable_bytes(std::span(&header, 1)), 0) &&
+            !std::memcmp(&header, &expected, sizeof(header));
+    }
+};
+
 std::uint64_t prefixProducerIdentity()
 {
 #if defined(__linux__)
@@ -276,21 +343,24 @@ struct PooledPrefixStore::FileEntry
 
 struct PooledPrefixStore::Job
 {
-    enum class Kind { Write, Read, Erase, Touch } kind = Kind::Erase;
+    enum class Kind { Write, Read, Erase, Touch, Look, Drop } kind = Kind::Erase;
     std::uint32_t entry = 0;
     StoredPrompt prompt; ///< Write: complete. Touch: only the retention fields.
     StoredExtentRef manifest;
     std::vector<Write> writes;
     std::vector<Read> reads;
+    SharedPromptRef shared; ///< Read: the prompt of another server, or null.
+    std::string path;       ///< Drop: the abandoned file.
     Done done;
-    std::string error;
+    Outcome outcome;
 };
 
-void PooledPrefixStore::CloseFile::operator()(int *fd) const noexcept
+/** @brief Another server's file as the last look found it. */
+struct PooledPrefixStore::Neighbour
 {
-    if (*fd >= 0) (void)::close(*fd); // Closing the descriptor releases its lock.
-    delete fd;
-}
+    File file;
+    std::vector<SharedPromptRef> prompts; ///< By entry; null where none was read.
+};
 
 std::size_t PooledPrefixStore::slotCount(std::size_t quota, std::size_t page_bytes) noexcept
 {
@@ -305,17 +375,19 @@ std::uint64_t PooledPrefixStore::offsetOf(std::uint32_t slot) const noexcept
 }
 
 PooledPrefixStore::PooledPrefixStore(Config config)
-    : slot_bytes_((config.page_bytes + kBlock - 1) / kBlock * kBlock),
-      slots_(slotCount(config.quota, config.page_bytes)),
-      free_slots_(std::make_shared<std::vector<std::uint32_t>>()), wakeup_(std::move(config.wakeup))
+    : directory_(std::move(config.directory)), producer_(config.producer), layout_(config.layout),
+      slot_bytes_((config.page_bytes + kBlock - 1) / kBlock * kBlock), slots_(slotCount(config.quota, config.page_bytes)),
+      free_slots_(std::make_shared<std::vector<std::uint32_t>>()), wakeup_(std::move(config.wakeup)),
+      look_interval_(config.look_interval)
 {
-    if (config.directory.empty())
-        throw std::invalid_argument("The prefix cache needs a directory for its disk tier");
+    if (directory_.empty()) throw std::invalid_argument("The prefix cache needs a directory for its disk tier");
     if (!slots_)
         throw std::invalid_argument("The prefix cache disk budget of " + std::to_string(config.quota) +
             " bytes cannot hold one KV page of " + std::to_string(config.page_bytes) + " bytes and its index");
-    lockFile(config.directory);
-    adopt(config.producer, config.layout);
+    chooseFile();
+    adopt();
+    inspectNeighbours();
+    installNeighbours();
     // Disk work must progress beside a rank master that is bound to one core.
     const ScopedOpenMPPartitionAffinity worker_affinity;
     worker_ = std::thread([this] { run(); });
@@ -331,54 +403,92 @@ PooledPrefixStore::~PooledPrefixStore()
     worker_.join();
 }
 
-void PooledPrefixStore::lockFile(const std::string &directory)
+/** @brief The header of every file this build can read. */
+static FileHeader headerOf(std::uint64_t producer, std::uint64_t layout, std::size_t slot_bytes)
 {
-    std::error_code ec;
-    std::filesystem::create_directories(directory, ec);
-    for (int instance = 1; instance <= 64; ++instance)
-    {
-        path_ = directory + "/prefixes" + (instance > 1 ? "." + std::to_string(instance) : "") + ".kv";
-        // Prompts and their KV are private to the user who runs the server.
-        file_.reset(new int(::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)));
-        if (*file_ < 0) throw std::invalid_argument(failure("The prefix cache cannot open", path_));
-        if (::flock(*file_, LOCK_EX | LOCK_NB) == 0) return;
-        if (errno != EWOULDBLOCK) throw std::invalid_argument(failure("The prefix cache cannot lock", path_));
-    }
-    throw std::invalid_argument("Every prefix cache file in " + directory + " belongs to a running server");
+    FileHeader header{.producer = producer, .layout = layout, .slot_bytes = slot_bytes};
+    header.digest = Digest::of(std::as_bytes(std::span(&header, 1)).first(offsetof(FileHeader, digest)));
+    return header;
 }
 
-void PooledPrefixStore::adopt(std::uint64_t producer, std::uint64_t layout)
+void PooledPrefixStore::chooseFile()
+{
+    std::error_code ec;
+    std::filesystem::create_directories(directory_, ec);
+    const DirectoryLock choosing(directory_, /*wait=*/true);
+    if (!choosing) throw std::invalid_argument(failure("The prefix cache cannot use its directory", directory_));
+    const auto expected = headerOf(producer_, layout_, slot_bytes_);
+    // Continue with the file that a stopped server of the same kind used last.
+    // Other running servers keep theirs, and nobody else is choosing now.
+    std::uint64_t latest = 0;
+    for (const auto &path : storeFiles(directory_))
+    {
+        auto file = std::make_shared<const PrefixStoreFile>(::open(path.c_str(), O_RDWR | O_CLOEXEC), path);
+        if (file->fd < 0 || ::flock(file->fd, LOCK_EX | LOCK_NB) != 0) continue;
+        if (!file->matches(expected))
+        {
+            LOG_INFO("[PooledPrefixStore] Removed " << path << ", which another build or layout has written");
+            (void)::unlink(path.c_str());
+            continue;
+        }
+        std::vector<FileEntry> table(kEntries);
+        std::uint64_t used = 0;
+        if (readAt(file->fd, std::as_writable_bytes(std::span(table)), kBlock))
+            for (const auto &entry : table) used = std::max(used, entry.manifest_bytes ? entry.used_seconds : 0);
+        if (file_ && used <= latest) continue;
+        latest = used;
+        file_ = std::move(file);
+    }
+    for (int number = 1; !file_ && number <= 64; ++number)
+    {
+        const auto path = directory_ + "/prefixes" + (number > 1 ? "." + std::to_string(number) : "") + ".kv";
+        // Prompts and their KV are private to the user who runs the server.
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0 && errno == EEXIST) continue;
+        file_ = std::make_shared<const PrefixStoreFile>(fd, path);
+        if (fd < 0) throw std::invalid_argument(failure("The prefix cache cannot create", path));
+        const PrefixStoreFile parent(::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), directory_);
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0 || ::ftruncate(fd, static_cast<off_t>(kFirstSlot)) != 0 ||
+            !writeAt(fd, std::as_bytes(std::span(&expected, 1)), 0) || ::fsync(fd) != 0 || ::fsync(parent.fd) != 0)
+        {
+            const auto error = failure("The prefix cache cannot initialize", path);
+            (void)::unlink(path.c_str());
+            throw std::invalid_argument(error);
+        }
+    }
+    if (!file_) throw std::invalid_argument("The prefix cache directory " + directory_ + " holds the files of 64 other servers");
+    path_ = file_->path;
+}
+
+void PooledPrefixStore::adopt()
 {
     const auto fail = [&](const char *what) { throw std::invalid_argument(failure(what, path_)); };
-    struct stat status{};
-    if (::fstat(*file_, &status) != 0) fail("The prefix cache cannot inspect");
-    FileHeader expected{.producer = producer, .layout = layout, .slot_bytes = slot_bytes_};
-    expected.digest = Digest::of(std::as_bytes(std::span(&expected, 1)).first(offsetof(FileHeader, digest)));
-    FileHeader header;
-    const bool ours = producer && status.st_size >= static_cast<off_t>(kFirstSlot) &&
-        readAt(*file_, std::as_writable_bytes(std::span(&header, 1)), 0) && !std::memcmp(&header, &expected, sizeof(header));
-    if (!ours)
-    {
-        // Bytes of another build, model layout or format are never read.
-        if (status.st_size)
-            LOG_INFO("[PooledPrefixStore] " << path_ << " belongs to another build or layout. It starts empty.");
-        const auto directory = std::filesystem::path(path_).parent_path().string();
-        const std::unique_ptr<int, CloseFile> parent(new int(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-        if (::ftruncate(*file_, 0) != 0 || ::ftruncate(*file_, static_cast<off_t>(kFirstSlot)) != 0 ||
-            !writeAt(*file_, std::as_bytes(std::span(&expected, 1)), 0) || ::fsync(*file_) != 0 || ::fsync(*parent) != 0)
-            fail("The prefix cache cannot initialize");
-    }
     table_.resize(kEntries);
     published_.resize(kEntries);
-    if (!readAt(*file_, std::as_writable_bytes(std::span(table_)), kBlock)) fail("The prefix cache cannot read");
+    if (!readAt(file_->fd, std::as_writable_bytes(std::span(table_)), kBlock)) fail("The prefix cache cannot read");
     free_slots_->reserve(slots_); // Releasing an extent then never allocates.
     std::vector<std::weak_ptr<const StoredExtent>> by_slot(slots_);
+    const Claim claim = [&](std::vector<std::uint32_t> slots, std::uint64_t bytes, std::uint64_t digest) -> StoredExtentRef {
+        const auto outside = [&](std::uint32_t slot) { return slot >= slots_; };
+        if (!bytes || slots.size() != slotsFor(bytes) || std::any_of(slots.begin(), slots.end(), outside)) return {};
+        // Prompts that share a page name the same slots for it.
+        if (auto known = by_slot[slots.front()].lock())
+            return known->slots == slots && known->bytes == bytes && known->digest == digest ? known : nullptr;
+        if (std::any_of(slots.begin(), slots.end(), [&](std::uint32_t slot) { return !by_slot[slot].expired(); })) return {};
+        auto extent = std::shared_ptr<const StoredExtent>(new StoredExtent{slots, bytes, digest, {}},
+            [free = free_slots_](const StoredExtent *held) {
+                free->insert(free->end(), held->slots.rbegin(), held->slots.rend());
+                delete held;
+            });
+        for (const auto slot : slots) by_slot[slot] = extent;
+        return extent;
+    };
     std::size_t removed = 0;
     for (std::uint32_t index = kEntries; index-- > 0;)
     {
         const auto &entry = table_[index];
         if (!entry.manifest_bytes) { free_entries_.push_back(index); continue; }
-        if (auto prompt = readPrompt(entry, by_slot))
+        if (auto prompt = readPrompt(*file_, entry, claim))
         {
             published_[index] = std::move(*prompt);
             found_.push_back({index, std::move(published_[index].prompt.tokens)});
@@ -389,8 +499,8 @@ void PooledPrefixStore::adopt(std::uint64_t producer, std::uint64_t layout)
         ++removed;
     }
     // A smaller quota gives the space behind the last slot back.
-    if (!sync() || (status.st_size > static_cast<off_t>(offsetOf(static_cast<std::uint32_t>(slots_))) &&
-                       ::ftruncate(*file_, static_cast<off_t>(offsetOf(static_cast<std::uint32_t>(slots_)))) != 0))
+    const auto end = offsetOf(static_cast<std::uint32_t>(slots_));
+    if (!sync() || (file_->bytes > end && ::ftruncate(file_->fd, static_cast<off_t>(end)) != 0))
         fail("The prefix cache cannot repair");
     // Rejected prompts have returned their slots already. Only what the kept
     // ones hold decides which slots are free.
@@ -409,37 +519,17 @@ void PooledPrefixStore::adopt(std::uint64_t producer, std::uint64_t layout)
                  << removed << " that are damaged or beyond the disk budget");
 }
 
-StoredExtentRef PooledPrefixStore::claim(std::vector<std::uint32_t> slots, std::uint64_t bytes, std::uint64_t digest,
-    std::vector<std::weak_ptr<const StoredExtent>> &by_slot)
-{
-    if (!bytes || slots.empty() || slots.size() != slotsFor(bytes) ||
-        std::any_of(slots.begin(), slots.end(), [&](std::uint32_t slot) { return slot >= slots_; }))
-        return {};
-    // Prompts that share a page name the same slots for it.
-    if (auto known = by_slot[slots.front()].lock())
-        return known->slots == slots && known->bytes == bytes && known->digest == digest ? known : nullptr;
-    if (std::any_of(slots.begin(), slots.end(), [&](std::uint32_t slot) { return !by_slot[slot].expired(); }))
-        return {};
-    auto extent = std::shared_ptr<const StoredExtent>(new StoredExtent{slots, bytes, digest},
-        [free = free_slots_](const StoredExtent *held) {
-            free->insert(free->end(), held->slots.rbegin(), held->slots.rend());
-            delete held;
-        });
-    for (const auto slot : slots) by_slot[slot] = extent;
-    return extent;
-}
-
-std::optional<PooledPrefixStore::Published> PooledPrefixStore::readPrompt(const FileEntry &entry,
-    std::vector<std::weak_ptr<const StoredExtent>> &by_slot)
+std::optional<PooledPrefixStore::Published> PooledPrefixStore::readPrompt(const PrefixStoreFile &file,
+    const FileEntry &entry, const Claim &claim) const
 {
     const auto intent = knownIntent(entry.retention_class, entry.priority_seconds);
     const auto count = slotsFor(entry.manifest_bytes);
     if (entry.digest != entry.expectedDigest() || !intent || count > kManifestSlots) return std::nullopt;
-    auto manifest = claim({entry.slots, entry.slots + count}, entry.manifest_bytes, entry.manifest_digest, by_slot);
+    auto manifest = claim({entry.slots, entry.slots + count}, entry.manifest_bytes, entry.manifest_digest);
     if (!manifest) return std::nullopt;
     std::vector<std::byte> bytes(entry.manifest_bytes);
     if (!transfer(*manifest, std::vector{std::span(bytes)},
-            [&](std::span<std::byte> part, std::uint64_t offset) { return readAt(*file_, part, offset); }) ||
+            [&](std::span<std::byte> part, std::uint64_t offset) { return readAt(file.fd, part, offset); }) ||
         Digest::of(bytes) != entry.manifest_digest)
         return std::nullopt;
 
@@ -457,7 +547,7 @@ std::optional<PooledPrefixStore::Published> PooledPrefixStore::readPrompt(const 
         std::array<std::uint64_t, 2> words{};
         if (!take(in, std::span(words)) || slotsFor(words[0]) > in.size() / sizeof(std::uint32_t)) return {};
         std::vector<std::uint32_t> slots(slotsFor(words[0]));
-        return take(in, std::span(slots)) ? claim(std::move(slots), words[0], words[1], by_slot) : nullptr;
+        return take(in, std::span(slots)) ? claim(std::move(slots), words[0], words[1]) : nullptr;
     };
     for (std::uint64_t page = 0; page < header.pages; ++page)
         if (!prompt.pages.emplace_back(extent())) return std::nullopt;
@@ -510,7 +600,7 @@ std::vector<std::byte> PooledPrefixStore::serialize(const StoredPrompt &prompt) 
 std::shared_ptr<StoredExtent> PooledPrefixStore::allocate(std::size_t bytes)
 {
     const auto count = slotsFor(bytes);
-    if (!count || count > free_slots_->size()) return {};
+    if (!count || count > freeSlots()) return {};
     auto extent = std::make_unique<StoredExtent>();
     extent->bytes = bytes;
     extent->slots.assign(free_slots_->rbegin(), free_slots_->rbegin() + static_cast<std::ptrdiff_t>(count));
@@ -575,7 +665,7 @@ std::size_t PooledPrefixStore::slotsFreedBy(std::span<const std::uint32_t> entri
     return slots;
 }
 
-void PooledPrefixStore::read(std::vector<Read> reads, Done done)
+void PooledPrefixStore::read(std::vector<Read> reads, SharedPromptRef shared, Done done)
 {
     for (const auto &read : reads)
     {
@@ -587,6 +677,7 @@ void PooledPrefixStore::read(std::vector<Read> reads, Done done)
     auto job = std::make_unique<Job>();
     job->kind = Job::Kind::Read;
     job->reads = std::move(reads);
+    job->shared = std::move(shared);
     job->done = std::move(done);
     submit(std::move(job));
 }
@@ -623,22 +714,71 @@ void PooledPrefixStore::submit(std::unique_ptr<Job> job)
     changed_.notify_all();
 }
 
+void PooledPrefixStore::lookAround()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (looking_ || (looked_ != std::chrono::steady_clock::time_point{} && now - looked_ < look_interval_)) return;
+    looking_ = true;
+    looked_ = now;
+    auto job = std::make_unique<Job>();
+    job->kind = Job::Kind::Look;
+    submit(std::move(job));
+}
+
+void PooledPrefixStore::installNeighbours()
+{
+    std::vector<SharedPromptRef> previous; // Extents of other files are released outside the lock.
+    {
+        std::lock_guard lock(mutex_);
+        look_finished_ = false;
+        previous = std::exchange(shared_, found_shared_);
+        abandoned_ = found_abandoned_;
+    }
+    looking_ = false;
+    ++shared_revision_;
+}
+
+std::size_t PooledPrefixStore::abandonedSlots() const noexcept
+{
+    std::size_t slots = 0;
+    for (const auto &file : abandoned_) slots += file.slots;
+    return slots;
+}
+
+bool PooledPrefixStore::dropAbandonedFile()
+{
+    if (abandoned_.empty()) return false;
+    const auto oldest = std::min_element(abandoned_.begin(), abandoned_.end(),
+        [](const auto &a, const auto &b) { return a.used_seconds < b.used_seconds; });
+    auto job = std::make_unique<Job>();
+    job->kind = Job::Kind::Drop;
+    job->path = oldest->path;
+    std::erase_if(shared_, [&](const auto &prompt) { return prompt->file->path == oldest->path; });
+    ++shared_revision_;
+    abandoned_.erase(oldest);
+    submit(std::move(job)); // Runs before any write that uses the space.
+    return true;
+}
+
 std::size_t PooledPrefixStore::poll()
 {
     std::deque<std::unique_ptr<Job>> finished;
+    bool looked = false;
     {
         std::lock_guard lock(mutex_);
         finished.swap(finished_);
+        looked = look_finished_;
     }
+    if (looked) installNeighbours();
     for (auto &job : finished)
     {
-        if (job->kind == Job::Kind::Write && !job->error.empty()) free_entries_.push_back(job->entry);
+        if (job->kind == Job::Kind::Write && !job->outcome.ok()) free_entries_.push_back(job->entry);
         else if (job->kind == Job::Kind::Write)
         {
             job->prompt.tokens = {};
             published_[job->entry] = {std::move(job->prompt), std::move(job->manifest)};
         }
-        job->done(job->error);
+        job->done(job->outcome);
         job.reset(); // Its extents and the memory it held return on this thread.
     }
     return finished.size();
@@ -682,8 +822,10 @@ void PooledPrefixStore::run()
         {
             switch (job->kind)
             {
-                case Job::Kind::Write: job->error = writePrompt(*job); break;
-                case Job::Kind::Read: job->error = readExtents(*job); break;
+                case Job::Kind::Write: job->outcome.error = writePrompt(*job); break;
+                case Job::Kind::Read: readExtents(*job); break;
+                case Job::Kind::Look: inspectNeighbours(); break;
+                case Job::Kind::Drop: removeAbandoned(job->path); break;
                 case Job::Kind::Erase:
                     table_[job->entry] = {};
                     unsynced_removal_ = true; // Also after a failure: a write then retries the sync and reports it.
@@ -704,9 +846,14 @@ void PooledPrefixStore::run()
         }
         catch (const std::exception &error)
         {
-            job->error = error.what();
+            job->outcome.error = error.what();
         }
-        if (job->kind != Job::Kind::Write && job->kind != Job::Kind::Read) continue;
+        if (job->kind != Job::Kind::Write && job->kind != Job::Kind::Read)
+        {
+            std::lock_guard lock(mutex_);
+            look_finished_ |= job->kind == Job::Kind::Look;
+            continue;
+        }
         {
             std::lock_guard lock(mutex_);
             --in_flight_;
@@ -720,12 +867,12 @@ void PooledPrefixStore::run()
 bool PooledPrefixStore::writeEntry(std::uint32_t index, const FileEntry &entry)
 {
     static_assert(sizeof(FileEntry) == kSector && kBlock % kSector == 0);
-    return writeAt(*file_, std::as_bytes(std::span(&entry, 1)), kBlock + std::uint64_t{index} * kSector);
+    return writeAt(file_->fd, std::as_bytes(std::span(&entry, 1)), kBlock + std::uint64_t{index} * kSector);
 }
 
 bool PooledPrefixStore::sync()
 {
-    if (::fdatasync(*file_) != 0) return false;
+    if (::fdatasync(file_->fd) != 0) return false;
     unsynced_removal_ = false;
     return true;
 }
@@ -754,7 +901,7 @@ std::string PooledPrefixStore::writePrompt(Job &job)
     if (unsynced_removal_ && !sync()) return failure("cannot sync", path_);
     const auto put = [&](const StoredExtent &extent, const std::vector<std::span<const std::byte>> &parts) {
         return transfer(extent, parts,
-            [&](std::span<const std::byte> part, std::uint64_t offset) { return writeAt(*file_, part, offset); });
+            [&](std::span<const std::byte> part, std::uint64_t offset) { return writeAt(file_->fd, part, offset); });
     };
     for (auto &write : job.writes)
     {
@@ -788,19 +935,123 @@ std::string PooledPrefixStore::writePrompt(Job &job)
     return {};
 }
 
-std::string PooledPrefixStore::readExtents(const Job &job) const
+void PooledPrefixStore::readExtents(Job &job) const
 {
+    const auto fail = [&](std::string error) {
+        // Another server may have removed the prompt and used its slots again.
+        if (const auto &shared = job.shared)
+        {
+            struct stat status{};
+            FileEntry entry;
+            if (::stat(shared->file->path.c_str(), &status) != 0 || status.st_ino != shared->file->inode ||
+                !readAt(shared->file->fd, std::as_writable_bytes(std::span(&entry, 1)), kBlock + std::uint64_t{shared->entry} * kSector) ||
+                entry.manifest_digest != shared->manifest_digest)
+            {
+                job.outcome.gone = true;
+                return;
+            }
+        }
+        job.outcome.error = std::move(error);
+    };
     for (const auto &read : job.reads)
     {
+        const auto &file = read.extent->file ? *read.extent->file : *file_;
         if (!transfer(*read.extent, read.destination,
-                [&](std::span<std::byte> part, std::uint64_t offset) { return readAt(*file_, part, offset); }))
-            return failure("cannot read a cached prompt from", path_);
+                [&](std::span<std::byte> part, std::uint64_t offset) { return readAt(file.fd, part, offset); }))
+            return fail(failure("cannot read a cached prompt from", file.path));
         Digest digest;
         for (const auto &part : read.destination) digest.update(part);
         if (digest.finish() != read.extent->digest)
-            return "a cached prompt in " + path_ + " is damaged: slot " + std::to_string(read.extent->slots.front()) +
-                " does not match its digest";
+            return fail("a cached prompt in " + file.path + " is damaged: slot " +
+                std::to_string(read.extent->slots.front()) + " does not match its digest");
     }
-    return {};
+}
+
+void PooledPrefixStore::inspectNeighbours()
+{
+    // While a server chooses its file, an unlocked one may be about to get an
+    // owner. The next look is soon enough then.
+    const DirectoryLock choosing(directory_, /*wait=*/false);
+    if (!choosing) return;
+    const auto expected = headerOf(producer_, layout_, slot_bytes_);
+    std::map<std::string, Neighbour> present;
+    std::vector<SharedPromptRef> prompts;
+    std::vector<Abandoned> abandoned;
+    for (const auto &path : storeFiles(directory_))
+    {
+        if (path == path_) continue;
+        auto file = std::make_shared<const PrefixStoreFile>(::open(path.c_str(), O_RDONLY | O_CLOEXEC), path);
+        if (file->fd < 0) continue;
+        std::uint64_t used = 0;
+        std::vector<FileEntry> table(kEntries);
+        if (file->matches(expected) && readAt(file->fd, std::as_writable_bytes(std::span(table)), kBlock))
+        {
+            auto &neighbour = present.emplace(path, Neighbour{file, {}}).first->second;
+            std::vector<SharedPromptRef> known(kEntries);
+            // An open descriptor keeps its inode, so the same number is the same file.
+            if (const auto seen = neighbours_.find(path); seen != neighbours_.end() && seen->second.file->inode == file->inode)
+            {
+                neighbour.file = seen->second.file;
+                known = std::move(seen->second.prompts);
+            }
+            neighbour.prompts.resize(kEntries);
+            const auto slots = (file->bytes - kFirstSlot + slot_bytes_ - 1) / slot_bytes_;
+            const Claim claim = [&](std::vector<std::uint32_t> named, std::uint64_t bytes, std::uint64_t digest) -> StoredExtentRef {
+                const auto outside = [&](std::uint32_t slot) { return slot >= slots; };
+                if (!bytes || named.size() != slotsFor(bytes) || std::any_of(named.begin(), named.end(), outside)) return {};
+                return std::make_shared<const StoredExtent>(StoredExtent{std::move(named), bytes, digest, neighbour.file});
+            };
+            std::vector<std::uint32_t> recent;
+            for (std::uint32_t index = 0; index < kEntries; ++index)
+                if (table[index].manifest_bytes) recent.push_back(index);
+            std::stable_sort(recent.begin(), recent.end(),
+                [&](auto a, auto b) { return table[a].used_seconds > table[b].used_seconds; });
+            if (!recent.empty()) used = table[recent.front()].used_seconds;
+            if (recent.size() > kSharedPrompts) recent.resize(kSharedPrompts);
+            for (const auto index : recent)
+            {
+                auto &prompt = neighbour.prompts[index];
+                // The digest covers the tokens and the place of every page.
+                if (known[index] && known[index]->manifest_digest == table[index].manifest_digest)
+                    prompt = std::move(known[index]);
+                else if (auto read = readPrompt(*neighbour.file, table[index], claim))
+                {
+                    auto tokens = std::move(read->prompt.tokens);
+                    prompt = std::make_shared<const SharedPrompt>(SharedPrompt{std::move(tokens),
+                        std::move(read->prompt), neighbour.file, index, table[index].manifest_digest});
+                }
+                if (prompt) prompts.push_back(prompt);
+            }
+        }
+        // Nobody else is choosing, so a file without a lock has no running
+        // server. The descriptor can stay open, so the lock has to go.
+        if (::flock(file->fd, LOCK_EX | LOCK_NB) != 0) continue;
+        (void)::flock(file->fd, LOCK_UN);
+        abandoned.push_back({path, (file->bytes + slot_bytes_ - 1) / slot_bytes_, used});
+    }
+    neighbours_ = std::move(present);
+    std::stable_sort(prompts.begin(), prompts.end(),
+        [](const auto &a, const auto &b) { return a->parts.used_seconds > b->parts.used_seconds; });
+    std::lock_guard lock(mutex_);
+    found_shared_.swap(prompts);
+    found_abandoned_.swap(abandoned);
+}
+
+void PooledPrefixStore::removeAbandoned(const std::string &path)
+{
+    {
+        const DirectoryLock choosing(directory_, /*wait=*/true);
+        const PrefixStoreFile file(::open(path.c_str(), O_RDWR | O_CLOEXEC), path);
+        // A server that has started in the meantime pays for the file from its
+        // own quota. Other servers may still read this one, and an open
+        // descriptor keeps the space of a file that is only unlinked.
+        if (choosing && file.fd >= 0 && ::flock(file.fd, LOCK_EX | LOCK_NB) == 0 &&
+            (::ftruncate(file.fd, 0) != 0 || ::unlink(path.c_str()) != 0))
+            LOG_WARN("[PooledPrefixStore] " << failure("Cannot remove the abandoned file", path));
+    }
+    neighbours_.erase(path);
+    std::lock_guard lock(mutex_);
+    std::erase_if(found_shared_, [&](const auto &prompt) { return prompt->file->path == path; });
+    std::erase_if(found_abandoned_, [&](const auto &file) { return file.path == path; });
 }
 } // namespace llaminar2

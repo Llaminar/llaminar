@@ -305,6 +305,7 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
 {
     using Room = PooledPrefixCache::Room;
     seen.lookup_enabled = true;
+    cache_->lookAround();
     auto &seat = seats_[static_cast<std::size_t>(slot)];
     auto &binding = instance_.forwardSeat(static_cast<std::size_t>(slot));
     const std::span<const std::int32_t> prompt(seat.content.tokens);
@@ -312,9 +313,10 @@ PooledSeatState PooledServingSlotOwner::attach(int slot, PooledServingObservatio
     {
         if (!seat.load->finished) return PooledSeatState::Waiting;
         // The entry stays pinned until its pages are attached below.
-        error = std::exchange(seat.load, nullptr)->error;
+        const auto load = std::exchange(seat.load, nullptr);
+        error = load->error;
         seat.loading_pages = seat.loading_frames = 0;
-        seat.from_disk = true;
+        seat.from_disk |= !load->gone;
         if (!error.empty())
         {
             close(slot);

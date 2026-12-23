@@ -274,7 +274,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
                 prompt.pages.push_back(writes.back().extent);
             }
             const auto finish = [&] { while (disk->busy()) { disk->wait(); (void)disk->poll(); } };
-            const auto ok = [](const std::string &error) { require(error.empty(), "Q16 prompt disk transfer failed"); };
+            const auto ok = [](const PooledPrefixStore::Outcome &outcome) { require(outcome.ok(), "Q16 prompt disk transfer failed"); };
             const auto entry = disk->write(std::move(writes), std::move(prompt), ok);
             require(entry.has_value(), "Q16 prompt disk publication refused");
             finish();
@@ -285,7 +285,7 @@ std::vector<std::vector<float>> runPacked(const Recording &trace, int seats, boo
             std::vector<PooledPrefixStore::Read> reads;
             for (std::size_t page = 0; page < import->endPage(); ++page)
                 reads.push_back({disk->prompt(*entry).pages[page], import->pageTarget(page)});
-            disk->read(std::move(reads), ok);
+            disk->read(std::move(reads), nullptr, ok);
             finish();
             const auto restored = import->commit();
             require(restored && restored->rows() == trace[i].prefix, "Q16 restore changed the prompt frontier");

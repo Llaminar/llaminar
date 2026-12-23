@@ -32,6 +32,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -147,7 +148,7 @@ public:
         cache().bindTelemetry(ram_, disk_);
         if (options_.disk_slots)
             cache().bindDisk({options_.directory.empty() ? own_.path : options_.directory, kFileHead + options_.disk_slots * kSlotBytes},
-                options_.producer, {});
+                options_.producer, {}, std::chrono::milliseconds(0));
         running_.resize(seats);
     }
 
@@ -313,6 +314,16 @@ public:
 
     // ----- Cache state -----
 
+    /** @brief Learn what other servers have on disk now. */
+    void look()
+    {
+        cache().lookAround();
+        while (cache().disk()->looking())
+        {
+            owner_->poll();
+            std::this_thread::yield();
+        }
+    }
     const PooledPrefixCache::Entry *entry(const Tokens &tokens)
     {
         for (const auto &[id, entry] : cache().entries())
@@ -990,7 +1001,8 @@ TEST(PooledServingSlotOwner, RestartFindsTheCache)
             Server server(options);
             EXPECT_EQ(server.cache().size(), 2u);
             Server neighbour(options);
-            EXPECT_EQ(neighbour.cache().size(), 0u);
+            EXPECT_EQ(neighbour.cache().size(), 2u) << "it reads the other server's file";
+            EXPECT_EQ(neighbour.cache().disk()->usedBytes(), 0u);
             const auto again = server.run(first);
             EXPECT_EQ(again.restored_rows, 29);
             EXPECT_EQ(again.source_tier, "disk");
@@ -1004,6 +1016,113 @@ TEST(PooledServingSlotOwner, RestartFindsTheCache)
         other.producer = 8;
         EXPECT_EQ(Server(other).cache().size(), 0u);
         EXPECT_EQ(Server(options).cache().size(), 0u) << "the other program took the file over";
+    }
+}
+
+/** @test Pages that a request is about to attach are not idle, even after their read
+ * has finished: the completion plan must not promise them to another request. */
+TEST(PooledServingSlotOwner, LoadedPagesAreHeldUntilTheirRequestAttachesThem)
+{
+    Server server({.frames = 12, .disk_slots = 20});
+    const auto cached = prompt(40, 1);
+    (void)server.run(cached);
+    server.moveToDisk();
+    ASSERT_EQ(server.open(0, cached), State::Waiting);
+    server.owner().wait();
+    server.owner().poll();
+    ASSERT_EQ(server.pages(cached), 5u);
+    EXPECT_EQ(server.cache().idleFrames(), 0u);
+    ASSERT_EQ(server.settle(0, State::Waiting), State::Ready);
+    server.expectSeat(0);
+    server.retire(0);
+    EXPECT_EQ(server.cache().idleFrames(), 5u);
+}
+
+/** @test Servers with the same model and settings use each other's prompts on disk.
+ * Pages from another server need no copy of their own. When it drops a prompt, a
+ * request that was about to read it computes the prompt instead of failing. */
+TEST(PooledServingSlotOwner, ServersShareTheirPromptsOnDisk)
+{
+    clock_seconds = 1000;
+    for (const bool hybrid : {false, true})
+    {
+        SCOPED_TRACE(hybrid);
+        TempDir directory;
+        const Options options{.frames = 40, .disk_slots = hybrid ? 24u : 8u, .directory = directory.path,
+            .images = hybrid ? std::optional<std::size_t>(6) : std::nullopt};
+        Server a(options), b(options);
+        const auto base = prompt(40, 1), longer = prompt(60, 1);
+        (void)a.run(base);
+        a.moveToDisk();
+        b.look();
+        ASSERT_TRUE(b.entry(base));
+        // Every byte is checked against a cold computation.
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto reused = b.run(base);
+            EXPECT_EQ(reused.restored_rows, 40);
+            EXPECT_EQ(reused.source_tier, "disk");
+            b.moveToDisk();
+            EXPECT_EQ(b.pages(base), 0u);
+            EXPECT_EQ(b.operations(true, PrefixTierEvent::Write), 0u) << "its pages have a copy already";
+        }
+        EXPECT_EQ(b.run(longer).restored_rows, 40);
+
+        // The owner drops the prompt while the other server still lists it.
+        (void)a.run(prompt(40, 7), "24h");
+        a.moveToDisk();
+        EXPECT_FALSE(a.entry(base));
+        ASSERT_EQ(b.makeRoom(40), Room::Ready);
+        const auto lost = b.start(0, prompt(40, 1));
+        ASSERT_EQ(lost, State::Ready) << b.error();
+        b.expectSeat(0);
+        (void)b.prefill(0);
+        b.expectSeat(0);
+        b.retire(0);
+        b.look();
+        EXPECT_TRUE(b.entry(prompt(40, 7)));
+        EXPECT_EQ(b.run(prompt(40, 7)).source_tier, "disk");
+    }
+}
+
+/** @test Two servers on one small disk, with prompts, evictions, looks and restarts in
+ * random order. Whatever one of them removes under the other, every request gets
+ * exactly the bytes of a cold computation and none fails. */
+TEST(PooledServingSlotOwner, SharedDiskTrafficStaysExact)
+{
+    for (const bool hybrid : {false, true})
+    {
+        SCOPED_TRACE(hybrid);
+        clock_seconds = 1000;
+        TempDir directory;
+        const Options options{.frames = 24, .seats = 1, .disk_slots = hybrid ? 60u : 25u, .directory = directory.path,
+            .prompts = 9, .rows = 4, .images = hybrid ? std::optional<std::size_t>(5) : std::nullopt};
+        std::array<std::unique_ptr<Server>, 2> servers{std::make_unique<Server>(options), std::make_unique<Server>(options)};
+        std::mt19937 random(hybrid ? 11 : 5);
+        const auto pick = [&](int count) { return static_cast<int>(random() % static_cast<unsigned>(count)); };
+        std::size_t shared = 0, reused = 0;
+        for (int step = 0; step < 400; ++step)
+        {
+            ++clock_seconds;
+            auto &server = servers[static_cast<std::size_t>(pick(2))];
+            if (pick(50) == 0) { server.reset(); server = std::make_unique<Server>(options); }
+            if (pick(3) == 0) server->look();
+            // Six conversations, more than either server can keep in RAM.
+            auto tokens = prompt(16 + pick(60), pick(6));
+            if (pick(3) == 0) for (std::size_t i = 24; i < tokens.size(); ++i) tokens[i] += 100000;
+            PrefixMatch match;
+            const auto *entry = server->cache().find(tokens, match, false);
+            shared += entry && entry->shared && !entry->ram;
+            ASSERT_EQ(server->start(0, tokens), State::Ready) << server->error();
+            reused += server->seen().hit;
+            ASSERT_NO_FATAL_FAILURE(server->expectSeat(0));
+            (void)server->prefill(0);
+            ASSERT_NO_FATAL_FAILURE(server->expectSeat(0));
+            server->retire(0);
+            if (pick(2)) (void)server->cache().makeRoom(static_cast<std::size_t>(1 + pick(24)));
+        }
+        EXPECT_GT(reused, 80u);
+        EXPECT_GT(shared, 5u) << "the servers must really have used each other's prompts";
     }
 }
 

@@ -16,6 +16,11 @@
  * entry is not written again. Without a disk tier the last pages are dropped
  * and the entry stays usable up to where it now ends.
  *
+ * Other servers. Prompts that a server with the same model and settings has on
+ * disk are entries here too. They are read like stored ones and need no copy of
+ * their own, but the other server decides how long they exist. When one is gone
+ * the entry keeps what RAM holds, or leaves.
+ *
  * Waiting. Disk work never runs on the calling thread. makeRoom(), imageRoom()
  * and load() start it and report that the caller has to wait. poll() installs
  * what has finished. An entry that is being written or read keeps its place;
@@ -82,7 +87,8 @@ public:
     struct Load
     {
         bool finished = false;
-        std::string error; ///< Why the stored prompt is unusable; empty on success.
+        bool gone = false;  ///< Another server removed the prompt first. Look for another match.
+        std::string error;  ///< Why the stored prompt is unusable; empty on success.
     };
 
     struct Entry
@@ -91,6 +97,7 @@ public:
         PrefixContent content;
         std::shared_ptr<const ResidentPrefix> ram; ///< Whole leading pages or the complete prompt; null when all left.
         std::optional<std::uint32_t> stored;       ///< Entry of the store while the complete prompt is on disk.
+        SharedPromptRef shared;                    ///< The same prompt in another server's file, or null.
         std::shared_ptr<Load> load;                ///< The read in flight that extends `ram`.
         int pins = 0;                              ///< Requests that are about to attach this entry.
         bool saving = false;                       ///< A write is in flight.
@@ -99,6 +106,7 @@ public:
 
         int residentRows() const noexcept { return ram ? ram->rows() : 0; }
         std::size_t residentPages() const noexcept { return ram ? ram->framePages() : 0; }
+        bool onDisk() const noexcept { return stored || shared; }
     };
 
     /**
@@ -123,9 +131,11 @@ public:
      * @brief Add the disk tier and take over the prompts an earlier server left. Call last.
      * @param producer prefixProducerIdentity(); 0 starts with an empty file.
      * @param wakeup Called on another thread when poll() has something to do; may be empty.
+     * @param look_interval Shortest time between two looks at the files of other servers.
      * @throws std::invalid_argument When the directory or the quota cannot be used.
      */
-    void bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup);
+    void bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup,
+        std::chrono::milliseconds look_interval = std::chrono::seconds(1));
 
     // ----- Content of running prompts -----
 
@@ -161,6 +171,8 @@ public:
     bool resident(const Entry &entry, PrefixMatch match) const;
     /** @return The entry, or null once it is gone. */
     Entry *entry(std::uint64_t id);
+    /** @brief Ask the disk tier for prompts that other servers have published. poll() brings them. */
+    void lookAround() { if (store_) store_->lookAround(); }
     /** @brief A request attached the entry: renew its priority and keep the longer one. */
     void use(Entry &entry, std::uint64_t start_seconds, RetentionIntent requested);
     /** @brief Protect an entry until a request has attached it. */
@@ -219,8 +231,12 @@ private:
     void cut(Entry &entry, std::size_t pages);
     /** @brief Shorten an entry to what RAM still holds, or remove it when nothing is usable. */
     void truncate(Entry &entry);
-    /** @brief The disk copy is gone: forget it and keep what RAM holds. */
+    /** @brief Remove this server's disk copy. Without another one the entry keeps what RAM holds. */
     void dropStored(Entry &entry);
+    /** @brief No disk copy is left: end the entry where RAM ends. */
+    void leaveDisk(Entry &entry);
+    /** @brief Follow the prompts in the files of other servers. */
+    void syncShared();
     void remove(Entry &entry);
 
     /** @brief Start writing a complete entry. @return False when the disk tier has no place for it. */
@@ -228,12 +244,17 @@ private:
     /** @brief Evict stored prompts that rank below @p entry until @p slots are free, or none at all. */
     bool makeDiskRoom(std::size_t slots, const Entry &entry);
     void adopt(PooledPrefixStore::Found found);
-    /** @return What a stored entry has on disk. */
-    const StoredPrompt &stored(const Entry &entry) const { return store_->prompt(entry.stored.value()); }
+    /** @return Whether pages, logits and states have the sizes this server uses. */
+    bool fits(std::size_t tokens, const StoredPrompt &prompt) const;
+    /** @return What an entry has on disk, in this server's file when it is there. */
+    const StoredPrompt &stored(const Entry &entry) const
+    {
+        return entry.stored ? store_->prompt(*entry.stored) : entry.shared->parts;
+    }
     /** @return Whether the logits after the last token are on disk, in the size this server uses. */
     bool storedTerminal(const Entry &entry) const
     {
-        return entry.stored && vocab_ && stored(entry).terminal && stored(entry).terminal->bytes == vocab_ * sizeof(float);
+        return entry.onDisk() && vocab_ && stored(entry).terminal && stored(entry).terminal->bytes == vocab_ * sizeof(float);
     }
     /** @return Bytes of an entry's pages, logits and recurrent states on disk. */
     std::size_t storedBytes(const Entry &entry) const;
@@ -270,6 +291,7 @@ private:
     std::vector<std::size_t> free_terminal_rows_;
     std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
     std::map<std::uint64_t, Entry> entries_;
+    std::uint64_t shared_revision_ = 0;
     std::unique_ptr<PooledPrefixStore> store_; ///< Destroyed first: its transfers hold rows, images and pages.
 };
 } // namespace llaminar2

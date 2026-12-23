@@ -211,9 +211,8 @@ explicitly, and one device-free test covers the interim refusal.
    directly between frames and the file. `PooledPrefixCache` owns the index,
    the release order (exactly the missing pages, last page first, shared pages
    once) and both directions of movement; a request that needs the disk waits
-   in its seat while the others run. Entries survive a restart. One part is
-   open: servers with one identity use one subdirectory but do not see each
-   other's entries.
+   in its seat while the others run. Entries survive a restart, and servers
+   with one identity read each other's entries. Item 4 is done.
 5. **Pressure (design §9).** The completion plan decides admission, and
    pressure ends in a wait or a refusal. At the pin the plan-based admission
    calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from

@@ -740,6 +740,12 @@ is pinned permanently.
 - Servers that run the same combination share that subdirectory and
   coordinate through a lock, as develop's disk cache does. Servers with
   another model or codec never see each other's files.
+- Each server writes its own file and reads those of the others. The server
+  that wrote a prompt decides when it leaves. Another one that comes too late
+  for it looks for the next match; that is a cache miss, not a failed read.
+- A file without a running server is taken over by the next one that starts.
+  Until then it counts against the quota of the running servers and goes
+  before any prompt of theirs.
 - The store never counts or deletes a file outside its subdirectory.
 - The directory and the quota are validated before the server reports ready.
   Another location is never substituted.

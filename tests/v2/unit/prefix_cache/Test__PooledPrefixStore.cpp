@@ -21,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -89,7 +90,7 @@ struct Store
     {
         store = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{
             .directory = directory, .quota = kFixed + slots * kSlot, .page_bytes = kPage,
-            .producer = producer, .layout = layout, .wakeup = [this] { ++wakeups; }});
+            .producer = producer, .layout = layout, .wakeup = [this] { ++wakeups; }, .look_interval = {}});
     }
     PooledPrefixStore *operator->() const { return store.get(); }
 
@@ -116,7 +117,7 @@ struct Store
             parts.pages.push_back(page < shared_pages ? store->prompt(*shared).pages[page] : put(memory->pages[page]));
         if (!memory->terminal.empty()) parts.terminal = put(memory->terminal);
         for (const auto &[tokens, state] : memory->states) parts.checkpoints.push_back({tokens, put(state)});
-        return store->write(std::move(writes), std::move(parts), [memory, error](const std::string &why) { if (error) *error = why; });
+        return store->write(std::move(writes), std::move(parts), [memory, error](const PooledPrefixStore::Outcome &outcome) { if (error) *error = outcome.error; });
     }
     void finish()
     {
@@ -124,6 +125,16 @@ struct Store
         {
             store->wait();
             (void)store->poll();
+        }
+    }
+    /** @brief Look at the other files and wait for the result. */
+    void look()
+    {
+        store->lookAround();
+        while (store->looking())
+        {
+            (void)store->poll();
+            std::this_thread::yield();
         }
     }
     std::uint32_t saveNow(const Prompt &prompt, std::optional<std::uint32_t> shared = {}, int shared_pages = 0)
@@ -138,7 +149,11 @@ struct Store
     /** @brief Read every part back. @return Empty when each byte equals the original. */
     std::string verify(const Prompt &prompt, std::uint32_t entry)
     {
-        const auto &parts = store->prompt(entry);
+        return verify(prompt, store->prompt(entry), nullptr);
+    }
+    /** @return As above; "gone" when the server that owns @p shared removed it. */
+    std::string verify(const Prompt &prompt, const StoredPrompt &parts, const SharedPromptRef &shared)
+    {
         std::vector<std::pair<StoredExtentRef, std::vector<std::byte>>> all;
         for (std::size_t page = 0; page < prompt.pages.size(); ++page) all.emplace_back(parts.pages.at(page), prompt.pages[page]);
         if (!prompt.terminal.empty()) all.emplace_back(parts.terminal, prompt.terminal);
@@ -153,7 +168,8 @@ struct Store
             auto got = std::make_shared<std::vector<std::byte>>(expected.size());
             std::string error = "not finished";
             const std::span<std::byte> whole(*got);
-            store->read({{extent, {whole.first(1), whole.subspan(1)}}}, [got, &error](const std::string &why) { error = why; });
+            store->read({{extent, {whole.first(1), whole.subspan(1)}}}, shared,
+                [got, &error](const auto &outcome) { error = outcome.gone ? "gone" : outcome.error; });
             finish();
             if (!error.empty()) return error;
             if (*got != expected) return "bytes differ";
@@ -380,24 +396,139 @@ TEST(PooledPrefixStore, DamageIsNeverReturnedAsContent)
     EXPECT_TRUE(Store(dir.path)->takeFound().empty());
 }
 
-/** @test Two live servers never touch each other's file. */
-TEST(PooledPrefixStore, SecondServerUsesItsOwnFile)
+/** @test Running servers write their own files and read each other's prompts. The
+ * owner alone decides how long a prompt exists: when it removes one that another
+ * server still wants to read, that is not an error, and damage still is. */
+TEST(PooledPrefixStore, ServersReadEachOthersPrompts)
 {
     TempDir dir;
-    const auto prompt = makePrompt(1, 2);
-    std::string second_path;
+    Store first(dir.path);
+    const auto early = makePrompt(1, 2);
+    const auto entry = first.saveNow(early);
+    Store second(dir.path);
+    EXPECT_NE(second->path(), first->path());
+    EXPECT_TRUE(second->takeFound().empty());
+    ASSERT_EQ(second->shared().size(), 1u) << "known from the start";
+    const auto late = makePrompt(3, 3);
+    (void)first.saveNow(late);
+    (void)second.saveNow(makePrompt(2, 2));
+    const auto revision = second->sharedRevision();
+    second.look();
+    EXPECT_NE(second->sharedRevision(), revision);
+    ASSERT_EQ(second->shared().size(), 2u);
+    EXPECT_EQ(second->shared()[0]->tokens, late.tokens) << "most recently used first";
+    EXPECT_EQ(second->shared()[1]->tokens, early.tokens);
+    const auto seen = second->shared()[1];
+    EXPECT_EQ(second.verify(early, seen->parts, seen), "");
+    EXPECT_EQ(second.verify(late, second->shared()[0]->parts, second->shared()[0]), "");
+    second.look();
+    EXPECT_EQ(second->shared()[1], seen) << "nothing changed, nothing was read again";
+
+    const auto page = first->offsetOf(first->prompt(entry).pages[0]->slots[0]) + 5;
+    flip(first->path(), page);
+    EXPECT_NE(second.verify(early, seen->parts, seen).find("damaged"), std::string::npos);
+    flip(first->path(), page);
+    // The owner removes the prompt and uses its slots for another one.
+    first->erase(entry);
+    (void)first.saveNow(makePrompt(4, 2));
+    EXPECT_EQ(second.verify(early, seen->parts, seen), "gone");
+    second.look();
+    ASSERT_EQ(second->shared().size(), 2u);
+    EXPECT_EQ(second->shared()[0]->tokens, makePrompt(4, 2).tokens);
+    // Its own file never lists anything of the neighbour.
+    EXPECT_EQ(second->freeSlots(), 40u - 10u);
+}
+
+/** @test The next server of the same kind continues a stopped server's file, the last
+ * used one first. Until then the running servers read it, it counts against their
+ * quota, and it goes before any prompt of theirs when they need its space. */
+TEST(PooledPrefixStore, AbandonedFilesAreContinuedOrGivenUp)
+{
+    TempDir dir;
+    const auto older = makePrompt(1, 2, false), newer = makePrompt(2, 2, false);
+    std::string first_path, second_path;
     {
-        Store first(dir.path);
-        (void)first.saveNow(prompt);
-        Store second(dir.path);
+        Store first(dir.path, 100), second(dir.path, 100);
+        first_path = first->path();
         second_path = second->path();
-        EXPECT_NE(second_path, first->path());
-        EXPECT_TRUE(second->takeFound().empty());
-        (void)second.saveNow(makePrompt(2, 2));
+        (void)first.saveNow(older);
+        (void)second.saveNow(newer);
+        first.look();
+        EXPECT_FALSE(first->dropAbandonedFile()) << "its server is running";
+        EXPECT_EQ(first->freeSlots(), 97u);
     }
-    Store again(dir.path);
-    EXPECT_NE(again->path(), second_path);
-    ASSERT_EQ(again->takeFound().size(), 1u);
+    Store store(dir.path, 100);
+    EXPECT_EQ(store->path(), second_path);
+    const auto found = store->takeFound();
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0].tokens, newer.tokens);
+    ASSERT_EQ(store->shared().size(), 1u);
+    EXPECT_EQ(store.verify(older, store->shared()[0]->parts, store->shared()[0]), "");
+    const auto slots = [&](const std::string &path) { return (std::filesystem::file_size(path) + kSlot - 1) / kSlot; };
+    const auto abandoned = slots(first_path);
+    EXPECT_EQ(store->freeSlots(), 97u - abandoned);
+    {
+        // The other server has looked at the file and reads it. It is free all the same.
+        Store next(dir.path, 100);
+        EXPECT_EQ(next->path(), first_path);
+        ASSERT_EQ(next->takeFound().size(), 1u);
+        store.look();
+        EXPECT_EQ(store->shared().size(), 1u);
+        EXPECT_FALSE(store->dropAbandonedFile());
+        EXPECT_EQ(store->freeSlots(), 97u) << "the file has a server that pays for it";
+    }
+    store.look();
+    const auto reading = store->shared().at(0);
+    EXPECT_EQ(store->freeSlots(), 97u - abandoned);
+    EXPECT_FALSE(store->allocate((97 - abandoned) * kSlot + 1));
+    ASSERT_TRUE(store->dropAbandonedFile());
+    EXPECT_TRUE(store->shared().empty());
+    EXPECT_EQ(store->freeSlots(), 97u);
+    const auto large = makePrompt(3, 60, false);
+    EXPECT_EQ(store.verify(large, store.saveNow(large)), "");
+    EXPECT_FALSE(std::filesystem::exists(first_path));
+    EXPECT_EQ(store.verify(older, reading->parts, reading), "gone") << "no descriptor may keep the space";
+    EXPECT_FALSE(store->dropAbandonedFile());
+
+    // The file of another program is never read, but its space counts as well.
+    std::string foreign;
+    const auto free = store->freeSlots();
+    {
+        Store neighbour(dir.path, 100, /*producer=*/8);
+        foreign = neighbour->path();
+        EXPECT_TRUE(neighbour->takeFound().empty());
+        EXPECT_TRUE(neighbour->shared().empty());
+        (void)neighbour.saveNow(older);
+        store.look();
+        EXPECT_TRUE(store->shared().empty());
+        EXPECT_EQ(store->freeSlots(), free);
+    }
+    store.look();
+    EXPECT_TRUE(store->shared().empty());
+    EXPECT_EQ(store->freeSlots(), free - std::min(free, slots(foreign)));
+    ASSERT_TRUE(store->dropAbandonedFile());
+    (void)store.saveNow(makePrompt(4, 2, false));
+    EXPECT_FALSE(std::filesystem::exists(foreign));
+}
+
+/** @test Only the most recent prompts of another file are listed. The next ones follow
+ * when those leave. */
+TEST(PooledPrefixStore, ListsTheMostRecentPromptsOfAnotherFile)
+{
+    TempDir dir;
+    Store first(dir.path, 900), second(dir.path, 900);
+    std::vector<std::uint32_t> entries;
+    for (int i = 0; i < 260; ++i) entries.push_back(first.saveNow(makePrompt(i, 1, false)));
+    second.look();
+    ASSERT_EQ(second->shared().size(), 256u);
+    EXPECT_EQ(second->shared().front()->parts.used_seconds, 259u);
+    EXPECT_EQ(second->shared().back()->parts.used_seconds, 4u);
+    first->erase(entries[100]);
+    first->erase(entries[200]);
+    (void)first.saveNow(makePrompt(1000, 1, false)); // Runs after the removals.
+    second.look();
+    ASSERT_EQ(second->shared().size(), 256u);
+    EXPECT_EQ(second->shared().back()->parts.used_seconds, 3u);
 }
 
 /**
@@ -562,8 +693,8 @@ TEST(PooledPrefixStore, ReadsOvertakeQueuedWrites)
     gate.reached();
     ASSERT_TRUE(store.save(makePrompt(3, 2), &second));
     auto page = std::make_shared<std::vector<std::byte>>(kPage);
-    store->read({{store->prompt(saved).pages[0], {std::span<std::byte>(*page)}}}, [&, page](const std::string &error) {
-        EXPECT_EQ(error, "");
+    store->read({{store->prompt(saved).pages[0], {std::span<std::byte>(*page)}}}, nullptr, [&, page](const auto &outcome) {
+        EXPECT_TRUE(outcome.ok()) << outcome.error;
         EXPECT_EQ(*page, prompt.pages[0]);
         EXPECT_EQ(first, "");
         order.push_back(second == "queued" ? 1 : 2);
@@ -587,7 +718,8 @@ TEST(PooledPrefixStore, ErasedPromptKeepsItsSlotsWhileARequestReadsIt)
     const auto entry = store.saveNow(prompt);
     auto page = std::make_shared<std::vector<std::byte>>(kPage);
     std::string error = "not finished";
-    store->read({{store->prompt(entry).pages[0], {std::span<std::byte>(*page)}}}, [&error, page](const std::string &why) { error = why; });
+    store->read({{store->prompt(entry).pages[0], {std::span<std::byte>(*page)}}}, nullptr,
+        [&error, page](const auto &outcome) { error = outcome.error; });
     store->erase(entry);
     EXPECT_EQ(store->freeSlots(), 11u);
     (void)store.saveNow(makePrompt(2, 8, false));
@@ -605,7 +737,7 @@ TEST(PooledPrefixStore, ClosingFinishesAcceptedWork)
     {
         Store store(dir.path);
         ASSERT_TRUE(store.save(prompt, nullptr));
-        store->read({}, [&](const std::string &) { handled = true; });
+        store->read({}, nullptr, [&](const auto &) { handled = true; });
     }
     EXPECT_FALSE(handled) << "a handler runs only in poll()";
     Store store(dir.path);

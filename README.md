@@ -509,9 +509,14 @@ complete entries written by the same build on the same CPU instruction set, so
 an upgrade starts with an empty disk cache. If the disk budget was lowered, the
 prompts that no longer fit are dropped. Prompts that were only in RAM are lost.
 A damaged entry fails the one request that needed it, with the reason, and is
-then forgotten. Each running server keeps its entries in one file that never
-grows beyond the budget. A second server with the same model and settings uses
-its own file beside it; the two do not share entries yet.
+then forgotten.
+
+Each running server writes its entries to one file that never grows beyond the
+budget. Servers with the same model and settings also read each other's files:
+a prompt that one of them has moved to disk is a cache hit for the others. The
+file of a stopped server continues with the next one that starts. Until then it
+counts against the budget of the running servers, and it is removed when they
+need the space.
 
 See `llaminar2 serve --help` for the exact syntax.
 

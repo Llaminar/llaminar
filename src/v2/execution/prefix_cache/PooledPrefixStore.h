@@ -24,18 +24,25 @@
  * a read only names content whose write has finished, and its references keep
  * the slots from being reused.
  *
- * Several servers. The file is locked for the life of the store. Another live
- * server with the same directory uses its own numbered file.
+ * Several servers. Each running server writes one file, which it keeps locked.
+ * It also reads the files of the others: lookAround() lists their prompts, and a
+ * read checks digests as always. Another server may remove a prompt at any time,
+ * so such a read can end with the prompt gone, which is not an error. A file that
+ * a stopped server left behind counts against this server's quota. It is taken
+ * over at the next start, or removed when its space is needed.
  */
 #pragma once
 
 #include "execution/prefix_cache/RetentionOwner.h"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,12 +53,16 @@
 
 namespace llaminar2
 {
-/** @brief Immutable bytes on disk. Dropping the last reference frees the slots. */
+/** @brief An open file of page slots. */
+struct PrefixStoreFile;
+
+/** @brief Immutable bytes on disk. Dropping the last reference frees the slots of this store. */
 struct StoredExtent
 {
     std::vector<std::uint32_t> slots;
     std::uint64_t bytes = 0;
     std::uint64_t digest = 0; ///< Valid once the write that fills the extent has finished.
+    std::shared_ptr<const PrefixStoreFile> file; ///< Another server's file, or null for this store's own.
 };
 using StoredExtentRef = std::shared_ptr<const StoredExtent>;
 
@@ -72,6 +83,17 @@ struct StoredPrompt
     std::uint64_t used_seconds = 0;      ///< Wall time from which the retention priority runs.
 };
 
+/** @brief A prompt in the file of another server. It can disappear at any time. */
+struct SharedPrompt
+{
+    std::vector<std::int32_t> tokens;
+    StoredPrompt parts; ///< Without tokens, as PooledPrefixStore::prompt().
+    std::shared_ptr<const PrefixStoreFile> file;
+    std::uint32_t entry = 0;
+    std::uint64_t manifest_digest = 0; ///< Tells this prompt from a later one in the same entry.
+};
+using SharedPromptRef = std::shared_ptr<const SharedPrompt>;
+
 /** @return Identity of the program that computed the cached bytes, or 0 when it cannot be proved. */
 std::uint64_t prefixProducerIdentity();
 
@@ -86,6 +108,7 @@ public:
         std::uint64_t producer = 0;   ///< prefixProducerIdentity(); 0 adopts nothing.
         std::uint64_t layout = 0;     ///< Everything else the bytes depend on.
         std::function<void()> wakeup; ///< Called on the worker thread after each finished write or read.
+        std::chrono::milliseconds look_interval{1000}; ///< Shortest time between two looks at other files.
     };
     /** @brief A prompt that an earlier server left. prompt() has its parts. */
     struct Found
@@ -105,8 +128,15 @@ public:
         StoredExtentRef extent;
         std::vector<std::span<std::byte>> destination;
     };
-    /** @brief Runs in poll(). Owns the memory of the transfer; the text is empty on success. */
-    using Done = std::function<void(const std::string &error)>;
+    /** @brief How a transfer ended. */
+    struct Outcome
+    {
+        std::string error; ///< Empty on success and when the prompt is gone.
+        bool gone = false; ///< The other server removed the prompt; nothing was read.
+        bool ok() const noexcept { return error.empty() && !gone; }
+    };
+    /** @brief Runs in poll(). Owns the memory of the transfer. */
+    using Done = std::function<void(const Outcome &outcome)>;
 
     /** @return Slots a quota provides, or 0 when it cannot hold one page and its manifest. */
     static std::size_t slotCount(std::size_t quota, std::size_t page_bytes) noexcept;
@@ -145,12 +175,26 @@ public:
     const StoredPrompt &prompt(std::uint32_t entry) const { return published_.at(entry).prompt; }
     /** @return Slots that return when exactly these prompts are erased. */
     std::size_t slotsFreedBy(std::span<const std::uint32_t> entries) const;
-    /** @brief Read finished extents and check their digests. */
-    void read(std::vector<Read> reads, Done done);
+    /**
+     * @brief Read finished extents and check their digests.
+     * @param shared The prompt they belong to when it is another server's, else null.
+     */
+    void read(std::vector<Read> reads, SharedPromptRef shared, Done done);
     /** @brief Remove a prompt. The slots that no other prompt and no running read uses are free at once. */
     void erase(std::uint32_t entry);
     /** @brief Update when a stored prompt was last used, so that its rank survives a restart. */
     void touch(std::uint32_t entry, RetentionIntent intent, std::uint64_t used_seconds);
+
+    /** @brief Look for prompts of other servers, at most once per second. poll() installs the result. */
+    void lookAround();
+    /** @return Whether the result of a look is still to come. */
+    bool looking() const noexcept { return looking_; }
+    /** @return The prompts in other files, as last seen, most recently used first. */
+    const std::vector<SharedPromptRef> &shared() const noexcept { return shared_; }
+    /** @return Changes with every result that poll() installs. */
+    std::uint64_t sharedRevision() const noexcept { return shared_revision_; }
+    /** @brief Give up the file of a stopped server to free its space. @return False when there is none. */
+    bool dropAbandonedFile();
 
     /** @brief Run the handler of every finished transfer. @return How many ran. Never blocks. */
     std::size_t poll();
@@ -162,8 +206,9 @@ public:
     void wait() const;
 
     std::size_t slots() const noexcept { return slots_; }
-    std::size_t freeSlots() const noexcept { return free_slots_->size(); }
-    std::size_t usedBytes() const noexcept { return (slots_ - freeSlots()) * slot_bytes_; }
+    /** @return Slots that may be written now. Space of abandoned files is not free. */
+    std::size_t freeSlots() const noexcept { return free_slots_->size() - std::min(free_slots_->size(), abandonedSlots()); }
+    std::size_t usedBytes() const noexcept { return (slots_ - free_slots_->size()) * slot_bytes_; }
     std::size_t slotBytes() const noexcept { return slot_bytes_; }
     const std::string &path() const noexcept { return path_; }
     /** @return Position of one slot in the file. */
@@ -172,42 +217,66 @@ public:
 private:
     struct FileEntry;
     struct Job;
+    struct Neighbour;
+    /** @brief A file without a running server. */
+    struct Abandoned
+    {
+        std::string path;
+        std::size_t slots = 0;
+        std::uint64_t used_seconds = 0;
+    };
+    using File = std::shared_ptr<const PrefixStoreFile>;
     struct Published
     {
         StoredPrompt prompt;
         StoredExtentRef manifest;
     };
-    struct CloseFile { void operator()(int *fd) const noexcept; };
 
-    void lockFile(const std::string &directory);
-    void adopt(std::uint64_t producer, std::uint64_t layout);
-    std::optional<Published> readPrompt(const FileEntry &entry, std::vector<std::weak_ptr<const StoredExtent>> &by_slot);
-    StoredExtentRef claim(std::vector<std::uint32_t> slots, std::uint64_t bytes, std::uint64_t digest,
-        std::vector<std::weak_ptr<const StoredExtent>> &by_slot);
+    void chooseFile();
+    void adopt();
+    /** @brief Turns slot numbers of a manifest into an extent, or null when they cannot be right. */
+    using Claim = std::function<StoredExtentRef(std::vector<std::uint32_t> slots, std::uint64_t bytes, std::uint64_t digest)>;
+    std::optional<Published> readPrompt(const PrefixStoreFile &file, const FileEntry &entry, const Claim &claim) const;
+    void inspectNeighbours();
+    void installNeighbours();
+    std::size_t abandonedSlots() const noexcept;
     std::vector<std::byte> serialize(const StoredPrompt &prompt) const;
 
     void submit(std::unique_ptr<Job> job);
     void run();
     std::string writePrompt(Job &job);
-    std::string readExtents(const Job &job) const;
+    void readExtents(Job &job) const;
+    void removeAbandoned(const std::string &path);
     bool writeEntry(std::uint32_t index, const FileEntry &entry);
     bool sync();
     template <typename Byte, typename Transfer>
     bool transfer(const StoredExtent &extent, const std::vector<std::span<Byte>> &parts, Transfer &&move) const;
 
+    const std::string directory_;
+    const std::uint64_t producer_, layout_;
     std::size_t slot_bytes_ = 0;
     std::size_t slots_ = 0;
     std::string path_;
-    std::unique_ptr<int, CloseFile> file_;
+    File file_;
     /** @brief Shared with every extent, so an extent may outlive the store. */
     std::shared_ptr<std::vector<std::uint32_t>> free_slots_;
     std::vector<std::uint32_t> free_entries_;
     std::vector<Found> found_;
     const std::function<void()> wakeup_;
+    std::vector<SharedPromptRef> shared_;
+    std::vector<Abandoned> abandoned_;
+    std::uint64_t shared_revision_ = 0;
+    std::chrono::steady_clock::time_point looked_{};
+    const std::chrono::milliseconds look_interval_;
+    bool looking_ = false;
     std::vector<Published> published_; ///< Visible prompts by entry; the authority over their slots.
 
     std::vector<FileEntry> table_; ///< Worker thread: the entries as they are on disk.
     bool unsynced_removal_ = false; ///< Worker thread: a cleared entry is not durable yet.
+    std::map<std::string, Neighbour> neighbours_; ///< Worker thread: the other files as last seen.
+    std::vector<SharedPromptRef> found_shared_;   ///< Result of the last look (mutex_).
+    std::vector<Abandoned> found_abandoned_;      ///< Result of the last look (mutex_).
+    bool look_finished_ = false;                  ///< poll() still has to install it (mutex_).
 
     mutable std::mutex mutex_;
     mutable std::condition_variable changed_;

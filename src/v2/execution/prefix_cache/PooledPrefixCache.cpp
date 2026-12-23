@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -104,7 +105,8 @@ void PooledPrefixCache::bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> 
     publishOccupancy();
 }
 
-void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup)
+void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup,
+    std::chrono::milliseconds look_interval)
 {
     if (!entries_.empty() || store_) throw std::logic_error("The disk tier binds once, before the first prompt");
     const auto &pool = instance_.pool().geometry();
@@ -126,6 +128,7 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
         .producer = producer,
         .layout = hashPrefixBytes(layout.data(), layout.size() * sizeof(layout.front())),
         .wakeup = std::move(wakeup),
+        .look_interval = look_interval,
     });
     auto found = store_->takeFound();
     // Least recently used first: the retention order continues where the earlier server left it.
@@ -133,20 +136,14 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
     for (std::size_t i = 0; i < found.size(); ++i)
         if (i < excess) store_->erase(found[i].entry);
         else adopt(std::move(found[i]));
+    syncShared();
     publishOccupancy();
 }
 
 void PooledPrefixCache::adopt(PooledPrefixStore::Found found)
 {
     const auto &prompt = store_->prompt(found.entry);
-    const auto rows = found.tokens.size();
-    bool fits = prompt.pages.size() == pagesFor(rows) && prompt.checkpoints.empty() == !recurrent_ &&
-        (!recurrent_ || recurrent_->capacity());
-    for (std::size_t page = 0; fits && page < prompt.pages.size(); ++page)
-        fits = prompt.pages[page]->bytes == pageBytes(std::min(page_tokens_, rows - page * page_tokens_));
-    for (const auto &checkpoint : prompt.checkpoints)
-        fits = fits && checkpoint.state->bytes == recurrent_->imageBytes();
-    if (!fits)
+    if (!fits(found.tokens.size(), prompt))
     {
         store_->erase(found.entry);
         return;
@@ -161,6 +158,66 @@ void PooledPrefixCache::adopt(PooledPrefixStore::Found found)
     if (!owner_.admit(keyOf(entry.id), entry.content.intent, entry.content.used_seconds, {}, /*live=*/false))
         throw std::logic_error("The prefix cache adopted more prompts than it admits");
     entries_.emplace(entry.id, std::move(entry));
+}
+
+bool PooledPrefixCache::fits(std::size_t tokens, const StoredPrompt &prompt) const
+{
+    bool fits = prompt.pages.size() == pagesFor(tokens) && prompt.checkpoints.empty() == !recurrent_ &&
+        (!recurrent_ || recurrent_->capacity());
+    for (std::size_t page = 0; fits && page < prompt.pages.size(); ++page)
+        fits = prompt.pages[page]->bytes == pageBytes(std::min(page_tokens_, tokens - page * page_tokens_));
+    for (const auto &checkpoint : prompt.checkpoints)
+        fits = fits && checkpoint.state->bytes == recurrent_->imageBytes();
+    return fits;
+}
+
+void PooledPrefixCache::syncShared()
+{
+    if (!store_ || shared_revision_ == store_->sharedRevision()) return;
+    shared_revision_ = store_->sharedRevision();
+    std::set<const SharedPrompt *> present, known;
+    for (const auto &prompt : store_->shared()) present.insert(prompt.get());
+    for (auto next = entries_.begin(); next != entries_.end();)
+    {
+        auto &entry = next++->second; // It may leave below.
+        if (!entry.shared) continue;
+        if (present.contains(entry.shared.get())) known.insert(entry.shared.get());
+        else if (!entry.load) // A read in flight finds out by itself.
+        {
+            entry.shared.reset();
+            if (!entry.stored) leaveDisk(entry);
+        }
+    }
+    // They never displace an entry of this server.
+    const auto room = capacity_ - std::min(capacity_, instance_.forwardSeatCount());
+    for (const auto &prompt : store_->shared())
+    {
+        if (known.contains(prompt.get()) || !fits(prompt->tokens.size(), prompt->parts)) continue;
+        const auto same = std::find_if(entries_.begin(), entries_.end(),
+            [&](const auto &item) { return item.second.content.tokens == prompt->tokens; });
+        if (same != entries_.end())
+        {
+            auto &entry = same->second;
+            if (entry.onDisk() || entry.saving) continue;
+            entry.shared = prompt;
+            for (const auto &checkpoint : prompt->parts.checkpoints)
+                if (const auto at = checkpointAt(entry.content.checkpoints, checkpoint.tokens);
+                    at != entry.content.checkpoints.end() && at->tokens == checkpoint.tokens)
+                    at->stored = true;
+                else entry.content.checkpoints.insert(at, {checkpoint.tokens, {}, true});
+            continue;
+        }
+        if (entries_.size() >= room) break;
+        Entry entry;
+        entry.id = next_id_++;
+        entry.shared = prompt;
+        entry.content.tokens = prompt->tokens;
+        entry.content.intent = prompt->parts.intent;
+        entry.content.used_seconds = prompt->parts.used_seconds;
+        for (const auto &checkpoint : prompt->parts.checkpoints) entry.content.checkpoints.push_back({checkpoint.tokens, {}, true});
+        if (!owner_.admit(keyOf(entry.id), entry.content.intent, entry.content.used_seconds, {}, /*live=*/false)) break;
+        entries_.emplace(entry.id, std::move(entry));
+    }
 }
 
 std::size_t PooledPrefixCache::storedBytes(const Entry &entry) const
@@ -254,7 +311,7 @@ bool PooledPrefixCache::dropImage(bool clean, bool for_prompt_end)
             {
                 checkpoints.erase(victim);
                 count("pooled_checkpoint_drops");
-                if (!entry->stored) truncate(*entry);
+                if (!entry->onDisk()) truncate(*entry);
             }
             return true;
         }
@@ -305,7 +362,7 @@ void PooledPrefixCache::expectImages(std::size_t wanted)
         std::size_t held = 0;
         for (const auto &checkpoint : entry.content.checkpoints)
             held += checkpoint.image && (entry.saving || checkpoint.image.use_count() == 1);
-        if (held && (entry.stored || entry.saving || (!entry.unsavable && save(entry)))) free += held;
+        if (held && (entry.onDisk() || entry.saving || (!entry.unsavable && save(entry)))) free += held;
         return false;
     });
 }
@@ -318,7 +375,7 @@ PooledPrefixCache::Room PooledPrefixCache::imageRoom(const Entry &entry, PrefixM
     if (store_ && visitVictims([&](Entry &idle) {
             const bool held = std::any_of(idle.content.checkpoints.begin(), idle.content.checkpoints.end(),
                 [](const auto &checkpoint) { return checkpoint.image != nullptr; });
-            return held && !idle.stored && (idle.saving || (!idle.unsavable && save(idle)));
+            return held && !idle.onDisk() && (idle.saving || (!idle.unsavable && save(idle)));
         }))
         return Room::Waiting;
     return dropImage(false, false) ? Room::Ready : Room::None;
@@ -408,7 +465,11 @@ bool PooledPrefixCache::reserve(std::size_t running)
     while (entries_.size() + running > capacity_)
     {
         const auto idle = victims();
-        const auto victim = std::find_if(idle.begin(), idle.end(), [](const Entry *entry) { return !entry->saving; });
+        // An entry that only another server has costs nothing to forget.
+        auto victim = std::find_if(idle.begin(), idle.end(),
+            [](const Entry *entry) { return entry->shared && !entry->ram && !entry->stored; });
+        if (victim == idle.end())
+            victim = std::find_if(idle.begin(), idle.end(), [](const Entry *entry) { return !entry->saving; });
         if (victim == idle.end()) return false;
         remove(**victim);
     }
@@ -536,7 +597,7 @@ PooledPrefixCache::Room PooledPrefixCache::makeRoom(std::size_t frames)
         ram.reset();
         auto *entry = this->entry(id); // Saving one entry can remove another.
         if (!entry || pages >= entry->residentPages()) continue;
-        if (store_ && !entry->stored && !entry->unsavable && (entry->saving || save(*entry)))
+        if (store_ && !entry->onDisk() && !entry->unsavable && (entry->saving || save(*entry)))
         {
             waiting = true; // Its pages leave when the caller asks again after the write.
             continue;
@@ -557,7 +618,7 @@ void PooledPrefixCache::cut(Entry &entry, std::size_t pages)
     std::optional<ResidentPrefix> head;
     if (pages) head = entry.ram->firstPages(pages);
     entry.ram = head ? std::make_shared<const ResidentPrefix>(std::move(*head)) : nullptr;
-    const bool stored = entry.stored.has_value();
+    const bool stored = entry.onDisk();
     if (stored)
     {
         observeRam(PrefixTierEvent::Demotion, bytes);
@@ -604,6 +665,11 @@ void PooledPrefixCache::dropStored(Entry &entry)
 {
     observeDisk(PrefixTierEvent::Eviction, storedBytes(entry));
     store_->erase(*std::exchange(entry.stored, std::nullopt));
+    if (!entry.shared) leaveDisk(entry);
+}
+
+void PooledPrefixCache::leaveDisk(Entry &entry)
+{
     for (auto &checkpoint : entry.content.checkpoints) checkpoint.stored = false;
     std::erase_if(entry.content.checkpoints, [](const auto &checkpoint) { return !checkpoint.image; });
     truncate(entry);
@@ -646,6 +712,8 @@ void PooledPrefixCache::noteCopies(const ResidentPrefix &ram, const std::vector<
 
 bool PooledPrefixCache::makeDiskRoom(std::size_t slots, const Entry &entry)
 {
+    // The files of stopped servers go before any prompt of this one.
+    while (store_->freeSlots() < slots && store_->dropAbandonedFile()) {}
     const auto free = store_->freeSlots();
     if (free >= slots) return true;
     std::vector<Entry *> evicted;
@@ -717,15 +785,15 @@ bool PooledPrefixCache::save(Entry &entry)
         if (auto &state = prompt.checkpoints[i].state; !state)
             state = write({recurrent_->bytes(content.checkpoints[i].image)}, recurrent_->imageBytes());
 
-    const auto stored = store_->write(std::move(writes), std::move(prompt), [this, saving](const std::string &error) {
+    const auto stored = store_->write(std::move(writes), std::move(prompt), [this, saving](const PooledPrefixStore::Outcome &outcome) {
         auto &entry = *this->entry(saving->id); // It cannot leave while it is being saved.
         entry.saving = false;
-        if (!error.empty())
+        if (!outcome.ok())
         {
             // The disk is optional. Running requests get the pages, and the
             // prompt is lost only when they really need them.
             entry.unsavable = true;
-            LOG_WARN("[PooledPrefixCache] A cached prompt could not move to disk: " << error);
+            LOG_WARN("[PooledPrefixCache] A cached prompt could not move to disk: " << outcome.error);
             count("pooled_disk_write_failures");
             return;
         }
@@ -758,7 +826,7 @@ std::size_t PooledPrefixCache::missingPages(const Entry &entry, PrefixMatch matc
 std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, PrefixMatch match)
 {
     if (entry.load) return entry.load;
-    if (!entry.stored) throw std::logic_error("Only a stored prompt can be loaded");
+    if (!entry.onDisk()) throw std::logic_error("Only a stored prompt can be loaded");
     /** @brief The memory the read fills, invisible until it has finished. */
     struct Incoming
     {
@@ -796,18 +864,23 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
         }
     auto load = std::make_shared<Load>();
     entry.load = load;
-    store_->read(std::move(reads), [this, id = entry.id, incoming, load](const std::string &error) {
+    const auto from = entry.stored ? nullptr : entry.shared;
+    store_->read(std::move(reads), from, [this, id = entry.id, incoming, load, from](const PooledPrefixStore::Outcome &outcome) {
         load->finished = true;
         auto &entry = *this->entry(id); // It cannot leave while it is being read.
         entry.load.reset();
-        if (!error.empty())
+        if (!outcome.ok())
         {
-            // The request that needed the stored copy reports why it is
-            // unusable. The next one for the same prompt computes it again.
-            load->error = error;
-            LOG_WARN("[PooledPrefixCache] Dropped a cached prompt from disk: " << error);
-            count("pooled_damaged_discards");
-            dropStored(entry);
+            // The request that needed a damaged copy reports it. The next one
+            // for the same prompt computes it again. A prompt that another
+            // server removed was simply cached too long ago.
+            load->gone = outcome.gone;
+            load->error = outcome.error;
+            if (!outcome.gone) LOG_WARN("[PooledPrefixCache] Dropped a cached prompt from disk: " << outcome.error);
+            count(outcome.gone ? "pooled_shared_losses" : "pooled_damaged_discards");
+            if (!from) return dropStored(entry);
+            entry.shared.reset();
+            if (!entry.stored) leaveDisk(entry);
             return;
         }
         if (incoming->pages)
@@ -815,12 +888,12 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
             auto ram = incoming->pages->commit();
             if (!ram) throw std::logic_error("The page table has no root for a loaded prompt");
             entry.ram = std::make_shared<const ResidentPrefix>(std::move(*ram));
-            noteCopies(*entry.ram, stored(entry).pages);
+            if (!from) noteCopies(*entry.ram, stored(entry).pages);
         }
         if (incoming->terminal) entry.content.terminal = std::move(incoming->terminal);
         if (auto &[tokens, image, on_disk] = incoming->checkpoint; image)
         {
-            image->stored = storedState(entry, tokens);
+            if (!from) image->stored = storedState(entry, tokens);
             checkpointAt(entry.content.checkpoints, tokens)->image = std::move(image);
         }
         observeDisk(PrefixTierEvent::Read, incoming->bytes);
@@ -831,7 +904,10 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
 
 bool PooledPrefixCache::poll()
 {
-    if (!store_ || !store_->poll()) return false;
+    if (!store_) return false;
+    const bool finished = store_->poll();
+    syncShared();
+    if (!finished) return false;
     publishOccupancy();
     return true;
 }
