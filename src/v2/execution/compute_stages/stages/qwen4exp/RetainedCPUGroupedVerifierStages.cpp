@@ -227,22 +227,9 @@ namespace
     inline void applyAttentionOutputGateRange(
         const float *gate, const float *attn, float *out, size_t n) noexcept
     {
-        size_t i = 0;
-#if defined(__AVX512F__)
-        const __m512 one = _mm512_set1_ps(1.0f);
-        for (; i + 16 <= n; i += 16)
-        {
-            alignas(64) float g_vals[16];
-            _mm512_store_ps(g_vals, _mm512_loadu_ps(gate + i));
-            alignas(64) float exp_neg[16];
-            for (int j = 0; j < 16; ++j)
-                exp_neg[j] = std::exp(-g_vals[j]);
-            const __m512 sig = _mm512_div_ps(one, _mm512_add_ps(one, _mm512_load_ps(exp_neg)));
-            _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(attn + i), sig));
-        }
-#endif
-        for (; i < n; ++i)
-            out[i] = attn[i] / (1.0f + std::exp(-gate[i]));
+        // Share the exact ISA-dispatched sigmoid-gate implementation with M=1
+        // RetainedCPUQSAAttentionStage for 0-ULP grouped verifier equivalence.
+        applyCPUAttentionOutputGateRange(gate, attn, out, n);
     }
 
     inline void applySharedGateAddSlice(
@@ -3039,10 +3026,12 @@ namespace
                 {
                     if (r.has_retain)
                     {
-                        qsa_kernels_->retainCandidates(
-                            {r.ret_raw_key, r.ret_dst_key, &r.ret_replay_ptr->live_rows,
-                             r.ret_copied_bytes, decl_.retain_stage->rowCapacity, r.ret_counters},
-                            nullptr);
+                        OMP_SINGLE([&]() {
+                            qsa_kernels_->retainCandidates(
+                                {r.ret_raw_key, r.ret_dst_key, &r.ret_replay_ptr->live_rows,
+                                 r.ret_copied_bytes, decl_.retain_stage->rowCapacity, r.ret_counters},
+                                nullptr);
+                        });
                     }
                     qsa_kernels_->indexer(r.indexer_args, nullptr);
 
@@ -3408,9 +3397,13 @@ namespace
             r.shared_in_policy = r.shared_all_native
                 ? shared_gate_.native_engine->packedWeights().numerical_policy
                 : CPUProjectionNumericalPolicy::BackendNative;
+            // Fuse only when the shared expert consumes the GPU-aligned router Q8 row:
+            // this is the exact serial M=1 fusion contract (RetainedCPUFFNStage). Other
+            // shared-input policies keep the separate shared expert to stay byte-identical.
             r.fuse_shared_into_routed =
                 decl_.routed.has_value() && r.shared_all_native &&
                 r.sh_inter == decl_.routed->expert_intermediate &&
+                r.shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
                 decl_.routed->swiglu_activation.operandLimit() == 0.0f &&
                 shared_gate_.native_engine->packedWeights().numerical_policy ==
                     shared_up_.native_engine->packedWeights().numerical_policy;
@@ -3484,22 +3477,89 @@ namespace
                     const int e_start = tp_sharded_router_ ? (tp_rank_ * local_experts) : 0;
                     float *dst_logits = tp_sharded_router_ ? local_router_logits_.data() : router_logits_.data();
 
-#pragma omp for schedule(static)
-                    for (int le = 0; le < local_experts; ++le)
+                    // Mirror the serial M=1 router arithmetic exactly (RetainedCPUFFNStage):
+                    // FP16 gates consume the FP16-RNE-rounded activation; FP16/BF16 use the
+                    // 1x4 GPU-aligned kernel when the M=1 path does; FP32 uses vec_dot(_four_rows).
+                    const float *act_rows = r.mixed_ptr;
+                    if (r.gate_type == TensorType::FP16)
                     {
-                        const int e = e_start + le;
-                        const size_t w_off = static_cast<size_t>(e) * static_cast<size_t>(r.d_model);
+#pragma omp for schedule(static)
                         for (int row = 0; row < live; ++row)
                         {
-                            const float *in_row = r.mixed_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
-                            float logit = 0.0f;
-                            if (r.gate_type == TensorType::FP32)
-                                logit = dotFP32SerialFMA(in_row, static_cast<const float *>(r.router_gate_data) + w_off, r.d_model);
-                            else if (r.gate_type == TensorType::FP16)
-                                logit = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(in_row, r.router_gate_data, w_off, r.d_model, r.isa);
+                            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
+                            gemm::round_fp32_to_fp16_rne_as_fp32_range(
+                                r.mixed_ptr + off, rounded_a_rows_.data() + off, 0, r.d_model, r.isa);
+                        }
+                        act_rows = rounded_a_rows_.data();
+                    }
+                    const size_t lstride = static_cast<size_t>(local_experts);
+                    bool quad_done = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (r.gate_type != TensorType::FP32 && r.isa >= ISALevel::AVX512 &&
+                        (r.d_model % 256) == 0 && (local_experts % 4) == 0)
+                    {
+                        const int n_quads = local_experts / 4;
+                        const int tasks = n_quads * live;
+#pragma omp for schedule(static)
+                        for (int t = 0; t < tasks; ++t)
+                        {
+                            const int q = t / live;
+                            const int row = t % live;
+                            const int e0 = e_start + q * 4;
+                            const float *in_row = act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
+                            float *dst = dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4);
+                            if (r.gate_type == TensorType::FP16)
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
+                                    in_row, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
                             else
-                                logit = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(in_row, r.router_gate_data, w_off, r.d_model, r.isa);
-                            dst_logits[static_cast<size_t>(row) * static_cast<size_t>(local_experts) + static_cast<size_t>(le)] = logit;
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    in_row, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                        }
+                        quad_done = true;
+                    }
+#endif
+                    if (!quad_done && r.gate_type == TensorType::FP32 && (local_experts % 4) == 0)
+                    {
+                        const float *w_fp32 = static_cast<const float *>(r.router_gate_data);
+                        const int n_quads = local_experts / 4;
+                        const int tasks = n_quads * live;
+#pragma omp for schedule(static)
+                        for (int t = 0; t < tasks; ++t)
+                        {
+                            const int q = t / live;
+                            const int row = t % live;
+                            const int e0 = e_start + q * 4;
+                            alignas(16) float tmp4[4];
+                            primitives::vec_dot_four_rows(
+                                act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
+                                w_fp32 + static_cast<size_t>(e0) * static_cast<size_t>(r.d_model),
+                                r.d_model, static_cast<std::size_t>(r.d_model), tmp4, 1u);
+                            std::memcpy(dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4),
+                                        tmp4, 4u * sizeof(float));
+                        }
+                        quad_done = true;
+                    }
+                    if (!quad_done)
+                    {
+#pragma omp for schedule(static)
+                        for (int le = 0; le < local_experts; ++le)
+                        {
+                            const int e = e_start + le;
+                            const size_t w_off = static_cast<size_t>(e) * static_cast<size_t>(r.d_model);
+                            for (int row = 0; row < live; ++row)
+                            {
+                                const float *in_row = act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
+                                float logit = 0.0f;
+                                if (r.gate_type == TensorType::FP32)
+                                    logit = primitives::vec_dot(static_cast<const float *>(r.router_gate_data) + w_off, in_row, r.d_model);
+                                else if (r.gate_type == TensorType::FP16)
+                                    logit = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(in_row, r.router_gate_data, w_off, r.d_model, r.isa);
+                                else
+                                    logit = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(in_row, r.router_gate_data, w_off, r.d_model, r.isa);
+                                dst_logits[static_cast<size_t>(row) * lstride + static_cast<size_t>(le)] = logit;
+                            }
                         }
                     }
 
@@ -3665,9 +3725,11 @@ namespace
 #pragma omp for schedule(static)
                             for (int row = 0; row < live; ++row)
                             {
-                                const float logit = dotFP32SerialFMA(
+                                // Exact M=1 shared-gate arithmetic: vec_dot(shared_gate_inp, mixed).
+                                const float logit = primitives::vec_dot(
+                                    r.shared_gate_inp_ptr,
                                     r.mixed_ptr + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
-                                    r.shared_gate_inp_ptr, r.d_model);
+                                    r.d_model);
                                 shared_gate_scalars_[static_cast<size_t>(row)] = 1.0f / (1.0f + std::exp(-logit));
                             }
                         }
