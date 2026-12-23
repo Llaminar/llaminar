@@ -890,9 +890,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             if (p.flow)
             {
                 // The graph chose this layout from the device. The loaded kernel must now really have a resident block for every job.
-                const auto &bound = std::get<PreSumArguments>(p.preSum).ingress;
-                const auto roles = decode_flow::PreAttentionSchedule::of(p.liveOutputBlocks, p.indexed ? static_cast<unsigned>(bound.indexFinish.heads) : 0u,
-                    static_cast<unsigned>(bound.normalized.projections[0].columns));
+                const auto roles = decode_flow::PreAttentionSchedule::of(p.liveOutputBlocks, p.indexed ? 64u : 0u);
                 if (!roles.admits(static_cast<unsigned>(a.heads)))
                     throw std::invalid_argument("DeepSeek-V4 pre-attention dataflow lost the residency that its layout was admitted with");
             }

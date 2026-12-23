@@ -225,7 +225,7 @@ namespace
             float x[16];
 #pragma unroll
             for (unsigned j = 0; j < 16; ++j) x[j] = memory.residual.collapsed[t + 256u * j];
-            const float inverse = residual::inverseRMS(h, x, s.chains);
+            const float inverse = residual::inverseRMS(h, memory.residual.square[t], s.chains);
 #pragma unroll
             for (unsigned j = 0; j < 16; ++j) x[j] = x[j] * inverse * gain[j];
             held_columns::awaitAllBut<0>();
@@ -261,14 +261,9 @@ namespace
             float value[4], x[4], peak = 1e-4f;
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[i] = collapsed[group * 128u + lane + i * 32u];
-            {
-                float all[16];
+            const float inverse = residual::inverseRMS(a.read, memory.residual.square[threadIdx.x], s.chains);
 #pragma unroll
-                for (unsigned k = 0; k < 16; ++k) all[k] = collapsed[threadIdx.x + 256u * k];
-                const float inverse = residual::inverseRMS(a.read, all, s.chains);
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i) value[i] = value[i] * inverse * gain[i];
-            }
+            for (unsigned i = 0; i < 4; ++i) value[i] = value[i] * inverse * gain[i];
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
             {

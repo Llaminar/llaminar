@@ -56,30 +56,47 @@ TEST(DeepSeekV4DecodeFlow, PreAttentionRangesCoverTheGrid)
         bool admitted = false;
         for (unsigned grid = 0; grid <= 512u; ++grid)
         {
-            const auto s = Schedule::of(grid, indexHeads, 1024u);
+            const auto s = Schedule::of(grid, indexHeads);
             const bool now = s.admits(32u);
             EXPECT_TRUE(now || !admitted) << "a larger grid was refused: " << grid;
             admitted = now;
             if (!now) continue;
             EXPECT_GE(grid, Schedule::kMinimumGrid);
-            EXPECT_EQ(s.early + s.row + s.query + 1u, grid);
+            EXPECT_EQ(s.early + Schedule::kRowBlocks + s.query, grid);
             EXPECT_EQ(s.attention + Schedule::kOutputBlocks, grid);
             EXPECT_GE(s.early, kResidualWorkers);
             EXPECT_GE(s.early, indexHeads + 1u);
-            EXPECT_GE(s.row * Schedule::kRowColumns, 1024u) << "query A must be held completely";
             EXPECT_LT(64u, s.keyBlocks()) << "two merge blocks per head, and one key block that has nothing to merge";
-            EXPECT_GE(s.attention, s.early) << "an early block must not own output columns: it would load them too late";
+            // Every panel of both query matrices has one owner.
+            std::vector<unsigned> panels(s.panels());
+            for (unsigned b = s.early + Schedule::kRowBlocks; b < grid; ++b)
+                for (unsigned n = s.holder(b); n < s.panels(); n += s.query) ++panels[n];
+            EXPECT_TRUE(std::all_of(panels.begin(), panels.end(), [](unsigned n) { return n == 1u; })) << grid;
+            // Every column of the output projection has one owner, in order, and no share crosses a block of 128 weights, which has one factor.
+            unsigned next = 0;
+            for (unsigned b = 0; b < grid; ++b)
+                if (const ColumnRange own = s.outputColumns(b); own.count)
+                {
+                    ASSERT_EQ(own.first, next) << grid << " block " << b;
+                    EXPECT_EQ(own.first / 128u, (own.first + own.count - 1u) / 128u);
+                    next += own.count;
+                }
+            EXPECT_EQ(next, 4096u) << grid;
+            // Side jobs run on output blocks behind the row blocks, and never on a block that finishes a query head.
+            EXPECT_GE(s.firstJob(), s.attention);
+            EXPECT_GE(s.firstJob(), s.early + Schedule::kRowBlocks);
+            EXPECT_GE(s.holder(s.firstJob() + Schedule::kJobs - 1u), 32u);
         }
         EXPECT_TRUE(admitted);
-        EXPECT_FALSE(Schedule::of(3u * 114u, indexHeads, 1024u).admits(32u)) << "114 SMs use the general program";
-        EXPECT_TRUE(Schedule::of(3u * 132u, indexHeads, 1024u).admits(32u));
+        EXPECT_FALSE(Schedule::of(3u * 114u, indexHeads).admits(32u)) << "114 SMs use the general program";
+        EXPECT_TRUE(Schedule::of(3u * 132u, indexHeads).admits(32u));
     }
 }
 
 /** @test Neighbouring shares cover every column once, whatever the numbers, and differ by one column at most. */
 TEST(DeepSeekV4DecodeFlow, OwnersShareColumnsEvenly)
 {
-    for (const auto &[owners, columns] : {std::pair{256u, 1024u}, {256u, 64u}, {792u, 4096u}, {2128u, 16384u}, {1616u, 8192u}, {1616u, 16384u}, {7u, 3u}})
+    for (const auto &[owners, columns] : {std::pair{192u, 1024u}, {192u, 512u}, {192u, 64u}, {7u, 3u}})
     {
         unsigned next = 0, least = ~0u, most = 0;
         for (unsigned owner = 0; owner < owners; ++owner)
@@ -95,25 +112,22 @@ TEST(DeepSeekV4DecodeFlow, OwnersShareColumnsEvenly)
     }
 }
 
-/** Matrices of the normalized row in the order of the flow. Exact ones take one unit of 4 KB per column, the others two. */
+/** Matrices of the normalized row that exist as BF16 only, in the order of the flow. */
 struct RowList
 {
-    struct Entry { unsigned columns; bool exact; unsigned group; };
+    struct Entry { unsigned columns; unsigned group; };
     std::vector<Entry> entries;
     unsigned count() const { return unsigned(entries.size()); }
     unsigned columns(unsigned m) const { return entries[m].columns; }
-    bool isExact(unsigned m) const { return entries[m].exact; }
     unsigned group(unsigned m) const { return entries[m].group; }
 };
 
 /** @test The lists of all teams name every column and every unit of its weights exactly once, in order, and fit the shared memory of a block. */
 TEST(DeepSeekV4DecodeFlow, TeamsProjectEveryColumnOnce)
 {
-    const RowList window{{{1024, true, 0}, {512, true, 2}}};
-    const RowList exhaustive{{{1024, true, 0}, {512, true, 2}, {512, false, 3}, {512, false, 3}}};
-    const RowList selected{{{1024, true, 0}, {256, false, 1}, {256, false, 1}, {64, false, 1}, {512, true, 2}, {1024, false, 3}, {1024, false, 3}}};
-    const RowList output{{{4096, true, 0}}};
-    for (const auto &[list, owners] : {std::pair{&window, 256u}, {&exhaustive, 256u}, {&selected, 256u}, {&output, 2u * 396u}, {&output, 2u * 387u}})
+    const RowList exhaustive{{{512, 2}, {512, 2}}};
+    const RowList selected{{{64, 0}, {256, 1}, {256, 1}, {1024, 2}, {1024, 2}}};
+    for (const auto &[list, owners] : {std::pair{&exhaustive, 192u}, {&selected, 192u}})
     {
         std::vector<std::vector<unsigned>> columns(list->count()), units(list->count());
         for (unsigned m = 0; m < list->count(); ++m)
@@ -131,11 +145,11 @@ TEST(DeepSeekV4DecodeFlow, TeamsProjectEveryColumnOnce)
                 if (e.column != TeamEntry::kNone)
                 {
                     ASSERT_EQ(at, column++) << "a gap in the list";
-                    const unsigned m = e.column & 15u, first = e.column >> 4 & 31u;
+                    const unsigned m = e.column & 15u;
                     ++columns[m][e.column >> 16];
                     // The units of a column follow each other and name the same column.
-                    for (unsigned h = 0; h < (list->isExact(m) ? 1u : 2u); ++h)
-                        ASSERT_EQ(TeamEntry::of(*list, owner, owners, first + h).unit, m | h << 4 | (e.column >> 16) << 8);
+                    for (unsigned h = 0; h < 2u; ++h)
+                        ASSERT_EQ(TeamEntry::of(*list, owner, owners, 2u * at + h).unit, m | h << 4 | (e.column >> 16) << 8);
                 }
                 if (e.unit != TeamEntry::kNone)
                 {
@@ -156,7 +170,7 @@ TEST(DeepSeekV4DecodeFlow, TeamsProjectEveryColumnOnce)
         for (unsigned m = 0; m < list->count(); ++m)
         {
             EXPECT_TRUE(std::all_of(columns[m].begin(), columns[m].end(), [](unsigned n) { return n == 1u; })) << "matrix " << m;
-            for (std::size_t u = 0; u < units[m].size(); ++u) ASSERT_EQ(units[m][u], list->isExact(m) && u % 2u ? 0u : 1u) << "matrix " << m << " unit " << u;
+            for (std::size_t u = 0; u < units[m].size(); ++u) ASSERT_EQ(units[m][u], 1u) << "matrix " << m << " unit " << u;
         }
     }
 }
@@ -168,25 +182,6 @@ TEST(DeepSeekV4DecodeFlow, AdmitsDevicesWithEnoughProcessors)
     for (int sms : {129, 132, 148}) EXPECT_TRUE(admitsDevice(9, 0, sms)) << sms;
     for (int major : {8, 10, 12}) EXPECT_FALSE(admitsDevice(major, 0, 132));
     EXPECT_FALSE(admitsDevice(9, 1, 132));
-}
-
-/** @test Holder numbers are unique: two blocks with the same number would project the same columns and leave others out. */
-TEST(DeepSeekV4DecodeFlow, EveryQueryHolderHasItsOwnNumber)
-{
-    for (const unsigned indexHeads : {0u, 64u})
-    {
-        const auto s = PreAttentionSchedule::of(396u, indexHeads, 1024u);
-        std::vector<unsigned> seen(s.holders());
-        for (unsigned worker = 0; worker < s.query; ++worker) ++seen[worker];
-        if (!s.shortlist)
-            for (unsigned b = 0; b < s.early; ++b)
-                if (b != 1u) // finishes the raw row
-                {
-                    ASSERT_LT(s.holder(b), seen.size());
-                    ++seen[s.holder(b)];
-                }
-        EXPECT_TRUE(std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1u; })) << indexHeads << " index heads";
-    }
 }
 
 /** @test Every router row, half tile and stripe has one block, and single jobs do not meet on a block that is on the critical path. */

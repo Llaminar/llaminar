@@ -21,6 +21,7 @@
 #include "CUDADeepSeekV4FlowShortlist.cuh"
 #include "CUDADeepSeekV4FlowSignals.cuh"
 #include "CUDADeepSeekV4FlowColumns.cuh"
+#include "CUDADeepSeekV4FlowPanel.cuh"
 #include "CUDADeepSeekV4FlowResidual.cuh"
 #include "CUDADeepSeekV4PreSumDevice.cuh"
 
@@ -31,7 +32,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     namespace sparse = cuda_detail::pre_sum;
     enum Event : unsigned
     {
-        Hidden, QueryA, IndexState, RawState, States, IndexCommit, IndexQuery, IndexHeads, Scores, QueryB, Heads, Fold,
+        Hidden, QueryA, RawState, IndexWeights, IndexState, States, IndexCommit, IndexQuery, IndexHeads, Scores, QueryB, Heads, Fold,
         RawReady, Picking, EntryReady, Logits, Values, Merged, LowRank, EventCount
     };
     static_assert(EventCount <= flow::Signals::kEvents);
@@ -41,100 +42,50 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     using Weights = decode_flow::PreAttentionWeights;
     using held::issueWord;
 
-    // ---------------------------------------------------------------------------------------------- projections of the normalized row
-    /** @brief They come in the order in which somebody waits for them: query A, state of the shortlist, raw row, states of the compressors. */
-    template <bool Selected> struct RowMatrices
+    // ---------------------------------------------------------------------------------------------- projections
+    using held_panel::Panel;
+    /** @brief The matrices of the compressors and of the shortlist weights exist as BF16 only. They come in the order in which somebody waits for them. */
+    template <bool Selected> struct StateMatrices
     {
         const DecodeIngressArgs &args;
-        const Weights &exact;
-        __device__ __forceinline__ unsigned index(unsigned m) const { return Selected ? 0x3216540u >> 4u * m & 15u : m; }
-        __device__ __forceinline__ unsigned count() const { return args.normalized.count; }
+        __device__ __forceinline__ unsigned index(unsigned m) const { return Selected ? 0x32654u >> 4u * m & 15u : m + 2u; }
+        __device__ __forceinline__ unsigned count() const { return args.normalized.count - 2u; }
         __device__ __forceinline__ unsigned columns(unsigned m) const { return unsigned(args.normalized.projections[index(m)].columns); }
-        __device__ __forceinline__ bool isExact(unsigned m) const { return index(m) < 2u; }
-        __device__ __forceinline__ unsigned group(unsigned m) const { return Selected ? (m < 1u ? 0u : m < 4u ? 1u : m < 5u ? 2u : 3u) : (m < 1u ? 0u : m < 2u ? 2u : 3u); }
+        __device__ __forceinline__ unsigned group(unsigned m) const { return Selected ? (m + 1u) >> 1 : 2u; } // weights, state of the shortlist, state of the entries
         __device__ __forceinline__ held::Matrix operator()(unsigned m) const
         {
-            const unsigned j = index(m);
-            const auto &p = args.normalized.projections[j];
-            const auto &e = j ? exact.rawKV : exact.queryA;
-            return {j < 2u ? e.codes : static_cast<const std::uint8_t *>(p.floatingWeights), j < 2u ? e.exponents : nullptr, p.output, unsigned(p.columns)};
+            const auto &p = args.normalized.projections[index(m)];
+            return {static_cast<const std::uint8_t *>(p.floatingWeights), p.output};
         }
-    };
-    /** @brief The output projection is one matrix. */
-    struct OutputMatrix
-    {
-        const Weights &exact;
-        __device__ __forceinline__ unsigned count() const { return 1u; }
-        __device__ __forceinline__ unsigned columns(unsigned) const { return 4096u; }
-        __device__ __forceinline__ bool isExact(unsigned) const { return true; }
-        __device__ __forceinline__ unsigned group(unsigned) const { return 0u; }
-        __device__ __forceinline__ held::Matrix operator()(unsigned) const { return {exact.outputB.codes, exact.outputB.exponents, nullptr, 4096u}; }
-    };
-
-    // ---------------------------------------------------------------------------------------------- query columns
-    // K = 1024: one warp projects one column at a time.
-    struct QueryBank
-    {
-        static constexpr unsigned kSlots = 8; ///< Columns per warp that wait. Without a shortlist that is the whole share, with one it is at least the index query.
-        unsigned char ring[8][kSlots][1024];
-        float row[1024]; ///< Normalized query A.
-        float sum[256];
-        struct Share
-        {
-            decode_flow::ColumnRange lead, main;
-        } share[8]; ///< What each warp projects.
     };
     /**
-     * @brief Write down the columns of every warp: neighbours of the index query, then neighbours of query B. The shortlist runs while query B is
-     * still being projected.
+     * @brief One panel of query A or of the raw row: sixteen columns.
+     * @param received Runs behind the loads that need no input.
+     * @return Factor that normalizes the hidden row.
      */
-    __device__ __forceinline__ void planQuery(const DecodeIngressArgs &args, const Schedule &roles, unsigned holder, QueryBank &s)
+    template <class Received>
+    __device__ __forceinline__ float projectHidden(const HCReadArgs &read, const residual::Packets &packets, const decode_flow::ExactMatrix &m, unsigned number, float *output,
+                                                   Panel &s, const Received &received)
     {
-        const unsigned owner = holder * 8u + (threadIdx.x >> 5), owners = roles.holders() * 8u;
-        const auto &p = args.bottleneck;
-        QueryBank::Share own;
-        if (p.count == 2u) own.lead = decode_flow::ownColumns(owner, owners, unsigned(p.projections[1].columns));
-        own.main = decode_flow::ownColumns(owner, owners, unsigned(p.projections[0].columns));
-        if (!(threadIdx.x & 31u)) s.share[threadIdx.x >> 5] = own;
-        __syncwarp();
-    }
-    struct QueryColumn
-    {
-        const std::uint8_t *codes, *factors;
-        float *output;
-    };
-    /** @return Column number @p n of a share. */
-    __device__ __forceinline__ QueryColumn queryColumn(const DecodeIngressArgs &args, const Weights &exact, const QueryBank::Share &own, unsigned n)
-    {
-        const bool lead = n < own.lead.count;
-        const auto &m = lead ? exact.indexQuery : exact.queryB;
-        const unsigned column = lead ? own.lead.first + n : own.main.first + n - own.lead.count;
-        return {m.codes + std::size_t(column) * 1024u, m.exponents + (column >> 7) * 8u, args.bottleneck.projections[lead ? 1 : 0].output + column};
-    }
-    __device__ __forceinline__ void issueQuery(const DecodeIngressArgs &args, const Weights &exact, QueryBank &s, unsigned n)
-    {
-        const unsigned lane = held::thread() & 31u, warp = held::thread() >> 5;
-        const auto &own = s.share[warp];
-        if (n < own.lead.count + own.main.count)
-        {
-            const std::uint8_t *from = queryColumn(args, exact, own, n).codes + lane * 16u;
+        const unsigned t = threadIdx.x, column = 16u * number;
+        held_panel::hold<2>(m.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, s);
+        const unsigned exponent = held_panel::factor<4096>(m, column);
+        float gain[16], v[16];
 #pragma unroll
-            for (unsigned q = 0; q < 2; ++q) held::copy16(s.ring[warp][n % QueryBank::kSlots] + q * 512u + lane * 16u, from + q * 512u);
-        }
-        held::closeGroup();
-    }
-    /** @brief Load the first columns while the grid still waits for query A. */
-    __device__ __forceinline__ void holdQuery(const DecodeIngressArgs &args, const Weights &exact, QueryBank &s)
-    {
-#pragma unroll 1
-        for (unsigned n = 0; n < QueryBank::kSlots; ++n)
-        {
-            issueQuery(args, exact, s, n);
-            if (n + 1u < QueryBank::kSlots) held::awaitAllBut<1>();
-        }
+        for (unsigned i = 0; i < 16; ++i) gain[i] = read.gain[16u * t + i];
+        received();
+        const float chain = packets.square[t];
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) v[i] = packets.collapsed[16u * t + i];
+        const float inverse = residual::inverseRMS(read, chain, s.sum);
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * gain[i];
+        const float y = held_panel::project<4096>(v, exponent, held_panel::kRows, s);
+        if (t < 16u) output[column + t] = y;
+        return inverse;
     }
     /** @brief Query A in shared memory, normalized by every reader itself: cheaper than one more trip through a single block. */
-    __device__ __forceinline__ void normalizeBottleneck(const HeadNormRopeArgs &a, QueryBank &s)
+    __device__ __forceinline__ void normalizeBottleneck(const HeadNormRopeArgs &a, Panel &s)
     {
         const unsigned t = threadIdx.x;
         if (a.headDim != 1024 || a.rope.ropeDim || a.quant != ActivationQuant::None) cuda_detail::invalidDeviceState();
@@ -155,76 +106,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             for (unsigned k = 0; k < 4; ++k) x[k] = x[k] * inv * gain[k];
         }
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) s.row[t + 256u * k] = x[k];
+        for (unsigned k = 0; k < 4; ++k) s.row()[t + 256u * k] = x[k];
         __syncthreads();
     }
-    /** Four chains per lane and half of one column. */
-    struct QueryChains
+    /** @brief One panel of query B or of the index query: 64 columns of the row that normalizeBottleneck() has left. */
+    __device__ __forceinline__ void projectQuery(const decode_flow::ExactMatrix &m, unsigned number, unsigned exponent, float *output, Panel &s)
     {
-        float even[4], odd[4];
-        /** @brief Add step @p k. @param codes Its two codes in bits 0 to 15. @param x Input values, already multiplied by the factor of the block. */
-        __device__ __forceinline__ void add(unsigned k, unsigned codes, float2 x)
-        {
-            const float2 w = held::decodeCodes(codes);
-            even[k & 3u] = fmaf(x.x, w.x, even[k & 3u]);
-            odd[k & 3u] = fmaf(x.y, w.y, odd[k & 3u]);
-        }
-        /** @return Both halves of this lane. */
-        __device__ __forceinline__ float2 join() const
-        {
-            return make_float2((even[0] + even[2]) + (even[1] + even[3]), (odd[0] + odd[2]) + (odd[1] + odd[3]));
-        }
-        /** @return Sum of the column in lane zero. @param v join() of every lane. */
-        __device__ __forceinline__ static float fold(float2 v)
-        {
+        const unsigned t = threadIdx.x;
+        float v[16];
 #pragma unroll
-            for (int stride = 16; stride; stride >>= 1)
-            {
-                v.x += __shfl_down_sync(0xffffffffu, v.x, stride);
-                v.y += __shfl_down_sync(0xffffffffu, v.y, stride);
-            }
-            return v.x + v.y;
-        }
-    };
-    /**
-     * @brief Project all columns of this holder: its ring, then the stream. @p indexed runs once all warps have left the index query.
-     * Input values stay in registers. With the row in shared memory each column would read four times as many bytes of input as of weights.
-     * Everything else about a column follows from its number. State kept between columns would not fit beside the input.
-     */
-    template <class Milestone>
-    __device__ __forceinline__ void projectQuery(const DecodeIngressArgs &args, const Weights &exact, QueryBank &s, const Milestone &indexed)
-    {
-        const unsigned lane = held::thread() & 31u, warp = held::thread() >> 5;
-        float2 x[16];
-        const auto *row = reinterpret_cast<const float2 *>(s.row) + lane;
-#pragma unroll
-        for (unsigned k = 0; k < 16; ++k) x[k] = row[k * 32u];
-#pragma unroll 1
-        for (unsigned n = 0;; ++n)
-        {
-            const auto &own = s.share[warp];
-            if (args.bottleneck.count == 2u && n == own.lead.count) indexed(); // Every warp comes here once, whatever the size of its share.
-            if (n == own.lead.count + own.main.count) break;
-            const std::uint8_t *const now = n ? queryColumn(args, exact, own, n - 1u).factors : nullptr, *const next = queryColumn(args, exact, own, n).factors;
-            if (next != now)
-                held::moveInput<8>(now, next, 0u, [&](unsigned k, float f) {
-                    x[k].x *= f;
-                    x[k].y *= f;
-                });
-            // Column n + kAhead leaves as soon as column n is used up, once the first filling of the ring reaches so far.
-            const unsigned refill = n + held::kAhead;
-            held::awaitAllBut(max(QueryBank::kSlots, refill) - 1u - n);
-            __syncwarp();
-            const unsigned char *codes = s.ring[warp][n % QueryBank::kSlots] + 2u * lane;
-            QueryChains chains = {};
-#pragma unroll
-            for (unsigned k = 0; k < 16; ++k) chains.add(k, *reinterpret_cast<const unsigned short *>(codes + 64u * k), x[k]);
-            const float2 halves = chains.join(); // Eight registers become two before the refill needs some.
-            __syncwarp();
-            if (refill >= QueryBank::kSlots) issueQuery(args, exact, s, refill);
-            const float sum = QueryChains::fold(halves);
-            if (!lane) *queryColumn(args, exact, own, n).output = sum;
-        }
+        for (unsigned i = 0; i < 16; ++i) v[i] = s.row()[(16u * t + i) & 1023u];
+        const float y = held_panel::project<1024>(v, exponent, held_panel::kRows, s);
+        if (t < 64u) output[64u * number + t] = y;
     }
 
     // ---------------------------------------------------------------------------------------------- heads
@@ -595,7 +488,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             return 1 + (raw + compact - 1) / (16 * per);
         }
         __device__ __forceinline__ AttentionPlan(const SparseAttentionArgs &a, int at, unsigned groups)
-            : position(at), chunks(count(a, at)), strip(a, at, count(a, at), int(groups)) {}
+            : position(at), chunks(count(a, at)), strip(a, at, chunks, int(groups)) {}
         __device__ __forceinline__ int waves() const { return (strip.per + 9) / 10; }
         __device__ __forceinline__ int width(int base) const { return min(10, strip.per - base); }
         /** @return Key tasks of the wave that starts at tile @p base of every partition. */
@@ -962,15 +855,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     }
 
     // ---------------------------------------------------------------------------------------------- work beside the critical path
-    constexpr unsigned kNobody = ~0u;
-    /** Single jobs of the first output blocks. The last output block publishes the late results. */
+    /** Jobs of single output blocks, see PreAttentionSchedule::firstJob(). */
     struct Beside
     {
-        static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Selection = 3, FirstFold = 4, Jobs = FirstFold + 128;
-        static_assert(Jobs < kOutputBlocks);
+        static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Selection = 3, Late = 4, FirstFold = 5, Jobs = Schedule::kJobs;
     };
     /** @brief Results that only later kernels read. One block does this, and nobody waits for it. */
-    __device__ __forceinline__ void publishLate(const DecodeIngressArgs &args, Bank &memory, unsigned tag, unsigned holders, std::uint8_t *storage)
+    __device__ __forceinline__ void publishLate(const DecodeIngressArgs &args, Bank &memory, unsigned tag, std::uint8_t *storage)
     {
         const flow::Phase phase{memory.signals, tag};
         residual::finish(args.read, memory.residual, tag, args.mix.projections[0].output, *reinterpret_cast<float (*)[8][256]>(storage));
@@ -980,7 +871,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         __syncthreads();
         phase.await(Hidden, residual::kWorkers); // Its readers normalize the hidden row and query A themselves; the declared outputs follow here.
         residual::publishHidden(args.read, memory.residual, reinterpret_cast<IngressScratch *>(storage)->head.sum);
-        phase.await(QueryB, holders);
+        phase.awaitBoth(QueryB, Schedule::kQueryPanels, IndexQuery, args.bottleneck.count == 2u ? Schedule::kIndexPanels : 0u); // They read query A as it was.
         cuda_detail::executeHeadNormRopeTile(args.queryBottleneck, 0, reinterpret_cast<IngressScratch *>(storage)->head);
     }
     // Layers with one entry per 128 positions. Every step stores its row in the carry, and the last step of an interval folds all 128 rows into an entry.
@@ -1016,11 +907,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const auto &a = sparseArgs.attention;
         auto &scratch = *reinterpret_cast<IngressScratch *>(storage);
         auto &teams = *reinterpret_cast<held::TeamScratch *>(storage);
-        auto &queries = *reinterpret_cast<QueryBank *>(storage);
-        static_assert(sizeof(teams) <= decode_flow::kSharedBytes && sizeof(queries) <= decode_flow::kSharedBytes &&
+        auto &panel = *reinterpret_cast<Panel *>(storage);
+        static_assert(sizeof(teams) <= decode_flow::kSharedBytes && sizeof(panel) <= decode_flow::kSharedBytes &&
                       sizeof(residual::Scratch) <= decode_flow::kSharedBytes && sizeof(ScoreBank) <= decode_flow::kSharedBytes &&
-                      sizeof(held::OutputHold) <= decode_flow::kSharedBytes && sizeof(shortlist::LeaderBank) <= decode_flow::kSharedBytes &&
-                      sizeof(ValueBank) <= decode_flow::kSharedBytes && sizeof(cuda_detail::IndexerShortlistScratch) <= decode_flow::kSharedBytes);
+                      sizeof(shortlist::LeaderBank) <= decode_flow::kSharedBytes && sizeof(ValueBank) <= decode_flow::kSharedBytes &&
+                      sizeof(cuda_detail::IndexerShortlistScratch) <= decode_flow::kSharedBytes);
         const unsigned tag = flow::launchTag(memory.signals);
         const flow::Phase phase{memory.signals, tag};
         const unsigned G = gridDim.x;
@@ -1028,10 +919,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         // Constants of this program, so that most of its schedule is known to the compiler.
         constexpr unsigned indexHeads = Selected ? 64u : 0u, queryRank = 1024u;
         const unsigned queryHeads = unsigned(a.heads);
-        const auto schedule = [](unsigned grid) { return Schedule::of(grid, indexHeads, queryRank); };
-        Schedule roles = schedule(G);
-        if (args.normalized.projections[0].columns != int(queryRank) || (Selected && args.indexFinish.heads != int(indexHeads)) || !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096 ||
-            !held::carriesOutput(kOutputBlocks, after.a.groups)) cuda_detail::invalidDeviceState();
+        Schedule roles = Schedule::of(G, indexHeads);
+        if (args.normalized.projections[0].columns != int(queryRank) || args.normalized.projections[1].columns != 512 ||
+            args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != int(indexHeads) || args.bottleneck.projections[1].columns != 8192)) ||
+            !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096) cuda_detail::invalidDeviceState();
         const auto &state = args.compressedAttention;
         const auto &indexer = sparseArgs.shortlist.indexer;
         const auto positionNow = [&] { return unsigned(*args.queryFinish.positions); };
@@ -1051,25 +942,25 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const auto inFront = [](bool critical) { return Selected ? critical : flow::again(unsigned(critical)) != 0u; };
         // For if/else the assembler lays out the else branch first, and sections in a row stay in their order. So what the grid waits for comes first,
         // and the output blocks, which are idle until the heads are merged, do the rest behind it.
-        // Number of a block among those that hold query columns.
-        const auto holderOf = [&](unsigned b) {
-            if (b >= roles.early + roles.row) return b + 1u < G ? b - roles.early - roles.row : kNobody;
-            return Selected || b >= roles.early || b == 1u ? kNobody : roles.holder(b);
-        };
-        if (b >= roles.early && b < roles.early + roles.row)
+        if (b >= roles.early && b < roles.early + Schedule::kRowBlocks)
         {
-            // ---- row stream
-            const RowMatrices<Selected> matrices{args, exact};
-            held::planTeams(matrices, teams, b - roles.early, roles.row);
-            held::preloadTeams(matrices, teams);
-            const held::HeldGain gain(args.read.gain, teams);
-            phase.await(Hidden, residual::kWorkers);
-            float2 x[16];
-            held::readTeamInput(memory.residual.collapsed, x);
-            gain.apply(x, residual::inverseRMS(args.read, x, teams.parts[0], teams.inverse), teams);
-            static_assert(IndexState == QueryA + 1 && RawState == QueryA + 2 && States == QueryA + 3);
-            held::projectTeams<4>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
-                                  [&](unsigned group) { phase.arrive(QueryA + group); });
+            // ---- query A and the raw row, then the matrices without an FP8 form
+            const unsigned unit = b - roles.early;
+            const bool raw = unit >= Schedule::kQueryAPanels;
+            const float inverse = projectHidden(args.read, memory.residual, raw ? exact.rawKV : exact.queryA, raw ? unit - Schedule::kQueryAPanels : unit,
+                                                args.normalized.projections[raw ? 1 : 0].output, panel, [&] { phase.await(Hidden, residual::kWorkers); });
+            phase.arrive(raw ? RawState : QueryA);
+            if (const StateMatrices<Selected> matrices{args}; matrices.count())
+            {
+                __syncthreads();
+                held::planTeams(matrices, teams, unit, Schedule::kRowBlocks);
+                held::preloadTeams<2>(matrices, teams);
+                float2 x[16];
+                held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
+                static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);
+                held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
+                                      [&](unsigned group) { phase.arrive(IndexWeights + group); });
+            }
         }
         else if (b < roles.early)
         {
@@ -1090,7 +981,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             if (b == (Selected ? 0u : 1u))
             {
                 const HeadConstants constants = headConstants(args.rawFinish);
-                phase.await(RawState, roles.row);
+                phase.await(RawState, Schedule::kRawPanels);
                 finishHead(fixedHead<512, true, ActivationQuant::FP8NopeBF16Rope>(args.rawFinish), 0u, constants, scratch.head);
                 phase.arrive(RawReady);
             }
@@ -1105,8 +996,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                     auto &bank = *reinterpret_cast<ScoreBank *>(storage);
                     if (own < visible && !fresh) stageScoreKeys(indexer, visible, own, bank);
                     const IndexRotation rotation(args.indexFinish);
-                    phase.await(IndexState, roles.row); // The scores need the head weights. They are ready before the query, so this wait costs nothing.
-                    phase.await(IndexQuery, roles.holders());
+                    phase.awaitBoth(IndexWeights, Schedule::kRowBlocks, IndexQuery, Schedule::kIndexPanels); // The scores need the head weights, too.
                     if (threadIdx.x < 32u) finishIndexHead(args.indexFinish, b - 1u, rotation, a.partial, visible != 0u);
                     if (visible) phase.arrive(IndexHeads);
                     if (own < visible)
@@ -1137,44 +1027,52 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 }
             }
         }
-        if (const unsigned holder = holderOf(b); holder != kNobody)
+        if (b >= roles.early + Schedule::kRowBlocks && roles.holder(b) < roles.panels())
         {
-            // ---- query stream
-            planQuery(args, roles, holder, queries);
-            holdQuery(args, exact, queries);
-            phase.await(QueryA, roles.row);
-            normalizeBottleneck(args.queryBottleneck, queries);
-            projectQuery(args, exact, queries, [&] { phase.arrive(IndexQuery); });
-            phase.arrive(QueryB);
-            // Block and schedule numbers, computed again. Kept, they would occupy registers while the projection needs every one of them.
-            b = decode_flow::logicalBlock(flow::again(blockIdx.x), flow::again(gridDim.x));
-            roles = schedule(flow::again(gridDim.x));
-            if (const unsigned first = b - roles.early - roles.row; first < queryHeads) // The first query blocks also finish one head each.
+            // ---- query B, and the index query in front of it
+            const unsigned holder = roles.holder(b);
+#pragma unroll 1
+            for (unsigned n = holder; n < roles.panels(); n += roles.query)
+            {
+                const bool index = Selected && n < Schedule::kIndexPanels;
+                const unsigned number = Selected && !index ? n - Schedule::kIndexPanels : n;
+                const auto &matrix = index ? exact.indexQuery : exact.queryB;
+                const auto *codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
+                if (n == holder) held_panel::hold<2>(codes, held_panel::kRows, panel);
+                else held_panel::hold<8>(codes, held_panel::kRows, panel);
+                const unsigned exponent = held_panel::factor<1024>(matrix, 64u * number);
+                if (n == holder)
+                {
+                    phase.await(QueryA, Schedule::kQueryAPanels);
+                    normalizeBottleneck(args.queryBottleneck, panel);
+                }
+                projectQuery(matrix, number, exponent, args.bottleneck.projections[index ? 1 : 0].output, panel);
+                phase.arrive(index ? IndexQuery : QueryB); // Joins the block. The next panel overwrites this one.
+            }
+            if (holder < queryHeads)
             {
                 const HeadConstants constants = headConstants(args.queryFinish);
-                phase.await(QueryB, roles.holders());
-#pragma unroll 1
-                for (unsigned task = first; task < queryHeads; task += roles.query)
-                {
-                    finishHead(fixedHead<512, true, ActivationQuant::None>(args.queryFinish), task, constants, scratch.head);
-                    splitQueryHead(a, task, scratch.head);
-                    __syncthreads();
-                }
+                phase.await(QueryB, Schedule::kQueryPanels);
+                finishHead(fixedHead<512, true, ActivationQuant::None>(args.queryFinish), holder, constants, scratch.head);
+                splitQueryHead(a, holder, scratch.head);
                 phase.arrive(Heads);
             }
         }
+        // The same numbers, computed again. Kept from the start, they would occupy registers in every section above.
+        b = decode_flow::logicalBlock(flow::again(blockIdx.x), flow::again(gridDim.x));
+        roles = Schedule::of(flow::again(gridDim.x), indexHeads);
         const sparse::QKWave wave{a.output, after.a.output, queryHeads};
-        const unsigned heads = min(roles.query, queryHeads), halves = 2u * queryHeads;
+        const unsigned halves = 2u * queryHeads;
         // Work of single output blocks beside the critical path.
         const auto doBeside = [&](unsigned job) {
             __syncthreads();
             position = positionNow();
-            if (b == G - 1u) publishLate(args, memory, tag, roles.holders(), storage);
+            if (job == Beside::Late) publishLate(args, memory, tag, storage);
             else if (job >= Beside::FirstFold)
             {
                 if (!Selected && completes(position))
                 {
-                    phase.await(States, roles.row);
+                    phase.await(States, Schedule::kRowBlocks);
                     foldShare(state, position, job - Beside::FirstFold, Beside::Jobs - Beside::FirstFold, scratch.seamTile, memory.folded);
                     phase.arrive(Fold);
                 }
@@ -1190,7 +1088,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 if (Selected || state.pool.pool)
                 {
                     const bool complete = completes(position);
-                    phase.await(States, roles.row);
+                    phase.await(States, Schedule::kRowBlocks);
                     if constexpr (Selected) commitRow<4, 512, CompressedStream::Attention, IndexerStorage::MXFP4>(state, int(position), scratch.compressor);
                     else
                     {
@@ -1209,7 +1107,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 if (job == Beside::IndexState)
                 {
-                    phase.await(IndexState, roles.row);
+                    phase.await(IndexState, Schedule::kRowBlocks);
                     commitRow<4, 128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(args.compressedIndexer, int(position), scratch.compressor);
                     phase.arrive(IndexCommit);
                 }
@@ -1229,11 +1127,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         };
         // ---- low-rank output projection
         const auto projectLowRank = [&] {
-            const auto share = held::outputShare(after.a, exact.outputA, b - roles.attention);
-            auto &hold = *reinterpret_cast<held::OutputHold *>(storage);
-            held::preloadOutput(share, hold);
+            const unsigned t = threadIdx.x, number = b - roles.attention; // sixteen columns each
+            held_panel::hold<2>(exact.outputA.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
+            const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number);
             phase.await(Merged, halves);
-            held::projectOutput(share, hold);
+            const float *const input = after.a.input + (number >> 6) * 4096u; // the eight heads of this group
+            float v[16];
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) v[i] = input[16u * t + i];
+            const float y = held_panel::project<4096>(v, exponent, held_panel::kRows, panel);
+            if (t < 16u) after.a.output[16u * number + t] = y;
         };
         if (inFront(b < roles.attention))
         {
@@ -1280,7 +1183,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                             __syncthreads();
                             if (live && !ready)
                             {
-                                phase.await(Heads, heads);
+                                phase.await(Heads, queryHeads);
                                 ready = true;
                             }
                             multiplyKeys(a, plan.strip, task, bank, wave, job, Results{memory.discarded, live});
@@ -1297,7 +1200,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 {
                     const float2 rotation = outputRotation(a, plan.position, b); // The values are still being computed. Earlier, it would occupy registers of the key products.
                     phase.await(Values, unsigned(waves()) * kValueBlocks);
-                    mergeHalf(a, plan.chunks, b, rotation);
+                    mergeHalf(a, AttentionPlan::count(a, int(flow::again(unsigned(plan.position)))), b, rotation); // Not kept during the key products.
                     phase.arrive(Merged);
                 }
             }
@@ -1335,27 +1238,32 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         }
         else
         {
-            const unsigned job = b - roles.attention;
-            const bool alone = job >= Beside::Jobs && b != G - 1u; // Nothing to do beside the projection.
-            if (!Selected && inFront(alone)) projectLowRank();
+            const unsigned job = b - roles.firstJob(); // huge for output blocks in front of the first one
+            if (!Selected && inFront(job >= Beside::Jobs)) projectLowRank();
             else
             {
-                if (!alone) doBeside(job);
+                if (job < Beside::Jobs) doBeside(job);
                 projectLowRank();
             }
         }
-        // ---- output projection, on every block
+        // ---- output projection
         phase.arrive(LowRank);
-        const OutputMatrix matrix{exact};
-        held::planTeams(matrix, teams, b, G);
-        held::preloadTeams(matrix, teams);
-        phase.await(LowRank, G);
-        float2 x[16];
-        held::readTeamInput(after.a.output, x);
-        held::projectTeams<1>(matrix, [&](unsigned entry, float sum) {
-            const unsigned column = entry >> 16, epoch = after.openSum(column);
-            after.publish(column, sum, epoch);
-        }, x, teams);
+        if (const auto own = roles.outputColumns(b); own.count)
+        {
+            const unsigned t = threadIdx.x, rows = 4u * own.count, column = own.first + min(t, own.count - 1u);
+            const auto *const codes = exact.outputB.codes + std::size_t(own.first) * 4096u;
+            if (b < roles.attention) held_panel::hold<4>(codes, rows, panel); // The others still need the memory for the merged heads.
+            else held_panel::hold<8>(codes, rows, panel);
+            const unsigned exponent = held_panel::factor<4096>(exact.outputB, own.first);
+            phase.await(LowRank, G);
+            float v[16];
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) v[i] = after.a.output[16u * t + i];
+            const unsigned epoch = after.openSum(column); // In the same trip. The block that retires the previous sum has arrived, too.
+            const float y = held_panel::project<4096>(v, exponent, rows, panel);
+            if (t < own.count) after.publish(column, y, epoch);
+        }
+        else if (!b) phase.await(LowRank, G);
         if (!b) phase.close(); // Every block has arrived at LowRank, so every block has read the launch number.
     }
 }

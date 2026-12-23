@@ -411,7 +411,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
     if (!general && !hopper) GTEST_SKIP() << "Requires the Hopper pre-sum";
-    if (flow && !decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount - 1), 64u, 1024u).admits(32u))
+    if (flow && !decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount - 1), 64u).admits(32u))
         GTEST_SKIP() << "The dataflow needs more SMs than this device has";
     llaminar2::initializeCUDAHardwareMetadata();
     /** Random E4M3 codes with a different factor in neighbouring blocks: a BF16 matrix for the reference and its planes from the production packer. */
