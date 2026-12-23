@@ -1337,100 +1337,11 @@ namespace llaminar2
 
     std::string DeviceGraphOrchestrator::servingRowsUnsupportedReason() const
     {
-        // Each resident slot owns one KV sequence addressed by slot index.
-        // Missing per-slot state (GPU retained execution, recurrent hybrid
-        // state, MTP draft caches) fails closed with its precise reason.
-        if (!state_.isInitialized() || (!state_.kv_cache && !packed_cpu_serving_kv_))
-            return "the runner is not initialized";
+        if (packed_cpu_serving_kv_) return {};
         if (!state_.device_id.is_cpu())
             return "continuous batching on " + state_.device_id.toString() +
                    " requires GPU retained serving execution, which is not implemented yet";
-        if (dynamic_cast<const IHybridKVCache *>(state_.kv_cache.get()) != nullptr &&
-            graph_builder_ && graph_builder_->config().prefix_cache.enabled)
-            return "prefix caching of hybrid recurrent state has no per-slot serving rows yet "
-                   "(use --no-prefix-cache)";
-        // MoE serving rows are qualified on the packed pool only (grouped
-        // rows byte-equal to solo); the ring path the pool replaces gains none.
-        if (!packed_cpu_serving_kv_ &&
-            ((graph_builder_ && graph_builder_->config().isMoE()) || isPrefixCacheMoEModel()))
-            return "routed-expert (MoE) models serve concurrent rows only on the packed KV pool";
-        // Pooled serving keeps MTP state per seat (both page classes and the
-        // pending hidden rows); ring rows keep none.
-        if (!packed_cpu_serving_kv_ &&
-            (!state_.mtp_kv_caches.empty() || (graph_builder_ && graph_builder_->config().mtp.enabled)))
-            return "MTP speculative decoding has no per-slot ring serving rows (use --no-mtp)";
-        if (graph_builder_ && graph_builder_->config().prefix_cache.enabled &&
-            graph_builder_->prefixCacheRuntimeStateCapacity() > 0)
-            return "prefix caching of model runtime state has no per-slot serving rows yet "
-                   "(use --no-prefix-cache)";
-        return {};
-    }
-
-    int DeviceGraphOrchestrator::restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
-                                                         PrefixLookupResult &admission)
-    {
-        admission = {};
-        if (!supportsServingRows() || slot < 0 || slot >= state_.batch_size)
-            return -1;
-        if (packed_cpu_serving_kv_ || !graph_builder_ || !graph_builder_->config().prefix_cache.enabled)
-            return 0;
-        PrefixLookupResult hit = lookupPrefix(prompt);
-        if (!hit.cache_enabled || !hit.supported)
-            return 0;
-        // Leave at least one prompt token: its forward produces the row's
-        // first logits, so no terminal state is needed.
-        const int limit = static_cast<int>(prompt.size()) - 1;
-        PrefixLookupResult clamped = limit > 0 ? hit.clampedTo(limit) : PrefixLookupResult{};
-        if (!clamped.hit())
-        {
-            admission = hit.forHarvest(0);
-            return 0;
-        }
-
-        const std::vector<PrefixBlockHandle> blocks = clamped.materializeRestoreBlocks();
-        for (const PrefixBlockHandle &handle : blocks)
-        {
-            if (!handle.valid() || (prefix_layout_.fa_layers > 0 && (!handle.kvKData() || !handle.kvVData())))
-            {
-                LOG_ERROR("[DeviceGraphOrchestrator] Serving prefix block is invalid");
-                return -1;
-            }
-            for (int local_layer = 0; local_layer < prefix_layout_.fa_layers; ++local_layer)
-            {
-                const int global_layer = prefixFALayerForIndex(*state_.kv_cache, local_layer);
-                if (global_layer < 0)
-                    return -1;
-                IKVCache::KVCacheLogicalBlockDescriptor desc;
-                desc.layer = global_layer;
-                desc.seq_idx = slot;
-                desc.logical_token_start = handle.key.token_start;
-                desc.token_count = handle.key.token_count;
-                const uint8_t *k_src = handle.kvKData() +
-                    static_cast<size_t>(local_layer) * prefix_layout_.bytes_per_fa_layer_k;
-                const uint8_t *v_src = handle.kvVData() +
-                    static_cast<size_t>(local_layer) * prefix_layout_.bytes_per_fa_layer_v;
-                if (!state_.kv_cache->importLogicalBlock(desc, k_src, v_src))
-                {
-                    LOG_ERROR("[DeviceGraphOrchestrator] Serving prefix KV import failed (slot " << slot << ")");
-                    return -1;
-                }
-            }
-        }
-        serving_slot_positions_.resize(static_cast<size_t>(state_.batch_size), 0);
-        serving_slot_positions_[static_cast<size_t>(slot)] = clamped.cached_tokens;
-        admission = clamped.forHarvest(clamped.cached_tokens);
-        PerfStatsCollector::addCounter("prefix_cache", "serving_row_restored_tokens",
-                                       static_cast<double>(clamped.cached_tokens), "restore",
-                                       state_.device_id.toString());
-        return clamped.cached_tokens;
-    }
-
-    bool DeviceGraphOrchestrator::harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
-                                                          const std::vector<int32_t> &prompt)
-    {
-        if (!admission.cache_enabled || !admission.supported || prompt.empty())
-            return true;
-        return harvestPrefixFromSequence(admission, prompt, static_cast<int>(prompt.size()), slot, true);
+        return "this configuration has no paged KV pool (see the startup log for the reason)";
     }
 
     bool DeviceGraphOrchestrator::forwardServingRows(
@@ -1444,7 +1355,7 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] " << reason);
             return false;
         };
-        if (!supportsServingRows())
+        if (!packed_cpu_serving_kv_)
             return fail("Serving rows are unsupported on this runner: " + servingRowsUnsupportedReason());
         if (rows.empty() || rows.size() != slots.size() ||
             static_cast<int>(rows.size()) > state_.batch_size)
@@ -1452,17 +1363,12 @@ namespace llaminar2
             return fail("Serving rows " + std::to_string(rows.size()) + " outside capacity " +
                         std::to_string(state_.batch_size));
         }
-        // An installed packed route binds exact startup seats. Neither
-        // context admission nor cursor updates consult the ring slot cursor.
         const bool grouped = !pooled_kv_binding_group_.empty();
         const bool single = pooled_kv_binding_ != nullptr;
-        const bool packed = grouped || single;
-        if ((single && grouped) || (single && rows.size() != 1) ||
-            (grouped && rows.size() != pooled_kv_binding_group_.size()) ||
-            (packed_cpu_serving_kv_ && !packed))
+        if (single == grouped || (single && rows.size() != 1) ||
+            (grouped && rows.size() != pooled_kv_binding_group_.size()))
             return fail("Packed serving forward has no matching owner set");
 
-        if (!packed) serving_slot_positions_.resize(static_cast<std::size_t>(state_.batch_size), 0);
         std::vector<bool> used(static_cast<std::size_t>(state_.batch_size), false);
         for (std::size_t row = 0; row < rows.size(); ++row)
         {
@@ -1471,9 +1377,9 @@ namespace llaminar2
                 rows[row].empty() || (grouped && rows[row].size() != 1))
                 return fail("Serving row " + std::to_string(row) + " has an invalid slot or live shape");
             const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
-            if (packed && (!seat || !seat->requestId() || seat->slot() != slot))
+            if (!seat || !seat->requestId() || seat->slot() != slot)
                 return fail("Packed serving row does not name its original live slot");
-            const int position = packed ? seat->position() : serving_slot_positions_[static_cast<std::size_t>(slot)];
+            const int position = seat->position();
             if (position < 0 || position > state_.max_seq_len ||
                 rows[row].size() > static_cast<std::size_t>(state_.max_seq_len - position))
                 return fail("Serving row " + std::to_string(row) + " exceeds the admitted context");
@@ -1499,7 +1405,7 @@ namespace llaminar2
         // forward's own last row, the ordinary logits output.
         const bool mtp_seats = pooledServingMTP() && serving_mtp_state_ != nullptr;
         serving_logits_terminal_only_ = mtp_seats && single;
-        if (packed && pooledServingMTP() && !mtp_seats)
+        if (pooledServingMTP() && !mtp_seats)
             return fail("Pooled MTP serving forward has no bound MTP state");
         if (!graph_builder_ ||
             (!serving_logits_terminal_only_ &&
@@ -1518,9 +1424,8 @@ namespace llaminar2
         for (std::size_t row = 0; row < rows.size(); ++row)
         {
             const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
-            const int position = packed ? seat->position() : serving_slot_positions_[static_cast<std::size_t>(slots[row])];
-            state_.positions[row] = position;
-            state_.sequence_lengths[row] = position;
+            state_.positions[row] = seat->position();
+            state_.sequence_lengths[row] = seat->position();
         }
         serving_row_slots_ = slots;
         bool ok = forwardHostTokenBatchImpl(rows, ForwardExecutionRole::MainInference);
@@ -1551,13 +1456,10 @@ namespace llaminar2
         serving_logits_rows_ = ok ? row_count : 0;
         if (!ok && serving_row_error_.empty())
             serving_row_error_ = "Serving forward failed in the graph executor (see the preceding error)";
-        if (ok && !packed)
-            for (std::size_t row = 0; row < rows.size(); ++row)
-                serving_slot_positions_[static_cast<std::size_t>(slots[row])] += static_cast<int>(rows[row].size());
         return ok;
     }
 
-const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
+    const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
     {
         if (row < 0 || row >= serving_logits_rows_)
             return nullptr;
@@ -1569,22 +1471,12 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
 
     bool DeviceGraphOrchestrator::resetServingRow(int slot)
     {
-        if (!supportsServingRows() || slot < 0 || slot >= state_.batch_size)
-            return false;
-        IKVCache::StateResetContext context;
-        context.boundary = IKVCache::StateResetBoundary::SequenceRetirement;
-        context.reason = "serving slot retirement";
-        // Packed byte custody belongs to the serving seat owner, not to a
-        // second sequence cache. The row adapter retires that seat first.
-        if (!packed_cpu_serving_kv_ && !state_.kv_cache->resetSequenceState(slot, context))
+        // The row adapter has cleared the seat's pages already.
+        if (!packed_cpu_serving_kv_ || slot < 0 || slot >= state_.batch_size)
             return false;
         // The next request in this seat must not inherit recurrent history.
         if (serving_recurrent_bank_ && !serving_recurrent_bank_->resetSeat(slot))
             return false;
-        serving_slot_positions_.resize(static_cast<size_t>(state_.batch_size), 0);
-        serving_slot_positions_[static_cast<size_t>(slot)] = 0;
-        if (cpu_resident_mtp_hidden_)
-            cpu_resident_mtp_hidden_->retire(slot);
         // A retired seat's staged verifier was withdrawn with its pages; its
         // pending hidden rows never reach the next request.
         if (serving_verifier_slot_ == slot)

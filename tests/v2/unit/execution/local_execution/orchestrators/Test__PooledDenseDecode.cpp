@@ -903,22 +903,14 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     fx.config.mtp.enabled = false; fx.config.mtp.graph_capacity_draft_tokens = 0;
     fx.config.max_seq_len = 16;
 
-    // RING SLOT ORACLE: one 2-slot runner; every decode step advances BOTH
-    // slots in ONE batched serving graph (row 0 = A, row 1 = B). This gives a
-    // same-M=2 graph shape with the ORDINARY ring cache — the only difference
-    // vs the pooled group is the KV source (pooled pages vs ring slots), so a
-    // byte-exact match proves the pooled grouped machinery produced identical
-    // results for a genuinely grouped one-graph decode.
-    std::unique_ptr<DeviceGraphOrchestrator> ring_owner;
-    PreparedWeightStore ring_store;
-    std::shared_ptr<QwenStandardGraph> ring_builder;
-    make_runner(fx, ring_owner, ring_store, ring_builder, 2);
-    // Ring prefills through the SAME slot batched API (slot 0 = A, slot 1 = B):
-    // the ordinary forward() would place both in request 0.
-    ASSERT_OK("ring A prefill", ring_owner->forwardServingRows(
-        {0}, {std::vector<int>(prompt_a.begin(), prompt_a.end())}));
-    ASSERT_OK("ring B prefill", ring_owner->forwardServingRows(
-        {1}, {std::vector<int>(prompt_b.begin(), prompt_b.end())}));
+    // Control: each request alone on a ring runner of its own.
+    std::array<std::unique_ptr<DeviceGraphOrchestrator>, 2> alone;
+    std::array<PreparedWeightStore, 2> alone_stores;
+    std::array<std::shared_ptr<QwenStandardGraph>, 2> alone_builders;
+    for (std::size_t i = 0; i < alone.size(); ++i)
+        make_runner(fx, alone[i], alone_stores[i], alone_builders[i], 1);
+    ASSERT_OK("control A prefill", alone[0]->forward(prompt_a.data(), 3, 1) != nullptr);
+    ASSERT_OK("control B prefill", alone[1]->forward(prompt_b.data(), 4, 1) != nullptr);
 
     // Pooled grouped: ONE shared instance, TWO bindings, batch=2 one-graph.
     PagedKVPoolBudget budget;
@@ -951,8 +943,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     binding_a.open(301);
     auto &binding_b = instance.forwardSeat(1);
     binding_b.open(302);
-    // Prefill each request through its own single-binding forward (identical
-    // M=1 math to the ring prefills above, no cross-request pooling yet).
+    // Prefill each request through its own single-binding forward.
     grouped_owner->setPooledDecodeBinding(&binding_a);
     grouped_owner->setPooledDecodePositions({0, 0});
     ASSERT_OK("pooled A prefill", grouped_owner->forward(prompt_a.data(), 3, 1) != nullptr);
@@ -969,28 +960,19 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     {
         const bool b_live = step < static_cast<int>(decode_b.size());
         grouped_owner->setPooledDecodePositions({3 + step, 4 + step});
-        // Ring slot oracle: advance A (and B when live) in one batched graph.
-        std::vector<int> ring_slots{0};
-        std::vector<std::vector<int>> ring_rows{{std::vector<int>{decode_a[step]}}};
-        if (b_live)
-        {
-            ring_slots.push_back(1);
-            ring_rows.push_back({std::vector<int>{decode_b[step]}});
-        }
-        ASSERT_OK("ring batched", ring_owner->forwardServingRows(ring_slots, ring_rows));
-        const float *ring_logits_a = ring_owner->servingRowLogits(0);
-        ASSERT_NE(ring_logits_a, nullptr) << "ring A logits " << step;
+        const float *alone_a = alone[0]->forward(&decode_a[step], 1, 1);
+        ASSERT_NE(alone_a, nullptr) << "control A " << step;
         const float *grouped_row_a = nullptr;
         if (b_live)
         {
-            const float *ring_logits_b = ring_owner->servingRowLogits(1);
-            ASSERT_NE(ring_logits_b, nullptr) << "ring B logits " << step;
+            const float *alone_b = alone[1]->forward(&decode_b[step], 1, 1);
+            ASSERT_NE(alone_b, nullptr) << "control B " << step;
             int32_t batch_tokens[2] = {decode_a[step], decode_b[step]};
             const auto *grouped = grouped_owner->forward(batch_tokens, 1, 2);
             ASSERT_NE(grouped, nullptr) << "grouped forward " << step;
             grouped_row_a = grouped;
             const float *grouped_row_b = grouped + vocab;
-            EXPECT_EQ(std::memcmp(ring_logits_b, grouped_row_b, vocab * sizeof(float)), 0)
+            EXPECT_EQ(std::memcmp(alone_b, grouped_row_b, vocab * sizeof(float)), 0)
                 << "grouped request B diverged at step " << step;
         }
         else
@@ -1005,7 +987,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
             grouped_owner->setPooledDecodeBinding(nullptr);
             grouped_owner->setPooledDecodeGroup({&binding_a, &binding_b});
         }
-        EXPECT_EQ(std::memcmp(ring_logits_a, grouped_row_a, vocab * sizeof(float)), 0)
+        EXPECT_EQ(std::memcmp(alone_a, grouped_row_a, vocab * sizeof(float)), 0)
             << "grouped request A diverged at step " << step;
     }
     EXPECT_EQ(binding_a.publication().snapshot.view({0}).rows(), 9);
@@ -1525,9 +1507,9 @@ TEST(PooledDenseDecode, ContinuedPrefillAfterSharedAttachMatchesControl)
 
 /** @test R52b: forwardServingRows with a pooled GROUP — the phase-split
  * DECODE batch (every row = one token, one binding per row) byte-equal to
- * the batched ring serving path. This is the exact call shape the
+ * each request alone on a ring runner. This is the exact call shape the
  * ServingSession decode phase uses. */
-TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
+TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesEachRequestAlone)
 {
     const auto device = DeviceId::cpu();
     test::TinyQwenForwardFixture fx(device, KVCachePrecision::FP32);
@@ -1538,6 +1520,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     const std::array<int32_t, 5> decode_a{7, 9, 11, 13, 15};
     const std::array<int32_t, 5> decode_b{10, 12, 14, 16, 18};
 
+    std::shared_ptr<const PagedKVInstancePlan> serving_pages; // Of the runner created next, if it serves.
     auto make_runner = [&](int batch,
                            std::unique_ptr<DeviceGraphOrchestrator> &owner_out,
                            PreparedWeightStore &store_out,
@@ -1547,6 +1530,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
         auto deps = test::cpuInferenceFixtureDependencies(builder, fx.mpi, batch,
             fx.config.max_seq_len, fx.config.max_seq_len,
             test::cpuFixtureTensorInventory(fx.modelWeights(), fx.config.n_layers));
+        deps.packed_cpu_serving_kv = serving_pages;
         owner_out = DeviceGraphOrchestrator::createForTest(std::move(deps));
         if (!owner_out->initializeInferenceStateFromArena(batch, fx.config.max_seq_len, device))
             throw std::runtime_error("initialize failed");
@@ -1555,13 +1539,12 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
         builder_out = std::move(builder);
     };
 
-    // RING control (serving rows, batch 2).
-    std::unique_ptr<DeviceGraphOrchestrator> ring_owner;
-    PreparedWeightStore ring_store;
-    std::shared_ptr<QwenStandardGraph> ring_builder;
-    make_runner(2, ring_owner, ring_store, ring_builder);
-    ASSERT_OK("ring A prefill", ring_owner->forwardServingRows({0}, {{std::vector<int32_t>(prompt_a.begin(), prompt_a.end())}}));
-    ASSERT_OK("ring B prefill", ring_owner->forwardServingRows({1}, {{std::vector<int32_t>(prompt_b.begin(), prompt_b.end())}}));
+    std::array<std::unique_ptr<DeviceGraphOrchestrator>, 2> alone;
+    std::array<PreparedWeightStore, 2> alone_stores;
+    std::array<std::shared_ptr<QwenStandardGraph>, 2> alone_builders;
+    for (std::size_t i = 0; i < alone.size(); ++i) make_runner(1, alone[i], alone_stores[i], alone_builders[i]);
+    ASSERT_OK("control A prefill", alone[0]->forward(prompt_a.data(), 3, 1) != nullptr);
+    ASSERT_OK("control B prefill", alone[1]->forward(prompt_b.data(), 4, 1) != nullptr);
 
     // POOLED: one instance, two bindings, single-binding prefills (M3).
     PagedKVPoolBudget budget;
@@ -1572,7 +1555,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
-        PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
+        PagedKVForwardWorkspacePlan{2, 32, fx.config.n_kv_heads, fx.config.head_dim}};
     auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     PhysicalMemoryPlanBuilder mbuilder;
@@ -1589,6 +1572,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     std::unique_ptr<DeviceGraphOrchestrator> pooled_owner;
     PreparedWeightStore pooled_store;
     std::shared_ptr<QwenStandardGraph> pooled_builder;
+    serving_pages = std::make_shared<const PagedKVInstancePlan>(*plan);
     make_runner(2, pooled_owner, pooled_store, pooled_builder);
     auto &binding_a = instance.forwardSeat(0);
     binding_a.open(601);
@@ -1620,17 +1604,16 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
         std::vector<int> slots{0, 1};
         std::vector<std::vector<int>> rows{
             {decode_a[step]}, {decode_b[step]}};
-        ASSERT_OK("ring batched decode", ring_owner->forwardServingRows(slots, rows));
         ASSERT_OK("pooled batched decode", pooled_owner->forwardServingRows(slots, rows));
-        const float *ring_a = ring_owner->servingRowLogits(0);
-        const float *ring_b = ring_owner->servingRowLogits(1);
+        const float *alone_a = alone[0]->forward(&decode_a[step], 1, 1);
+        const float *alone_b = alone[1]->forward(&decode_b[step], 1, 1);
         const float *pooled_a = pooled_owner->servingRowLogits(0);
         const float *pooled_b = pooled_owner->servingRowLogits(1);
-        ASSERT_NE(ring_a, nullptr); ASSERT_NE(ring_b, nullptr);
+        ASSERT_NE(alone_a, nullptr); ASSERT_NE(alone_b, nullptr);
         ASSERT_NE(pooled_a, nullptr); ASSERT_NE(pooled_b, nullptr);
-        EXPECT_EQ(std::memcmp(pooled_a, ring_a, vocab * sizeof(float)), 0)
+        EXPECT_EQ(std::memcmp(pooled_a, alone_a, vocab * sizeof(float)), 0)
             << "serving-rows pooled A diverged at step " << step;
-        EXPECT_EQ(std::memcmp(pooled_b, ring_b, vocab * sizeof(float)), 0)
+        EXPECT_EQ(std::memcmp(pooled_b, alone_b, vocab * sizeof(float)), 0)
             << "serving-rows pooled B diverged at step " << step;
     }
     EXPECT_EQ(binding_a.publication().snapshot.view({0}).rows(), 8);
@@ -1653,6 +1636,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
     const std::array<int32_t, 3> private_rest{19, 2, 4};
     const std::array<int32_t, 3> decodes{6, 8, 10};
 
+    std::shared_ptr<const PagedKVInstancePlan> serving_pages;
     auto make_runner = [&](std::unique_ptr<DeviceGraphOrchestrator> &owner_out,
                            PreparedWeightStore &store_out,
                            std::shared_ptr<QwenStandardGraph> &builder_out)
@@ -1661,6 +1645,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
         auto deps = test::cpuInferenceFixtureDependencies(builder, fx.mpi, 2,
             fx.config.max_seq_len, fx.config.max_seq_len,
             test::cpuFixtureTensorInventory(fx.modelWeights(), fx.config.n_layers));
+        deps.packed_cpu_serving_kv = serving_pages;
         owner_out = DeviceGraphOrchestrator::createForTest(std::move(deps));
         if (!owner_out->initializeInferenceStateFromArena(2, fx.config.max_seq_len, device))
             throw std::runtime_error("initialize failed");
@@ -1679,9 +1664,10 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
-            PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
+            PagedKVForwardWorkspacePlan{2, 32, fx.config.n_kv_heads, fx.config.head_dim}};
         auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
+        serving_pages = std::make_shared<const PagedKVInstancePlan>(*plan);
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
             .total_bytes=plan->total_bytes,
@@ -1733,8 +1719,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
         dst_owner->forwardServingRows({1}, {{std::vector<int32_t>(private_rest.begin(), private_rest.end())}}));
     EXPECT_EQ(dst.publication().snapshot.view({0}).rows(), 12);
 
-    // CONTROL: uninterrupted pooled runner (full 12-row prefill, same decodes
-    // via serving rows as the ring-shape oracle).
+    // CONTROL: uninterrupted pooled runner (full 12-row prefill, same decodes).
     PagedKVInstance ctrl_instance;
     ASSERT_TRUE(make_instance(ctrl_instance));
     std::unique_ptr<DeviceGraphOrchestrator> ctrl_owner;

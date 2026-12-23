@@ -240,8 +240,7 @@ namespace llaminar2::test
         class ScriptedRows final : public IServingRowExecutor
         {
         public:
-            /** @brief These rows own a ring each. */
-            IPooledServingSeats *pooledSeats() const override { return nullptr; }
+            IPooledServingSeats &seats() const override { return seats_; }
             bool servingStepRefusedBeforeSubmission() const override { return false; }
             static constexpr int kVocab = 8;
             bool fail_forward = false;
@@ -259,18 +258,10 @@ namespace llaminar2::test
             const ServingMTPBinding *servingMTP() const override { return nullptr; }
             const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }
             bool resetServingRow(int) override { return !fail_reset; }
-            int restoreServingRowPrefix(int, const std::vector<int32_t> &, PrefixLookupResult &admission) override
-            {
-                admission = {};
-                return 0;
-            }
-            bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<int32_t> &) override
-            {
-                return true;
-            }
             std::string servingRowError() const override { return fail_forward ? "scripted forward failure" : ""; }
 
         private:
+            mutable UnlimitedServingSeats seats_;
             std::vector<float> logits_;
         };
 

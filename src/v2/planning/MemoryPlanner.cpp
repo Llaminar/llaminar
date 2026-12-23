@@ -2088,13 +2088,15 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
                 // No ring placeholder: the packed owner is sized once all mandatory
                 // host services and the response pool have reached the same physical BOM.
-                // A hybrid model keeps its recurrent line (live_recurrent_state_bytes):
-                // the serving recurrent bank claims exactly those bytes, one local
-                // GDN payload per seat, outside the adaptively sized page pool.
+                // A hybrid model keeps its recurrent line, with one local GDN payload
+                // per seat: the serving recurrent bank claims exactly those bytes,
+                // outside the adaptively sized page pool.
                 // Routed-expert weights and MoE workspaces keep their own lines
                 // for these seats; only KV moves into the pool.
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
+                live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes,
+                    static_cast<std::size_t>(cfg.batch_size), "recurrent state of the serving seats");
                 // Pooled MTP keeps no ring rollback sets: rejected verifier rows
                 // are never published, and its only rollback state is the
                 // request-owned bank of pending main hidden rows, claimed on

@@ -109,7 +109,7 @@ namespace llaminar2
                 ? plan_.runtime.max_seq_len
                 : config_.max_seq_len;
         if (configured_context > 0 &&
-            slot_handoff_.decode_transaction_planning_position_.has_value())
+            decode_transaction_planning_position_.has_value())
         {
             const auto depth_policy =
                 resolveMTPDeviceGenerationDepthPolicy(mtp);
@@ -167,12 +167,12 @@ namespace llaminar2
                         std::max(0, decode_step_token_budget_ - 1));
                 }
                 const int leading =
-                    slot_handoff_.ready_mtp_condition_ &&
-                            slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted()
+                    ready_mtp_condition_ &&
+                            ready_mtp_condition_->wasAlreadyEmitted()
                         ? 1
                         : 0;
                 const int context_remaining =
-                    configured_context - *slot_handoff_.decode_transaction_planning_position_;
+                    configured_context - *decode_transaction_planning_position_;
                 if (context_remaining - leading - required_first_tx_depth <= 0)
                 {
                     return "context_boundary_tail";
@@ -290,13 +290,13 @@ namespace llaminar2
     {
         if (!runner_ || !runner_->primaryDeviceId().is_gpu())
         {
-            slot_handoff_.decode_transaction_planning_position_.reset();
+            decode_transaction_planning_position_.reset();
             device_generation_admission_.reset();
             return true;
         }
         if (committed_tokens < 0)
         {
-            slot_handoff_.decode_transaction_planning_position_.reset();
+            decode_transaction_planning_position_.reset();
             return setError(
                 "GPU MTP prefill produced a negative transaction planning position");
         }
@@ -309,7 +309,7 @@ namespace llaminar2
          * same position that later device publications advance from compact
          * accepted-count metadata.
         */
-        slot_handoff_.decode_transaction_planning_position_ = committed_tokens;
+        decode_transaction_planning_position_ = committed_tokens;
         /*
          * Admission is a property of the successful GPU prefill boundary, not
          * of whichever decode policy happens to consume that boundary. The
@@ -348,8 +348,8 @@ namespace llaminar2
             return setError(
                 "GPU grouped MTP generation reached a decode boundary without an admission-ready controller lifecycle");
         }
-        if (!runner_ || !slot_handoff_.decode_transaction_planning_position_.has_value() ||
-            *slot_handoff_.decode_transaction_planning_position_ < 0)
+        if (!runner_ || !decode_transaction_planning_position_.has_value() ||
+            *decode_transaction_planning_position_ < 0)
         {
             return setError(
                 "GPU grouped MTP generation admission has no initialized prefill boundary");
@@ -361,7 +361,7 @@ namespace llaminar2
                 ? plan_.runtime.max_seq_len
                 : config_.max_seq_len;
         const int context_remaining =
-            configured_context - *slot_handoff_.decode_transaction_planning_position_;
+            configured_context - *decode_transaction_planning_position_;
         const int leading_count =
             sampling_math::device_generation_leading_committed_output_count(
                 initial_leading_row_disposition);
@@ -398,7 +398,7 @@ namespace llaminar2
                 initial_leading_row_disposition,
             .sampling_seeds = generation_request_seeds_,
             .initial_target_counts = DeviceGenerationInitialTargetCounts(
-                std::vector<int>{*slot_handoff_.decode_transaction_planning_position_}),
+                std::vector<int>{*decode_transaction_planning_position_}),
         };
         if (!runner_->beginDeviceResidentGeneration(admission))
         {
@@ -546,19 +546,19 @@ namespace llaminar2
     {
         if (!runner_ || !runner_->primaryDeviceId().is_gpu())
             return true;
-        if (!slot_handoff_.decode_transaction_planning_position_.has_value() ||
-            *slot_handoff_.decode_transaction_planning_position_ < 0)
+        if (!decode_transaction_planning_position_.has_value() ||
+            *decode_transaction_planning_position_ < 0)
         {
             return setError(
                 "GPU decode forward has no initialized scheduler-owned transaction position");
         }
 
-        ++(*slot_handoff_.decode_transaction_planning_position_);
+        ++(*decode_transaction_planning_position_);
         PerfStatsCollector::addCounterWithSequence(
             "mtp",
             "gpu_decode_transaction_position_forward_advances",
             1.0,
-            {static_cast<uint64_t>(*slot_handoff_.decode_transaction_planning_position_)},
+            {static_cast<uint64_t>(*decode_transaction_planning_position_)},
             "decode",
             {},
             {{"source", source && source[0] != '\0' ? source : "unknown"},
@@ -573,7 +573,7 @@ namespace llaminar2
     {
         if (!runner_ || !runner_->primaryDeviceId().is_gpu())
         {
-            slot_handoff_.decode_transaction_planning_position_.reset();
+            decode_transaction_planning_position_.reset();
             return true;
         }
         if (transaction_base_tokens < 0 || committed_rows < 0)
@@ -581,18 +581,18 @@ namespace llaminar2
             return setError(
                 "GPU MTP commit produced a negative scheduler transaction coordinate");
         }
-        if (!slot_handoff_.decode_transaction_planning_position_.has_value() ||
-            *slot_handoff_.decode_transaction_planning_position_ < 0)
+        if (!decode_transaction_planning_position_.has_value() ||
+            *decode_transaction_planning_position_ < 0)
         {
             return setError(
                 "GPU MTP commit has no initialized scheduler-owned transaction position");
         }
-        if (*slot_handoff_.decode_transaction_planning_position_ != transaction_base_tokens)
+        if (*decode_transaction_planning_position_ != transaction_base_tokens)
         {
             std::ostringstream error;
             error << "GPU MTP commit transaction base does not match the "
                      "scheduler-owned position: scheduler="
-                  << *slot_handoff_.decode_transaction_planning_position_
+                  << *decode_transaction_planning_position_
                   << " transaction_base=" << transaction_base_tokens;
             return setError(error.str());
         }
@@ -605,13 +605,13 @@ namespace llaminar2
          * storage.  In particular, do not condition this publication on the
          * lifetime of a transient device outcome mailbox.
          */
-        slot_handoff_.decode_transaction_planning_position_ =
+        decode_transaction_planning_position_ =
             transaction_base_tokens + committed_rows;
         PerfStatsCollector::addCounterWithSequence(
             "mtp",
             "gpu_decode_transaction_position_publications",
             1.0,
-            {static_cast<uint64_t>(*slot_handoff_.decode_transaction_planning_position_)},
+            {static_cast<uint64_t>(*decode_transaction_planning_position_)},
             "decode",
             {},
             {{"path", source && source[0] != '\0' ? source : "unknown"},
@@ -633,19 +633,19 @@ namespace llaminar2
 
         if (runner_->primaryDeviceId().is_gpu())
         {
-            if (slot_handoff_.decode_transaction_planning_position_.has_value() &&
-                *slot_handoff_.decode_transaction_planning_position_ >= 0)
+            if (decode_transaction_planning_position_.has_value() &&
+                *decode_transaction_planning_position_ >= 0)
             {
                 PerfStatsCollector::addCounterWithSequence(
                     "mtp",
                     "gpu_decode_transaction_position_reads",
                     1.0,
-                    {static_cast<uint64_t>(*slot_handoff_.decode_transaction_planning_position_)},
+                    {static_cast<uint64_t>(*decode_transaction_planning_position_)},
                     "decode",
                     {},
                     {{"context", context ? context : "unknown"},
                      {"position_owner", "orchestration_transaction"}});
-                return *slot_handoff_.decode_transaction_planning_position_;
+                return *decode_transaction_planning_position_;
             }
 
             std::string message =
@@ -1281,8 +1281,8 @@ namespace llaminar2
         const bool context_tail_reached =
             !request_result.model_stopped &&
             configured_context > 0 &&
-            slot_handoff_.decode_transaction_planning_position_.has_value() &&
-            (configured_context - *slot_handoff_.decode_transaction_planning_position_ -
+            decode_transaction_planning_position_.has_value() &&
+            (configured_context - *decode_transaction_planning_position_ -
              next_leading - effective_min_depth) <= 0;
 
         std::optional<ReadyMTPCondition> terminal_ready_condition;
@@ -1320,13 +1320,13 @@ namespace llaminar2
             }
         }
 
-        slot_handoff_.pending_mtp_condition_token_.reset();
-        slot_handoff_.pending_mtp_condition_params_.reset();
-        slot_handoff_.pending_mtp_condition_resident_state_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
-        slot_handoff_.prefill_logits_ready_ = terminal_ready_condition.has_value();
-        slot_handoff_.ready_mtp_condition_ = std::move(terminal_ready_condition);
+        pending_mtp_condition_token_.reset();
+        pending_mtp_condition_params_.reset();
+        pending_mtp_condition_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
+        prefill_logits_ready_ = terminal_ready_condition.has_value();
+        ready_mtp_condition_ = std::move(terminal_ready_condition);
 
         for (const int32_t token : request_result.tokens)
         {
@@ -2625,23 +2625,23 @@ namespace llaminar2
         };
         if (!runner_ || !runner_->primaryDeviceId().is_gpu() ||
             !device_generation_admission_.awaitsAdmission() ||
-            !slot_handoff_.prefill_logits_ready_ || !slot_handoff_.decode_transaction_planning_position_)
+            !prefill_logits_ready_ || !decode_transaction_planning_position_)
             return fail("requires an admission-ready prefill or resident continuation");
 
         // A prior budget's last response has not entered KV. The existing
         // mailbox remains the token authority; returning it to the caller did
         // not make the host copy a valid input for another forward.
         Leading leading = Leading::PendingResponse;
-        if (slot_handoff_.ready_mtp_condition_)
+        if (ready_mtp_condition_)
         {
-            if (!slot_handoff_.ready_mtp_condition_->valid() ||
-                !slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly() ||
-                !slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted() ||
-                !samplingParamsEqual(slot_handoff_.ready_mtp_condition_->sampling_params, active_sampling_params_))
+            if (!ready_mtp_condition_->valid() ||
+                !ready_mtp_condition_->isDeviceResidentOnly() ||
+                !ready_mtp_condition_->wasAlreadyEmitted() ||
+                !samplingParamsEqual(ready_mtp_condition_->sampling_params, active_sampling_params_))
                 return fail("continuation is not the previously emitted resident condition under the same sampling law");
             leading = Leading::AlreadyEmitted;
         }
-        const int base = *slot_handoff_.decode_transaction_planning_position_;
+        const int base = *decode_transaction_planning_position_;
         const int capacity = plan_.runtime.max_seq_len > 0
             ? plan_.runtime.max_seq_len : config_.max_seq_len;
         const int context_remaining = capacity > 0 ? std::max(0, capacity - base) : 0;
@@ -2717,8 +2717,8 @@ namespace llaminar2
                 row.model_stopped || context_limit_reached))
             return fail("could not retire the terminal scheduler boundary");
 
-        slot_handoff_.ready_mtp_condition_ = std::move(continuation);
-        slot_handoff_.prefill_logits_ready_ = slot_handoff_.ready_mtp_condition_.has_value();
+        ready_mtp_condition_ = std::move(continuation);
+        prefill_logits_ready_ = ready_mtp_condition_.has_value();
         result.tokens.assign(row.tokens.begin(), row.tokens.end());
         result.is_complete = row.model_stopped;
         result.reached_context_limit = context_limit_reached;
@@ -2769,11 +2769,11 @@ namespace llaminar2
             }
             if (native->get_position() == block->contextLimit())
             {
-                slot_handoff_.prefill_logits_ready_ = false;
+                prefill_logits_ready_ = false;
                 result.is_complete = true;
                 return result;
             }
-            if (!slot_handoff_.prefill_logits_ready_)
+            if (!prefill_logits_ready_)
             {
                 result.error = "DeepSeek-V4 DSpark cannot resume a terminal request";
                 return result;
@@ -2811,7 +2811,7 @@ namespace llaminar2
                 // A context boundary must not hide a real last token: public
                 // clients interpret a non-empty completed step as a stop ID.
                 result.is_complete = stopped || (contextExhausted && result.tokens.empty());
-                slot_handoff_.prefill_logits_ready_ = paused;
+                prefill_logits_ready_ = paused;
                 if (!result.tokens.empty()) last_token_ = result.tokens.back();
                 mtp_stats_.verifier_runs += transactions;
                 mtp_stats_.draft_steps += attempted;
@@ -2825,25 +2825,9 @@ namespace llaminar2
             }
             catch (const std::exception &error)
             {
-                slot_handoff_.prefill_logits_ready_ = false;
+                prefill_logits_ready_ = false;
                 last_error_ = result.error = error.what();
             }
-            return result;
-        }
-        if (slot_handoff_.retired)
-        {
-            if (slot_handoff_.hasPayload())
-            {
-                std::fprintf(stderr,
-                    "[FATAL] OrchestrationRunner decodeStep: corrupt slot "
-                    "handoff state — payload in a retired bank. "
-                    "Refusing to consume or auto-repair foreign request state.\n");
-                std::abort();
-            }
-            result.error =
-                "decodeStep() requires an admitted request: the serving slot "
-                "has no live admission after the last request boundary; call "
-                "prefill() first";
             return result;
         }
         const bool mpi_coordinated_world =
@@ -2982,8 +2966,8 @@ namespace llaminar2
                 if (result.error.empty()) result.error = "Original rank generation follower failed";
                 return result;
             }
-            if (!slot_handoff_.decode_transaction_planning_position_ ||
-                *slot_handoff_.decode_transaction_planning_position_ != terminal.admission_base ||
+            if (!decode_transaction_planning_position_ ||
+                *decode_transaction_planning_position_ != terminal.admission_base ||
                 !sampling_math::valid_device_generation_leading_row_disposition(terminal.next_leading_row_disposition) ||
                 !publishDecodeTransactionPlanningPositionAfterMTPCommit(terminal.admission_base,
                     terminal.published_state_commit_count, "original_rank_generation_terminal"))
@@ -2993,11 +2977,11 @@ namespace llaminar2
             }
             // Keep only completed scheduler/accounting observations. No source
             // outcome or remote logical-state handle becomes execution input.
-            slot_handoff_.ready_mtp_condition_.reset();
-            slot_handoff_.pending_mtp_condition_token_.reset();
-            slot_handoff_.pending_mtp_condition_params_.reset();
-            slot_handoff_.pending_mtp_condition_resident_state_.reset();
-            slot_handoff_.prefill_logits_ready_ = !terminal.model_stopped;
+            ready_mtp_condition_.reset();
+            pending_mtp_condition_token_.reset();
+            pending_mtp_condition_params_.reset();
+            pending_mtp_condition_resident_state_.reset();
+            prefill_logits_ready_ = !terminal.model_stopped;
             result.is_complete = terminal.model_stopped;
             decode_command_failure_abort.markCompleted();
             return result;
@@ -3019,11 +3003,11 @@ namespace llaminar2
         } original_command{original_global && original_global->originalRankGenerationSource() ? original_global : nullptr};
         if (original_command.owner)
         {
-            if (!slot_handoff_.decode_transaction_planning_position_ ||
+            if (!decode_transaction_planning_position_ ||
                 moe_overlay_inference_command_sequence_ == std::numeric_limits<uint64_t>::max() ||
                 !original_command.owner->beginOriginalRankGenerationCommand(
                     original_command.owner->originalRankCommandIdentity(++moe_overlay_inference_command_sequence_),
-                    *slot_handoff_.decode_transaction_planning_position_, active_sampling_params_.is_greedy() ?
+                    *decode_transaction_planning_position_, active_sampling_params_.is_greedy() ?
                         DeviceGenerationSamplingMode::Greedy : DeviceGenerationSamplingMode::Stochastic))
             {
                 result.error = "Original rank generation source could not admit its exact request/command/placement identity";
@@ -3031,7 +3015,7 @@ namespace llaminar2
             }
         }
         const auto terminal_leading = [&] {
-            return slot_handoff_.ready_mtp_condition_ && slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted() ?
+            return ready_mtp_condition_ && ready_mtp_condition_->wasAlreadyEmitted() ?
                 sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted :
                 sampling_math::DeviceGenerationLeadingRowDisposition::PendingResponse;
         };
@@ -3050,7 +3034,7 @@ namespace llaminar2
                      << (mpi_ctx_ ? mpi_ctx_->rank() : 0)
                      << " coordinated=" << (mpi_coordinated_world ? "true" : "false")
                      << " worker=" << (mpi_worker_rank ? "true" : "false")
-                     << " prefill_logits_ready=" << (slot_handoff_.prefill_logits_ready_ ? "true" : "false")
+                     << " prefill_logits_ready=" << (prefill_logits_ready_ ? "true" : "false")
                      << " position=" << trace_position("trace_decode_step_begin"));
         }
 
@@ -3078,7 +3062,7 @@ namespace llaminar2
             mtp.enabled &&
             runner_->primaryDeviceId().is_gpu() &&
             !hosted_pipeline_generation &&
-            !slot_handoff_.ready_mtp_condition_.has_value() &&
+            !ready_mtp_condition_.has_value() &&
             device_generation_admission_.awaitsAdmission() &&
             device_generation_admission_.admissionKind() ==
                 sampling_math::DeviceGenerationAdmissionKind::NewRequest &&
@@ -3180,22 +3164,22 @@ namespace llaminar2
                     result = std::move(mtp_result);
                     return result;
                 }
-                if (slot_handoff_.ready_mtp_condition_.has_value() &&
-                    slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly())
+                if (ready_mtp_condition_.has_value() &&
+                    ready_mtp_condition_->isDeviceResidentOnly())
                 {
                     result.error =
                         "Device-resident MTP continuation cannot cross into a depth-zero serial decode transaction";
                     return result;
                 }
-                slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-                slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+                prelaunched_mtp_first_sidecar_resident_state_.reset();
+                prelaunched_mtp_first_sidecar_params_.reset();
                 recordMTPDepthZeroBypass();
                 adaptive_depth_zero_step = true;
             }
             else
             {
-                slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-                slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+                prelaunched_mtp_first_sidecar_resident_state_.reset();
+                prelaunched_mtp_first_sidecar_params_.reset();
                 recordMTPBypass(mtp_bypass_reason);
             }
         }
@@ -3208,44 +3192,44 @@ namespace llaminar2
              (active_sampling_params_.top_k > 0 &&
               active_sampling_params_.top_k <= 256));
         bool decode_sampling_sync_deferred = false;
-        if (slot_handoff_.prefill_logits_ready_)
+        if (prefill_logits_ready_)
         {
             // First decode step after prefill: sample from the already-computed
             // prefill logits instead of re-feeding the last prompt token.
             // This avoids processing the last token twice (which corrupts GDN
             // recurrence state and creates duplicate KV cache entries).
-            if (slot_handoff_.ready_mtp_condition_.has_value())
+            if (ready_mtp_condition_.has_value())
             {
-                if (!slot_handoff_.ready_mtp_condition_->valid())
+                if (!ready_mtp_condition_->valid())
                 {
                     result.error =
                         "Ready MTP condition has an invalid authority payload";
                     return result;
                 }
                 if (!samplingParamsEqual(
-                        slot_handoff_.ready_mtp_condition_->sampling_params,
+                        ready_mtp_condition_->sampling_params,
                         active_sampling_params_))
                 {
                     result.error =
                         "Ready MTP condition was sampled with different sampling parameters";
                     return result;
                 }
-                if (slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly())
+                if (ready_mtp_condition_->isDeviceResidentOnly())
                 {
                     result.error =
                         "Device-resident MTP continuation reached the serial decode sampler";
                     return result;
                 }
                 ready_token_for_decode =
-                    slot_handoff_.ready_mtp_condition_->host_token;
-                slot_handoff_.ready_mtp_condition_.reset();
+                    ready_mtp_condition_->host_token;
+                ready_mtp_condition_.reset();
             }
-            slot_handoff_.prefill_logits_ready_ = false;
+            prefill_logits_ready_ = false;
             LOG_TRACE("[decodeStep] Using prefill logits (skipping forward)");
         }
         else
         {
-            if (slot_handoff_.ready_mtp_condition_.has_value())
+            if (ready_mtp_condition_.has_value())
             {
                 result.error =
                     "Ready MTP condition exists without a terminal-logits boundary";
@@ -3308,9 +3292,9 @@ namespace llaminar2
                          << " forward complete position="
                          << trace_position("trace_decode_step_forward_complete"));
             }
-            slot_handoff_.pending_mtp_condition_token_.reset();
-            slot_handoff_.pending_mtp_condition_params_.reset();
-            slot_handoff_.pending_mtp_condition_resident_state_.reset();
+            pending_mtp_condition_token_.reset();
+            pending_mtp_condition_params_.reset();
+            pending_mtp_condition_resident_state_.reset();
         }
 
         // Tail stage: keep GPU logits on the device sampling path.  CPU-only
@@ -3673,7 +3657,7 @@ namespace llaminar2
         if (plan_.dspark_block)
         {
             auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
-            if (!native || !slot_handoff_.prefill_logits_ready_ || !native->hasAdmittedDSparkCPURequest())
+            if (!native || !prefill_logits_ready_ || !native->hasAdmittedDSparkCPURequest())
             {
                 result.error = "DeepSeek-V4 DSpark forced token requires an active prefill or resumable window";
                 return result;
@@ -3690,30 +3674,14 @@ namespace llaminar2
                 result.is_complete = publication == deepseek4::DSparkCPUForcedOutput::Stopped;
                 result.returned_token_commit = result.is_complete ? ReturnedTokenCommitState::NoModelRow
                     : ReturnedTokenCommitState::Pending;
-                slot_handoff_.prefill_logits_ready_ = !result.is_complete;
+                prefill_logits_ready_ = !result.is_complete;
                 last_token_ = token;
             }
             catch (const std::exception &error)
             {
-                slot_handoff_.prefill_logits_ready_ = false;
+                prefill_logits_ready_ = false;
                 last_error_ = result.error = error.what();
             }
-            return result;
-        }
-        if (slot_handoff_.retired)
-        {
-            if (slot_handoff_.hasPayload())
-            {
-                std::fprintf(stderr,
-                    "[FATAL] OrchestrationRunner forceDecodeToken: corrupt slot "
-                    "handoff state — payload in a retired bank. "
-                    "Refusing to consume or auto-repair foreign request state.\n");
-                std::abort();
-            }
-            result.error =
-                "forceDecodeToken() requires an admitted request: the serving "
-                "slot has no live admission after the last request boundary; "
-                "call prefill() first";
             return result;
         }
         const int rank = mpi_ctx_ ? mpi_ctx_->rank() : 0;
@@ -3746,7 +3714,7 @@ namespace llaminar2
                      << rank
                      << " token=" << token
                      << " last_token=" << last_token_
-                     << " prefill_logits_ready=" << (slot_handoff_.prefill_logits_ready_ ? "true" : "false")
+                     << " prefill_logits_ready=" << (prefill_logits_ready_ ? "true" : "false")
                      << " position=" << trace_position("trace_force_decode_begin"));
         }
 
@@ -3859,19 +3827,19 @@ namespace llaminar2
                 if (result.error.empty()) result.error = "Original forced-command follower failed";
                 return result;
             }
-            if (!slot_handoff_.decode_transaction_planning_position_ ||
-                *slot_handoff_.decode_transaction_planning_position_ != terminal.admission_base ||
+            if (!decode_transaction_planning_position_ ||
+                *decode_transaction_planning_position_ != terminal.admission_base ||
                 !publishDecodeTransactionPlanningPositionAfterMTPCommit(terminal.admission_base,
                     terminal.published_state_commit_count, "original_rank_forced_terminal"))
             {
                 result.error = "Original forced terminal differs from its admitted scheduler boundary";
                 return result;
             }
-            slot_handoff_.ready_mtp_condition_.reset();
-            slot_handoff_.pending_mtp_condition_token_.reset();
-            slot_handoff_.pending_mtp_condition_params_.reset();
-            slot_handoff_.pending_mtp_condition_resident_state_.reset();
-            slot_handoff_.prefill_logits_ready_ = !terminal.model_stopped;
+            ready_mtp_condition_.reset();
+            pending_mtp_condition_token_.reset();
+            pending_mtp_condition_params_.reset();
+            pending_mtp_condition_resident_state_.reset();
+            prefill_logits_ready_ = !terminal.model_stopped;
             result.is_complete = terminal.model_stopped;
             result.returned_token_commit = terminal.model_stopped ? ReturnedTokenCommitState::NoModelRow : ReturnedTokenCommitState::Pending;
             force_command_failure_abort.markCompleted();
@@ -3885,11 +3853,11 @@ namespace llaminar2
             /** @brief Cancel original directions before the outer MPI abort fence destroys owners. */
             ~OriginalRankForceCommandGuard() { if (owner && !completed) owner->abortOriginalRankGenerationCommand(); }
         } original_force{original_global && original_global->originalRankGenerationSource() ? original_global : nullptr};
-        if (original_force.owner && (!slot_handoff_.decode_transaction_planning_position_ ||
+        if (original_force.owner && (!decode_transaction_planning_position_ ||
             moe_overlay_inference_command_sequence_ == std::numeric_limits<uint64_t>::max() ||
             !original_force.owner->beginOriginalRankGenerationCommand(
                 original_force.owner->originalRankCommandIdentity(++moe_overlay_inference_command_sequence_),
-                *slot_handoff_.decode_transaction_planning_position_, active_sampling_params_.is_greedy() ?
+                *decode_transaction_planning_position_, active_sampling_params_.is_greedy() ?
                     DeviceGenerationSamplingMode::Greedy : DeviceGenerationSamplingMode::Stochastic)))
         {
             result.error = "Original forced-command source lost its exact request/command admission";
@@ -3940,8 +3908,8 @@ namespace llaminar2
              * to the completed request and are retired without publishing,
              * committing, or forwarding the terminal token on any device.
              */
-            slot_handoff_.prefill_logits_ready_ = false;
-            slot_handoff_.ready_mtp_condition_.reset();
+            prefill_logits_ready_ = false;
+            ready_mtp_condition_.reset();
             result.returned_token_commit =
                 ReturnedTokenCommitState::NoModelRow;
             PerfStatsCollector::addCounter(
@@ -3964,28 +3932,28 @@ namespace llaminar2
              * then becomes the next row and recreates terminal logits for a
              * following policy token in a multi-token stop-thinking sequence.
              */
-            if (!slot_handoff_.prefill_logits_ready_)
+            if (!prefill_logits_ready_)
             {
                 result.error =
                     "GPU MTP forced decode requires a ready terminal-logits boundary";
                 return result;
             }
 
-            if (slot_handoff_.ready_mtp_condition_)
+            if (ready_mtp_condition_)
             {
-                if (!slot_handoff_.ready_mtp_condition_->valid() ||
-                    !slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly() ||
+                if (!ready_mtp_condition_->valid() ||
+                    !ready_mtp_condition_->isDeviceResidentOnly() ||
                     !samplingParamsEqual(
-                        slot_handoff_.ready_mtp_condition_->sampling_params,
+                        ready_mtp_condition_->sampling_params,
                         active_sampling_params_))
                 {
                     result.error =
                         "GPU MTP forced decode received a stale or foreign resident condition";
                     return result;
                 }
-                if (slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted())
+                if (ready_mtp_condition_->wasAlreadyEmitted())
                 {
-                    const auto resident = *slot_handoff_.ready_mtp_condition_->resident_state;
+                    const auto resident = *ready_mtp_condition_->resident_state;
                     // Preserve the original token before shifted commit consumes
                     // its one-shot mailbox/lease. AlreadyPublished closes this
                     // target event's history right without incrementing counts or
@@ -4048,8 +4016,8 @@ namespace llaminar2
                     }
                 }
             }
-            slot_handoff_.prefill_logits_ready_ = false;
-            slot_handoff_.ready_mtp_condition_.reset();
+            prefill_logits_ready_ = false;
+            ready_mtp_condition_.reset();
 
             /*
              * Request policy selected `token` on the host, but execution state
@@ -4119,7 +4087,7 @@ namespace llaminar2
                 return result;
             }
 
-            slot_handoff_.prefill_logits_ready_ = true;
+            prefill_logits_ready_ = true;
             result.returned_token_commit =
                 ReturnedTokenCommitState::Committed;
             PerfStatsCollector::addCounter(
@@ -4136,7 +4104,7 @@ namespace llaminar2
         {
             using Leading =
                 sampling_math::DeviceGenerationLeadingRowDisposition;
-            if (!slot_handoff_.prefill_logits_ready_ ||
+            if (!prefill_logits_ready_ ||
                 !device_generation_admission_.awaitsAdmission())
             {
                 result.error =
@@ -4150,13 +4118,13 @@ namespace llaminar2
              * retained ordinary graph consumes device token and position rows;
              * the host scalar is diagnostic identity only.
              */
-            if (slot_handoff_.ready_mtp_condition_)
+            if (ready_mtp_condition_)
             {
-                if (!slot_handoff_.ready_mtp_condition_->valid() ||
-                    !slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly() ||
-                    !slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted() ||
+                if (!ready_mtp_condition_->valid() ||
+                    !ready_mtp_condition_->isDeviceResidentOnly() ||
+                    !ready_mtp_condition_->wasAlreadyEmitted() ||
                     !samplingParamsEqual(
-                        slot_handoff_.ready_mtp_condition_->sampling_params,
+                        ready_mtp_condition_->sampling_params,
                         active_sampling_params_))
                 {
                     result.error =
@@ -4164,7 +4132,7 @@ namespace llaminar2
                     return result;
                 }
                 const auto resident =
-                    *slot_handoff_.ready_mtp_condition_->resident_state;
+                    *ready_mtp_condition_->resident_state;
                 if (!resident.coversRequest(0))
                 {
                     result.error =
@@ -4199,7 +4167,7 @@ namespace llaminar2
                         "GPU ordinary forced decode could not retire its completed ForwardOnly response boundary";
                     return result;
                 }
-                slot_handoff_.ready_mtp_condition_.reset();
+                ready_mtp_condition_.reset();
             }
 
             /*
@@ -4222,16 +4190,16 @@ namespace llaminar2
                     "GPU ordinary forced decode did not publish a live condition mailbox";
                 return result;
             }
-            slot_handoff_.ready_mtp_condition_ = ReadyMTPCondition::deviceResident(
+            ready_mtp_condition_ = ReadyMTPCondition::deviceResident(
                 active_sampling_params_, std::move(state),
                 Leading::AlreadyEmitted);
-            if (!slot_handoff_.ready_mtp_condition_->valid())
+            if (!ready_mtp_condition_->valid())
             {
                 result.error =
                     "GPU ordinary forced decode published an incomplete resident condition";
                 return result;
             }
-            slot_handoff_.prefill_logits_ready_ = true;
+            prefill_logits_ready_ = true;
             result.returned_token_commit = ReturnedTokenCommitState::Pending;
             PerfStatsCollector::addCounter(
                 "generation",
@@ -4255,10 +4223,10 @@ namespace llaminar2
              * present; otherwise the previous token must first advance ordinary
              * serial decode state.
              */
-            if (slot_handoff_.prefill_logits_ready_)
+            if (prefill_logits_ready_)
             {
-                slot_handoff_.prefill_logits_ready_ = false;
-                slot_handoff_.ready_mtp_condition_.reset();
+                prefill_logits_ready_ = false;
+                ready_mtp_condition_.reset();
             }
             else if (!token_is_stop)
             {
@@ -4340,11 +4308,11 @@ namespace llaminar2
             }
         }
 
-        slot_handoff_.pending_mtp_condition_token_.reset();
-        slot_handoff_.pending_mtp_condition_params_.reset();
-        slot_handoff_.pending_mtp_condition_resident_state_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+        pending_mtp_condition_token_.reset();
+        pending_mtp_condition_params_.reset();
+        pending_mtp_condition_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
 
         sampler_.record_token(token);
         last_token_ = token;
@@ -4368,7 +4336,7 @@ namespace llaminar2
         }
         if (original_force.owner)
         {
-            const auto leading = slot_handoff_.ready_mtp_condition_ && slot_handoff_.ready_mtp_condition_->wasAlreadyEmitted() ?
+            const auto leading = ready_mtp_condition_ && ready_mtp_condition_->wasAlreadyEmitted() ?
                 sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted :
                 sampling_math::DeviceGenerationLeadingRowDisposition::PendingResponse;
             if (!original_force.owner->completeOriginalRankGenerationCommand(token_is_stop, leading))
@@ -4472,7 +4440,7 @@ namespace llaminar2
 
         // Prefill
         // After prefill, the first decodeStep() samples from the prefill logits
-        // directly (via slot_handoff_.prefill_logits_ready_ flag) instead of re-feeding the
+        // directly (via prefill_logits_ready_ flag) instead of re-feeding the
         // last prompt token. GPU-side sampling (sampleGreedyOnDevice) works on
         // device logits without D2H, so no gather is needed for GPU models.
         // For CPU models, logits are already on host.

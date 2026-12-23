@@ -28,7 +28,7 @@ void exportPrefixAuxiliaryState(const IKVCache &cache,int sequence,PrefixAuxilia
  * @param hot Optional device-hot lease for the same key and layout.
  * @param stream Explicit producer stream. Readiness remains the caller's responsibility.
  */
-void exportHarvestMainAuxiliaryState(const IKVCache &cache, int sequence, PrefixBlockHandle &ram, PrefixBlockHandle *hot,
+void exportHarvestMainAuxiliaryState(const IKVCache &cache, PrefixBlockHandle &ram, PrefixBlockHandle *hot,
                                      void *stream);
 /** @brief Import compact archive bytes before publishing the restored canonical frontier.
  * @param cache Canonical cache retaining the model auxiliary state owner.

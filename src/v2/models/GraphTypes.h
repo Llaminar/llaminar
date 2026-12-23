@@ -566,10 +566,18 @@ namespace llaminar2
         bool live_mtp_request_batch_condition = false;
 
         /**
+         * @brief Runtime-only: the graph holds one decode row of each of several serving requests.
+         *
+         * Every row projects logits. A request must get the bytes it gets alone,
+         * whatever other requests are in the graph.
+         */
+        bool serving_group_decode = false;
+
+        /**
          * @brief Whether small-M stages must use grouped serial-row-equivalent math.
          *
-         * Both speculative verifier rows and the live grouped condition forward
-         * publish state that must be byte-identical to serial M=1 decode. This
+         * Speculative verifier rows, the live grouped condition forward and a
+         * grouped serving decode must be byte-identical to serial M=1 decode. This
          * common predicate keeps kernel policy symmetric without conflating
          * their recurrent-state ownership semantics.
          */
@@ -582,9 +590,10 @@ namespace llaminar2
              * that an enabled lease will later capture; the runtime still
              * consults `mtp.enabled` before launching either transaction.
              */
-            return retainsMTPGraphCapacity(mtp) &&
-                   (compute_all_position_logits ||
-                    live_mtp_request_batch_condition);
+            return serving_group_decode ||
+                   (retainsMTPGraphCapacity(mtp) &&
+                    (compute_all_position_logits ||
+                     live_mtp_request_batch_condition));
         }
 
         /// Runtime-only verifier optimization: pack selected hidden rows into a
@@ -1322,20 +1331,11 @@ namespace llaminar2
          */
         int first_sequence_index = 0;
         /**
-         * @brief Explicit CPU sidecar row-to-resident-KV-slot mapping.
-         *
-         * Borrowed only during construction; stages retain their own mapping.
-         * Null preserves contiguous indexing. An explicit mapping excludes a
-         * nonzero first_sequence_index and must address distinct admitted slots.
-         * This is not a host-controlled GPU execution input.
-         */
-        const std::vector<int> *request_kv_slots = nullptr;
-        /**
          * @brief Pooled serving seat of the MTP-shifted history (CPU), instead of @p kv_cache.
          *
          * Set only on the pooled serving route: the predictor's append and
          * attention then use this seat's prepared transaction for one
-         * request. Excludes @p kv_cache and @p request_kv_slots.
+         * request. Excludes @p kv_cache.
          */
         PooledKVBlockForward *pooled_kv = nullptr;
         /**

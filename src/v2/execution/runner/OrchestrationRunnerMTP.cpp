@@ -20,42 +20,26 @@ namespace llaminar2
             result.error = "Invalid vocabulary size for MTP decode";
             return result;
         }
-        if (slot_handoff_.retired)
-        {
-            if (slot_handoff_.hasPayload())
-            {
-                std::fprintf(stderr,
-                    "[FATAL] OrchestrationRunner decodeStepMTP: corrupt slot "
-                    "handoff state — payload in a retired bank. "
-                    "Refusing to consume or auto-repair foreign request state.\n");
-                std::abort();
-            }
-            result.error =
-                "decodeStepMTP() requires an admitted request: the serving "
-                "slot has no live admission after the last request boundary; "
-                "call prefill() first";
-            return result;
-        }
 
-        const bool use_ready_logits = slot_handoff_.prefill_logits_ready_;
+        const bool use_ready_logits = prefill_logits_ready_;
         const std::optional<ReadyMTPCondition> ready_condition =
-            slot_handoff_.ready_mtp_condition_;
+            ready_mtp_condition_;
         const std::optional<int32_t> pending_condition_token =
-            slot_handoff_.pending_mtp_condition_token_;
+            pending_mtp_condition_token_;
         const std::optional<SamplingParams> pending_condition_params =
-            slot_handoff_.pending_mtp_condition_params_;
+            pending_mtp_condition_params_;
         const std::optional<DeviceResidentLogicalSequenceStateHandle>
             pending_condition_resident_state =
-                slot_handoff_.pending_mtp_condition_resident_state_;
+                pending_mtp_condition_resident_state_;
         const std::optional<DeviceResidentLogicalSequenceStateHandle>
             prelaunched_first_sidecar_resident_state =
-                slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_;
+                prelaunched_mtp_first_sidecar_resident_state_;
         const std::optional<SamplingParams> prelaunched_first_sidecar_params =
-            slot_handoff_.prelaunched_mtp_first_sidecar_params_;
-        slot_handoff_.prefill_logits_ready_ = false;
-        slot_handoff_.ready_mtp_condition_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-        slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+            prelaunched_mtp_first_sidecar_params_;
+        prefill_logits_ready_ = false;
+        ready_mtp_condition_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
         PrefixStateSnapshot rollback_checkpoint;
         bool rollback_checkpoint_captured = false;
         PrefixStateSnapshot verifier_base_checkpoint;
@@ -85,14 +69,14 @@ namespace llaminar2
         {
             PerfStatsCollector::addCounter("mtp", "decode_step_failures", 1.0, "decode",
                                            std::string{}, {{"reason", message}});
-            slot_handoff_.prefill_logits_ready_ = use_ready_logits;
-            slot_handoff_.ready_mtp_condition_ = ready_condition;
-            slot_handoff_.pending_mtp_condition_token_ = pending_condition_token;
-            slot_handoff_.pending_mtp_condition_params_ = pending_condition_params;
-            slot_handoff_.pending_mtp_condition_resident_state_ =
+            prefill_logits_ready_ = use_ready_logits;
+            ready_mtp_condition_ = ready_condition;
+            pending_mtp_condition_token_ = pending_condition_token;
+            pending_mtp_condition_params_ = pending_condition_params;
+            pending_mtp_condition_resident_state_ =
                 pending_condition_resident_state;
-            slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-            slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+            prelaunched_mtp_first_sidecar_resident_state_.reset();
+            prelaunched_mtp_first_sidecar_params_.reset();
             result.error = message;
             return result;
         };
@@ -185,14 +169,14 @@ namespace llaminar2
             }
             PerfStatsCollector::addCounter("mtp", "decode_step_failures", 1.0, "decode",
                                            std::string{}, {{"reason", message}});
-            slot_handoff_.prefill_logits_ready_ = use_ready_logits;
-            slot_handoff_.ready_mtp_condition_ = ready_condition;
-            slot_handoff_.pending_mtp_condition_token_ = pending_condition_token;
-            slot_handoff_.pending_mtp_condition_params_ = pending_condition_params;
-            slot_handoff_.pending_mtp_condition_resident_state_ =
+            prefill_logits_ready_ = use_ready_logits;
+            ready_mtp_condition_ = ready_condition;
+            pending_mtp_condition_token_ = pending_condition_token;
+            pending_mtp_condition_params_ = pending_condition_params;
+            pending_mtp_condition_resident_state_ =
                 pending_condition_resident_state;
-            slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-            slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+            prelaunched_mtp_first_sidecar_resident_state_.reset();
+            prelaunched_mtp_first_sidecar_params_.reset();
             result.error = message;
             return result;
         };
@@ -952,18 +936,18 @@ namespace llaminar2
                 }
             }
 
-            slot_handoff_.pending_mtp_condition_token_ = next_pending_condition_token;
-            slot_handoff_.pending_mtp_condition_params_ =
+            pending_mtp_condition_token_ = next_pending_condition_token;
+            pending_mtp_condition_params_ =
                 next_pending_condition_token.has_value()
                     ? std::optional<SamplingParams>{active_sampling_params_}
                     : std::optional<SamplingParams>{};
-            slot_handoff_.pending_mtp_condition_resident_state_ =
+            pending_mtp_condition_resident_state_ =
                 next_pending_condition_token.has_value()
                     ? next_pending_condition_resident_state
                     : std::nullopt;
 
-            slot_handoff_.prefill_logits_ready_ = terminal_logits_ready && !is_complete;
-            if (slot_handoff_.prefill_logits_ready_ && ready_token.has_value())
+            prefill_logits_ready_ = terminal_logits_ready && !is_complete;
+            if (prefill_logits_ready_ && ready_token.has_value())
             {
                 if (ready_condition_resident_state.has_value() &&
                     !ready_condition_resident_state->valid())
@@ -971,22 +955,22 @@ namespace llaminar2
                     return std::string(
                         "MTP transaction produced a stale ready-token resident logical-state handle");
                 }
-                slot_handoff_.ready_mtp_condition_ = ReadyMTPCondition::hostVisible(
+                ready_mtp_condition_ = ReadyMTPCondition::hostVisible(
                     *ready_token,
                     active_sampling_params_,
                     ready_condition_resident_state);
-                if (!slot_handoff_.ready_mtp_condition_->valid())
+                if (!ready_mtp_condition_->valid())
                 {
                     return std::string(
                         "MTP transaction produced an invalid host-visible ready condition");
                 }
-                slot_handoff_.pending_mtp_condition_token_.reset();
-                slot_handoff_.pending_mtp_condition_params_.reset();
-                slot_handoff_.pending_mtp_condition_resident_state_.reset();
+                pending_mtp_condition_token_.reset();
+                pending_mtp_condition_params_.reset();
+                pending_mtp_condition_resident_state_.reset();
             }
             else
             {
-                slot_handoff_.ready_mtp_condition_.reset();
+                ready_mtp_condition_.reset();
             }
 
             for (size_t i = static_cast<size_t>(emitted_token_start_index);
@@ -1008,7 +992,7 @@ namespace llaminar2
                  * boundary, so a completed request must discard any sidecar
                  * that was queued before the compatibility response bridge.
                  */
-                if (slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.has_value())
+                if (prelaunched_mtp_first_sidecar_resident_state_.has_value())
                 {
                     PerfStatsCollector::addCounter(
                         "mtp",
@@ -1018,8 +1002,8 @@ namespace llaminar2
                         {},
                         {{"path", path}});
                 }
-                slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-                slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
+                prelaunched_mtp_first_sidecar_resident_state_.reset();
+                prelaunched_mtp_first_sidecar_params_.reset();
             }
 
             ++mtp_stats_.transaction_commits;
@@ -1464,9 +1448,9 @@ namespace llaminar2
                 return fail_after_checkpoint(
                     "MTP decode could not capture verifier base state after condition forward");
             }
-            slot_handoff_.pending_mtp_condition_token_.reset();
-            slot_handoff_.pending_mtp_condition_params_.reset();
-            slot_handoff_.pending_mtp_condition_resident_state_.reset();
+            pending_mtp_condition_token_.reset();
+            pending_mtp_condition_params_.reset();
+            pending_mtp_condition_resident_state_.reset();
             if (auto sequence_error = retire_overlay_graph_sequence(
                     "condition forward"))
             {
@@ -2281,8 +2265,8 @@ namespace llaminar2
                 {
                     return fail_after_checkpoint(*commit_error);
                 }
-                slot_handoff_.ready_mtp_condition_ = std::move(continuation);
-                slot_handoff_.prefill_logits_ready_ = true;
+                ready_mtp_condition_ = std::move(continuation);
+                prefill_logits_ready_ = true;
                 PerfStatsCollector::addCounter(
                     "mtp",
                     "budget_limited_direct_emit_deferred_state_advances",

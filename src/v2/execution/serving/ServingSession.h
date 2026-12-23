@@ -32,7 +32,6 @@
  */
 #pragma once
 
-#include "execution/prefix_cache/PrefixStateSnapshot.h"
 #include "execution/serving/ServingBatch.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingMTPExecutor.h"
@@ -84,17 +83,9 @@ namespace llaminar2
         /** @brief Empty slot @p slot (sequence retirement). */
         virtual bool resetServingRow(int slot) = 0;
 
-        /** @brief Restore a cached prompt prefix into a fresh slot; see IInferenceRunner. */
-        virtual int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
-                                            PrefixLookupResult &admission) = 0;
-        /**
-         * @brief The seats of the paged KV pool, or null when each slot owns a ring.
-         *
-         * Fixed for the life of the session. With a pool, only its seats
-         * decide about admission, prefixes and the rows of a step; the ring
-         * prefix calls are never used, also not after a refusal.
-         */
-        virtual IPooledServingSeats *pooledSeats() const = 0;
+        /** @brief The seats of the KV pool, one per slot. They decide about admission,
+         * prefixes and the rows of a step. */
+        virtual IPooledServingSeats &seats() const = 0;
         /**
          * @brief True when the last forwardServingRows() refused before submitting anything.
          *
@@ -102,10 +93,6 @@ namespace llaminar2
          * request of that step instead of sealing the session.
          */
         virtual bool servingStepRefusedBeforeSubmission() const = 0;
-        /** @brief Archive a slot's consumed prompt; see IInferenceRunner. */
-        virtual bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
-                                             const std::vector<int32_t> &prompt) = 0;
-
         /** @brief Diagnostic of the last failed forward (may be empty). */
         virtual std::string servingRowError() const { return {}; }
     };
@@ -215,8 +202,7 @@ namespace llaminar2
         bool hasRunnableWork() const;
         ServingBatchOccupancy occupancy() const
         {
-            const auto *pool = executor_.pooledSeats();
-            const auto suspensions = pool ? pool->suspensions() : PooledSuspensions{};
+            const auto suspensions = executor_.seats().suspensions();
             return {static_cast<int>(rows_.size()), static_cast<int>(queue_.size()), suspensions.now, suspensions.total};
         }
         /** @brief Why the session sealed; empty while healthy. */
@@ -258,7 +244,6 @@ namespace llaminar2
             bool pooled_hit = false;         ///< The prefix came from the pool.
             bool recurrent_restored = false; ///< The hit restored recurrent state too.
             std::string pooled_source_tier;  ///< "ram", "disk" or "-".
-            PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
             /// Per-request MTP state: seed authorship from admission, law and learner from the first round.
             MTPRequestState mtp;
         };

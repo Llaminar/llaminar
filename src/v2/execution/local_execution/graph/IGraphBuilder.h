@@ -793,6 +793,8 @@ namespace llaminar2
          * owns the bank; the graph borrows it for this construction only.
          */
         IGDNLiveStateSource *gdn_live_state = nullptr;
+        /** @brief Seat in @p gdn_live_state of each request row; set together with it. */
+        const std::vector<int> *gdn_live_seats = nullptr;
 
         // ----- Pipeline Parallelism -----
 
@@ -811,12 +813,6 @@ namespace llaminar2
         /// When set, enables proper batch-separating attention masks that
         /// prevent cross-sequence attention in batched execution.
         const std::vector<int> *sequence_lengths = nullptr;
-
-        /**
-         * @brief Host KV sequence (slot) of each request row of a CPU serving
-         *        forward; nullptr means row b owns sequence b.
-         */
-        const std::vector<int> *request_kv_slots = nullptr;
 
         /**
          * @brief Device owner for per-request valid row counts in a padded batch.

@@ -1289,21 +1289,14 @@ namespace llaminar2
                             ITensor *request_k = nullptr;
                             ITensor *request_v = nullptr;
                             int request_kv_len = 0;
-                            const int request_sequence =
-                                params_.request_kv_slots_host.empty()
-                                    ? request
-                                    : params_.request_kv_slots_host[static_cast<size_t>(request)];
                             if (!params_.kv_cache->get_kv(
                                     params_.layer_idx,
-                                    request_sequence,
+                                    request,
                                     &request_k,
                                     &request_v,
                                     &request_kv_len) ||
                                 !request_k || !request_v ||
-                                request_kv_len <
-                                    (params_.request_real_lengths_host.empty()
-                                         ? params_.seq_len
-                                         : params_.request_real_lengths_host[static_cast<size_t>(request)]))
+                                request_kv_len < params_.seq_len)
                             {
                                 LOG_ERROR("[AttentionComputeStage] Native CPU grouped cache retrieval failed"
                                           << " layer=" << params_.layer_idx
@@ -1326,7 +1319,7 @@ namespace llaminar2
                             const IKVCache::KVCacheSequenceState state =
                                 params_.kv_cache->sequenceState(
                                     params_.layer_idx,
-                                    request_sequence);
+                                    request);
                             if (state.cached_tokens != request_kv_len ||
                                 request_kv_len > physical_capacity ||
                                 state.implementation_head < 0 ||
@@ -1364,13 +1357,9 @@ namespace llaminar2
                     else
                     {
                         int kv_len_out = 0;
-                        const int single_sequence =
-                            params_.request_kv_slots_host.size() == 1
-                                ? params_.request_kv_slots_host.front()
-                                : 0;
                         if (!params_.kv_cache->get_kv(
                                 params_.layer_idx,
-                                single_sequence,
+                                /*seq_idx=*/0,
                                 &cache_k,
                                 &cache_v,
                                 &kv_len_out) ||
@@ -1394,7 +1383,7 @@ namespace llaminar2
                         const IKVCache::KVCacheSequenceState sequence_state =
                             params_.kv_cache->sequenceState(
                                 params_.layer_idx,
-                                single_sequence);
+                                /*seq_idx=*/0);
                         const int physical_capacity =
                             params_.kv_cache->max_seq_len();
                         /*
@@ -1538,7 +1527,6 @@ namespace llaminar2
         }
 
         const bool is_decode_mode = (mode == AttentionMode::DECODE ||
-                                     mode == AttentionMode::BATCHED_DECODE ||
                                      (params_.seq_len < effective_kv_len && params_.batch_size == 1));
 
         LOG_TRACE("[AttentionComputeStage] Execute: batch=" << params_.batch_size
@@ -1554,9 +1542,16 @@ namespace llaminar2
                                                             << " V_type=" << (effective_V ? effective_V->dtype_name() : "null")
                                                             << " output=" << (void *)params_.output);
 
+        // Validate inputs
         if (!ensureRequiredPointers("AttentionComputeStage", {
-                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
+                                                                 {"Q", params_.Q},
+                                                                 {"K", effective_K},
+                                                                 {"V", effective_V},
+                                                                 {"output", params_.output},
+                                                             }))
+        {
             return false;
+        }
 
         if (params_.seq_len <= 0 || effective_kv_len <= 0 ||
             params_.n_heads <= 0 || params_.n_kv_heads <= 0 || params_.head_dim <= 0)
@@ -1786,8 +1781,14 @@ namespace llaminar2
         // This allows GPU tensor wrappers (like GpuTensorView from CUDA KV cache) to work.
 
         if (!ensureRequiredPointers("AttentionComputeStage", {
-                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
+                                                                 {"Q", params_.Q},
+                                                                 {"K", effective_K},
+                                                                 {"V", effective_V},
+                                                                 {"output", params_.output},
+                                                             }))
+        {
             return false;
+        }
 
         // Device coherence is now handled automatically by DeviceGraphExecutor at stage boundaries
         // based on the stage's coherencePolicy() (FULL by default)
@@ -2091,11 +2092,7 @@ namespace llaminar2
                 params_.head_start,
                 params_.gqa_n_rep,
                 effective_execution_policy,
-                cpu_grouped_kv_logical_views_.data(),
-                params_.request_real_lengths_host.size() ==
-                        static_cast<size_t>(params_.batch_size)
-                    ? params_.request_real_lengths_host.data()
-                    : nullptr);
+                cpu_grouped_kv_logical_views_.data());
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped request-cache decode attention"
@@ -2385,21 +2382,19 @@ namespace llaminar2
             prepareEffectiveKVDumpStorage();
         if (params_.kv_cache && params_.layer_idx >= 0 && params_.device_id.is_cpu())
         {
-            // A cache view owns one sequence, not batch_size sequences.
-            // Describe every actual owner separately, including noncontiguous
-            // serving slots and unequal live cache lengths.
+            // A cache view owns one sequence, not batch_size sequences, and
+            // their live lengths can differ: describe each one separately.
             dump_K = nullptr;
             dump_V = nullptr;
             total_kv_tokens = 0;
             for (int row = 0; row < params_.batch_size; ++row)
             {
-                const int slot = params_.request_kv_slots_host.empty() ? row : params_.request_kv_slots_host.at(row);
-                if (params_.kv_cache->get_cached_tokens(params_.layer_idx, slot) == 0)
+                if (params_.kv_cache->get_cached_tokens(params_.layer_idx, row) == 0)
                     continue;
                 ITensor *cache_k = nullptr;
                 ITensor *cache_v = nullptr;
                 int length = 0;
-                if (!params_.kv_cache->get_kv(params_.layer_idx, slot, &cache_k, &cache_v, &length) ||
+                if (!params_.kv_cache->get_kv(params_.layer_idx, row, &cache_k, &cache_v, &length) ||
                     !cache_k || !cache_v || length <= 0)
                     throw std::logic_error("CPU attention diagnostic cache owner has no live view");
                 info.addInput(cpu_cache_k_dump_names_.at(row).c_str(), cache_k, length, params_.n_kv_heads * params_.head_dim);

@@ -31,7 +31,6 @@
 #pragma once
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
-#include "execution/mtp/CPUResidentMTPHidden.h"
 #include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "kernels/common/DeviceMTPPromptSuffixMath.h"
@@ -157,8 +156,7 @@ namespace llaminar2
             AcceptedVerifier,
             CheckpointRestore,
             VisibleZeroHiddenBootstrap,
-            ResidentMainRows,
-            ResidentDraftRows,
+            ServingRows,
         };
 
         /** @brief Immutable identity of one current mailbox publication. */
@@ -200,10 +198,8 @@ namespace llaminar2
                 return "checkpoint_restore";
             case Source::VisibleZeroHiddenBootstrap:
                 return "visible_zero_hidden_bootstrap";
-            case Source::ResidentMainRows:
-                return "resident_main_rows";
-            case Source::ResidentDraftRows:
-                return "resident_draft_rows";
+            case Source::ServingRows:
+                return "serving_rows";
             }
             return "invalid";
         }
@@ -245,11 +241,8 @@ namespace llaminar2
             publish(Source::VisibleZeroHiddenBootstrap);
         }
 
-        /** @brief Publish compact CPU rows copied from their current resident main/draft owners. */
-        void publishResidentRows(CPUResidentMTPHidden::Bank bank) noexcept
-        {
-            publish(bank == CPUResidentMTPHidden::Bank::Main ? Source::ResidentMainRows : Source::ResidentDraftRows);
-        }
+        /** @brief Publish the hidden rows of one CPU serving seat. */
+        void publishServingRows() noexcept { publish(Source::ServingRows); }
 
         /**
          * @brief Acquire immutable evidence for one read-only sidecar use.
@@ -968,17 +961,11 @@ namespace llaminar2
         createForTest(Dependencies deps);
 
         /**
-         * @brief Attach one pooled decode binding to this orchestrator (test-only).
+         * @brief Attach the seat of one request to the next forwards.
          *
-         * The binding is injected into every forward graph this orchestrator
-         * builds while attached. It is owned by the caller (runner serving
-         * state) and must outlive the attached interval; detach with nullptr.
-         * Only a CPU single-row dense decode forward may consume it; the graph
-         * builder refuses other combinations before any ring work. R24: this
-         * surface has NO production caller while the pooled decode path is
-         * under qualification; it exists purely for the runner-level unit
-         * fixture to drive the graph seam. Production attach arrives with the
-         * P2 admission/runner milestone.
+         * Every forward graph built while it is attached appends to and reads
+         * from this seat. The caller owns the seat and detaches it with nullptr
+         * before the seat ends.
          */
         void setPooledDecodeBinding(PooledKVBlockForward *binding) noexcept
         {
@@ -987,12 +974,9 @@ namespace llaminar2
         }
 
         /**
-         * @brief Test-only: attach a GROUPED pooled decode set (N bindings, one graph).
+         * @brief Attach the seats of a grouped decode: one row per request, one graph.
          *
-         * When non-empty this takes precedence over the single binding. All
-         * members must share one pool/table (validated each forward). Like
-         * the single-binding setter this has NO production caller while the
-         * pooled decode path is under qualification.
+         * All members must share one pool and table; each forward checks this.
          */
         void setPooledDecodeGroup(std::vector<PooledKVBlockForward *> bindings) noexcept
         {
@@ -4002,8 +3986,6 @@ namespace llaminar2
                 RequestStateResetTransaction::Phase::
                     ResetReplaySessions);
             admitted_sparse_query_program_.reset();
-            if (cpu_resident_mtp_hidden_)
-                cpu_resident_mtp_hidden_->retireAll();
             for (auto &entry : layer_graph_cache_)
             {
                 entry.resetSessionState();
@@ -4445,25 +4427,17 @@ namespace llaminar2
          */
         bool forward_batch(const std::vector<std::vector<int>> &token_batches) override;
 
-        /** @brief CPU serving rows: single-device main KV, no MTP, no recurrent state. */
+        /** @brief Why this runner has no serving seats, or empty: they exist only with the paged CPU pool. */
         std::string servingRowsUnsupportedReason() const override;
         std::string servingRowError() const override { return serving_row_error_; }
-        int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
-                                    PrefixLookupResult &admission) override;
-        bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
-                                     const std::vector<int32_t> &prompt) override;
-        /** @brief harvestPrefix() body for an explicit sequence; serving rows archive KV only. */
-        bool harvestPrefixFromSequence(const PrefixLookupResult &admission, const std::vector<int32_t> &tokens,
-                                       int prompt_token_count, int seq_idx, bool serving_row);
-
-        /** @brief Ragged forward of the given resident serving slots (CPU). */
+        /** @brief One forward over the given serving seats (CPU). */
         bool forwardServingRows(const std::vector<int> &slots,
                                 const std::vector<std::vector<int>> &rows) override;
 
         /** @brief Row @p row's last-token logits from the latest serving forward. */
         const float *servingRowLogits(int row) const override;
 
-        /** @brief Retire one serving slot's KV and logical position (CPU). */
+        /** @brief Clear the recurrent and MTP state of one serving seat (CPU). */
         bool resetServingRow(int slot) override;
 
         /**
@@ -4789,25 +4763,13 @@ namespace llaminar2
         bool pooledKVCacheGeometry(int &kv_heads, int &head_dim,
                                    int &layers) const override
         {
-            if (!graph_builder_ || !state_.device_id.is_cpu()) return false;
-            if (packed_cpu_serving_kv_)
-            {
-                kv_heads = n_kv_heads();
-                head_dim = graph_builder_->config().head_dim;
-                // The pool holds attention layers only; recurrent layers
-                // of a hybrid model live in the serving recurrent bank.
-                layers = serving_recurrent_bank_ ? serving_recurrent_bank_->attentionLayers() : n_layers();
-                return kv_heads > 0 && head_dim > 0 && layers > 0;
-            }
-            if (!state_.kv_cache) return false;
-            const int heads = n_kv_heads();
-            const int dim = state_.kv_cache->local_kv_dim();
-            if (heads <= 0 || dim <= 0 || dim % heads != 0)
-                return false;
-            kv_heads = heads;
-            head_dim = dim / heads;
-            layers = n_layers();
-            return layers > 0;
+            if (!graph_builder_ || !packed_cpu_serving_kv_) return false;
+            kv_heads = n_kv_heads();
+            head_dim = graph_builder_->config().head_dim;
+            // The pool holds attention layers only; recurrent layers of a
+            // hybrid model live in the serving recurrent bank.
+            layers = serving_recurrent_bank_ ? serving_recurrent_bank_->attentionLayers() : n_layers();
+            return kv_heads > 0 && head_dim > 0 && layers > 0;
         }
 
         /**
@@ -4829,7 +4791,6 @@ namespace llaminar2
         friend struct DeviceGraphOrchestratorLiveStateTestAccess;
         /** @brief Device-free peer of the actual CPU bootstrap producer and mailbox read lease. */
         friend struct DeviceGraphOrchestratorMTPZeroHiddenTestAccess;
-        friend struct DeviceGraphOrchestratorMTPSlotsTestAccess;
         /** @brief Device-free peer of the actual cold serving-family buffer scope. */
         friend struct DeviceGraphOrchestratorServingBuffersTestAccess;
         /** @brief Device-free peer of exact publication-child ownership and retirement. */
@@ -7442,15 +7403,6 @@ namespace llaminar2
                               BufferId terminal_hidden_buffer_id = BufferId::PREFIX_TERMINAL_HIDDEN,
                               bool defer_final_sync = false);
 
-        /**
-         * @brief Execute one shared CPU predictor transaction over arbitrary resident slots.
-         * @param slots Distinct admitted slots in compact row order.
-         * @param tokens One condition token per slot.
-         * @param positions Independent predictor position per slot.
-         * @param source Current main or previous draft hidden publication.
-         * @return True only after every draft hidden row is published back to its slot.
-         * @throws std::logic_error For missing, stale or foreign CPU publication state.
-         */
         // ----- Pooled serving MTP (DeviceGraphOrchestratorServingMTP.cpp) -----
     public:
         /** @copydoc IInferenceRunner::servingRecurrentStateBank */
@@ -7505,9 +7457,6 @@ namespace llaminar2
         bool runServingShiftedRows(int slot, std::span<const float> hidden,
                                    std::span<const int32_t> tokens, bool kv_only);
 
-        bool executeCPUResidentMTPDraft(const std::vector<int> &slots,
-            std::span<const int32_t> tokens, std::span<const int> positions, CPUResidentMTPHidden::Bank source);
-
         /**
          * @brief Submit one retained depth-zero MTP sidecar transaction.
          *
@@ -7558,7 +7507,6 @@ namespace llaminar2
          * @param device_position_offset Offset added by the device composer.
          * @param first_seq_idx First shifted-KV sequence owned by this batch.
          * @param submission Execute normally, or seal an authenticated scalar chained sibling without publishing input data.
-         * @param request_kv_slots Optional explicit CPU resident-slot map, copied into sidecar cache identity.
          * @return `true` after ordinary execution publishes every required event,
          *         or after cold-only submission seals the complete chained graph without executing it.
          */
@@ -7589,8 +7537,7 @@ namespace llaminar2
                                      int device_position_offset = 0,
                                      int first_seq_idx = 0,
                                      DeviceGraphExecutor::GraphInitialSubmissionPolicy submission =
-                                         DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch,
-                                     const std::vector<int> *request_kv_slots = nullptr);
+                                         DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch);
 
         /**
          * @brief Populate CPU shifted-MTP KV from one completed main prefill.
@@ -7767,8 +7714,6 @@ namespace llaminar2
             int seq_len = 0;
             int batch_size = 1;
             int first_seq_idx = 0;
-            /// CPU graph identity owns its exact row-to-cache-slot mapping.
-            std::vector<int> request_kv_slots;
             /// Pooled shifted-history seat the graph's stages are bound to; null for the ring cache.
             PooledKVBlockForward *pooled_kv = nullptr;
             bool uses_device_token_ids = false;
@@ -7849,7 +7794,6 @@ namespace llaminar2
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;
-                request_kv_slots.clear();
                 pooled_kv = nullptr;
                 valid = false;
             }
@@ -10030,13 +9974,9 @@ namespace llaminar2
         int padded_seq_len_ = 0;
         /** @brief Rows of terminal logits published by the latest serving forward. */
         int serving_logits_rows_ = 0;
-        /** @brief Cached tokens of each serving slot (KV sequence). */
-        std::vector<int> serving_slot_positions_;
-        /// Metadata only: borrows the arena's disjoint CPU main/draft hidden root.
-        std::unique_ptr<CPUResidentMTPHidden> cpu_resident_mtp_hidden_;
         /** @brief Diagnostic of the last failed serving forward. */
         std::string serving_row_error_;
-        /** @brief KV sequence of each row of the serving forward in flight. */
+        /** @brief Seat of each row of the serving forward in flight. */
         std::vector<int> serving_row_slots_;
 
         // =========================================================================

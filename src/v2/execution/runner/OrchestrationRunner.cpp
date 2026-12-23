@@ -3087,6 +3087,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 .single_cpu_participant = single_cpu,
                 .architecture = profile.architecture,
             });
+            if (single_cpu) no_paged_pool_reason_ = selection.ring_reason;
             // The zero-budget refusal belongs to the pool only; ring routes
             // keep develop's handling of small RAM budgets.
             if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix);

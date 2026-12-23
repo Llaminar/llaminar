@@ -3188,69 +3188,21 @@ namespace llaminar2
             return false; // Default: not implemented
         }
 
-        /**
-         * @brief Whether this runner executes continuous-batching serving rows.
-         *
-         * A serving forward advances any subset of resident request slots:
-         * row `r` continues KV sequence `slots[r]` from that slot's own cached
-         * position, so one forward can mix decode rows (one token) with a
-         * prompt chunk of a newly entering request.
-         */
-        virtual bool supportsServingRows() const { return servingRowsUnsupportedReason().empty(); }
+        // ----- Continuous batching: every row belongs to one serving seat -----
 
-        /**
-         * @brief Why serving rows are unavailable; empty when supported.
-         *
-         * Lets serving fail closed with the precise missing capability instead
-         * of silently serializing requests.
-         */
-        /** @brief Why the last forwardServingRows() failed (empty after success). */
-        virtual std::string servingRowError() const { return {}; }
-
+        /** @return Why this runner has no serving seats, or empty when it has them. */
         virtual std::string servingRowsUnsupportedReason() const
         {
-            return "this execution topology has no slot-addressed serving rows";
+            return "this execution topology has no serving seats";
         }
 
-        /**
-         * @brief Restore the longest cached prefix of @p prompt into a fresh slot.
-         *
-         * At least one prompt token is always left to compute, so the row's
-         * first logits come from its own forward (serving rows never import
-         * terminal logits). Other slots are untouched.
-         *
-         * @param slot Freshly reset resident slot.
-         * @param prompt Complete prompt of the entering request.
-         * @param admission Receives the immutable prefix identity for the
-         *        later harvest (cache_enabled=false when no cache applies).
-         * @return Restored tokens (0 on miss/disabled), or -1 on failure.
-         */
-        virtual int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
-                                            PrefixLookupResult &admission)
-        {
-            (void)slot;
-            (void)prompt;
-            admission = {};
-            return 0;
-        }
+        /** @return Why the last forwardServingRows() failed, or empty after success. */
+        virtual std::string servingRowError() const { return {}; }
 
         /**
-         * @brief Archive a slot's consumed prompt KV under its admission identity.
-         * @return false on archival failure; true when archived or not applicable.
-         */
-        virtual bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
-                                             const std::vector<int32_t> &prompt)
-        {
-            (void)slot;
-            (void)admission;
-            (void)prompt;
-            return true;
-        }
-
-        /**
-         * @brief One shared forward over the given resident slots.
-         * @param slots Distinct slot (KV sequence) of each row.
-         * @param rows Tokens row `r` appends to `slots[r]`; none empty.
+         * @brief One shared forward over the given seats.
+         * @param slots Distinct seat of each row.
+         * @param rows Tokens that row `r` appends to seat `slots[r]`; none empty.
          * @return true when the complete forward succeeded; then
          *         servingRowLogits(r) is row `r`'s last-token logits.
          */
@@ -3273,8 +3225,8 @@ namespace llaminar2
         }
 
         /**
-         * @brief Retire one serving slot: its KV/state becomes empty.
-         * @param slot Slot index below the runner's batch capacity.
+         * @brief Clear what the runner itself keeps for a seat: recurrent and MTP state.
+         * @param slot Seat below the runner's batch capacity.
          */
         virtual bool resetServingRow(int slot)
         {
@@ -3330,29 +3282,18 @@ namespace llaminar2
          */
         virtual int batch_size() const { return 1; }
 
-        /**
-         * @brief R52 pooled-serving geometry probe: the exact pooled KV
-         * geometry for the composed instance (the same geometry that
-         * admitted the ordinary KV cache). @return false when the runner is
-         * not ready / not CPU dense (pooled serving unsupported).
-         */
-
-        /**
-         * @brief R52 phase wiring: set the pooled GROUP decode batch or the
-         * pooled SINGLE binding for the NEXT serving-rows forward. The
-         * serving session's phase-split calls one shape per forward; the
-         * DGO refuses the other's boundary (decode group = one row per
-         * member; single = one prefill row-batch).
-         */
+        /** @brief Attach the seats of the next grouped decode, one row each. Empty detaches. */
         virtual void setPooledServingGroup(
             const std::vector<PooledKVBlockForward *> &bindings)
         {
             (void)bindings;
         }
+        /** @brief Attach the seat of the next prompt chunk. Null detaches. */
         virtual void setPooledServingBinding(PooledKVBlockForward *binding)
         {
             (void)binding;
         }
+        /** @brief Geometry of the KV pages this runner serves from. @return False without a paged pool. */
         virtual bool pooledKVCacheGeometry(int &kv_heads, int &head_dim,
                                            int &layers) const
         {

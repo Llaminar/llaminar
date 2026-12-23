@@ -1174,10 +1174,10 @@ namespace llaminar2
             }
         }
 
-        // A CPU serving forward bakes its slot map, real row lengths and
-        // terminal-row plan into the graph, none of which the signature keys:
-        // it is built per transaction and never replayed from the cache.
-        const bool serving_rows_forward = effective_input.request_kv_slots != nullptr;
+        // A CPU serving forward binds the seats of this one step, which the
+        // signature does not key: it is built per transaction and never
+        // replayed from the cache.
+        const bool serving_rows_forward = effective_input.pooled_kv || effective_input.pooled_kv_group;
         const bool forward_cache_eligible =
             !serving_rows_forward &&
             ((config_.cache_config.enabled &&

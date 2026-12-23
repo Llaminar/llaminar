@@ -154,7 +154,7 @@ namespace llaminar2
         // graph never sees a partial row.
         state_.mtp_terminal_hidden_publication.invalidate();
         std::copy(hidden.begin(), hidden.end(), state_.prefix_terminal_hidden->mutable_data());
-        state_.mtp_terminal_hidden_publication.publishResidentRows(CPUResidentMTPHidden::Bank::Main);
+        state_.mtp_terminal_hidden_publication.publishServingRows();
         // Pair i of the shifted history sits at RoPE position i + 1: the
         // position of its successor token.
         const int position = seat->position() + 1;

@@ -376,8 +376,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         .terminal_hidden_columns = retained_mtp ? (profile.flash_next
             ? static_cast<size_t>(profile.flash_next->residual_width)
             : profile.deepseek_v4 ? static_cast<size_t>(profile.deepseek_v4->hc) * profile.d_model
-            : static_cast<size_t>(profile.d_model)) : 0,
-        .cpu_mtp_resident_slots = retained_mtp ? static_cast<size_t>(geometry.batch_size) : 0});
+            : static_cast<size_t>(profile.d_model)) : 0});
     // Diagnostic mirror of DeviceGraphOrchestrator's arena registration log:
     // admission and allocation must name one identical root inventory.
     for (const auto &entry : layout.entries())

@@ -1951,21 +1951,6 @@ namespace llaminar2
         const std::vector<int32_t> &tokens,
         int prompt_token_count)
     {
-        return harvestPrefixFromSequence(admission, tokens, prompt_token_count, 0, false);
-    }
-
-    bool DeviceGraphOrchestrator::harvestPrefixFromSequence(
-        const PrefixLookupResult &admission,
-        const std::vector<int32_t> &tokens,
-        int prompt_token_count,
-        int seq_idx,
-        bool serving_row)
-    {
-        if (seq_idx < 0 || seq_idx >= state_.batch_size || (seq_idx != 0 && !serving_row))
-        {
-            LOG_ERROR("[DeviceGraphOrchestrator] Prefix harvest sequence " << seq_idx << " is out of range");
-            return false;
-        }
         if (!admission.cache_enabled ||
             !admission.supported ||
             admission.fingerprint_key == 0)
@@ -2090,10 +2075,6 @@ namespace llaminar2
             parent_hash = key.stableHash();
             const bool terminal_block =
                 (key.token_start + key.token_count) == prompt_token_count;
-            // A serving row shares the forward with other rows, so the graph's
-            // terminal logits/hidden/runtime state are not this row's. Serving
-            // rows archive KV only; their restores always recompute >= 1 token.
-            const bool capture_terminal = terminal_block && !serving_row;
             if (!terminal_block && prefix_layout_.organization() ==
                     PrefixPayloadOrganization::RecurrentCheckpoint)
             {
@@ -2111,7 +2092,7 @@ namespace llaminar2
                     prompt_token_count) ==
                     PrefixTerminalHarvestDisposition::ReuseAdmittedArchive;
             if (key_already_installed &&
-                (serving_row || !terminal_block || reuse_admitted_terminal))
+                (!terminal_block || reuse_admitted_terminal))
             {
                 if (reuse_admitted_terminal)
                 {
@@ -2147,7 +2128,7 @@ namespace llaminar2
             }
 
             PrefixPayloadLayout block_layout = prefix_layout_;
-            if (!capture_terminal)
+            if (!terminal_block)
             {
                 block_layout.includes_hybrid_state = false;
                 block_layout.includes_terminal_hidden = false;
@@ -2155,13 +2136,13 @@ namespace llaminar2
             }
 
             applyPrefixAuxiliaryLayout(block_layout,*state_.kv_cache,
-                state_.mtp_kv_caches.empty()?nullptr:state_.mtp_kv_caches[0].get(),seq_idx,
-                key.token_start,key.token_count,key.token_start+key.token_count,capture_terminal);
+                state_.mtp_kv_caches.empty()?nullptr:state_.mtp_kv_caches[0].get(),0,
+                key.token_start,key.token_count,key.token_start+key.token_count,terminal_block);
 
-            applyHybridPrefixPayloadExtent(block_layout, *state_.kv_cache, seq_idx);
+            applyHybridPrefixPayloadExtent(block_layout, *state_.kv_cache, 0);
 
             std::shared_ptr<std::vector<uint8_t>> model_runtime_state;
-            if (capture_terminal && graph_builder_)
+            if (terminal_block && graph_builder_)
             {
                 auto captured = std::make_shared<std::vector<uint8_t>>();
                 if (!graph_builder_->capturePrefixCacheRuntimeState(*captured, stream))
@@ -2321,7 +2302,7 @@ namespace llaminar2
                                  static_cast<size_t>(local_layer) * prefix_layout_.bytes_per_fa_layer_v;
                 IKVCache::KVCacheLogicalBlockDescriptor desc;
                 desc.layer = global_layer;
-                desc.seq_idx = seq_idx;
+                desc.seq_idx = 0;
                 desc.logical_token_start = key.token_start;
                 desc.token_count = key.token_count;
                 desc.stream = stream;
@@ -2445,14 +2426,14 @@ namespace llaminar2
             }
 
             if(ok) {
-                exportHarvestMainAuxiliaryState(*state_.kv_cache, seq_idx, handle,
+                exportHarvestMainAuxiliaryState(*state_.kv_cache, handle,
                     device_hot_handle.valid() ? &device_hot_handle : nullptr, stream);
                 if (draft_archive && terminal_block)
                     draft_archive->exportRecord(handle, key.token_start + key.token_count);
                 if(block_layout.includes_mtp_state && !state_.mtp_kv_caches.empty()) {
-                    exportPrefixAuxiliaryState(*state_.mtp_kv_caches[0],seq_idx,PrefixAuxiliaryLane::ShiftedMTP,handle,stream);
+                    exportPrefixAuxiliaryState(*state_.mtp_kv_caches[0],0,PrefixAuxiliaryLane::ShiftedMTP,handle,stream);
                     if(device_hot_handle.valid())
-                        exportPrefixAuxiliaryState(*state_.mtp_kv_caches[0],seq_idx,PrefixAuxiliaryLane::ShiftedMTP,device_hot_handle,stream);
+                        exportPrefixAuxiliaryState(*state_.mtp_kv_caches[0],0,PrefixAuxiliaryLane::ShiftedMTP,device_hot_handle,stream);
                 }
             }
 
@@ -2478,7 +2459,7 @@ namespace llaminar2
                         desc.host_recurrence_layout = block_layout.hybrid_host_recurrence_layout;
                         desc.device_recurrence_layout =
                             block_layout.hybrid_device_recurrence_layout;
-                        desc.seq_idx = seq_idx;
+                        desc.seq_idx = 0;
                         desc.logical_token_count =
                             key.token_start + key.token_count;
                         desc.stream = stream;
@@ -2524,7 +2505,7 @@ namespace llaminar2
                 }
             }
 
-            if (ok && capture_terminal && prefix_layout_.includes_terminal_hidden &&
+            if (ok && terminal_block && prefix_layout_.includes_terminal_hidden &&
                 !state_.mtp_terminal_hidden_publication.current())
             {
                 /*
@@ -2560,7 +2541,7 @@ namespace llaminar2
             }
 
             const auto terminal_logits = currentPrefixArchiveLogits();
-            if (ok && capture_terminal && prefix_layout_.includes_terminal_logits &&
+            if (ok && terminal_block && prefix_layout_.includes_terminal_logits &&
                 !terminal_logits)
             {
                 LOG_ERROR(
@@ -2568,7 +2549,7 @@ namespace llaminar2
                     "scalar main-logits publication");
                 ok = false;
             }
-            if (ok && capture_terminal && prefix_layout_.includes_terminal_logits &&
+            if (ok && terminal_block && prefix_layout_.includes_terminal_logits &&
                 terminal_logits && handle.terminal_logits)
             {
                 // Slice the actual producer, not a dormant local allocation.
@@ -2625,7 +2606,7 @@ namespace llaminar2
                 }
             }
 
-            if (ok && capture_terminal && prefix_layout_.includes_terminal_hidden &&
+            if (ok && terminal_block && prefix_layout_.includes_terminal_hidden &&
                 state_.prefix_terminal_hidden &&
                 state_.mtp_terminal_hidden_publication.current() &&
                 handle.terminal_hidden)
@@ -2678,7 +2659,7 @@ namespace llaminar2
             }
 
             if (terminal_hidden_archival_refresh &&
-                capture_terminal &&
+                terminal_block &&
                 prefix_layout_.includes_terminal_hidden &&
                 handle.has_terminal_hidden)
             {

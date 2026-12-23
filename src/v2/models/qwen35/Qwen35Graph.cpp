@@ -1245,19 +1245,23 @@ namespace llaminar2
         auto *gdn_state = hybrid_cache->getGDNState(layer_idx);
         LLAMINAR_ASSERTF(gdn_state != nullptr,
                          "No GDN state found for layer " << layer_idx);
-        // CPU continuous-batching rows: each row advances its own slot's
-        // persistent recurrent/conv state. One row binds that slot's state
-        // directly; several rows bind per-row slot tables for the batched call.
+        // CPU continuous-batching rows: each row advances its own seat's
+        // persistent recurrent/conv state. One row binds that seat's state
+        // directly; several rows bind per-row seat tables for the batched call.
         HybridGDNLayerState *live_state = gdn_state;
         const std::vector<float *> *serving_row_recurrence = nullptr;
         const std::vector<float *> *serving_row_conv = nullptr;
-        if (device.is_cpu() && !host_request_kv_slots_.empty())
+        // A workspace declaration describes the graph before any seat exists.
+        if (bank && forward_input_construction_->graph_submission_intent !=
+                ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
+            const auto *seats = forward_input_construction_->gdn_live_seats;
+            if (!seats || seats->size() != static_cast<std::size_t>(batch_size))
+                throw std::invalid_argument("A serving recurrent bank needs one seat per request row");
             if (batch_size == 1)
             {
-                live_state = hybrid_cache->getGDNSequenceState(layer_idx, host_request_kv_slots_.front());
-                LLAMINAR_ASSERTF(live_state != nullptr,
-                                 "No GDN state for serving slot " << host_request_kv_slots_.front());
+                live_state = bank->getGDNSequenceState(layer_idx, seats->front());
+                LLAMINAR_ASSERTF(live_state != nullptr, "No GDN state for serving seat " << seats->front());
             }
             else
             {
@@ -1265,12 +1269,12 @@ namespace llaminar2
                 auto &conv = serving_row_conv_states_[layer_idx];
                 recurrence.clear();
                 conv.clear();
-                for (const int slot : host_request_kv_slots_)
+                for (const int seat : *seats)
                 {
-                    auto *slot_state = hybrid_cache->getGDNSequenceState(layer_idx, slot);
-                    LLAMINAR_ASSERTF(slot_state != nullptr, "No GDN state for serving slot " << slot);
-                    recurrence.push_back(slot_state->recurrence_state.data());
-                    conv.push_back(slot_state->conv_state.data());
+                    auto *seat_state = bank->getGDNSequenceState(layer_idx, seat);
+                    LLAMINAR_ASSERTF(seat_state != nullptr, "No GDN state for serving seat " << seat);
+                    recurrence.push_back(seat_state->recurrence_state.data());
+                    conv.push_back(seat_state->conv_state.data());
                 }
                 serving_row_recurrence = &recurrence;
                 serving_row_conv = &conv;

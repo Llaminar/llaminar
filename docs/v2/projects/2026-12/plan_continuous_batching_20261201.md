@@ -50,9 +50,10 @@ Target for every row: the new system, and the other paths deleted (design
 
 | Evidence | Result |
 |---|---|
-| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass at `209ba82e1` (1,194 and 2,626 tests). MTP came after it; at `b78f9be16` only the affected tests have run |
+| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,194 and 2,624 tests) on the change that removed the ring-backed session rows |
 | Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension) |
 | `fp16`, `q8_1`, `tq4` and `tq`: logits of the pool equal those of the same codec in a ring cache, and a full pool changes nothing | Qwen2.5-0.5B Q4_0; Qwen3.5-4B Q8_0 for `fp16` and `q8_1`. Hybrid models refuse `tq4` and `tq` |
+| FP32 weights: logits of a request do not depend on the requests decoded beside it | Qwen2.5-0.5B, widened from FP16 |
 | With MTP, against MTP off as well | Qwen3.5-0.8B Q8_0 (`fp32`, `q16_1`, `q8_1`); Qwen3.6-35B-A3B UD-IQ2_XXS (no disk tier, no suspension) |
 | Server killed and started again with the same store | Prompts come back from disk |
 | Server E2E suite, `--parallel 4` | Hybrid (Qwen3.5-4B) and dense (Qwen2.5-3B, one line of its chat template corrected): all 44 checks. With MTP (Qwen3.5-0.8B): 43 of 44; the model answers one of four tool requests in text, also without MTP |
@@ -210,7 +211,6 @@ Added by this PR as a transition:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| Ring-backed session rows (`request_kv_slots`, `restoreServingRowPrefix`, `harvestServingRowPrefix`) | No case; the tests of this step compare with them | 3, next |
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in the orchestrators, `QwenGraphBase`, `AttentionComputeStage` and `OrchestrationRunner` | Case 1 against the rest | 8 |
 | Serving virtuals with a base body in `IInferenceRunner` and `IOrchestrationRunner` | Runners that do not serve on the new system | 8 |
 

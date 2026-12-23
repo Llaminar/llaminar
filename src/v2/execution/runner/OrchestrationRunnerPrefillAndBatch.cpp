@@ -574,30 +574,14 @@ namespace llaminar2
         hosted_device_generation_decode_progress_retired_.store(
             0u, std::memory_order_release);
         device_generation_admission_.reset();
-        if (slot_handoff_.hasPayload() && slot_handoff_.retired)
-        {
-            std::fprintf(stderr,
-                "[FATAL] OrchestrationRunner admission: corrupt slot handoff "
-                "state — payload in a retired bank. Refusing to open a new "
-                "bank over unretired state.\n");
-            std::abort();
-        }
-        if (serving_slot_generation_ == std::numeric_limits<std::uint64_t>::max())
-        {
-            return setError(
-                "Serving-slot admission generation exhausted before request "
-                "admission; refusing to wrap the monotonic counter or retire "
-                "the predecessor's handoff");
-        }
-        if (slot_handoff_.hasPayload())
-        {
-            LOG_WARN("[OrchestrationRunner] Direct admission retires the previous "
-                     "request's live handoff bank (generation "
-                     << slot_handoff_.admission_epoch
-                     << ") through the explicit lease-first retirement boundary");
-        }
-        slot_handoff_.retire();
+        ready_mtp_condition_.reset();
         generation_request_seeds_.reset();
+        pending_mtp_condition_token_.reset();
+        pending_mtp_condition_params_.reset();
+        pending_mtp_condition_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
+        decode_transaction_planning_position_.reset();
         clearBatchedDecodeState();
         last_token_ = prompt_tokens.back();
 
@@ -742,7 +726,7 @@ namespace llaminar2
                 }
                 catch (const std::exception &error)
                 {
-                    slot_handoff_.prefill_logits_ready_ = false;
+                    prefill_logits_ready_ = false;
                     return setError(error.what());
                 }
             }
@@ -940,14 +924,14 @@ namespace llaminar2
                           << " blocks=" << coordinated_hit.blocks.size()
                           << " bypass_reason=" << coordinated_hit.bypass_reason);
 
-                slot_handoff_.prefill_logits_ready_ = false;
-                slot_handoff_.ready_mtp_condition_.reset();
-                slot_handoff_.pending_mtp_condition_token_.reset();
-                slot_handoff_.pending_mtp_condition_params_.reset();
-                slot_handoff_.pending_mtp_condition_resident_state_.reset();
-                slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_.reset();
-                slot_handoff_.prelaunched_mtp_first_sidecar_params_.reset();
-                slot_handoff_.decode_transaction_planning_position_.reset();
+                prefill_logits_ready_ = false;
+                ready_mtp_condition_.reset();
+                pending_mtp_condition_token_.reset();
+                pending_mtp_condition_params_.reset();
+                pending_mtp_condition_resident_state_.reset();
+                prelaunched_mtp_first_sidecar_resident_state_.reset();
+                prelaunched_mtp_first_sidecar_params_.reset();
+                decode_transaction_planning_position_.reset();
 
                 auto make_common_hit = [&]()
                 {
@@ -1300,28 +1284,11 @@ namespace llaminar2
                         return setError("Prefix cache reusable-boundary harvest failed");
                 }
 
-                // The bank opens here, immediately before the first handoff
-                // publication (restored hit state must land in a live bank).
-                // Every later exit on this admission path retires explicitly:
-                // terminal-restore failure, post-restore harvest failure,
-                // planning-position failure, distributed completion, and the
-                // exception boundary below.
-                if (serving_slot_generation_ == std::numeric_limits<std::uint64_t>::max())
-                {
-                    return setError(
-                        "Serving-slot admission generation exhausted before the "
-                        "prefix-cache admission could be opened; refusing to wrap "
-                        "the monotonic counter");
-                }
-                slot_handoff_.openFor(++serving_slot_generation_);
                 if (suffix_start < static_cast<int>(prompt_tokens.size()))
                 {
                     if (!forward_prefix_interval(static_cast<int>(prompt_tokens.size())))
-                    {
-                        slot_handoff_.retire();
                         return false;
-                    }
-                    slot_handoff_.prefill_logits_ready_ = true;
+                    prefill_logits_ready_ = true;
                 }
                 else if ((!common_hit.requires_terminal_logits ||
                           common_hit.has_terminal_logits) &&
@@ -1330,7 +1297,7 @@ namespace llaminar2
                           common_hit.has_terminal_hidden) &&
                          runner_->restorePrefixTerminalState(common_hit))
                 {
-                    slot_handoff_.prefill_logits_ready_ = true;
+                    prefill_logits_ready_ = true;
                     terminal_state_restored = true;
                 }
                 else
@@ -1344,7 +1311,6 @@ namespace llaminar2
                           << (common_hit.has_terminal_hidden ? "yes" : "no")
                           << " mtp_requires_hidden="
                           << (mtp_full_hit_requires_terminal_hidden ? "yes" : "no");
-                    slot_handoff_.retire();
                     return setError(error.str());
                 }
 
@@ -1366,7 +1332,6 @@ namespace llaminar2
                         prefix_key_tokens,
                         static_cast<int>(prompt_tokens.size())))
                 {
-                    slot_handoff_.retire();
                     return setError(
                         "Prefix cache harvest failed after successful request execution");
                 }
@@ -1423,19 +1388,12 @@ namespace llaminar2
                                    ? "prefix_suffix_prefill"
                                    : "prefix_cache_miss_prefill")))
                 {
-                    slot_handoff_.retire();
                     return false;
                 }
-                if (!complete_distributed_prefill())
-                {
-                    slot_handoff_.retire();
-                    return false;
-                }
-                return true;
+                return complete_distributed_prefill();
             }
             catch (const std::exception &e)
             {
-                slot_handoff_.retire();
                 return setError(std::string("Prefill with prefix cache failed: ") + e.what());
             }
         }
@@ -1470,35 +1428,21 @@ namespace llaminar2
             return setError(std::string("Prefill failed: ") + e.what());
         }
 
-        // The admission generation is minted only after the last failure-prone
-        // admission step: opening earlier would authorize decode/force against
-        // an admission that later failed. Post-open failures below retire
-        // explicitly instead of leaving a live bank for an admission that did
-        // not complete.
-        if (serving_slot_generation_ == std::numeric_limits<std::uint64_t>::max())
-        {
-            return setError(
-                "Serving-slot admission generation exhausted before the "
-                "admission could be opened; refusing to wrap the monotonic counter");
-        }
-        slot_handoff_.openFor(++serving_slot_generation_);
-        slot_handoff_.prefill_logits_ready_ = true;
+        // Signal that prefill logits are ready for sampling.
+        // The first decodeStep() will sample from these logits directly
+        // instead of re-feeding the last prompt token (which would cause
+        // the model to see it twice at consecutive positions, corrupting
+        // GDN recurrence state and KV cache entries).
+        prefill_logits_ready_ = true;
 
         if (!initializeDecodeTransactionPlanningPositionAfterPrefill(
                 static_cast<int>(prompt_tokens.size()),
                 "ordinary_prefill"))
         {
-            slot_handoff_.retire();
             return false;
         }
 
-        if (!complete_distributed_prefill())
-        {
-            slot_handoff_.retire();
-            return false;
-        }
-
-        return true;
+        return complete_distributed_prefill();
     }
 
     bool OrchestrationRunner::supportsPrefillBatch(int request_batch) const
@@ -1626,29 +1570,14 @@ namespace llaminar2
             0u, std::memory_order_release);
         device_generation_admission_.reset();
         prefix_request_summary_ = {};
-        if (slot_handoff_.hasPayload() && slot_handoff_.retired)
-        {
-            std::fprintf(stderr,
-                "[FATAL] OrchestrationRunner admission: corrupt slot handoff "
-                "state — payload in a retired bank. Refusing to open a new "
-                "bank over unretired state.\n");
-            std::abort();
-        }
-        if (serving_slot_generation_ == std::numeric_limits<std::uint64_t>::max())
-        {
-            return setError(
-                "Serving-slot admission generation exhausted before request "
-                "admission; refusing to wrap the monotonic counter or retire "
-                "the predecessor's handoff");
-        }
-        if (slot_handoff_.hasPayload())
-        {
-            LOG_WARN("[OrchestrationRunner] Direct admission retires the previous "
-                     "request's live handoff bank (generation "
-                     << slot_handoff_.admission_epoch
-                     << ") through the explicit lease-first retirement boundary");
-        }
-        slot_handoff_.retire();
+        ready_mtp_condition_.reset();
+        prefill_logits_ready_ = false;
+        pending_mtp_condition_token_.reset();
+        pending_mtp_condition_params_.reset();
+        pending_mtp_condition_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
+        decode_transaction_planning_position_.reset();
         last_token_ = next_states.front().last_token;
 
         if (!runner_->forward_batch(converted))
@@ -1677,21 +1606,11 @@ namespace llaminar2
         }
 
         /*
-         * The batched admission succeeded: mint the slot generation here —
-         * after every failure-prone batched step — and open the handoff bank
-         * for the admitted request set. From this point onward the scalar
-         * decode state is intentionally invalid. decodeStepBatch() is the only
-         * API allowed to consume this request set, because it must advance and
-         * publish every request slot under the same ownership transaction.
+         * From this point onward the scalar decode state is intentionally
+         * invalid. decodeStepBatch() is the only API allowed to consume this
+         * request set, because it must advance and publish every request slot
+         * under the same ownership transaction.
          */
-        if (serving_slot_generation_ == std::numeric_limits<std::uint64_t>::max())
-        {
-            return setError(
-                "Serving-slot admission generation exhausted before the "
-                "batched admission could be opened; refusing to wrap the "
-                "monotonic counter");
-        }
-        slot_handoff_.openFor(++serving_slot_generation_);
         batched_request_states_ = std::move(next_states);
         batched_decode_active_ = true;
         return true;

@@ -25,9 +25,11 @@
 #include "utils/ServingStepTrace.h"
 #include "utils/TestOrchestrationHelper.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <unistd.h>
 #include <algorithm>
 #include <map>
@@ -134,9 +136,12 @@ namespace llaminar2::test
                     initCPUBackend(0);
                 OrchestrationConfig config =
                     TestOrchestrationHelper::buildSimpleConfig(model, DeviceId::cpu(), 1024);
+                config.serve_mode = true;
                 config.batch_size = kCapacity;
                 config.deterministic = false;
                 config.prefix_cache.enabled = prefixCache();
+                config.prefix_cache.ram_budget_bytes = 1ull << 30;
+                config.prefix_cache.ram_budget_authored = true;
                 adjust(config);
                 if (prefixCache())
                 {
@@ -277,23 +282,56 @@ namespace llaminar2::test
                 PerfStatsCollector::reset();
             }
 
-            /** @brief Outcomes of the same requests on the ring session rows (oracle). */
-            std::map<std::uint64_t, Outcome> ringReference(
-                const std::map<int, std::vector<ServingBatchRequest>> &entries)
+            /**
+             * @brief Every request alone on the scalar path over a ring cache (oracle).
+             *
+             * The serving runner retires first, so that only one model is in memory.
+             */
+            std::map<std::uint64_t, Outcome> scalarReference(const std::vector<ServingBatchRequest> &requests)
             {
-                auto pooled = std::move(runner_);
-                OrchestrationConfig config = pooled->config();
-                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                OrchestrationConfig config = runner_->config();
+                runner_.reset();
+                config.serve_mode = false; // Only HTTP serving takes the pool.
+                config.batch_size = 1;
                 config.prefix_cache.enabled = false;
                 runner_ = TestOrchestrationHelper::create(config);
-                EXPECT_NE(runner_, nullptr);
                 std::map<std::uint64_t, Outcome> outcomes;
-                if (runner_ && runner_->initialize())
-                    outcomes = run(entries);
-                else
-                    ADD_FAILURE() << "ring reference runner failed: " << (runner_ ? runner_->lastError() : "");
-                runner_ = std::move(pooled);
+                if (!runner_ || !runner_->initialize())
+                {
+                    ADD_FAILURE() << "scalar reference runner: " << (runner_ ? runner_->lastError() : "");
+                    return outcomes;
+                }
+                EXPECT_EQ(runner_->servingBatchCapacity(), 0) << "the oracle must not run on the pool";
+                for (const auto &request : requests)
+                {
+                    auto &outcome = outcomes[request.id];
+                    runner_->setSamplingParams(request.sampling);
+                    EXPECT_TRUE(runner_->prefill(request.prompt)) << runner_->lastError();
+                    while (outcome.tokens.size() < static_cast<std::size_t>(request.max_new_tokens))
+                    {
+                        const auto step = runner_->decodeStep();
+                        if (!step.error.empty() || step.tokens.size() != 1)
+                        {
+                            ADD_FAILURE() << "scalar decode of request " << request.id << ": " << step.error;
+                            return outcomes;
+                        }
+                        outcome.tokens.push_back(step.tokens.front());
+                        if (request.record_logit_digests)
+                            outcome.logit_digests.push_back(decisionDigest(runner_->lastLogits()));
+                    }
+                    outcome.finish = ServingFinishReason::Length;
+                    runner_->clearCache();
+                }
                 return outcomes;
+            }
+
+            /** @return The digest that the session records for a decision with these logits. */
+            std::uint64_t decisionDigest(const float *logits) const
+            {
+                std::uint64_t digest = 1469598103934665603ull;
+                for (const auto byte : std::as_bytes(std::span(logits, static_cast<std::size_t>(runner_->vocabSize()))))
+                    digest = (digest ^ std::to_integer<std::uint64_t>(byte)) * 1099511628211ull;
+                return digest;
             }
 
             /** @brief Every request's tokens and decision-logit digests equal the oracle. */
@@ -320,9 +358,7 @@ namespace llaminar2::test
          * admits a pool bounded by the prefix-cache RAM budget, a finished
          * request's prefix is retained, and a later request with the SAME
          * prompt content is restored — the event carries pooled_hit + the
-         * restored-row count and the storage tier. The packed pool follows
-         * from serving facts alone: this harness drives serving rows
-         * directly, so it declares serve mode. */
+         * restored-row count and the storage tier. */
         class PooledCPUBatching : public ContinuousBatchingCPU
         {
         protected:
@@ -332,7 +368,6 @@ namespace llaminar2::test
             bool prefixCache() const override { return true; }
             void adjust(OrchestrationConfig &config) const override
             {
-                config.serve_mode = true;
                 config.kv_cache_precision = "fp32";
                 // Explicit serving geometry: 8-token pages (the prefix-cache
                 // block) and 64-token prefill chunks keep these boundary cases
@@ -719,7 +754,7 @@ namespace llaminar2::test
             ASSERT_EQ(pooled.at(1).logit_digests.size(), 6u);
             EXPECT_EQ(pooled.at(1).pooled_source_tier, "-");
             EXPECT_EQ(pooled.at(2).cached_prompt_tokens, 90);
-            expectSameAs(ringReference(entries), pooled, "ring oracle");
+            expectSameAs(scalarReference({first, second}), pooled, "ring oracle");
         }
 
         TEST_P(PooledCPUBatchingCodec, YoungestRequestsMoveOutAndFinishExactly)
@@ -961,37 +996,14 @@ namespace llaminar2::test
         {
             checkTerminalBoundary(false);
         }
-
-        /** Hybrid recurrent (GDN) model: per-slot recurrent and conv state. */
-        class ContinuousBatchingCPUHybrid : public ContinuousBatchingCPU
-        {
-        protected:
-            std::string defaultModel() const override { return "models/Qwen3.5-4B-Q8_0.gguf"; }
-            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_HYBRID_TEST_MODEL"; }
-            void adjust(OrchestrationConfig &config) const override
-            {
-                config.mtp.enabled = false; // as --no-mtp: MTP serving rows are not implemented yet
-                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
-            }
-        };
-
-        /** Same session with the (default-on) prefix cache enabled. */
-        class ContinuousBatchingCPUPrefix : public ContinuousBatchingCPU
-        {
-        protected:
-            bool prefixCache() const override { return true; }
-        };
     } // namespace
 
     TEST_F(ContinuousBatchingCPU, SoloServingMatchesScalarGeneration)
     {
-        const auto request = makeRequest(1, 12, 16, 0.0f, 1);
-        SamplingParams greedy = request.sampling;
-        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
-        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
-        const auto served = solo(request);
-        EXPECT_EQ(served.finish, ServingFinishReason::Length);
-        EXPECT_EQ(served.tokens, scalar.tokens);
+        auto greedy = makeRequest(1, 12, 16, 0.0f, 1), sampled = makeRequest(2, 150, 16, 0.8f, 7);
+        greedy.record_logit_digests = sampled.record_logit_digests = true;
+        const std::map<std::uint64_t, Outcome> served{{1, solo(greedy)}, {2, solo(sampled)}};
+        expectSameAs(served, scalarReference({greedy, sampled}), "scalar oracle");
     }
 
     TEST_F(ContinuousBatchingCPU, LogitsBytesAreIndependentOfBatchComposition)
@@ -1128,28 +1140,8 @@ namespace llaminar2::test
     }
     TEST_F(ContinuousBatchingCPU, PacedGrantsAndForcedTokensMatchScalarPath)
     {
-        // Scalar reference: 3 sampled tokens, one forced token, 4 more.
         auto paced = makeRequest(1, 11, 64, 0.0f, 1);
         constexpr int32_t kForced = 151644;
-        runner_->setSamplingParams(paced.sampling);
-        ASSERT_TRUE(runner_->prefill(paced.prompt)) << runner_->lastError();
-        std::vector<int32_t> scalar;
-        for (int i = 0; i < 3; ++i)
-        {
-            const auto step = runner_->decodeStep();
-            ASSERT_TRUE(step.error.empty()) << step.error;
-            scalar.insert(scalar.end(), step.tokens.begin(), step.tokens.end());
-        }
-        const auto forced = runner_->forceDecodeToken(kForced);
-        ASSERT_TRUE(forced.error.empty()) << forced.error;
-        scalar.insert(scalar.end(), forced.tokens.begin(), forced.tokens.end());
-        for (int i = 0; i < 4; ++i)
-        {
-            const auto step = runner_->decodeStep();
-            ASSERT_TRUE(step.error.empty()) << step.error;
-            scalar.insert(scalar.end(), step.tokens.begin(), step.tokens.end());
-        }
-        runner_->clearCache();
 
         // Batched: the paced request blocks between grants while another
         // request keeps decoding beside it.
@@ -1179,76 +1171,20 @@ namespace llaminar2::test
         runner_->cancelServingRequest(1);
         pump(1);
         runner_->endServingBatch();
-        EXPECT_EQ(got, scalar);
         EXPECT_EQ(other_got, other_solo.tokens);
-    }
-} // namespace llaminar2::test
 
-namespace llaminar2::test
-{
-    TEST_F(ContinuousBatchingCPUPrefix, SlotRestoresCachedPrefixWithoutDisturbingOthers)
-    {
-        // Cold: computes and harvests the prompt from its slot.
-        const auto b = makeRequest(11, 150, 12, 0.0f, 1);
-        const auto cold = solo(b);
-        EXPECT_EQ(cold.cached_prompt_tokens, 0);
-
-        // Warm, co-batched with an unrelated request: B restores its cached
-        // prefix into its own slot (at least one token is recomputed) and
-        // still produces the cold token stream; A is unaffected.
-        const auto a = makeRequest(12, 40, 20, 0.0f, 1);
-        const auto a_solo = solo(a);
-        const auto batched = run({{0, {a}}, {2, {b}}});
-        EXPECT_GT(batched.at(11).cached_prompt_tokens, 0);
-        EXPECT_LT(batched.at(11).cached_prompt_tokens, 150);
-        // 150 tokens with 64-token blocks: the restore spans two blocks.
-        EXPECT_EQ(batched.at(11).prefix_matched_blocks, (batched.at(11).cached_prompt_tokens + 63) / 64);
-        EXPECT_GE(batched.at(11).prefix_matched_blocks, 2);
-        EXPECT_EQ(batched.at(11).tokens, cold.tokens);
-        EXPECT_EQ(batched.at(12).tokens, a_solo.tokens);
-
-        // A different suffix after the shared prefix reuses the common blocks.
-        auto c = b;
-        c.id = 13;
-        for (std::size_t i = 140; i < c.prompt.size(); ++i)
-            c.prompt[i] = static_cast<int32_t>(200 + i);
-        const auto c_out = solo(c);
-        EXPECT_GT(c_out.cached_prompt_tokens, 0);
-        EXPECT_LE(c_out.cached_prompt_tokens, 140);
-        EXPECT_EQ(c_out.finish, ServingFinishReason::Length);
-    }
-
-    TEST_F(ContinuousBatchingCPUPrefix, RestoredRowLogitsBytesMatchColdServing)
-    {
-        // Byte equality must include prefix-restored rows: decisions after a
-        // restored prefix see exactly the logits of cold serving.
-        auto b = makeRequest(21, 150, 10, 0.0f, 1);
-        b.record_logit_digests = true;
-        const auto cold = solo(b);
-        ASSERT_EQ(cold.cached_prompt_tokens, 0);
-        const auto other = makeRequest(22, 33, 16, 0.7f, 3);
-        const auto warm = run({{0, {other}}, {1, {b}}}).at(21);
-        ASSERT_GT(warm.cached_prompt_tokens, 0);
-        EXPECT_EQ(warm.tokens, cold.tokens);
-        EXPECT_EQ(warm.logit_digests, cold.logit_digests);
-    }
-
-    TEST_F(ContinuousBatchingCPUPrefix, ScalarConsumerRecomputesServingArchivedTerminalBlocks)
-    {
-        // Serving rows archive KV only (no terminal logits/hidden). A later
-        // capacity-one consumer of the same prompt must treat those blocks as
-        // non-terminal and recompute, producing the cold result.
-        const auto request = makeRequest(31, 128, 12, 0.0f, 1); // block-aligned: a full hit
-        const auto served = solo(request);
-        ASSERT_EQ(served.finish, ServingFinishReason::Length);
-        SamplingParams greedy = request.sampling;
-        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
-        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
-        EXPECT_EQ(scalar.tokens, served.tokens);
-        const auto prefix = runner_->requestRuntimeSummary().prefix_request;
-        EXPECT_TRUE(prefix.enabled);
-        EXPECT_GT(prefix.matched_tokens, 0) << "the scalar request reused the serving-archived blocks";
-        EXPECT_FALSE(prefix.terminal_logits_restored) << "serving archives carry no terminal logits";
+        // Scalar path: 3 sampled tokens, one forced token, 4 more.
+        ASSERT_EQ(scalarReference({}).size(), 0u);
+        runner_->setSamplingParams(paced.sampling);
+        ASSERT_TRUE(runner_->prefill(paced.prompt)) << runner_->lastError();
+        std::vector<int32_t> scalar;
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto step = i == 3 ? runner_->forceDecodeToken(kForced) : runner_->decodeStep();
+            ASSERT_TRUE(step.error.empty()) << step.error;
+            scalar.insert(scalar.end(), step.tokens.begin(), step.tokens.end());
+        }
+        EXPECT_EQ(got, scalar);
     }
 } // namespace llaminar2::test
 
@@ -1419,52 +1355,14 @@ namespace llaminar2::test
 
 namespace llaminar2::test
 {
-    TEST_F(ContinuousBatchingCPUHybrid, SoloServingMatchesScalarGeneration)
-    {
-        const auto request = makeRequest(1, 20, 10, 0.0f, 1);
-        SamplingParams greedy = request.sampling;
-        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
-        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
-        const auto served = solo(request);
-        EXPECT_EQ(served.tokens, scalar.tokens);
-    }
-
-    TEST_F(ContinuousBatchingCPUHybrid, RecurrentStatePerSlotIsIndependentOfComposition)
-    {
-        // A continues while B finishes and C enters B's retired slot; every
-        // request's tokens and decision logits equal its solo run, so no slot
-        // reads or advances another slot's recurrent/conv state.
-        auto a = makeRequest(1, 9, 16, 0.0f, 1);
-        auto b = makeRequest(2, 21, 4, 0.0f, 1);
-        auto c = makeRequest(3, 70, 6, 0.8f, 5);
-        for (auto *r : {&a, &b, &c})
-            r->record_logit_digests = true;
-        std::map<std::uint64_t, Outcome> reference;
-        for (const auto &request : {a, b, c})
-            reference[request.id] = solo(request);
-        const auto batched = run({{0, {a, b}}, {3, {c}}});
-        for (const auto &request : {a, b, c})
-        {
-            EXPECT_EQ(batched.at(request.id).tokens, reference.at(request.id).tokens) << "request " << request.id;
-            EXPECT_EQ(batched.at(request.id).logit_digests, reference.at(request.id).logit_digests)
-                << "request " << request.id;
-        }
-    }
-} // namespace llaminar2::test
-
-namespace llaminar2::test
-{
     namespace
     {
         /**
          * @brief Hybrid model (recurrent GDN + attention layers) served on the paged KV pool.
          *
-         * With prefix reuse off, HTTP serving of a hybrid model selects the
-         * packed route: the pool holds the attention layers and the serving
-         * recurrent bank holds each seat's recurrent state. The oracle is the
-         * same model and codec served through the ring session rows (the
-         * transitional path the pool replaces), which ContinuousBatchingCPUHybrid
-         * already ties to scalar generation.
+         * The pool holds the attention layers and the serving recurrent bank
+         * holds each seat's recurrent state. The oracle is the same model and
+         * codec on the scalar path over a hybrid ring cache.
          */
         class PooledCPUBatchingHybrid : public ContinuousBatchingCPU
         {
@@ -1474,7 +1372,6 @@ namespace llaminar2::test
             const char *modelOverrideVariable() const override { return "LLAMINAR_CB_HYBRID_TEST_MODEL"; }
             void adjust(OrchestrationConfig &config) const override
             {
-                config.serve_mode = true;
                 config.mtp.enabled = false; // as --no-mtp; PooledCPUBatchingMTP runs with it
                 config.mtp_activation_policy = MTPActivationPolicy::Disabled;
                 config.kv_cache_precision = codec();
@@ -1545,18 +1442,7 @@ namespace llaminar2::test
                 for (const auto &[id, outcome] : composed)
                     EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
 
-                // Same requests alone on the ring session rows: equal bytes.
-                std::map<int, std::vector<ServingBatchRequest>> each;
-                int at = 0;
-                for (const auto &request : {a, b, c})
-                {
-                    each[at].push_back(request);
-                    at += 100; // each request finishes well before the next enters (run() stops at 400 steps)
-                }
-                const auto ring = ringReference(each);
-                expectSameAs(ring, solo_pool, "ring oracle");
-                for (const auto &[id, outcome] : ring)
-                    EXPECT_EQ(outcome.pooled_source_tier, "") << "request " << id << " of the oracle ran on the pool";
+                expectSameAs(scalarReference({a, b, c}), solo_pool, "ring oracle");
             }
         };
 
@@ -1577,12 +1463,9 @@ namespace llaminar2::test
          *
          * The only registered MoE family besides Qwen4exp is qwen35moe, which
          * is hybrid: GDN recurrent layers, full-attention layers and routed
-         * plus shared experts. With prefix reuse and MTP off it takes the
-         * packed route; the pool holds the attention layers, the serving
-         * recurrent bank the recurrent state, and every expert is resident on
-         * the one participant. Its ring session rows are refused (the pool is
-         * the only route that serves MoE rows), so the scalar ring path is the
-         * oracle.
+         * plus shared experts. The pool holds the attention layers, the
+         * serving recurrent bank the recurrent state, and every expert is
+         * resident on the one participant.
          */
         class PooledCPUBatchingMoE : public PooledCPUBatchingHybrid
         {
@@ -1716,26 +1599,10 @@ namespace llaminar2::test
                 EXPECT_GT(seat_c.step, composed.at(b.id).finished_at_step) << "C entered before B retired";
                 EXPECT_LT(seat_c.step, composed.at(a.id).finished_at_step) << "A must still be live when C enters";
 
-                // Oracle: one 35B instance at a time, so the pooled runner
-                // retires before the ring runner loads.
-                OrchestrationConfig config = runner_->config();
-                runner_.reset();
-                config.serve_mode = false; // not HTTP serving: the facts select the ring
-                runner_ = TestOrchestrationHelper::create(config);
-                ASSERT_NE(runner_, nullptr);
-                ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
-                EXPECT_NE(runner_->servingBatchUnsupportedReason().find("only on the packed KV pool"),
-                          std::string::npos)
-                    << "the ring session must not serve MoE rows: " << runner_->servingBatchUnsupportedReason();
+                std::map<std::uint64_t, Outcome> solo_ab;
                 for (const auto &request : {a, b})
-                {
-                    SamplingParams greedy = request.sampling;
-                    const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
-                    ASSERT_TRUE(scalar.error.empty()) << scalar.error;
-                    EXPECT_EQ(scalar.tokens, solo_pool.at(request.id).tokens)
-                        << "request " << request.id << " differs from the scalar ring path";
-                    runner_->clearCache();
-                }
+                    solo_ab[request.id] = solo_pool.at(request.id);
+                expectSameAs(scalarReference({a, b}), solo_ab, "ring oracle");
             }
         };
 
@@ -2046,7 +1913,6 @@ namespace llaminar2::test
             const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MTP_TEST_MODEL"; }
             void adjust(OrchestrationConfig &config) const override
             {
-                config.serve_mode = true;
                 config.mtp.enabled = true;
                 config.mtp_activation_policy = MTPActivationPolicy::Enabled;
                 if (fixedDepth() > 0)

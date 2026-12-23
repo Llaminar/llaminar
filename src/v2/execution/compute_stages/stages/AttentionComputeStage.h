@@ -60,10 +60,6 @@ namespace llaminar2
             // Dimensions
             int batch_size = 1;
             int seq_len = 0;
-            /** @brief Host real query rows per request of a CPU ragged batch (empty: all real). */
-            std::vector<int> request_real_lengths_host;
-            /** @brief Host KV sequence per request row (empty: row index). */
-            std::vector<int> request_kv_slots_host;
             int kv_len = 0;
             int n_heads = 0;
             int n_kv_heads = 0;
@@ -315,7 +311,7 @@ namespace llaminar2
         /// host materialization; attention execute() never performs D2H reads.
         mutable const ITensor *debug_effective_k_tensor_ = nullptr;
         mutable const ITensor *debug_effective_v_tensor_ = nullptr;
-        /// Stable diagnostic names for individual CPU cache owners; never flatten separate slots.
+        /// Stable diagnostic names of the sequences of a CPU cache.
         std::vector<std::string> cpu_cache_k_dump_names_;
         std::vector<std::string> cpu_cache_v_dump_names_;
         mutable size_t debug_effective_k_rows_ = 0;

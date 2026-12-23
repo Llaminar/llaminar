@@ -10,6 +10,7 @@
  * minted on refusal.
  */
 #include "execution/serving/ServingSession.h"
+#include "utils/UnlimitedServingSeats.h"
 #include <gtest/gtest.h>
 #include <map>
 
@@ -19,8 +20,7 @@ namespace
 class ScriptedRows final : public IServingRowExecutor
 {
 public:
-    /** @brief These rows own a ring each. */
-    IPooledServingSeats *pooledSeats() const override { return nullptr; }
+    IPooledServingSeats &seats() const override { return seats_; }
     bool servingStepRefusedBeforeSubmission() const override { return false; }
     bool forwardServingRows(const std::vector<int> &, const std::vector<std::vector<int>> &rows) override
     {
@@ -32,14 +32,9 @@ public:
     /** @brief No MTP: these scripted rows decode one token per step. */
     const ServingMTPBinding *servingMTP() const override { return nullptr; }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * 8; }
-    int restoreServingRowPrefix(int, const std::vector<int32_t> &, PrefixLookupResult &admission) override
-    {
-        admission = {};
-        return 0;
-    }
-    bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<int32_t> &) override { return true; }
     bool resetServingRow(int) override { return true; }
 private:
+    mutable test::UnlimitedServingSeats seats_;
     std::vector<float> logits_;
 };
 ServingBatchRequest greedy(std::uint64_t id)

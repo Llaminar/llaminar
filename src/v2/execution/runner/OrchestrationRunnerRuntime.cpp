@@ -87,12 +87,12 @@ namespace llaminar2
          * prefix archive, prepared weights, and ExpertOverlay placement epoch
          * intentionally do not participate in this admission decision. */
         return initialization_lifecycle_.readyForInference() && runner_ && runner_->get_position() == 0 &&
-               !slot_handoff_.prefill_logits_ready_ && !slot_handoff_.ready_mtp_condition_ &&
-               !slot_handoff_.pending_mtp_condition_token_ &&
-               !slot_handoff_.pending_mtp_condition_params_ &&
-               !slot_handoff_.pending_mtp_condition_resident_state_ &&
-               !slot_handoff_.prelaunched_mtp_first_sidecar_resident_state_ &&
-               !slot_handoff_.prelaunched_mtp_first_sidecar_params_ &&
+               !prefill_logits_ready_ && !ready_mtp_condition_ &&
+               !pending_mtp_condition_token_ &&
+               !pending_mtp_condition_params_ &&
+               !pending_mtp_condition_resident_state_ &&
+               !prelaunched_mtp_first_sidecar_resident_state_ &&
+               !prelaunched_mtp_first_sidecar_params_ &&
                batched_request_states_.empty();
     }
 
@@ -488,20 +488,20 @@ namespace llaminar2
         PrefixRuntimeStateSnapshot snapshot = runner_ ? runner_->prefixStateProbe(capture_policy)
                                                       : PrefixRuntimeStateSnapshot{};
         snapshot.initialized = initialization_lifecycle_.readyForInference();
-        snapshot.prefill_logits_ready = slot_handoff_.prefill_logits_ready_;
+        snapshot.prefill_logits_ready = prefill_logits_ready_;
         if (capture_policy.capture_device_logical_state && snapshot.resident_condition &&
-            slot_handoff_.ready_mtp_condition_ && slot_handoff_.ready_mtp_condition_->isDeviceResidentOnly())
+            ready_mtp_condition_ && ready_mtp_condition_->isDeviceResidentOnly())
         {
             const auto current = runner_->deviceResidentLogicalSequenceState();
             const auto &observed = *snapshot.resident_condition;
-            if (!slot_handoff_.ready_mtp_condition_->valid() ||
-                !samplingParamsEqual(slot_handoff_.ready_mtp_condition_->sampling_params, active_sampling_params_) ||
-                !slot_handoff_.ready_mtp_condition_->resident_state->sameMailboxAs(current) ||
+            if (!ready_mtp_condition_->valid() ||
+                !samplingParamsEqual(ready_mtp_condition_->sampling_params, active_sampling_params_) ||
+                !ready_mtp_condition_->resident_state->sameMailboxAs(current) ||
                 observed.device != current.device ||
                 observed.publication_generation != current.publication_generation ||
                 observed.live_state_epoch != current.live_state_epoch)
                 throw std::logic_error("Continuation diagnostics rejected a stale or foreign original ready condition");
-            snapshot.resident_condition->response_disposition = slot_handoff_.ready_mtp_condition_->response_disposition;
+            snapshot.resident_condition->response_disposition = ready_mtp_condition_->response_disposition;
         }
         /*
          * The heterogeneous controller's mapped durable word is the only
@@ -545,7 +545,7 @@ namespace llaminar2
              */
             snapshot.mtp_next_condition_position =
                 runner_->primaryDeviceId().is_gpu()
-                    ? slot_handoff_.decode_transaction_planning_position_.value_or(-1)
+                    ? decode_transaction_planning_position_.value_or(-1)
                     : runner_->get_position();
         }
         snapshot.mtp_stochastic_accept_tests = mtp_stats_.stochastic_accept_tests;
@@ -1140,11 +1140,17 @@ namespace llaminar2
          * Clear lease-bearing values before their host companions. Although no
          * caller can observe this synchronous transition halfway through, this
          * order makes the performance-critical backend event lifetime explicit
-         * to readers and to custom shared-pointer deleters. The clearing order
-         * is owned by ServingSlotHandoff::retire(); this boundary delegates to
-         * it and marks the bank retired.
+         * to readers and to custom shared-pointer deleters.
          */
-        slot_handoff_.retire();
+        ready_mtp_condition_.reset();
+        pending_mtp_condition_resident_state_.reset();
+        prelaunched_mtp_first_sidecar_resident_state_.reset();
+
+        pending_mtp_condition_token_.reset();
+        pending_mtp_condition_params_.reset();
+        prelaunched_mtp_first_sidecar_params_.reset();
+        prefill_logits_ready_ = false;
+        decode_transaction_planning_position_.reset();
     }
 
     /**
@@ -2356,7 +2362,7 @@ namespace llaminar2
             return "the runner is not ready for inference";
         if (mpi_ctx_ && mpi_ctx_->world_size() > 1)
             return "multi-rank continuous batching is not implemented yet";
-        return runner_->servingRowsUnsupportedReason();
+        return no_paged_pool_reason_.empty() ? runner_->servingRowsUnsupportedReason() : no_paged_pool_reason_;
     }
 
     namespace
@@ -2417,17 +2423,17 @@ namespace llaminar2
         {
         public:
             /**
-             * @param mtp Resolved depth policy of pooled MTP rounds; used only
-             *        when the runner serves MTP on the pool.
+             * @param mtp Resolved depth policy of MTP rounds; used only
+             *        when the runner serves with MTP.
              */
             InferenceRunnerServingRows(IInferenceRunner &runner,
-                                       PooledServingSlotOwner *pooled,
+                                       PooledServingSlotOwner &pooled,
                                        std::optional<ServingMTPBinding> mtp)
                 : runner_(runner), pooled_(pooled)
             {
-                if (auto *rounds = runner_.servingMTPExecutor(); rounds && pooled_ && mtp)
+                if (auto *rounds = runner_.servingMTPExecutor(); rounds && mtp)
                 {
-                    mtp_rounds_.emplace(*rounds, *pooled_);
+                    mtp_rounds_.emplace(*rounds, pooled_);
                     mtp_binding_ = *mtp;
                     mtp_binding_->executor = &*mtp_rounds_;
                 }
@@ -2439,60 +2445,45 @@ namespace llaminar2
             bool forwardServingRows(const std::vector<int> &slots,
                                     const std::vector<std::vector<int>> &rows) override
             {
-                if (pooled_)
+                if (rows.empty() || rows.size() != slots.size()) return false;
+                // The step plan made room for these rows. The forward
+                // must not find out in the middle that it did not.
+                pooled_error_.clear();
+                refused_before_submission_ = false;
+                if (!pooled_.hasRoom(slots, rows, pooled_error_))
                 {
-                    if (rows.empty() || rows.size() != slots.size()) return false;
-                    // The step plan made room for these rows. The forward
-                    // must not find out in the middle that it did not.
-                    pooled_error_.clear();
-                    refused_before_submission_ = false;
-                    if (!pooled_->hasRoom(slots, rows, pooled_error_))
-                    {
-                        refused_before_submission_ = true;
-                        return false;
-                    }
-                    // R52 phase wiring: the DGO gets the pooled shape the
-                    // session's phase-split work implies — ONE GROUP for the
-                    // decode phase (every row one token) or ONE SINGLE
-                    // binding for the prefill phase (exactly one row-batch).
-                    if (rows.size() == 1 && rows[0].size() > 1)
-                    {
-                        auto *seat = pooled_->bindingFor(slots[0]);
-                        if (!seat) return false;
-                        runner_.setPooledServingBinding(seat);
-                    }
-                    else
-                    {
-                        std::vector<PooledKVBlockForward *> group;
-                        group.reserve(slots.size());
-                        for (const int slot : slots)
-                        {
-                            auto *b = pooled_->bindingFor(slot);
-                            if (!b)
-                                return false;
-                            group.push_back(b);
-                        }
-                        runner_.setPooledServingGroup(group);
-                    }
+                    refused_before_submission_ = true;
+                    return false;
                 }
-                struct DetachPackedOperands
+                struct DetachSeats
                 {
-                    IInferenceRunner *runner;
-                    ~DetachPackedOperands()
+                    IInferenceRunner &runner;
+                    ~DetachSeats()
                     {
-                        if (!runner) return;
-                        runner->setPooledServingGroup({});
-                        runner->setPooledServingBinding(nullptr);
+                        runner.setPooledServingGroup({});
+                        runner.setPooledServingBinding(nullptr);
                     }
-                } detach{pooled_ ? &runner_ : nullptr};
+                } detach{runner_};
+                // A step decodes one token for each request of a group, or
+                // computes one prompt chunk of a single request.
+                std::vector<PooledKVBlockForward *> seats;
+                seats.reserve(slots.size());
+                for (const int slot : slots)
+                {
+                    seats.push_back(pooled_.bindingFor(slot));
+                    if (!seats.back()) return false;
+                }
+                if (rows.size() == 1 && rows.front().size() > 1)
+                    runner_.setPooledServingBinding(seats.front());
+                else
+                    runner_.setPooledServingGroup(seats);
                 if (!runner_.forwardServingRows(slots, rows)) return false;
                 // The seat now holds exactly its committed rows. Save a planned
                 // recurrent boundary before any later row can advance it.
-                if (pooled_)
-                    for (const int slot : slots) pooled_->captureBoundary(slot);
+                for (const int slot : slots) pooled_.captureBoundary(slot);
                 return true;
             }
-            IPooledServingSeats *pooledSeats() const override { return pooled_; }
+            IPooledServingSeats &seats() const override { return pooled_; }
             bool servingStepRefusedBeforeSubmission() const override
             {
                 return refused_before_submission_;
@@ -2503,18 +2494,8 @@ namespace llaminar2
             }
             bool resetServingRow(int slot) override
             {
-                if (pooled_) pooled_->releaseSlot(slot);
+                pooled_.releaseSlot(slot);
                 return runner_.resetServingRow(slot);
-            }
-            int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
-                                        PrefixLookupResult &admission) override
-            {
-                return runner_.restoreServingRowPrefix(slot, prompt, admission);
-            }
-            bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
-                                         const std::vector<int32_t> &prompt) override
-            {
-                return runner_.harvestServingRowPrefix(slot, admission, prompt);
             }
             std::string servingRowError() const override
             {
@@ -2525,7 +2506,7 @@ namespace llaminar2
 
         private:
             IInferenceRunner &runner_;
-            PooledServingSlotOwner *pooled_;
+            PooledServingSlotOwner &pooled_;
             std::string pooled_error_;
             bool refused_before_submission_ = false;
             std::optional<PooledServingMTPRounds> mtp_rounds_;
@@ -2543,11 +2524,7 @@ namespace llaminar2
     bool OrchestrationRunner::setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error)
     {
         const auto &packed = admitted_packed_serving_kv_;
-        // Startup selection decided the KV owner: only a sealed packed plan
-        // installs pooled slots; the ring route serves slots from its cache.
-        if (!packed)
-            return true;
-        if (!runner_ || !packed->forward_workspaces || !physical_memory_authority_)
+        if (!packed || !runner_ || !packed->forward_workspaces || !physical_memory_authority_)
         {
             error = "packed CPU serving is missing its startup-admitted KV owner";
             return false;
@@ -2671,7 +2648,7 @@ namespace llaminar2
                 .configured_draft_tokens = plan_.runtime.mtp.draft_tokens,
             };
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
-            *runner_, pooled_slots_.get(), std::move(mtp_binding));
+            *runner_, *pooled_slots_, std::move(mtp_binding));
         serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
             vocabSize(), servingGeometry().chunk_tokens);
         serving_session_->setTraceRecorder(serving_trace_recorder_);
@@ -2737,7 +2714,7 @@ namespace llaminar2
             serving_session_->end();
         serving_session_.reset();
         serving_rows_adapter_.reset();
-        if (healthy && pooled_slots_)
+        if (healthy)
             pooled_slots_->cache().persist();
         releasePooledServing();
     }

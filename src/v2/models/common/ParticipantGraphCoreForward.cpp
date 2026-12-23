@@ -872,20 +872,15 @@ namespace llaminar2
         const int total_tokens = input.batch_size * input.seq_len;
         ForwardExecutionPhaseScope execution_phase_scope(*this, input.execution_phase);
         DecodeReplicatedDenseScope decode_dense_scope(*this, total_tokens);
-        // P2 grouped pooled decode: N requests, one graph — declare BEFORE any
-        // LM head layout is described, so every row projects logits.
-        struct PooledGroupedDecodeScope
+        // Declared before any LM head layout is described, so every row projects logits.
+        struct ServingGroupDecodeScope
         {
-            ParticipantGraphCore &owner;
-            bool previous;
-            PooledGroupedDecodeScope(ParticipantGraphCore &o, bool active)
-                : owner(o), previous(o.pooled_group_decode_active_)
-            {
-                owner.pooled_group_decode_active_ = active;
-            }
-            ~PooledGroupedDecodeScope() { owner.pooled_group_decode_active_ = previous; }
-        } pooled_group_scope(
-            *this,
+            bool &active;
+            const bool previous;
+            ServingGroupDecodeScope(bool &flag, bool value) : active(flag), previous(flag) { active = value; }
+            ~ServingGroupDecodeScope() { active = previous; }
+        } serving_group_scope(
+            config_.serving_group_decode,
             input.pooled_kv_group && input.pooled_kv_group->size() > 1);
 
         ForwardInput forward_input = input;
@@ -1242,7 +1237,7 @@ namespace llaminar2
                 : describeLMHeadInputLayout(
                       config_, buffers_.layer_buffers, lm_head_input, total_tokens,
                       projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
-                      pooled_group_decode_active_);
+                      config_.serving_group_decode);
 
         LMHeadStage::Params lm_params;
         lm_params.hidden_states = lm_head_input;
@@ -1589,7 +1584,7 @@ namespace llaminar2
             const LMHeadInputLayout lm_layout = describeLMHeadInputLayout(
                 config_, buffers_.layer_buffers, lm_head_input, total_tokens,
                 projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
-                pooled_group_decode_active_);
+                config_.serving_group_decode);
 
             LMHeadStage::Params lm_params;
             lm_params.hidden_states = lm_head_input;
@@ -1991,7 +1986,7 @@ namespace llaminar2
                 const LMHeadInputLayout lm_layout = describeLMHeadInputLayout(
                     config_, buffers_.layer_buffers, lm_head_input, total_tokens,
                     projectionVerifierRows(stage_device, input.seq_len, input.batch_size, input.sequence_lengths_device),
-                    pooled_group_decode_active_);
+                    config_.serving_group_decode);
 
                 LMHeadStage::Params lm_params;
                 lm_params.hidden_states = lm_head_input;

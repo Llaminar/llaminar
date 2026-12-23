@@ -450,38 +450,17 @@ namespace llaminar2
         {
         public:
             ForwardInputConstructionScope(ParticipantGraphCore &owner, const ForwardInput &input)
-                : owner_(owner), previous_(owner.forward_input_construction_),
-                  previous_slots_(owner.host_request_kv_slots_),
-                  previous_lengths_(owner.host_request_real_lengths_)
+                : owner_(owner), previous_(owner.forward_input_construction_)
             {
-                // Compute both snapshots before mutating the owner: an
-                // allocation failure must leave an enclosing construction intact.
-                std::vector<int> slots, lengths;
-                if (input.device.is_cpu() && input.request_kv_slots &&
-                    input.request_kv_slots->size() == static_cast<std::size_t>(input.batch_size))
-                    slots = *input.request_kv_slots;
-                if (input.device.is_cpu() && input.batch_size > 1 && input.sequence_lengths &&
-                    input.execution_role == ForwardExecutionRole::MainInference &&
-                    input.sequence_lengths->size() == static_cast<std::size_t>(input.batch_size))
-                    lengths = *input.sequence_lengths;
-                owner_.host_request_kv_slots_ = std::move(slots);
-                owner_.host_request_real_lengths_ = std::move(lengths);
                 owner_.forward_input_construction_ = &input;
             }
-            ~ForwardInputConstructionScope()
-            {
-                owner_.forward_input_construction_ = previous_;
-                owner_.host_request_kv_slots_ = std::move(previous_slots_);
-                owner_.host_request_real_lengths_ = std::move(previous_lengths_);
-            }
+            ~ForwardInputConstructionScope() { owner_.forward_input_construction_ = previous_; }
             ForwardInputConstructionScope(const ForwardInputConstructionScope &) = delete;
             ForwardInputConstructionScope &operator=(const ForwardInputConstructionScope &) = delete;
 
         private:
             ParticipantGraphCore &owner_;
             const ForwardInput *previous_;
-            std::vector<int> previous_slots_;
-            std::vector<int> previous_lengths_;
         };
 
         class DecodeReplicatedDenseScope
@@ -900,12 +879,6 @@ namespace llaminar2
         std::optional<ForwardExecutionPhase> forward_execution_phase_;
         const ForwardInput *forward_input_construction_ = nullptr;
         std::optional<DeviceRowRange> prefill_collective_rows_;
-        /** @brief Real per-request lengths of the CPU host-token batch being built. */
-        std::vector<int> host_request_real_lengths_;
-        /** @brief KV sequence of each request row of the CPU serving forward being built. */
-        std::vector<int> host_request_kv_slots_;
-        /** P2 grouped pooled decode: ALL rows project logits (never last-row-only). */
-        bool pooled_group_decode_active_ = false;
     };
 
 } // namespace llaminar2

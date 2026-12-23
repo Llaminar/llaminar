@@ -26,6 +26,7 @@
 #pragma once
 
 #include "execution/serving/ServingSession.h"
+#include "utils/UnlimitedServingSeats.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -575,10 +576,12 @@ namespace llaminar2::test
     class ServingStepTraceReplayer final : public IServingRowExecutor, public IServingTraceRecorder
     {
     public:
-        /** @brief These rows own a ring each. */
-        IPooledServingSeats *pooledSeats() const override { return nullptr; }
+        IPooledServingSeats &seats() const override { return seats_; }
         bool servingStepRefusedBeforeSubmission() const override { return false; }
-        explicit ServingStepTraceReplayer(const ServingStepTrace &trace) : trace_(trace) {}
+        explicit ServingStepTraceReplayer(const ServingStepTrace &trace) : trace_(trace)
+        {
+            seats_.restored = [this](const PooledSeatRequest &request) { return admit(request.slot); };
+        }
 
         bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
         {
@@ -621,23 +624,6 @@ namespace llaminar2::test
         void stepped(const std::vector<ServingBatchEvent> &) override {}
 
         bool resetServingRow(int) override { return true; }
-
-        int restoreServingRowPrefix(int slot, const std::vector<int32_t> &, PrefixLookupResult &admission) override
-        {
-            admission = {};
-            if (next_admission_ >= trace_.admissions.size())
-                throw std::runtime_error("replay admitted an unrecorded request");
-            const auto &recorded = trace_.admissions[next_admission_++];
-            if (recorded.slot != slot)
-                throw std::runtime_error("replay admitted request " + std::to_string(recorded.id) + " into slot " +
-                                         std::to_string(slot) + ", recorded " + std::to_string(recorded.slot));
-            return recorded.restored;
-        }
-
-        bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<int32_t> &) override
-        {
-            return true;
-        }
 
         std::size_t forwardsConsumed() const { return next_forward_; }
         std::size_t admissionsConsumed() const { return next_admission_; }
@@ -722,7 +708,20 @@ namespace llaminar2::test
         }
 
     private:
+        /** @return Prompt tokens that the recorded request reused. */
+        int admit(int slot)
+        {
+            if (next_admission_ >= trace_.admissions.size())
+                throw std::runtime_error("replay admitted an unrecorded request");
+            const auto &recorded = trace_.admissions[next_admission_++];
+            if (recorded.slot != slot)
+                throw std::runtime_error("replay admitted request " + std::to_string(recorded.id) + " into slot " +
+                                         std::to_string(slot) + ", recorded " + std::to_string(recorded.slot));
+            return recorded.restored;
+        }
+
         const ServingStepTrace &trace_;
+        mutable UnlimitedServingSeats seats_;
         std::size_t next_forward_ = 0;
         std::size_t next_admission_ = 0;
         std::size_t observed_admissions_ = 0;

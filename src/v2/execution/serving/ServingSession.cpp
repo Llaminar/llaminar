@@ -225,7 +225,7 @@ namespace llaminar2
             return false;
         if (!cancellations_.empty())
             return true;
-        if (const auto *pool = executor_.pooledSeats(); pool && pool->ready())
+        if (executor_.seats().ready())
             return true;
         // A queued, loading or held request waits for something. Trying again
         // helps only after the last step or a command has changed something.
@@ -281,19 +281,15 @@ namespace llaminar2
     std::vector<std::size_t> ServingSession::planRows(const std::vector<std::size_t> &rows,
                                                       const std::vector<std::vector<int>> &tokens)
     {
-        std::vector<std::size_t> run(rows.size());
-        for (std::size_t i = 0; i < run.size(); ++i)
-            run[i] = i;
-        auto *pool = executor_.pooledSeats();
-        if (!pool || rows.empty())
-            return run;
+        if (rows.empty())
+            return {};
         std::vector<int> slots;
         for (const std::size_t r : rows)
         {
             slots.push_back(rows_[r].slot);
             rows_[r].held = true;
         }
-        run = pool->planStep(slots, tokens);
+        const auto run = executor_.seats().planStep(slots, tokens);
         for (const std::size_t index : run)
             rows_[rows.at(index)].held = false;
         return run;
@@ -359,15 +355,12 @@ namespace llaminar2
         std::vector<ServingBatchEvent> events;
         if (!active_)
             return events;
-        auto *pool = executor_.pooledSeats();
-        if (pool)
-        {
-            // The serving loop sleeps while only the disk works. A caller that
-            // steps until the session is idle waits for it here.
-            if (!hasRunnableWork() && pool->busy())
-                pool->wait();
-            pool->poll();
-        }
+        auto &pool = executor_.seats();
+        // The serving loop sleeps while only the disk works. A caller that
+        // steps until the session is idle waits for it here.
+        if (!hasRunnableWork() && pool.busy())
+            pool.wait();
+        pool.poll();
         // Whether this step changes anything. If not, waiting requests are not
         // worth another try until a command arrives or disk work finishes.
         bool progressed = false;
@@ -380,15 +373,8 @@ namespace llaminar2
             event.id = row.request.id;
             event.prompt_tokens = static_cast<int>(row.request.prompt.size());
             event.cached_prompt_tokens = row.cached_prompt_tokens;
-            // Pooled seats never consult the ring admission. Count both a
-            // lookup miss and a restored prefix, but not a disabled pool.
-            event.prefix_cache_enabled = row.pooled_lookup_enabled ||
-                (row.prefix_admission.cache_enabled && row.prefix_admission.supported);
-            event.prefix_matched_blocks = row.prefix_matched_blocks > 0
-                ? row.prefix_matched_blocks
-                : (row.cached_prompt_tokens > 0 && row.prefix_admission.block_size > 0
-                    ? (row.cached_prompt_tokens + row.prefix_admission.block_size - 1) / row.prefix_admission.block_size
-                    : 0);
+            event.prefix_cache_enabled = row.pooled_lookup_enabled;
+            event.prefix_matched_blocks = row.prefix_matched_blocks;
             event.pooled_hit = row.pooled_hit;
             event.recurrent_restored = row.recurrent_restored;
             event.pooled_source_tier = row.pooled_source_tier;
@@ -431,13 +417,13 @@ namespace llaminar2
         for (auto &row : rows_)
         {
             row.held = false;
-            if (pool && row.failure.empty())
-                row.failure = pool->failure(row.slot);
+            if (row.failure.empty())
+                row.failure = pool.failure(row.slot);
             if (!row.loading || row.cancelled)
                 continue;
             PooledServingObservation seen;
             std::string refusal;
-            const auto state = pool->resume(row.slot, seen, refusal);
+            const auto state = pool.resume(row.slot, seen, refusal);
             if (state == PooledSeatState::Waiting)
                 continue;
             progressed = true;
@@ -461,57 +447,54 @@ namespace llaminar2
                 static_cast<std::size_t>(context_),
                 queue_.front().prompt.size() +
                     static_cast<std::size_t>(std::max(0, queue_.front().max_new_tokens))));
-            if (pool)
+            // A second cold copy cannot attach a producer that has not
+            // finished prefill. Keep it in FIFO (including its grants)
+            // until the producer publishes or retires; do not spend a
+            // second seat computing the same missing chunks. A cancelled
+            // producer releases its record at the end of this step.
+            const auto &head = queue_.front();
+            bool waiting_for_prefix = false;
+            for (const auto &peer : rows_)
             {
-                // A second cold copy cannot attach a producer that has not
-                // finished prefill. Keep it in FIFO (including its grants)
-                // until the producer publishes or retires; do not spend a
-                // second seat computing the same missing chunks. A cancelled
-                // producer releases its record at the end of this step.
-                const auto &head = queue_.front();
-                bool waiting_for_prefix = false;
-                for (const auto &peer : rows_)
-                {
-                    if (!peer.pooled_lookup_enabled ||
-                        peer.request.prompt != head.prompt)
-                        continue;
-                    waiting_for_prefix = peer.prompt_consumed < peer.request.prompt.size();
-                    if (!waiting_for_prefix) break; // One complete producer is enough.
-                }
-                if (waiting_for_prefix) break;
-
-                // Pool completion plan: the head starts only when every
-                // running request plus it can still finish in some order.
-                // FIFO: a head that must wait blocks every later request.
-                std::string reason;
-                const auto verdict = pool->admissionVerdict(static_cast<int>(head.prompt.size()), head_peak, reason);
-                // Disk work of a request that has ended can still hold frames.
-                const bool running = pool->busy() || std::any_of(rows_.begin(), rows_.end(),
-                    [](const Row &row) { return !row.cancelled; });
-                if (verdict == PooledAdmission::Wait && running)
-                {
-                    PerfStatsCollector::addCounter("serving", "pool_admission_waits", 1.0,
-                        "serving_rows", "cpu");
-                    break;
-                }
-                if (verdict != PooledAdmission::Admit)
-                {
-                    // Nothing running can release frames for it (or it can
-                    // never fit): refuse the head precisely instead of
-                    // waiting forever.
-                    ServingBatchEvent event;
-                    event.id = queue_.front().id;
-                    event.finish = ServingFinishReason::Error;
-                    event.error = "pooled KV admission refused: " + reason;
-                    event.prompt_tokens = static_cast<int>(queue_.front().prompt.size());
-                    events.push_back(std::move(event));
-                    queue_.pop_front();
-                    progressed = true;
-                    PerfStatsCollector::addCounter("serving", "pool_admission_refusals", 1.0,
-                        "serving_rows", "cpu");
-                    --slot; // the slot is still free for the next queued request
+                if (!peer.pooled_lookup_enabled ||
+                    peer.request.prompt != head.prompt)
                     continue;
-                }
+                waiting_for_prefix = peer.prompt_consumed < peer.request.prompt.size();
+                if (!waiting_for_prefix) break; // One complete producer is enough.
+            }
+            if (waiting_for_prefix) break;
+
+            // Pool completion plan: the head starts only when every
+            // running request plus it can still finish in some order.
+            // FIFO: a head that must wait blocks every later request.
+            std::string reason;
+            const auto verdict = pool.admissionVerdict(static_cast<int>(head.prompt.size()), head_peak, reason);
+            // Disk work of a request that has ended can still hold frames.
+            const bool running = pool.busy() || std::any_of(rows_.begin(), rows_.end(),
+                [](const Row &row) { return !row.cancelled; });
+            if (verdict == PooledAdmission::Wait && running)
+            {
+                PerfStatsCollector::addCounter("serving", "pool_admission_waits", 1.0,
+                    "serving_rows", "cpu");
+                break;
+            }
+            if (verdict != PooledAdmission::Admit)
+            {
+                // Nothing running can release frames for it (or it can
+                // never fit): refuse the head precisely instead of
+                // waiting forever.
+                ServingBatchEvent event;
+                event.id = queue_.front().id;
+                event.finish = ServingFinishReason::Error;
+                event.error = "pooled KV admission refused: " + reason;
+                event.prompt_tokens = static_cast<int>(queue_.front().prompt.size());
+                events.push_back(std::move(event));
+                queue_.pop_front();
+                progressed = true;
+                PerfStatsCollector::addCounter("serving", "pool_admission_refusals", 1.0,
+                    "serving_rows", "cpu");
+                --slot; // the slot is still free for the next queued request
+                continue;
             }
             progressed = true;
             Row row;
@@ -541,63 +524,34 @@ namespace llaminar2
                 row.forced.assign(f->second.begin(), f->second.end());
                 pending_forced_.erase(f);
             }
-            if (pool)
+            // The pool owns the prefix: it attaches what is in RAM now, or
+            // reads it from disk while the other requests keep running.
+            PooledServingObservation seen;
+            std::string refusal;
+            const auto state = pool.open({.slot = slot, .request_id = row.request.id,
+                .retention = row.request.prompt_cache_retention, .prompt = row.request.prompt,
+                .peak_rows = head_peak}, seen, refusal);
+            if (state == PooledSeatState::Refused)
             {
-                // The pool owns the prefix: it attaches what is in RAM now, or
-                // reads it from disk while the other requests keep running.
-                PooledServingObservation seen;
-                std::string refusal;
-                const auto state = pool->open({.slot = slot, .request_id = row.request.id,
-                    .retention = row.request.prompt_cache_retention, .prompt = row.request.prompt,
-                    .peak_rows = head_peak}, seen, refusal);
-                if (state == PooledSeatState::Refused)
-                {
-                    ServingBatchEvent event;
-                    event.id = row.request.id;
-                    event.finish = ServingFinishReason::Error;
-                    event.error = refusal.empty() ? "pooled prefix admission refused" : refusal;
-                    event.prompt_tokens = static_cast<int>(row.request.prompt.size());
-                    events.push_back(std::move(event));
-                    if (!executor_.resetServingRow(slot))
-                        return sealAll("Serving slot " + std::to_string(slot) +
-                                       " could not be reset after a pooled admission refusal", events);
-                    --slot; // the slot is still free for the next queued request
-                    continue;
-                }
-                row.loading = state == PooledSeatState::Waiting;
-                if (!row.loading && !adoptPrefix(row, seen))
-                {
-                    // Admission opened the seat but has not registered this row.
-                    // Include it in the same failure/reset sweep as its peers.
-                    rows_.push_back(std::move(row));
-                    return sealAll("Pooled terminal logits mismatch at prompt admission", events);
-                }
+                ServingBatchEvent event;
+                event.id = row.request.id;
+                event.finish = ServingFinishReason::Error;
+                event.error = refusal.empty() ? "pooled prefix admission refused" : refusal;
+                event.prompt_tokens = static_cast<int>(row.request.prompt.size());
+                events.push_back(std::move(event));
+                if (!executor_.resetServingRow(slot))
+                    return sealAll("Serving slot " + std::to_string(slot) +
+                                   " could not be reset after a pooled admission refusal", events);
+                --slot; // the slot is still free for the next queued request
+                continue;
             }
-            else
+            row.loading = state == PooledSeatState::Waiting;
+            if (!row.loading && !adoptPrefix(row, seen))
             {
-                const int restored = executor_.restoreServingRowPrefix(slot, row.request.prompt, row.prefix_admission);
-                if (restored < 0)
-                {
-                    ServingBatchEvent event;
-                    event.id = row.request.id;
-                    event.finish = ServingFinishReason::Error;
-                    event.error = "Serving prefix restore failed";
-                    event.prompt_tokens = static_cast<int>(row.request.prompt.size());
-                    events.push_back(std::move(event));
-                    if (!executor_.resetServingRow(slot))
-                        return sealAll("Serving slot " + std::to_string(slot) +
-                                       " could not be reset after a failed prefix restore", events);
-                    --slot; // the slot is still free for the next queued request
-                    continue;
-                }
-                row.cached_tokens = row.cached_prompt_tokens = restored;
-                // A complete ring hit still computes its last token.
-                row.prompt_consumed = static_cast<std::size_t>(
-                    restored > 0 && restored == static_cast<int>(row.request.prompt.size()) ? restored - 1 : restored);
-                row.prefix_matched_blocks = restored > 0 && row.prefix_admission.block_size > 0
-                    ? 1 + (restored - 1) / row.prefix_admission.block_size : 0;
-                if (recorder_)
-                    recorder_->admitted(row.request, slot, restored);
+                // Admission opened the seat but has not registered this row.
+                // Include it in the same failure/reset sweep as its peers.
+                rows_.push_back(std::move(row));
+                return sealAll("Pooled terminal logits mismatch at prompt admission", events);
             }
             PerfStatsCollector::addCounter("serving", "row_admissions", 1.0, "serving_rows", "cpu");
             slot_busy_[static_cast<std::size_t>(slot)] = true;
@@ -655,10 +609,9 @@ namespace llaminar2
                 continue; // its cached prefix is still on the way
             if (row.prompt_consumed < row.request.prompt.size())
             {
-                auto chunk = std::min<std::size_t>(static_cast<std::size_t>(chunk_tokens_),
-                    row.request.prompt.size() - row.prompt_consumed);
-                if (pool)
-                    chunk = pool->prefillChunk(row.slot, row.prompt_consumed, chunk);
+                const auto chunk = pool.prefillChunk(row.slot, row.prompt_consumed,
+                    std::min<std::size_t>(static_cast<std::size_t>(chunk_tokens_),
+                        row.request.prompt.size() - row.prompt_consumed));
                 prefill_work.push_back(
                     {r, std::vector<int>(
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed),
@@ -694,7 +647,7 @@ namespace llaminar2
             return work;
         };
 
-        // A pooled forward can be refused before anything is submitted. Every
+        // A forward can be refused before anything is submitted. Every
         // slot is then unchanged, so only one request of that step fails.
         enum class ForwardOutcome { Ran, RefusedBeforeSubmission, Failed };
         auto run_forward = [&](const std::vector<Work> &work, const char *kind) -> ForwardOutcome {
@@ -755,14 +708,6 @@ namespace llaminar2
                     row.prompt_consumed += rows[e].size();
                     if (row.prompt_consumed < row.request.prompt.size())
                         continue; // still streaming its prompt
-                    // The whole prompt is in this slot's KV: archive it.
-                    if (!pool &&
-                        !executor_.harvestServingRowPrefix(row.slot, row.prefix_admission, row.request.prompt))
-                    {
-                        finish[r] = ServingFinishReason::Error;
-                        finish_error[r] = "Serving prefix harvest failed";
-                        continue;
-                    }
                 }
                 else
                 {
@@ -775,8 +720,8 @@ namespace llaminar2
                     finish_error[r] = "Serving row produced no logits";
                     continue;
                 }
-                if (prefilling && pool)
-                    pool->publishTerminal(row.slot, {logits, static_cast<std::size_t>(vocab_)});
+                if (prefilling)
+                    pool.publishTerminal(row.slot, {logits, static_cast<std::size_t>(vocab_)});
                 std::copy(logits, logits + vocab_, decisionLogits(row.slot));
                 row.has_logits = true;
                 if (may_decide(row))
@@ -806,7 +751,7 @@ namespace llaminar2
             progressed |= !rows_[r].held;
         for (const auto reason : finish)
             progressed |= reason != ServingFinishReason::None;
-        if (!progressed && pool && !pool->busy() && !rows_.empty() &&
+        if (!progressed && !pool.busy() && !rows_.empty() &&
             std::all_of(rows_.begin(), rows_.end(), [](const Row &row) { return row.loading || row.held; }))
         {
             // The completion plan rules this out. If it happens anyway, no
@@ -837,7 +782,7 @@ namespace llaminar2
             // Trying to retain an incomplete prefill would seal unrelated rows.
             const bool completed = finish[r] == ServingFinishReason::Length ||
                                    finish[r] == ServingFinishReason::Stop;
-            if (std::string detail; completed && pool && !pool->retire(row.slot, detail))
+            if (std::string detail; completed && !pool.retire(row.slot, detail))
             {
                 event.finish = ServingFinishReason::Error;
                 event.error = "Serving slot " + std::to_string(row.slot) + " pooled demotion refused" +

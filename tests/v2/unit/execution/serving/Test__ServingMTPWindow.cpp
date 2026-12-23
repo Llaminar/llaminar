@@ -8,6 +8,7 @@
  * others must keep the distribution of the model.
  */
 #include "execution/serving/ServingSession.h"
+#include "utils/UnlimitedServingSeats.h"
 
 #include <gtest/gtest.h>
 
@@ -66,10 +67,8 @@ public:
     }
     const float *servingRowLogits(int row) const override { return logits_.at(static_cast<std::size_t>(row)).data(); }
     const ServingMTPBinding *servingMTP() const override { return binding_ ? &*binding_ : nullptr; }
-    IPooledServingSeats *pooledSeats() const override { return nullptr; }
+    IPooledServingSeats &seats() const override { return room_; }
     bool servingStepRefusedBeforeSubmission() const override { return false; }
-    int restoreServingRowPrefix(int, const std::vector<std::int32_t> &, PrefixLookupResult &) override { return 0; }
-    bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<std::int32_t> &) override { return true; }
     bool resetServingRow(int slot) override { seats_.erase(slot); return true; }
 
     // MTP
@@ -119,6 +118,7 @@ public:
 private:
     const float noise_;
     std::optional<ServingMTPBinding> binding_;
+    mutable llaminar2::test::UnlimitedServingSeats room_;
     std::map<int, Tokens> seats_;
     std::vector<std::vector<float>> logits_;
     Tokens staged_;

@@ -2160,7 +2160,7 @@ public:
     bool disk_busy = false, disk_ready = false;
     std::vector<std::uint64_t> opened;
     std::vector<std::vector<int>> forwarded;
-    int retired = 0, ring_calls = 0, waits = 0;
+    int retired = 0, waits = 0;
 
     // Seats
     PooledAdmission admissionVerdict(int, int peak_rows, std::string &reason) override
@@ -2202,7 +2202,7 @@ public:
     void wait() const override { ++const_cast<ScriptedPool *>(this)->waits; const_cast<ScriptedPool *>(this)->disk_ready = true; }
 
     // Forwards
-    IPooledServingSeats *pooledSeats() const override { return const_cast<ScriptedPool *>(this); }
+    IPooledServingSeats &seats() const override { return const_cast<ScriptedPool &>(*this); }
     const ServingMTPBinding *servingMTP() const override { return nullptr; }
     bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
     {
@@ -2216,8 +2216,6 @@ public:
     }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * kLogits; }
     bool resetServingRow(int) override { return true; }
-    int restoreServingRowPrefix(int, const std::vector<std::int32_t> &, PrefixLookupResult &) override { ++ring_calls; return 0; }
-    bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<std::int32_t> &) override { ++ring_calls; return true; }
     bool servingStepRefusedBeforeSubmission() const override { return refused_; }
     std::string servingRowError() const override { return refused_ ? "scripted shortfall" : ""; }
 
@@ -2297,7 +2295,6 @@ TEST(PooledServingSession, UsesThePoolAndReportsEachRequest)
     EXPECT_EQ(miss.pooled_source_tier, "-");
     EXPECT_EQ(miss.cached_prompt_tokens, 0);
     EXPECT_EQ(s.pool.retired, 2);
-    EXPECT_EQ(s.pool.ring_calls, 0);
 }
 
 /** @test A pool refusal ends that request with its reason and never falls back to
@@ -2317,7 +2314,6 @@ TEST(PooledServingSession, RefusalsAndContradictionsArePrecise)
         EXPECT_EQ(s.ended.at(11).finish, ServingFinishReason::Error);
         EXPECT_EQ(s.ended.at(11).error, "scripted refusal");
         EXPECT_EQ(s.ended.at(12).finish, ServingFinishReason::Length);
-        EXPECT_EQ(s.pool.ring_calls, 0);
         EXPECT_EQ(s.pool.retired, 1);
     }
     for (const bool malformed : {false, true})
