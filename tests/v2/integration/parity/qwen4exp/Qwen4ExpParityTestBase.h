@@ -335,7 +335,8 @@ protected:
     /** @brief Require every original main decoder and embedding before prefix certification. */
     ::testing::AssertionResult acceptsAdditionalPrefillEvidence(const ParityTestSummary &summary) const override
     {
-        if (static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers != 48)
+        const int layers = static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers;
+        if (layers != 48 && layers != 40)
             return Base::acceptsAdditionalPrefillEvidence(summary);
         const bool final_logits = Base::config_.final_logit_mean_kl.has_value();
         if(final_logits && Base::config_.uses_cross_rank_pipeline)
@@ -347,7 +348,8 @@ protected:
         const auto complete = acceptsQwen4ExpCompletePrefill(summary.layer_stats,
             final_logits ? summary.embedding_evidence_valid : summary.embedding_passed,
             final_logits ? summary.lm_head_evidence_valid : summary.lm_head_passed,
-            final_logits ? Qwen4ExpMainEvidencePolicy::FiniteExactObservations : Qwen4ExpMainEvidencePolicy::StrictLayerNumerics);
+            final_logits ? Qwen4ExpMainEvidencePolicy::FiniteExactObservations : Qwen4ExpMainEvidencePolicy::StrictLayerNumerics,
+            Qwen4ExpMainEvidencePhase::Prefill, layers);
         if (!complete || !final_logits) return complete;
         return Base::acceptsRequiredRawParityStages(summary.layer_stats,
             Base::parityGraphSnapshotPolicy(ParityForwardPhase::Prefill).requiredSnapshotKeys(ParityForwardPhase::Prefill),
@@ -357,7 +359,8 @@ protected:
     /** @brief Apply the identical complete-decoder contract to combined TP evidence. */
     ::testing::AssertionResult acceptsAdditionalPrefillEvidence(const TPParityTestSummary &summary) const override
     {
-        if (static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers != 48)
+        const int layers = static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers;
+        if (layers != 48 && layers != 40)
             return Base::acceptsAdditionalPrefillEvidence(summary);
         const bool final_logits = Base::config_.final_logit_mean_kl.has_value();
         if(Base::frozen_history_replay_ && Base::frozen_history_replay_->hasObservationShard())
@@ -367,7 +370,8 @@ protected:
         const auto complete = acceptsQwen4ExpCompletePrefill(summary.layer_stats,
             final_logits ? summary.embedding_evidence_valid : summary.embedding_result.passed,
             final_logits ? summary.lm_head_evidence_valid : summary.lm_head_passed,
-            final_logits ? Qwen4ExpMainEvidencePolicy::FiniteExactObservations : Qwen4ExpMainEvidencePolicy::StrictLayerNumerics);
+            final_logits ? Qwen4ExpMainEvidencePolicy::FiniteExactObservations : Qwen4ExpMainEvidencePolicy::StrictLayerNumerics,
+            Qwen4ExpMainEvidencePhase::Prefill, layers);
         if (!complete || !final_logits) return complete;
         return Base::acceptsRequiredRawParityStages(summary.layer_stats,
             Base::parityGraphSnapshotPolicy(ParityForwardPhase::Prefill).requiredSnapshotKeys(ParityForwardPhase::Prefill),
@@ -379,8 +383,8 @@ protected:
     {
         if(!Base::hasCompleteObservationTerminals())
             return ::testing::AssertionFailure()<<"Observation shard omitted an original terminal LM row";
-        if (!Base::config_.final_logit_mean_kl ||
-            static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers != 48)
+        const int layers = static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers;
+        if (!Base::config_.final_logit_mean_kl || (layers != 48 && layers != 40))
             return Base::acceptsAdditionalDecodeEvidence(summary);
         for (const auto &step : summary.step_stats)
         {
@@ -392,8 +396,8 @@ protected:
             }
             if ((!Base::frozen_history_replay_ || !Base::frozen_history_replay_->hasObservationShard()))
             if (const auto evidence = acceptsQwen4ExpCompletePrefill(step.layer_stats, true, true,
-                    Qwen4ExpMainEvidencePolicy::FiniteExactObservations, Qwen4ExpMainEvidencePhase::Decode); !evidence)
-                return ::testing::AssertionFailure() << "QFN decode step " << step.step_idx << ": " << evidence.message();
+                    Qwen4ExpMainEvidencePolicy::FiniteExactObservations, Qwen4ExpMainEvidencePhase::Decode, layers); !evidence)
+                return ::testing::AssertionFailure() << "Qwen4Exp decode step " << step.step_idx << ": " << evidence.message();
             if (const auto required = Base::acceptsRequiredRawParityStages(step.layer_stats,
                     Base::parityGraphSnapshotPolicy(ParityForwardPhase::Decode).requiredSnapshotKeys(ParityForwardPhase::Decode),
                     ParityForwardPhase::Decode); !required)
@@ -464,6 +468,8 @@ protected:
     typename Base::ReferenceSnapshotValidation validateModelSpecificReferenceSnapshotMetadata(
         const std::filesystem::path &path) const override
     {
+        const int layers = static_cast<const Derived *>(this)->modelParityCase().model.transformer_layers;
+        const bool is_35b = (layers == 40);
         const std::array<std::pair<const char *, const char *>, 8> fields{{
             {"qwen4exp_reference_schema", "1"},
             {"qwen4exp_checkpoint_revision", "de4b8e4d43b917e7706784d8bb445c9af86a3540"},
@@ -471,8 +477,8 @@ protected:
             {"qwen4exp_converter_revision", "1b70350c92563449576bcbbf552994b1d1ed847d"},
             {"qwen4exp_integer_checkpoint_dtype", "int64"},
             {"qwen4exp_gdn_output_gate", "sigmoid"},
-            {"qwen4exp_residual_width", "10240"},
-            {"qwen4exp_terminal_head_width", "2560"},
+            {"qwen4exp_residual_width", is_35b ? "8192" : "10240"},
+            {"qwen4exp_terminal_head_width", is_35b ? "2048" : "2560"},
         }};
         for (const auto &[name, expected] : fields)
             if (Base::readSnapshotMetadataValue(path, name) != std::optional<std::string>(expected))

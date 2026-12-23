@@ -204,6 +204,8 @@ public:
     [[nodiscard]] int queryHeads()const noexcept{return p_.query_heads;}
     /** @return Global starting query-head ordinal for GQA KV-group mapping. */
     [[nodiscard]] int queryHeadStart()const noexcept{return p_.query_head_start;}
+    /** @return Global query heads per KV head (12 for QFN, 8 for Qwen4-35B-A3B). */
+    [[nodiscard]] int gqaGroupSize()const noexcept{return p_.gqa_group_size;}
     /** @return Cold-admitted execution ISA for register-group sizing. */
     [[nodiscard]] ISALevel isa()const noexcept{return isa_;}
     /** @return Whether either key or value bank uses a rotated basis (TQ4/TQ8, Q8_1 Hadamard, or Q16_1 kv_rotation). */
@@ -275,6 +277,7 @@ public:
         case 3: return executeSingleRowGroupCooperativeFixed<3>(row,headBegin,shared_logits);
         case 4: return executeSingleRowGroupCooperativeFixed<4>(row,headBegin,shared_logits);
         case 6: return executeSingleRowGroupCooperativeFixed<6>(row,headBegin,shared_logits);
+        case 8: return executeSingleRowGroupCooperativeFixed<8>(row,headBegin,shared_logits);
         case 12: return executeSingleRowGroupCooperativeFixed<12>(row,headBegin,shared_logits);
         default:
             for(int h=0;h<headCount;++h)executeSingleRowGroupCooperativeFixed<1>(row,headBegin+h,shared_logits);
@@ -299,6 +302,7 @@ public:
         case 3: return executeHeadGroupFixed<3>(row,headBegin);
         case 4: return executeHeadGroupFixed<4>(row,headBegin);
         case 6: return executeHeadGroupFixed<6>(row,headBegin);
+        case 8: return executeHeadGroupFixed<8>(row,headBegin);
         case 12: return executeHeadGroupFixed<12>(row,headBegin);
         default:
             for(int h=0;h<headCount;++h)executeHeadGroupFixed<1>(row,headBegin+h);
@@ -322,8 +326,8 @@ private:
     void executeHeadGroupFixed(int row,int headBegin)const noexcept
     {
         static_assert(HeadCount>=1&&HeadCount<=12);
-        const int kvHead=(p_.query_head_start+headBegin)/12-p_.kv_head_start;
-        if((p_.query_head_start+headBegin+HeadCount-1)/12-p_.kv_head_start!=kvHead)native::rejectCodec();
+        const int kvHead=(p_.query_head_start+headBegin)/p_.gqa_group_size-p_.kv_head_start;
+        if((p_.query_head_start+headBegin+HeadCount-1)/p_.gqa_group_size-p_.kv_head_start!=kvHead)native::rejectCodec();
         const auto count=p_.selected_count[row];if(count<=0||count>QwenSparseSelected)native::rejectCodec();
         const auto*selected=p_.selected+std::size_t(row)*QwenSparseSelected;
         int origin=0,capacity=0;if(!detail::resolveMapping(p_.kv,replay_,row,p_.token_capacity,origin,capacity))native::rejectCodec();
@@ -412,18 +416,19 @@ private:
                 }
                 else
                 {
-                    // Split into two 6-head register halves on AVX2/NEON to stay spill-free.
+                    // Split into <=6-head register halves on AVX2/NEON to stay spill-free.
                     for(int half=0;half<HeadCount;half+=6)
                     {
+                        const int chunk=std::min(6,HeadCount-half);
                         native::Fragment8 totals[6];
-                        for(int h=0;h<6;++h)totals[h]=native::zero8();
+                        for(int h=0;h<chunk;++h)totals[h]=native::zero8();
                         for(int c=0;c<256;c+=8)
                         {
                             const auto k=nativeRow.read(c);
-                            for(int h=0;h<6;++h)
+                            for(int h=0;h<chunk;++h)
                                 totals[h]=native::fma8(totals[h],native::load8(queries[half+h]+c),k);
                         }
-                        for(int h=0;h<6;++h)
+                        for(int h=0;h<chunk;++h)
                         {
                             const float s=native::fold8(totals[h])*0.0625f;
                             if(!std::isfinite(s))native::rejectCodec();
@@ -540,23 +545,24 @@ private:
                 {
                     for(int half=0;half<HeadCount;half+=6)
                     {
+                        const int chunk=std::min(6,HeadCount-half);
                         for(int c=0;c<256;c+=16)
                         {
                             native::Fragment8 acc0[6],acc1[6];
-                            for(int h=0;h<6;++h){acc0[h]=native::zero8();acc1[h]=native::zero8();}
+                            for(int h=0;h<chunk;++h){acc0[h]=native::zero8();acc1[h]=native::zero8();}
                             for(int i=0;i<count;++i)
                             {
                                 const auto source=decoder.row(detail::physicalRow(selected[i],origin,capacity));
                                 const auto v0=source.read(c);
                                 const auto v1=source.read(c+8);
-                                for(int h=0;h<6;++h)
+                                for(int h=0;h<chunk;++h)
                                 {
                                     const auto prob=native::broadcast8(logits[half+h][i]);
                                     acc0[h]=native::fma8(acc0[h],prob,v0);
                                     acc1[h]=native::fma8(acc1[h],prob,v1);
                                 }
                             }
-                            for(int h=0;h<6;++h)
+                            for(int h=0;h<chunk;++h)
                             {
                                 native::store8(outputs[half+h]+c,acc0[h]);
                                 native::store8(outputs[half+h]+c+8,acc1[h]);
@@ -615,8 +621,8 @@ private:
             const int headBegin = groups[g].begin;
             if (headBegin < 0 || headBegin + HeadCount > p_.query_heads)
                 native::rejectCodec();
-            kvHeads[g] = (p_.query_head_start + headBegin) / 12 - p_.kv_head_start;
-            if ((p_.query_head_start + headBegin + HeadCount - 1) / 12 - p_.kv_head_start != kvHeads[g])
+            kvHeads[g] = (p_.query_head_start + headBegin) / p_.gqa_group_size - p_.kv_head_start;
+            if ((p_.query_head_start + headBegin + HeadCount - 1) / p_.gqa_group_size - p_.kv_head_start != kvHeads[g])
                 native::rejectCodec();
         }
 
@@ -874,8 +880,8 @@ private:
     void executeSingleRowGroupCooperativeFixed(int row,int headBegin,float*shared_logits)const noexcept
     {
         static_assert(HeadCount>=1&&HeadCount<=12);
-        const int kvHead=(p_.query_head_start+headBegin)/12-p_.kv_head_start;
-        if((p_.query_head_start+headBegin+HeadCount-1)/12-p_.kv_head_start!=kvHead)native::rejectCodec();
+        const int kvHead=(p_.query_head_start+headBegin)/p_.gqa_group_size-p_.kv_head_start;
+        if((p_.query_head_start+headBegin+HeadCount-1)/p_.gqa_group_size-p_.kv_head_start!=kvHead)native::rejectCodec();
         const auto count=p_.selected_count[row];if(count<=0||count>QwenSparseSelected)native::rejectCodec();
         const std::size_t head_stride=(static_cast<std::size_t>(count)+15u)&~std::size_t{15u};
         const auto*selected=p_.selected+std::size_t(row)*QwenSparseSelected;
@@ -954,15 +960,16 @@ private:
                     {
                         for(int half=0;half<HeadCount;half+=6)
                         {
+                            const int chunk=std::min(6,HeadCount-half);
                             native::Fragment8 totals[6];
-                            for(int h=0;h<6;++h)totals[h]=native::zero8();
+                            for(int h=0;h<chunk;++h)totals[h]=native::zero8();
                             for(int c=0;c<256;c+=8)
                             {
                                 const auto k=nativeRow.read(c);
-                                for(int h=0;h<6;++h)
+                                for(int h=0;h<chunk;++h)
                                     totals[h]=native::fma8(totals[h],native::load8(queries[half+h]+c),k);
                             }
-                            for(int h=0;h<6;++h)
+                            for(int h=0;h<chunk;++h)
                             {
                                 const float s=native::fold8(totals[h])*0.0625f;
                                 if(!std::isfinite(s))native::rejectCodec();
@@ -1163,17 +1170,18 @@ private:
                     {
                         for(int half=0;half<HeadCount;half+=6)
                         {
+                            const int chunk=std::min(6,HeadCount-half);
                             native::Fragment8 acc[6];
-                            for(int h=0;h<6;++h)acc[h]=native::zero8();
+                            for(int h=0;h<chunk;++h)acc[h]=native::zero8();
                             for(int i=0;i<count;++i)
                             {
                                 const auto source=decoder.row(detail::physicalRow(selected[i],origin,capacity));
                                 const auto v=source.read(c);
                                 const float*pi=probs_t+static_cast<std::size_t>(i)*static_cast<std::size_t>(HeadCount)+half;
-                                for(int h=0;h<6;++h)
+                                for(int h=0;h<chunk;++h)
                                     acc[h]=native::fma8(acc[h],native::broadcast8(pi[h]),v);
                             }
-                            for(int h=0;h<6;++h)
+                            for(int h=0;h<chunk;++h)
                             {
                                 const int rowHead=row*p_.query_heads+headBegin+half+h;
                                 float*out=outputs[half+h]+c;

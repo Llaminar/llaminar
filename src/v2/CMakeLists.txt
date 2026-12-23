@@ -952,7 +952,9 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip

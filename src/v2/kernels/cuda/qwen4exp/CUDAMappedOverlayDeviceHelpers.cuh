@@ -96,7 +96,7 @@ namespace llaminar2::cuda::mapped_overlay
         std::uint8_t direct_peer_shared_down = 0u; ///< When 1, Phase 5b SharedDown writes directly to peer `lane.shared_payload`.
         std::uint8_t intermediate_shard_runtime = 0u; ///< When 1, resolve route participants via `rt->intermediate_shard` (`TensorSharded` TieredOverlay).
         std::uint8_t prefolded_cohort_rows = 0u; ///< When 1, ContinuationCohort peer pre-folds GPU-owned weighted slots into `[M, H]` row sums (5.6-10x less P2P traffic, 0-ULP serial-vs-grouped).
-        std::uint8_t reserved_pad = 0u;
+        std::uint8_t prefill_peer_fp16 = 0u; ///< When 1 and `eff_rows > 16`, ContinuationCohort peer packs prefill `route_payload` & `shared_payload` as FP16 (2x less PCIe traffic, self-described via `kMoENodeLocalSlotEpochFP16Bit`).
     };
 
     static_assert(sizeof(Region1OverlayBinding) % sizeof(std::int32_t) == 0u);

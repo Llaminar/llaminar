@@ -170,7 +170,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         // Live-work empty replay: publish valid zero-row compact headers and exit cleanly.
         if (live == 0)
         {
-            if (tid == 0)
+            if (tid == 0 && inv.compact_transaction.storage != nullptr)
             {
                 const std::size_t head_stride_floats = inv.compact_transaction.geometry.headStrideFloats();
                 const gdn::GDNDenseRetentionProgram ret_prog = inv.compact_transaction.geometry.retentionProgram();
@@ -320,15 +320,25 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         if (inv.conv_bias)
                             sum += bias;
                         inv.gdn_recurrence_in[roff] = sum / (1.0f + expf(-sum));
-                        float *snap = inv.conv_snapshots +
-                                      static_cast<std::size_t>(row) * static_cast<std::size_t>(inv.conv_snapshot_stride) +
-                                      static_cast<std::size_t>(c) * 3u;
-                        snap[0] = h1;
-                        snap[1] = h2;
-                        snap[2] = x;
+                        if (inv.conv_snapshots != nullptr)
+                        {
+                            float *snap = inv.conv_snapshots +
+                                          static_cast<std::size_t>(row) * static_cast<std::size_t>(inv.conv_snapshot_stride) +
+                                          static_cast<std::size_t>(c) * 3u;
+                            snap[0] = h1;
+                            snap[1] = h2;
+                            snap[2] = x;
+                        }
                         h0 = h1;
                         h1 = h2;
                         h2 = x;
+                    }
+                    if (inv.conv_snapshots == nullptr && inv.conv_state_mut != nullptr)
+                    {
+                        float *dst = inv.conv_state_mut + static_cast<std::size_t>(c) * 3u;
+                        dst[0] = h0;
+                        dst[1] = h1;
+                        dst[2] = h2;
                     }
                 }
                 else
@@ -399,19 +409,20 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         //           Fits in ONE wave (96 <= 180 CTAs vs 192 = 2 waves) + 3 shuffles/qtr (vs 7)!
         // =====================================================================
         {
-            const std::size_t head_stride_floats = inv.compact_transaction.geometry.headStrideFloats();
-            const std::size_t cp_offset_floats = inv.compact_transaction.geometry.checkpointOffsetFloats();
-            const std::size_t cp_stride_floats = inv.compact_transaction.geometry.checkpointStrideFloats();
-            const std::size_t rec_offset_floats = inv.compact_transaction.geometry.recordsOffsetFloats();
-            const std::size_t rec_stride_floats = inv.compact_transaction.geometry.recordStrideFloats();
-            const std::size_t rec_decay_off = inv.compact_transaction.geometry.recordDecayOffsetFloats();
-            const std::size_t rec_corr_off = inv.compact_transaction.geometry.recordCorrectionOffsetFloats();
+            const bool has_compact = (inv.compact_transaction.storage != nullptr);
+            const std::size_t head_stride_floats = has_compact ? inv.compact_transaction.geometry.headStrideFloats() : 0u;
+            const std::size_t cp_offset_floats = has_compact ? inv.compact_transaction.geometry.checkpointOffsetFloats() : 0u;
+            const std::size_t cp_stride_floats = has_compact ? inv.compact_transaction.geometry.checkpointStrideFloats() : 0u;
+            const std::size_t rec_offset_floats = has_compact ? inv.compact_transaction.geometry.recordsOffsetFloats() : 0u;
+            const std::size_t rec_stride_floats = has_compact ? inv.compact_transaction.geometry.recordStrideFloats() : 0u;
+            const std::size_t rec_decay_off = has_compact ? inv.compact_transaction.geometry.recordDecayOffsetFloats() : 0u;
+            const std::size_t rec_corr_off = has_compact ? inv.compact_transaction.geometry.recordCorrectionOffsetFloats() : 0u;
             const gdn::GDNDenseRetentionProgram ret_prog = inv.compact_transaction.geometry.retentionProgram();
             const int tx_rows_cap = inv.compact_transaction.geometry.rowsPerRequest();
-            const bool full_snapshots = isFullSnapshotRetention(ret_prog, live, tx_rows_cap);
-            const bool retain_rec = !full_snapshots;
+            const bool full_snapshots = has_compact && isFullSnapshotRetention(ret_prog, live, tx_rows_cap);
+            const bool retain_rec = has_compact && !full_snapshots;
             const auto *tm = inv.tree_metadata;
-            const bool is_tree = (tm != nullptr && tm->has_tree_metadata != 0u);
+            const bool is_tree = has_compact && (tm != nullptr && tm->has_tree_metadata != 0u);
             const std::uint16_t leaf_mask =
                 (tm != nullptr && tm->is_leaf_mask != 0u)
                     ? tm->is_leaf_mask
@@ -435,12 +446,15 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 src_h %= n_k;
                 if (src_h < 0) src_h += n_k;
 
-                float *compact_head = inv.compact_transaction.storage +
-                                      static_cast<std::size_t>(h) * head_stride_floats;
+                float *compact_head = has_compact
+                    ? (inv.compact_transaction.storage + static_cast<std::size_t>(h) * head_stride_floats)
+                    : nullptr;
                 const std::size_t mat_off = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(key_begin);
-                const float *init_ptr = inv.compact_transaction.initial_state +
-                                        (static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)) * 128u +
-                                        static_cast<std::size_t>(key_begin);
+                const std::size_t state_elem_off =
+                    (static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)) * 128u +
+                    static_cast<std::size_t>(key_begin);
+                const float *init_ptr = (has_compact ? inv.compact_transaction.initial_state : inv.rec_state_mut) +
+                                        state_elem_off;
 
                 float state[8];
                 {
@@ -455,9 +469,12 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     state[0] = s0.x; state[1] = s0.y; state[2] = s0.z; state[3] = s0.w;
                     state[4] = s1.x; state[5] = s1.y; state[6] = s1.z; state[7] = s1.w;
                     // Publish immutable cp0 (initial state before row 0) non-temporally to preserve L2.
-                    auto *cp0_4 = reinterpret_cast<float4 *>(compact_head + cp_offset_floats + mat_off);
-                    fast_cb::storeG4NT(cp0_4, s0);
-                    fast_cb::storeG4NT(cp0_4 + 1, s1);
+                    if (has_compact)
+                    {
+                        auto *cp0_4 = reinterpret_cast<float4 *>(compact_head + cp_offset_floats + mat_off);
+                        fast_cb::storeG4NT(cp0_4, s0);
+                        fast_cb::storeG4NT(cp0_4 + 1, s1);
+                    }
                 }
                 int last_row = -1;
                 std::uint32_t suppressed_cp_mask = 0u;
@@ -697,51 +714,60 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         }
                         last_row = row;
 
-                        // Byte-preserving 0-ULP leaf-store suppression matching 1024-thread GDN fast path.
-                        const unsigned completed = static_cast<unsigned>(row + 1);
-                        const bool is_leaf = ((leaf_mask >> row) & 1u) != 0u;
-                        const bool is_cp_row = ((completed % gdn::GDNDenseCompactGeometry::checkpoint_interval) == 0u);
-                        bool write_cp = false;
-                        if (__builtin_expect(!is_tree, 1))
+                        if (has_compact)
                         {
-                            if (retain_rec && is_cp_row && is_leaf)
+                            // Byte-preserving 0-ULP leaf-store suppression matching 1024-thread GDN fast path.
+                            const unsigned completed = static_cast<unsigned>(row + 1);
+                            const bool is_leaf = ((leaf_mask >> row) & 1u) != 0u;
+                            const bool is_cp_row = ((completed % gdn::GDNDenseCompactGeometry::checkpoint_interval) == 0u);
+                            bool write_cp = false;
+                            if (__builtin_expect(!is_tree, 1))
                             {
-                                suppressed_cp_mask |= (1u << (completed / gdn::GDNDenseCompactGeometry::checkpoint_interval));
-                                write_cp = false;
+                                if (retain_rec && is_cp_row && is_leaf)
+                                {
+                                    suppressed_cp_mask |= (1u << (completed / gdn::GDNDenseCompactGeometry::checkpoint_interval));
+                                    write_cp = false;
+                                }
+                                else
+                                {
+                                    write_cp = full_snapshots || is_cp_row;
+                                }
                             }
                             else
                             {
-                                write_cp = full_snapshots || is_cp_row;
+                                if (retain_rec)
+                                {
+                                    suppressed_cp_mask = 0xFFFFFFFEu;
+                                    write_cp = false;
+                                }
+                                else
+                                {
+                                    write_cp = !is_leaf;
+                                }
                             }
-                        }
-                        else
-                        {
-                            if (retain_rec)
+                            if (write_cp)
                             {
-                                suppressed_cp_mask = 0xFFFFFFFEu;
-                                write_cp = false;
+                                const std::size_t cp_slot = full_snapshots
+                                    ? static_cast<std::size_t>(completed)
+                                    : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
+                                auto *cp_ptr4 = reinterpret_cast<float4 *>(
+                                    compact_head + cp_offset_floats + cp_slot * cp_stride_floats + mat_off);
+                                fast_cb::storeG4NT(cp_ptr4, make_float4(state[0], state[1], state[2], state[3]));
+                                fast_cb::storeG4NT(cp_ptr4 + 1, make_float4(state[4], state[5], state[6], state[7]));
                             }
-                            else
-                            {
-                                write_cp = !is_leaf;
-                            }
-                        }
-                        if (write_cp)
-                        {
-                            const std::size_t cp_slot = full_snapshots
-                                ? static_cast<std::size_t>(completed)
-                                : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                            auto *cp_ptr4 = reinterpret_cast<float4 *>(
-                                compact_head + cp_offset_floats + cp_slot * cp_stride_floats + mat_off);
-                            fast_cb::storeG4NT(cp_ptr4, make_float4(state[0], state[1], state[2], state[3]));
-                            fast_cb::storeG4NT(cp_ptr4 + 1, make_float4(state[4], state[5], state[6], state[7]));
                         }
                     }
                     if (r_base + 8 < live)
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
 
-                if (chunk == 0 && tid == 0)
+                if (!has_compact && inv.rec_state_mut != nullptr)
+                {
+                    auto *dst4 = reinterpret_cast<float4 *>(inv.rec_state_mut + state_elem_off);
+                    dst4[0] = make_float4(state[0], state[1], state[2], state[3]);
+                    dst4[1] = make_float4(state[4], state[5], state[6], state[7]);
+                }
+                if (has_compact && chunk == 0 && tid == 0)
                 {
                     writeCompactHeader(
                         inv.compact_transaction.storage,

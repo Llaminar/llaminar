@@ -1215,6 +1215,7 @@ bool lowerRetainedCUDAPrefillQSA(
                 .members = std::move(members),
                 .terminal = pre_terminal,
                 .replacement = std::make_unique<RetainedCUDAPrefillQSAPreStage>(std::move(pre_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             pre_lowered = true;
         }
@@ -1251,6 +1252,7 @@ bool lowerRetainedCUDAPrefillQSA(
                 .members = std::move(post_members),
                 .terminal = post_terminal,
                 .replacement = std::make_unique<RetainedCUDAPrefillQSAPostStage>(std::move(post_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             post_lowered = true;
         }

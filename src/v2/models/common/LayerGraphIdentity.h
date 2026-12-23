@@ -21,7 +21,14 @@ enum class GraphAttentionConsumer { Dense, Selected };
 /** @brief Semantic graph workload; a main layer never carries a predictor depth. */
 enum class GraphLayerWorkload { MainDecoder, MTPDepth };
 /** @brief Authenticated source convention, separate from its runtime cache ordinal. */
-enum class GraphLayerSourcePolicy { MainDecoder, InlinePredictor, Qwen4ExpSharedPredictor };
+enum class GraphLayerSourcePolicy { MainDecoder, InlinePredictor, Qwen4ExpSharedPredictor, Qwen4ExpInlinePredictor };
+
+/** @brief Return whether @p policy names a Qwen4Exp predictor (either external shared sidecar or inline trailing block). */
+inline constexpr bool isQwen4ExpPredictorPolicy(GraphLayerSourcePolicy policy) noexcept
+{
+    return policy == GraphLayerSourcePolicy::Qwen4ExpSharedPredictor ||
+           policy == GraphLayerSourcePolicy::Qwen4ExpInlinePredictor;
+}
 
 /** @brief Sealed immutable source/cache/workload identity; factories reject contradictory tags. */
 class LayerGraphSourceIdentity final
@@ -80,6 +87,28 @@ public:
             throw std::invalid_argument("QFN predictor requires paired Dense0/PerBranch sourceN/cache0/depth0");
         return {frozen_source, cache_layer, GraphCacheLayerIndex::CacheLocal,
             GraphLayerSourcePolicy::Qwen4ExpSharedPredictor, depth};
+    }
+    /**
+     * @brief Authenticate an inline Qwen4Exp trailing predictor block (`blk.<main_layers>`).
+     * @param main_layers Exact unchanged target layer count.
+     * @param metadata Loader-authenticated inline source policy.
+     * @param frozen_source Source named by the frozen MTP depth binding.
+     * @param depth Only learned depth0 exists; recursive execution reuses it.
+     * @param cache_layer Only this predictor's cache-local layer0 is admitted.
+     * @return Inline Qwen4Exp predictor identity bound to cache-local layer0.
+     * @throws std::invalid_argument For any inconsistent source/cache/policy tag.
+     */
+    static LayerGraphSourceIdentity qwen4ExpInlinePredictor(int main_layers,
+        const Qwen4ExpPredictorMetadata &metadata, int frozen_source, int depth, int cache_layer)
+    {
+        if (main_layers <= 0 || !metadata.validForMainLayers(static_cast<uint32_t>(main_layers)) ||
+            metadata.source != Qwen4ExpPredictorSource::Inline ||
+            metadata.attention != Qwen4ExpPredictorAttention::Sparse ||
+            metadata.hidden_norm != Qwen4ExpPredictorHiddenNorm::PerBranch ||
+            frozen_source != static_cast<int>(metadata.source_layer) || depth != 0 || cache_layer != 0)
+            throw std::invalid_argument("QFN inline predictor requires paired Inline/PerBranch sourceN/cache0/depth0");
+        return {frozen_source, cache_layer, GraphCacheLayerIndex::CacheLocal,
+            GraphLayerSourcePolicy::Qwen4ExpInlinePredictor, depth};
     }
     /** @return Exact immutable physical source layer. */
     int sourceLayer() const noexcept { return source_; }
@@ -142,6 +171,13 @@ public:
     {
         if (source.sourcePolicy() != GraphLayerSourcePolicy::Qwen4ExpSharedPredictor)
             throw std::invalid_argument("Dense0 FA reader requires its paired shared predictor source");
+        return {std::move(source), GraphAttentionConsumer::Dense};
+    }
+    /** @brief Bind an authenticated inline Qwen4Exp predictor block to its native dense draft reader. */
+    static FullAttentionLayerIdentity qwen4ExpInlinePredictor(LayerGraphSourceIdentity source)
+    {
+        if (source.sourcePolicy() != GraphLayerSourcePolicy::Qwen4ExpInlinePredictor)
+            throw std::invalid_argument("Inline QFN FA reader requires its authenticated inline predictor source");
         return {std::move(source), GraphAttentionConsumer::Dense};
     }
     /** @return Checked source/cache/workload identity consumed by projections and KV stages. */

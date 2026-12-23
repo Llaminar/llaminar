@@ -551,17 +551,22 @@ namespace llaminar2::rocm::grouped_verifier
         int live_rows,
         const float *input,
         float *output,
-        float *lds_red) noexcept // >= 8192 floats (32 KB)
+        float *lds_red,
+        int H_in = 2560) noexcept // >= 8192 floats (32 KB)
     {
         const int tid = static_cast<int>(threadIdx.x);
         const int team4 = __builtin_amdgcn_readfirstlane(tid >> 8); // 0..3 (each owns 2 rows -> 8 rows!)
         const int t256 = tid & 255;                                 // 0..255
         const int N = __builtin_amdgcn_readfirstlane(N_in);
+        const int H = __builtin_amdgcn_readfirstlane(H_in);
+        const std::uint32_t h_u = static_cast<std::uint32_t>(H);
+        const std::uint32_t h2_u = h_u << 1u;
+        const int k_steps = __builtin_amdgcn_readfirstlane(H >> 8);
         const auto *w_all = fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights));
-        const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * 2560u + static_cast<std::size_t>(t256);
+        const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         const auto w_rsrc = fast_cb::makeSlcBufferRsrc(w_all);
-        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
+        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * h_u + static_cast<std::uint32_t>(t256)) * 2u;
 #endif
         const int slot = tid >> 4; // 0..63 (32 output slots = 4 cols x 8 rows!)
         const int lane = tid & 15; // 0..15
@@ -574,28 +579,28 @@ namespace llaminar2::rocm::grouped_verifier
             const int my_r0 = team4 * 2;
             const bool has_r0 = (my_r0 < r_cnt);
             const bool has_r1 = (my_r0 + 1 < r_cnt);
-            const float *x0_base = input + static_cast<std::size_t>(r_base + (has_r0 ? my_r0 : 0)) * 2560u + static_cast<std::size_t>(t256);
-            const float *x1_base = input + static_cast<std::size_t>(r_base + (has_r1 ? (my_r0 + 1) : 0)) * 2560u + static_cast<std::size_t>(t256);
+            const float *x0_base = input + static_cast<std::size_t>(r_base + (has_r0 ? my_r0 : 0)) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
+            const float *x1_base = input + static_cast<std::size_t>(r_base + (has_r1 ? (my_r0 + 1) : 0)) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
             float p0_0 = 0.0f, p1_0 = 0.0f, p2_0 = 0.0f, p3_0 = 0.0f;
             float p0_1 = 0.0f, p1_1 = 0.0f, p2_1 = 0.0f, p3_1 = 0.0f;
 
             if (has_r0)
             {
 #pragma unroll 1
-                for (int k_step = 0; k_step < 10; ++k_step)
+                for (int k_step = 0; k_step < k_steps; ++k_step)
                 {
                     const int koff = k_step * 256;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     const std::uint32_t kb_off = w_base_b + static_cast<std::uint32_t>(koff) * 2u;
-                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 0u * 5120u)) << 16u);
-                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 1u * 5120u)) << 16u);
-                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 2u * 5120u)) << 16u);
-                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 3u * 5120u)) << 16u);
+                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 0u * h2_u)) << 16u);
+                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 1u * h2_u)) << 16u);
+                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 2u * h2_u)) << 16u);
+                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 3u * h2_u)) << 16u);
 #else
-                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * 2560u + koff)) << 16u);
-                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * 2560u + koff)) << 16u);
-                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * 2560u + koff)) << 16u);
-                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * 2560u + koff)) << 16u);
+                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * static_cast<std::size_t>(h_u) + koff)) << 16u);
 #endif
                     const float x0 = __uint_as_float(fast_cb::loadG32<false>(x0_base + koff));
                     p0_0 += x0 * w0; p1_0 += x0 * w1; p2_0 += x0 * w2; p3_0 += x0 * w3;

@@ -21,7 +21,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa
 {
 namespace detail
 {
-    const void *getQSAPreVerifierKernelFast(int qkv) noexcept;
+    const void *getQSAPreVerifierKernelFast(int hcd, int hcu, int qkv) noexcept;
     const void *getQSAPostVerifierKernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
@@ -60,9 +60,9 @@ namespace
         const int q = inv.wq.quantised.codebook_id;
         const int k = inv.wk.quantised.codebook_id;
         const int v = inv.wv.quantised.codebook_id;
-        if (aux_ok && hcd == 19 && hcu == 19 && q == k && k == v)
+        if (aux_ok && q == k && k == v)
         {
-            if (const void *fn = detail::getQSAPreVerifierKernelFast(q))
+            if (const void *fn = detail::getQSAPreVerifierKernelFast(hcd, hcu, q))
                 return fn;
         }
         needs_iq = true;
@@ -153,6 +153,16 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
         !invocation.scratch ||
         invocation.scratch_bytes < groupedVerifierQSAPreScratchBytes(
             invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank))
+    {
+        return hipErrorInvalidValue;
+    }
+    if ((invocation.d_ring_head_mut != nullptr) != (invocation.d_cached_tokens_mut != nullptr))
+    {
+        return hipErrorInvalidValue;
+    }
+    if (invocation.d_ring_head_mut != nullptr &&
+        (!invocation.d_ring_head || !invocation.d_cached_tokens ||
+         invocation.kv_token_capacity <= 0 || !invocation.kv_keys_data || !invocation.kv_values_data))
     {
         return hipErrorInvalidValue;
     }
@@ -291,6 +301,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     }
     else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity == 1 &&
+        bound.d_ring_head_mut == nullptr &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
         bound.hc.hc_up.quantised.codebook_id == 19 &&

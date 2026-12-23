@@ -107,9 +107,9 @@ namespace
 
         if constexpr (BlockThreads == kThreads1024)
         {
-            if (H == 2560)
+            if (H == 2560 || H == 2048)
             {
-                if (tid < 640)
+                if (tid < cols4)
                 {
                     const uint4 vu = fast_cb::loadG4<false>(in4 + tid);
                     const uint4 gu = fast_cb::loadG4<false>(g4 + tid);
@@ -191,9 +191,11 @@ namespace
 
                 if constexpr (BlockThreads == kThreads1024 || BlockThreads == 512)
                 {
+                    const int cols4 = __builtin_amdgcn_readfirstlane(H >> 2);
+                    const int k_steps = __builtin_amdgcn_readfirstlane(H >> 8);
                     float *lds_vals = lds_buf + 256;
                     auto *lds_vals4 = reinterpret_cast<float4 *>(lds_vals);
-                    for (int q = tid; q < 640; q += BlockThreads)
+                    for (int q = tid; q < cols4; q += BlockThreads)
                     {
                         const uint4 pu = fast_cb::loadG4<false>(src + (q << 2));
                         lds_vals4[q] = make_float4(__uint_as_float(pu.x), __uint_as_float(pu.y),
@@ -203,8 +205,7 @@ namespace
                     float partial = 0.0f;
                     if (tid < 256)
                     {
-#pragma unroll
-                        for (int k = 0; k < 10; ++k)
+                        for (int k = 0; k < k_steps; ++k)
                         {
                             const float vk = lds_vals[tid + k * 256];
                             partial = fmaf(vk, vk, partial);
@@ -214,8 +215,8 @@ namespace
                         qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
                         partial, lds_buf, static_cast<unsigned>(tid), tid < 256);
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(lds_buf[0], 2560, inv.eps);
-                    for (int q = tid; q < 640; q += BlockThreads)
+                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(lds_buf[0], H, inv.eps);
+                    for (int q = tid; q < cols4; q += BlockThreads)
                     {
                         const float4 my_p4 = lds_vals4[q];
                         const uint4 gu = fast_cb::loadG4<false>(gain + (q << 2));
@@ -638,8 +639,9 @@ namespace
 #endif
     }
 
+    template <int FixedCB>
     __global__ __launch_bounds__(kThreads1024, 1)
-    void groupedVerifierMTPInputMix1024Q8Kernel(GroupedVerifierMTPInputMixInvocation inv)
+    void groupedVerifierMTPInputMix1024Kernel(GroupedVerifierMTPInputMixInvocation inv)
     {
         __shared__ float lds_buf[kPrefix1024LdsFloats];
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
@@ -661,7 +663,7 @@ namespace
             gridBarrier1024(bar, grid_size, barrier_phase, true);
         }
 
-        // Phase 2: 60x1024 `slc`-Only Q8_0 `fc` Projection `[H, 2*H]` across `M_eff = 4 * live` rows!
+        // Phase 2: 60x1024 `slc`-Only `FixedCB` `fc` Projection `[H, 2*H]` across `M_eff = 4 * live` rows!
         {
             const int bid = static_cast<int>(blockIdx.x);
             const int gdim = static_cast<int>(gridDim.x);
@@ -680,7 +682,7 @@ namespace
             const int my_cols = c1 - c0;
             if (my_cols > 0)
             {
-                const int max_chunk = denseBalancedMaxChunkCols<19>(K, inv.fc.k_partitions);
+                const int max_chunk = denseBalancedMaxChunkCols<FixedCB>(K, inv.fc.k_partitions);
                 const int n_sub = (my_cols + max_chunk - 1) / max_chunk;
                 const int step = (my_cols + n_sub - 1) / n_sub;
                 const auto up_fc = fast_cb::hoistUniformPlanes(inv.fc.quantised, static_cast<std::uint32_t>(H));
@@ -701,7 +703,7 @@ namespace
                     for (int sc = c0; sc < c1; sc += step)
                     {
                         const int chunk_n = (c1 - sc < step) ? (c1 - sc) : step;
-                        denseQuantisedProjStagedChunk1024<19, 4>(
+                        denseQuantisedProjStagedChunk1024<FixedCB, 4>(
                             up_fc, inv.fc.k_partitions, sc, chunk_n, r_base, r_cnt, K,
                             lds_q8, lds_meta, decoder, lds_fold, st);
                         if (sc + step < c1)
@@ -799,10 +801,12 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
         st = hipErrorInvalidDevice;
     }
 
-    const bool fast_q8 = (invocation.fc.quantised.codebook_id == 19) && (invocation.hidden == 2560);
+    const int fc_cb = invocation.fc.quantised.codebook_id;
+    const bool fast_geom = (invocation.hidden == 2560 || invocation.hidden == 2048);
+    const bool fast_cb = fast_geom && (fc_cb == 19 || fc_cb == 8 || fc_cb == 7 || fc_cb == 5);
     const bool try_m1_1024 =
-        fast_q8 && (arch_major == 9) && (warp_size == 64) && (cu_count >= 40) &&
-        (invocation.row_capacity == 1) && (invocation.fc.k_partitions == 16);
+        (fc_cb == 19) && (invocation.hidden == 2560) && (arch_major == 9) && (warp_size == 64) &&
+        (cu_count >= 40) && (invocation.row_capacity == 1) && (invocation.fc.k_partitions == 16);
     const void *fn = nullptr;
     int launch_threads = kThreads;
     int max_blocks_per_cu = 0;
@@ -822,10 +826,18 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     }
     if (!use_m1_1024)
     {
-        fn = fast_q8
-            ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Q8Kernel)
-            : reinterpret_cast<const void *>(&groupedVerifierMTPInputMixGenericKernel);
-        launch_threads = fast_q8 ? kThreads1024 : kThreads;
+        if (fast_cb)
+        {
+            fn = (fc_cb == 19) ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<19>)
+               : (fc_cb == 8)  ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<8>)
+               : (fc_cb == 7)  ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<7>)
+                               : reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<5>);
+        }
+        else
+        {
+            fn = reinterpret_cast<const void *>(&groupedVerifierMTPInputMixGenericKernel);
+        }
+        launch_threads = fast_cb ? kThreads1024 : kThreads;
         if (st == hipSuccess && cu_count > 0)
             st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     }
@@ -835,12 +847,12 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
     GroupedVerifierMTPInputMixInvocation bound = invocation;
-    if (!fast_q8)
+    if (!fast_cb)
     {
         llaminar2::kernels::warnGeneralCompatDispatch(
             "ROCmGroupedVerifierMTPInputMix",
             llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
-            "fc=" + std::to_string(invocation.fc.quantised.codebook_id));
+            "fc=" + std::to_string(fc_cb));
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
             return hipErrorInvalidDevice;
     }
@@ -848,7 +860,7 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     admission.invocation = bound;
     admission.function = fn;
     admission.block_dim = static_cast<unsigned>(launch_threads);
-    const int per_cu = use_m1_1024 ? 2 : (fast_q8 ? 1 : std::min(max_blocks_per_cu, 4));
+    const int per_cu = use_m1_1024 ? 2 : (fast_cb ? 1 : std::min(max_blocks_per_cu, 4));
     // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
     // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
     const int usable_cus = (per_cu == 1)

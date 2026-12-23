@@ -780,6 +780,7 @@ namespace
         std::optional<Qwen4ExpIntInput> live_rows_input;
         const std::int32_t *live_rows_fallback = nullptr;
         QwenSparseAttentionStage::Params attn_stage;
+        std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
     };
@@ -817,6 +818,16 @@ namespace
                 if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&decl_.live_rows_input->value))
                     inputs_.push_back({b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t), {}});
             }
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                inputs_.push_back({cp.priorPartial.tensor, cp.priorPartial.buffer,
+                    cp.priorPartial.byteOffset, 4u * 128u * sizeof(float), {}});
+                inputs_.push_back({cp.rawKey.tensor, cp.rawKey.buffer,
+                    cp.rawKey.byteOffset, uM * 128u * sizeof(float), {}});
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                    inputs_.push_back({b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t), {}});
+            }
 
             outputs_.push_back({attn_sel_.gpuPartials->tensor, attn_sel_.gpuPartials->buffer,
                 attn_sel_.gpuPartials->byteOffset, uM * q_heads * parts * sizeof(llaminar2::qwen4exp::QwenSparseAttentionPartial), {}});
@@ -828,6 +839,12 @@ namespace
             {
                 outputs_.push_back({attn_sel_.observations->tensor, attn_sel_.observations->buffer,
                     attn_sel_.observations->byteOffset, uM * q_heads * sizeof(llaminar2::qwen4exp::QwenSparseAttentionObservation), {}});
+            }
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                outputs_.push_back({cp.outputPartial.tensor, cp.outputPartial.buffer,
+                    cp.outputPartial.byteOffset, 4u * 128u * sizeof(float), {}});
             }
         }
 
@@ -949,7 +966,28 @@ namespace
                 .kv_heads = attn_sel_.kvHeads,
                 .query_head_start = attn_sel_.queryHeadStart,
                 .kv_head_start = attn_sel_.kvHeadStart,
+                .gqa_group_size = attn_sel_.gqaGroupSize,
                 .arithmetic = attn_sel_.arithmetic};
+
+            commit_args_.reset();
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                const std::int32_t *accepted_ptr = nullptr;
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                    accepted_ptr = static_cast<const std::int32_t *>(ptrAt(b->tensor, b->byteOffset));
+                else
+                    accepted_ptr = std::get<Qwen4ExpNativeIntInput>(cp.acceptedRows.value).data;
+                commit_args_.emplace(llaminar2::qwen4exp::QwenSparsePartialCommit{
+                    .replay = replay_ptr,
+                    .prior_partial = static_cast<const float *>(ptrAt(cp.priorPartial.tensor, cp.priorPartial.byteOffset)),
+                    .raw_keys = static_cast<const float *>(ptrAt(cp.rawKey.tensor, cp.rawKey.byteOffset)),
+                    .acceptance = AcceptedRequestPrefixes::counted(
+                        DeviceRequestRowRanges::deviceCounted(1, decl_.row_capacity, &replay_ptr->live_rows),
+                        accepted_ptr),
+                    .partial_keys = static_cast<float *>(ptrAt(cp.outputPartial.tensor, cp.outputPartial.byteOffset)),
+                    .token_capacity = decl_.attn_stage.tokenCapacity});
+            }
 
             const auto &hw = cudaHardwareMetadata().at(device().ordinal);
             native::GroupedVerifierQSAPostInvocation inv{};
@@ -992,6 +1030,8 @@ namespace
                 llaminar2::qwen4exp::cudaQwenSparseQ81TilesOnly(attn_args_, cuda_stream);
             else
                 llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(attn_args_, cuda_stream);
+            if (commit_args_)
+                llaminar2::qwen4exp::cudaQwenSparseCommitPartial(*commit_args_, cuda_stream);
             native::launchCUDAGroupedVerifierQSAPost(*admission_, execution.nativeStream(), workspace_id_);
             for (const auto &out : outputs_) execution.publish(out.tensor);
             PerfStatsCollector::addCounter("qfn_cuda_megakernel",
@@ -1010,6 +1050,8 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.hidden));
             mix(static_cast<std::uint64_t>(attn_sel_.queryHeads));
             mix(static_cast<std::uint64_t>(attn_sel_.arithmetic));
+            mix(static_cast<std::uint64_t>(attn_sel_.gqaGroupSize));
+            mix(decl_.commit_partial ? 1ull : 0ull);
             if (admission_)
             {
                 mix(static_cast<std::uint64_t>(admission_->mode));
@@ -1024,6 +1066,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             admission_.reset();
+            commit_args_.reset();
             scratch_.reset();
             for (auto &in : inputs_) in.lease.reset();
             for (auto &out : outputs_) out.lease.reset();
@@ -1054,6 +1097,7 @@ namespace
         VerifierQSAPostDecl decl_;
         QwenSparseAttentionStage::SelectedAttention attn_sel_;
         llaminar2::qwen4exp::QwenSparseAttention attn_args_{};
+        std::optional<llaminar2::qwen4exp::QwenSparsePartialCommit> commit_args_;
         std::vector<BufferLeaseSlot> inputs_;
         std::vector<BufferLeaseSlot> outputs_;
         DeviceWorkspaceManager *workspace_ = nullptr;
@@ -1416,7 +1460,17 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
             Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
     }
-    catch (...) { return false; }
+    catch (...)
+    {
+        if (M != 1) return false;
+        try
+        {
+            region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
+                graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
+                Qwen4ExpProjectionArithmetic::Ordinary);
+        }
+        catch (...) { return false; }
+    }
 
     const auto *norm_node = graph.getNode(region.branch_norm);
     const auto *down_node = graph.getNode(region.down);
@@ -1601,6 +1655,15 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, sel->queryHeads * kHeadDim, false))
         {
+            const std::string commit_name = layerPrefix + "qsa_commit_partial";
+            const auto *commit_node = graph.getNode(commit_name);
+            const auto *commit_stage = commit_node ? dynamic_cast<const QwenSparseAttentionStage *>(commit_node->stage.get()) : nullptr;
+            std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
+            if (commit_stage && commit_stage->getParams().rowCapacity == M &&
+                std::holds_alternative<QwenSparseAttentionStage::CommitPartial>(commit_stage->getParams().operation))
+            {
+                commit_partial = std::get<QwenSparseAttentionStage::CommitPartial>(commit_stage->getParams().operation);
+            }
             VerifierQSAPostDecl post_decl{
                 .device = dev,
                 .terminal_name = wo_name,
@@ -1609,12 +1672,15 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
                 .live_rows_input = post_live_rows_input,
                 .live_rows_fallback = post_live_rows_fallback,
                 .attn_stage = ap,
+                .commit_partial = std::move(commit_partial),
                 .gate = gp,
                 .wo = wp,
             };
             GraphComposer composer(graph);
             GraphNodeRef post_terminal = composer.ref(wo_name);
             std::vector<GraphNodeRef> post_members{composer.ref(attn_name), composer.ref(gate_name), post_terminal};
+            if (post_decl.commit_partial)
+                post_members.push_back(composer.ref(commit_name));
             try
             {
                 (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{

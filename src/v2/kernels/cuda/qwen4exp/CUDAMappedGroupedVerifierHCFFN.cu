@@ -110,7 +110,8 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     const int router_cb = router_quant ? int(inv.router_weights_alt.quantised.codebook_id) : 19;
 
     const bool rt_bps1 = (inv.routed_down_k_partitions == (inv.routed_intermediate / 32));
-    const bool sh_bps1 = (!has_shared) || (inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
+    const bool sh_bps1_strict = (!has_shared) || (inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
+    const bool sh_bps1 = sh_bps1_strict || (inv.shared_down.weights.codebook_id == 19u);
     const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
@@ -138,6 +139,8 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
               inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
               inj_quant, router_quant, router_cb, inj_cb)
         : PrefillHCFFNCodebookShard::GeneralCompat;
+    if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && !sh_bps1_strict)
+        shard = PrefillHCFFNCodebookShard::GeneralCompat;
     if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
         shard != PrefillHCFFNCodebookShard::ShardIQd &&
         !hc_allwarp_ok)

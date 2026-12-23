@@ -11,6 +11,7 @@
 #pragma once
 #include "kernels/common/FullNativeHCFFNOutputDemand.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include "loaders/BoundedGPUExpertSource.h"
 #include "memory/BufferArena.h"
 #include "tensors/TensorClasses.h"
 #include <array>
@@ -147,7 +148,7 @@ inline FullNativeHCFFNOutputDemand resolveFullNativeHCFFNOutputDemand(
         // authority. That would bypass the actual arena read/version declaration.
         const auto rejectWeightAlias=[&](const ITensor* weight) {
             const auto* tensor=dynamic_cast<const TensorBase*>(weight);
-            if(!tensor)return;
+            if(!tensor || boundedGPUWeightSource(*tensor))return;
             for(const auto* value:roles)if(value&&tensor->transferStorageOwner()==value->tensor->transferStorageOwner())
                 fail("optional activation is declared as an immutable weight at "+order[index]);
         };

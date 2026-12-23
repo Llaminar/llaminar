@@ -23,7 +23,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
 {
 namespace detail
 {
-    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardQ40(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
     const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
     const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
     const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
@@ -179,16 +179,21 @@ namespace
                             ((inv.shared_up.quantised.metadata_layout & 0x80u) != 0u)));
         const int compact_tier = compact8 ? 1 : (compact16 ? 2 : 0);
 
-        if (inj_ok && lds_fits && (hcd == 19 || hcd == 4) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        if (inj_ok && lds_fits && (hcd == 19 || hcd == 4 || hcd == 7 || hcd == 5) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
             if (hcd == 4)
             {
                 if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
             }
+            else if (hcd == 7 || hcd == 5)
+            {
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
+                    return fn;
+            }
             else
             {
-                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(sh_g, sh_d, r_gu, r_dn, compact_tier))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
                 if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;

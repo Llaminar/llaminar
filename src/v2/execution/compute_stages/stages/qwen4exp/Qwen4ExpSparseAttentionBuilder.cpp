@@ -355,7 +355,7 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
         Stage::SelectedAttention attention{{*c.cache,c.cacheLayer,request.sequence,c.keyPolicy},
             Qwen4ExpFloatBinding(c.preparedQuery.tensor,c.preparedQuery.buffer,coreOffset),b.selected,b.selectedCount,
             Qwen4ExpFloatBinding(c.output.tensor,c.output.buffer,coreOffset),{},b.rowParameters,b.gpuPartials,b.observations,
-            {},{},0,p.rotaryDimension,c.queryHeads,c.kvHeads,c.queryHeadStart,c.kvHeadStart};
+            {},{},0,p.rotaryDimension,c.queryHeads,c.kvHeads,c.queryHeadStart,c.kvHeadStart,p.gqaGroupSize};
         attention.arithmetic=p.attentionArithmetic;
         attention.executionPhase=p.executionPhase;
         attention.retainedMtpCandidateRows=p.retainedMtpCandidateRows;

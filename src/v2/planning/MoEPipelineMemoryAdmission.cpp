@@ -27,6 +27,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "planning/PlanningHostServiceEvidence.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
+#include "execution/mtp/MTPWeightManifest.h"
 #include "loaders/ModelLoader.h"
 #include <algorithm>
 #include <stdexcept>
@@ -91,7 +92,9 @@ namespace llaminar2
             parent.rank < 0 || parent.rank >= inventory.world_size ||
             inventory.ranks[parent.rank].rank != parent.rank ||
             (global && topology.globalPipeline()->world_size != inventory.world_size) || profile.expert_count <= 0 ||
-            profile.architecture != loader.architecture() || profile.n_layers != int(loader.blockCount()) ||
+            profile.architecture != loader.architecture() ||
+            profile.n_layers != mainLayerCountExcludingMTP(
+                loader, loader.architecture(), static_cast<int>(loader.blockCount())) ||
             policy.prefill.bucket_rows.empty() ||
             std::any_of(policy.prefill.bucket_rows.begin(), policy.prefill.bucket_rows.end(),
                 [](int rows) { return rows <= 0; }))

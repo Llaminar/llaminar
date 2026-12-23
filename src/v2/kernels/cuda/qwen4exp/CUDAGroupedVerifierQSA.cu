@@ -1379,11 +1379,14 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.local_q_heads) * 256u) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots2 = (inv.fa_gate != nullptr) ? hd_slots1 : 0u;
+    const unsigned hd_slots3 = (inv.mixed_out != nullptr)
+        ? (static_cast<unsigned>(inv.hidden) / static_cast<unsigned>(inv.low_rank))
+        : 0u;
     const bool hc_allwarp_ok =
         ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
          (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
         (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
-        (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2) &&
+        (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2 + hd_slots3) &&
         (hardware.sm_count > 18);
     const bool key_fast = !inv.qsa_key_out || (inv.qsa_key_float.encoding != WeightEncoding::Absent) ||
         (inv.qsa_key_quant.weights.valid() &&

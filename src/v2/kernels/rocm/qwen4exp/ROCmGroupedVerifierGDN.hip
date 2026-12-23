@@ -133,6 +133,8 @@ hipError_t prepareROCmGroupedVerifierGDN(
         invocation.hc.hidden <= 0 || (invocation.hc.hidden % 64) != 0 ||
         invocation.hc.low_rank <= 0 || (invocation.hc.low_rank % 32) != 0 ||
         invocation.n_v_heads <= 0 || invocation.n_k_heads <= 0 ||
+        (!invocation.conv_snapshots && !invocation.conv_state_mut) ||
+        (!invocation.compact_transaction.storage && !invocation.rec_state_mut) ||
         !invocation.scratch ||
         invocation.scratch_bytes < groupedVerifierGDNScratchBytes(
             invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank, invocation.n_v_heads))

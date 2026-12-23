@@ -17,14 +17,18 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         return reinterpret_cast<const void *>(groupedVerifierHCFFNM1Kernel<0>);
     }
 
-    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept
+    const void *getHCFFNVerifierKernelShardQ40(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept
     {
-        if (sh_gu == 19 && sh_dn == 19 && r_gu == 0 && r_dn == 0)
+        if (hc_cb == 19 && sh_gu == 19 && sh_dn == 19 && r_gu == 0 && r_dn == 0)
         {
             if (compact_tier == 1)
                 return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 19, 19, 0, 0>);
             return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 0, 0>);
         }
+        if (hc_cb == 7 && sh_gu == 7 && sh_dn == 7 && r_gu == 7 && r_dn == 7)
+            return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<7, 7, 7, 7, 7>);
+        if (hc_cb == 5 && sh_gu == 5 && sh_dn == 5 && r_gu == 5 && r_dn == 5)
+            return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<5, 5, 5, 5, 5>);
         return nullptr;
     }
 } // namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail

@@ -1,13 +1,14 @@
 # RC tag release certification and automatic full-release promotion.
 # Tagging a protected master commit as an RC (YYYY-MM-DD.N-rc.M or vX.Y.Z-rc.M)
 # runs KLD accuracy, production benchmarks, and 10-phase OpenCode stress on
-# QFN across NUMA 1 ROCm (4xMI50 UD-Q4_K_XL -> 8xMI50 PP 4+4 Q8_0 256K FP16 KV)
-# in parallel with NUMA 0 CUDA (2xRTX 3090 UD-IQ1_M) on the self-hosted Xeon
-# runner using the exact already-published GHCR AVX512 runtime image. Once all
-# three lanes pass, this workflow tags all 3 already-published and vetted GHCR
-# images (AVX512, AVX2, ARM64), creates and publishes the full release tag +
-# GitHub release with all reports attached, and untags the RC.
-name: Release certification (RC tag — parallel QFN Xeon lane)
+# QFN + Qwen4-35B-A3B across NUMA 1 ROCm (4xMI50/8xMI50 QFN + 4xMI50/1xMI50
+# Qwen4-35B-A3B) in parallel with NUMA 0 CUDA (2xRTX 3090 QFN + 2x/1xRTX 3090
+# Qwen4-35B-A3B) on the self-hosted Xeon runner using the exact already-published
+# GHCR AVX512 runtime image. Once all lanes pass, this workflow tags all 3
+# already-published and vetted GHCR images (AVX512, AVX2, ARM64), creates and
+# publishes the full release tag + GitHub release with all reports attached, and
+# untags the RC.
+name: Release certification (RC tag — parallel Xeon QFN + Qwen4-35B-A3B lanes)
 run-name: 'rc release certification — ${{ github.event_name == ''push'' && github.ref_name || inputs.rc_tag }}'
 
 on:
@@ -101,7 +102,7 @@ jobs:
             --allow-ancestor
 
   certify:
-    name: Parallel QFN Xeon certification (4xMI50 + 8xMI50 PP 4+4 || 2xRTX 3090)
+    name: Parallel Xeon certification (ROCm NUMA1 || CUDA NUMA0 — QFN + Qwen4-35B-A3B)
     needs: [source]
     runs-on:
       - llaminar-xeon

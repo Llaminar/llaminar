@@ -56,6 +56,7 @@ namespace llaminar2::cpu::native_quantised
         CPUNativeQuantisedEncoding encoding = CPUNativeQuantisedEncoding::SignedInt8SingleScale;
         CPUProjectionNumericalPolicy numerical_policy = CPUProjectionNumericalPolicy::BackendNative;
         bool is_asymmetric = false; ///< Existing prepared metadata/stride property.
+        std::uint8_t superblock_phase = 0; ///< First logical block's phase in its source superblock (0..7).
     };
 
     /**
@@ -216,7 +217,8 @@ namespace llaminar2::cpu::native_quantised
                 descriptor.source.is_superblock == identity_.source.is_superblock &&
                 descriptor.source.present == identity_.source.present &&
                 descriptor.encoding == identity_.encoding &&
-                descriptor.is_asymmetric == identity_.is_asymmetric;
+                descriptor.is_asymmetric == identity_.is_asymmetric &&
+                descriptor.superblock_phase == identity_.superblock_phase;
         }
 
     private:
@@ -277,6 +279,7 @@ namespace llaminar2::cpu::native_quantised
         const int data_stride; ///< Weight data bytes before inline metadata.
         const int interleaved_block_stride; ///< Total physical bytes per 64-column/K block.
         const int superblock_header_bytes; ///< Bytes after each eight-block coded unit (0 for per-block encodings).
+        const std::uint8_t superblock_phase; ///< First logical block's phase within its source superblock (0..7).
 
         /// Every view is metadata-admitted: readers need no reserved-bit tests.
         static constexpr bool metadata_admitted = true;
@@ -357,7 +360,8 @@ namespace llaminar2::cpu::native_quantised
         {
             return {.block_stride = std::size_t(interleaved_block_stride),
                     .header_bytes = std::size_t(superblock_header_bytes),
-                    .blocks_per_row = std::size_t(blocks_per_row)};
+                    .blocks_per_row = std::size_t(blocks_per_row),
+                    .phase = superblock_header_bytes ? std::size_t(superblock_phase) : 0u};
         }
 
         /** @brief Borrow one complete primary metadata vector.
@@ -576,6 +580,9 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument("Native CPU weight view encoding disagrees with original source");
             if (descriptor.is_asymmetric != source->is_asymmetric)
                 throw std::invalid_argument("Native CPU weight view has inconsistent secondary metadata");
+            if (descriptor.superblock_phase >= 8u ||
+                (!preparedSuperblockCoded(descriptor.encoding) && descriptor.superblock_phase != 0u))
+                throw std::invalid_argument("Native CPU weight view has invalid superblock phase");
             const std::int64_t padded = ((std::int64_t{descriptor.columns} + 63) / 64) * 64;
             const std::int64_t blocks = (std::int64_t{descriptor.reduction_width} + 31) / 32;
             if (padded > std::numeric_limits<int>::max())
@@ -586,7 +593,8 @@ namespace llaminar2::cpu::native_quantised
             if (chunks > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(blocks) / (stride + header))
                 throw std::overflow_error("Native CPU weight stream extent overflow");
             const std::size_t extent = CPUNativeQuantisedBlockGeometry{
-                .block_stride = stride, .header_bytes = header, .blocks_per_row = static_cast<std::size_t>(blocks)}
+                .block_stride = stride, .header_bytes = header, .blocks_per_row = static_cast<std::size_t>(blocks),
+                .phase = header ? std::size_t(descriptor.superblock_phase) : 0u}
                                            .matrixBytes(chunks);
             if (bytes.empty() || !bytes.data() || bytes.size() != extent ||
                 reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(std::uint32_t) != 0)
@@ -616,6 +624,7 @@ namespace llaminar2::cpu::native_quantised
               numerical_policy(d.numerical_policy), data_stride(preparedDataStride(d.encoding, d.source.codebook_id)),
               interleaved_block_stride(preparedInterleavedBlockStride(d.encoding, d.is_asymmetric, d.source.codebook_id)),
               superblock_header_bytes(static_cast<int>(preparedSuperblockHeaderBytes(d.encoding, d.source.codebook_id))),
+              superblock_phase(preparedSuperblockCoded(d.encoding) ? d.superblock_phase : std::uint8_t{0}),
               bytes_(bytes) {}
 
         /** @throws std::logic_error For superblock-coded units, which hold no per-block words. */

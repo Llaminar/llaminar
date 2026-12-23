@@ -134,6 +134,7 @@ namespace llaminar2::rocm
         DeviceId device = DeviceId::invalid();
         std::uint64_t generation = 0u;
         const void *kernel_fn = nullptr;
+        const void *chunk2_kernel_fn = nullptr; ///< Optional second-chunk (`rows 8..15`) 1024-thread kernel.
         unsigned grid = 0u;
         unsigned block_threads = 256u;
         unsigned dynamic_bytes = 0u;
@@ -145,6 +146,14 @@ namespace llaminar2::rocm
 
     /** @brief Lookup 1024-thread L1I-resident M=1 TP=4 (Fr=Fs=160, Q8_0) mapped fast kernel. */
     const void *fastMappedGroupedVerifierHCFFNM1TP4Q8Function(bool router_fp16) noexcept;
+
+    /** @brief Lookup 1024-thread L1I-resident M=1 TP=4 Qwen4-35B (H=2048, Fr=Fs=128, Q8_0) mapped fast kernel. */
+    const void *fastMappedGroupedVerifierHCFFNM1TP4Qwen4Q8Function(bool router_fp16) noexcept;
+
+    /** @brief Lookup 1024-thread L1I-compact M=2..16 TP=4 Qwen4-35B (H=2048, Fr=Fs=128, Q8_0) mapped fast kernel. */
+    const void *fastMappedGroupedVerifierHCFFNCompact8TP4Qwen4Q8Function(bool router_fp16) noexcept;
+    /** @brief Lookup second-chunk (`rows 8..15`) companion kernel for `row_capacity == 9..16`. */
+    const void *fastMappedGroupedVerifierHCFFNCompact8TP4Qwen4Q8Chunk2Function(bool router_fp16) noexcept;
 
     /** @brief Lookup 1024-thread L1I-compact M=2..8 TP=4 (Fr=Fs=160, Q8_0) mapped fast kernel. */
     const void *fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(bool router_fp16) noexcept;

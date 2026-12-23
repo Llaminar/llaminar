@@ -387,7 +387,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         // IQ3_S weights enter the dot as 16 + w; Q5_K values are unsigned already.
         constexpr int center = Codebook == 11 ? 16 : 0;
         const auto geometry = preparedBlockGeometry(encoding, Layout::affine, Codebook,
-                                                    static_cast<std::size_t>(packed.blocks_per_row));
+                                                    static_cast<std::size_t>(packed.blocks_per_row),
+                                                    static_cast<std::size_t>(packed.superblock_phase));
         // Once per call, cold: the walk range is admitted, so every superblock
         // step below advances; requireSingleScaleTile() admitted the ordered
         // plan's int arithmetic.
@@ -547,7 +548,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         // IQ4_XS LUT bytes are lut_bias + w; Q4_K nibbles are unsigned already.
         const int center = Codebook == 4 ? lut_bias : 0;
         const auto geometry = preparedBlockGeometry(encoding, Layout::affine, Codebook,
-                                                    static_cast<std::size_t>(packed.blocks_per_row));
+                                                    static_cast<std::size_t>(packed.blocks_per_row),
+                                                    static_cast<std::size_t>(packed.superblock_phase));
         // Once per call, cold: the walk range is admitted, so every superblock
         // step below advances; requireSingleScaleTile() admitted the ordered
         // plan's int arithmetic.

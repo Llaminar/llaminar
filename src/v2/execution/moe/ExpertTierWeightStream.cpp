@@ -332,6 +332,9 @@ namespace llaminar2
             cpu.encoding = cpu::native_quantised::preparedEncodingForSource(source);
             cpu.is_asymmetric = source.is_asymmetric;
             cpu.payload_bytes = source.payload_bytes;
+            cpu.superblock_phase = cpu.superblockCoded()
+                ? static_cast<uint8_t>(nativeQuantisedLayoutPhase(gpu.metadata_layout))
+                : uint8_t{0};
             // Strides come from the CPU encoding's single source of truth.
             cpu.data_stride = static_cast<int>(
                 cpu::native_quantised::preparedDataStride(cpu.encoding, cpu.codebook_id));
@@ -1310,8 +1313,9 @@ namespace llaminar2
         const auto field_bytes = sb::superblockFieldBytes(gpu_codebook);
         if (coded)
         {
-            output.metadata_layout = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 0, 0);
-            const auto bytes = sb::planeBytes(gpu_codebook, output.N, output.blocks_per_row, 0);
+            const uint32_t sb_phase = cpu.superblock_phase;
+            output.metadata_layout = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, sb_phase, 0);
+            const auto bytes = sb::planeBytes(gpu_codebook, output.N, output.blocks_per_row, sb_phase);
             output.codes.resize(bytes.code);
             output.superblocks.resize(bytes.superblock);
         }
@@ -1343,9 +1347,9 @@ namespace llaminar2
                         writeHostCode(output.codes.data(), linear * code_bits, code_bits,
                             cm::loadCode(cpu.blockUnit(n / 64, kb) + cpu::native_quantised::preparedCodedPlaneOffset(cpu.encoding, cpu.data_stride),
                                 gpu_codebook, n % 64));
-                    if (kb % sb::kBlocksPerSuperblock == 0)
+                    if (kb == 0 || (kb + int(cpu.superblock_phase)) % sb::kBlocksPerSuperblock == 0)
                     {
-                        const auto address = sb::blockMajorAddress(kb, n, output.N, 0);
+                        const auto address = sb::blockMajorAddress(kb, n, output.N, cpu.superblock_phase);
                         std::memcpy(output.superblocks.data() + address.superblock * field_bytes,
                             cpu.superblockHeader(n / 64, kb) + (n % 64) * field_bytes, field_bytes);
                     }
@@ -1487,9 +1491,9 @@ namespace llaminar2
                     if (code_bits)
                         cm::storeCode(block + code_offset, gpu.codebook_id, local_column,
                             sb::loadPackedBits(gpu.codes.data(), linear * code_bits, code_bits));
-                    if (kb % sb::kBlocksPerSuperblock == 0)
+                    if (kb == 0 || (kb + int(output.superblock_phase)) % sb::kBlocksPerSuperblock == 0)
                     {
-                        const auto address = sb::blockMajorAddress(kb, n, output.N, 0);
+                        const auto address = sb::blockMajorAddress(kb, n, output.N, output.superblock_phase);
                         std::memcpy(interleaved.data() + output.superblockHeaderOffset(n / 64, kb) + local_column * field_bytes,
                             gpu.superblocks.data() + address.superblock * field_bytes, field_bytes);
                     }

@@ -618,7 +618,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
         if (live == 0)
         {
-            if (tid == 0)
+            if (tid == 0 && inv.compact_transaction.storage != nullptr)
             {
                 const std::size_t head_stride_floats = inv.compact_transaction.geometry.headStrideFloats();
                 const gdn::GDNDenseRetentionProgram ret_prog = inv.compact_transaction.geometry.retentionProgram();
@@ -794,6 +794,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         if (__builtin_expect(!is_tree, 1))
                         {
                             float h0 = init0, h1 = init1, h2 = init2;
+                            const bool conv_in_place = (inv.conv_snapshots == nullptr);
                             for (int row = 0; row < live; ++row)
                             {
                                 const std::size_t roff = static_cast<std::size_t>(row) * static_cast<std::size_t>(n_qkv) +
@@ -807,15 +808,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                 if (inv.conv_bias)
                                     sum += bias;
                                 inv.gdn_recurrence_in[roff] = sum / (1.0f + expf(-sum));
-                                float *snap = inv.conv_snapshots +
-                                              static_cast<std::size_t>(row) * static_cast<std::size_t>(inv.conv_snapshot_stride) +
-                                              static_cast<std::size_t>(c) * 3u;
-                                snap[0] = h1;
-                                snap[1] = h2;
-                                snap[2] = x;
+                                if (!conv_in_place)
+                                {
+                                    float *snap = inv.conv_snapshots +
+                                                  static_cast<std::size_t>(row) * static_cast<std::size_t>(inv.conv_snapshot_stride) +
+                                                  static_cast<std::size_t>(c) * 3u;
+                                    snap[0] = h1;
+                                    snap[1] = h2;
+                                    snap[2] = x;
+                                }
                                 h0 = h1;
                                 h1 = h2;
                                 h2 = x;
+                            }
+                            if (conv_in_place && inv.conv_state_mut != nullptr)
+                            {
+                                inv.conv_state_mut[static_cast<std::size_t>(c) * 3u + 0u] = h0;
+                                inv.conv_state_mut[static_cast<std::size_t>(c) * 3u + 1u] = h1;
+                                inv.conv_state_mut[static_cast<std::size_t>(c) * 3u + 2u] = h2;
                             }
                         }
                         else
@@ -1018,17 +1028,18 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         //           - Parent-Indexed Prefix-Tree Branch Switching (0 global reads via LDS `cp_slab` + records!)
         // =====================================================================
         {
-            const std::uint32_t head_stride_f = static_cast<std::uint32_t>(inv.compact_transaction.geometry.headStrideFloats());
-            const std::uint32_t cp_offset_f = static_cast<std::uint32_t>(inv.compact_transaction.geometry.checkpointOffsetFloats());
-            const std::uint32_t cp_stride_f = static_cast<std::uint32_t>(inv.compact_transaction.geometry.checkpointStrideFloats());
-            const std::uint32_t rec_offset_f = static_cast<std::uint32_t>(inv.compact_transaction.geometry.recordsOffsetFloats());
-            const std::uint32_t rec_stride_f = static_cast<std::uint32_t>(inv.compact_transaction.geometry.recordStrideFloats());
+            const bool rec_in_place = (inv.compact_transaction.storage == nullptr);
+            const std::uint32_t head_stride_f = rec_in_place ? 0u : static_cast<std::uint32_t>(inv.compact_transaction.geometry.headStrideFloats());
+            const std::uint32_t cp_offset_f = rec_in_place ? 0u : static_cast<std::uint32_t>(inv.compact_transaction.geometry.checkpointOffsetFloats());
+            const std::uint32_t cp_stride_f = rec_in_place ? 0u : static_cast<std::uint32_t>(inv.compact_transaction.geometry.checkpointStrideFloats());
+            const std::uint32_t rec_offset_f = rec_in_place ? 0u : static_cast<std::uint32_t>(inv.compact_transaction.geometry.recordsOffsetFloats());
+            const std::uint32_t rec_stride_f = rec_in_place ? 0u : static_cast<std::uint32_t>(inv.compact_transaction.geometry.recordStrideFloats());
             const gdn::GDNDenseRetentionProgram ret_prog = inv.compact_transaction.geometry.retentionProgram();
             const int tx_rows_cap = inv.compact_transaction.geometry.rowsPerRequest();
-            const bool full_snapshots = gdn1024IsFullSnapshotRetention(ret_prog, live, tx_rows_cap);
-            const bool retain_rec = !full_snapshots;
+            const bool full_snapshots = !rec_in_place && gdn1024IsFullSnapshotRetention(ret_prog, live, tx_rows_cap);
+            const bool retain_rec = !rec_in_place && !full_snapshots;
             const auto *tm = inv.tree_metadata;
-            const bool is_tree = (tm != nullptr && tm->has_tree_metadata != 0u);
+            const bool is_tree = (!rec_in_place && tm != nullptr && tm->has_tree_metadata != 0u);
             const std::uint16_t leaf_mask =
                 (tm != nullptr && tm->is_leaf_mask != 0u)
                     ? tm->is_leaf_mask
@@ -1046,43 +1057,41 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
             for (int chunk_idx = bid; chunk_idx < total_chunks; chunk_idx += gdim)
             {
-                const int h = (cph == 5) ? (chunk_idx / 5) : (chunk_idx / cph);
-                const int chunk = chunk_idx - h * cph;
-                const int vi_begin = (chunk * 128) / cph;
-                const int vi_end = ((chunk + 1) * 128) / cph;
-                const int vi_cnt = vi_end - vi_begin; // <= 64 (16 lanes/vi <= 1024 threads!)
+                const int h = __builtin_amdgcn_readfirstlane((cph == 5) ? (chunk_idx / 5) : (chunk_idx / cph));
+                const int chunk = __builtin_amdgcn_readfirstlane(chunk_idx - h * cph);
+                const int vi_begin = __builtin_amdgcn_readfirstlane((chunk * 128) / cph);
+                const int vi_end = __builtin_amdgcn_readfirstlane(((chunk + 1) * 128) / cph);
+                const int vi_cnt = __builtin_amdgcn_readfirstlane(vi_end - vi_begin); // <= 64 (16 lanes/vi <= 1024 threads!)
                 const bool rec_active = (local_vi < vi_cnt);
                 const int vi = vi_begin + (rec_active ? local_vi : 0);
                 int src_h = h + inv.global_v_offset;
                 src_h %= n_k;
                 if (src_h < 0) src_h += n_k;
 
-                float *compact_head = inv.compact_transaction.storage +
-                                      static_cast<std::size_t>(h) * static_cast<std::size_t>(head_stride_f);
+                float *compact_head = rec_in_place
+                    ? nullptr
+                    : (inv.compact_transaction.storage +
+                       static_cast<std::size_t>(h) * static_cast<std::size_t>(head_stride_f));
                 const int total_f4 = vi_cnt * 32; // 32 float4s (128 floats) per vi, 100% contiguous!
 
                 // 100% zero-hole contiguous 1024B/wave `init_head` load + `cp0` NT store + LDS `cp_slab` stage!
                 {
-                    const float *init_head = inv.compact_transaction.initial_state +
+                    const float *init_head = (rec_in_place ? inv.rec_state_mut : inv.compact_transaction.initial_state) +
                                              static_cast<std::size_t>(h) * (128u * 128u) +
                                              static_cast<std::size_t>(vi_begin) * 128u;
-                    auto *cp0_4 = reinterpret_cast<float4 *>(
-                        compact_head + cp_offset_f + static_cast<std::size_t>(vi_begin) * 128u);
+                    auto *cp0_4 = rec_in_place
+                        ? nullptr
+                        : reinterpret_cast<float4 *>(
+                              compact_head + cp_offset_f + static_cast<std::size_t>(vi_begin) * 128u);
                     auto *slab_4 = reinterpret_cast<float4 *>(shared.rec.cp_slab);
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                    const auto r_init = fast_cb::makeSlcBufferRsrc(init_head);
-#endif
                     for (int i = tid; i < total_f4; i += kThreads1024)
                     {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                        const uint4 vu = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(i) << 4u);
-#else
                         const uint4 vu = fast_cb::loadG4<true>(init_head + static_cast<std::size_t>(i) * 4u);
-#endif
                         const float4 vf = make_float4(
                             __uint_as_float(vu.x), __uint_as_float(vu.y),
                             __uint_as_float(vu.z), __uint_as_float(vu.w));
-                        fast_cb::storeG4NT(cp0_4 + i, vf);
+                        if (!rec_in_place)
+                            fast_cb::storeG4NT(cp0_4 + i, vf);
                         slab_4[i] = vf;
                     }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -1214,28 +1223,31 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const bool is_leaf = ((leaf_mask >> row) & 1u) != 0u;
                         const bool is_cp_row = ((completed % gdn::GDNDenseCompactGeometry::checkpoint_interval) == 0u);
                         bool write_cp = false;
-                        if (__builtin_expect(!is_tree, 1))
+                        if (!rec_in_place)
                         {
-                            if (retain_rec && is_cp_row && is_leaf)
+                            if (__builtin_expect(!is_tree, 1))
                             {
-                                suppressed_cp_mask |= (1u << (completed / gdn::GDNDenseCompactGeometry::checkpoint_interval));
-                                write_cp = false;
+                                if (retain_rec && is_cp_row && is_leaf)
+                                {
+                                    suppressed_cp_mask |= (1u << (completed / gdn::GDNDenseCompactGeometry::checkpoint_interval));
+                                    write_cp = false;
+                                }
+                                else
+                                {
+                                    write_cp = full_snapshots || is_cp_row;
+                                }
                             }
                             else
                             {
-                                write_cp = full_snapshots || is_cp_row;
-                            }
-                        }
-                        else
-                        {
-                            if (retain_rec)
-                            {
-                                suppressed_cp_mask = 0xFFFFFFFEu;
-                                write_cp = false;
-                            }
-                            else
-                            {
-                                write_cp = !is_leaf;
+                                if (retain_rec)
+                                {
+                                    suppressed_cp_mask = 0xFFFFFFFEu;
+                                    write_cp = false;
+                                }
+                                else
+                                {
+                                    write_cp = !is_leaf;
+                                }
                             }
                         }
 
@@ -1382,7 +1394,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
 
-                if (chunk == 0 && tid == 0)
+                if (rec_in_place)
+                {
+                    if (rec_active)
+                    {
+                        *reinterpret_cast<float4 *>(shared.rec.cp_slab[local_vi] + key_begin) =
+                            make_float4(state[0], state[1], state[2], state[3]);
+                        *reinterpret_cast<float4 *>(shared.rec.cp_slab[local_vi] + key_begin + 4) =
+                            make_float4(state[4], state[5], state[6], state[7]);
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    auto *rec_dst4 = reinterpret_cast<float4 *>(
+                        inv.rec_state_mut + static_cast<std::size_t>(h) * (128u * 128u) +
+                        static_cast<std::size_t>(vi_begin) * 128u);
+                    const auto *slab_4 = reinterpret_cast<const float4 *>(shared.rec.cp_slab);
+                    for (int i = tid; i < total_f4; i += kThreads1024)
+                        fast_cb::storeG4NT(rec_dst4 + i, slab_4[i]);
+                }
+                else if (chunk == 0 && tid == 0)
                 {
                     gdn1024WriteCompactHeader(
                         inv.compact_transaction.storage,

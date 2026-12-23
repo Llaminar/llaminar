@@ -841,3 +841,376 @@ TEST(ROCmRetainedQSAQ81Replay, RetainedM1QSA_PreAndPost_Q81Hadamard0ULP)
         (void)hipGraphDestroy(graph);
     }
 }
+
+TEST(ROCmRetainedQSAQ81Replay, Qwen4_35B_StandardM1CursorAdvanceAndGQA8Replay)
+{
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= kTestDeviceOrdinal)
+        GTEST_SKIP() << "No ROCm device available";
+    ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+    ScopedHipStream stream;
+    const DeviceId dev = DeviceId::rocm(kTestDeviceOrdinal);
+
+    constexpr int kQ4Hidden = 2048;
+    constexpr int kQ4LowRank = 256;
+    constexpr int kCap = 32;
+    constexpr int kInitHead = 5;
+    constexpr int kInitCached = 5;
+    constexpr std::size_t kQ81HeadBytes = kBlocksPerHead * sizeof(Q8_1Block);
+    const bool is_60cu_gfx9 = vqsa::supportsROCm60CUWave64GFX9InlinePeerPush(kTestDeviceOrdinal);
+
+    const auto hc_dn_q8 = prepareMatrix("Q8_0", kQ4LowRank, 4 * kQ4Hidden, 801, dev, "q4_qsa_hc_dn_q8");
+    const auto hc_up_q8 = prepareMatrix("Q8_0", 4 * kQ4Hidden, kQ4LowRank, 802, dev, "q4_qsa_hc_up_q8");
+    const auto hc_dn_q5 = prepareMatrix("Q5_K", kQ4LowRank, 4 * kQ4Hidden, 803, dev, "q4_qsa_hc_dn_q5");
+    const auto hc_up_q5 = prepareMatrix("Q5_K", 4 * kQ4Hidden, kQ4LowRank, 804, dev, "q4_qsa_hc_up_q5");
+
+    DeviceBuf<float> d_hc_gamma(4u * kQ4Hidden);
+    d_hc_gamma.upload(makeFloats(4u * kQ4Hidden, 811, 0.2f), stream.stream);
+    DeviceBuf<float> d_q_gamma(kHeadDim), d_k_gamma(kHeadDim);
+    d_q_gamma.upload(makeFloats(kHeadDim, 812, 0.5f), stream.stream);
+    d_k_gamma.upload(makeFloats(kHeadDim, 813, 0.5f), stream.stream);
+    DeviceBuf<std::uint16_t> d_qsa_key_bf16(128u * kQ4Hidden);
+    d_qsa_key_bf16.upload(makeBF16(128u * kQ4Hidden, 814, 0.1f), stream.stream);
+
+    struct Q4Case
+    {
+        const char *label;
+        const char *qkv_fmt;
+        int row_capacity;
+        int live_rows;
+        int local_q_heads;
+        int local_kv_heads;
+        bool advance_cursors;
+        bool expect_fast_1024;
+    };
+
+    const Q4Case cases[] = {
+        // M=1 Standard QSA decode with has_qsa_indexer=true must advance ring_head & cached_tokens
+        // across repeated captured launches on both Pre1024 (Q8_0) and ShardGen (Q5_K).
+        {"Q4_35B_TP1_Pre1024_Q8_M1_Standard",  "Q8_0", 1, 1, 16, 2, true,  true},
+        {"Q4_35B_TP2_Pre1024_Q8_M1_Standard",  "Q8_0", 1, 1, 8,  1, true,  true},
+        {"Q4_35B_TP2_ShardGen_Q5K_M1_Standard","Q5_K", 1, 1, 8,  1, true,  false},
+        // M=2 DecodeEquivalentVerifier leaves cursors unmodified.
+        {"Q4_35B_TP2_ShardGen_Q5K_M2_Verifier","Q5_K", 2, 2, 8,  1, false, false},
+    };
+
+    uint32_t seed_base = 850;
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.label);
+        const int M = c.row_capacity;
+        const int n_q_proj = c.local_q_heads * 2 * kHeadDim;
+        const int feature_dim = c.local_q_heads * kHeadDim;
+        const int kv_dim = c.local_kv_heads * kHeadDim;
+        const bool use_q5 = (std::string_view(c.qkv_fmt) == "Q5_K");
+
+        const auto wq = prepareMatrix(c.qkv_fmt, n_q_proj, kQ4Hidden, seed_base + 1, dev, std::string(c.label) + "_wq");
+        const auto wk = prepareMatrix(c.qkv_fmt, kv_dim, kQ4Hidden, seed_base + 2, dev, std::string(c.label) + "_wk");
+        const auto wv = prepareMatrix(c.qkv_fmt, kv_dim, kQ4Hidden, seed_base + 3, dev, std::string(c.label) + "_wv");
+        seed_base += 10;
+
+        DeviceBuf<float> d_trunk(static_cast<std::size_t>(M) * 4u * kQ4Hidden);
+        DeviceBuf<float> d_norm_out(static_cast<std::size_t>(M) * 4u * kQ4Hidden);
+        DeviceBuf<float> d_raw_dn(static_cast<std::size_t>(M) * kQ4LowRank);
+        DeviceBuf<float> d_act_dn(static_cast<std::size_t>(M) * kQ4LowRank);
+        DeviceBuf<float> d_read_logits(static_cast<std::size_t>(M) * 4u * kQ4Hidden);
+        DeviceBuf<float> d_mixed(static_cast<std::size_t>(M) * kQ4Hidden);
+        DeviceBuf<float> d_q(static_cast<std::size_t>(M) * feature_dim);
+        DeviceBuf<float> d_gate(static_cast<std::size_t>(M) * feature_dim);
+        DeviceBuf<float> d_k(static_cast<std::size_t>(M) * kv_dim);
+        DeviceBuf<float> d_v(static_cast<std::size_t>(M) * kv_dim);
+        DeviceBuf<float> d_raw_key(static_cast<std::size_t>(M) * 128u);
+
+        DeviceBuf<std::int32_t> d_live(1), d_pos(static_cast<std::size_t>(M));
+        d_live.upload({c.live_rows}, stream.stream);
+        DeviceBuf<std::int32_t> d_ring_head(1), d_cached(1);
+        DeviceBuf<qwen4exp::QwenSparseReplay> d_replay(1);
+        DeviceBuf<attention::AttentionDeviceParams> d_row_params(static_cast<std::size_t>(M));
+
+        const std::size_t scratch_bytes = vqsa::groupedVerifierQSAPreScratchBytes(M, kQ4Hidden, kQ4LowRank);
+        DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+        DeviceBuf<Q8_1Block> d_kv_k_q81(static_cast<std::size_t>(kCap) * c.local_kv_heads * kBlocksPerHead);
+        DeviceBuf<Q8_1Block> d_kv_v_q81(static_cast<std::size_t>(kCap) * c.local_kv_heads * kBlocksPerHead);
+
+        vqsa::GroupedVerifierQSAPreInvocation inv{};
+        inv.row_capacity = M;
+        inv.live_rows = d_live.ptr;
+        inv.hc.has_previous_write = false;
+        inv.hc.trunk_out = d_trunk.ptr;
+        inv.hc.norm_gain = d_hc_gamma.ptr;
+        inv.hc.normalized_out = d_norm_out.ptr;
+        inv.hc.hc_down = makeQOp(use_q5 ? hc_dn_q5.desc : hc_dn_q8.desc, kQ4LowRank, 4 * kQ4Hidden, 16);
+        inv.hc.raw_down_out = d_raw_dn.ptr;
+        inv.hc.activated_down_out = d_act_dn.ptr;
+        inv.hc.hc_up = makeQOp(use_q5 ? hc_up_q5.desc : hc_up_q8.desc, 4 * kQ4Hidden, kQ4LowRank, 1);
+        inv.hc.read_logits_out = d_read_logits.ptr;
+        inv.hc.mixed_out = d_mixed.ptr;
+        inv.hc.hidden = kQ4Hidden;
+        inv.hc.low_rank = kQ4LowRank;
+        inv.hc.hc_eps = 1e-6f;
+        inv.hc.optional_read_logits_omittable = true;
+
+        inv.has_qsa_indexer = true;
+        inv.has_dense_kv_append = false;
+        inv.d_ring_head = d_ring_head.ptr;
+        inv.d_cached_tokens = d_cached.ptr;
+        if (c.advance_cursors)
+        {
+            inv.d_ring_head_mut = d_ring_head.ptr;
+            inv.d_cached_tokens_mut = d_cached.ptr;
+        }
+        inv.position_ids_device = d_pos.ptr;
+        inv.kv_token_capacity = kCap;
+        inv.replay_out = d_replay.ptr;
+        inv.row_params_out = d_row_params.ptr;
+        inv.qsa_key = makeBF16Op(d_qsa_key_bf16.ptr, 128, kQ4Hidden);
+        inv.raw_key_out = d_raw_key.ptr;
+        inv.wq = makeQOp(wq.desc, n_q_proj, kQ4Hidden, 16);
+        inv.wk = makeQOp(wk.desc, kv_dim, kQ4Hidden, 16);
+        inv.wv = makeQOp(wv.desc, kv_dim, kQ4Hidden, 16);
+        inv.Q_out = d_q.ptr;
+        inv.fa_gate_out = d_gate.ptr;
+        inv.K_out = d_k.ptr;
+        inv.V_out = d_v.ptr;
+        inv.q_norm_gamma = d_q_gamma.ptr;
+        inv.k_norm_gamma = d_k_gamma.ptr;
+        inv.qk_norm_eps = 1e-6f;
+        inv.local_q_heads = c.local_q_heads;
+        inv.local_kv_heads = c.local_kv_heads;
+        inv.rotary_dim = 64;
+        inv.rope_neg_log_theta = -std::log(1000000.0f);
+        inv.skip_k_rope = false;
+        inv.kv_is_q8_1 = true;
+        inv.kv_k_hadamard_basis = kh::KVHadamardBasis::FullHead;
+        inv.kv_v_hadamard_basis = kh::KVHadamardBasis::FullHead;
+        inv.kv_keys_data = d_kv_k_q81.ptr;
+        inv.kv_values_data = d_kv_v_q81.ptr;
+        inv.kv_head_stride_bytes = kQ81HeadBytes;
+        inv.kv_token_stride_bytes = static_cast<std::size_t>(c.local_kv_heads) * kQ81HeadBytes;
+        inv.scratch = d_scratch.ptr;
+        inv.scratch_bytes = scratch_bytes;
+
+        vqsa::GroupedVerifierQSAPreAdmission adm{};
+        ASSERT_EQ(vqsa::prepareROCmGroupedVerifierQSAPre(inv, kTestDeviceOrdinal, adm), hipSuccess);
+        if (is_60cu_gfx9)
+            EXPECT_EQ(adm.block_threads, c.expect_fast_1024 ? 1024u : 256u);
+
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+        ASSERT_EQ(vqsa::launchROCmGroupedVerifierQSAPre(adm, stream.stream), hipSuccess);
+        ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+        ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+        d_kv_k_q81.fillByte(0xA5, stream.stream);
+        d_kv_v_q81.fillByte(0xA5, stream.stream);
+        d_ring_head.upload({kInitHead}, stream.stream);
+        d_cached.upload({kInitCached}, stream.stream);
+
+        const int steps = c.advance_cursors ? 3 : 1;
+        std::vector<std::vector<float>> step_k(static_cast<std::size_t>(steps));
+        std::vector<std::vector<float>> step_v(static_cast<std::size_t>(steps));
+        for (int step = 0; step < steps; ++step)
+        {
+            d_scratch.zero(stream.stream);
+            d_trunk.upload(makeFloats(d_trunk.count, seed_base + 100u + static_cast<uint32_t>(step), 0.35f), stream.stream);
+            std::vector<std::int32_t> h_pos(static_cast<std::size_t>(M));
+            for (int r = 0; r < M; ++r)
+                h_pos[static_cast<std::size_t>(r)] = kInitCached + step + r;
+            d_pos.upload(h_pos, stream.stream);
+
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            step_k[static_cast<std::size_t>(step)] = d_k.download(stream.stream);
+            step_v[static_cast<std::size_t>(step)] = d_v.download(stream.stream);
+            const auto h_head_after = d_ring_head.download(stream.stream);
+            const auto h_cached_after = d_cached.download(stream.stream);
+            if (c.advance_cursors)
+            {
+                EXPECT_EQ(h_head_after[0], (kInitHead + step + 1) % kCap) << c.label << " step=" << step;
+                EXPECT_EQ(h_cached_after[0], kInitCached + step + 1) << c.label << " step=" << step;
+            }
+            else
+            {
+                EXPECT_EQ(h_head_after[0], kInitHead) << c.label;
+                EXPECT_EQ(h_cached_after[0], kInitCached) << c.label;
+            }
+        }
+        const auto h_kv_k = d_kv_k_q81.download(stream.stream);
+        const auto h_kv_v = d_kv_v_q81.download(stream.stream);
+        for (int step = 0; step < steps; ++step)
+        {
+            const int expected_slot = (kInitHead + step) % kCap;
+            verifyQ81BlocksBitExact(step_k[static_cast<std::size_t>(step)], h_kv_k, c.live_rows, c.local_kv_heads,
+                                    expected_slot, kCap, kh::KVHadamardBasis::FullHead, 64,
+                                    std::string(c.label) + "_step" + std::to_string(step) + "_K");
+            verifyQ81BlocksBitExact(step_v[static_cast<std::size_t>(step)], h_kv_v, c.live_rows, c.local_kv_heads,
+                                    expected_slot, kCap, kh::KVHadamardBasis::FullHead, 0,
+                                    std::string(c.label) + "_step" + std::to_string(step) + "_V");
+        }
+        (void)hipGraphExecDestroy(exec);
+        (void)hipGraphDestroy(graph);
+    }
+
+    // Verify rocmQwenSparseAttention at Qwen4-35B GQA 8:1 (16Q/2KV and 8Q/1KV) for both FP16 & Q8_1 FullHead.
+    for (const int kv_heads : {1, 2})
+    {
+        const int q_heads = kv_heads * 8;
+        constexpr int kTokens = 12;
+        const auto h_q = makeFloats(static_cast<std::size_t>(q_heads) * kHeadDim, 910u + kv_heads, 0.35f);
+        const auto h_k = makeFloats(static_cast<std::size_t>(kTokens) * kv_heads * kHeadDim, 920u + kv_heads, 0.35f);
+        const auto h_v = makeFloats(static_cast<std::size_t>(kTokens) * kv_heads * kHeadDim, 930u + kv_heads, 0.35f);
+
+        DeviceBuf<float> d_q(h_q.size()), d_out(h_q.size());
+        d_q.upload(h_q, stream.stream);
+        DeviceBuf<qwen4exp::QwenSparseReplay> d_replay(1);
+        d_replay.upload({qwen4exp::QwenSparseReplay{kTokens - 1, 1, 0}}, stream.stream);
+        DeviceBuf<std::int32_t> d_sel(2051), d_sel_cnt(1);
+        std::vector<std::int32_t> h_sel(2051, 0);
+        for (int t = 0; t < kTokens; ++t)
+            h_sel[static_cast<std::size_t>(t)] = t;
+        d_sel.upload(h_sel, stream.stream);
+        d_sel_cnt.upload({kTokens}, stream.stream);
+        DeviceBuf<qwen4exp::QwenSparseAttentionPartial> d_partials(static_cast<std::size_t>(q_heads) * 8u);
+
+        // Compute exact FP64 softmax reference directly from dequantized FP16 K/V
+        std::vector<std::uint16_t> h_k_fp16(h_k.size()), h_v_fp16(h_v.size());
+        std::vector<float> h_k_ref(h_k.size()), h_v_ref(h_v.size());
+        for (std::size_t i = 0; i < h_k.size(); ++i)
+        {
+            h_k_fp16[i] = kh::encodeHalfRN(h_k[i]);
+            h_v_fp16[i] = kh::encodeHalfRN(h_v[i]);
+            __half hk{}, hv{};
+            std::memcpy(&hk, &h_k_fp16[i], sizeof(hk));
+            std::memcpy(&hv, &h_v_fp16[i], sizeof(hv));
+            h_k_ref[i] = __half2float(hk);
+            h_v_ref[i] = __half2float(hv);
+        }
+        std::vector<float> ref_out(h_q.size(), 0.0f);
+        const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
+        for (int qh = 0; qh < q_heads; ++qh)
+        {
+            const int kh_idx = qh / 8;
+            std::vector<double> scores(kTokens, 0.0);
+            double max_s = -1e30;
+            for (int t = 0; t < kTokens; ++t)
+            {
+                double dot = 0.0;
+                for (int d = 0; d < kHeadDim; ++d)
+                    dot += static_cast<double>(h_q[static_cast<std::size_t>(qh) * kHeadDim + d]) *
+                           static_cast<double>(h_k_ref[(static_cast<std::size_t>(t) * kv_heads + kh_idx) * kHeadDim + d]);
+                scores[static_cast<std::size_t>(t)] = dot * inv_sqrt_d;
+                max_s = std::max(max_s, scores[static_cast<std::size_t>(t)]);
+            }
+            double denom = 0.0;
+            for (int t = 0; t < kTokens; ++t)
+            {
+                scores[static_cast<std::size_t>(t)] = std::exp(scores[static_cast<std::size_t>(t)] - max_s);
+                denom += scores[static_cast<std::size_t>(t)];
+            }
+            for (int d = 0; d < kHeadDim; ++d)
+            {
+                double acc = 0.0;
+                for (int t = 0; t < kTokens; ++t)
+                    acc += (scores[static_cast<std::size_t>(t)] / denom) *
+                           static_cast<double>(h_v_ref[(static_cast<std::size_t>(t) * kv_heads + kh_idx) * kHeadDim + d]);
+                ref_out[static_cast<std::size_t>(qh) * kHeadDim + d] = static_cast<float>(acc);
+            }
+        }
+
+        // FP16 path
+        {
+            DeviceBuf<std::uint16_t> d_k16(h_k_fp16.size()), d_v16(h_v_fp16.size());
+            d_k16.upload(h_k_fp16, stream.stream);
+            d_v16.upload(h_v_fp16, stream.stream);
+            qwen4exp::QwenSparseAttention attn{};
+            attn.replay = d_replay.ptr;
+            attn.query = d_q.ptr;
+            attn.selected = d_sel.ptr;
+            attn.selected_count = d_sel_cnt.ptr;
+            attn.output = d_out.ptr;
+            attn.gpu_partials = d_partials.ptr;
+            attn.row_capacity = 1;
+            attn.token_capacity = kTokens;
+            attn.query_heads = q_heads;
+            attn.kv_heads = kv_heads;
+            attn.gqa_group_size = 8;
+            attn.arithmetic = qwen4exp::QwenSparseAttentionArithmetic::FixedFP32;
+            attn.kv.addressing = qwen4exp::QwenSparseKVAddressing::Contiguous;
+            attn.kv.keys.data = d_k16.ptr;
+            attn.kv.keys.codec = TensorType::FP16;
+            attn.kv.keys.layout = qwen4exp::QwenSparseNativeLayout::TokenMajor;
+            attn.kv.keys.token_stride_bytes = static_cast<std::size_t>(kv_heads) * kHeadDim * sizeof(std::uint16_t);
+            attn.kv.keys.head_stride_bytes = kHeadDim * sizeof(std::uint16_t);
+            attn.kv.values = attn.kv.keys;
+            attn.kv.values.data = d_v16.ptr;
+
+            d_out.zero(stream.stream);
+            qwen4exp::rocmQwenSparseAttention(attn, stream.stream);
+            const auto got = d_out.download(stream.stream);
+            for (std::size_t i = 0; i < got.size(); ++i)
+                EXPECT_NEAR(got[i], ref_out[i], 2e-4f) << "FP16 gqa=8 kv=" << kv_heads << " i=" << i;
+        }
+
+        // Q8_1 FullHead path
+        {
+            std::vector<Q8_1Block> h_kq8(static_cast<std::size_t>(kTokens) * kv_heads * kBlocksPerHead);
+            std::vector<Q8_1Block> h_vq8(static_cast<std::size_t>(kTokens) * kv_heads * kBlocksPerHead);
+            std::vector<float> scratch(kHeadDim);
+            for (int t = 0; t < kTokens; ++t)
+            {
+                for (int kh_idx = 0; kh_idx < kv_heads; ++kh_idx)
+                {
+                    const std::size_t f_off = (static_cast<std::size_t>(t) * kv_heads + kh_idx) * kHeadDim;
+                    const std::size_t b_off = (static_cast<std::size_t>(t) * kv_heads + kh_idx) * kBlocksPerHead;
+                    kh::quantizeHeadToQ81Host(h_k.data() + f_off, h_kq8.data() + b_off, scratch.data(), kHeadDim, kh::KVHadamardBasis::FullHead, 0);
+                    kh::quantizeHeadToQ81Host(h_v.data() + f_off, h_vq8.data() + b_off, scratch.data(), kHeadDim, kh::KVHadamardBasis::FullHead, 0);
+                }
+            }
+            DeviceBuf<Q8_1Block> d_kq8(h_kq8.size()), d_vq8(h_vq8.size());
+            d_kq8.upload(h_kq8, stream.stream);
+            d_vq8.upload(h_vq8, stream.stream);
+
+            qwen4exp::QwenSparseAttention attn{};
+            attn.replay = d_replay.ptr;
+            attn.query = d_q.ptr;
+            attn.selected = d_sel.ptr;
+            attn.selected_count = d_sel_cnt.ptr;
+            attn.output = d_out.ptr;
+            attn.gpu_partials = d_partials.ptr;
+            attn.row_capacity = 1;
+            attn.token_capacity = kTokens;
+            attn.query_heads = q_heads;
+            attn.kv_heads = kv_heads;
+            attn.gqa_group_size = 8;
+            attn.arithmetic = qwen4exp::QwenSparseAttentionArithmetic::FixedFP32;
+            attn.kv.addressing = qwen4exp::QwenSparseKVAddressing::Contiguous;
+            attn.kv.keys.data = d_kq8.ptr;
+            attn.kv.keys.codec = TensorType::Q8_1;
+            attn.kv.keys.layout = qwen4exp::QwenSparseNativeLayout::TokenMajor;
+            attn.kv.keys.token_stride_bytes = static_cast<std::size_t>(kv_heads) * kQ81HeadBytes;
+            attn.kv.keys.head_stride_bytes = kQ81HeadBytes;
+            attn.kv.keys.q81_hadamard_basis = kh::KVHadamardBasis::FullHead;
+            attn.kv.values = attn.kv.keys;
+            attn.kv.values.data = d_vq8.ptr;
+
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ASSERT_EQ(hipStreamBeginCapture(stream.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            qwen4exp::rocmQwenSparseAttention(attn, stream.stream);
+            ASSERT_EQ(hipStreamEndCapture(stream.stream, &graph), hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), hipSuccess);
+
+            d_out.fillByte(0xA5, stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto got1 = d_out.download(stream.stream);
+            d_out.fillByte(0xA5, stream.stream);
+            ASSERT_EQ(hipGraphLaunch(exec, stream.stream), hipSuccess);
+            const auto got2 = d_out.download(stream.stream);
+            ASSERT_EQ(std::memcmp(got1.data(), got2.data(), got1.size() * sizeof(float)), 0);
+            for (std::size_t i = 0; i < got1.size(); ++i)
+                EXPECT_NEAR(got1[i], ref_out[i], 2e-2f) << "Q8_1 gqa=8 kv=" << kv_heads << " i=" << i;
+            (void)hipGraphExecDestroy(exec);
+            (void)hipGraphDestroy(graph);
+        }
+    }
+}

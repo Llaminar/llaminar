@@ -8,10 +8,14 @@ Tagging a protected ``master`` commit with an RC tag (``YYYY-MM-DD.N-rc.M`` or
 against the exact already-published immutable GHCR runtime image:
 
 - NUMA 1 ROCm group (``rocm-numa1``, sequential to avoid MI50 overlap):
-  ``4xmi50`` (ROCm TP=4, ``UD-Q4_K_XL``) followed by ``8xmi50`` (ROCm PP 4+4,
-  ``Q8_0``, 256K context, ``FP16`` KV)
+  ``4xmi50`` (ROCm TP=4, QFN ``UD-Q4_K_XL``), ``8xmi50`` (ROCm PP 4+4, QFN ``Q8_0``,
+  256K context, ``FP16`` KV), ``qwen4-35b-4xmi50`` (ROCm TP=4, Qwen4-35B-A3B
+  ``UD-Q4_K_XL``), and ``qwen4-35b-1xmi50`` (ROCm single-GPU, Qwen4-35B-A3B
+  ``UD-Q4_K_XL``)
 - NUMA 0 CUDA group (``cuda-numa0``, concurrent in parallel with NUMA 1):
-  ``2x3090`` (CUDA TP=2, ``UD-IQ1_M``)
+  ``2x3090`` (CUDA TP=2, QFN ``UD-IQ1_M``), ``qwen4-35b-2x3090`` (CUDA TP=2,
+  Qwen4-35B-A3B ``UD-Q4_K_XL``), and ``qwen4-35b-1x3090`` (CUDA single-GPU,
+  Qwen4-35B-A3B ``UD-IQ3_S``)
 
 Once all lanes pass all three gates (KLD report, benchmark, and 10-phase
 OpenCode stress), the promoter tags the already-published AVX512, AVX2, and
@@ -275,6 +279,8 @@ class RCLaneSpec:
     pipeline_domains: tuple[tuple[str, int], ...] = ()
     pipeline_layers: int | None = None
     require_full_context: bool = False
+    model_family: str = "qfn"
+    kld_workload_schema: str = "llaminar.model-kld-workload.v2"
 
     def device_counts_dict(self) -> dict[str, int]:
         return dict(self.device_counts)
@@ -421,12 +427,149 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
         strategy="tp",
         execution_group="cuda-numa0",
     ),
+    RCLaneSpec(
+        lane_id="qwen4-35b-4xmi50",
+        display_name="4xMI50 (ROCm TP=4) · Qwen4-35B-A3B UD-Q4_K_XL",
+        quant_name="UD-Q4_K_XL",
+        model_relpath="Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        mtp_relpath="",
+        backends="ROCm",
+        device_counts=(("rocm", 4),),
+        port=19083,
+        numa_cpus="28-55",
+        env=(("ROCR_VISIBLE_DEVICES", "1,2,3,4"),),
+        serving_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "tp",
+            "--auto-device-counts", "rocm=4",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=65536,
+        kld_plan_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "tp",
+            "--auto-device-counts", "rocm=4",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="tp",
+        execution_group="rocm-numa1",
+        model_family="qwen4-35b-a3b",
+        kld_workload_schema="llaminar.qwen4exp-frozen-history.v1",
+    ),
+    RCLaneSpec(
+        lane_id="qwen4-35b-1xmi50",
+        display_name="1xMI50 (ROCm) · Qwen4-35B-A3B UD-Q4_K_XL",
+        quant_name="UD-Q4_K_XL",
+        model_relpath="Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        mtp_relpath="",
+        backends="ROCm",
+        device_counts=(("rocm", 1),),
+        port=19084,
+        numa_cpus="28-55",
+        env=(("ROCR_VISIBLE_DEVICES", "1"),),
+        serving_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "single",
+            "--auto-device-counts", "rocm=1",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=65536,
+        kld_plan_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "single",
+            "--auto-device-counts", "rocm=1",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="single",
+        execution_group="rocm-numa1",
+        model_family="qwen4-35b-a3b",
+        kld_workload_schema="llaminar.qwen4exp-frozen-history.v1",
+    ),
+    RCLaneSpec(
+        lane_id="qwen4-35b-2x3090",
+        display_name="2xRTX 3090 (CUDA TP=2) · Qwen4-35B-A3B UD-Q4_K_XL",
+        quant_name="UD-Q4_K_XL",
+        model_relpath="Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        mtp_relpath="",
+        backends="CUDA",
+        device_counts=(("cuda", 2),),
+        port=19085,
+        numa_cpus="0-27",
+        env=(),
+        serving_args=(
+            "--only-backends", "cuda",
+            "--only-strategies", "tp",
+            "--auto-device-counts", "cuda=2",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=65536,
+        kld_plan_args=(
+            "--only-backends", "cuda",
+            "--only-strategies", "tp",
+            "--auto-device-counts", "cuda=2",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="tp",
+        execution_group="cuda-numa0",
+        model_family="qwen4-35b-a3b",
+        kld_workload_schema="llaminar.qwen4exp-frozen-history.v1",
+    ),
+    RCLaneSpec(
+        lane_id="qwen4-35b-1x3090",
+        display_name="1xRTX 3090 (CUDA) · Qwen4-35B-A3B UD-IQ3_S",
+        quant_name="UD-IQ3_S",
+        model_relpath="Qwen4-35B-A3B-GGUF/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+        mtp_relpath="",
+        backends="CUDA",
+        device_counts=(("cuda", 1),),
+        port=19086,
+        numa_cpus="0-27",
+        env=(("CUDA_VISIBLE_DEVICES", "0"),),
+        serving_args=(
+            "--only-backends", "cuda",
+            "--only-strategies", "single",
+            "--auto-device-counts", "cuda=1",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=65536,
+        kld_plan_args=(
+            "--only-backends", "cuda",
+            "--only-strategies", "single",
+            "--auto-device-counts", "cuda=1",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="single",
+        execution_group="cuda-numa0",
+        model_family="qwen4-35b-a3b",
+        kld_workload_schema="llaminar.qwen4exp-frozen-history.v1",
+    ),
 )
 
 RC_LANE_IDS: tuple[str, ...] = tuple(lane.lane_id for lane in RC_QFN_LANES)
 RC_LANES_BY_ID: Mapping[str, RCLaneSpec] = {lane.lane_id: lane for lane in RC_QFN_LANES}
-# Historical two-lane RC QFN releases (e.g. 2026-12-15.1) remain archivable by
+# Historical two- and three-lane RC QFN releases remain archivable by
 # build_public_docs.py; current certifications strictly require all RC_LANE_IDS.
+RC_LEGACY_THREE_LANE_IDS: tuple[str, ...] = ("4xmi50", "8xmi50", "2x3090")
 RC_LEGACY_TWO_LANE_IDS: tuple[str, ...] = ("4xmi50", "2x3090")
 
 
@@ -450,7 +593,7 @@ def rc_execution_groups(
 def archived_rc_lane_ids(asset_names: Iterable[str]) -> tuple[str, ...]:
     """Resolve the exact sealed lane set for an archived RC release asset list."""
     names = set(asset_names)
-    for candidate in (RC_LANE_IDS, RC_LEGACY_TWO_LANE_IDS):
+    for candidate in (RC_LANE_IDS, RC_LEGACY_THREE_LANE_IDS, RC_LEGACY_TWO_LANE_IDS):
         if set(rc_release_asset_names(candidate)) <= names:
             return candidate
     raise ValueError("Archived RC release assets do not match a known sealed lane set")
@@ -811,7 +954,7 @@ def validate_rc_certificate(
     cert_lanes = certificate.get("lanes")
     allowed_lane_sets = [RC_LANE_IDS]
     if allow_legacy_two_lane:
-        allowed_lane_sets.append(RC_LEGACY_TWO_LANE_IDS)
+        allowed_lane_sets.extend((RC_LEGACY_THREE_LANE_IDS, RC_LEGACY_TWO_LANE_IDS))
     expected_lane_ids: tuple[str, ...] | None = None
     if isinstance(cert_lanes, Mapping):
         for candidate in allowed_lane_sets:
@@ -869,7 +1012,7 @@ def render_rc_benchmarks_svg(
         '<rect width="100%" height="100%" fill="#0f172a"/>',
         '<text x="24" y="32" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" '
         f'font-size="18" font-weight="600">Llaminar {escape(str(certificate["release_tag"]))} — '
-        'Certified QFN Throughput (AVX512 Runtime)</text>',
+        'Certified Xeon Throughput (AVX512 Runtime)</text>',
         '<text x="24" y="54" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11.5">'
         f'commit {escape(str(certificate["source_revision"])[:12])} · non-repetitive prose &amp; C++20 code prompts · '
         '256-tok decode · median of 3 runs</text>',
@@ -937,13 +1080,13 @@ def render_rc_release_notes(
         lines.append("No source changes since the preceding release.")
     lines.extend([
         "",
-        "## Parallel Xeon QFN Certification",
+        "## Parallel Xeon Certification (QFN + Qwen4-35B-A3B)",
         "",
         f"Promoted automatically from RC tag `{rc_tag}` after [certification run]({run_url}) "
         "passed **KLD accuracy**, **production benchmarks** (MTP Off + Dynamic MTP on realistic "
         "non-repetitive prose and C++20 code prompts), and **10-phase OpenCode stress** "
-        "across `4xMI50` (NUMA 1, ROCm TP=4), `8xMI50` (NUMA 1, ROCm PP 4+4, Q8_0 256K FP16 KV), "
-        "and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
+        "across NUMA 1 ROCm (`4xMI50` & `8xMI50` QFN, `4xMI50` & `1xMI50` Qwen4-35B-A3B) "
+        "and NUMA 0 CUDA (`2xRTX 3090` QFN, `2xRTX 3090` & `1xRTX 3090` Qwen4-35B-A3B).",
         "",
         "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---:|---:|---:|---:|---|---|---:|---:|",
@@ -1035,9 +1178,9 @@ def render_readme_latest_release(
         cert_link = f" ([certification run]({run_url}))" if run_url else ""
         lines.extend([
             "",
-            f"Certified on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4), "
-            "`8xMI50` (ROCm PP 4+4, Q8_0 256K FP16 KV), and `2xRTX 3090` (CUDA TP=2) "
-            "for full-vocabulary PyTorch/HF KLD accuracy, production "
+            f"Certified on `llaminar-xeon`{cert_link} across NUMA 1 ROCm (`4xMI50`, `8xMI50` QFN; "
+            "`4xMI50`, `1xMI50` Qwen4-35B-A3B) and NUMA 0 CUDA (`2xRTX 3090` QFN; `2xRTX 3090`, "
+            "`1xRTX 3090` Qwen4-35B-A3B) for full-vocabulary PyTorch/HF KLD accuracy, production "
             "benchmarks (MTP Off + Dynamic MTP on realistic prose & C++20 code prompts), and "
             "10-phase OpenCode stress:",
             "",

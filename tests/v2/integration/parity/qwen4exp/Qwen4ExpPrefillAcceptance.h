@@ -63,42 +63,45 @@ template <typename Layer>
 template <typename Layers>
 ::testing::AssertionResult acceptsQwen4ExpCompletePrefill(const Layers &layers, bool embedding_passed, bool logits_passed,
     Qwen4ExpMainEvidencePolicy policy = Qwen4ExpMainEvidencePolicy::StrictLayerNumerics,
-    Qwen4ExpMainEvidencePhase phase = Qwen4ExpMainEvidencePhase::Prefill)
+    Qwen4ExpMainEvidencePhase phase = Qwen4ExpMainEvidencePhase::Prefill,
+    int expected_layers = 48)
 {
     if (!embedding_passed)
-        return ::testing::AssertionFailure() << "QFN complete prefill: failed or missing EMBEDDING";
+        return ::testing::AssertionFailure() << "Qwen4Exp complete prefill: failed or missing EMBEDDING";
     if (!logits_passed)
-        return ::testing::AssertionFailure() << "QFN complete prefill: failed or missing LM_HEAD";
+        return ::testing::AssertionFailure() << "Qwen4Exp complete prefill: failed or missing LM_HEAD";
     for (const auto &layer : layers)
     {
-        if (layer.layer_idx < 0 || layer.layer_idx >= 48)
+        if (layer.layer_idx < 0 || layer.layer_idx >= expected_layers)
             return ::testing::AssertionFailure()
-                << "QFN complete prefill: foreign decoder index " << layer.layer_idx
-                << "; expected exactly 48 original decoder records 0..47, observed " << layers.size();
+                << "Qwen4Exp complete prefill: foreign decoder index " << layer.layer_idx
+                << "; expected exactly " << expected_layers << " original decoder records 0.."
+                << (expected_layers - 1) << ", observed " << layers.size();
     }
-    for (int index = 0; index < 48; ++index)
+    for (int index = 0; index < expected_layers; ++index)
     {
         const auto matches = [index](const auto &layer) { return layer.layer_idx == index; };
         const auto count = std::count_if(layers.begin(), layers.end(), matches);
         if (count != 1)
             return ::testing::AssertionFailure()
-                << "QFN complete prefill: " << (count == 0 ? "missing" : "duplicate")
-                << " decoder index " << index << " (records=" << count << "); expected exactly 48, observed "
-                << layers.size();
+                << "Qwen4Exp complete prefill: " << (count == 0 ? "missing" : "duplicate")
+                << " decoder index " << index << " (records=" << count << "); expected exactly "
+                << expected_layers << ", observed " << layers.size();
         const auto layer = std::find_if(layers.begin(), layers.end(), matches);
         if (policy == Qwen4ExpMainEvidencePolicy::StrictLayerNumerics)
         {
             if (!layer->passed)
-                return ::testing::AssertionFailure() << "QFN complete prefill: failed decoder index " << index;
+                return ::testing::AssertionFailure() << "Qwen4Exp complete prefill: failed decoder index " << index;
         }
         else if (const auto evidence = acceptsQwen4ExpLayerEvidence(*layer, phase); !evidence)
             return evidence;
     }
     // All identities must occur exactly once, with no foreign record. Keep the
     // physical record cardinality explicit instead of accepting a valid subset.
-    if (layers.size() != 48)
+    if (static_cast<int>(layers.size()) != expected_layers)
         return ::testing::AssertionFailure()
-            << "QFN complete prefill: expected exactly 48 decoder records, observed " << layers.size();
+            << "Qwen4Exp complete prefill: expected exactly " << expected_layers
+            << " decoder records, observed " << layers.size();
     return ::testing::AssertionSuccess();
 }
 } // namespace llaminar2::test::parity::qwen4exp

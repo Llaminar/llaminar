@@ -1232,7 +1232,7 @@ namespace llaminar2::cuda::grouped_verifier
                                 {
                                     code = (aux_cur >> 8) & 0xffu;
                                 }
-                                const uint32_t sb_blk = b >> 3;
+                                const uint32_t sb_blk = (b + meta_planes.superblock_phase) >> 3;
                                 if (sb_blk != cached_sb_blk)
                                 {
                                     cached_sb_blk = sb_blk;
@@ -1896,7 +1896,7 @@ namespace llaminar2::cuda::grouped_verifier
                                     const uint32_t low = v_cur.y & 0x7f7f7f7fu;
                                     uint32_t pp = low ^ (low >> 4); pp ^= (pp >> 2); pp ^= (pp >> 1);
                                     q_w1 = low | ((pp & 0x01010101u) << 7);
-                                    const uint32_t sb_blk = b >> 3;
+                                    const uint32_t sb_blk = (b + meta_planes.superblock_phase) >> 3;
                                     if (sb_blk != cached_sb_blk)
                                     {
                                         cached_sb_blk = sb_blk;

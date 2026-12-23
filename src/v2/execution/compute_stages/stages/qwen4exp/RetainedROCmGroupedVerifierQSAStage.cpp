@@ -919,12 +919,17 @@ namespace
                         kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                         kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
                     "RetainedROCmGroupedVerifierQSAPre requires native FP16 or Q8_1 KV cache banks");
-                const auto *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
-                const auto *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
+                int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
+                int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
                 require(ring_head && cached_tokens, "RetainedROCmGroupedVerifierQSAPre missing KV ring cursors");
 
                 inv.d_cached_tokens = cached_tokens;
                 inv.d_ring_head = ring_head;
+                if (kva.append_semantics == KVCacheAppendSemantics::Standard)
+                {
+                    inv.d_cached_tokens_mut = cached_tokens;
+                    inv.d_ring_head_mut = ring_head;
+                }
                 if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
                 {
                     inv.position_ids_device = resolveLiveRowsPtr(*pos_in, static_cast<const std::int32_t *>(decl_.rope.position_ids_device), device());
@@ -1541,7 +1546,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
 
     const int M = qkv.m;
     const int H = qkv.k;
-    if (!qkv.device_id.is_rocm() || M < 2 || M > common::kMaxRows || H <= 0 || (H % 64) != 0 ||
+    if (!qkv.device_id.is_rocm() || M < 1 || M > common::kMaxRows || H <= 0 || (H % 64) != 0 ||
         qkv.projection_set != AttentionProjectionSet::QueryKeyValue ||
         qkv.bias_q || qkv.bias_k || qkv.bias_v ||
         !qkv.prepared_store || !qkv.prepared_ref_q || !qkv.prepared_ref_k || !qkv.prepared_ref_v ||
@@ -1558,7 +1563,8 @@ bool lowerRetainedROCmGroupedVerifierQSA(
           (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
            kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
-        kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier ||
+        (kva.append_semantics != KVCacheAppendSemantics::Standard &&
+         kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier) ||
         qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
         qkv.n_v != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
         !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||

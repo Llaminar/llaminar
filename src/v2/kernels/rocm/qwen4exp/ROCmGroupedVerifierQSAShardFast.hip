@@ -3,12 +3,24 @@
 
 namespace llaminar2::rocm::grouped_verifier_qsa::detail
 {
-    const void *getQSAPreVerifierKernelFast(int qkv) noexcept
+    const void *getQSAPreVerifierKernelFast(int hcd, int hcu, int qkv) noexcept
     {
-        if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 19>);
-        if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 8>);
-        if (qkv == 7)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 7>);
-        if (qkv == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 5>);
+        if (hcd == 19 && hcu == 19)
+        {
+            if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 19>);
+            if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 8>);
+            if (qkv == 7)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 7>);
+            if (qkv == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 5>);
+        }
+        if (hcd == 7 && hcu == 7 && qkv == 7)
+            return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<7, 7>);
+        if (hcd == 5 && hcu == 5 && qkv == 5)
+            return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<5, 5>);
+        if (hcd == 19 && hcu == 8)
+        {
+            if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 19, 8>);
+            if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPre1024Kernel<19, 8, 8>);
+        }
         return nullptr;
     }
 

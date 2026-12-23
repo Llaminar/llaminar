@@ -24,7 +24,7 @@ void Qwen4ExpPredictorBuilder::declareNativeCaptureWave(ComputeGraph &graph,
     if (!context.device.is_gpu() || requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
         return;
     const auto &source = context.layer.source();
-    if (source.sourcePolicy() != GraphLayerSourcePolicy::Qwen4ExpSharedPredictor ||
+    if (!isQwen4ExpPredictorPolicy(source.sourcePolicy()) ||
         source.predictorDepth() != std::optional<int>{0} || source.cacheLayer() != 0 ||
         (invocation != Qwen4ExpPredictorInvocation::Draft &&
          invocation != Qwen4ExpPredictorInvocation::ShiftedPrefill) ||

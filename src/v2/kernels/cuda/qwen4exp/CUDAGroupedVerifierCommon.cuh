@@ -521,6 +521,25 @@ namespace llaminar2::cuda::grouped_verifier
     }
 
     /** @brief Store one projected output value either directly or scattered into route_partials. */
+    __device__ __forceinline__ float loadVerifierOutputRow(
+        const float *__restrict__ dst_out,
+        int dst_stride_n,
+        unsigned col,
+        int r,
+        bool scatter_route_partials,
+        const std::int32_t *__restrict__ packed_rows,
+        int top_k)
+    {
+        if (scatter_route_partials)
+        {
+            const int32_t pk = packed_rows[r];
+            const int row = pk >> 8;
+            const int slot = pk & 0xFF;
+            return dst_out[(static_cast<std::size_t>(row) * top_k + slot) * dst_stride_n + col];
+        }
+        return dst_out[static_cast<std::size_t>(r) * dst_stride_n + col];
+    }
+
     __device__ __forceinline__ void storeVerifierOutputRow(
         float *__restrict__ dst_out,
         int dst_stride_n,
@@ -4214,7 +4233,8 @@ namespace llaminar2::cuda::grouped_verifier
                     const int r0 = static_cast<int>(dp);
                     if (r0 < cnt)
                     {
-                        float v = 0.0f;
+                        float v = (p_base == 0u) ? 0.0f : loadVerifierOutputRow(
+                            dst_out, dst_stride_n, col, r0, scatter_route_partials, packed_rows, top_k);
                         if (r0 == 0)
                         {
 #pragma unroll 1
@@ -4233,7 +4253,8 @@ namespace llaminar2::cuda::grouped_verifier
 #pragma unroll 1
                     for (int r_hi = r0 + 4; r_hi < cnt; r_hi += 4)
                     {
-                        float v = 0.0f;
+                        float v = (p_base == 0u) ? 0.0f : loadVerifierOutputRow(
+                            dst_out, dst_stride_n, col, r_hi, scatter_route_partials, packed_rows, top_k);
 #pragma unroll 1
                         for (unsigned d = 0u; d < chunk; ++d)
                             v = __fadd_rn(v, sh.proj.acc_hi[base_w + d][r_hi - 1][lane]);

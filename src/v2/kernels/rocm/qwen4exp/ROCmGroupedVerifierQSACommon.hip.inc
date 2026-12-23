@@ -592,16 +592,17 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
         }
         const bool do_kv_append = inv.has_qsa_indexer || inv.has_dense_kv_append;
+        const bool advance_kv_cursors = inv.has_dense_kv_append || (inv.d_ring_head_mut != nullptr);
         const int orig_ring_head = do_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_ring_head) : 0;
-        const int orig_cached_tokens = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
+        const int orig_cached_tokens = advance_kv_cursors ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
         gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
         // Phase 5: Q/K RMSNorm + 64-dim RoPE + Verifier FP16 KV Append
-        //          (advances ring cursors ONLY when has_dense_kv_append is true)
+        //          (advances ring cursors for Standard M=1 or dense FA predictor)
         //          + RetainCandidates
         // =====================================================================
-        if (inv.has_dense_kv_append && blockIdx.x == 0u && tid == 0)
+        if (advance_kv_cursors && blockIdx.x == 0u && tid == 0)
         {
             const int cap = inv.kv_token_capacity;
             *inv.d_ring_head_mut = (orig_ring_head + live) % cap;

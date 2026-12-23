@@ -110,7 +110,14 @@ namespace llaminar2::rocm
         const bool ffn_has_iq4nl =
             ((args.execution.routed_gate | args.execution.routed_down | args.execution.shared_gate) &
              (std::uint32_t{1} << 4u)) != 0u;
-        const bool hc_specialized_ok = hc_is_q8 || (hc_dn_cb == 4u && hc_up_cb == 4u && ffn_has_iq4nl);
+        const bool ffn_is_q5k =
+            args.execution.routed_gate == (std::uint32_t{1} << 7u) &&
+            args.execution.routed_down == (std::uint32_t{1} << 7u) &&
+            args.execution.shared_gate == (std::uint32_t{1} << 7u) &&
+            args.execution.shared_down == (std::uint32_t{1} << 7u);
+        const bool hc_specialized_ok =
+            hc_is_q8 || (hc_dn_cb == 4u && hc_up_cb == 4u && ffn_has_iq4nl) ||
+            (hc_dn_cb == 7u && hc_up_cb == 7u && ffn_is_q5k);
         const void *kernel_fn = hc_specialized_ok
             ? fastMappedGroupedVerifierHCFFNKernelFunction(args.execution)
             : fastMappedGroupedVerifierHCFFNCompatFunction(args.execution);
@@ -148,34 +155,47 @@ namespace llaminar2::rocm
                 fast_full_hc_ffn::decodeFastKey(args.execution, kg, kd, ks, kexp) && !kexp;
             const bool is_q8_triple = fast_key_ok && kg == 19u && kd == 19u && ks == 19u;
             const bool is_q6k_gu_q8_triple = fast_key_ok && kg == 8u && kd == 19u && ks == 19u;
+            const bool is_qfn_geom =
+                hc.hidden == 2560 && hc.low_rank == 320 &&
+                args.experts == 512 && args.top_k == 10 &&
+                args.routed_columns == 160 && args.shared_columns == 160 &&
+                (args.routed_down_policy.maximum == 1u || args.routed_down_policy.maximum >= 5u) &&
+                (args.shared_down_policy.maximum == 1u || args.shared_down_policy.maximum >= 5u);
+            const bool is_qwen4_geom =
+                hc.hidden == 2048 && hc.low_rank == 256 &&
+                args.experts == 256 && args.top_k == 8 &&
+                args.routed_columns == 128 && args.shared_columns == 128 &&
+                (args.routed_down_policy.maximum == 1u || args.routed_down_policy.maximum >= 4u) &&
+                (args.shared_down_policy.maximum == 1u || args.shared_down_policy.maximum >= 4u);
+            const int expected_inj_k = 4 * hc.hidden;
             const bool inj_ok =
                 (hc.injection.encoding == grouped_verifier::WeightEncoding::Absent) ||
                 (hc.injection.encoding == grouped_verifier::WeightEncoding::NativeQuantised &&
                  hc.injection.quantised.codebook_id == 19u &&
-                 hc.injection.n == 4 && hc.injection.k == 10240 &&
+                 hc.injection.n == 4 && hc.injection.k == expected_inj_k &&
                  hc.injection.k_partitions == 16) ||
                 (hc.injection.encoding == grouped_verifier::WeightEncoding::FP32 &&
-                 hc.injection.n == 4 && hc.injection.k == 10240);
+                 hc.injection.n == 4 && hc.injection.k == expected_inj_k);
             const bool router_ok =
                 (args.router_weight_type == MappedGroupedRouterWeightType::FP16 ||
                  args.router_weight_type == MappedGroupedRouterWeightType::FP32);
             if (rocmHardwareArchMajor(hardware) == 9 && hardware.native_wave_width == 64 && hardware.compute_units == 60 &&
-                args.row_capacity >= 1 && args.row_capacity <= 8 && args.intermediate_shard_runtime &&
-                hc.hidden == 2560 && hc.low_rank == 320 && hc_is_q8 &&
+                args.row_capacity >= 1 && args.row_capacity <= (is_qwen4_geom ? 16 : 8) && args.intermediate_shard_runtime &&
+                (is_qfn_geom || (is_qwen4_geom && is_q8_triple)) && hc_is_q8 &&
                 hc.hc_down.k_partitions == 16 && hc.hc_up.k_partitions == 1 && inj_ok &&
-                args.experts == 512 && args.top_k == 10 &&
-                args.routed_columns == 160 && args.shared_columns == 160 &&
                 (is_q8_triple || is_q6k_gu_q8_triple) && router_ok &&
-                args.routed_gate_policy.maximum == 16u && args.shared_gate_policy.maximum == 16u &&
-                (args.routed_down_policy.maximum == 1u || args.routed_down_policy.maximum >= 5u) &&
-                (args.shared_down_policy.maximum == 1u || args.shared_down_policy.maximum >= 5u))
+                args.routed_gate_policy.maximum == 16u && args.shared_gate_policy.maximum == 16u)
             {
                 const bool r_fp16 = (args.router_weight_type == MappedGroupedRouterWeightType::FP16);
-                const void *fn1024 = is_q8_triple
+                const void *fn1024 = is_qwen4_geom
                                          ? ((args.row_capacity == 1)
-                                                ? fastMappedGroupedVerifierHCFFNM1TP4Q8Function(r_fp16)
-                                                : fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(r_fp16))
-                                         : fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(r_fp16);
+                                                ? fastMappedGroupedVerifierHCFFNM1TP4Qwen4Q8Function(r_fp16)
+                                                : fastMappedGroupedVerifierHCFFNCompact8TP4Qwen4Q8Function(r_fp16))
+                                         : (is_q8_triple
+                                                ? ((args.row_capacity == 1)
+                                                       ? fastMappedGroupedVerifierHCFFNM1TP4Q8Function(r_fp16)
+                                                       : fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(r_fp16))
+                                                : fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(r_fp16));
                 if (fn1024)
                 {
                     if (hipSetDevice(device.ordinal) != hipSuccess)
@@ -196,6 +216,14 @@ namespace llaminar2::rocm
                     out.device = device;
                     out.generation = generation;
                     out.kernel_fn = fn1024;
+                    if (is_qwen4_geom && args.row_capacity > 8)
+                    {
+                        const void *fn_c2 = fastMappedGroupedVerifierHCFFNCompact8TP4Qwen4Q8Chunk2Function(r_fp16);
+                        hipFuncAttributes attr2{};
+                        if (!fn_c2 || hipFuncGetAttributes(&attr2, fn_c2) != hipSuccess || attr2.localSizeBytes != 0u)
+                            throw std::logic_error("ROCm mapped Compact8 chunk-2 HC/FFN requires zero-spill resident kernel");
+                        out.chunk2_kernel_fn = fn_c2;
+                    }
                     out.grid = 56u; // 4 SE x 14 CUs = Vega20 CWSR-safe 1 WG/CU persistent grid
                     out.block_threads = 1024u;
                     out.dynamic_bytes = 0u;
@@ -203,7 +231,8 @@ namespace llaminar2::rocm
                     if (dispatch_batch_is_stage0)
                     {
                         // Stage 0 runs standalone DispatchPackBatch for full cold identity/digest
-                        // admission; stages 1..N-1 run 100% inline inside M1-1024 with 0B spills!
+                        // admission; stages 1..N-1 run 100% inline inside M1-1024 / Compact8 (`cap <= 8`)
+                        // and Compact8 chunk-2 (`cap == 9..16`) with 0B spills!
                         args.dispatch_batch_lanes = nullptr;
                         args.dispatch_batch_lane_count = 0u;
                     }
@@ -282,14 +311,36 @@ namespace llaminar2::rocm
         MappedGroupedVerifierHCFFNArgs copy = args;
         copy.iq_tables = program.iq_tables;
         copy.dynamic_lds_bytes = program.dynamic_bytes;
+        if (program.chunk2_kernel_fn != nullptr)
+        {
+            copy.ticket_publish = {};
+            copy.dispatch_batch_lanes = nullptr;
+            copy.dispatch_batch_lane_count = 0u;
+        }
         void *argv[]{&copy};
-        const hipError_t status = hipLaunchKernel(
+        hipError_t status = hipLaunchKernel(
             program.kernel_fn, dim3(program.grid), dim3(program.block_threads),
             argv, program.dynamic_bytes, hip_stream);
         if (status != hipSuccess)
         {
             throw std::runtime_error(
                 std::string("ROCm mapped grouped verifier HC/FFN launch failed: ") + hipGetErrorString(status));
+        }
+        if (program.chunk2_kernel_fn != nullptr)
+        {
+            MappedGroupedVerifierHCFFNArgs copy2 = args;
+            copy2.iq_tables = program.iq_tables;
+            copy2.dynamic_lds_bytes = program.dynamic_bytes;
+            void *argv2[]{&copy2};
+            status = hipLaunchKernel(
+                program.chunk2_kernel_fn, dim3(program.grid), dim3(program.block_threads),
+                argv2, program.dynamic_bytes, hip_stream);
+            if (status != hipSuccess)
+            {
+                throw std::runtime_error(
+                    std::string("ROCm mapped grouped verifier HC/FFN chunk-2 launch failed: ") +
+                    hipGetErrorString(status));
+            }
         }
     }
 

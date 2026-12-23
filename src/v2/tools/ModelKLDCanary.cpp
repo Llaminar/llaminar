@@ -967,14 +967,16 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
 }
 
 
-/** @brief Observe exact DeepSeek-V4 or NemoChonk histories on one admitted local rank. */
+/** @brief Observe exact DeepSeek-V4, NemoChonk, or Qwen4Exp histories on admitted local or coordinated MPI ranks. */
 int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &output,
                              std::string_view expected_arch, std::string_view observation_schema,
                              int &engineArgc, char **&engineArgv, int argc, char **argv)
 {
     auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
+    const bool allow_multi_rank = (expected_arch == "qwen4exp");
     const auto model = std::filesystem::path(workload.at("model").get<std::string>());
-    if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 || config.mpi_procs > 1 ||
+    if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 ||
+        (!allow_multi_rank && config.mpi_procs > 1) ||
         !config.hostfile.empty() || config.execution_rank_selection || retainsMTPGraphCapacity(config.mtp) ||
         config.prefix_cache.enabled)
         throw std::invalid_argument("DeepSeek-V4 panel requires its exact source, one local rank, MTP off and prefix disabled");
@@ -1000,20 +1002,59 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
     }
     const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
     if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
-    if (!std::filesystem::create_directories(output)) throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+    const auto launch = MPIBootstrap::detectMPIEnvironment();
+    bool created_output = false;
+    if (!launch.is_mpi_process)
+    {
+        if (!std::filesystem::create_directories(output)) throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+        created_output = true;
+    }
     auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv);
     if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("DeepSeek-V4 runtime did not admit its model");
     auto context = std::move(std::get<AppContext>(startup));
-    if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
-        context.runner->architecture() != expected_arch || context.runner->vocabSize() != vocabulary)
+    const bool coordinated_multi_rank = context.mpi_ctx && context.mpi_ctx->world_size() > 1;
+    if (!context.runner || !context.mpi_ctx ||
+        (!allow_multi_rank && context.mpi_ctx->world_size() != 1))
         throw std::runtime_error("Frozen-history observer lost its one-rank full-vocabulary authority");
+    const bool authority = !coordinated_multi_rank ||
+        context.coordinatedRequestRole() == CoordinatedRequestRole::Authority;
+    if (!coordinated_multi_rank &&
+        (context.runner->architecture() != expected_arch || context.runner->vocabSize() != vocabulary))
+        throw std::runtime_error("Frozen-history observer lost its one-rank full-vocabulary authority");
+    if (!created_output)
+    {
+        if (coordinated_multi_rank)
+        {
+            const auto ready = RankInitializationLifecycle::execute({0, "frozen_observer_output"}, [&] {
+                return authority ? std::filesystem::create_directories(output) : true;
+            }, [&](auto identity, auto outcome) {
+                return MPIRankInitializationConsensus::reach(MPI_COMM_WORLD, identity, outcome);
+            });
+            if (!ready.succeeded()) throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+        }
+        else if (!std::filesystem::create_directories(output))
+        {
+            throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+        }
+    }
     auto &runner = *context.runner;
     runner.setSkipLogitsGatherDecode(false);
     runner.setSkipLogitsGatherPrefill(false);
-    if (!runner.prepareForInference()) throw std::runtime_error("Frozen-history production preparation failed");
     json result = {{"schema", std::string(observation_schema)},
         {"cases", json::array()}, {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
-    accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
+    if (coordinated_multi_rank)
+    {
+        result["distributed_observer"] = {
+            {"world_size", context.mpi_ctx->world_size()},
+            {"authority_rank", runner.coordinatedRootRank()},
+        };
+    }
+    const auto observe = [&](const ModelContextReuseContract &owner) {
+        if (runner.architecture() != expected_arch || runner.vocabSize() != vocabulary)
+            throw std::runtime_error("Frozen-history observer lost its full-vocabulary authority");
+        // Coordinated multi-rank preparation (e.g. ExpertOverlay economy calibration)
+        // must be driven solely by the authority while followers are inside runMPIWorkerLoop().
+        if (!runner.prepareForInference()) throw std::runtime_error("Frozen-history production preparation failed");
         if (owner.context->architecture() != expected_arch || !std::filesystem::equivalent(model, owner.context->path()))
             throw std::runtime_error("Frozen-history prepared source changed");
         result["actual_rank_plan"] = runner.executionPlan().toString();
@@ -1039,26 +1080,56 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
         }
         for (const auto &history : histories) result["cases"].push_back(observeFrozenHistory(runner, history, output));
         // Complete reset evidence: every authored history is re-observed after the
-        // original set and byte-compared, not only the first one. The first history
-        // keeps its legacy replay position and its legacy record (see
-        // reset_case below); the per-history records cover every case so an
-        // external scorer can fail on a missing or corrupt reset row of any
-        // history, and the contract below rejects an incomplete set before
-        // publication.
+        // original set and byte-compared, not only the first one. For Dynamic
+        // CPU-joint ExpertOverlay placements, pin the placement epoch across each
+        // late baseline/replay pair so moving dynamic placement does not conflate
+        // arithmetic drift with request-reset state leakage.
         const auto replayDirectory = output / "reset";
         if (!std::filesystem::create_directory(replayDirectory)) throw std::runtime_error("Cannot create reset artifact directory");
+        const bool same_placement_late_pair =
+            runner.config().moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
+            owner.prepared_routed_weight_plan &&
+            MoEExpertOwnerMap::usesCPUJointFragments(*owner.prepared_routed_weight_plan);
         json reset_cases = json::array();
-        for (const auto &history : histories)
+        if (same_placement_late_pair)
         {
-            const auto &original = result["cases"].at(reset_cases.size());
-            const auto id = history.at("id").get<std::string>();
-            const auto replay = observeFrozenHistory(runner, history, replayDirectory);
-            if (!qfnResetBytesEqual(original.at("logits_file").get<std::string>(),
-                                    replay.at("logits_file").get<std::string>()))
-                throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes for history " + id);
-            json record = replay;
-            record["byte_equal"] = true;
-            reset_cases.push_back(std::move(record));
+            const auto baselineDirectory = output / "reset-baseline";
+            if (!std::filesystem::create_directory(baselineDirectory))
+                throw std::runtime_error("Cannot create reset baseline directory");
+            const auto scope = runner.withMoEOverlayInferencePlacementScope([&] {
+                for (const auto &history : histories)
+                {
+                    const auto id = history.at("id").get<std::string>();
+                    const auto baseline = observeFrozenHistory(runner, history, baselineDirectory);
+                    const auto replay = observeFrozenHistory(runner, history, replayDirectory);
+                    if (!qfnResetBytesEqual(baseline.at("logits_file").get<std::string>(),
+                                            replay.at("logits_file").get<std::string>()))
+                        throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes for history " + id);
+                    json record = replay;
+                    record["byte_equal"] = true;
+                    reset_cases.push_back(std::move(record));
+                }
+            });
+            result["reset_placement_scope"] = {
+                {"placement_epoch", scope.placement_epoch},
+                {"first_sequence_id", scope.first_sequence_id},
+                {"next_sequence_id", scope.next_sequence_id},
+            };
+        }
+        else
+        {
+            for (const auto &history : histories)
+            {
+                const auto &original = result["cases"].at(reset_cases.size());
+                const auto id = history.at("id").get<std::string>();
+                const auto replay = observeFrozenHistory(runner, history, replayDirectory);
+                if (!qfnResetBytesEqual(original.at("logits_file").get<std::string>(),
+                                        replay.at("logits_file").get<std::string>()))
+                    throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes for history " + id);
+                json record = replay;
+                record["byte_equal"] = true;
+                reset_cases.push_back(std::move(record));
+            }
         }
         result["reset_cases"] = std::move(reset_cases);
         accuracy::requireDeepSeekV4ResetEvidence(result.at("cases"), result.at("reset_cases"));
@@ -1068,7 +1139,24 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
             value.erase("byte_equal");
             return value;
         }();
-    });
+    };
+    if (coordinated_multi_rank)
+    {
+        accuracy::observeQFNCoordinatedWithFinalOwner(
+            context.runner,
+            authority,
+            observe,
+            [&](const ModelContextReuseContract &owner) {
+                if (owner.context->architecture() != expected_arch ||
+                    !std::filesystem::equivalent(model, owner.context->path()))
+                    throw std::runtime_error("Frozen-history follower prepared source changed");
+            });
+        if (!authority) return 0;
+    }
+    else
+    {
+        accuracy::observeQFNWithFinalOwner(context.runner, observe);
+    }
     if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish DeepSeek-V4 production path counters");
     result["complete"] = true;
     result["native_retired"] = true;
@@ -1526,6 +1614,13 @@ int main(int argc, char **argv)
             failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
             return runFrozenHistoryObserver(workload, output, kNemoChonkArchitecture,
                                             "llaminar.nemochonk-frozen-observation.v1",
+                                            engine_argc, engine_argv_pointer, argc, argv);
+        }
+        if (workload.value("schema", std::string{}) == "llaminar.qwen4exp-frozen-history.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            return runFrozenHistoryObserver(workload, output, "qwen4exp",
+                                            "llaminar.qwen4exp-frozen-observation.v1",
                                             engine_argc, engine_argv_pointer, argc, argv);
         }
         if (workload.value("schema", std::string{}) == "llaminar.deepseek4-chunk-invariance.v1")

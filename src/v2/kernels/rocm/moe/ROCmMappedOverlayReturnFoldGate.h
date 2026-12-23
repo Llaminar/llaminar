@@ -90,6 +90,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         bool fuse_mapped_dense_broadcast = false;
         bool dense_pub_fp16 = false;
         MoENodeLocalDensePublicationDeviceBinding dense_pub{};
+        /** Optional root-VRAM pointer table (`dense_pub.peer_count` entries) for ROCm PeerPush dense broadcast. */
+        float *const *dense_pub_peer_push_payloads = nullptr;
 
         // Persistent zero-initialized barrier words (>= kBarrierStateBytes)
         std::uint32_t *barrier_state = nullptr;
@@ -113,11 +115,14 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint64_t generation = 0u;
         MoENodeLocalRoutePublishLaunch launch{};
         const float *shared_output = nullptr; ///< Optional peer partial shared_output `[physical_rows, d_model]`
+        const float *shared_gate_input = nullptr; ///< Optional replicated `mixed_out` for fused CombinedFP16 peer publish
+        const float *shared_gate_weights = nullptr; ///< Optional replicated `ffn_gate_inp_shexp.weight`
         const std::int32_t *live_rows = nullptr;
         std::uint32_t physical_rows = 0u;
         const float *cohort_route_weights = nullptr;
         std::uint32_t top_k = 0u;
         bool prefolded_cohort_rows = false;
+        bool prefill_peer_fp16 = false;
         std::uint32_t *barrier_state = nullptr;
         std::uint32_t *routes_ready_flag = nullptr;
         bool co_resident_launch = false;
@@ -143,6 +148,24 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         DeviceId device = DeviceId::invalid();
         std::uint64_t generation = 0u;
         MappedOverlayPeerReceiveCombinedInvocation invocation{};
+        unsigned grid_blocks = 0u;
+        unsigned block_threads = 256u;
+    };
+
+    /** @brief Prepared cold launch admission for fused NonRootParticipant publish+receive exchange (M <= 16). */
+    struct MappedOverlayPeerExchangeAdmission
+    {
+        DeviceId device = DeviceId::invalid();
+        std::uint64_t generation = 0u;
+        MoENodeLocalRoutePublishLaunch launch{};
+        const float *shared_output = nullptr;
+        const std::int32_t *live_rows = nullptr;
+        std::uint32_t physical_rows = 0u;
+        const float *cohort_route_weights = nullptr;
+        std::uint32_t top_k = 0u;
+        bool prefolded_cohort_rows = false;
+        MappedOverlayPeerReceiveCombinedInvocation receive{};
+        std::uint32_t *barrier_state = nullptr;
         unsigned grid_blocks = 0u;
         unsigned block_threads = 256u;
     };
@@ -194,7 +217,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t physical_rows = 0u,
         const float *cohort_route_weights = nullptr,
         std::uint32_t top_k = 0u,
-        bool prefolded_cohort_rows = false);
+        bool prefolded_cohort_rows = false,
+        bool prefill_peer_fp16 = false,
+        const float *shared_gate_input = nullptr,
+        const float *shared_gate_weights = nullptr);
 
     /** @brief Launch the prepared 1-kernel NonRootParticipant peer sparse publish megakernel. */
     void launchROCmMappedOverlayPeerPublish(
@@ -211,6 +237,26 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
     /** @brief Launch the prepared NonRootParticipant mapped dense combined broadcast receiver. */
     void launchROCmMappedOverlayPeerReceiveCombined(
         const MappedOverlayPeerReceiveCombinedAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation);
+
+    /** @brief Admit and size the fused 1-kernel NonRootParticipant publish+receive exchange (M <= 16). */
+    MappedOverlayPeerExchangeAdmission prepareROCmMappedOverlayPeerExchange(
+        DeviceId device,
+        const MoENodeLocalRoutePublishLaunch &launch,
+        const MappedOverlayPeerReceiveCombinedInvocation &receive,
+        std::uint32_t *barrier_state,
+        std::uint64_t workspace_generation,
+        const float *shared_output = nullptr,
+        const std::int32_t *live_rows = nullptr,
+        std::uint32_t physical_rows = 0u,
+        const float *cohort_route_weights = nullptr,
+        std::uint32_t top_k = 0u,
+        bool prefolded_cohort_rows = false);
+
+    /** @brief Launch the prepared fused 1-kernel NonRootParticipant publish+receive exchange. */
+    void launchROCmMappedOverlayPeerExchange(
+        const MappedOverlayPeerExchangeAdmission &admission,
         void *stream,
         std::uint64_t workspace_generation);
 

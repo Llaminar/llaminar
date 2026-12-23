@@ -719,6 +719,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     const int live_rows=invocation.liveRows();
     const int query_heads=invocation.queryHeads();
     const int head_start=invocation.queryHeadStart();
+    const int gqa=invocation.gqaGroupSize();
     const int threads=std::max(1,omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
 
     // Cooperative single-row decode path: decode each KV row ONCE across the entire KV-head group
@@ -732,7 +733,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
         int group_count=0;
         for(int h=0;h<query_heads;)
         {
-            const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+            const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
             if(group_count<static_cast<int>(groups.size()))
                 groups[static_cast<std::size_t>(group_count)]={h,kv_end-h};
             ++group_count;
@@ -760,14 +761,14 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     int max_group_heads=1;
     if(live_rows>0&&query_heads>1)
     {
-        for(int candidate:{12,6,4,3,2})
+        for(int candidate:{12,8,6,4,3,2})
         {
-            if(candidate>max_register_group)continue;
+            if(candidate>max_register_group || candidate>gqa)continue;
             // Count groups per row respecting KV-head boundaries (12 Q heads per KV head).
             int groups_per_row=0;
             for(int h=0;h<query_heads;)
             {
-                const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+                const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
                 const int span=kv_end-h;
                 groups_per_row+=(span+candidate-1)/candidate;
                 h=kv_end;
@@ -786,7 +787,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     int span_count=0;
     for(int h=0;h<query_heads;)
     {
-        const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+        const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
         for(int pos=h;pos<kv_end;pos+=max_group_heads)
         {
             if(span_count<static_cast<int>(fixed_spans.size()))

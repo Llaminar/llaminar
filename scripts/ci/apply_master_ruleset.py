@@ -33,7 +33,7 @@ MASTER_REQUIRED_CHECKS = (
 )
 RELEASE_CERTIFICATION_PHASES = (
     "Admit RC master commit and wait for published images",
-    "Parallel QFN Xeon certification (4xMI50 + 8xMI50 PP 4+4 || 2xRTX 3090)",
+    "Parallel Xeon certification (ROCm NUMA1 || CUDA NUMA0 — QFN + Qwen4-35B-A3B)",
     "Tag vetted GHCR images, publish full release, and untag RC",
     "Publish release documentation and certificates",
     "Update README with latest release and Docker images",

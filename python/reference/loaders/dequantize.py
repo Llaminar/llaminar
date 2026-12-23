@@ -1424,6 +1424,67 @@ def dequantize_mxfp4(data: bytes, n_elements: int) -> np.ndarray:
     return vals.reshape(-1).astype(np.float32)
 
 
+def dequantize_q3_k(data: bytes, n_elements: int) -> np.ndarray:
+    """Dequantize Q3_K (3-bit K-quant) to FP32 (VECTORIZED).
+
+    Block layout (block_q3_K, 256 elements per super-block, 110 bytes):
+      - hmask[32] (offset 0): high bit (bit 2) of each 3-bit quant
+      - qs[64]    (offset 32): lower 2 bits of each 3-bit quant
+      - scales[12](offset 96): 16 signed 6-bit scales (offset by -32)
+      - d (FP16)  (offset 108): super-block scale
+    """
+    BLOCK_BYTES = 110
+    if n_elements % 256 != 0:
+        raise ValueError(f"Q3_K requires complete 256-element super-blocks, got {n_elements}")
+    n_blocks = n_elements // 256
+    if len(data) < n_blocks * BLOCK_BYTES:
+        raise ValueError(f"Q3_K buffer truncated: need {n_blocks * BLOCK_BYTES} bytes, got {len(data)}")
+    raw = np.frombuffer(data[:n_blocks * BLOCK_BYTES], dtype=np.uint8).reshape(n_blocks, BLOCK_BYTES)
+    hmask = raw[:, 0:32]
+    qs = raw[:, 32:96]
+    sc_bytes = raw[:, 96:108]
+    d_all = np.ascontiguousarray(raw[:, 108:110]).view('<f2').reshape(n_blocks).astype(np.float32)
+
+    # Unpack 16 6-bit scales matching ggml dequantize_row_q3_K / Q3_KTensor::decodeBlockScalar.
+    aux = np.ascontiguousarray(sc_bytes).view('<u4').reshape(n_blocks, 3)
+    a0, a1, tmp = aux[:, 0], aux[:, 1], aux[:, 2]
+    kmask1 = np.uint32(0x03030303)
+    kmask2 = np.uint32(0x0F0F0F0F)
+    u0 = (a0 & kmask2) | (((tmp >> np.uint32(0)) & kmask1) << np.uint32(4))
+    u1 = (a1 & kmask2) | (((tmp >> np.uint32(2)) & kmask1) << np.uint32(4))
+    u2 = ((a0 >> np.uint32(4)) & kmask2) | (((tmp >> np.uint32(4)) & kmask1) << np.uint32(4))
+    u3 = ((a1 >> np.uint32(4)) & kmask2) | (((tmp >> np.uint32(6)) & kmask1) << np.uint32(4))
+    scales_u32 = np.stack([u0, u1, u2, u3], axis=1)
+    scales_i8 = scales_u32.view(np.int8).reshape(n_blocks, 16).astype(np.float32) - np.float32(32.0)
+
+    out = np.empty((n_blocks, 256), dtype=np.float32)
+    is_idx = 0
+    m = 1
+    y_off = 0
+    for chunk in range(2):
+        q = qs[:, chunk * 32:(chunk + 1) * 32]
+        shift = 0
+        for _ in range(4):
+            mask = np.uint8(m)
+            dl0 = (d_all * scales_i8[:, is_idx])[:, None]
+            is_idx += 1
+            lo0 = ((q[:, 0:16] >> shift) & np.uint8(3)).astype(np.int16)
+            hi0 = np.where((hmask[:, 0:16] & mask) != 0, np.int16(0), np.int16(4))
+            out[:, y_off:y_off + 16] = dl0 * (lo0 - hi0).astype(np.float32)
+            y_off += 16
+
+            dl1 = (d_all * scales_i8[:, is_idx])[:, None]
+            is_idx += 1
+            lo1 = ((q[:, 16:32] >> shift) & np.uint8(3)).astype(np.int16)
+            hi1 = np.where((hmask[:, 16:32] & mask) != 0, np.int16(0), np.int16(4))
+            out[:, y_off:y_off + 16] = dl1 * (lo1 - hi1).astype(np.float32)
+            y_off += 16
+
+            shift += 2
+            m <<= 1
+    return out.reshape(-1)
+
+
 def dequantize(data: bytes, tensor_type: GGUFTensorType, shape: Tuple[int, ...]) -> np.ndarray:
     """
     Dequantize tensor data based on its type.
@@ -1470,6 +1531,8 @@ def dequantize(data: bytes, tensor_type: GGUFTensorType, shape: Tuple[int, ...])
         result = dequantize_q6_k(data, n_elements)
     elif tensor_type == GGUFTensorType.Q2_K:
         result = dequantize_q2_k(data, shape)
+    elif tensor_type == GGUFTensorType.Q3_K:
+        result = dequantize_q3_k(data, n_elements)
     elif tensor_type == GGUFTensorType.Q5_K:
         result = dequantize_q5_k(data, n_elements)
     elif tensor_type == GGUFTensorType.Q4_K:
@@ -1554,6 +1617,24 @@ def get_quantization_info(tensor_type: GGUFTensorType) -> dict:
             'block_bytes': 18,
             'bits_per_weight': 4.5,  # (18*8)/32
             'name': 'Q4_0 (4-bit symmetric)',
+        },
+        GGUFTensorType.Q4_1: {
+            'block_size': 32,
+            'block_bytes': 20,
+            'bits_per_weight': 5.0,  # (20*8)/32
+            'name': 'Q4_1 (4-bit affine)',
+        },
+        GGUFTensorType.Q5_0: {
+            'block_size': 32,
+            'block_bytes': 22,
+            'bits_per_weight': 5.5,  # (22*8)/32
+            'name': 'Q5_0 (5-bit symmetric)',
+        },
+        GGUFTensorType.Q3_K: {
+            'block_size': 256,
+            'block_bytes': 110,
+            'bits_per_weight': 3.4375,  # (110*8)/256
+            'name': 'Q3_K (3-bit K-quantization)',
         },
         GGUFTensorType.Q8_0: {
             'block_size': 32,

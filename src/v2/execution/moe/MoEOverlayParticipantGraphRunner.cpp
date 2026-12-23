@@ -2163,6 +2163,7 @@ namespace llaminar2
             std::vector<MappedParticipantBinding> bindings;
             bindings.reserve(local_participants_.size());
 
+            bool saw_permanently_empty_local_tier = false;
             for (size_t tier_index = 0;
                  tier_index < config_.placement_plan->routed_tiers.size();
                  ++tier_index)
@@ -2171,6 +2172,13 @@ namespace llaminar2
                     config_.placement_plan->routed_tiers[tier_index];
                 const int routed_domain_ordinal =
                     domain_ordinal(tier.domain);
+                const bool tier_permanently_empty =
+                    tier.domain != config_.placement_plan->continuation_domain &&
+                    !tier.resolved_live_experts_per_layer.empty() &&
+                    std::all_of(
+                        tier.resolved_live_experts_per_layer.begin(),
+                        tier.resolved_live_experts_per_layer.end(),
+                        [](int count) { return count == 0; });
                 std::vector<int> participants;
                 for (const auto *participant : local_participants_)
                 {
@@ -2184,6 +2192,11 @@ namespace llaminar2
                                              admitted_rank_local_endpoint_ids_.end(),
                                              participant->participant_id)))
                     {
+                        continue;
+                    }
+                    if (tier_permanently_empty)
+                    {
+                        saw_permanently_empty_local_tier = true;
                         continue;
                     }
                     participants.push_back(participant->participant_id);
@@ -2243,8 +2256,10 @@ namespace llaminar2
                 }
             }
             if (bindings.empty() &&
-                config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
-                admitted_rank_local_endpoint_ids_.empty())
+                ((config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
+                  admitted_rank_local_endpoint_ids_.empty()) ||
+                 (config_.ownership == MoEOverlayParticipantGraphOwnership::ExpertOnlyRank &&
+                  saw_permanently_empty_local_tier)))
             {
                 // The physical controller/storage roster remains owned. There
                 // is no expert-serving program or ticket endpoint to publish.

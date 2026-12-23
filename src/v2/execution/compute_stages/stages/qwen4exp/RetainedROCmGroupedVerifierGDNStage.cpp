@@ -200,11 +200,11 @@ namespace
         explicit RetainedROCmGroupedVerifierGDNStage(GroupedVerifierGDNDecl decl)
             : IComputeStage(decl.device), decl_(std::move(decl))
         {
-            require(decl_.device.is_rocm() && decl_.row_capacity >= 2 &&
+            require(decl_.device.is_rocm() && decl_.row_capacity >= 1 &&
                     decl_.row_capacity <= common::kMaxRows &&
                     decl_.hidden > 0 && (decl_.hidden % 64) == 0 &&
                     decl_.low_rank > 0 && (decl_.low_rank % 32) == 0 &&
-                    decl_.rec.gpu_retained_workspace.has_value(),
+                    (decl_.row_capacity == 1 || decl_.rec.gpu_retained_workspace.has_value()),
                 "RetainedROCmGroupedVerifierGDN requires valid ROCm grouped verifier geometry");
 
             const std::size_t m = static_cast<std::size_t>(decl_.row_capacity);
@@ -283,8 +283,8 @@ namespace
         }
         CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
-        bool hasVerifierStateCapture() const override { return true; }
-        bool requiresVerifierStateCaptureForPublication() const override { return true; }
+        bool hasVerifierStateCapture() const override { return decl_.rec.gpu_retained_workspace.has_value(); }
+        bool requiresVerifierStateCaptureForPublication() const override { return decl_.rec.gpu_retained_workspace.has_value(); }
         void clearVerifierStateCaptureBindingAfterPublication() override {}
 
         bool restoreVerifierStateCaptureRowFromDeviceIndex(
@@ -412,10 +412,13 @@ namespace
                 decl_.row_capacity, decl_.hidden, decl_.low_rank, decl_.rec.n_heads);
             req.buffers.emplace_back(kScratchBank, bytes, 64, true,
                 WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
-            req.buffers.emplace_back(decl_.conv_slots_buf_name, decl_.conv_slots_buf_bytes, 256, true,
-                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
-            req.buffers.emplace_back(decl_.rec_slots_buf_name, decl_.rec_slots_buf_bytes, 256, true,
-                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+            if (decl_.rec.gpu_retained_workspace.has_value())
+            {
+                req.buffers.emplace_back(decl_.conv_slots_buf_name, decl_.conv_slots_buf_bytes, 256, true,
+                    WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+                req.buffers.emplace_back(decl_.rec_slots_buf_name, decl_.rec_slots_buf_bytes, 256, true,
+                    WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+            }
             return req;
         }
 
@@ -458,13 +461,18 @@ namespace
                 decl_.row_capacity, decl_.hidden, decl_.low_rank, decl_.rec.n_heads);
             scratch_ = workspace_->retainBuffer(kScratchBank, 0, scratch_bytes);
             require(scratch_ && scratch_->data(), "RetainedROCmGroupedVerifierGDN failed to retain scratch bank");
-            conv_slots_ = workspace_->retainBuffer(decl_.conv_slots_buf_name, 0, decl_.conv_slots_buf_bytes);
-            require(conv_slots_ && conv_slots_->data(), "RetainedROCmGroupedVerifierGDN failed to retain conv slots");
-            const auto rec_actual_bytes = workspace_->getBufferSize(decl_.rec_slots_buf_name);
-            require(rec_actual_bytes >= decl_.rec_slots_buf_bytes && (rec_actual_bytes % sizeof(float)) == 0,
-                "RetainedROCmGroupedVerifierGDN rec slots buffer undersized");
-            rec_slots_ = workspace_->retainBuffer(decl_.rec_slots_buf_name, 0, rec_actual_bytes);
-            require(rec_slots_ && rec_slots_->data(), "RetainedROCmGroupedVerifierGDN failed to retain rec slots");
+            const bool has_capture = decl_.rec.gpu_retained_workspace.has_value();
+            std::size_t rec_actual_bytes = 0u;
+            if (has_capture)
+            {
+                conv_slots_ = workspace_->retainBuffer(decl_.conv_slots_buf_name, 0, decl_.conv_slots_buf_bytes);
+                require(conv_slots_ && conv_slots_->data(), "RetainedROCmGroupedVerifierGDN failed to retain conv slots");
+                rec_actual_bytes = workspace_->getBufferSize(decl_.rec_slots_buf_name);
+                require(rec_actual_bytes >= decl_.rec_slots_buf_bytes && (rec_actual_bytes % sizeof(float)) == 0,
+                    "RetainedROCmGroupedVerifierGDN rec slots buffer undersized");
+                rec_slots_ = workspace_->retainBuffer(decl_.rec_slots_buf_name, 0, rec_actual_bytes);
+                require(rec_slots_ && rec_slots_->data(), "RetainedROCmGroupedVerifierGDN failed to retain rec slots");
+            }
 
             auto resolveEngine = [&](PreparedWeightStore *store, const PreparedWeightRef &ref, const ITensor *weight) -> ITensorGemm * {
                 require(store && ref.device == device(), "RetainedROCmGroupedVerifierGDN weight ref device mismatch");
@@ -492,51 +500,55 @@ namespace
             rec_state_ = rec_kernel ? rec_kernel->borrowedLiveDeviceState(rec_state_size) : nullptr;
             require(conv_state_ && rec_state_,
                 "RetainedROCmGroupedVerifierGDN requires bound ROCm live conv and recurrence state");
-            conv_kernel->bindVerifierStateCaptureWorkspace(
-                static_cast<float *>(conv_slots_->data()), decl_.row_capacity, conv_state_size);
 
             const std::int32_t *live_rows_ptr = resolveLiveRowsPtr(
                 decl_.hc_rows.liveRows, decl_.rec.request_seq_lens_device, device());
 
-            // Prepare canonical ExactCorrections compact transaction via ROCmGatedDeltaNet
-            const auto &geom = decl_.rec.gpu_retained_workspace->geometry();
-            const auto row_ranges = live_rows_ptr
-                ? DeviceRequestRowRanges::deviceCounted(1, decl_.row_capacity, live_rows_ptr)
-                : DeviceRequestRowRanges::fullyActiveRequests(1, decl_.row_capacity);
             auto asFloatPtr = [](const ITensor *t) -> const float * {
                 const auto *tb = dynamic_cast<const TensorBase *>(t);
                 return tb ? static_cast<const float *>(tb->gpu_data_ptr()) : nullptr;
             };
-            gdn::MergedRecurrenceInput rec_sources{
-                .rows = row_ranges,
-                .key_heads = decl_.rec.n_k_heads > 0 ? decl_.rec.n_k_heads : decl_.rec.n_heads,
-                .value_heads = geom.heads(),
-                .key_width = geom.keyWidth(),
-                .value_width = geom.valueWidth(),
-                .global_value_offset = decl_.rec.global_v_head_offset,
-                .use_qk_l2norm = decl_.rec.use_qk_l2norm,
-                .merged = asFloatPtr(decl_.rec.Q),
-                .alpha = asFloatPtr(decl_.rec.alpha),
-                .beta_raw = asFloatPtr(decl_.rec.beta),
-                .A_log = asFloatPtr(decl_.rec.A_log),
-                .dt_bias = asFloatPtr(decl_.rec.dt_bias),
-                .output = const_cast<float *>(asFloatPtr(decl_.rec.output)),
-                .initial_state = nullptr,
-                .updated_state = nullptr,
-                .snapshots = nullptr,
-                .snapshot_stride_floats = 0,
-                .max_snapshot_rows = 0,
-                .recurrence_layout = rec_kernel->recurrenceStateLayout()};
-            gdn::GDNRetainedInvocationBinding rec_binding{
-                .geometry = geom,
-                .terminal_kind = decl_.rec.gpu_retained_workspace->terminalKind(),
-                .storage = {static_cast<float *>(rec_slots_->data()), rec_actual_bytes / sizeof(float)},
-                .terminal = {},
-                .workspace_owner_identity = workspace_->id(),
-                .capture_stream = stream,
-                .verifier_kernel_policy = decl_.rec.verifier_kernel_policy};
-            retained_rec_ = rec_kernel->prepareRetainedInvocation(rec_sources, rec_binding);
-            require(retained_rec_ != nullptr, "RetainedROCmGroupedVerifierGDN failed to prepare compact retention");
+            if (has_capture)
+            {
+                conv_kernel->bindVerifierStateCaptureWorkspace(
+                    static_cast<float *>(conv_slots_->data()), decl_.row_capacity, conv_state_size);
+
+                // Prepare canonical ExactCorrections compact transaction via ROCmGatedDeltaNet
+                const auto &geom = decl_.rec.gpu_retained_workspace->geometry();
+                const auto row_ranges = live_rows_ptr
+                    ? DeviceRequestRowRanges::deviceCounted(1, decl_.row_capacity, live_rows_ptr)
+                    : DeviceRequestRowRanges::fullyActiveRequests(1, decl_.row_capacity);
+                gdn::MergedRecurrenceInput rec_sources{
+                    .rows = row_ranges,
+                    .key_heads = decl_.rec.n_k_heads > 0 ? decl_.rec.n_k_heads : decl_.rec.n_heads,
+                    .value_heads = geom.heads(),
+                    .key_width = geom.keyWidth(),
+                    .value_width = geom.valueWidth(),
+                    .global_value_offset = decl_.rec.global_v_head_offset,
+                    .use_qk_l2norm = decl_.rec.use_qk_l2norm,
+                    .merged = asFloatPtr(decl_.rec.Q),
+                    .alpha = asFloatPtr(decl_.rec.alpha),
+                    .beta_raw = asFloatPtr(decl_.rec.beta),
+                    .A_log = asFloatPtr(decl_.rec.A_log),
+                    .dt_bias = asFloatPtr(decl_.rec.dt_bias),
+                    .output = const_cast<float *>(asFloatPtr(decl_.rec.output)),
+                    .initial_state = nullptr,
+                    .updated_state = nullptr,
+                    .snapshots = nullptr,
+                    .snapshot_stride_floats = 0,
+                    .max_snapshot_rows = 0,
+                    .recurrence_layout = rec_kernel->recurrenceStateLayout()};
+                gdn::GDNRetainedInvocationBinding rec_binding{
+                    .geometry = geom,
+                    .terminal_kind = decl_.rec.gpu_retained_workspace->terminalKind(),
+                    .storage = {static_cast<float *>(rec_slots_->data()), rec_actual_bytes / sizeof(float)},
+                    .terminal = {},
+                    .workspace_owner_identity = workspace_->id(),
+                    .capture_stream = stream,
+                    .verifier_kernel_policy = decl_.rec.verifier_kernel_policy};
+                retained_rec_ = rec_kernel->prepareRetainedInvocation(rec_sources, rec_binding);
+                require(retained_rec_ != nullptr, "RetainedROCmGroupedVerifierGDN failed to prepare compact retention");
+            }
 
             native::GroupedVerifierGDNInvocation inv{};
             inv.row_capacity = decl_.row_capacity;
@@ -605,13 +617,18 @@ namespace
             inv.conv_weight = asFloatPtr(decl_.conv.weight);
             inv.conv_bias = decl_.conv.bias ? asFloatPtr(decl_.conv.bias) : nullptr;
             inv.conv_state = conv_state_;
-            inv.conv_snapshots = static_cast<float *>(conv_slots_->data());
-            inv.conv_snapshot_stride = conv_state_size;
+            inv.conv_state_mut = has_capture ? nullptr : conv_state_;
+            inv.conv_snapshots = has_capture ? static_cast<float *>(conv_slots_->data()) : nullptr;
+            inv.conv_snapshot_stride = has_capture ? conv_state_size : 0;
             inv.gdn_recurrence_in = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.conv.output)->gpu_data_ptr());
 
             inv.A_log = asFloatPtr(decl_.rec.A_log);
             inv.dt_bias = asFloatPtr(decl_.rec.dt_bias);
-            inv.compact_transaction = retained_rec_->captureInput().transaction;
+            inv.rec_state_mut = has_capture ? nullptr : rec_state_;
+            if (has_capture)
+                inv.compact_transaction = retained_rec_->captureInput().transaction;
+            else
+                inv.compact_transaction.storage = nullptr;
             inv.attn_output = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.rec.output)->gpu_data_ptr());
             inv.ssm_norm_gamma = asFloatPtr(decl_.ssm_norm_gamma);
             inv.ssm_norm_eps = decl_.ssm_norm_eps;
@@ -805,11 +822,14 @@ namespace
 
         void validateStorage(void *stream) const
         {
-            require(admission_ && retained_rec_ && stream == stream_ && workspace_ &&
+            const bool has_capture = decl_.rec.gpu_retained_workspace.has_value();
+            require(admission_ && (!has_capture || retained_rec_) && stream == stream_ && workspace_ &&
                     workspace_->id() == workspace_id_ &&
                     workspace_->getBuffer(kScratchBank) == scratch_->data() &&
-                    workspace_->getBuffer(decl_.conv_slots_buf_name) == conv_slots_->data() &&
-                    workspace_->getBuffer(decl_.rec_slots_buf_name) == rec_slots_->data(),
+                    (!has_capture ||
+                     (conv_slots_ && rec_slots_ &&
+                      workspace_->getBuffer(decl_.conv_slots_buf_name) == conv_slots_->data() &&
+                      workspace_->getBuffer(decl_.rec_slots_buf_name) == rec_slots_->data())),
                 "RetainedROCmGroupedVerifierGDN captured stream or workspace generation changed");
             for (const auto &in : inputs_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*in.lease, *in.tensor, device(), in.bytes);
@@ -960,9 +980,9 @@ bool lowerRetainedROCmGroupedVerifierGDN(
     const auto *projection = target ? dynamic_cast<const GDNProjectionStage *>(target->stage.get()) : nullptr;
     if (!projection) return false;
     const auto &pp = projection->getParams();
-    if (!pp.device_id.is_rocm() || pp.m < 2 || pp.m > common::kMaxRows ||
+    if (!pp.device_id.is_rocm() || pp.m < 1 || pp.m > common::kMaxRows ||
         pp.k <= 0 || (pp.k % 64) != 0 ||
-        !pp.force_decode_equivalent_verifier_prefill ||
+        (pp.m > 1 && !pp.force_decode_equivalent_verifier_prefill) ||
         pp.qkv_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         !pp.input || !pp.input_buffer_id || !pp.prepared_store ||
         !pp.output_qkv || !pp.output_qkv_buffer_id ||
@@ -1177,12 +1197,13 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         ssm_norm_activation = op.gated_norm->parameters.activation;
     }
 
+    const bool has_capture = rp.gpu_retained_workspace.has_value();
     if (!out_deps_closed ||
         cp.device_id != pp.device_id || rp.device_id != pp.device_id || op.device_id != pp.device_id ||
         cp.seq_len != pp.m || cp.request_count != 1 || cp.kernel_size != 4 ||
         cp.channels != pp.n_qkv || (pp.n_qkv & 7) != 0 ||
         cp.input != pp.output_qkv || !cp.output || !cp.output_buffer_id || !cp.weight ||
-        cp.verifier_state_capture_rows < pp.m ||
+        (has_capture ? (cp.verifier_state_capture_rows < pp.m) : (pp.m != 1 || cp.verifier_state_capture_rows > 0)) ||
         dynamic_cast<const ROCmShortConvolution *>(cp.kernel) == nullptr ||
         rp.seq_len != pp.m || rp.request_count != 1 || rp.d_k != 128 || rp.d_v != 128 ||
         rp.n_heads != pp.n_a || rp.n_heads < 1 || rp.n_heads * 128 != pp.n_z ||
@@ -1190,8 +1211,8 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         rp.Q != cp.output || rp.K != cp.output || rp.V != cp.output ||
         rp.alpha != pp.output_a || rp.beta != pp.output_b ||
         !rp.A_log || !rp.dt_bias || !rp.output || !rp.output_buffer_id ||
-        !rp.gpu_retained_workspace.has_value() ||
-        rp.gpu_retained_workspace->terminalKind() != gdn::GDNDenseCompactTerminalKind::RetainedPrefixesOnly ||
+        (has_capture &&
+         rp.gpu_retained_workspace->terminalKind() != gdn::GDNDenseCompactTerminalKind::RetainedPrefixesOnly) ||
         dynamic_cast<const ROCmGatedDeltaNet *>(rp.kernel) == nullptr ||
         rp.kernel->recurrenceStateLayout() != GDNRecurrenceStateLayout::ValueMajorKeyContiguous ||
         op.m != pp.m || op.n != pp.k || op.k != pp.n_z ||
@@ -1215,10 +1236,21 @@ bool lowerRetainedROCmGroupedVerifierGDN(
     }
 
     // Capture exact canonical workspace buffer names from the original stages so PMA pricing matches identically
-    const auto conv_ws = conv_stage->getWorkspaceRequirements(pp.m, pp.n_qkv, 4);
-    const auto rec_ws = rec_stage->getWorkspaceRequirements(pp.m, pp.n_z, 128);
-    if (conv_ws.buffers.empty() || rec_ws.buffers.empty())
-        return false;
+    std::string conv_slots_buf_name;
+    std::size_t conv_slots_buf_bytes = 0u;
+    std::string rec_slots_buf_name;
+    std::size_t rec_slots_buf_bytes = 0u;
+    if (has_capture)
+    {
+        const auto conv_ws = conv_stage->getWorkspaceRequirements(pp.m, pp.n_qkv, 4);
+        const auto rec_ws = rec_stage->getWorkspaceRequirements(pp.m, pp.n_z, 128);
+        if (conv_ws.buffers.empty() || rec_ws.buffers.empty())
+            return false;
+        conv_slots_buf_name = conv_ws.buffers[0].name;
+        conv_slots_buf_bytes = conv_ws.buffers[0].size_bytes;
+        rec_slots_buf_name = rec_ws.buffers[0].name;
+        rec_slots_buf_bytes = rec_ws.buffers[0].size_bytes;
+    }
 
     GroupedVerifierGDNDecl decl{
         .device = pp.device_id,
@@ -1242,10 +1274,10 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         .ssm_norm_eps = ssm_norm_eps,
         .ssm_norm_subtract_one = ssm_norm_subtract_one,
         .ssm_norm_activation = ssm_norm_activation,
-        .conv_slots_buf_name = conv_ws.buffers[0].name,
-        .conv_slots_buf_bytes = conv_ws.buffers[0].size_bytes,
-        .rec_slots_buf_name = rec_ws.buffers[0].name,
-        .rec_slots_buf_bytes = rec_ws.buffers[0].size_bytes,
+        .conv_slots_buf_name = std::move(conv_slots_buf_name),
+        .conv_slots_buf_bytes = conv_slots_buf_bytes,
+        .rec_slots_buf_name = std::move(rec_slots_buf_name),
+        .rec_slots_buf_bytes = rec_slots_buf_bytes,
     };
 
     auto replacement = std::make_unique<RetainedROCmGroupedVerifierGDNStage>(std::move(decl));

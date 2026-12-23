@@ -1083,7 +1083,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale
             (Lanes == 16 && Codebook == 7 && Rows > 1 && Tree == Reduction::Contiguous);
         constexpr auto encoding = CPUNativeQuantisedEncoding::CompactMultiScale;
         constexpr auto data_stride = preparedDataStride(encoding, Codebook);
-        const auto geometry = preparedBlockGeometry(encoding, Codebook == 7, Codebook, packed.blocks_per_row);
+        const auto geometry = preparedBlockGeometry(encoding, Codebook == 7, Codebook, packed.blocks_per_row,
+                                                    static_cast<std::size_t>(packed.superblock_phase));
         const auto *chunk_base = [&] {
             if constexpr (fixed_layout)
                 return packed.interleavedBase() + static_cast<std::size_t>(chunk) * geometry.rowBytes();

@@ -85,11 +85,14 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
     const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = static_cast<unsigned>(inv.qkv.weights.n) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots2 = (inv.z.output != nullptr)
+        ? (static_cast<unsigned>(inv.z.weights.n) / static_cast<unsigned>(inv.low_rank))
+        : 0u;
     const bool hc_allwarp_ok =
         ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
          (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
         (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
-        (hd_kb <= hd_slots0 + hd_slots1) &&
+        (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2) &&
         (hardware.sm_count > 18);
     const std::uint8_t qkv_cb = inv.qkv.weights.codebook_id;
     const std::uint8_t z_cb = inv.z.weights.codebook_id;

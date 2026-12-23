@@ -217,7 +217,8 @@ ResidualBlockRead QwenGraphBase::addBranchBlockRead(
                 forward_input_construction_->execution_role,
                 forward_input_construction_->seq_len,
                 forward_input_construction_->batch_size);
-        if(device.is_rocm()&&!rocm_retained_ffn&&!rocm_mapped_retained_ffn&&
+        const bool rocm_grouped_verifier_m1 = device.is_rocm() && (config_.d_model != 2560);
+        if(device.is_rocm()&&!rocm_grouped_verifier_m1&&!rocm_retained_ffn&&!rocm_mapped_retained_ffn&&
            !rocm_retained_gdn_pre_attention&&!rocm_retained_qsa_pre_attention&&
            context.hidden%32==0&&context.lowRank>=64&&context.lowRank<=512&&context.lowRank%32==0&&
            isOriginalSignedQ8Projection(prepared_read.down)&&

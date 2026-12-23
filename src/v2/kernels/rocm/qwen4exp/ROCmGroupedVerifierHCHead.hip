@@ -916,6 +916,22 @@ namespace
 #endif
     }
 
+    template <int HcDownCB, int HcUpCB, bool TwoTermUp>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierHCHead1024CBKernel(GroupedVerifierHCHeadInvocation inv)
+    {
+        __shared__ float lds_prefix[kPrefix1024LdsFloats];
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        if (live <= 0)
+            return;
+        std::size_t tail_off = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(
+            inv.scratch, inv.row_capacity, inv.hc.hidden, inv.hc.low_rank, tail_off);
+        unsigned barrier_phase = 0u;
+        executeVerifierHCPrefix1024CB<HcDownCB, HcUpCB, false, false, TwoTermUp>(
+            inv.hc, hc_sc, live, lds_prefix, barrier_phase);
+    }
+
     template <bool TwoTermUp>
     __global__ __launch_bounds__(kThreads1024, 1)
     void groupedVerifierHCHead1024Q8Kernel(GroupedVerifierHCHeadInvocation inv)
@@ -1126,7 +1142,11 @@ hipError_t prepareROCmGroupedVerifierHCHead(
     const bool fast_iq4 =
         !fast_q8 && fast_geom_ok &&
         (down_cb == 4 || down_cb == 19) && (up_cb == 4 || up_cb == 19);
-    const bool fast_1024 = fast_q8 || fast_iq4;
+    const bool fast_q456 =
+        !fast_q8 && !fast_iq4 &&
+        ((down_cb == 7 && up_cb == 7) || (down_cb == 5 && up_cb == 5) ||
+         (down_cb == 8 && up_cb == 8) || (down_cb == 19 && up_cb == 8));
+    const bool fast_1024 = fast_q8 || fast_iq4 || fast_q456;
     const bool fast_m1 =
         fast_q8 && fast_geom_ok && (cu_count == 60) && (invocation.row_capacity == 1);
     const void *fn = nullptr;
@@ -1157,6 +1177,22 @@ hipError_t prepareROCmGroupedVerifierHCHead(
         fn = invocation.two_term_up
             ? select_iq4.template operator()<true>()
             : select_iq4.template operator()<false>();
+        launch_threads = kThreads1024;
+    }
+    else if (fast_q456)
+    {
+        auto select_q456 = [&]<bool TT>() -> const void * {
+            if (down_cb == 7 && up_cb == 7)
+                return reinterpret_cast<const void *>(&groupedVerifierHCHead1024CBKernel<7, 7, TT>);
+            if (down_cb == 5 && up_cb == 5)
+                return reinterpret_cast<const void *>(&groupedVerifierHCHead1024CBKernel<5, 5, TT>);
+            if (down_cb == 8 && up_cb == 8)
+                return reinterpret_cast<const void *>(&groupedVerifierHCHead1024CBKernel<8, 8, TT>);
+            return reinterpret_cast<const void *>(&groupedVerifierHCHead1024CBKernel<19, 8, TT>);
+        };
+        fn = invocation.two_term_up
+            ? select_q456.template operator()<true>()
+            : select_q456.template operator()<false>();
         launch_threads = kThreads1024;
     }
     else

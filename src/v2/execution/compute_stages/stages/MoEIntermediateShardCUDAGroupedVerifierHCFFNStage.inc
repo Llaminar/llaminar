@@ -72,12 +72,15 @@ class CUDARetainedGroupedVerifierHCFFNStage final : public IComputeStage, public
 {
 public:
     explicit CUDARetainedGroupedVerifierHCFFNStage(CUDAPrefillHCFFNDeclaration decl)
-        : IComputeStage(decl.binding->device()), decl_(std::move(decl))
+        : IComputeStage(decl.binding ? decl.binding->device() : decl.single_gpu_compute->device_id),
+          decl_(std::move(decl))
     {
-        const auto &p = decl_.binding->params;
-        const int M = p.rows;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
+        if (!decl_.binding && !decl_.single_gpu_compute)
+            throw std::invalid_argument("CUDARetainedGroupedVerifierHCFFN requires binding or single_gpu_compute");
+        const int M = rowsCount();
+        const int H = modelColumns();
         const int R = decl_.low_rank;
+        const int K = topKCount();
 
         auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
             if (!t || t->native_type() != TensorType::FP32)
@@ -95,7 +98,7 @@ public:
         const std::size_t uM = static_cast<std::size_t>(M);
         const std::size_t uH = static_cast<std::size_t>(H);
         const std::size_t uR = static_cast<std::size_t>(R);
-        const std::size_t uK = static_cast<std::size_t>(p.top_k);
+        const std::size_t uK = static_cast<std::size_t>(K);
 
         if (decl_.prev_write)
         {
@@ -118,8 +121,19 @@ public:
         addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
         addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
         addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
-        addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
-        addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+        if (decl_.binding)
+        {
+            const auto &p = decl_.binding->params;
+            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
+            addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+        }
+        else
+        {
+            const auto &c = *decl_.single_gpu_compute;
+            if (c.canonical_route_contributions)
+                addOutput(c.canonical_route_contributions, c.canonical_route_contributions_buffer_id, uM * uK * uH);
+            addOutput(decl_.single_gpu_routed_out, decl_.single_gpu_routed_out_buffer_id, uM * uH);
+        }
         addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
         addOutput(decl_.gate.combined_output, decl_.gate.combined_output_buffer_id, uM * uH);
 
@@ -174,12 +188,7 @@ public:
     WorkspaceRequirements getWorkspaceRequirements(int, int = 0, int = 0) const override
     {
         WorkspaceRequirements req;
-        const auto &p = decl_.binding->params;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
-        const int Fr = static_cast<int>(decl_.binding->original.localIntermediateColumns());
-        const std::size_t bytes = cuda_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
-            p.rows, H, decl_.low_rank, decl_.router.num_experts,
-            p.top_k, Fr, decl_.shared.intermediate);
+        const std::size_t bytes = totalScratchBytes();
         req.buffers.emplace_back(kCUDAGroupedVerifierHCFFNScratchBank, bytes, 64, true,
             WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
         return req;
@@ -214,9 +223,10 @@ public:
             return true;
         }
         setGPUStream(stream);
-        const auto &p = decl_.binding->params;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
-        const int Fr = static_cast<int>(decl_.binding->original.localIntermediateColumns());
+        const int M = rowsCount();
+        const int H = modelColumns();
+        const int Fr = routedIntermediate();
+        const int K = topKCount();
         const auto &hw = cudaHardwareMetadata().at(device().ordinal);
 
         for (auto &in : inputs_)
@@ -224,9 +234,10 @@ public:
         for (auto &out : outputs_)
             out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.bytes);
 
-        const std::size_t scratch_bytes = cuda_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
-            p.rows, H, decl_.low_rank, decl_.router.num_experts,
-            p.top_k, Fr, decl_.shared.intermediate);
+        const std::size_t base_scratch = cuda_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+            M, H, decl_.low_rank, decl_.router.num_experts,
+            K, Fr, decl_.shared.intermediate);
+        const std::size_t scratch_bytes = totalScratchBytes();
         scratch_ = workspace_->retainBuffer(kCUDAGroupedVerifierHCFFNScratchBank, 0, scratch_bytes);
         if (!scratch_ || !scratch_->data())
             throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN failed to retain scratch bank");
@@ -238,13 +249,13 @@ public:
         };
 
         cuda_verifier_hc_ffn::GroupedVerifierHCFFNInvocation inv{};
-        inv.row_capacity = p.rows;
+        inv.row_capacity = M;
         inv.live_rows = resolveCUDAHCFFNLiveRowsPtr(
             decl_.hc_rows.liveRows, decl_.router.active_row_count_device, device());
         inv.hidden = H;
         inv.low_rank = decl_.low_rank;
         inv.num_experts = decl_.router.num_experts;
-        inv.top_k = p.top_k;
+        inv.top_k = K;
         inv.routed_intermediate = Fr;
         inv.shared_intermediate = decl_.shared.intermediate;
         inv.hc_eps = decl_.hc_eps;
@@ -331,44 +342,82 @@ public:
         inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.gate.gate_inp));
         inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
 
-        inv.runtime_layer = p.runtime->deviceLayerState(decl_.binding->layer);
+        if (decl_.single_gpu_compute)
+            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream);
+        IMoERuntimeTable *const rt = runtimeTable();
+        inv.runtime_layer = rt ? rt->deviceLayerState(layerIndex()) : nullptr;
         if (!inv.runtime_layer)
             throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN missing device runtime layer state");
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
-        for (const auto &desc : decl_.binding->descriptors)
+        if (decl_.binding)
         {
-            if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
-            if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
-            if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
-        }
-        bool has_cpu_cohort_peer = false;
-        if (p.family && p.family->cohort())
-        {
-            for (const auto &member : p.family->cohort()->participants())
+            const auto &p = decl_.binding->params;
+            for (const auto &desc : decl_.binding->descriptors)
             {
-                if (member.address.toLocalDeviceId().is_cpu())
+                if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
+                if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+                if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+            }
+            bool has_cpu_cohort_peer = false;
+            if (p.family && p.family->cohort())
+            {
+                for (const auto &member : p.family->cohort()->participants())
                 {
-                    has_cpu_cohort_peer = true;
-                    break;
+                    if (member.address.toLocalDeviceId().is_cpu())
+                    {
+                        has_cpu_cohort_peer = true;
+                        break;
+                    }
                 }
             }
+            if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer)
+            {
+                gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
+                dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+            }
+            inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
+            inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
         }
-        if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer)
+        else
         {
-            gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
-            dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+            const auto &c = *decl_.single_gpu_compute;
+            for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
+            {
+                if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
+                    continue;
+                DeviceMoEExpertDescriptor desc{};
+                if (!exportDeviceMoEExpertWeightDescriptors(
+                        c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
+                        H, Fr, desc) ||
+                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN SingleGPU requires NativeQuantised experts");
+                if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
+                if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+                if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+            }
+            if (gu_mask == 0u) gu_mask = (1ull << 19);
+            if (dn_mask == 0u) dn_mask = (1ull << 19);
+            if (c.canonical_route_contributions)
+            {
+                inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
+            }
+            else
+            {
+                const std::size_t aligned_base = (base_scratch + 63u) & ~std::size_t(63u);
+                inv.route_partials = reinterpret_cast<float *>(
+                    static_cast<std::uint8_t *>(scratch_->data()) + aligned_base);
+            }
+            inv.routed_out = static_cast<float *>(decl_.single_gpu_routed_out->gpu_data_ptr());
         }
         inv.routed_gate_up_codebook_mask = gu_mask;
         inv.routed_down_codebook_mask = dn_mask;
         inv.routed_gate_up_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::gate_up_k_partitions, H / 32);
         inv.routed_down_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::down_k_partitions, Fr / 32);
 
-        inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
-        inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
         inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
 
         inv.scratch = scratch_->data();
-        inv.scratch_bytes = scratch_bytes;
+        inv.scratch_bytes = base_scratch;
 
         workspace_id_ = workspace_->id();
         admission_ = cuda_verifier_hc_ffn::prepareCUDAGroupedVerifierHCFFN(device(), inv, workspace_id_);
@@ -390,8 +439,8 @@ public:
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_grouped_verifier_hc_ffn_launched", 1.0,
             "graph_capture", device().toString(),
-            {{"layer", std::to_string(decl_.binding->layer)},
-             {"rows", std::to_string(decl_.binding->params.rows)},
+            {{"layer", std::to_string(layerIndex())},
+             {"rows", std::to_string(rowsCount())},
              {"compat", admission_->shard == cuda_verifier_hc_ffn::PrefillHCFFNCodebookShard::GeneralCompat ? "1" : "0"},
              {"grid", std::to_string(admission_->grid)}});
         return true;
@@ -401,7 +450,20 @@ public:
     {
         std::uint64_t h = kFNV1a64OffsetBasis ^ 0x4756484346464e31ull;
         auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
-        mix(decl_.binding->signature);
+        if (decl_.binding)
+        {
+            mix(decl_.binding->signature);
+        }
+        else
+        {
+            mix(0x53475055ull);
+            mix(static_cast<std::uint64_t>(layerIndex()));
+            mix(static_cast<std::uint64_t>(rowsCount()));
+            mix(static_cast<std::uint64_t>(modelColumns()));
+            mix(static_cast<std::uint64_t>(routedIntermediate()));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_compute->canonical_route_contributions));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_routed_out));
+        }
         mix(static_cast<std::uint64_t>(decl_.low_rank));
         mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
         mix(static_cast<std::uint64_t>(decl_.injection.has_value()));
@@ -433,9 +495,9 @@ public:
     {
         StageDumpInfo info;
         info.addScalarInt("cuda_grouped_verifier_hc_ffn", 1);
-        info.addScalarInt("layer", decl_.binding->layer);
+        info.addScalarInt("layer", layerIndex());
         info.addOutput("combined_out", decl_.gate.combined_output,
-            decl_.binding->params.rows, static_cast<int>(decl_.binding->original.modelColumns()));
+            rowsCount(), modelColumns());
         return info;
     }
 
@@ -448,13 +510,33 @@ private:
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
     };
 
+    int rowsCount() const noexcept { return decl_.binding ? decl_.binding->params.rows : decl_.single_gpu_compute->seq_len; }
+    int modelColumns() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.modelColumns()) : decl_.single_gpu_compute->d_model; }
+    int routedIntermediate() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.localIntermediateColumns()) : decl_.single_gpu_compute->expert_intermediate; }
+    int topKCount() const noexcept { return decl_.binding ? decl_.binding->params.top_k : decl_.single_gpu_compute->top_k; }
+    int layerIndex() const noexcept { return decl_.binding ? decl_.binding->layer : decl_.single_gpu_compute->layer_idx; }
+    IMoERuntimeTable *runtimeTable() const noexcept { return decl_.binding ? static_cast<IMoERuntimeTable *>(decl_.binding->params.runtime) : decl_.single_gpu_compute->moe_runtime_table; }
+
+    std::size_t totalScratchBytes() const noexcept
+    {
+        const std::size_t base = cuda_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+            rowsCount(), modelColumns(), decl_.low_rank, decl_.router.num_experts,
+            topKCount(), routedIntermediate(), decl_.shared.intermediate);
+        const std::size_t partials_tail = (decl_.single_gpu_compute && !decl_.single_gpu_compute->canonical_route_contributions)
+            ? (64u + static_cast<std::size_t>(rowsCount()) * static_cast<std::size_t>(topKCount()) *
+                     static_cast<std::size_t>(modelColumns()) * sizeof(float))
+            : 0u;
+        return base + partials_tail;
+    }
+
     void validateStorage(void *stream) const
     {
         if (!admission_ || !workspace_ || workspace_->id() != workspace_id_ ||
             prepared_stream_ != stream || !scratch_ ||
             scratch_->data() != admission_->invocation.scratch)
             throw std::logic_error("CUDARetainedGroupedVerifierHCFFN workspace/stream identity changed");
-        if (decl_.binding->params.runtime->deviceLayerState(decl_.binding->layer) !=
+        IMoERuntimeTable *const rt = runtimeTable();
+        if (!rt || rt->deviceLayerState(layerIndex()) !=
             admission_->invocation.runtime_layer)
             throw std::logic_error("CUDARetainedGroupedVerifierHCFFN runtime layer storage changed");
         for (const auto &in : inputs_)

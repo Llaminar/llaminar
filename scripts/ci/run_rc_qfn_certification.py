@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 ## @file run_rc_qfn_certification.py
-# @brief Run Xeon QFN 4xMI50, 8xMI50 PP(4,4) Q8_0 256K FP16 KV, and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
-"""Run Xeon QFN 4xMI50, 8xMI50 PP(4,4), and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
+# @brief Run Xeon QFN + Qwen4-35B-A3B parallel KLD, benchmark, and OpenCode certification for an RC tag.
+"""Run Xeon QFN + Qwen4-35B-A3B parallel KLD, benchmark, and OpenCode certification for an RC tag.
 
 Executes inside a single self-hosted Xeon runner job (``llaminar-xeon``)
 against the exact already-published immutable GHCR ``AVX512`` runtime image
 for the tagged protected ``master`` commit, while authenticating the matching
 ``AVX2`` and ``ARM64`` GHCR runtime images for zero-rebuild promotion:
 
-- Execution group ``rocm-numa1`` (NUMA 1, sequential so MI50s 1..4 never contend):
+- Execution group ``rocm-numa1`` (NUMA 1, sequential so MI50s never contend):
   - Lane ``4xmi50`` (ROCm TP=4, ``ROCR_VISIBLE_DEVICES=1,2,3,4``, port 19080):
-    ``Qwen3.8-Flash-Next-UD-Q4_K_XL`` (+ shared Q8_0 MTP predictor for serving/benchmarks)
+    ``Qwen3.8-Flash-Next-UD-Q4_K_XL`` (+ shared Q8_0 MTP predictor)
   - Lane ``8xmi50`` (ROCm PP 4+4, ``ROCR_VISIBLE_DEVICES=1,2,3,4,6,7,8,9``, port 19082):
     ``Qwen3.8-Flash-Next-Q8_0`` (+ shared Q8_0 MTP predictor, 256K context, ``--kv-cache-precision fp16``)
+  - Lane ``qwen4-35b-4xmi50`` (ROCm TP=4, ``ROCR_VISIBLE_DEVICES=1,2,3,4``, port 19083):
+    ``Qwen4-35B-A3B-UD-Q4_K_XL`` (built-in MTP, 64K context)
+  - Lane ``qwen4-35b-1xmi50`` (ROCm single-GPU, ``ROCR_VISIBLE_DEVICES=1``, port 19084):
+    ``Qwen4-35B-A3B-UD-Q4_K_XL`` (built-in MTP, 64K context)
 - Execution group ``cuda-numa0`` (NUMA 0, concurrent in parallel with ``rocm-numa1``):
   - Lane ``2x3090`` (CUDA TP=2, port 19081):
     ``Qwen3.8-Flash-Next-UD-IQ1_M`` (+ shared Q8_0 MTP predictor, ``--kv-cache-precision q8_1``)
+  - Lane ``qwen4-35b-2x3090`` (CUDA TP=2, port 19085):
+    ``Qwen4-35B-A3B-UD-Q4_K_XL`` (built-in MTP, 64K context)
+  - Lane ``qwen4-35b-1x3090`` (CUDA single-GPU, port 19086):
+    ``Qwen4-35B-A3B-UD-IQ3_S`` (built-in MTP, 64K context)
 
 Disjoint hardware execution groups run concurrently in separate threads using
 disjoint GPU passthrough, ports, driver containers, and output directories;
-lanes sharing MI50 GPUs run strictly sequentially inside ``rocm-numa1``. Each lane runs:
+lanes sharing GPUs run strictly sequentially inside their execution group. Each lane runs:
 1. Full-vocabulary FP64 KLD report against independent CPU/FP32 PyTorch/HF
    frozen-history references via ``/usr/local/bin/llaminar_model_kld_canary``
    inside the immutable published runtime image (with byte-identical reset proof).
@@ -207,7 +215,8 @@ def ensure_frozen_kld_reference(
     """Reuse or generate the content-addressed CPU/FP32 PyTorch/HF reference pack for this quant."""
     panel_path = ROOT / "scripts/ci/qfn_accuracy_prompts.json"
     ref_key = _reference_cache_key(model_path, panel_path)
-    dest = ref_cache_root / f"{lane.quant_name}-{ref_key[:16]}"
+    prefix = f"{lane.quant_name}" if lane.model_family == "qfn" else f"{lane.model_family}-{lane.quant_name}"
+    dest = ref_cache_root / f"{prefix}-{ref_key[:16]}"
     ref_json = dest / "reference.json"
     cand_json = dest / "reference-candidate.json"
     if ref_json.is_file() and cand_json.is_file():
@@ -324,35 +333,52 @@ def run_lane_kld(
     described = json.loads(described_raw)
     write_json(kld_dir / "described-config.json", described)
 
-    # 3. Assemble schema-2 KLD workload bound to exact source/reference metadata.
-    topology = {
-        "id": f"rc-{lane.lane_id}-{lane.strategy}",
-        "backend": lane.backends.lower(),
-        "canonical_cell": f"rc_qfn_{lane.lane_id}",
-        "expected_config": described["config"],
-        "runtime_config_digest": described["runtime_config_digest"],
-        "engine_argv": described["engine_argv"],
-        "arithmetic": described["qfn_arithmetic_intent"],
-    }
-    corpus = {
-        "schema": "llaminar.model-kld-corpus.v2",
-        "metric": "full_vocabulary_fp32_kl_reference_candidate_temperature1_v1",
-        "temperature": 1,
-        "vocabulary": ref_cand["vocabulary"],
-        "source": ref_cand["source"],
-        "histories": ref_cand["histories"],
-        "reference": ref_cand["reference"],
-        "reset_control": {
-            "history_id": "original-nine",
-            "replay_id": "original-nine-reset",
-        },
-        "topologies": [topology],
-    }
-    workload = {
-        "schema": "llaminar.model-kld-workload.v2",
-        "corpus": corpus,
-        "topology_id": topology["id"],
-    }
+    # 3. Assemble KLD workload bound to exact source/reference metadata.
+    if lane.kld_workload_schema == "llaminar.qwen4exp-frozen-history.v1":
+        workload = {
+            "schema": "llaminar.qwen4exp-frozen-history.v1",
+            "model": str(model_path),
+            "vocabulary": ref_cand["vocabulary"],
+            "cases": [
+                {
+                    "id": hist["id"],
+                    "context_group": hist["context_group"],
+                    "prompt_ids": hist["prompt_ids"],
+                    "continuation_ids": hist["continuation_ids"],
+                    "decode_rows": hist["decode_rows"],
+                }
+                for hist in ref_cand["histories"]
+            ],
+        }
+    else:
+        topology = {
+            "id": f"rc-{lane.lane_id}-{lane.strategy}",
+            "backend": lane.backends.lower(),
+            "canonical_cell": f"rc_qfn_{lane.lane_id}",
+            "expected_config": described["config"],
+            "runtime_config_digest": described["runtime_config_digest"],
+            "engine_argv": described["engine_argv"],
+            "arithmetic": described["qfn_arithmetic_intent"],
+        }
+        corpus = {
+            "schema": "llaminar.model-kld-corpus.v2",
+            "metric": "full_vocabulary_fp32_kl_reference_candidate_temperature1_v1",
+            "temperature": 1,
+            "vocabulary": ref_cand["vocabulary"],
+            "source": ref_cand["source"],
+            "histories": ref_cand["histories"],
+            "reference": ref_cand["reference"],
+            "reset_control": {
+                "history_id": "original-nine",
+                "replay_id": "original-nine-reset",
+            },
+            "topologies": [topology],
+        }
+        workload = {
+            "schema": "llaminar.model-kld-workload.v2",
+            "corpus": corpus,
+            "topology_id": topology["id"],
+        }
     workload_path = kld_dir / "workload.json"
     write_json(workload_path, workload)
 
@@ -514,7 +540,22 @@ def execute_score_kld_inner(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    proofs = obs.get("proofs") or {}
+    if obs.get("schema") == "llaminar.qwen4exp-frozen-observation.v1":
+        reset_by_id = {c["history_id"]: c for c in (obs.get("reset_cases") or [])}
+        all_reset_equal = (
+            obs.get("reset_byte_equal") is True
+            and len(reset_by_id) == len(ref_cand["histories"])
+            and all(reset_by_id.get(h["id"], {}).get("byte_equal") is True for h in ref_cand["histories"])
+        )
+        proofs = {
+            "source_authenticated": bool(obs.get("actual_rank_plan")),
+            "production_path_authenticated": bool(obs.get("actual_config")),
+            "publication_authenticated": len(cand_cases) == len(ref_cand["histories"]),
+            "native_retired": obs.get("native_retired") is True,
+            "reset_byte_equal": all_reset_equal,
+        }
+    else:
+        proofs = obs.get("proofs") or {}
     print(f"[rc-cert][{lane.lane_id}] KLD proofs: {proofs}", flush=True)
     all_proofs_ok = all(
         proofs.get(k) is True
@@ -572,7 +613,7 @@ def run_lane_benchmark(
     runtime_image: str,
     revision: str,
     model_path: Path,
-    mtp_path: Path,
+    mtp_path: Path | None,
     lane_dir: Path,
 ) -> dict:
     """Run all three production benchmark modes (MTP Off, Dynamic MTP Prose, Dynamic MTP Code)."""
@@ -588,12 +629,17 @@ def run_lane_benchmark(
         mode_dir = bench_dir / mode.mode_id
         mode_dir.mkdir(parents=True, exist_ok=True)
         prompt = contract.RC_BENCHMARK_PROMPTS[mode.prompt_kind]
-        mounts = docker_paths.mounts([
-            (model_path.parent, "/model", True),
-            (mtp_path.parent, "/mtp", True),
-            (mode_dir, "/benchmark-output", False),
-        ])
-        mtp_args = ["--mtp-model", f"/mtp/{mtp_path.name}"] if mode.mtp_enabled else ["--no-mtp"]
+        mount_pairs = [(model_path.parent, "/model", True)]
+        if mtp_path is not None:
+            mount_pairs.append((mtp_path.parent, "/mtp", True))
+        mount_pairs.append((mode_dir, "/benchmark-output", False))
+        mounts = docker_paths.mounts(mount_pairs)
+        if not mode.mtp_enabled:
+            mtp_args = ["--no-mtp"]
+        elif mtp_path is not None:
+            mtp_args = ["--mtp-model", f"/mtp/{mtp_path.name}"]
+        else:
+            mtp_args = []
         cmd = [
             "docker", "run", "--rm", "--name",
             f"llaminar-rc-bench-{lane.lane_id}-{mode.mode_id}-{uuid.uuid4().hex[:8]}",
@@ -656,7 +702,7 @@ def run_lane_opencode(
     revision: str,
     models_root: Path,
     model_path: Path,
-    mtp_path: Path,
+    mtp_path: Path | None,
     lane_dir: Path,
 ) -> dict:
     """Run ten-phase OpenCode stress test inside an isolated lane suite-driver container."""
@@ -723,7 +769,7 @@ def execute_opencode_lane_inner(args: argparse.Namespace) -> int:
 
     lane = next(item for item in contract.RC_QFN_LANES if item.lane_id == args.lane)
     model_path = (args.models / lane.model_relpath).resolve(strict=True)
-    mtp_path = (args.models / lane.mtp_relpath).resolve(strict=True)
+    mtp_path = (args.models / lane.mtp_relpath).resolve(strict=True) if lane.mtp_relpath else None
     config = lane.coding_configuration(model_path)
     app_dir = args.output.resolve() / "app-cell"
     cell = CodingCell(
@@ -799,7 +845,7 @@ def run_one_lane(
     lane_dir = output / lane.lane_id
     lane_dir.mkdir(parents=True, exist_ok=True)
     model_path = (models_root / lane.model_relpath).resolve(strict=True)
-    mtp_path = (models_root / lane.mtp_relpath).resolve(strict=True)
+    mtp_path = (models_root / lane.mtp_relpath).resolve(strict=True) if lane.mtp_relpath else None
     print(f"[rc-cert][{lane.lane_id}] START ({lane.display_name})", flush=True)
     try:
         kld = run_lane_kld(
@@ -900,7 +946,7 @@ def execute_certify(args: argparse.Namespace) -> int:
     driver_image = build_driver_for_runtime(avx512, output)
     pytorch_image = ensure_pytorch_reference_image(output)
 
-    # Execute disjoint hardware groups IN PARALLEL (rocm-numa1: 4xmi50 -> 8xmi50 || cuda-numa0: 2x3090).
+    # Execute disjoint hardware groups IN PARALLEL (rocm-numa1 || cuda-numa0).
     started = time.time()
     models_root = args.models.resolve(strict=True)
     ref_cache_root = args.reference_cache.resolve()

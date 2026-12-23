@@ -879,10 +879,18 @@ __device__ __forceinline__ void selectedAttentionFP16Tiles33PostRotaryBody(const
     const unsigned tid = threadIdx.x;
     const unsigned wave = tid >> 6;
     const unsigned lane = tid & 63u;
-    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int head = group + int(wave) - p.query_head_start;
-    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
-    const int kvHead = group / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int firstSlot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = firstSlot + int(blockIdx.y);
+    const int kvGroup = slot / sub;
+    const int subIdx = slot % sub;
+    const int group = kvGroup * gqa + subIdx * GroupHeads;
+    const int groupEnd = min(group + GroupHeads, (kvGroup + 1) * gqa);
+    const int globalHead = group + int(wave);
+    const int head = globalHead - p.query_head_start;
+    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (globalHead < groupEnd) && (head >= 0) && (head < p.query_heads);
+    const int kvHead = kvGroup - p.kv_head_start;
     const int total = p.selected_count[row];
     require(total > 0 && total <= QwenSparseSelected);
     const int visible = r.prefix_tokens + row + 1;
@@ -1226,20 +1234,35 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     const unsigned wave = tid >> 6;
     const unsigned lane = tid & 63u;
 #if defined(__HIP_DEVICE_COMPILE__)
-    const int group = __builtin_amdgcn_readfirstlane((p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads);
-    const int kvHead = __builtin_amdgcn_readfirstlane(group / 12 - p.kv_head_start);
+    const int gqa = __builtin_amdgcn_readfirstlane(p.gqa_group_size);
+    const int sub = __builtin_amdgcn_readfirstlane((gqa + GroupHeads - 1) / GroupHeads);
+    const int firstSlot = __builtin_amdgcn_readfirstlane((p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads);
+    const int slot = __builtin_amdgcn_readfirstlane(firstSlot + int(blockIdx.y));
+    const int kvGroup = __builtin_amdgcn_readfirstlane(slot / sub);
+    const int subIdx = __builtin_amdgcn_readfirstlane(slot % sub);
+    const int group = __builtin_amdgcn_readfirstlane(kvGroup * gqa + subIdx * GroupHeads);
+    const int groupEnd = __builtin_amdgcn_readfirstlane(min(group + GroupHeads, (kvGroup + 1) * gqa));
+    const int kvHead = __builtin_amdgcn_readfirstlane(kvGroup - p.kv_head_start);
     const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
     const int visible = __builtin_amdgcn_readfirstlane(r.prefix_tokens + row + 1);
     const int first = __builtin_amdgcn_readfirstlane(int(blockIdx.z) * 64);
 #else
-    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int kvHead = group / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int firstSlot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = firstSlot + int(blockIdx.y);
+    const int kvGroup = slot / sub;
+    const int subIdx = slot % sub;
+    const int group = kvGroup * gqa + subIdx * GroupHeads;
+    const int groupEnd = min(group + GroupHeads, (kvGroup + 1) * gqa);
+    const int kvHead = kvGroup - p.kv_head_start;
     const int total = p.selected_count[row];
     const int visible = r.prefix_tokens + row + 1;
     const int first = int(blockIdx.z) * 64;
 #endif
-    const int head = group + int(wave) - p.query_head_start;
-    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
+    const int globalHead = group + int(wave);
+    const int head = globalHead - p.query_head_start;
+    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (globalHead < groupEnd) && (head >= 0) && (head < p.query_heads);
     require(total > 0 && total <= QwenSparseSelected);
     const bool allVisible = (total == visible);
     if (first >= total)
@@ -1615,14 +1638,22 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
     const int row = int(blockIdx.x), lane = int(threadIdx.x) % 64;
     const int wave = int(threadIdx.x) / 64;
     if (row >= r.live_rows) return;
-    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int head = group + wave - p.query_head_start;
-    const bool owned = head >= 0 && head < p.query_heads;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int firstSlot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = firstSlot + int(blockIdx.y);
+    const int kvGroup = slot / sub;
+    const int subIdx = slot % sub;
+    const int group = kvGroup * gqa + subIdx * GroupHeads;
+    const int groupEnd = min(group + GroupHeads, (kvGroup + 1) * gqa);
+    const int globalHead = group + wave;
+    const int head = globalHead - p.query_head_start;
+    const bool owned = (globalHead < groupEnd) && (head >= 0) && (head < p.query_heads);
     // A whole wave owns one global head. Arithmetic can skip unowned waves,
     // but all CTA threads retain cooperative KV transfers and CTA barriers.
     // Query and probability rows are wave-private, so no live head consumes
     // an unowned wave's unauthored arithmetic or probability storage.
-    const int kvHead = group / 12 - p.kv_head_start;
+    const int kvHead = kvGroup - p.kv_head_start;
     const int total = p.selected_count[row];
     require(total > 0 && total <= QwenSparseSelected);
     // Valid sorted unique membership covering every visible token is identity.
@@ -1870,10 +1901,18 @@ __global__ __launch_bounds__(64 * GroupHeads, 2) void selectedAttentionFP16Prefi
 
     const int lane = int(threadIdx.x) & 63;
     const int wave = int(threadIdx.x) >> 6;
-    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int head = group + wave - p.query_head_start;
-    const bool owned = head >= 0 && head < p.query_heads;
-    const int kvHead = group / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int firstSlot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = firstSlot + int(blockIdx.y);
+    const int kvGroup = slot / sub;
+    const int subIdx = slot % sub;
+    const int group = kvGroup * gqa + subIdx * GroupHeads;
+    const int groupEnd = min(group + GroupHeads, (kvGroup + 1) * gqa);
+    const int globalHead = group + wave;
+    const int head = globalHead - p.query_head_start;
+    const bool owned = (globalHead < groupEnd) && (head >= 0) && (head < p.query_heads);
+    const int kvHead = kvGroup - p.kv_head_start;
     const int first = DirectOutput ? 0 : (int(blockIdx.z) * 64);
 
     int totals_cnt[BQ];
@@ -2521,10 +2560,11 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
     const int part = (Parts == 1) ? 0 : __builtin_amdgcn_readfirstlane(int(blockIdx.z));
     if (head >= p.query_heads) return;
 
+    const int gqa = p.gqa_group_size;
     const int globalHead = p.query_head_start + head;
-    const int kvGroup = globalHead / 12;
+    const int kvGroup = globalHead / gqa;
     const int kvHead = kvGroup - p.kv_head_start;
-    const bool firstConsumer = (globalHead == max(kvGroup * 12, p.query_head_start));
+    const bool firstConsumer = (globalHead == max(kvGroup * gqa, p.query_head_start));
 
     if (r0 < 0 || r0 >= r.live_rows)
     {
@@ -3068,8 +3108,8 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
     // all live qBlks of each KV group in heavy-first hardware dispatch order (`hwBlk = liveQBlks - 1 - qBlk`)
     // to eliminate qBlk-boundary stragglers and wave-tail imbalance.
     {
-        const int grpLo = __builtin_amdgcn_readfirstlane(max(0, kvGroup * 12 - p.query_head_start));
-        const int grpHi = __builtin_amdgcn_readfirstlane(min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start));
+        const int grpLo = __builtin_amdgcn_readfirstlane(max(0, kvGroup * gqa - p.query_head_start));
+        const int grpHi = __builtin_amdgcn_readfirstlane(min(p.query_heads, (kvGroup + 1) * gqa - p.query_head_start));
         const int gSize = __builtin_amdgcn_readfirstlane(grpHi - grpLo);
         const int localH = __builtin_amdgcn_readfirstlane(head - grpLo);
         const int liveQBlks = __builtin_amdgcn_readfirstlane((r.live_rows + BM - 1) / BM);
@@ -3920,11 +3960,12 @@ void selectedAttentionFP16PrefillFA2Sparse1Row(QwenSparseAttention p)
                     static_cast<std::uint64_t>(p.kv.keys.token_stride_bytes) < kFA2SparseMaxOff32Bytes);
     }
 
-    const int firstKvGroup = p.query_head_start / 12;
+    const int gqa = __builtin_amdgcn_readfirstlane(p.gqa_group_size);
+    const int firstKvGroup = p.query_head_start / gqa;
     const int kvGroup = __builtin_amdgcn_readfirstlane(firstKvGroup + int(blockIdx.x));
     const int kvHead = __builtin_amdgcn_readfirstlane(kvGroup - p.kv_head_start);
-    const int grpLo = __builtin_amdgcn_readfirstlane(max(0, kvGroup * 12 - p.query_head_start));
-    const int grpHi = __builtin_amdgcn_readfirstlane(min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start));
+    const int grpLo = __builtin_amdgcn_readfirstlane(max(0, kvGroup * gqa - p.query_head_start));
+    const int grpHi = __builtin_amdgcn_readfirstlane(min(p.query_heads, (kvGroup + 1) * gqa - p.query_head_start));
     const int gSize = __builtin_amdgcn_readfirstlane(grpHi - grpLo);
     if (gSize <= 0)
         return;
@@ -4633,8 +4674,15 @@ void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
     const int tid = fa2FreshTid();
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lane = tid & 63;
-    const int group = __builtin_amdgcn_readfirstlane((p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads);
-    const int kvHead = __builtin_amdgcn_readfirstlane(group / 12 - p.kv_head_start);
+    const int gqa = __builtin_amdgcn_readfirstlane(p.gqa_group_size);
+    const int sub = __builtin_amdgcn_readfirstlane((gqa + GroupHeads - 1) / GroupHeads);
+    const int firstSlot = __builtin_amdgcn_readfirstlane((p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads);
+    const int slot = __builtin_amdgcn_readfirstlane(firstSlot + int(blockIdx.y));
+    const int kvGroup = __builtin_amdgcn_readfirstlane(slot / sub);
+    const int subIdx = __builtin_amdgcn_readfirstlane(slot % sub);
+    const int group = __builtin_amdgcn_readfirstlane(kvGroup * gqa + subIdx * GroupHeads);
+    const int groupEnd = __builtin_amdgcn_readfirstlane(min(group + GroupHeads, (kvGroup + 1) * gqa));
+    const int kvHead = __builtin_amdgcn_readfirstlane(kvGroup - p.kv_head_start);
     const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
     const int visible = __builtin_amdgcn_readfirstlane(r.prefix_tokens + row + 1);
     const int first = __builtin_amdgcn_readfirstlane(int(blockIdx.z) * 64);
@@ -4649,8 +4697,9 @@ void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
 #pragma unroll
             for (int i = 0; i < 3; ++i)
             {
-                const int head = group + hBase + i - p.query_head_start;
-                if (head >= 0 && head < p.query_heads)
+                const int globalHead = group + hBase + i;
+                const int head = globalHead - p.query_head_start;
+                if (globalHead < groupEnd && head >= 0 && head < p.query_heads)
                 {
                     auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
                     partial.maximum = -INFINITY;
@@ -4727,8 +4776,9 @@ void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
 #pragma unroll
     for (int i = 0; i < 3; ++i)
     {
-        const int head = group + hBase + i - p.query_head_start;
-        if (head >= 0 && head < p.query_heads)
+        const int globalHead = group + hBase + i;
+        const int head = globalHead - p.query_head_start;
+        if (globalHead < groupEnd && head >= 0 && head < p.query_heads)
         {
             const float *qptr = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
             const float2 lo = *reinterpret_cast<const float2 *>(qptr + lane * 2);
@@ -4982,7 +5032,7 @@ void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
     {
         const int globalHead = group + hBase + i;
         const int head = globalHead - p.query_head_start;
-        if (head >= 0 && head < p.query_heads)
+        if (globalHead < groupEnd && head >= 0 && head < p.query_heads)
         {
             float maximum = -INFINITY, denominator = 0.0f;
             const float nextMax = fmaxf(maximum, tileMax[i]);
@@ -5016,8 +5066,7 @@ void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
             {
                 partial.maximum = maximum;
                 partial.denominator = denominator;
-                const int g6Start = (globalHead / 6) * 6;
-                const bool firstConsumer = (globalHead == max(g6Start, p.query_head_start));
+                const bool firstConsumer = (globalHead == max(group, p.query_head_start));
                 partial.key_elements = firstConsumer ? count * 256 : 0;
                 partial.value_elements = firstConsumer ? count * 256 : 0;
             }

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 ## @file promote_rc_release.py
 # @brief Revalidate parallel QFN RC certification, tag all 3 vetted GHCR images, publish full release, and untag the RC.
-"""Revalidate parallel QFN RC certification, tag all 3 vetted GHCR images, publish full release, and untag the RC.
+"""Revalidate parallel QFN + Qwen4-35B-A3B RC certification, tag all 3 vetted GHCR images, publish full release, and untag the RC.
 
 This promoter runs only after ``run_rc_qfn_certification.py`` succeeds across
-all three Xeon hardware lanes (``4xmi50``, ``8xmi50``, and ``2x3090``). It never
-rebuilds an image or weakens a gate:
+all configured Xeon hardware lanes (QFN ``4xmi50``, ``8xmi50``, ``2x3090`` and
+Qwen4-35B-A3B ``qwen4-35b-4xmi50``, ``qwen4-35b-1xmi50``, ``qwen4-35b-2x3090``,
+``qwen4-35b-1x3090``). It never rebuilds an image or weakens a gate:
 1. Revalidates protected ``master`` ancestry, all 3 GHCR image identities
-   (``AVX512``, ``AVX2``, ``ARM64``), and all 9 lane reports (KLD, benchmark,
+   (``AVX512``, ``AVX2``, ``ARM64``), and every lane's reports (KLD, benchmark,
    and 10-phase OpenCode stress on every lane).
 2. Aliases the exact already-published GHCR image digests to ``<tag>``,
    ``<tag>-avx2``, and ``<tag>-arm64`` via ``docker buildx imagetools create``.

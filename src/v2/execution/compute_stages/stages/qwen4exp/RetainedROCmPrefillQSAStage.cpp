@@ -1732,6 +1732,7 @@ bool lowerRetainedROCmPrefillQSA(
                 .members = std::move(members),
                 .terminal = pre_terminal,
                 .replacement = std::make_unique<RetainedROCmPrefillQSAPreStage>(std::move(pre_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             if (prepool_qsa_keys && indexer_stage_mut)
                 indexer_stage_mut->enablePrepooledRawKeys();
@@ -1772,6 +1773,7 @@ bool lowerRetainedROCmPrefillQSA(
                 .members = std::move(post_members),
                 .terminal = post_terminal,
                 .replacement = std::make_unique<RetainedROCmPrefillQSAPostStage>(std::move(post_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             post_lowered = true;
         }
@@ -1903,6 +1905,7 @@ bool lowerRetainedROCmPrefillPLE(
             .members = std::move(members),
             .terminal = terminal,
             .replacement = std::make_unique<RetainedROCmPrefillPLEStage>(std::move(decl)),
+            .capture_policy = graph.defaultLocalRegionCapturePolicy(),
         });
         return true;
     }

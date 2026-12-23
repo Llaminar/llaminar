@@ -73,6 +73,9 @@ namespace llaminar2::cpu::native_quantised
         /// Whether format uses 256-element superblocks
         bool is_superblock = false;
 
+        /// First logical block's phase within its source 256-element superblock (0..7).
+        uint8_t superblock_phase = 0;
+
         /// Physical prepared encoding consumed by serial and grouped kernels.
         CPUNativeQuantisedEncoding encoding = CPUNativeQuantisedEncoding::SignedInt8SingleScale;
 
@@ -189,6 +192,7 @@ namespace llaminar2::cpu::native_quantised
                 .source = {.codebook_id = codebook_id, .is_superblock = is_superblock, .present = true},
                 .encoding = encoding, .numerical_policy = numerical_policy,
                 .is_asymmetric = is_asymmetric,
+                .superblock_phase = superblockCoded() ? static_cast<std::uint8_t>(superblock_phase & 7u) : std::uint8_t{0},
             };
         }
 
@@ -279,8 +283,10 @@ namespace llaminar2::cpu::native_quantised
         /** @return Block/header addressing of this matrix (superblock-aligned). */
         [[nodiscard]] CPUNativeQuantisedBlockGeometry geometry() const noexcept
         {
-            return {.block_stride = std::size_t(interleaved_block_stride), .header_bytes = superblockHeaderBytes(),
-                    .blocks_per_row = std::size_t(blocks_per_row)};
+            const std::size_t header = superblockHeaderBytes();
+            return {.block_stride = std::size_t(interleaved_block_stride), .header_bytes = header,
+                    .blocks_per_row = std::size_t(blocks_per_row),
+                    .phase = header ? std::size_t(superblock_phase & 7u) : 0u};
         }
         /** @return Byte offset of block (c, kb). */
         [[nodiscard]] std::size_t blockOffset(int c, int kb) const noexcept

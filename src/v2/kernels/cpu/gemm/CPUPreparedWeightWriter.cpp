@@ -142,7 +142,8 @@ struct CPUPreparedWeightWriter::Impl {
   native_packed=prepared_format && (spec.destination_precision==WeightPrecision::NATIVE || q8_conversion) && spec.consumer==CPUWeightConsumer::PreparedGemm;
   if(native_packed) {
    if(final_rows>size_t(std::numeric_limits<int>::max()) || final_columns>size_t(std::numeric_limits<int>::max()))throw std::overflow_error("CPU GEMM final dimensions exceed native ABI");
-   cpu::native_quantised::initializeNativeWindowOutput(*prepared_format,int(final_rows),int(final_columns),placement,packed);
+   const uint8_t sb_phase=spec.columns?uint8_t(spec.columns->firstBlock()%8):uint8_t{0};
+   cpu::native_quantised::initializeNativeWindowOutput(*prepared_format,int(final_rows),int(final_columns),placement,packed,sb_phase);
    return;
   }
   final_type=g.original_type;

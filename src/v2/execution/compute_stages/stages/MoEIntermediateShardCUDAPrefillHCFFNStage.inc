@@ -130,18 +130,26 @@ struct CUDAPrefillHCFFNDeclaration
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
     std::optional<CUDAMappedAbsorbedDispatchLanes> mapped_dispatch;
     std::optional<MoECanonicalRouteReduceStage::Params> peer_route_publish;
+
+    // Optional Single-GPU full-local MoE compute fields (used when binding == nullptr && !apportioned_compute):
+    std::optional<MoEExpertComputeStage::Params> single_gpu_compute;
+    TensorBase *single_gpu_routed_out = nullptr;
+    BufferId single_gpu_routed_out_buffer_id = BufferId::MOE_COMBINED_OUTPUT;
 };
 
 class CUDARetainedPrefillHCFFNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
 {
 public:
     explicit CUDARetainedPrefillHCFFNStage(CUDAPrefillHCFFNDeclaration decl)
-        : IComputeStage(decl.binding ? decl.binding->device() : decl.apportioned_compute->device_id),
+        : IComputeStage(decl.binding ? decl.binding->device()
+                        : (decl.single_gpu_compute ? decl.single_gpu_compute->device_id
+                                                   : decl.apportioned_compute->device_id)),
           decl_(std::move(decl))
     {
-        const bool is_apportioned = !decl_.binding && decl_.apportioned_compute.has_value();
-        if (!decl_.binding && !is_apportioned)
-            throw std::invalid_argument("CUDARetainedPrefillHCFFN requires binding or apportioned_compute");
+        const bool is_apportioned = !decl_.binding && !decl_.single_gpu_compute && decl_.apportioned_compute.has_value();
+        const bool is_single_gpu = !decl_.binding && !decl_.apportioned_compute && decl_.single_gpu_compute.has_value();
+        if (!decl_.binding && !is_apportioned && !is_single_gpu)
+            throw std::invalid_argument("CUDARetainedPrefillHCFFN requires binding, single_gpu_compute, or apportioned_compute");
 
         hc_prefix_desc_.emplace(PrefillHCPrefixDescriptor{
             .site_kind = PrefillSPHCSiteKind::HCFFN,
@@ -172,7 +180,7 @@ public:
     {
         const int H = modelColumns();
         return !admission_.has_value() && !skip_hc_prefix_ &&
-               (decl_.binding != nullptr || decl_.apportioned_compute.has_value()) &&
+               (decl_.binding != nullptr || decl_.single_gpu_compute.has_value() || decl_.apportioned_compute.has_value()) &&
                (H > 0) && ((H % 32) == 0) &&
                (decl_.low_rank > 0) &&
                (decl_.read.output.tensor != nullptr);
@@ -404,6 +412,8 @@ public:
             throw std::runtime_error("CUDARetainedPrefillHCFFN failed to export shared expert operands");
         inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
 
+        if (decl_.single_gpu_compute)
+            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream);
         IMoERuntimeTable *const rt = runtimeTable();
         inv.runtime_layer = rt ? rt->deviceLayerState(layer) : nullptr;
         if (!inv.runtime_layer)
@@ -462,6 +472,57 @@ public:
                 inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
                 inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
             }
+        }
+        else if (decl_.single_gpu_compute)
+        {
+            const auto &c = *decl_.single_gpu_compute;
+            inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.gate.gate_inp));
+            inv.record_prefill_demand = false;
+            for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
+            {
+                if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
+                    continue;
+                DeviceMoEExpertDescriptor desc{};
+                if (!exportDeviceMoEExpertWeightDescriptors(
+                        c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
+                        H, Fr, desc) ||
+                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN SingleGPU requires NativeQuantised experts");
+                if (desc.gate.valid())
+                {
+                    saw_valid_gu = true;
+                    gu_mask |= (1ull << desc.gate.codebook_id);
+                    if ((desc.gate.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+                }
+                if (desc.up.valid())
+                {
+                    saw_valid_gu = true;
+                    gu_mask |= (1ull << desc.up.codebook_id);
+                    if ((desc.up.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+                }
+                if (desc.down.valid())
+                    dn_mask |= (1ull << desc.down.codebook_id);
+            }
+            if (!saw_valid_gu)
+            {
+                gu_all_coded = false;
+                gu_mask = (1ull << 19);
+                dn_mask = (1ull << 19);
+            }
+            if (c.canonical_route_contributions)
+            {
+                inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
+            }
+            else
+            {
+                const std::size_t base_scratch = cuda_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
+                    M, H, decl_.low_rank, decl_.router.num_experts, K, Fr, decl_.shared.intermediate);
+                const std::size_t aligned_base = (base_scratch + 63u) & ~std::size_t(63u);
+                inv.route_partials = reinterpret_cast<float *>(
+                    static_cast<std::uint8_t *>(scratch_->data()) + aligned_base);
+            }
+            inv.routed_out = static_cast<float *>(decl_.single_gpu_routed_out->gpu_data_ptr());
+            inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
         }
         else
         {
@@ -739,7 +800,7 @@ public:
                 .record_prefill_demand = record_prefill_demand ? std::uint8_t{1u} : std::uint8_t{0u},
                 .skip_nonlocal_zero = (d_peer_publish != nullptr) ? std::uint8_t{1u} : std::uint8_t{0u},
                 .direct_peer_shared_down =
-                    (inv.shared_intermediate > 0 && decl_.shared.output &&
+                    (M <= 16 && inv.shared_intermediate > 0 && decl_.shared.output &&
                      peer_shared_ptr != nullptr && d_peer_publish != nullptr && peer_has_shared_payload)
                         ? std::uint8_t{1u}
                         : std::uint8_t{0u},
@@ -749,6 +810,18 @@ public:
                      decl_.peer_route_publish->node_local_route_ownership ==
                          MoENodeLocalRouteOwnership::ContinuationCohort &&
                      K > 0 && K <= 32 && inv.routing_weights_out != nullptr)
+                        ? std::uint8_t{1u}
+                        : std::uint8_t{0u},
+                .prefill_peer_fp16 =
+                    (M > 16 && decl_.peer_route_publish &&
+                     decl_.peer_route_publish->node_local_route_ownership ==
+                         MoENodeLocalRouteOwnership::ContinuationCohort &&
+                     (H & 3) == 0 &&
+                     fp32SumUsesFP16Transport(
+                         debugEnv().allreduce_precision,
+                         static_cast<std::size_t>(M) * static_cast<std::size_t>(H),
+                         static_cast<std::size_t>(H),
+                         debugEnv().allreduce_fp16_min_elements))
                         ? std::uint8_t{1u}
                         : std::uint8_t{0u},
             };
@@ -813,7 +886,18 @@ public:
         auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
         if (!isOverlayMode())
         {
-            mix(decl_.binding->signature);
+            if (decl_.binding)
+                mix(decl_.binding->signature);
+            else
+            {
+                mix(0x53475055ull);
+                mix(static_cast<std::uint64_t>(layerIndex()));
+                mix(static_cast<std::uint64_t>(rowsCount()));
+                mix(static_cast<std::uint64_t>(modelColumns()));
+                mix(static_cast<std::uint64_t>(routedIntermediate()));
+                mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_compute->canonical_route_contributions));
+                mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_routed_out));
+            }
             mix(reinterpret_cast<std::uintptr_t>(decl_.gate.combined_output));
             mix(reinterpret_cast<std::uintptr_t>(decl_.gate.gate_inp));
         }
@@ -899,12 +983,17 @@ private:
                (decl_.binding != nullptr && decl_.binding->local_result == LocalResult::RouteSlots);
     }
 
-    int rowsCount() const noexcept { return decl_.binding ? decl_.binding->params.rows : decl_.apportioned_compute->seq_len; }
-    int modelColumns() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.modelColumns()) : decl_.apportioned_compute->d_model; }
-    int routedIntermediate() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.localIntermediateColumns()) : decl_.apportioned_compute->expert_intermediate; }
-    int topKCount() const noexcept { return decl_.binding ? decl_.binding->params.top_k : decl_.apportioned_compute->top_k; }
-    int layerIndex() const noexcept { return decl_.binding ? decl_.binding->layer : decl_.apportioned_compute->layer_idx; }
-    IMoERuntimeTable *runtimeTable() const noexcept { return decl_.binding ? static_cast<IMoERuntimeTable *>(decl_.binding->params.runtime) : decl_.apportioned_compute->moe_runtime_table; }
+    const MoEExpertComputeStage::Params &computeDecl() const noexcept
+    {
+        return decl_.single_gpu_compute ? *decl_.single_gpu_compute : *decl_.apportioned_compute;
+    }
+
+    int rowsCount() const noexcept { return decl_.binding ? decl_.binding->params.rows : computeDecl().seq_len; }
+    int modelColumns() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.modelColumns()) : computeDecl().d_model; }
+    int routedIntermediate() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.localIntermediateColumns()) : computeDecl().expert_intermediate; }
+    int topKCount() const noexcept { return decl_.binding ? decl_.binding->params.top_k : computeDecl().top_k; }
+    int layerIndex() const noexcept { return decl_.binding ? decl_.binding->layer : computeDecl().layer_idx; }
+    IMoERuntimeTable *runtimeTable() const noexcept { return decl_.binding ? static_cast<IMoERuntimeTable *>(decl_.binding->params.runtime) : computeDecl().moe_runtime_table; }
 
     std::size_t totalScratchBytes() const noexcept
     {
@@ -914,7 +1003,11 @@ private:
         const std::size_t overlay_tail = isOverlayMode()
             ? (kCUDAPrefillOverlayMaxCtas * cuda_mapped_overlay::kRegion1OverlayCtaScratchStrideBytes + 64u)
             : 0u;
-        return base + overlay_tail;
+        const std::size_t partials_tail = (decl_.single_gpu_compute && !decl_.single_gpu_compute->canonical_route_contributions)
+            ? (64u + static_cast<std::size_t>(rowsCount()) * static_cast<std::size_t>(topKCount()) *
+                     static_cast<std::size_t>(modelColumns()) * sizeof(float))
+            : 0u;
+        return base + overlay_tail + partials_tail;
     }
 
     void validateStorage(void *stream) const
@@ -1001,9 +1094,19 @@ private:
         addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
         if (!isOverlayMode())
         {
-            const auto &p = decl_.binding->params;
-            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
-            addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+            if (decl_.binding)
+            {
+                const auto &p = decl_.binding->params;
+                addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
+                addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+            }
+            else
+            {
+                const auto &c = *decl_.single_gpu_compute;
+                if (c.canonical_route_contributions)
+                    addOutput(c.canonical_route_contributions, c.canonical_route_contributions_buffer_id, uM * uK * uH);
+                addOutput(decl_.single_gpu_routed_out, decl_.single_gpu_routed_out_buffer_id, uM * uH);
+            }
             addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
             addOutput(decl_.gate.combined_output, decl_.gate.combined_output_buffer_id, uM * uH);
             weights_.push_back(decl_.gate.gate_inp);

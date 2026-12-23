@@ -946,7 +946,7 @@ void rocmQwenSparseAttention(const QwenSparseAttention &p, hipStream_t stream)
                     p.kv.keys.token_stride_bytes == p.kv.values.token_stride_bytes &&
                     static_cast<std::uint64_t>(p.token_capacity) * p.kv.keys.token_stride_bytes <= 0x7fffffffull)
                 {
-                    const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                    const int headGroups6 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 6);
                     rocm_sparse_detail::selectedAttentionQ81PrefillFA2FD2ROCm
                         <<<dim3(p.row_capacity, headGroups6, 1), 128, 0, stream>>>(p);
                     return;
@@ -959,19 +959,19 @@ void rocmQwenSparseAttention(const QwenSparseAttention &p, hipStream_t stream)
                     }
                     else if (p.query_heads >= 12 && p.row_capacity > 8)
                     {
-                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        const int headGroups12 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 12);
                         rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 12>
                             <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                     else if (p.query_heads >= 6)
                     {
-                        const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                        const int headGroups6 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 6);
                         rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 6>
                             <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                     else if (p.query_heads >= 2)
                     {
-                        const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
+                        const int headGroups2 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 2);
                         rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 2>
                             <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
@@ -1021,12 +1021,12 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention& p, hipStream_t strea
     const auto launch = [&]<int Parts>() {
         constexpr int GroupHeads = Parts == 33 ? 6 : 4;
         constexpr int Threads = GroupHeads * 64;
-        const int headGroups = (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads;
+        const int headGroups = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, GroupHeads);
         if constexpr (Parts == 8)
         {
             if (p.row_capacity > 16 && !p.kv.key_policy.transformsOnRead())
             {
-                if ((p.query_head_start % 6) == 0 && (p.query_heads % 6) == 0)
+                if ((p.query_head_start % 6) == 0 && (p.query_heads % 6) == 0 && (p.gqa_group_size % 6) == 0)
                 {
                     const dim3 mqGrid((p.row_capacity + 3) / 4, p.query_heads / 6, Parts);
                     rocm_sparse_detail::selectedAttentionFP16PrefillMQ4Tiles<4, 6, false><<<mqGrid, 384, 0, stream>>>(p);
@@ -1074,7 +1074,7 @@ void rocmQwenSparseFP16AttentionG12(const QwenSparseAttention &p, hipStream_t st
         if (reinterpret_cast<std::uintptr_t>(bank->data) % 16 ||
             bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
             throw std::invalid_argument("rocmQwenSparseFP16AttentionG12 requires 16-byte aligned native bank rows");
-    const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+    const int kvGroups = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 12);
     rocm_sparse_detail::selectedAttentionFP16Tiles33G12<<<dim3(p.row_capacity, kvGroups, 33), 1024, 0, stream>>>(p);
     checkLaunch();
     rocm_sparse_detail::reduceAttentionPartitionsFP16_33
@@ -1113,14 +1113,15 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
             if (!p.terminal_row_only && p.token_capacity > QwenSparseSelected)
             {
                 checkLaunch();
-                const int firstKvGroup = p.query_head_start / 12;
-                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+                const int gqa = p.gqa_group_size;
+                const int firstKvGroup = p.query_head_start / gqa;
+                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / gqa;
                 const int numKvGroups = lastKvGroup - firstKvGroup + 1;
                 int maxGroupSize = 0;
                 for (int g = firstKvGroup; g <= lastKvGroup; ++g)
                 {
-                    const int lo = std::max(0, g * 12 - p.query_head_start);
-                    const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+                    const int lo = std::max(0, g * gqa - p.query_head_start);
+                    const int hi = std::min(p.query_heads, (g + 1) * gqa - p.query_head_start);
                     maxGroupSize = std::max(maxGroupSize, hi - lo);
                 }
                 // Single-head 32-bit positive byte-offset guard (overflow-safe; bit 31 guaranteed 0).
@@ -1307,13 +1308,14 @@ public:
         {
             requireStream(hipStream);
             validateQwenSparseAttention(p);
-            const int firstKvGroup = p.query_head_start / 12;
-            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+            const int gqa = p.gqa_group_size;
+            const int firstKvGroup = p.query_head_start / gqa;
+            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / gqa;
             int maxGroupSize = 0;
             for (int g = firstKvGroup; g <= lastKvGroup; ++g)
             {
-                const int lo = std::max(0, g * 12 - p.query_head_start);
-                const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+                const int lo = std::max(0, g * gqa - p.query_head_start);
+                const int hi = std::min(p.query_heads, (g + 1) * gqa - p.query_head_start);
                 maxGroupSize = std::max(maxGroupSize, hi - lo);
             }
             if (maxGroupSize > 6 && p.row_capacity >= 2)
@@ -1325,7 +1327,7 @@ public:
                     (kStride < rocm_sparse_detail::kFA2SparseMaxOff32Bytes) &&
                     (static_cast<std::uint64_t>(p.token_capacity) <
                      rocm_sparse_detail::kFA2SparseMaxOff32Bytes / static_cast<std::uint64_t>(kStride));
-                const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                const int kvGroups = qsaHeadSlotGridY(p.query_head_start, p.query_heads, gqa, 12);
                 const dim3 grid(p.row_capacity, kvGroups, 33);
                 if (useOff32)
                     rocm_sparse_detail::selectedAttentionFP16Tiles33_vQ3H<true, true><<<grid, 256, 0, hipStream>>>(p);

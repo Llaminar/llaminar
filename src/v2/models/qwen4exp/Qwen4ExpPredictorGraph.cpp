@@ -54,11 +54,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         !prepared_weight_store_ || !retainsMTPGraphCapacity(config_.mtp))
         throw std::invalid_argument("QFN shared predictor requires exact metadata, retained policy, canonical model/prepared authority and admitted arena");
     const auto *manifest = model_ctx_->loader()->predictorManifest();
-    if (!manifest || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
+    const bool has_inline_predictor = !manifest && config_.flash_next->predictorLayers() == 1;
+    if ((!manifest && !has_inline_predictor) || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
         input.first_sequence_index != 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1) ||
         !input.terminal_hidden || !input.kv_cache ||
         (input.device.is_gpu() ? !input.position_ids_device : !input.position_ids))
-        throw std::invalid_argument("QFN Dense0 composer requires an explicitly paired source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
+        throw std::invalid_argument("QFN predictor composer requires an authenticated shared or inline source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
 
     const DeviceId device = input.device;
     const auto rows = Qwen4ExpPredictorRows::admit(input.batch_size, input.seq_len, device,
@@ -67,10 +68,18 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     // adding any graph node; a native GPU count is deliberately never read here.
     rows.requireCompactCPUQuery();
     const auto &frozen = mtpBindingsForPolicy(depth, weights);
-    const auto source = LayerGraphSourceIdentity::qwen4ExpSharedPredictor(
-        static_cast<int>(config_.flash_next->mainLayers()), manifest->predictorMetadata(),
-        frozen.source_layer_index, depth, 0);
-    const auto identity = FullAttentionLayerIdentity::qwen4ExpSharedPredictor(source);
+    const auto source = manifest
+        ? LayerGraphSourceIdentity::qwen4ExpSharedPredictor(
+              static_cast<int>(config_.flash_next->mainLayers()), manifest->predictorMetadata(),
+              frozen.source_layer_index, depth, 0)
+        : LayerGraphSourceIdentity::qwen4ExpInlinePredictor(
+              static_cast<int>(config_.flash_next->mainLayers()),
+              Qwen4ExpPredictorMetadata{config_.flash_next->mainLayers(), Qwen4ExpPredictorAttention::Sparse,
+                  Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::Inline},
+              frozen.source_layer_index, depth, 0);
+    const auto identity = manifest
+        ? FullAttentionLayerIdentity::qwen4ExpSharedPredictor(source)
+        : FullAttentionLayerIdentity::qwen4ExpInlinePredictor(source);
     const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
     const auto layout = Qwen4ExpPredictorProjectionLayout::fromFrozen(
         resolveMTPShiftedKVHeadLayout(config_.mtp, config_.dense_tp_enabled, participants),
@@ -199,7 +208,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         }
         else
         {
-            const bool use_retained_m1 = qfnRetainedM1HCFFNEnabled(
+            const bool use_retained_m1 = config_.d_model == 2560 && qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan &&
                 config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&

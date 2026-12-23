@@ -3234,6 +3234,7 @@ namespace
                         .kv_heads = sel.kvHeads,
                         .query_head_start = sel.queryHeadStart,
                         .kv_head_start = sel.kvHeadStart,
+                        .gqa_group_size = sel.gqaGroupSize,
                         .arithmetic = sel.arithmetic,
                     };
                     qsa_kernels_->attention(attn_args, nullptr);

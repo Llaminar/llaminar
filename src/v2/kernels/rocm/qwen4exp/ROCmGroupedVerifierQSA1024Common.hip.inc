@@ -714,11 +714,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      * @brief Single-launch 1024-thread (60 CTAs on MI50) persistent cooperative QSA Pre-Attention
      *        (and Dense FA MTP0_rope) megakernel.
      */
-    template <int HcCB, int QkvCB>
+    template <int HcCB, int QkvCB, int HcUpCB = HcCB>
     __global__ __launch_bounds__(kThreads1024, 1)
     void groupedVerifierQSAPre1024Kernel(GroupedVerifierQSAPreInvocation inv)
     {
-        static_assert(HcCB == 19, "1024-thread fast QSA Pre requires Q8_0 HC prefix");
+        static_assert(fast_cb::kHasFastPath<HcCB> && fast_cb::kHasFastPath<HcUpCB>,
+                      "1024-thread fast QSA Pre requires fast HC codebooks");
         static_assert(fast_cb::kHasFastPath<QkvCB>, "1024-thread fast QSA Pre requires fast QKV codebook");
 
         __shared__ VerifierQSA1024PreShared<QkvCB> shared;
@@ -803,8 +804,16 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         // =====================================================================
         // Phases 1-3: 60x1024 Exact 0-ULP HC Prefix -> mixed_out + mixed_q8/meta
         // =====================================================================
-        executeVerifierHCPrefix1024Q8<true, false>(
-            inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        if constexpr (HcCB == 19 && HcUpCB == 19)
+        {
+            executeVerifierHCPrefix1024Q8<true, false>(
+                inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        }
+        else
+        {
+            executeVerifierHCPrefix1024CB<HcCB, HcUpCB, true, false>(
+                inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        }
 
         // =====================================================================
         // Phase 4: Zero-Duplicate-Quarter-Wave Balanced-Col slc-Only Wq/Wk/Wv (SGPR Act Broadcast!)
@@ -952,10 +961,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     const int n_cols = is_key ? 128 : 512;
                     const int local_t = is_key ? bt : (bt - t_key_f);
                     const int c0 = local_t * 4;
-                    if (__builtin_expect(op.encoding == WeightEncoding::BF16 && H == 2560, 1))
+                    if (__builtin_expect(op.encoding == WeightEncoding::BF16 && (H == 2560 || H == 2048), 1))
                     {
                         floatingProj4Cols8RowsBF161024(
-                            op.floating_weights, n_cols, c0, live, inv.hc.mixed_out, dst, shared.prefix);
+                            op.floating_weights, n_cols, c0, live, inv.hc.mixed_out, dst, shared.prefix, H);
                     }
                     else
                     {
@@ -974,14 +983,15 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
         }
         const bool do_kv_append = inv.has_qsa_indexer || inv.has_dense_kv_append;
+        const bool advance_kv_cursors = inv.has_dense_kv_append || (inv.d_ring_head_mut != nullptr);
         const int orig_ring_head = do_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_ring_head) : 0;
-        const int orig_cached_tokens = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
+        const int orig_cached_tokens = advance_kv_cursors ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
         gridBarrier1024(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
         // Phase 5: 60-CU-Wide Q/K RMSNorm + RoPE + FP16 KV Append + RetainCandidates
         // =====================================================================
-        if (inv.has_dense_kv_append && bid == 0 && tid == 0)
+        if (advance_kv_cursors && bid == 0 && tid == 0)
         {
             const int cap = inv.kv_token_capacity;
             *inv.d_ring_head_mut = (orig_ring_head + live) % cap;

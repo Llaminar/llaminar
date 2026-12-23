@@ -805,9 +805,12 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     Qwen4ExpFullNativeHCRegion region;
     try
     {
+        const auto hc_arith = pp.force_decode_equivalent_verifier_prefill
+            ? Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier
+            : Qwen4ExpProjectionArithmetic::Ordinary;
         region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
             graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
-            Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
+            hc_arith);
     }
     catch (...)
     {

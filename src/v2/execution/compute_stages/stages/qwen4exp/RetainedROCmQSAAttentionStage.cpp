@@ -915,6 +915,7 @@ namespace
                 .kv_heads = attn_sel_.kvHeads,
                 .query_head_start = attn_sel_.queryHeadStart,
                 .kv_head_start = attn_sel_.kvHeadStart,
+                .gqa_group_size = attn_sel_.gqaGroupSize,
                 .arithmetic = attn_sel_.arithmetic};
 
             scratch_ = workspace_->retainBuffer(kRocmQSAScratchBank, 0, native::retainedROCmQSAScratchBytes());

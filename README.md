@@ -40,6 +40,7 @@ show the certified and tested configurations.
 
 Llaminar is focused on and certified for the following flagship GGUF model families:
 
+* **Qwen 4 35B-A3B (MoE)** — `qwen4exp` architecture (`40` trunk layers + inline `blk.40` MTP layer, 256 experts top-8, GDN + QSA + PLE) with persistent cooperative prefill and decode megakernels across CUDA, ROCm, and CPU, full NativeQuantised codebook coverage, Q8_1 Hadamard KV cache, inline MTP speculative decoding, and single-GPU, multi-GPU TP/PP, or hybrid CPU/GPU auto placement.
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
 * **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.

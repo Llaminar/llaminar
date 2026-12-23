@@ -793,6 +793,77 @@ struct CUDARetainedEarlyRouteReaders
     std::shared_ptr<IEarlyPacketPublication> cpu_ticket; ///< Original host dispatch ticket's separate transport.
 };
 
+/** @brief Populate and flip the active DeviceMoELayerRuntime bank for single-GPU local NativeQuantised MoE. */
+void ensureSingleGPULocalMoERuntimeBankPrepared(
+    const MoEExpertComputeStage::Params &c,
+    int H,
+    int Fr,
+    void *stream)
+{
+    IMoERuntimeTable *const rt = c.moe_runtime_table;
+    if (!rt || c.layer_idx < 0 || c.num_experts <= 0)
+        throw std::runtime_error("SingleGPU MoE HCFFN requires a valid runtime table and layer geometry");
+    const bool pub_req = rt->decodeRuntimePublicationRequired(c.layer_idx);
+    const auto &state = rt->hostLayerState(c.layer_idx);
+    if (!pub_req && state.active_epoch > 0u)
+    {
+        const auto &bank = state.banks[state.active_bank & 1u];
+        bool all_ready = (bank.expert_count == static_cast<uint32_t>(c.num_experts));
+        const uint32_t kReady = toMoEExpertFlags(
+            DeviceMoEExpertFlags::Valid | DeviceMoEExpertFlags::Resident | DeviceMoEExpertFlags::LocalCompute);
+        for (int e = 0; all_ready && e < c.num_experts; ++e)
+        {
+            if (bank.local_compute_mask[static_cast<std::size_t>(e)] == 0u ||
+                (bank.experts[static_cast<std::size_t>(e)].flags & kReady) != kReady)
+                all_ready = false;
+        }
+        if (all_ready)
+            return;
+    }
+
+    const int participant_count = std::max(1, c.participant_count);
+    const int participant_id = std::clamp(c.my_socket_id, 0, participant_count - 1);
+    MoEPlacementUpdate update{};
+    update.epoch = pub_req ? 1u : (state.active_epoch + 1u);
+    update.expert_count = static_cast<uint32_t>(c.num_experts);
+    update.participant_id = static_cast<uint32_t>(participant_id);
+    update.participant_count = static_cast<uint32_t>(participant_count);
+    update.experts.resize(static_cast<std::size_t>(c.num_experts));
+    update.local_compute_mask.assign(static_cast<std::size_t>(c.num_experts), 1u);
+    update.replica_role.assign(static_cast<std::size_t>(c.num_experts),
+                               static_cast<uint8_t>(DeviceMoEReplicaRole::Primary));
+    update.resident_participant_mask.assign(static_cast<std::size_t>(c.num_experts),
+                                            1u << static_cast<uint32_t>(participant_id));
+
+    const uint32_t flags = toMoEExpertFlags(
+        DeviceMoEExpertFlags::Valid | DeviceMoEExpertFlags::Resident |
+        DeviceMoEExpertFlags::LocalCompute | DeviceMoEExpertFlags::PreferredOwner);
+    for (int e = 0; e < c.num_experts; ++e)
+    {
+        const std::size_t idx = static_cast<std::size_t>(e);
+        if (idx >= c.prepared_gate_gemm.size() || idx >= c.prepared_up_gemm.size() ||
+            idx >= c.prepared_down_gemm.size() ||
+            !c.prepared_gate_gemm[idx] || !c.prepared_up_gemm[idx] || !c.prepared_down_gemm[idx])
+            throw std::runtime_error("SingleGPU MoE HCFFN missing prepared expert GEMM at layer " +
+                                     std::to_string(c.layer_idx) + " expert " + std::to_string(e));
+        DeviceMoEExpertDescriptor desc{};
+        if (!exportDeviceMoEExpertWeightDescriptors(
+                c.prepared_gate_gemm[idx], c.prepared_up_gemm[idx], c.prepared_down_gemm[idx],
+                H, Fr, desc) ||
+            desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+            throw std::runtime_error("SingleGPU MoE HCFFN requires NativeQuantised expert descriptors");
+        desc.logical_expert_id = e;
+        desc.owner_participant = participant_id;
+        desc.local_slot = e;
+        desc.flags = flags;
+        update.experts[idx] = desc;
+    }
+    if (!rt->prepareInactiveBank(c.layer_idx, update) ||
+        !rt->flipActiveBank(c.layer_idx, update.epoch, stream))
+        throw std::runtime_error("SingleGPU MoE HCFFN failed to publish runtime placement bank for layer " +
+                                 std::to_string(c.layer_idx));
+}
+
 #ifdef HAVE_CUDA
 #include "MoEIntermediateShardCUDARetainedStage.inc"
 #include "MoEIntermediateShardCUDAMappedOverlayStage.inc"
@@ -2993,21 +3064,120 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
             !waveAbsorbable(reduce_node))
             return false;
         const DeviceId peer_dev = reduce_node->device;
-        try
-        {
-            reduce_node->stage = std::make_unique<ROCmMappedOverlayPeerPublishStage>(rp, ordered_reduce_name);
-        }
-        catch (...)
-        {
-            return false;
-        }
-        // Also collapse {shared_expert_gate (NonRootObserver), moe_overlay_combined_broadcast (mapped dense)} -> 1 kernel.
         const std::string bcast_name = layer_prefix + "moe_overlay_combined_broadcast";
         const std::string gate_name = layer_prefix + "shared_expert_gate";
         const auto *b_node = graph.getNode(bcast_name);
         const auto *g_node = graph.getNode(gate_name);
         const auto *b_stage = b_node ? dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get()) : nullptr;
         const auto *g_stage = g_node ? dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get()) : nullptr;
+        const bool root_fuses_dense_pub_for_peer =
+            (graph.getNode(layer_prefix + "shared_expert_reduce_to_overlay_root") == nullptr);
+        const bool peer_prefill_fp16 =
+            (rp.seq_len > 16) && root_fuses_dense_pub_for_peer &&
+            b_stage != nullptr && b_stage->params().tensor != nullptr &&
+            ((rp.d_model & 3) == 0) &&
+            fp32SumUsesFP16Transport(
+                b_stage->params().precision.empty() ? debugEnv().allreduce_precision : b_stage->params().precision,
+                b_stage->params().count,
+                b_stage->params().tensor->cols(),
+                debugEnv().allreduce_fp16_min_elements);
+        const std::int32_t *peer_live_rows =
+            (g_stage != nullptr) ? g_stage->declaration().active_row_count_device : nullptr;
+        TensorBase *peer_gate_in =
+            (peer_prefill_fp16 && ((rp.d_model & 7) == 0) && g_stage != nullptr &&
+             g_stage->declaration().input != nullptr &&
+             g_stage->declaration().gate_inp != nullptr &&
+             g_stage->declaration().gate_inp->native_type() == TensorType::FP32)
+                ? g_stage->declaration().input
+                : nullptr;
+        const BufferId peer_gate_in_buf =
+            (peer_gate_in != nullptr) ? g_stage->declaration().input_buffer_id : BufferId::_COUNT;
+        TensorBase *peer_gate_w =
+            (peer_gate_in != nullptr) ? g_stage->declaration().gate_inp : nullptr;
+        // For decode & MTP verifier graphs (seq_len <= 16), collapse all 3 peer stages
+        // `{ordered_reduce, shared_expert_gate (NonRootObserver), moe_overlay_combined_broadcast}`
+        // into ONE fused cooperative `ROCmMappedOverlayPeerExchange` kernel! This eliminates 40
+        // cooperative launches/forward AND drops ROCm:1..3 verifier graphs from 357 -> 317 nodes (<= 352),
+        // while keeping Prefill (seq_len > 16) split so RetainedPrefillSPHC absorbs PeerReceiveCombined.
+        bool fused_peer_exchange_done = false;
+        if (rp.seq_len <= 16 &&
+            b_node && b_node->device == peer_dev && waveAbsorbable(b_node) &&
+            b_stage && g_node && g_node->device == peer_dev && waveAbsorbable(g_node) &&
+            g_stage && depends(*b_node, gate_name))
+        {
+            const auto &bp = b_stage->params();
+            const auto &gp = g_stage->declaration();
+            const auto reduce_consumers = graph.directConsumersOf(ordered_reduce_name);
+            const bool reduce_closed_into_gate_or_bcast =
+                !reduce_consumers.empty() &&
+                std::all_of(reduce_consumers.begin(), reduce_consumers.end(), [&](const std::string &c) {
+                    return c == gate_name || c == bcast_name;
+                });
+            if (reduce_closed_into_gate_or_bcast &&
+                bp.mapped_dense_publication_exchange != nullptr &&
+                bp.mapped_dense_publication_exchange == rp.node_local_route_exchange &&
+                bp.sideband_workspace_bindings.empty() &&
+                bp.operation == TPLocalRootedCollectiveOperation::Broadcast &&
+                bp.participant_device_index != bp.root_device_index &&
+                bp.dtype == CollectiveDataType::FLOAT32 &&
+                bp.tensor != nullptr && bp.tensor->native_type() == TensorType::FP32 &&
+                bp.tensor_buffer_id.has_value() &&
+                gp.execution_role == SharedExpertGateStage::ExecutionRole::NonRootObserver &&
+                gp.seq_len == rp.seq_len && gp.d_model == rp.d_model &&
+                static_cast<std::size_t>(gp.seq_len) * static_cast<std::size_t>(gp.d_model) == bp.count)
+            {
+                // Decode & MTP verifier graphs (seq_len <= 16) MUST use lossless FP32 dense broadcast
+                // to preserve 0-ULP serial-vs-grouped M=1 vs MTP byte equivalence!
+                const bool dense_pub_fp16 = false;
+                ROCmMappedOverlayPeerReceiveCombinedDeclaration pdecl{
+                    .device = peer_dev,
+                    .row_capacity = gp.seq_len,
+                    .d_model = gp.d_model,
+                    .live_rows = gp.active_row_count_device,
+                    .combined_output = bp.tensor,
+                    .combined_output_buffer_id = *bp.tensor_buffer_id,
+                    .exchange = bp.mapped_dense_publication_exchange,
+                    .dense_pub_fp16 = dense_pub_fp16,
+                    .terminal_name = bcast_name,
+                };
+                try
+                {
+                    GraphComposer composer(graph);
+                    fused_peer_exchange_done = static_cast<bool>(lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                        .members = {composer.ref(ordered_reduce_name), composer.ref(gate_name), composer.ref(bcast_name)},
+                        .terminal = composer.ref(bcast_name),
+                        .replacement = std::make_unique<ROCmMappedOverlayPeerPublishStage>(
+                            rp, ordered_reduce_name, false, peer_live_rows,
+                            nullptr, BufferId::_COUNT, nullptr, std::move(pdecl)),
+                        .capture_policy = capture_policy,
+                    }));
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_DEBUG("[lowerROCmMappedOverlayReturnFoldGate] fused peer exchange lower failed on "
+                              << peer_dev.toString() << " (" << bcast_name << "): " << e.what());
+                }
+            }
+        }
+        if (fused_peer_exchange_done)
+        {
+            PerfStatsCollector::addCounter("forward_graph",
+                "qfn_rocm_mapped_overlay_peer_exchange_lowered", 1.0,
+                "setup", peer_dev.toString(),
+                {{"node", bcast_name}});
+            return true;
+        }
+        try
+        {
+            reduce_node->stage = std::make_unique<ROCmMappedOverlayPeerPublishStage>(
+                rp, ordered_reduce_name, peer_prefill_fp16, peer_live_rows,
+                peer_gate_in, peer_gate_in_buf, peer_gate_w);
+        }
+        catch (...)
+        {
+            return false;
+        }
+        // Also collapse {shared_expert_gate (NonRootObserver), moe_overlay_combined_broadcast (mapped dense)} -> 1 kernel.
         if (b_node && b_node->device == peer_dev && waveAbsorbable(b_node) &&
             b_stage && g_node && g_node->device == peer_dev && waveAbsorbable(g_node) &&
             g_stage && depends(*b_node, gate_name))
@@ -3036,6 +3206,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
                 const bool root_fuses_dense_pub =
                     (graph.getNode(layer_prefix + "shared_expert_reduce_to_overlay_root") == nullptr);
                 const bool dense_pub_fp16 =
+                    (gp.seq_len > 16) &&
                     root_fuses_dense_pub &&
                     ((gp.d_model & 7) == 0) &&
                     fp32SumUsesFP16Transport(
@@ -3284,6 +3455,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
                         const std::string requested_precision =
                             bp.precision.empty() ? debugEnv().allreduce_precision : bp.precision;
                         dense_pub_fp16 =
+                            (rp.seq_len > 16) &&
                             ((rp.d_model & 7) == 0) &&
                             fp32SumUsesFP16Transport(
                                 requested_precision,

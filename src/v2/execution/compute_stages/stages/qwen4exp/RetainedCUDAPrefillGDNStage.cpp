@@ -934,6 +934,7 @@ bool lowerRetainedCUDAPrefillGDN(
         .members = std::move(members),
         .terminal = replacement_terminal,
         .replacement = std::move(replacement),
+        .capture_policy = graph.defaultLocalRegionCapturePolicy(),
     });
     return true;
 }
