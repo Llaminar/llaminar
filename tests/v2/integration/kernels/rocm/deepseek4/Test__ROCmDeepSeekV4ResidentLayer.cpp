@@ -9,6 +9,8 @@
  * Launches are captured once and replayed, as in production.
  */
 #include "backends/BackendManager.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4ROCmLowering.h"
+#include "execution/local_execution/graph/IGraphBuilder.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
@@ -686,6 +688,30 @@ TEST_F(ROCmDeepSeekV4ResidentAttention, ChunkEqualsSingleRowsAndCPU)
         cpu_->rawStore({all, format, window, hPositions.data(), chunkKV.data(), ring.data()}, nullptr);
         expectBytes(chunk.ring.get(), ring, "raw window against the CPU");
     }
+}
+
+/** @test An executable ROCm forward without its row owner fails; only declarations may keep the original stages. */
+TEST(ROCmDeepSeekV4ResidentRows, ExecutableForwardWithoutOwnerIsAnError)
+{
+    const auto device = DeviceId::rocm(0);
+    const std::int32_t position = 0;
+    EXPECT_FALSE(requireROCmResidentRows(nullptr, device, {1, std::nullopt}, &position));
+    for (const auto phase : {ForwardExecutionPhase::Prefill, ForwardExecutionPhase::Decode})
+        for (const auto role : {ForwardExecutionRole::MainInference, ForwardExecutionRole::GroupedMTPVerifier, ForwardExecutionRole::MTPCondition})
+        {
+            ForwardInput forward;
+            forward.device = device;
+            forward.batch_size = forward.seq_len = 1;
+            forward.execution_phase = phase;
+            forward.execution_role = role;
+            for (const auto intent : {ForwardGraphSubmissionIntent::Execute, ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch})
+            {
+                forward.graph_submission_intent = intent;
+                EXPECT_THROW((void)requireROCmResidentRows(&forward, device, {1, std::nullopt}, &position), std::invalid_argument);
+            }
+            forward.graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+            EXPECT_FALSE(requireROCmResidentRows(&forward, device, {1, std::nullopt}, &position));
+        }
 }
 
 INSTANTIATE_TEST_SUITE_P(Encodings, ROCmDeepSeekV4ResidentLayer, ::testing::Values(DenseEncoding::FP32, DenseEncoding::BF16),

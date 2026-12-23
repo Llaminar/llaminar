@@ -1459,9 +1459,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #endif
 #ifdef HAVE_ROCM
     // One resident ROCm device: the same typed region, bound to its own HIP programs.
-    const auto rocm_rows = deepseek4::ROCmPrefillRows::from(
-        core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
-    lowersIngress = lowersIngress || (device.is_rocm() && (decode_row || rocm_rows));
+    const auto rocm_rows = device.is_rocm() ? deepseek4::requireROCmResidentRows(
+        core_.activeForwardInputConstruction(), device, stage_rows, positions_data) : std::nullopt;
+    lowersIngress = lowersIngress || rocm_rows;
 #endif
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     if (lowersIngress)
@@ -1661,9 +1661,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #ifdef HAVE_ROCM
     if (ingress && device.is_rocm())
     {
-        const auto resident = decode_row ? deepseek4::ROCmResidentRows{*decode_row} : deepseek4::ROCmResidentRows{*rocm_rows};
-        deepseek4::lowerROCmAttentionIngress(graph, resident, std::move(*ingress));
-        frontiers.attention_node = deepseek4::lowerROCmAttention(graph, resident,
+        deepseek4::lowerROCmAttentionIngress(graph, *rocm_rows, std::move(*ingress));
+        frontiers.attention_node = deepseek4::lowerROCmAttention(graph, *rocm_rows,
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store), composer.ref(wo_a)}).name();
     }
 #endif
@@ -1759,16 +1758,13 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         const auto &input = core_.modelForwardInput();
         const auto rows = core_.modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
-        const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
-        const auto prefill = deepseek4::ROCmPrefillRows::from(&input, layer.device, rows, positions);
-        const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
-        if (!decode && !prefill && !declaration) return;
+        const auto resident = deepseek4::requireROCmResidentRows(&input, layer.device, rows, positions);
         const auto &recorded = layer_frontiers_.at(layer.layer);
         const GraphComposer composer(graph);
         const deepseek4::ROCmPostRegion region{composer.ref(recorded.wo_a_node), composer.ref(recorded.wo_b_node),
             composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)};
-        if (declaration) deepseek4::declareROCmPostAttention(graph, layer.device, input.seq_len, region);
-        else deepseek4::lowerROCmPostAttention(graph, decode ? deepseek4::ROCmResidentRows{*decode} : deepseek4::ROCmResidentRows{*prefill}, region);
+        if (resident) deepseek4::lowerROCmPostAttention(graph, *resident, region);
+        else deepseek4::declareROCmPostAttention(graph, layer.device, input.seq_len, region);
         return;
     }
 #endif
