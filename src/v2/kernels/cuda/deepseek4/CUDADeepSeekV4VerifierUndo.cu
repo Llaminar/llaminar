@@ -23,38 +23,38 @@ namespace
         const std::int32_t *positions[decode_flow::PreAttentionRowsSchedule::kMaxRows];
         unsigned rows;
     };
-    /** @brief One block keeps what rows 1 .. rows - 1 will replace. It runs before the first row of the forward. */
+    /** @brief One block keeps what the rows will replace. It runs before the first row of the forward. */
     __global__ void saveVerifierRows(SaveArguments a)
     {
 #pragma unroll 1
-        for (unsigned row = 1; row < a.rows; ++row) verifier_undo::save(a.layer, row, unsigned(*a.positions[row]));
+        for (unsigned row = 0; row < a.rows; ++row) verifier_undo::save(a.layer, row, unsigned(*a.positions[row]));
     }
 
-    /** @brief Block b restores layer b. A kept count outside 1 .. rows stops the device: the transaction would publish a wrong state. */
-    __global__ void restoreVerifierRows(const VerifierUndoLayer *layers, unsigned rows, const std::int32_t *keptRows)
+    /** @brief Block b restores layer b. Counts outside their ranges stop the device: the transaction would publish a wrong state. */
+    __global__ void restoreVerifierRows(const VerifierUndoLayer *layers, unsigned maximumRows, const std::int32_t *executedRows, const std::int32_t *committedRows)
     {
         const VerifierUndoLayer u = layers[blockIdx.x];
-        const int kept = *keptRows;
-        if (kept < 1 || kept > int(rows)) __trap();
+        const int rows = *executedRows, kept = *committedRows;
+        if (rows < 1 || rows > int(maximumRows) || kept < 0 || kept > rows) __trap();
 #pragma unroll 1
-        for (unsigned row = unsigned(kept); row < rows; ++row) verifier_undo::restore(u, row);
+        for (int row = kept; row < rows; ++row) verifier_undo::restore(u, unsigned(row));
     }
 }
 
 struct VerifierUndoProgram::Impl
 {
     const VerifierUndoLayer *table;
-    unsigned layers, rows;
-    const std::int32_t *keptRows;
-    int ordinal;
+    unsigned layers, maximumRows;
+    const std::int32_t *executedRows, *committedRows;
 };
 
-VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned rows,
-    const std::int32_t *keptRows, std::span<std::byte> table, void *stream)
+VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
+    const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<std::byte> table, void *stream)
 {
-    if (!device.is_cuda() || layers.empty() || rows < 2u || !keptRows || !stream || table.size() < tableBytes(layers.size()) ||
+    const unsigned rows = maximumRows;
+    if (!device.is_cuda() || layers.empty() || !rows || !executedRows || !committedRows || !stream || table.size() < tableBytes(layers.size()) ||
         reinterpret_cast<std::uintptr_t>(table.data()) % 8u)
-        throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, fewer than two rows, no kept-row word, no stream or no room for the descriptors");
+        throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, no rows, no count word, no stream or no room for the descriptors");
     auto *const images = reinterpret_cast<VerifierUndoLayer *>(table.data());
     for (std::size_t i = 0; i < layers.size(); ++i)
     {
@@ -62,7 +62,7 @@ VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<cons
             throw std::invalid_argument("DeepSeek-V4 verifier undo: layer " + std::to_string(i) + " has no usable state or bank");
         row_arguments::store(layers[i], images + i, stream);
     }
-    return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, keptRows, device.ordinal}));
+    return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, executedRows, committedRows}));
 }
 
 void VerifierUndoProgram::record(void *stream) const
@@ -70,7 +70,7 @@ void VerifierUndoProgram::record(void *stream) const
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier undo requires the stream of its forward");
-    restoreVerifierRows<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->rows, impl_->keptRows);
+    restoreVerifierRows<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->maximumRows, impl_->executedRows, impl_->committedRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier undo could not be recorded");
 }
 
@@ -113,7 +113,7 @@ void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGen
     const auto native = static_cast<cudaStream_t>(stream);
     if (workspaceGeneration != impl_->generation || !native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 pre-attention rows require their original stream and storage generation");
-    if (impl_->save.layer.saved && impl_->save.rows > 1u)
+    if (impl_->save.layer.saved)
     {
         saveVerifierRows<<<1, 256, 0, native>>>(impl_->save);
         if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 pre-attention rows: the save could not be recorded");

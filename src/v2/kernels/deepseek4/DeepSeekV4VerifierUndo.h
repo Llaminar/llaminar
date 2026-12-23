@@ -2,14 +2,15 @@
  * @brief What the rows of a grouped target forward replace in the committed attention state of one layer, and where it is kept.
  *
  * On devices that run the decode dataflow, the rows of a verifier forward are ordinary decode rows: each writes its raw key into the
- * window ring and its projections into the carry of the compressors, as serial decode does. The first row is the anchor and always stays.
- * Every later row replaces state of an older position that is still needed if that row is rejected:
+ * window ring and its projections into the carry of the compressors, as serial decode does. Every row replaces state of an older position
+ * that is still needed if that row is not committed:
  *
  *   raw ring          slot position % window          one packed entry (it held position - window)
  *   compressor carry  slot position % stateRows       projectionWidth floats of KV and of score, for the attention pool and for the index pool
  *
  * Entries of the compressed pools need no copy: a row writes them at position / ratio, behind everything that an earlier position can read.
- * The verifier grid saves the replaced words before its first row, and one small launch after the decision writes them back for rejected rows.
+ * The verifier grid saves the replaced words of all rows before its first row, and one small launch after the decision writes them back
+ * for the rows that the transaction does not commit.
  * Shared by host admission, device code and device-free tests.
  */
 #pragma once
@@ -39,8 +40,8 @@ namespace llaminar2::deepseek4
         {
             return 16u + (entryBytes + 15u) / 16u * 16u + 8u * ((attentionKV ? attentionWidth : 0u) + (indexerKV ? indexerWidth : 0u));
         }
-        /** @return Bytes that hold what rows 1 .. rows - 1 replace. */
-        DSV4_UNDO_HD std::uint64_t bytes(std::uint32_t rows) const noexcept { return rows > 1u ? std::uint64_t(rows - 1u) * stride() : 0u; }
+        /** @return Bytes that hold what @p rows rows replace. */
+        DSV4_UNDO_HD std::uint64_t bytes(std::uint32_t rows) const noexcept { return std::uint64_t(rows) * stride(); }
         /** @return Whether the geometry is one that the device code can copy: whole words, and no two rows of a forward share a slot. */
         DSV4_UNDO_HD bool valid(std::uint32_t rows) const noexcept
         {

@@ -37,17 +37,17 @@ namespace llaminar2::deepseek4::cuda::verifier_undo
             move(u.indexerScore + slot, u.indexerWidth);
         }
     }
-    /** @brief Keep what row @p row (1 or later) of a forward will replace. @param position The position of that row. */
+    /** @brief Keep what row @p row of a forward will replace. @param position The position of that row. */
     __device__ __forceinline__ void save(const VerifierUndoLayer &u, unsigned row, unsigned position)
     {
-        auto *const image = reinterpret_cast<std::uint32_t *>(u.saved + std::size_t(row - 1u) * u.stride());
+        auto *const image = reinterpret_cast<std::uint32_t *>(u.saved + std::size_t(row) * u.stride());
         if (!threadIdx.x) image[0] = position;
         copyRow<true>(u, image + 4, position);
     }
     /** @brief Write back what row @p row replaced. The position is the one that save() recorded. */
     __device__ __forceinline__ void restore(const VerifierUndoLayer &u, unsigned row)
     {
-        auto *const image = reinterpret_cast<std::uint32_t *>(u.saved + std::size_t(row - 1u) * u.stride());
+        auto *const image = reinterpret_cast<std::uint32_t *>(u.saved + std::size_t(row) * u.stride());
         copyRow<false>(u, image + 4, image[0]);
     }
 }

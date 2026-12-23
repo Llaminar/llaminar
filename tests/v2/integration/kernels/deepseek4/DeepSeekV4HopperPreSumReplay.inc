@@ -301,7 +301,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         };
         const auto undoBytes = programs[0].committedAttentionState().bytes(most);
         DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
-        DeviceBuffer<std::int32_t> kept(1);
+        DeviceBuffer<std::int32_t> counts(2); // Rows of the forward, rows that stay.
         for (const unsigned count : {1u, 3u, most})
         {
             SCOPED_TRACE(count);
@@ -361,13 +361,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     ASSERT_TRUE(x == image.end()) << "the rows differ from serial decode first in byte " << (x - image.begin()) << " of " << image.size();
                 }
             }
-            if (count > 1u)
             {
                 // Rejected rows: after the restore the committed state is the one that serial decode of the kept rows leaves.
-                const auto restore = backend::VerifierUndoProgram::prepare(device, std::span(&program.undo(), 1), count, kept.data,
+                const auto restore = backend::VerifierUndoProgram::prepare(device, std::span(&program.undo(), 1), most, counts.data, counts.data + 1,
                     std::span<std::byte>{reinterpret_cast<std::byte *>(undoTable.data), undoTable.count}, stream_);
                 for (const int start : {2, 123, 2045, 32764})
-                    for (unsigned keep = 1; keep <= count; ++keep)
+                    for (unsigned keep = 0; keep <= count; ++keep)
                     {
                         SCOPED_TRACE(start);
                         SCOPED_TRACE(keep);
@@ -376,7 +375,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                         CUDA_OK(cudaStreamSynchronize(stream_));
                         const auto expected = committed(start + int(keep));
                         seed(start);
-                        upload(kept, std::vector<std::int32_t>{std::int32_t(keep)});
+                        upload(counts, std::vector<std::int32_t>{std::int32_t(count), std::int32_t(keep)});
                         ASSERT_TRUE(grouped.launch());
                         restore.record(stream_);
                         CUDA_OK(cudaStreamSynchronize(stream_));
