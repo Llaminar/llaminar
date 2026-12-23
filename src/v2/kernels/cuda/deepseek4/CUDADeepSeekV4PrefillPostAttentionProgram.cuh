@@ -100,9 +100,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
             else return reinterpret_cast<inline_dense::Scratch *>(expert::routed_imma_team::teamBank(0u));
         };
         // Four-row passes keep the 255-register exact owners spill-free.
+        // SM80 spills when the entry that projects the complete attention output also holds the row tiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+        constexpr bool rowTiles = ExactVerifier && Producer == AttentionHCProducer::Reduced;
+#else
+        constexpr bool rowTiles = ExactVerifier;
+#endif
         constexpr wave::position_major::Delivery delivery{.passRows = 4u, .lookahead = 2u};
         publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared, ExpertCapacity, TopKCapacity,
-            delivery>(a.prefix, rows, scratch.prefix, grid, denseScratch(), roundedPlane);
+            delivery, rowTiles>(a.prefix, rows, scratch.prefix, grid, denseScratch(), roundedPlane);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
         // The enclosing cooperative program owns all three phase joins.
@@ -144,7 +150,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if constexpr (ExactVerifier)
             {
                 if (a.verifierShared.floating())
-                    publishFloatingVerifierShared(a.verifierShared, a.prefix.ffnRead.output, rows, grid);
+                    publishFloatingVerifierShared<rowTiles>(a.verifierShared, a.prefix.ffnRead.output, rows, grid);
                 else publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
                     rows, scratch.verifierShared, grid);
             }

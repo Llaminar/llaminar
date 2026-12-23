@@ -4,7 +4,7 @@
  *
  * The general floating tile stages 256 activations per step in shared memory and joins the block twice per step. With
  * the two to six rows of a verifier, that latency dominates. Here one warp owns one column for up to four rows. It reads
- * weights and activations directly and keeps two K steps in flight, as serial decode does for its single row.
+ * weights and activations directly and keeps up to two K steps in flight instead of joining the block after each.
  *
  * The arithmetic is unchanged: 256 chains over ascending K with one fused multiply-add per term, folded with strides
  * 128, 64, ... 1. A lane holds the leaves 2L+64j and 2L+64j+1. So strides 128 and 64 are private to the lane, strides
@@ -21,33 +21,41 @@ namespace llaminar2::deepseek4::cuda::verifier_rows
     inline constexpr unsigned kRows = 4;   ///< Rows that share one read of a weight column.
     inline constexpr unsigned kLeaves = 256;
     inline constexpr unsigned kWarps = 8;
+    inline constexpr unsigned kAhead = 2;  ///< K steps in flight.
+
+    /** @return Whether a BF16 matrix and its rows have the K extent and the alignment that @ref projectColumn reads. */
+    [[nodiscard]] __host__ __device__ inline bool fits(const float *x, const void *w, unsigned reduction)
+    {
+        return reduction && reduction % (2u * kLeaves) == 0u && reinterpret_cast<std::uintptr_t>(x) % 8u == 0u &&
+            reinterpret_cast<std::uintptr_t>(w) % 4u == 0u;
+    }
 
     /** @return Whether every projection of a wave has the operands of @ref projectColumn. */
     template<class Wave>
     [[nodiscard]] inline bool admits(const Wave &w)
     {
-        if (!w.count || !w.input || w.packs || w.fixedKDouble || !w.reduction || w.reduction % (2u * kLeaves) ||
-            reinterpret_cast<std::uintptr_t>(w.input) % 8u) return false;
+        if (!w.count || !w.input || w.packs || w.fixedKDouble) return false;
         for (unsigned i = 0; i < w.count; ++i)
         {
             const auto &p = w.projections[i];
             if (p.kind != wave::ResidentProjectionEncoding::BF16 || !p.floating || !p.output || !p.columns ||
-                reinterpret_cast<std::uintptr_t>(p.floating) % 4u) return false;
+                !fits(w.input, p.floating, w.reduction)) return false;
         }
         return true;
     }
 
     /**
-     * @brief One warp publishes one output column of up to four consecutive rows.
+     * @brief One warp computes one output column of up to four consecutive rows.
      * @param x First activation row, 8-byte aligned; rows are K values apart.
      * @param w Weight column, 4-byte aligned.
-     * @param out Output of the first row and this column; rows are @p stride values apart.
-     * @param live Rows in [1, 4]. The others are neither read nor written.
+     * @param live Rows in [1, 4]. The others are neither read nor emitted.
+     * @param emit Called in lane zero as emit(row, value).
      */
+    template<class Emit>
     __device__ __forceinline__ void projectColumn(const float *x, const std::uint16_t *w, unsigned reduction,
-        float *out, unsigned stride, unsigned live)
+        unsigned live, Emit emit)
     {
-        constexpr unsigned kPairs = 4, kAhead = 2;
+        constexpr unsigned kPairs = 4;
         const unsigned lane = threadIdx.x & 31u;
         float even[kRows][kPairs] = {}, odd[kRows][kPairs] = {};
 #pragma unroll 1
@@ -97,7 +105,7 @@ namespace llaminar2::deepseek4::cuda::verifier_rows
                 lo += __shfl_down_sync(0xffffffffu, lo, d);
                 hi += __shfl_down_sync(0xffffffffu, hi, d);
             }
-            if (!lane) out[static_cast<std::size_t>(r) * stride] = lo + hi;
+            if (!lane) emit(r, lo + hi);
         }
     }
 
@@ -120,9 +128,10 @@ namespace llaminar2::deepseek4::cuda::verifier_rows
             for (unsigned task = mine >= lead ? mine - lead : mine + stride - lead; task < tasks; task += stride)
             {
                 const unsigned column = task / passes, first = task % passes * kRows, left = rows - first;
+                float *const out = p.output + static_cast<std::size_t>(first) * p.columns + column;
                 projectColumn(w.input + static_cast<std::size_t>(first) * w.reduction,
                     static_cast<const std::uint16_t *>(p.floating) + static_cast<std::size_t>(column) * w.reduction, w.reduction,
-                    p.output + static_cast<std::size_t>(first) * p.columns + column, p.columns, left < kRows ? left : kRows);
+                    left < kRows ? left : kRows, [&](unsigned r, float v) { out[static_cast<std::size_t>(r) * p.columns] = v; });
             }
             base += tasks;
         }

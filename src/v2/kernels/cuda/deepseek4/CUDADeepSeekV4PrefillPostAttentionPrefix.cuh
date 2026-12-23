@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4VerifierRowTile.cuh"
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PrefillInlineDense.cuh"
@@ -96,7 +97,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
      *         composing owner's register budget; operand delivery only.
      */
     template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, bool RoundInThisMember, bool PairedShared,
-        int ExpertCapacity, int TopKCapacity, wave::position_major::Delivery MixerDelivery = wave::position_major::Delivery{}>
+        int ExpertCapacity, int TopKCapacity, wave::position_major::Delivery MixerDelivery = wave::position_major::Delivery{},
+        bool ExactRows = false>
     __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
         cooperative_groups::grid_group grid, inline_dense::Scratch *dense, std::uint16_t *plane)
@@ -111,13 +113,27 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // the shared staging and per-step joins of its K loop. Every owner of this
         // prefix is a 256-thread CTA, so the full-block phase spans the 256 chains.
         constexpr auto mixerForm = wave::ResidentFloatingTileForm::PositionMajor;
+        const auto mix = [&] {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        wave::publishResidentProjectionWave<Domain, PairedShared, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
-            scratch.projection, grid);
+            wave::publishResidentProjectionWave<Domain, PairedShared, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
+                scratch.projection, grid);
 #else
-        wave::publishResidentProjectionWave<Domain, false, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
-            scratch.projection, grid);
+            wave::publishResidentProjectionWave<Domain, false, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
+                scratch.projection, grid);
 #endif
+        };
+        if constexpr (ExactRows)
+        {
+            // The mixer is one matrix. A verifier's few rows share one read of each BF16 column.
+            const auto &p = a.ffnMix.projections[0];
+            if (p.kind == wave::ResidentProjectionEncoding::BF16 && verifier_rows::fits(a.ffnMix.input, p.floating, a.ffnMix.reduction))
+            {
+                verifier_rows::publish(a.ffnMix, rows);
+                grid.sync();
+            }
+            else mix();
+        }
+        else mix();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         hc_warp::publishRows<PairedShared>(a.ffnRead, rows, scratch.ffnReadWarp);
 #else
