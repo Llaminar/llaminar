@@ -211,9 +211,11 @@ namespace llaminar2
          * for disk work. A command or finished disk work changes that.
          */
         bool hasRunnableWork() const;
-        ServingBatchOccupancy occupancy() const noexcept
+        ServingBatchOccupancy occupancy() const
         {
-            return {static_cast<int>(rows_.size()), static_cast<int>(queue_.size())};
+            const auto *pool = executor_.pooledSeats();
+            const auto suspensions = pool ? pool->suspensions() : PooledSuspensions{};
+            return {static_cast<int>(rows_.size()), static_cast<int>(queue_.size()), suspensions.now, suspensions.total};
         }
         /** @brief Why the session sealed; empty while healthy. */
         const std::string &failure() const noexcept { return failure_; }

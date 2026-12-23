@@ -1511,7 +1511,9 @@ oldest active request. `inference_queue.mode` is `serialized` (the
 executor's `capacity`, `admitted`, `queued`, `active`) or
 `continuous_batching` (`response_buffers` and admitted `responses`,
 `accepted_capacity` (running plus waiting) and `executing` requests, `parallel`, the
-session's running `active` and `queued` requests, and the PMA `committed_bytes`).
+session's running `active` and `queued` requests, how many of the active ones are
+`suspended` right now because older requests needed their memory, the number of
+`suspensions` so far, and the PMA `committed_bytes`).
 
 | Field | Meaning |
 |---|---|

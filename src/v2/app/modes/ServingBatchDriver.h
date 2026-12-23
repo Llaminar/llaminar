@@ -373,7 +373,10 @@ namespace llaminar2
         }
 
         /** @brief Occupancy published by the driver thread after its last step. */
-        ServingBatchOccupancy occupancy() const { return {resident_.load(), queued_.load()}; }
+        ServingBatchOccupancy occupancy() const
+        {
+            return {resident_.load(), queued_.load(), suspended_.load(), suspensions_.load()};
+        }
 
         int capacity() const { return capacity_; }
 
@@ -495,6 +498,8 @@ namespace llaminar2
                     const auto occupancy = runner_.servingBatchOccupancy();
                     resident_.store(occupancy.resident);
                     queued_.store(occupancy.queued);
+                    suspended_.store(occupancy.suspended);
+                    suspensions_.store(occupancy.suspensions);
                 }
                 catch (const std::exception &error)
                 {
@@ -554,6 +559,8 @@ namespace llaminar2
         std::atomic<std::uint64_t> next_id_{0};
         std::atomic<int> resident_{0};
         std::atomic<int> queued_{0};
+        std::atomic<int> suspended_{0};
+        std::atomic<std::uint64_t> suspensions_{0};
     };
 
     /**

@@ -1119,6 +1119,7 @@ namespace llaminar2
                                 {"executing", lease_state.executing},
                                 {"parallel", driver->capacity()},
                                 {"active", occupancy.resident}, {"queued", occupancy.queued},
+                                {"suspended", occupancy.suspended}, {"suspensions", occupancy.suspensions},
                                 {"committed_bytes", lease_state.committed_bytes},
                                 {"materialized_bytes", lease_state.materialized_bytes}};
                 };

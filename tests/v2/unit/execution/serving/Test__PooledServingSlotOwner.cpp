@@ -1353,6 +1353,7 @@ TEST(PooledServingSlotOwner, TheYoungestRequestYieldsExactlyWhatIsMissing)
 
         server.grow(0, 1);
         EXPECT_TRUE(server.owner().suspended(1));
+        EXPECT_EQ(server.owner().suspensions().now, 1);
         EXPECT_EQ(server.bytes(true, PrefixTierEvent::Write), kFrameBytes) << "one page was missing";
         EXPECT_FALSE(server.step(1, 1)) << "it cannot run without its last page";
         EXPECT_EQ(server.owner().admissionVerdict(8, 8, reason), PooledAdmission::Wait);
@@ -1366,6 +1367,8 @@ TEST(PooledServingSlotOwner, TheYoungestRequestYieldsExactlyWhatIsMissing)
         server.grow(1, 40);
         EXPECT_FALSE(server.owner().suspended(1));
         EXPECT_EQ(server.bytes(true, PrefixTierEvent::Read), 3 * kFrameBytes) << "only what had left";
+        EXPECT_EQ(server.owner().suspensions().now, 0);
+        EXPECT_EQ(server.owner().suspensions().total, 1u);
         server.expectSeat(1);
         server.retire(1);
         while (server.owner().busy()) { server.owner().wait(); server.owner().poll(); }
@@ -1799,6 +1802,7 @@ public:
     std::function<bool(const std::vector<int> &)> refuse_step; ///< True refuses before submission.
     std::string retire_error;
     std::map<int, std::string> failures;
+    PooledSuspensions suspended;
     int wait_above = 1 << 30; ///< Admission waits for peaks above this.
     bool disk_busy = false, disk_ready = false;
     std::vector<std::uint64_t> opened;
@@ -1838,6 +1842,7 @@ public:
         return retire_error.empty();
     }
     std::string failure(int slot) const override { return failures.contains(slot) ? failures.at(slot) : ""; }
+    PooledSuspensions suspensions() const override { return suspended; }
     void poll() override { if (std::exchange(disk_ready, false)) disk_busy = false; }
     bool ready() const override { return disk_ready; }
     bool busy() const override { return disk_busy; }
@@ -1990,6 +1995,10 @@ TEST(PooledServingSession, APoolFailureEndsOnlyItsRequest)
     s.submit(request(2, 5, 10));
     s.step(4);
     ASSERT_TRUE(s.ended.empty());
+    s.pool.suspended = {1, 3};
+    EXPECT_EQ(s.session.occupancy().resident, 2);
+    EXPECT_EQ(s.session.occupancy().suspended, 1);
+    EXPECT_EQ(s.session.occupancy().suspensions, 3u);
     s.pool.failures[1] = "scripted damage";
     s.step();
     ASSERT_EQ(s.ended.size(), 1u);

@@ -91,6 +91,13 @@ struct PooledSeatRequest
     int peak_rows = 0;                    ///< Most KV rows the request can reach.
 };
 
+/** @brief Requests that are suspended now, and suspensions so far. */
+struct PooledSuspensions
+{
+    int now = 0;
+    std::uint64_t total = 0;
+};
+
 /** @brief What the serving session asks of a pool of seats. Owned by the session's thread. */
 class IPooledServingSeats
 {
@@ -129,6 +136,7 @@ public:
     virtual bool retire(int slot, std::string &error) = 0;
     /** @return Why the request in a seat cannot continue; empty while it can. */
     virtual std::string failure(int slot) const = 0;
+    virtual PooledSuspensions suspensions() const = 0;
 
     /** @brief Install finished disk work. */
     virtual void poll() = 0;
@@ -172,6 +180,7 @@ public:
     void publishTerminal(int slot, std::span<const float> logits) override;
     bool retire(int slot, std::string &error) override;
     std::string failure(int slot) const override;
+    PooledSuspensions suspensions() const override;
     void poll() override { (void)cache_->poll(); }
     bool ready() const override { return cache_->ready(); }
     bool busy() const override { return cache_->busy(); }
@@ -276,6 +285,7 @@ private:
     CPUServingRecurrentStateBank *recurrent_ = nullptr;
     std::unique_ptr<PooledPrefixCache> cache_;
     std::uint64_t admissions_ = 0;
+    std::uint64_t suspensions_ = 0;
     std::vector<Seat> seats_; ///< Destroyed before the cache that owns their rows and images.
 };
 } // namespace llaminar2

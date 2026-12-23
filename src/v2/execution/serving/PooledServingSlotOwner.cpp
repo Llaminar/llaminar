@@ -301,6 +301,7 @@ void PooledServingSlotOwner::suspend(int slot)
     auto &seat = seats_[static_cast<std::size_t>(slot)];
     seat.suspended = cache_->suspend(instance_.forwardSeat(static_cast<std::size_t>(slot)).detach(), seat.age,
         std::exchange(seat.copies, {}));
+    ++suspensions_;
     count("pooled_suspensions");
 }
 
@@ -736,6 +737,12 @@ std::string PooledServingSlotOwner::failure(int slot) const
 {
     const auto &suspended = seats_.at(static_cast<std::size_t>(slot)).suspended;
     return suspended ? suspended->error : std::string{};
+}
+
+PooledSuspensions PooledServingSlotOwner::suspensions() const
+{
+    const auto now = std::count_if(seats_.begin(), seats_.end(), [](const Seat &seat) { return seat.suspended != nullptr; });
+    return {static_cast<int>(now), suspensions_};
 }
 
 void PooledServingSlotOwner::releaseSlot(int slot)

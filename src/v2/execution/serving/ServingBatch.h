@@ -73,8 +73,10 @@ namespace llaminar2
     /** @brief Serving session occupancy (resident slots in use, waiting requests). */
     struct ServingBatchOccupancy
     {
-        int resident = 0;
+        int resident = 0;              ///< Running requests, suspended ones included.
         int queued = 0;
+        int suspended = 0;             ///< Running requests whose pages have moved out for others.
+        std::uint64_t suspensions = 0; ///< How often that has happened in this session.
     };
 
     struct ServingBatchEvent
