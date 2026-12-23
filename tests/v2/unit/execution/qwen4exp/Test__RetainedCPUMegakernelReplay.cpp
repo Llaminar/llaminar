@@ -2109,6 +2109,18 @@ TEST(RetainedCPUMegakernelReplay, Qwen4CoalescedQ8HalfchunkAndSixRowDirectReplay
             llaminar::v2::ThreadCountGuard team(threads);
             std::vector<float> got_out(static_cast<size_t>(m * n), -5.0f);
             NativeQuantisedTestPartialStorage partials(packed, m);
+            if (activeISALevel() == ISALevel::Scalar)
+            {
+                // Grouped TwoRowPairGrid/KPart verifier routes fail fast on Scalar ISA.
+                EXPECT_THROW(
+                    cpu::native_quantised::gemm_native_quantised_preq(
+                        packed, x_q8.data(), got_out.data(), partials.span(), m, n,
+                        cpu::native_quantised::ISAPath::AUTO,
+                        cpu::native_quantised::VerifierRowsPolicy::Auto,
+                        cpu::native_quantised::PrefillSchedulePolicy::TwoRowPairGrid),
+                    std::runtime_error);
+                continue;
+            }
             cpu::native_quantised::gemm_native_quantised_preq(
                 packed, x_q8.data(), got_out.data(), partials.span(), m, n);
             EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), static_cast<size_t>(m * n) * sizeof(float)), 0)

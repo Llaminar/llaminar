@@ -973,10 +973,8 @@ namespace llaminar2
         const auto publishOverlay = [&](OrchestrationStrategy strategy,
                                         const std::vector<Pool> &domains,
                                         ExecutionRankMembership membership) {
-            auto effective_request = request;
-            auto default_config = overlayConfig(effective_request, domains, membership, model.memoryProfile());
+            auto default_config = overlayConfig(request, domains, membership, model.memoryProfile());
             const auto &placement = *default_config.moe_routed_expert_plan;
-            bool force_apportioned = false;
             for (const auto &domain : placement.domains)
             {
                 // Resolve the same topology rule that installation will seal,
@@ -1010,13 +1008,8 @@ namespace llaminar2
                         }
                         if (!support->second)
                         {
-                            // When the user requested Automatic compute policy and the source
-                            // intermediate width cannot form `degree` native shards (e.g.
-                            // moe_intermediate_size=512 across 4 GPUs with 256-elem K-quant
-                            // superblocks), admit whole-expert Apportioned instead of dropping
-                            // the candidate.
-                            force_apportioned = true;
-                            break;
+                            rejected_shard_degree = key;
+                            return;
                         }
                     }
                 }
@@ -1025,11 +1018,6 @@ namespace llaminar2
                         model.memoryProfile().d_model,
                         static_cast<int>(declaration.participants.size())))
                     return;
-            }
-            if (force_apportioned)
-            {
-                effective_request.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
-                default_config = overlayConfig(effective_request, domains, membership, model.memoryProfile());
             }
             const auto default_policy = default_config.moe_routed_expert_plan
                 ->continuation_domain_spec.effectiveDensePolicy();
@@ -1041,7 +1029,7 @@ namespace llaminar2
                 // physical BOM fits. Admit all-phase TP independently so the
                 // planner can choose it when replicas crowd out migration or
                 // expert residency; neither policy is a hidden runtime fallback.
-                auto tp_config = overlayConfig(effective_request, domains, membership, model.memoryProfile(),
+                auto tp_config = overlayConfig(request, domains, membership, model.memoryProfile(),
                     DenseParallelPolicy::TensorParallel);
                 if(preservesModelShardOwnership(model.memoryProfile(),domains.front(),request.mtp,DenseParallelPolicy::TensorParallel,domains.size()==1))
                     publish({strategy, std::move(membership), std::move(tp_config)});

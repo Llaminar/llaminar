@@ -72,7 +72,8 @@ TEST(CPUExpertShardAccounting, OriginalFormatsSlicesAndSocketIdentity){
   EXPECT_EQ(cuts,(std::vector<MoEExpertShardCohort::Interval>{{0,first_width},{first_width,second_width}}));
  }
  const auto native=cpuShardSource(ExpertWeightFormat::nativeQuantised({native_quantised_formats::Q4_K.codebook_id,true,true}));
- EXPECT_THROW(MoEExpertShardCohort::checked(native,6,cpuShardMembers(),{{0,128},{128,384}}),std::invalid_argument);
+ EXPECT_NO_THROW(MoEExpertShardCohort::checked(native,6,cpuShardMembers(),{{0,128},{128,384}}));
+ EXPECT_THROW(MoEExpertShardCohort::checked(native,6,cpuShardMembers(),{{0,48},{48,464}}),std::invalid_argument);
  auto bad=cpuShardMembers();bad[1].address=GlobalDeviceAddress::cpu(0);
  EXPECT_THROW(MoEExpertShardCohort::checked(native,6,bad,{{0,256},{256,256}}),std::invalid_argument);
  bad=cpuShardMembers();bad[1].world_rank=0;
@@ -87,7 +88,7 @@ TEST(CPUExpertShardAccounting, OriginalFormatsSlicesAndSocketIdentity){
  const auto selected=original_axis.sourceLoadSlice(0,WeightRole::MoEExpertDown,cpu_tier);
  EXPECT_EQ(original_axis.ownership(0).geometry().experts,512);EXPECT_EQ(selected.expert_count,448u);EXPECT_EQ(selected.expert_ids.back(),511);
  EXPECT_THROW(original_axis.sourceLoadSlice(0,WeightRole::MoEExpertDown,{512}),std::invalid_argument);
- EXPECT_THROW(MoEExpertShardCohort::balancedIntervals(cpuShardSource(native.projections[0].format,3,640),2),std::invalid_argument);
+ EXPECT_THROW(MoEExpertShardCohort::balancedIntervals(cpuShardSource(native.projections[0].format,3,656),2),std::invalid_argument);
 }
 /** @test One logical owner row retains both exact fragments; whole-owner execution stays forbidden. */
 TEST(CPUExpertShardAccounting, CanonicalPlacementNeverAliasesOneWholeOwner){
@@ -152,11 +153,11 @@ TEST(CPUExpertShardAccounting, SingleSocketKeepsOriginalWholeExpertAuthority){
  const auto result=MoEOverlayCapacityAdmission::resolveCapacity(plan,4,{source},{budget},{});
  EXPECT_EQ(result.resource("cpu-single")->usedBytes(),4*per);EXPECT_TRUE(result.tier(0)->shard_cohorts.empty());
 }
-/** @test Original native superblock cuts may be unequal, and every actual fragment limits admission. */
+/** @test Original native 32-element cuts may be unequal, and every actual fragment limits admission. */
 TEST(CPUExpertShardAccounting, UnequalFragmentsCannotBorrowPeerCapacity){
- const auto format=ExpertWeightFormat::nativeQuantised({native_quantised_formats::Q4_K.codebook_id,true,true});
- const auto source=cpuShardSource(format,3,768);const auto cuts=MoEExpertShardCohort::balancedIntervals(source,2);
- ASSERT_EQ(cuts,(std::vector<MoEExpertShardCohort::Interval>{{0,512},{512,256}}));
+ const auto format=ExpertWeightFormat::nativeQuantised({native_quantised_formats::Q8_0.codebook_id,false,true});
+ const auto source=cpuShardSource(format,3,672);const auto cuts=MoEExpertShardCohort::balancedIntervals(source,2);
+ ASSERT_EQ(cuts,(std::vector<MoEExpertShardCohort::Interval>{{0,352},{352,320}}));
  const auto cohort=MoEExpertShardCohort::checked(source,4,cpuShardMembers(),cuts);
  const auto first=MoEOverlayCapacityResolver::preparedFootprints({cohort.localManifest(0)}).front().cpu_live_bytes;
  const auto second=MoEOverlayCapacityResolver::preparedFootprints({cohort.localManifest(1)}).front().cpu_live_bytes;
