@@ -216,10 +216,6 @@ namespace llaminar2::test
                             outcome.finished_at_step = step;
                         }
                     }
-                    // As ServingBatchDriver::loop: residency maintenance runs
-                    // once per complete step that committed tokens.
-                    if (drive_moe_maintenance_ && committed > 0)
-                        EXPECT_TRUE(runner_->maybeApplyMoERebalance(committed)) << runner_->lastError();
                     bool more_entries = false;
                     for (const auto &[at, _] : entries)
                         more_entries = more_entries || at > step;
@@ -350,8 +346,6 @@ namespace llaminar2::test
 
             std::unique_ptr<IOrchestrationRunner> runner_;
             std::string store_directory_;
-            /** Call maybeApplyMoERebalance after each committing step, as the HTTP driver does. */
-            bool drive_moe_maintenance_ = false;
         };
 
         /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
@@ -1549,7 +1543,6 @@ namespace llaminar2::test
                 // HTTP driver's per-step residency maintenance. Placement is
                 // instance state: no movement epoch is published.
                 const auto epoch_before = runner_->moeRuntimeMovementEpoch();
-                drive_moe_maintenance_ = true;
                 PerfStatsCollector::reset();
                 // Economy evidence (not a gate): the same three requests alone
                 // one after another, then together.
@@ -1584,7 +1577,6 @@ namespace llaminar2::test
                 runner_->setServingTraceRecorder(seats);
                 const auto composed = run({{0, {a, b}}, {3, {c}}}, {}, 2);
                 runner_->setServingTraceRecorder(nullptr);
-                drive_moe_maintenance_ = false;
                 EXPECT_EQ(runner_->moeRuntimeMovementEpoch(), epoch_before)
                     << "serving steps moved an expert on a single participant";
                 std::map<std::uint64_t, Outcome> solo_abc;

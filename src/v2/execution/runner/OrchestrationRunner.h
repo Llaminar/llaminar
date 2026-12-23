@@ -2396,7 +2396,7 @@ namespace llaminar2
          * of runner_ through serving_rows_adapter_.
          */
         std::unique_ptr<IServingRowExecutor> serving_rows_adapter_;
-        std::unique_ptr<ServingSession> serving_session_;
+        std::unique_ptr<IServingSession> serving_session_;
         /// Why this CPU participant keeps a ring cache instead of the paged pool; empty with the pool.
         std::string no_paged_pool_reason_;
         /** @brief Passive tier observers of the packed pool; they outlive each serving session. */

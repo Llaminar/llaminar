@@ -8,7 +8,6 @@
  * host work while checking independent readers, capacity and stable thread IDs.
  */
 #include "app/modes/HttpRuntimeStats.h"
-#include "app/modes/SerializedInferenceExecutor.h"
 #include <gtest/gtest.h>
 #include <atomic>
 #include <future>
@@ -391,62 +390,6 @@ TEST(Test__HttpRuntimeStats, ConcurrentReadersSeeWholePublications)
     } while (!finished);
     publisher.join();
     EXPECT_EQ(stats.snapshot()["requests"]["completed"], 2000);
-}
-
-/** @brief Releasing a never-submitted stream restores admission capacity immediately. */
-TEST(Test__SerializedInferenceExecutor, BoundedAdmissionAndUnpublishedStreamRetirement)
-{
-    EXPECT_THROW(SerializedInferenceExecutor(0), std::invalid_argument);
-    SerializedInferenceExecutor executor(2, 1);
-    auto first = executor.tryReserve();
-    auto second = executor.tryReserve();
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-    EXPECT_FALSE(executor.tryReserve());
-    EXPECT_EQ(executor.snapshot().admitted, 2);
-    EXPECT_GT(executor.httpWorkerCount(), executor.snapshot().capacity);
-    second.reset();
-    EXPECT_TRUE(executor.tryReserve());
-    EXPECT_EQ(first->run([] { return 42; }), 42);
-    EXPECT_THROW(first->run([] { return 0; }), std::logic_error);
-}
-
-/** @brief Exceptions and subsequent jobs retain one stable worker and exactly one result. */
-TEST(Test__SerializedInferenceExecutor, StableWorkerSurvivesExceptionsAndRejectsReentry)
-{
-    SerializedInferenceExecutor executor(2, 1);
-    const auto worker = executor.tryReserve()->run([] { return std::this_thread::get_id(); });
-    EXPECT_NE(worker, std::this_thread::get_id());
-    EXPECT_THROW(executor.tryReserve()->run([] { throw std::runtime_error("fixture"); }), std::runtime_error);
-    EXPECT_EQ(executor.tryReserve()->run([] { return std::this_thread::get_id(); }), worker);
-    executor.tryReserve()->run([&] {
-        auto nested = executor.tryReserve();
-        ASSERT_TRUE(nested);
-        EXPECT_THROW(nested->run([] {}), std::logic_error);
-    });
-    executor.shutdown();
-    EXPECT_FALSE(executor.tryReserve());
-}
-
-/** @brief A held generation cannot retain the host snapshot mutex or admit concurrent work. */
-TEST(Test__SerializedInferenceExecutor, ActiveWorkDoesNotBlockSnapshotAndQueuedWork)
-{
-    SerializedInferenceExecutor executor(2, 1);
-    std::promise<void> entered, release;
-    const auto released = release.get_future().share();
-    auto first = std::async(std::launch::async, [&] {
-        return executor.tryReserve()->run([&] { entered.set_value(); released.wait(); return 1; });
-    });
-    entered.get_future().wait();
-    auto second = std::async(std::launch::async, [&] { return executor.tryReserve()->run([] { return 2; }); });
-    const auto snapshot = executor.snapshot();
-    EXPECT_TRUE(snapshot.active);
-    EXPECT_GE(snapshot.admitted, 1);
-    EXPECT_EQ(first.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
-    EXPECT_EQ(second.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
-    release.set_value();
-    EXPECT_EQ(first.get(), 1);
-    EXPECT_EQ(second.get(), 2);
 }
 
 /** @brief Rates use summed work and durations; queue time belongs to TTFT and total latency. */

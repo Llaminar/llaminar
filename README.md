@@ -447,9 +447,9 @@ requests at the same time with continuous batching. Up to 32 more requests
 wait in arrival order (or are still being delivered); beyond that the server
 answers HTTP 503. N is exact: if the system cannot run N requests at once,
 startup fails instead of serializing. Supported single-CPU runners use
-continuous batching even at `--parallel 1`. Runners without serving rows,
-including GPU and multi-rank configurations, still use single-request
-execution and reject larger values. Both use one HTTP route for JSON and SSE.
+continuous batching even at `--parallel 1`. Every other runner, including GPU
+and multi-rank configurations, runs its requests one after another and rejects
+larger values. `/stats` names the mode of the server.
 
 On a single CPU participant running a dense, hybrid (Qwen3.5) or Qwen3.5 MoE
 model, the server keeps the KV cache of all requests in one shared paged pool
@@ -1502,20 +1502,20 @@ cache, changing the model, or interrupting inference. A request already
 executing remains visible under `requests.active`, but its eventual outcome
 is excluded from the new epoch. `active_in_current_epoch` counts the active
 requests that started in the current epoch, making that boundary explicit.
-Queued requests are counted when the inference worker starts them.
+A request that still waits for others is active too, in phase `setup`;
+`inference_queue.queued` counts only those.
 Uptime and request sequence numbers continue across resets.
 
 With continuous batching (`--parallel` N > 1) several requests
 are active at once: `requests.active` is their count, `active_requests` lists
 each with its own `sequence`, `phase`, `seconds` and `in_current_epoch`, and
 the scalar `active_phase`, `active_sequence` and `active_seconds` describe the
-oldest active request. `inference_queue.mode` is `serialized` (the
-executor's `capacity`, `admitted`, `queued`, `active`) or
-`continuous_batching` (`response_buffers` and admitted `responses`,
-`accepted_capacity` (running plus waiting) and `executing` requests, `parallel`, the
-session's running `active` and `queued` requests, how many of the active ones are
-`suspended` right now because older requests needed their memory, the number of
-`suspensions` so far, and the PMA `committed_bytes`).
+oldest active request. `inference_queue.mode` is `continuous_batching`, or
+`one_at_a_time` for a runner without a page pool. `response_buffers`, admitted
+`responses`, `accepted_capacity` (running plus waiting), `executing`, `parallel`,
+running `active` and `queued` requests follow. `suspended` counts active requests
+whose memory older ones needed, `suspensions` all of them so far, and
+`committed_bytes` is what `PhysicalMemoryAuthority` granted for responses.
 
 | Field | Meaning |
 |---|---|

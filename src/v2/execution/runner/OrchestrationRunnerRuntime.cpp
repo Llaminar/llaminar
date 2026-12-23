@@ -4,6 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "execution/serving/SingleRequestSession.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
@@ -2353,7 +2354,10 @@ namespace llaminar2
 
     int OrchestrationRunner::servingBatchCapacity() const
     {
-        return servingBatchUnsupportedReason().empty() ? runner_->batch_size() : 0;
+        if (!initialization_lifecycle_.readyForInference() || !runner_)
+            return 0;
+        // Without serving rows the graphs still serve one request at a time.
+        return servingBatchUnsupportedReason().empty() ? runner_->batch_size() : 1;
     }
 
     std::string OrchestrationRunner::servingBatchUnsupportedReason() const
@@ -2618,20 +2622,26 @@ namespace llaminar2
         int capacity, std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
         std::function<void()> wakeup)
     {
-        if (serving_session_ && serving_session_->active())
+        if (serving_session_)
             return setError("Serving batch session is already open");
         if (batched_decode_active_)
             return setError("Serving batch cannot open over a fixed request batch");
         const int supported = servingBatchCapacity();
         if (supported <= 0)
-            return setError("Continuous-batching serving is unsupported on this runner");
+            return setError(servingBatchUnsupportedReason());
         if (capacity <= 0 || capacity > supported)
             return setError("Serving batch capacity " + std::to_string(capacity) +
                             " outside the runner's admitted " + std::to_string(supported) + " slots");
+        const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
+        if (!servingBatchUnsupportedReason().empty())
+        {
+            clearCache();
+            serving_session_ = std::make_unique<SingleRequestSession>(*this, context, kServingWaitingRequests);
+            return true;
+        }
         // Every slot starts empty; the scalar request path is retired for the
         // session's lifetime because the slots own all live sequence state.
         runner_->clear_cache();
-        const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
         std::string error;
         // The physical owner comes first. The session borrows one adapter
         // that retains the exact owner pointer for the whole serving lifetime.
@@ -2649,22 +2659,21 @@ namespace llaminar2
             };
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, *pooled_slots_, std::move(mtp_binding));
-        serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
+        auto session = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
             vocabSize(), servingGeometry().chunk_tokens);
-        serving_session_->setTraceRecorder(serving_trace_recorder_);
+        session->setTraceRecorder(serving_trace_recorder_);
         // The session queues as many requests as the HTTP layer admits to
         // wait: the fixed waiting depth of every --parallel N server (its
         // response buffers are N + that depth). A smaller session queue
         // would refuse requests the HTTP layer has already accepted.
         const int queue_depth = kServingWaitingRequests;
-        if (!serving_session_->begin(capacity, supported, error, std::move(decision_storage),
-                queue_depth))
+        if (!session->begin(capacity, supported, error, std::move(decision_storage), queue_depth))
         {
-            serving_session_.reset();
             serving_rows_adapter_.reset();
             releasePooledServing();
             return setError(error);
         }
+        serving_session_ = std::move(session);
         return true;
     }
 
@@ -2747,7 +2756,14 @@ namespace llaminar2
 
     std::vector<ServingBatchEvent> OrchestrationRunner::stepServingBatch()
     {
-        return serving_session_ ? serving_session_->step() : std::vector<ServingBatchEvent>{};
+        if (!serving_session_) return {};
+        auto events = serving_session_->step();
+        if (!pooled_slots_) return events; // A session on this runner's scalar calls ran the maintenance itself.
+        std::uint64_t committed = 0;
+        for (const auto &event : events) committed += event.tokens.size();
+        if (committed && !maybeApplyMoERebalance(committed))
+            throw std::runtime_error("maintenance after a decode step failed: " + last_error_);
+        return events;
     }
 
 } // namespace llaminar2

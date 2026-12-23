@@ -1,8 +1,8 @@
 /**
  * @file ServingResponseLeasePool.h
- * @brief PMA-backed response leases of continuous-batching HTTP serving.
+ * @brief PMA-backed response leases of HTTP serving.
  *
- * The single authority for batched response storage (§9.4): the pool commits
+ * The single authority for response storage: the pool commits
  * the ServingResponsePool owner line of the admitted memory plan — R
  * per-response budgets (mailbox, SSE staging) plus one retained decision-
  * logits row per resident slot — and admits requests against both typed axes:
@@ -12,9 +12,6 @@
  *  - an execution claim (at most S + Q: resident or waiting for a slot) is
  *    released as soon as the request's serving row finished, so a response
  *    still publishing never blocks a new request from executing.
- *
- * S = 1 serving keeps SerializedInferenceExecutor, which owns the same owner
- * line for its single execution slot.
  */
 #pragma once
 

@@ -21296,6 +21296,15 @@ add_v2_test(V2_Integration_ServingMTPWindow
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingMTPWindow)
 
+# The session of a runner without a paged pool: one request after the other.
+add_executable(v2_test_single_request_session unit/execution/serving/Test__SingleRequestSession.cpp)
+target_include_directories(v2_test_single_request_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/mocks)
+target_link_libraries(v2_test_single_request_session llaminar2_core GTest::gtest GTest::gtest_main GTest::gmock)
+add_v2_test(V2_Integration_SingleRequestSession
+    COMMAND $<TARGET_FILE:v2_test_single_request_session>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;Lifecycle;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
 add_executable(v2_test_serving_step_replay unit/execution/serving/Test__ServingStepReplay.cpp unit/execution/serving/Test__ServingSubmissionOutcome.cpp)
 target_include_directories(v2_test_serving_step_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(v2_test_serving_step_replay PRIVATE
@@ -21505,7 +21514,6 @@ add_v2_test(V2_Unit_HttpRuntimeStats
     LABELS "V2;Unit;Server;Observability;Threading"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
-# Test: SerializedInferenceExecutor (typed serving admission R/Q at the response-lease boundary)
 add_executable(v2_test_sse_publish_channel unit/app/modes/Test__SSEPublishChannel.cpp)
 target_link_libraries(v2_test_sse_publish_channel llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_SSEPublishChannel
@@ -21516,41 +21524,11 @@ add_v2_test(V2_Integration_SSEPublishChannelRegressions
     COMMAND $<TARGET_FILE:v2_test_sse_publish_channel>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Publication;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-add_executable(v2_test_serialized_inference_executor unit/app/modes/Test__SerializedInferenceExecutor.cpp)
-target_include_directories(v2_test_serialized_inference_executor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(v2_test_serialized_inference_executor llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_SerializedInferenceExecutor
-    COMMAND $<TARGET_FILE:v2_test_serialized_inference_executor>
-    LABELS "V2;Unit;HTTP;Serving;ContinuousBatching;Admission;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-
-# Test: ServingLifetimes (typed request/slot identity + response/execution/publication leases)
-add_executable(v2_test_serving_lifetimes unit/execution/config/Test__ServingLifetimes.cpp)
-target_link_libraries(v2_test_serving_lifetimes llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_ServingLifetimes
-    COMMAND $<TARGET_FILE:v2_test_serving_lifetimes>
-    LABELS "V2;Unit;Serving;ContinuousBatching;Lifetimes;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-
-# Production preflight regressions for the serving admission/ownership defects
-# found in review (worker-owned completion, S-exemption transfer with displaced
-# recharging, Q-boundary refusal, throwing occupant; lease machines incl.
-# pre-execution cancellation and authenticated generation retirement). Both
-# suites are device-free host-threading tests, so the preflight host lane runs
-# the complete executables.
-add_v2_test(V2_Integration_ServingTransportVerdictRegressions
+add_v2_test(V2_Integration_ServingAbandonedStream
     COMMAND $<TARGET_FILE:v2_test_server_mode>
-            --gtest_filter=Test__ServerRuntimeStats.TransportVerdictDistinguishesDrainedFromAbandoned
+            --gtest_filter=Test__ServerRuntimeStats.AbandonedStreamReleasesItsRequest
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Publication;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
-add_v2_test(V2_Integration_ServingExecutorAdmissionRegressions
-    COMMAND $<TARGET_FILE:v2_test_serialized_inference_executor>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Admission;Threading;Regression;DeviceFree"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-add_v2_test(V2_Integration_ServingLeaseMachineRegressions
-    COMMAND $<TARGET_FILE:v2_test_serving_lifetimes>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Lifetimes;Regression;DeviceFree"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 add_v2_test(V2_Integration_HTTPRuntimeStatsHandlerLifecycle
     COMMAND $<TARGET_FILE:v2_test_chat_completion_handler>
         --gtest_filter=Test__ChatCompletionHandler.RuntimeStats*:Test__ChatCompletionHandler.RuntimeSummaryNeverProbesLiveInferenceState
@@ -21623,15 +21601,15 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HTTPRuntimeStatsRe
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/V2HttpServiceThreadAffinityTests.cmake)
 # A completed keep-alive connection must not monopolize the stable inference
 # worker and add the HTTP library's idle timeout to another client's TTFT.
-add_v2_test(V2_Integration_HTTPSerializedConnectionLifetime
+add_v2_test(V2_Integration_HTTPConnectionLifetime
     COMMAND $<TARGET_FILE:v2_test_server_mode>
-        --gtest_filter=Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterOrdinaryResponse:Test__ServerMode.SerializedHTTPConnection_ReleasesWorkerAfterStreamingResponse:Test__ServerMode.SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread
+        --gtest_filter=Test__ServerMode.HTTPConnection_*
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;SSE;Threading;Regression"
     MPI_PROCS 1
     NO_MODELS
     TIMEOUT 30
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HTTPSerializedConnectionLifetime)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HTTPConnectionLifetime)
 add_v2_test(V2_Integration_ServerExecutionIdentity
     COMMAND $<TARGET_FILE:v2_test_server_mode>
         --gtest_filter=ServerRankMembership.*:ServerExecutionEvidence.*
@@ -49497,12 +49475,6 @@ add_v2_test(V2_Unit_ServingHttpPoolContract
     LABELS "V2;Unit;Serving;ContinuousBatching;HTTP;Pool;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
-add_executable(v2_test_serving_publication_drain unit/app/modes/Test__ServingPublicationDrain.cpp)
-target_link_libraries(v2_test_serving_publication_drain llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_ServingPublicationDrain
-    COMMAND $<TARGET_FILE:v2_test_serving_publication_drain>
-    LABELS "V2;Unit;Serving;ContinuousBatching;Publication;Lifetimes;ExactlyOnce;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 add_v2_test(V2_Integration_ServingIntrinsicCoordinates
     COMMAND $<TARGET_FILE:v2_test_request_intrinsic_coordinates>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;RNG;Windows;Overflow;Regression;DeviceFree"
@@ -49511,11 +49483,6 @@ add_v2_test(V2_Integration_ServingIntrinsicCoordinates
 add_v2_test(V2_Integration_ServingPolicyContractRegressions
     COMMAND $<TARGET_FILE:v2_test_window_grant>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Policy;Grants;Aging;Regression;DeviceFree"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-
-add_v2_test(V2_Integration_ServingPublicationCompletionRegressions
-    COMMAND $<TARGET_FILE:v2_test_serving_publication_drain>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Publication;Lifetimes;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
 add_executable(v2_test_serving_pool_memory_demand unit/execution/config/Test__ServingPoolMemoryDemand.cpp)

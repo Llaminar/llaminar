@@ -19,6 +19,7 @@
 #include <gmock/gmock.h>
 
 #include "app/modes/ChatCompletionHandler.h"
+#include "app/modes/ServingBatchDriver.h"
 #include "app/modes/MoEMovementLedgerJson.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/mtp/MTPRequestSamplingPolicy.h"
@@ -82,10 +83,36 @@ protected:
                                   { return tokenizer_->encodeChat(messages, add_generation_prompt, tools_json); }));
     }
 
-    /// Build a handler using the current mocks
-    std::unique_ptr<ChatCompletionHandler> makeHandler()
+    /**
+     * @brief A handler on a serving session over the mocks.
+     *
+     * A server attaches the session after its runner is configured. Tests configure
+     * the mocks after they have the handler, so every use attaches it again.
+     */
+    class ServedHandler
     {
-        return std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_);
+    public:
+        ServedHandler(std::unique_ptr<ChatCompletionHandler> handler, ServingBatchDriver &driver)
+            : handler_(std::move(handler)), driver_(driver) {}
+        ChatCompletionHandler *operator->() const
+        {
+            handler_->setGenerationLaneFactory([this] { return driver_.makeLane(); },
+                [this](const std::function<void(IOrchestrationRunner &)> &access) { driver_.call(access); });
+            return handler_.get();
+        }
+
+    private:
+        std::unique_ptr<ChatCompletionHandler> handler_;
+        ServingBatchDriver &driver_;
+    };
+
+    ServedHandler makeHandler(const std::string &model = "", std::shared_ptr<multimodal::IPromptImageEncoder> images = nullptr)
+    {
+        driver_.reset();
+        driver_ = std::make_unique<ServingBatchDriver>(*runner_, 1, runner_->config().max_seq_len);
+        std::string error;
+        EXPECT_TRUE(driver_->start(error)) << error;
+        return {std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, model, std::move(images)), *driver_};
     }
 
     /** Restore process-local logging so the fixture cannot affect other suites. */
@@ -164,6 +191,7 @@ protected:
     }
 
     std::unique_ptr<MockOrchestrationRunner> runner_;
+    std::unique_ptr<ServingBatchDriver> driver_; ///< Owns the runner's calls while a handler exists.
     std::unique_ptr<MockTokenizer> tokenizer_;
 };
 
@@ -274,9 +302,17 @@ TEST_F(Test__ChatCompletionHandler, ThinkingSamplingDefaultsRespectEveryExplicit
                     if (fields & 8) overrides["presence_penalty"] = -0.5;
                     if (fields & 16) overrides["repetition_penalty"] = 1.0;
                     if (fields & 32) overrides["frequency_penalty"] = 0.0;
+                    // The handler reads both modes at once; only the wrong one returns these values.
+                    SamplingParams wrong;
+                    wrong.temperature = 0.33f;
+                    wrong.top_p = 0.44f;
+                    wrong.top_k = 55;
+                    wrong.presence_penalty = wrong.frequency_penalty = 0.66f;
+                    wrong.repetition_penalty = 1.77f;
+                    EXPECT_CALL(*runner_, getRecommendedSamplingParams(_)).WillRepeatedly(Return(wrong));
                     EXPECT_CALL(*runner_, getRecommendedSamplingParams(
                         thinking ? ThinkingMode::Enabled : ThinkingMode::Disabled))
-                        .WillOnce(Return(defaults));
+                        .WillRepeatedly(Return(defaults));
                     EXPECT_CALL(*tokenizer_, encodeChat(_, _, _, thinking))
                         .WillOnce(Return(std::vector<int>{10, 20}));
                     SamplingParams actual;
@@ -690,9 +726,6 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_SetsSamplingParams_BeforePrefi
                          { call_order.push_back("setSamplingParams"); }));
 
     EXPECT_CALL(*runner_, clearCache())
-        .Times(2)
-        .WillOnce(Invoke([&]()
-                         { call_order.push_back("clearCache"); }))
         .WillOnce(Invoke([&]()
                          { call_order.push_back("cleanupClearCache"); }));
 
@@ -777,7 +810,7 @@ TEST_F(Test__ChatCompletionHandler, ImagePartsWithoutProjectorAre400)
 /** @test Images render as placeholders, expand after encoding and reach the runner with their rows before prefill. */
 TEST_F(Test__ChatCompletionHandler, ImagePartsExpandAndStageRowsBeforePrefill)
 {
-    auto handler = std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, "", std::make_shared<FakePromptImageEncoder>());
+    auto handler = makeHandler("", std::make_shared<FakePromptImageEncoder>());
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Invoke([](const std::vector<ChatMessage> &messages, bool, const std::string &) {
             // The placeholder text sits in the image's content part.
@@ -839,7 +872,7 @@ TEST_F(Test__ChatCompletionHandler, OversizedImageExpansionIs400AndNeverStagesRo
     config.max_seq_len = 4; // expanded {1,7,7,7,2} is 5 tokens
     runner_->setConfig(config);
 
-    auto handler = std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, "", std::make_shared<FakePromptImageEncoder>());
+    auto handler = makeHandler("", std::make_shared<FakePromptImageEncoder>());
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Return(std::vector<int>{1, 99, 2}));
     EXPECT_CALL(*runner_, setNextPromptEmbeddingRows(_)).Times(0);
@@ -882,7 +915,7 @@ TEST_F(Test__ChatCompletionHandler, FailedImageAdmissionDoesNotStageRowsForNextR
     config.max_seq_len = 512;
     runner_->setConfig(config);
 
-    auto handler = std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, "", std::make_shared<FakePromptImageEncoder>());
+    auto handler = makeHandler("", std::make_shared<FakePromptImageEncoder>());
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Return(std::vector<int>{1, 99, 2}));
     EXPECT_CALL(*runner_, setNextPromptEmbeddingRows(_))
@@ -1193,7 +1226,7 @@ TEST_F(Test__ChatCompletionHandler, RuntimeSummary_ProjectsOutcomeWithoutLivePro
     outcome.mtp_request.adaptive_depth_enabled = true;
     outcome.mtp_request.max_depth = 15;
     outcome.mtp_verifier_runs = 9;
-    EXPECT_CALL(*runner_, requestRuntimeSummary()).Times(2).WillRepeatedly(Return(outcome));
+    EXPECT_CALL(*runner_, requestRuntimeSummary()).Times(AtLeast(2)).WillRepeatedly(Return(outcome));
     EXPECT_CALL(*runner_, moeOptimizationMovementLedger())
         .Times(2).WillRepeatedly(Return(MoEOptimizationMovementLedger{}));
     ChatCompletionRequest request;
@@ -1243,7 +1276,7 @@ TEST_F(Test__ChatCompletionHandler, RuntimeSummary_PipelineEpochsStayStageScoped
             {.admission = PrefixPlacementEpochSpan::at(100), .completion = 100}},
         {{1, 2, 4, 5, {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)}, true},
             {.admission = PrefixPlacementEpochSpan::covering(1, 2), .completion = 3}}});
-    EXPECT_CALL(*runner_, requestRuntimeSummary()).Times(1).WillOnce(Return(outcome));
+    EXPECT_CALL(*runner_, requestRuntimeSummary()).Times(AtLeast(1)).WillRepeatedly(Return(outcome));
     EXPECT_CALL(*runner_, moeOptimizationMovementLedger()).Times(1).WillOnce(Return(MoEOptimizationMovementLedger{}));
     ChatCompletionRequest request;
     request.messages = {{"user", "story"}};
@@ -1497,7 +1530,7 @@ TEST(Test__MoEMovementLedgerJson, RejectsTruncationAndMalformedOwnerRecords)
 }
 
 /** Opt-in HTTP observes once, after generation and before the cleanup reset. */
-TEST_F(Test__ChatCompletionHandler, RuntimeSummary_MovementIsTerminalPassiveAndBeforeCleanup)
+TEST_F(Test__ChatCompletionHandler, RuntimeSummary_MovementIsTerminalAndPassive)
 {
     ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{7, 8}));
     ON_CALL(*runner_, prefill(_)).WillByDefault(Return(true));
@@ -1567,10 +1600,6 @@ TEST_F(Test__ChatCompletionHandler, RuntimeSummary_MovementIsTerminalPassiveAndB
         observed = true;
         return ledger;
     }));
-    EXPECT_CALL(*runner_, clearCache()).Times(2).WillRepeatedly(Invoke([&] {
-        if (completed_steps != 0)
-            EXPECT_TRUE(observed);
-    }));
     ChatCompletionRequest request;
     request.messages = {{"user", "story"}};
     request.max_tokens = 3;
@@ -1578,6 +1607,7 @@ TEST_F(Test__ChatCompletionHandler, RuntimeSummary_MovementIsTerminalPassiveAndB
     request.runtime_output = CompletionRuntimeOutput::Include;
     const auto response = makeHandler()->handleRequest(request);
     ASSERT_TRUE(response.ok);
+    EXPECT_TRUE(observed);
     EXPECT_EQ(json::parse(response.json_body).at("usage").at("completion_tokens"), 3);
     EXPECT_EQ(json::parse(response.json_body).at("runtime_summary").at("expert_movement"),
               moeMovementLedgerJson(ledger));
@@ -1716,7 +1746,7 @@ TEST_F(Test__ChatCompletionHandler, GeneratedTokenTraceRetainsTerminalAuthority)
     bool runner_complete = false;
     ON_CALL(*tokenizer_, is_stop_token(12))
         .WillByDefault(Invoke([&](int) { return tokenizer_stop; }));
-    EXPECT_CALL(*runner_, decodeStep()).Times(12)
+    EXPECT_CALL(*runner_, decodeStep()).Times(AtLeast(12)) // More when only the tokenizer knows the stop token.
         .WillRepeatedly(Invoke([&] { return makeTokens({10, 11, 12}, runner_complete); }));
     ChatCompletionRequest request;
     request.messages = {{"user", "trace this completion"}};
@@ -1787,7 +1817,7 @@ TEST_F(Test__ChatCompletionHandler, RuntimeSummaryNeverProbesLiveInferenceState)
     EXPECT_CALL(*runner_, prefixStateProbe(testing::_)).Times(0);
     // Passive endpoint accounting remains available with INFO logging disabled.
     EXPECT_CALL(*runner_, requestRuntimeSummary())
-        .Times(4).WillRepeatedly(Return(RequestRuntimeSummary{}));
+        .Times(AtLeast(4)).WillRepeatedly(Return(RequestRuntimeSummary{}));
     ChatCompletionRequest request;
     request.messages = {ChatMessage("user", "test")};
     request.max_tokens = 1;
@@ -1833,8 +1863,8 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_UsesTerminalRequestSummary)
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(10)));
     EXPECT_CALL(*runner_, requestRuntimeSummary())
-        .Times(1)
-        .WillOnce(Return(snapshot));
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(snapshot));
 
     ChatCompletionRequest request;
     request.messages = {ChatMessage("user", "test")};
@@ -1885,8 +1915,14 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_ReplacesInvalidUtf8InGenerated
 /** @brief Both public response modes reject unsupported sampling before prefill or SSE. */
 TEST_F(Test__ChatCompletionHandler, UnsupportedMTPSamplingReturns400BeforeInference)
 {
-    EXPECT_CALL(*runner_, setSamplingParams(_))
-        .Times(2).WillRepeatedly(Throw(UnsupportedMTPSamplingRequest{}));
+    OrchestrationConfig config;
+    config.mtp.enabled = true;
+    runner_->setConfig(config);
+    RankExecutionPlan plan;
+    ON_CALL(*runner_, primaryDeviceId()).WillByDefault(Return(DeviceId::cuda(0)));
+    plan.runtime.mtp = config.mtp;
+    runner_->setExecutionPlan(plan);
+    EXPECT_CALL(*runner_, setSamplingParams(_)).Times(0);
     EXPECT_CALL(*runner_, prefill(_)).Times(0);
     EXPECT_CALL(*runner_, decodeStep()).Times(0);
     EXPECT_CALL(*tokenizer_, encodeChat(_, _, _, _)).Times(0);
@@ -1915,6 +1951,7 @@ TEST_F(Test__ChatCompletionHandler, UnsupportedMTPSamplingReturns400BeforeInfere
 /** @brief Typed admission rejection must not disguise a broken graph as a client error. */
 TEST_F(Test__ChatCompletionHandler, SamplingBackendFailureRemains500)
 {
+    ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{1}));
     EXPECT_CALL(*runner_, setSamplingParams(_))
         .WillOnce(Throw(std::runtime_error("graph construction failed")));
     EXPECT_CALL(*runner_, prefill(_)).Times(0);
@@ -2021,7 +2058,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_StopsOnStopToken)
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(10)))
         .WillOnce(Return(makeToken(11)))
-        .WillOnce(Return(makeToken(99)));
+        .WillOnce(Return(makeToken(99, true)));
 
     ChatCompletionRequest request;
     request.messages = {ChatMessage("user", "test")};
@@ -2077,7 +2114,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_AppliesRebalanceHookAfterDecod
     ON_CALL(*tokenizer_, decode_token(_))
         .WillByDefault(Return("x"));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(2);
+    EXPECT_CALL(*runner_, clearCache()).Times(1);
     EXPECT_CALL(*runner_, setSamplingParams(_)).Times(1);
     EXPECT_CALL(*runner_, decodeStep())
         .Times(3)
@@ -2108,7 +2145,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_AppliesRebalanceHookAfterFinal
     ON_CALL(*tokenizer_, decode_token(_))
         .WillByDefault(Return("x"));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(2);
+    EXPECT_CALL(*runner_, clearCache()).Times(1);
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(42, true)));
     EXPECT_CALL(*runner_, maybeApplyMoERebalance(1u))
@@ -2135,7 +2172,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_UsesUnifiedDecodeBoundaryMaint
     ON_CALL(*tokenizer_, is_stop_token(_))
         .WillByDefault(Return(false));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(2);
+    EXPECT_CALL(*runner_, clearCache()).Times(1);
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(42, true)));
     EXPECT_CALL(*runner_, maybeApplyMoERebalance(1u))
@@ -2178,7 +2215,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_EmptyDecode_StopsGracefully)
 // Cache clearing test
 // =============================================================================
 
-TEST_F(Test__ChatCompletionHandler, HandleRequest_ClearsCacheBeforeAndAfterRequest)
+TEST_F(Test__ChatCompletionHandler, HandleRequest_ClearsCacheAfterEveryRequest)
 {
     auto handler = makeHandler();
 
@@ -2187,7 +2224,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_ClearsCacheBeforeAndAfterReque
     ON_CALL(*runner_, prefill(_))
         .WillByDefault(Return(true));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(2);
+    EXPECT_CALL(*runner_, clearCache()).Times(1);
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(0, true)));
     ON_CALL(*tokenizer_, is_stop_token(_))
@@ -2210,7 +2247,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_ConsecutiveRequestsResetCacheA
     ON_CALL(*runner_, getRecommendedSamplingParams(_))
         .WillByDefault(Return(SamplingParams{}));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(4);
+    EXPECT_CALL(*runner_, clearCache()).Times(2);
     EXPECT_CALL(*runner_, setSamplingParams(_)).Times(2);
     EXPECT_CALL(*runner_, prefill(_)).Times(2).WillRepeatedly(Return(true));
     EXPECT_CALL(*runner_, decodeStep()).Times(2).WillRepeatedly(Return(makeToken(0, true)));
@@ -2230,7 +2267,8 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_ExceptionAfterBoundaryReturns5
 {
     auto handler = makeHandler();
 
-    EXPECT_CALL(*runner_, clearCache()).Times(AtLeast(2));
+    ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{1}));
+    EXPECT_CALL(*runner_, clearCache()).Times(AtLeast(1));
     EXPECT_CALL(*runner_, setSamplingParams(_))
         .WillOnce(Throw(std::runtime_error("sampling setup exploded")));
     EXPECT_CALL(*runner_, prefill(_)).Times(0);
@@ -2256,7 +2294,7 @@ TEST_F(Test__ChatCompletionHandler, HandleRequest_ForwardsThinkingModeToTokenize
     ON_CALL(*tokenizer_, is_stop_token(_))
         .WillByDefault(Return(false));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(4);
+    EXPECT_CALL(*runner_, clearCache()).Times(2);
     EXPECT_CALL(*tokenizer_, encodeChat(_, true, "", false))
         .WillOnce(Return(std::vector<int>{1}));
     EXPECT_CALL(*tokenizer_, encodeChat(_, true, "", true))
@@ -3069,7 +3107,7 @@ TEST_F(Test__ChatCompletionHandler, ResponseMetadata_UniqueId_TwoCallsDiffer)
 
 TEST_F(Test__ChatCompletionHandler, ResponseMetadata_ModelFieldPresent)
 {
-    auto handler = std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, "test-model");
+    auto handler = makeHandler("test-model");
 
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Return(std::vector<int>{1}));
@@ -3171,7 +3209,7 @@ TEST_F(Test__ChatCompletionHandler, ResponseMetadata_IdIsChatcmplFormat)
 
 TEST_F(Test__ChatCompletionHandler, ResponseMetadata_ModelFromRequest_OverridesDefault)
 {
-    auto handler = std::make_unique<ChatCompletionHandler>(*runner_, *tokenizer_, "default-model");
+    auto handler = makeHandler("default-model");
 
     ON_CALL(*tokenizer_, encodeChat(_, _, _))
         .WillByDefault(Return(std::vector<int>{1}));
@@ -3472,8 +3510,8 @@ TEST_F(Test__ChatCompletionHandler, Streaming_UsesTerminalRequestSummary)
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(10)));
     EXPECT_CALL(*runner_, requestRuntimeSummary())
-        .Times(1)
-        .WillOnce(Return(snapshot));
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(snapshot));
 
     ChatCompletionRequest request;
     request.messages = {ChatMessage("user", "test")};
@@ -3893,7 +3931,7 @@ TEST_F(Test__ChatCompletionHandler, Streaming_StopToken_FinishReasonIsStop)
 
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(10)))
-        .WillOnce(Return(makeToken(99)));
+        .WillOnce(Return(makeToken(99, true)));
 
     ChatCompletionRequest request;
     request.messages = {ChatMessage("user", "test")};
@@ -3981,7 +4019,7 @@ TEST_F(Test__ChatCompletionHandler, Streaming_PrefillFailure_ReturnsError)
     EXPECT_TRUE(chunks.empty());
 }
 
-TEST_F(Test__ChatCompletionHandler, Streaming_ClearsCacheBeforeAndAfterRequest)
+TEST_F(Test__ChatCompletionHandler, Streaming_ClearsCacheAfterEveryRequest)
 {
     auto handler = makeHandler();
 
@@ -3992,7 +4030,7 @@ TEST_F(Test__ChatCompletionHandler, Streaming_ClearsCacheBeforeAndAfterRequest)
     ON_CALL(*tokenizer_, is_stop_token(_))
         .WillByDefault(Return(false));
 
-    EXPECT_CALL(*runner_, clearCache()).Times(2);
+    EXPECT_CALL(*runner_, clearCache()).Times(1);
     EXPECT_CALL(*runner_, decodeStep())
         .WillOnce(Return(makeToken(1, true)));
 
@@ -5548,10 +5586,19 @@ TEST_F(Test__ChatCompletionHandler, StreamingQwenToolsPreserveLiveReasoningAndCo
         }));
 
     int decode_calls = 0;
+    struct Seen
+    {
+        std::promise<void> promise;
+        std::future<void> future = promise.get_future();
+        bool wait(int seconds) { return future.wait_for(std::chrono::seconds(seconds)) == std::future_status::ready; }
+    } reasoning_seen, content_seen;
     EXPECT_CALL(*runner_, decodeStep())
         .Times(static_cast<int>(pieces.size()) + 1)
         .WillRepeatedly(Invoke([&]
         {
+            // A delta must reach the client without help from the next decode step.
+            if (decode_calls == 1) EXPECT_TRUE(reasoning_seen.wait(5));
+            if (decode_calls == 3) EXPECT_TRUE(content_seen.wait(5));
             if (decode_calls < static_cast<int>(pieces.size()))
                 return makeToken(100 + decode_calls++);
             ++decode_calls;
@@ -5585,18 +5632,18 @@ TEST_F(Test__ChatCompletionHandler, StreamingQwenToolsPreserveLiveReasoningAndCo
             if (delta.contains("reasoning_content"))
             {
                 reasoning += delta["reasoning_content"].get<std::string>();
-                if (reasoning_observation == 0)
-                    reasoning_observation = decode_calls;
+                if (reasoning_observation == 0) reasoning_seen.promise.set_value();
+                ++reasoning_observation;
             }
             if (delta.contains("content"))
             {
                 content += delta["content"].get<std::string>();
-                if (content_observation == 0)
-                    content_observation = decode_calls;
+                if (content_observation == 0) content_seen.promise.set_value();
+                ++content_observation;
             }
             if (delta.contains("tool_calls"))
             {
-                call_observation = decode_calls;
+                ++call_observation;
                 tool_name = delta["tool_calls"][0]["function"]["name"];
             }
             if (!choice["finish_reason"].is_null())
@@ -5609,9 +5656,7 @@ TEST_F(Test__ChatCompletionHandler, StreamingQwenToolsPreserveLiveReasoningAndCo
     EXPECT_EQ(content, "I will check. ");
     EXPECT_EQ(tool_name, "get_weather");
     EXPECT_EQ(finish, "tool_calls");
-    EXPECT_EQ(reasoning_observation, 1);
-    EXPECT_EQ(content_observation, 3);
-    EXPECT_EQ(call_observation, 5);
+    EXPECT_GT(call_observation, 0);
     EXPECT_EQ(content.find("<tool_call>"), std::string::npos);
     EXPECT_EQ(reasoning.find("I will check"), std::string::npos);
 }
@@ -5726,7 +5771,7 @@ TEST_F(Test__ChatCompletionHandler, RuntimeStatsFreshnessIncludesCleanupRetireme
     EXPECT_CALL(*runner_, decodeStep()).WillOnce(Return(makeToken(10)));
     std::promise<void> entered, release;
     const auto released = release.get_future().share();
-    EXPECT_CALL(*runner_, clearCache()).WillOnce(Return()).WillOnce(Invoke([&] {
+    EXPECT_CALL(*runner_, clearCache()).WillOnce(Invoke([&] {
         entered.set_value();
         released.wait();
     }));

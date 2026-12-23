@@ -46,6 +46,7 @@ namespace llaminar2
         std::deque<int32_t> tokens;
         ServingFinishReason finish = ServingFinishReason::None;
         std::string error;
+        std::optional<std::chrono::steady_clock::time_point> started_at, prompt_ready_at; ///< From the latest event.
         bool admitted = false;          ///< Submission resolved (accepted or failed).
         std::string admission_error;    ///< Non-empty when admission failed.
         int prompt_tokens = 0;          ///< From the latest event.
@@ -58,6 +59,7 @@ namespace llaminar2
         bool recurrent_restored = false;
         std::string pooled_source_tier;
         std::optional<ServingMTPReport> mtp; ///< With the terminal event of a server that runs MTP.
+        std::optional<RequestRuntimeSummary> runtime; ///< The runner's own report of a request that had it alone.
         /// Response lease whose execution claim ends at the terminal event.
         std::shared_ptr<ServingResponseLeasePool::Lease> lease;
 
@@ -472,20 +474,8 @@ namespace llaminar2
                         command();
                     if (runner_.servingBatchHasRunnableWork())
                     {
-                        std::uint64_t committed = 0;
                         for (const auto &event : runner_.stepServingBatch())
-                        {
-                            committed += event.tokens.size();
                             dispatch(event);
-                        }
-                        // MoE maintenance is driven by committed tokens; the
-                        // driver thread owns the runner, so it runs here once
-                        // per step instead of per handler call.
-                        if (committed > 0 && !runner_.maybeApplyMoERebalance(committed))
-                        {
-                            seal("serving maintenance failed: " + runner_.lastError());
-                            return;
-                        }
                     }
                     // A sealed runner session (failed shared forward) is
                     // fatal for serving: close the driver too, so new
@@ -524,6 +514,8 @@ namespace llaminar2
             if (event.finished())
                 mailboxes_.erase(it);
             std::lock_guard lock(mailbox->mutex);
+            mailbox->started_at = event.started_at;
+            mailbox->prompt_ready_at = event.prompt_ready_at;
             mailbox->tokens.insert(mailbox->tokens.end(), event.tokens.begin(), event.tokens.end());
             mailbox->prompt_tokens = event.prompt_tokens;
             mailbox->cached_prompt_tokens = event.cached_prompt_tokens;
@@ -533,6 +525,7 @@ namespace llaminar2
             mailbox->recurrent_restored = event.recurrent_restored;
             mailbox->pooled_source_tier = event.pooled_source_tier;
             if (event.mtp) mailbox->mtp = event.mtp;
+            if (event.runtime) mailbox->runtime = event.runtime;
             if (event.finished() && mailbox->finish == ServingFinishReason::None)
             {
                 mailbox->finish = event.finish;
@@ -610,9 +603,10 @@ namespace llaminar2
         }
         void setSamplingParams(const SamplingParams &params) override { sampling_ = params; }
         void setStopTokens(const std::vector<int32_t> &tokens) override { stop_tokens_ = tokens; }
+        void setPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override { prompt_rows_ = std::move(rows); }
         void setOutputBudget(int tokens) override { output_budget_ = tokens; }
 
-        bool prefill(const std::vector<int32_t> &tokens) override
+        bool prefill(const std::vector<int32_t> &tokens, const PromptProgress &progress) override
         {
             if (mailbox_)
             {
@@ -624,6 +618,7 @@ namespace llaminar2
             request.prompt = tokens;
             request.sampling = sampling_;
             request.stop_tokens = stop_tokens_;
+            request.prompt_rows = std::move(prompt_rows_);
             // A grant is only pacing. The session needs the actual HTTP
             // limit to finish and retain the prompt instead of waiting for
             // a grant that never comes and being cancelled on lane teardown.
@@ -651,6 +646,16 @@ namespace llaminar2
                 error_ = mailbox_->admission_error;
                 return false;
             }
+            const auto ended = [&] { return mailbox_->finish != ServingFinishReason::None; };
+            waitFor(lock, [&] { return mailbox_->started_at || ended(); });
+            if (mailbox_->started_at && progress.started) progress.started(*mailbox_->started_at);
+            waitFor(lock, [&] { return mailbox_->prompt_ready_at || ended(); });
+            if (!mailbox_->prompt_ready_at)
+            {
+                error_ = !mailbox_->error.empty() ? mailbox_->error : "request cancelled by the client";
+                return false;
+            }
+            if (progress.ready) progress.ready(*mailbox_->prompt_ready_at);
             return true;
         }
 
@@ -723,6 +728,8 @@ namespace llaminar2
             if (!mailbox_)
                 return summary;
             std::lock_guard lock(mailbox_->mutex);
+            if (mailbox_->runtime)
+                return *mailbox_->runtime;
             auto &prefix = summary.prefix_request;
             prefix.enabled = mailbox_->prefix_cache_enabled;
             prefix.requested_tokens = mailbox_->prompt_tokens;
@@ -751,15 +758,16 @@ namespace llaminar2
         /** @brief Poll interval of the transport probe while waiting for output. */
         static constexpr std::chrono::milliseconds kConnectionPoll{200};
 
-        /**
-         * @brief Wait (mailbox lock held) for output or a terminal state,
-         *        polling the transport so a vanished client cancels the request.
-         */
+        /** @brief Wait (mailbox lock held) for output or a terminal state. */
         void waitForOutput(std::unique_lock<std::mutex> &lock)
         {
-            auto ready = [&] {
-                return !mailbox_->tokens.empty() || mailbox_->finish != ServingFinishReason::None;
-            };
+            waitFor(lock, [&] { return !mailbox_->tokens.empty() || mailbox_->finish != ServingFinishReason::None; });
+        }
+
+        /** @brief Wait (mailbox lock held), polling the transport so a vanished client cancels the request. */
+        template <typename Ready>
+        void waitFor(std::unique_lock<std::mutex> &lock, const Ready &ready)
+        {
             while (!mailbox_->cv.wait_for(lock, kConnectionPoll, ready))
             {
                 if (!cancellation_)
@@ -804,6 +812,7 @@ namespace llaminar2
         std::string cache_key_;
         SamplingParams sampling_;
         std::vector<int32_t> stop_tokens_;
+        std::shared_ptr<const PromptEmbeddingRows> prompt_rows_;
         std::uint64_t id_ = 0;
         std::shared_ptr<ServingMailbox> mailbox_;
         int output_budget_ = 0;

@@ -14,7 +14,7 @@
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/MemoryPlanner.h"
 #include "execution/global_pp/GlobalPPTopology.h"
-#include "app/modes/SerializedInferenceExecutor.h"
+#include "app/modes/ServingResponseLeasePool.h"
 #include "utils/ServingCapacityTestIssuer.h"
 #include "fixtures/backends/OriginalRankLocalNativeCohort.h"
 #include "planning/PipelineTransferMemory.h"
@@ -370,18 +370,17 @@ TEST(RankMemoryPlanInputs, OwnerFollowerServingBomJoin)
     auto admission = std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(
         plan_copy);
     auto authority = std::make_shared<PhysicalMemoryAuthority>(admission, 1);
-    // Resolve the executor capacity from the SAME request (no separate mint).
-    const auto resolved = resolveInstalledServingCapacity(request);
-    SerializedInferenceExecutor executor(resolved, authority, budget);
-    EXPECT_TRUE(executor.servingPoolPmaReserved());
-    EXPECT_EQ(executor.servingPoolCommittedBytes(), 2048u);
+    // Resolve the pool's capacity from the SAME request (no separate mint).
+    ServingResponseLeasePool responses(resolveInstalledServingCapacity(request), authority, budget,
+        ServingSlotDecisionGeometry{});
+    EXPECT_EQ(responses.snapshot().committed_bytes, 2048u);
 }
 
 
 
 /** @brief BOM -> ADMISSION -> RESERVATION chain: the admitted owner plan (with
  *  the serving line) admits through the certificate, the authority reserves the
- *  exact typed demand and the executor reports the committed capacity. */
+ *  exact typed demand and the response pool reports the committed capacity. */
 TEST(RankMemoryPlanInputs, ServingBomToReservationChain)
 {
     Fixture fixture(DeviceType::CUDA, 1);
@@ -401,10 +400,9 @@ TEST(RankMemoryPlanInputs, ServingBomToReservationChain)
     auto authority = std::make_shared<PhysicalMemoryAuthority>(admission, 0);
     const auto resolved = ServingCapacityTestIssuer::fromComponents(1, 2, 0);
     // Demand for 2 leases at 1024 bytes each = 2048 — matches the admitted line.
-    SerializedInferenceExecutor executor(
-        resolved, authority, ServingPoolPerResponseBudget{1024});
-    EXPECT_TRUE(executor.servingPoolPmaReserved());
-    EXPECT_EQ(executor.servingPoolCommittedBytes(), 2048u);
+    ServingResponseLeasePool responses(resolved, authority, ServingPoolPerResponseBudget{1024},
+        ServingSlotDecisionGeometry{});
+    EXPECT_EQ(responses.snapshot().committed_bytes, 2048u);
 }
 
 TEST(RankMemoryPlanInputs, CPUWorkspaceRequiresObservedWorkersNotPhysicalCoreFallback)

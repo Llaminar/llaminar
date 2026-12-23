@@ -1,6 +1,6 @@
 /**
  * @file Test__ServerRuntimeStats.cpp
- * @brief Real HTTP proofs of responsive statistics during serialized inference.
+ * @brief Real HTTP proofs of responsive statistics while the runner serves one request at a time.
  *
  * The actual production routes execute against device-free runner mocks. Held
  * prefill and queued ordinary/SSE requests cannot starve stats or discovery.
@@ -10,7 +10,8 @@
 #include "app/modes/ServerMode.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "app/modes/ChatCompletionHandler.h"
-#include "app/modes/SerializedInferenceExecutor.h"
+#include "app/modes/ServingBatchDriver.h"
+#include "utils/ServingCapacityTestIssuer.h"
 #include "mocks/MockOrchestrationRunner.h"
 #include "mocks/MockTokenizer.h"
 #include "httplib.h"
@@ -98,12 +99,16 @@ protected:
         summary.mtp_request.max_depth = 15;
         summary.mtp_request.current_depth = 3;
         EXPECT_CALL(runner, requestRuntimeSummary()).Times(0);
-        configureInferenceHttpServer(server, executor);
-        registerChatCompletionEndpoint(server, handler, executor);
+        handler.setGenerationLaneFactory([this] { return driver.makeLane(); },
+            [this](const std::function<void(IOrchestrationRunner &)> &access) { driver.call(access); });
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        configureInferenceHttpServer(server, 4);
+        registerChatCompletionEndpoint(server, handler, responses);
         registerOpenAIModelDiscoveryEndpoint(server, "fixture-model");
         auto plan = RankExecutionPlan{};
         plan.primary_device = GlobalDeviceAddress::cpu();
-        registerRuntimeStatsEndpoint(server, handler, executor, "fixture-model",
+        registerRuntimeStatsEndpoint(server, handler, servingQueueStats(responses, driver, "one_at_a_time"), "fixture-model",
             serverRuntimeDescription(plan, runner.config(), 1));
         port = server.bind_to_any_port("127.0.0.1");
         ASSERT_GT(port, 0);
@@ -115,7 +120,7 @@ protected:
         release();
         server.stop();
         if (listener.joinable()) listener.join();
-        executor.shutdown();
+        driver.stop();
     }
     /** @brief Release the first model-free prefill once, including failure cleanup. */
     void release()
@@ -132,7 +137,7 @@ protected:
     /** @brief Exercise actual admission with a held request and a second queued response. */
     void expectResponsive(bool streaming)
     {
-        EXPECT_CALL(runner, requestRuntimeSummary()).Times(2).WillRepeatedly(Return(summary));
+        EXPECT_CALL(runner, requestRuntimeSummary()).Times(AtLeast(2)).WillRepeatedly(Return(summary));
         const auto ready = gate.get_future().share();
         std::atomic<int> prefills{0};
         ON_CALL(runner, prefill(_)).WillByDefault(Invoke([&](const auto &) {
@@ -156,7 +161,7 @@ protected:
             return client()->Post("/v1/chat/completions", request, "application/json");
         });
         ReleaseOnExit release_second{*this};
-        ASSERT_TRUE(eventually([&] { return executor.snapshot().queued == 1; }));
+        ASSERT_TRUE(eventually([&] { return responses.snapshot().executing == 2; }));
         const auto stats = client()->Get("/stats");
         ASSERT_TRUE(stats);
         ASSERT_EQ(stats->status, 200);
@@ -164,9 +169,12 @@ protected:
         const auto live = json::parse(stats->body);
         EXPECT_EQ(live["model"], "fixture-model");
         EXPECT_EQ(live["requests"]["active_phase"], "prefill");
-        EXPECT_EQ(live["requests"]["active"], 1);
+        EXPECT_EQ(live["requests"]["active"], 2);
+        EXPECT_EQ(live["requests"]["active_requests"][1]["phase"], "setup") << "it waits";
         EXPECT_EQ(live["requests"]["completed"], 0);
-        EXPECT_EQ(live["inference_queue"]["admitted"], 2);
+        EXPECT_EQ(live["inference_queue"]["mode"], "one_at_a_time");
+        EXPECT_EQ(live["inference_queue"]["executing"], 2);
+        EXPECT_EQ(live["inference_queue"]["active"], 1);
         EXPECT_EQ(live["inference_queue"]["queued"], 1);
         EXPECT_TRUE(live["timings"]["ttft"]["average_seconds"].is_null());
         EXPECT_TRUE(live["last_request"].is_null());
@@ -220,7 +228,7 @@ protected:
     /** @brief Reset over HTTP while the real route owns a held prefill or streaming decode. */
     void expectResetWhileActive(bool streaming)
     {
-        EXPECT_CALL(runner, requestRuntimeSummary()).Times(2).WillRepeatedly(Return(summary));
+        EXPECT_CALL(runner, requestRuntimeSummary()).Times(AtLeast(2)).WillRepeatedly(Return(summary));
         const auto ready = gate.get_future().share();
         std::atomic<bool> entered{false};
         if (streaming)
@@ -285,7 +293,8 @@ protected:
     NiceMock<MockTokenizer> tokenizer;
     RequestRuntimeSummary summary;
     ChatCompletionHandler handler{runner, tokenizer, "fixture-model"};
-    SerializedInferenceExecutor executor{2, 1};
+    ServingResponseLeasePool responses{ServingCapacityTestIssuer::fromComponents(1, 2, 1)};
+    ServingBatchDriver driver{runner, 1, 4096};
     httplib::Server server;
     std::thread listener;
     int port = 0;
@@ -443,13 +452,10 @@ TEST_F(Test__ServerRuntimeStats, ResetDuringStreamingDecodeStartsFreshEpoch)
 }
 
 
-/** @brief ACTUAL-BINDING transport verdict (CLIENT-SIDE BODY RECEIPT):
- *  a fully read stream DRAINS; a mid-stream client stop is witnessed by a REAL
- *  client-side nonempty-body receipt (first body bytes, possibly a partial role
- *  chunk), the producer decode-gate ACK, a still-PENDING request and a
- *  successful control-plane GET /stats while held, with an explicit failure
- *  assert and complete-retirement counter rechecks. */
-TEST_F(Test__ServerRuntimeStats, TransportVerdictDistinguishesDrainedFromAbandoned)
+/** @brief A client that stops in the middle of a stream frees its request. The stop is
+ *  real: the client has received body bytes, and the producer is held in a decode step.
+ *  Statistics stay available meanwhile, and the next request is served completely. */
+TEST_F(Test__ServerRuntimeStats, AbandonedStreamReleasesItsRequest)
 {
     EXPECT_CALL(runner, requestRuntimeSummary()).Times(AnyNumber()).WillRepeatedly(Return(summary));
     const std::string success_request = json{{"messages", {{{"role", "user"}, {"content", "hello"}}}},
@@ -476,13 +482,13 @@ TEST_F(Test__ServerRuntimeStats, TransportVerdictDistinguishesDrainedFromAbandon
             return result;
         }));
 
-        // SUCCESS CONTROL: fully read -> DRAINED (counter increments).
+        // A client that reads everything.
         {
             const auto full = client()->Post("/v1/chat/completions", success_request, "application/json");
             ASSERT_TRUE(full);
             EXPECT_EQ(full->status, 200);
         }
-        ASSERT_TRUE(eventually([&] { return executor.drainedPublications() == rep + 1; }));
+        ASSERT_TRUE(eventually([&] { return responses.snapshot().responses == 0; }));
 
         // FAILURE (dedicated client, separate thread) with a REAL CLIENT-SIDE
         // BODY RECEIPT: Request::content_receiver + Client::send stream the
@@ -544,10 +550,7 @@ TEST_F(Test__ServerRuntimeStats, TransportVerdictDistinguishesDrainedFromAbandon
         // Explicit failure assert: the stopped transport did NOT complete 200.
         EXPECT_TRUE(failure_result == nullptr || failure_result->status != 200)
             << "stopped client returned complete success";
-        // COMPLETE RETIREMENT FIRST, then the FINAL counter recheck.
-        ASSERT_TRUE(eventually([&] { return executor.snapshot().delivering == 0; }));
-        ASSERT_TRUE(eventually([&] { return executor.snapshot().admitted == 0; }));
-        EXPECT_EQ(executor.drainedPublications(), rep + 1); // ONLY the success controls drained
-        EXPECT_EQ(executor.snapshot().delivering, 0u);
+        ASSERT_TRUE(eventually([&] { return responses.snapshot().responses == 0 && driver.occupancy().resident == 0; }));
+        EXPECT_EQ(responses.snapshot().executing, 0u);
     }
 }

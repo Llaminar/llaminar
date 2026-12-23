@@ -2243,6 +2243,7 @@ struct Session
     ServingSession session;
     std::map<std::uint64_t, ServingBatchEvent> ended;
     std::map<std::uint64_t, std::size_t> tokens;
+    std::set<std::uint64_t> started, prompt_ready; ///< What the events have reported.
     std::string error;
 
     explicit Session(int slots, int queue = 8) : session(pool, 64, ScriptedPool::kLogits)
@@ -2259,6 +2260,8 @@ struct Session
             for (const auto &event : session.step())
             {
                 tokens[event.id] += event.tokens.size();
+                if (event.started_at) started.insert(event.id);
+                if (event.prompt_ready_at) prompt_ready.insert(event.id);
                 if (event.finished()) ended[event.id] = event;
             }
     }
@@ -2406,6 +2409,46 @@ TEST(PooledServingSession, CompleteHitsNeedNoPrefill)
         else ASSERT_EQ(s.pool.forwarded, (std::vector<std::vector<int>>{{5}}));
         s.runWhileRunnable();
         EXPECT_EQ(s.pool.forwarded.back(), std::vector<int>{complete ? 6 : 3});
+        EXPECT_EQ(s.ended.at(1).finish, ServingFinishReason::Length);
+    }
+}
+
+/** @test A client allows output only after it has seen that the prompt is ready. It
+ * sees that also when the whole prompt was cached, in RAM or on disk. */
+TEST(PooledServingSession, ACachedPromptIsReportedBeforeAnyOutputIsAllowed)
+{
+    for (const bool from_disk : {false, true})
+    {
+        SCOPED_TRACE(from_disk);
+        std::array<float, ScriptedPool::kLogits> logits{};
+        logits[6] = 1.0f;
+        const auto restore = [&](PooledServingObservation &seen) {
+            seen.hit = true;
+            seen.restored_rows = 5;
+            seen.terminal_logits = logits;
+            return State::Ready;
+        };
+        Session s(1);
+        s.pool.on_open = [&](const PooledSeatRequest &, PooledServingObservation &seen, std::string &) {
+            s.pool.disk_busy = from_disk;
+            return from_disk ? State::Waiting : restore(seen);
+        };
+        s.pool.on_resume = [&](int, PooledServingObservation &seen, std::string &) {
+            return s.pool.disk_busy ? State::Waiting : restore(seen);
+        };
+        auto paced = request(1, 5, 2);
+        paced.paced = true;
+        s.submit(paced);
+        s.runWhileRunnable();
+        EXPECT_TRUE(s.started.contains(1));
+        EXPECT_EQ(s.prompt_ready.contains(1), !from_disk);
+        s.pool.disk_ready = from_disk;
+        s.runWhileRunnable();
+        EXPECT_TRUE(s.prompt_ready.contains(1));
+        EXPECT_EQ(s.tokens[1], 0u);
+        s.session.grant(1, 2);
+        s.runWhileRunnable();
+        EXPECT_EQ(s.tokens[1], 2u);
         EXPECT_EQ(s.ended.at(1).finish, ServingFinishReason::Length);
     }
 }

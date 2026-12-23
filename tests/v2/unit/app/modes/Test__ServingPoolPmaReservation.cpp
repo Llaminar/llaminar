@@ -7,7 +7,7 @@
  * PhysicalMemoryAuthority::reserveNewAllocations for
  * PhysicalMemoryOwner::ServingResponsePool (aggregate fit is certified by the
  * admission; the reserve enforces the admitted owner allowance; the
- * materialization claim + typed layout belong to the real engine slice).
+ * session claims its decision rows from it).
  * These regressions prove: exact capacity reservation, the canonical owner-
  * limit logic_error, the distinct missing-line diagnostic, coexistence within
  * a fitting plan, reservation retention through the shared State, and the
@@ -15,7 +15,7 @@
  */
 #include <gtest/gtest.h>
 
-#include "app/modes/SerializedInferenceExecutor.h"
+#include "app/modes/ServingResponseLeasePool.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/config/ServingPoolMemoryDemand.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -60,7 +60,7 @@ namespace
     }
 } // namespace
 
-/** @brief Exact owner charge: the executor claims exactly the typed demand. */
+/** @brief Exact owner charge: the pool reserves exactly the typed demand. */
 TEST(ServingPoolPmaReservation, ReservesExactTypedDemand)
 {
     const auto budget = ServingPoolPerResponseBudget{1000};
@@ -70,12 +70,9 @@ TEST(ServingPoolPmaReservation, ReservesExactTypedDemand)
 
     auto authority = makeAuthority(demand);
     {
-        SerializedInferenceExecutor executor(resolved, authority, budget);
-        EXPECT_TRUE(executor.servingPoolPmaReserved());
-        EXPECT_EQ(executor.servingPoolCommittedBytes(),
-                  static_cast<std::size_t>(demand));
-        // CAPACITY reserved with the exact demand (no materialized claim yet:
-        // typed-layout materialization is the real-engine slice).
+        ServingResponseLeasePool responses(resolved, authority, budget, ServingSlotDecisionGeometry{});
+        EXPECT_EQ(responses.snapshot().committed_bytes, demand);
+        // Reserved with the exact demand; nothing is claimed before a session opens.
         EXPECT_EQ(authority->reservedBytes(DeviceId::cpu(),
                                            PhysicalMemoryOwner::ServingResponsePool),
                   static_cast<std::size_t>(demand));
@@ -116,9 +113,8 @@ TEST(ServingPoolPmaReservation, FittingPlanCoexistsWithLiveCompetingAllocation)
     {
         // Capacity commit succeeds against the admitted serving line even with
         // the live competing allocation (commit != materialization).
-        SerializedInferenceExecutor executor(resolved, live_authority, budget);
-        EXPECT_TRUE(executor.servingPoolPmaReserved());
-        EXPECT_EQ(executor.servingPoolCommittedBytes(), 2000u);
+        ServingResponseLeasePool responses(resolved, live_authority, budget, ServingSlotDecisionGeometry{});
+        EXPECT_EQ(responses.snapshot().committed_bytes, 2000u);
     }
     // After release: no residual serving reservation.
     EXPECT_EQ(live_authority->reservedBytes(DeviceId::cpu(),
@@ -132,8 +128,8 @@ TEST(ServingPoolPmaReservation, AdmittedAtExactCapacity)
     const auto budget = ServingPoolPerResponseBudget{1000};
     const auto resolved = capacity2();
     auto authority = makeAuthority(2000);
-    SerializedInferenceExecutor executor(resolved, authority, budget);
-    EXPECT_EQ(executor.servingPoolCommittedBytes(), 2000u);
+    ServingResponseLeasePool responses(resolved, authority, budget, ServingSlotDecisionGeometry{});
+    EXPECT_EQ(responses.snapshot().committed_bytes, 2000u);
 }
 
 /** @brief NO test-only null shortcut: a null authority on the PMA path is a
@@ -143,18 +139,17 @@ TEST(ServingPoolPmaReservation, NullAuthorityOnPmaPathIsPreciseRejection)
     const auto budget = ServingPoolPerResponseBudget{1000};
     try
     {
-        SerializedInferenceExecutor executor(capacity2(), nullptr, budget);
+        ServingResponseLeasePool responses(capacity2(), nullptr, budget, ServingSlotDecisionGeometry{});
         FAIL() << "null authority must be rejected on the PMA path";
     }
     catch (const std::invalid_argument &e)
     {
-        EXPECT_NE(std::string(e.what()).find("device-free tests"), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("requires a physical-memory authority"), std::string::npos);
     }
-    // Device-free UNBACKED mode uses the plain capacity constructor ONLY
-    // (explicit queue so R >= S + Q holds).
-    SerializedInferenceExecutor plain(2, 1);
-    EXPECT_FALSE(plain.servingPoolPmaReserved());
-    EXPECT_EQ(plain.servingPoolCommittedBytes(), 0u);
+    // Device-free UNBACKED mode uses the plain capacity constructor ONLY.
+    ServingResponseLeasePool plain(capacity2());
+    EXPECT_EQ(plain.snapshot().committed_bytes, 0u);
+    EXPECT_EQ(plain.claimDecisionStorage(16), nullptr);
 }
 
 
@@ -199,7 +194,7 @@ TEST(ServingPoolPmaReservation, InsufficientOwnerLineRefusesWithActualLogicError
     auto authority = makeAuthority(1500, 500);
     try
     {
-        SerializedInferenceExecutor executor(resolved, authority, budget);
+        ServingResponseLeasePool responses(resolved, authority, budget, ServingSlotDecisionGeometry{});
         FAIL() << "insufficient owner line must be refused";
     }
     catch (const std::invalid_argument &e)
@@ -216,7 +211,7 @@ TEST(ServingPoolPmaReservation, InsufficientOwnerLineRefusesWithActualLogicError
         const std::string msg = e.what();
         EXPECT_NE(msg.find("admitted_incremental=1500"), std::string::npos);
         EXPECT_NE(msg.find("requested=2000"), std::string::npos);
-        EXPECT_EQ(msg.find("addServingPoolDemand"), std::string::npos);
+        EXPECT_EQ(msg.find("not admitted by the physical-memory plan"), std::string::npos);
     }
     // NO residual reservation or claim after the refusal.
     EXPECT_EQ(authority->reservedBytes(DeviceId::cpu(),
@@ -230,7 +225,7 @@ TEST(ServingPoolPmaReservation, InsufficientOwnerLineRefusesWithActualLogicError
 
 /** @brief MISSING OWNER LINE: an authority whose admitted plan has no
  *  ServingResponsePool line is a PRECISE invalid_argument (never a deep
- *  reserve logic_error) — the memory plan must include addServingPoolDemand. */
+ *  reserve logic_error). */
 TEST(ServingPoolPmaReservation, MissingOwnerLineIsPreciseFailure)
 {
     const auto budget = ServingPoolPerResponseBudget{1000};
@@ -244,39 +239,29 @@ TEST(ServingPoolPmaReservation, MissingOwnerLineIsPreciseFailure)
     auto authority = std::make_shared<PhysicalMemoryAuthority>(admission, 0);
     try
     {
-        SerializedInferenceExecutor executor(capacity2(), authority, budget);
+        ServingResponseLeasePool responses(capacity2(), authority, budget, ServingSlotDecisionGeometry{});
         FAIL() << "construction must fail without the serving pool owner line";
     }
     catch (const std::invalid_argument &e)
     {
-        EXPECT_NE(std::string(e.what()).find("addServingPoolDemand"), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("not admitted by the physical-memory plan"), std::string::npos);
     }
 }
 
-/** @brief CAPACITY RESERVATION retained with the shared State: the
- *  reservation outlives the executor while any response reservation holds the
- *  State, and releases only when the LAST holder drops it (final physical
- *  ownership, not worker completion). */
+/** @brief A response that is still being written keeps the reservation after the
+ *  pool itself is gone. The last one releases it. */
 TEST(ServingPoolPmaReservation, ServingReservationRetainedWithStateReleasedLast)
 {
-    const auto budget = ServingPoolPerResponseBudget{1000};
-    const auto resolved = capacity2();
     auto authority = makeAuthority(2000);
-    auto executor = std::make_unique<SerializedInferenceExecutor>(
-        resolved, authority, budget);
-    EXPECT_TRUE(executor->servingPoolPmaReserved());
-    EXPECT_EQ(executor->servingPoolCommittedBytes(), 2000u);
-    // Keep ONE reservation alive past the executor.
-    auto reservation = executor->tryReserve();
-    ASSERT_TRUE(reservation != nullptr);
-    executor.reset(); // executor (and its worker) released
-    // The State (and its capacity reservation) survives via the reservation:
-    // final physical ownership, not worker completion.
-    EXPECT_EQ(authority->reservedBytes(DeviceId::cpu(),
-                                       PhysicalMemoryOwner::ServingResponsePool),
-              2000u);
-    reservation = nullptr; // last holder drops the State
-    EXPECT_EQ(authority->reservedBytes(DeviceId::cpu(),
-                                       PhysicalMemoryOwner::ServingResponsePool),
-              0u);
+    auto responses = std::make_unique<ServingResponseLeasePool>(
+        capacity2(), authority, ServingPoolPerResponseBudget{1000}, ServingSlotDecisionGeometry{});
+    auto lease = responses->tryAcquire();
+    ASSERT_TRUE(lease);
+    const auto reserved = [&] {
+        return authority->reservedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ServingResponsePool);
+    };
+    responses.reset();
+    EXPECT_EQ(reserved(), 2000u);
+    lease.reset();
+    EXPECT_EQ(reserved(), 0u);
 }

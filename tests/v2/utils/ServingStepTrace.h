@@ -87,6 +87,13 @@ namespace llaminar2::test
         std::vector<Forward> forwards;
         std::vector<Step> steps;
 
+        /** @return The events that carry tokens or end a request; the others only report progress. */
+        static std::vector<ServingBatchEvent> outcomes(std::vector<ServingBatchEvent> events)
+        {
+            std::erase_if(events, [](const ServingBatchEvent &event) { return event.tokens.empty() && !event.finished(); });
+            return events;
+        }
+
         /** @brief Top-K (index, value) of a vocab row, descending, ties by index. */
         static std::vector<std::pair<int, float>> topOf(const float *logits, int vocab)
         {
@@ -558,7 +565,7 @@ namespace llaminar2::test
 
         void stepped(const std::vector<ServingBatchEvent> &events) override
         {
-            trace_.steps.push_back({events});
+            trace_.steps.push_back({ServingStepTrace::outcomes(events)});
         }
 
     private:
@@ -674,7 +681,7 @@ namespace llaminar2::test
                         case ServingStepTrace::Command::Kind::Cancel: session.cancel(c.id); break;
                         }
                     }
-                    const auto events = session.step();
+                    const auto events = ServingStepTrace::outcomes(session.step());
                     const auto &expected = trace.steps[step].events;
                     if (events.size() != expected.size())
                         return "step " + std::to_string(step) + ": " + std::to_string(events.size()) +

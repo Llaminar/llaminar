@@ -285,6 +285,8 @@ namespace llaminar2
         SamplingParams recommended_plain;
         std::string stop_thinking_prompt;
         ToolCallFormat tool_call_format = ToolCallFormat::HERMES_2_PRO;
+        DeviceId device = DeviceId::cpu();
+        MTPRuntimeConfig mtp;
 
         static ChatRunnerMetadata snapshot(const IOrchestrationRunner &runner)
         {
@@ -294,6 +296,8 @@ namespace llaminar2
             metadata.recommended_plain = runner.getRecommendedSamplingParams(ThinkingMode::Disabled);
             metadata.stop_thinking_prompt = runner.getStopThinkingPrompt();
             metadata.tool_call_format = runner.getToolCallFormat();
+            metadata.device = runner.primaryDeviceId();
+            metadata.mtp = runner.executionPlan().runtime.mtp;
             return metadata;
         }
     };
@@ -372,10 +376,9 @@ namespace llaminar2
                                                 const StreamChunkCallback &stream_cb = nullptr);
 
         /**
-         * @brief Route generation through per-request lanes (continuous batching).
-         *
-         * Without a factory every request uses the runner's scalar path and
-         * must run on the serialized inference worker.
+         * @brief Connect the handler to the serving session, before the first request.
+         * @param factory Makes the lane of one request into the session.
+         * @param serializer Runs a read of live runner state on the thread that owns the runner.
          */
         void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
         {
@@ -410,30 +413,15 @@ namespace llaminar2
             const char *phase,
             const std::string &detail);
 
-        /** @brief This request's generation lane (factory, or the direct runner lane). */
-        std::unique_ptr<IRequestGenerationLane> makeGenerationLane();
-
         IOrchestrationRunner &runner_;
         ITokenizer &tokenizer_;
         std::string model_name_;
         GenerationLaneFactory lane_factory_;
         RunnerReadSerializer runner_reads_;
-        std::optional<ChatRunnerMetadata> metadata_;
+        ChatRunnerMetadata metadata_;
 
         /// Request image pipeline (--mmproj); null rejects image parts with 400.
         std::shared_ptr<const multimodal::IPromptImageEncoder> image_encoder_;
-
-        /** @brief MoE maintenance after committed tokens, on the runner's owning thread. */
-        bool runMaintenanceOnRunnerThread(uint64_t committed_tokens);
-
-        /** @brief Run a mutable-state runner access on its owning thread. */
-        void withRunner(const std::function<void(IOrchestrationRunner &)> &read)
-        {
-            if (runner_reads_)
-                runner_reads_(read);
-            else
-                read(runner_);
-        }
     };
 
 } // namespace llaminar2

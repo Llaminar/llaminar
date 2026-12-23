@@ -14,13 +14,17 @@
 #include "execution/prefix_cache/PrefixCacheStats.h"
 #include "utils/Sampler.h"
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace llaminar2
 {
+    struct PromptEmbeddingRows;
+
     /** @brief Typed submission outcome (design §5.4 PKV-05). */
     enum class ServingSubmissionOutcome : std::uint8_t
     {
@@ -59,6 +63,8 @@ namespace llaminar2
         /** @brief Client's accounting label for a group of requests. It never
          * affects which prefixes the request may reuse. */
         std::string prompt_cache_key;
+        /** @brief Embedding rows that replace those of placeholder tokens (images), or null. */
+        std::shared_ptr<const PromptEmbeddingRows> prompt_rows;
     };
 
     /** @brief Why a serving request stopped producing tokens. */
@@ -96,6 +102,8 @@ namespace llaminar2
         /// sampled stop token (as the scalar decodeStep() returns it).
         std::vector<int32_t> tokens;
         ServingFinishReason finish = ServingFinishReason::None;
+        /// When the request left the queue, and when its whole prompt was computed or found in the cache.
+        std::optional<std::chrono::steady_clock::time_point> started_at, prompt_ready_at;
         int prompt_tokens = 0;        ///< Prompt length (reported once finished).
         int cached_prompt_tokens = 0; ///< Prompt tokens restored from the prefix cache.
         bool prefix_cache_enabled = false; ///< The request was admitted through the prefix cache.
@@ -112,6 +120,8 @@ namespace llaminar2
         std::vector<std::uint64_t> logit_digests;
         int completion_tokens = 0;    ///< Total committed output tokens so far.
         std::optional<ServingMTPReport> mtp; ///< With the finish of a request, when the server runs MTP.
+        /// With the finish of a request that had the whole runner: the runner's own report.
+        std::optional<RequestRuntimeSummary> runtime;
         std::string error;            ///< Diagnostic when finish == Error.
 
         [[nodiscard]] bool finished() const noexcept

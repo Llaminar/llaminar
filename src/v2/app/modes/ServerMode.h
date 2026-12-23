@@ -2,7 +2,8 @@
  * @file ServerMode.h
  * @brief HTTP serving, connection ownership, and OpenAI-compatible discovery.
  *
- * One stable inference worker owns the loaded model's serialized lifetime.
+ * The thread of one ServingBatchDriver owns the loaded model. It runs as many
+ * requests together as the runner has seats, or one after the other.
  * Bounded generation admission leaves independent HTTP capacity for passive
  * stats and discovery during long requests. Connections retire after a complete
  * response so idle clients do not retain HTTP workers.
@@ -14,7 +15,6 @@
 
 #include <string>
 #include <functional>
-#include <variant>
 #include "app/modes/ServingResponseLeasePool.h"
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -30,7 +30,7 @@ namespace llaminar2
 {
     class HttpProcessStats;
     class ChatCompletionHandler;
-    class SerializedInferenceExecutor;
+    class ServingBatchDriver;
     struct RankExecutionPlan;
     class PhysicalMemoryPlan;
     struct OrchestrationConfig;
@@ -52,14 +52,10 @@ namespace llaminar2
                                             const OrchestrationConfig &config, int world_size,
                                             const PhysicalMemoryPlan *memory = nullptr);
 
-    /** @brief The admitted generation owner. Both use the same HTTP and SSE lifetime. */
-    using ChatAdmissionSource = std::variant<std::reference_wrapper<ServingResponseLeasePool>,
-                                             std::reference_wrapper<SerializedInferenceExecutor>>;
-
-    /** @brief One chat route: retain admission until transport retirement, including
-     *         on disconnect. A failed serving session rejects new requests with 503. */
+    /** @brief The chat route. Every request holds one lease of @p responses until its transport
+     *         retires, including on disconnect. A failed session rejects new requests with 503. */
     void registerChatCompletionEndpoint(httplib::Server &server, ChatCompletionHandler &handler,
-                                        ChatAdmissionSource source, HttpStreamObserver stream_observer = {},
+                                        ServingResponseLeasePool &responses, HttpStreamObserver stream_observer = {},
                                         std::function<std::string()> serving_failure = {});
 
     /**
@@ -88,37 +84,27 @@ namespace llaminar2
     void registerOpenAIModelDiscoveryEndpoint(httplib::Server &server,
                                               std::string model_name);
 
+    /** @brief Produces the "inference_queue" section of /stats without visiting the runner. */
+    using InferenceQueueStatsSource = std::function<nlohmann::json()>;
+
+    /**
+     * @brief The queue section of a server.
+     * @param responses,driver Must outlive the returned source.
+     * @param mode "continuous_batching", or "one_at_a_time" for a runner without seats.
+     */
+    InferenceQueueStatsSource servingQueueStats(const ServingResponseLeasePool &responses,
+                                                const ServingBatchDriver &driver, std::string mode);
+
     /**
      * @brief Register passive server-lifetime statistics on the serving endpoint.
      * @param server HTTP owner of GET /stats.
      * @param handler Handler owning immutable completed request observations.
-     * @param executor Host inference queue whose snapshot never visits a runner.
+     * @param queue_stats Queue section; called for every GET.
      * @param model_name Immutable identity of the admitted model.
      * @param description Frozen result of serverRuntimeDescription(), copied into the route.
      * @param response_observer Optional access logger sharing the completed-response callback.
      * @param process_stats Shared periodic OS sampler; omitted selects one default sampler.
      */
-    void registerRuntimeStatsEndpoint(httplib::Server &server,
-                                      ChatCompletionHandler &handler,
-                                      const SerializedInferenceExecutor &executor,
-                                      std::string model_name,
-                                      nlohmann::json description,
-                                      HttpResponseObserver response_observer = {},
-                                      std::shared_ptr<HttpProcessStats> process_stats = {});
-
-    /**
-     * @brief Produces the /stats "inference_queue" section of the active serving mode.
-     *
-     * Serialized serving reports its executor; continuous batching reports
-     * admitted in-flight requests and the session's resident/queued occupancy.
-     * The source may be replaced before the server starts listening.
-     */
-    using InferenceQueueStatsSource = std::shared_ptr<std::function<nlohmann::json()>>;
-
-    /** @brief The serialized executor's queue section (mode "serialized"). */
-    InferenceQueueStatsSource serializedInferenceQueueStats(const SerializedInferenceExecutor &executor);
-
-    /** @brief registerRuntimeStatsEndpoint() reading its queue section from @p queue_stats. */
     void registerRuntimeStatsEndpoint(httplib::Server &server,
                                       ChatCompletionHandler &handler,
                                       InferenceQueueStatsSource queue_stats,
@@ -128,28 +114,21 @@ namespace llaminar2
                                       std::shared_ptr<HttpProcessStats> process_stats = {});
 
     /**
-     * @brief Couple HTTP capacity to bounded, serialized inference admission.
+     * @brief Size the HTTP pool for the admitted responses and two control requests.
      *
-     * The HTTP pool has two more workers than admitted inference responses.
      * Queued generations therefore cannot occupy every stats/discovery worker.
-     * Inference itself always runs on the executor's one stable thread, including
-     * SSE content providers. Connections end only after their complete response.
-     *
+     * Connections end only after their complete response.
      * @param server Server configured before listening.
-     * @param executor Sole inference ownership and admission authority.
+     * @param workers servingHttpWorkerCount() of the admitted capacity.
      */
-    /** @brief Size the HTTP pool to @p workers (R plus control headroom). */
     void configureInferenceHttpServer(httplib::Server &server, std::size_t workers);
-
-    void configureInferenceHttpServer(httplib::Server &server,
-                                      const SerializedInferenceExecutor &executor);
 
     /**
      * @brief Run the bound listener and HTTP pool within the rank's admitted CPU partition.
      * @param server Server with an already-bound listening socket and registered routes.
      * @return The native listener's result after all HTTP workers have retired.
      *
-     * The existing inference worker keeps its compute placement. On return or
+     * The inference thread keeps its compute placement. On return or
      * exception the calling thread regains its exact pre-listen affinity.
      */
     bool listenInferenceHttpServer(httplib::Server &server);

@@ -87,8 +87,8 @@ namespace llaminar2::test
         const auto slots = ServingSlotDecisionGeometry::forVocabulary(151936);
         EXPECT_EQ(servingPoolMemoryDemand(batched, budget, slots),
                   40u * budget.bytes_per_response + 4u * 151936u * sizeof(float));
-        // Planning prices one row for S = 1 (serving rows may serve it); the
-        // serialized executor's own demand (unset vocabulary) retains none.
+        // Planning prices one decision row for S = 1; a runner without seats
+        // (unset vocabulary) needs none.
         const auto serial = resolveInstalledServingCapacity(ServingCapacityRequest::forParallel(1));
         EXPECT_EQ(servingPoolMemoryDemand(serial, budget, slots),
                   servingPoolMemoryDemand(serial, budget, ServingSlotDecisionGeometry{}) + 151936u * sizeof(float));

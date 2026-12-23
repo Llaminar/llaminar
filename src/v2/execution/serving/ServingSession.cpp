@@ -75,7 +75,12 @@ namespace llaminar2
             error = "Serving request requires a prompt and a positive output budget";
             return ServingSubmissionOutcome::Refused;
         }
-        if (static_cast<int>(request.prompt.size()) >= context_)
+        if (request.prompt_rows)
+        {
+            error = "Serving rows take token prompts only, no image rows";
+            return ServingSubmissionOutcome::Refused;
+        }
+        if (static_cast<int>(request.prompt.size()) > context_)
         {
             error = "Serving request prompt exceeds the admitted context";
             return ServingSubmissionOutcome::Refused;
@@ -262,6 +267,7 @@ namespace llaminar2
             std::copy(seen.terminal_logits.begin(), seen.terminal_logits.end(), decisionLogits(row.slot));
         row.loading = false;
         row.has_logits = complete;
+        if (complete) row.prompt_ready_at = std::chrono::steady_clock::now();
         row.cached_tokens = row.cached_prompt_tokens = seen.restored_rows;
         row.prompt_consumed = static_cast<std::size_t>(seen.restored_rows);
         row.prefix_matched_blocks = seen.matched_blocks;
@@ -371,6 +377,8 @@ namespace llaminar2
         auto event_of = [&](const Row &row) -> ServingBatchEvent & {
             auto &event = step_events[row.request.id];
             event.id = row.request.id;
+            event.started_at = row.started_at;
+            event.prompt_ready_at = row.prompt_ready_at;
             event.prompt_tokens = static_cast<int>(row.request.prompt.size());
             event.cached_prompt_tokens = row.cached_prompt_tokens;
             event.prefix_cache_enabled = row.pooled_lookup_enabled;
@@ -432,6 +440,8 @@ namespace llaminar2
                 row.failure = "cached prefix unavailable: " + refusal;
             else if (!adoptPrefix(row, seen))
                 return sealAll("Pooled terminal logits mismatch at prompt admission", events);
+            if (row.prompt_ready_at)
+                (void)event_of(row); // The whole prompt was cached, so no forward will report it.
         }
 
         //    Admission: new requests take free slots while resident requests
@@ -501,6 +511,7 @@ namespace llaminar2
             row.request = std::move(queue_.front());
             queue_.pop_front();
             row.slot = slot;
+            row.started_at = std::chrono::steady_clock::now();
             row.mtp.seed_authored = row.request.sampling.seed != 0; // MTP law: before seed resolution.
             if (row.request.sampling.seed == 0)
             {
@@ -556,6 +567,7 @@ namespace llaminar2
             PerfStatsCollector::addCounter("serving", "row_admissions", 1.0, "serving_rows", "cpu");
             slot_busy_[static_cast<std::size_t>(slot)] = true;
             rows_.push_back(std::move(row));
+            (void)event_of(rows_.back()); // Reports the start, also when the step produces nothing else.
         }
 
         std::vector<ServingFinishReason> finish(rows_.size(), ServingFinishReason::None);
@@ -724,6 +736,11 @@ namespace llaminar2
                     pool.publishTerminal(row.slot, {logits, static_cast<std::size_t>(vocab_)});
                 std::copy(logits, logits + vocab_, decisionLogits(row.slot));
                 row.has_logits = true;
+                if (prefilling)
+                {
+                    row.prompt_ready_at = std::chrono::steady_clock::now();
+                    (void)event_of(row);
+                }
                 if (may_decide(row))
                     decide(r);
             }

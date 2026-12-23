@@ -1793,30 +1793,27 @@ generation loop or a pipeline follower protocol.
 
 ### 8.1 Continuous batching and the packed KV pool
 
-HTTP serving resolves one typed serving capacity (resident slots S, queue Q,
-response leases R) whose response pool is admitted through
-`PhysicalMemoryAuthority`. Runners that provide serving rows
-(`IInferenceRunner::servingRowsUnsupportedReason` is empty) serve every S,
-including S = 1, through `ServingSession`, which steps resident rows together
-and admits queued requests into free slots. Other topologies use
-`SerializedInferenceExecutor`; an authored S > 1 they cannot honour fails
-startup.
+HTTP requests run through one interface, `IServingSession`, which
+`OrchestrationRunner` creates and `ServingBatchDriver` drives. The response
+pool of the server is admitted through `PhysicalMemoryAuthority`.
 
-On one original CPU participant running a dense attention-only model without
-MTP, with a supported pooled codec, `resolvePackedCPUServingRoute` replaces
-the ring KV with one packed paged pool whose seats are the serving slots. The
-route follows from those facts alone; the paged-KV controls only bound the pool
-and are refused where the facts select the ring. The planner seals the pool's native KV
-codec into `PagedKVInstancePlan::table_geometry.format`; the runner never
-transcodes between codecs. `PagedKVInstance` owns the pool, table, seats and
-optional disk route; `PooledServingSlotOwner` binds slots to seats, and
-`PooledKVPrefixFlow` owns prefix retention: immutable resident backing shared
-by exact cache key and token ancestry, frame-deficit pressure, and, only with a
-configured disk route, demotion to and read-only restore from typed disk
-extents. Without a disk route, pressure releases the lowest-ranked idle backing
-and archive operations refuse. The design, codec set and remaining steps live
-in `docs/v2/projects/2026-12/design_continuous_batching_20261201.md` and the
-plan beside it.
+- `ServingSession` steps all running requests together and admits waiting ones
+  into free seats. It serves every runner that has a page pool, also at
+  `--parallel 1`.
+- `SingleRequestSession` runs the requests of any other runner one at a time.
+  `--parallel` above 1 fails startup there.
+
+`resolvePackedCPUServingRoute` gives a page pool to one original CPU
+participant whose model graph appends to and reads from pages
+(`ModelCapabilities::packed_cpu_kv`). No configuration value picks the route.
+`PagedKVInstance` owns the pool, the page table and the seats;
+`PooledServingSlotOwner` binds requests to seats, plans their completion and
+suspends the youngest under pressure. `PooledPrefixCache` indexes, ranks and
+moves cached prompts between RAM and `PooledPrefixStore`, the disk tier. With
+MTP the predictor's history is a second page class of the same seats. The
+design, the cases that are left and their order are in
+`docs/v2/projects/2026-12/design_continuous_batching_20261201.md` and the plan
+beside it.
 
 ## 9. Kernels and backends
 

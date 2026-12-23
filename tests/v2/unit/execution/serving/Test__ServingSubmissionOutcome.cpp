@@ -101,3 +101,27 @@ TEST(ServingSubmissionOutcome, ZeroQueueAcceptsOnlyDirect)
     // A second request has no slot and no queue: refused (backpressure typed).
     EXPECT_EQ(session.submit(greedy(2), error), ServingSubmissionOutcome::Refused);
 }
+
+/** @test A prompt that fills the context has room for the one token its last row decides. */
+TEST(ServingSubmissionOutcome, PromptOfTheWholeContextProducesOneToken)
+{
+    ScriptedRows rows;
+    ServingSession session(rows, 32, 8);
+    std::string error;
+    ASSERT_TRUE(session.begin(1, 1, error, nullptr, 1));
+    auto request = greedy(1);
+    request.prompt.assign(33, 1);
+    EXPECT_EQ(session.submit(request, error), ServingSubmissionOutcome::Refused);
+    request.prompt.pop_back();
+    ASSERT_EQ(session.submit(request, error), ServingSubmissionOutcome::Direct) << error;
+    std::vector<int32_t> tokens;
+    auto finish = ServingFinishReason::None;
+    for (int i = 0; i < 20 && !session.idle(); ++i)
+        for (const auto &event : session.step())
+        {
+            tokens.insert(tokens.end(), event.tokens.begin(), event.tokens.end());
+            if (event.finished()) finish = event.finish;
+        }
+    EXPECT_EQ(tokens, std::vector<int32_t>{3});
+    EXPECT_EQ(finish, ServingFinishReason::Length);
+}

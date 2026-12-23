@@ -32,13 +32,14 @@
  */
 #pragma once
 
-#include "execution/serving/ServingBatch.h"
+#include "execution/serving/IServingSession.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/MTPDepthController.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "utils/Sampler.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -126,7 +127,7 @@ namespace llaminar2
     int sampleServingDecision(Sampler &sampler, const float *logits, std::size_t vocab_size,
                               const SamplingParams &params, int logical_position);
 
-    class ServingSession
+    class ServingSession final : public IServingSession
     {
     public:
         /** @brief How a request's verifier decides its rows (fixed when the request starts MTP). */
@@ -184,34 +185,34 @@ namespace llaminar2
          * Refused with the precise diagnostic; the caller's response
          * incarnation is only minted on Direct/Queued.
          */
-        ServingSubmissionOutcome submit(ServingBatchRequest request, std::string &error);
-        void cancel(std::uint64_t id);
-        void grant(std::uint64_t id, int tokens);
-        void force(std::uint64_t id, int32_t token);
+        ServingSubmissionOutcome submit(ServingBatchRequest request, std::string &error) override;
+        void cancel(std::uint64_t id) override;
+        void grant(std::uint64_t id, int tokens) override;
+        void force(std::uint64_t id, int32_t token) override;
 
         /** @brief One shared execution step (see file comment). */
-        std::vector<ServingBatchEvent> step();
+        std::vector<ServingBatchEvent> step() override;
 
-        bool idle() const noexcept { return rows_.empty() && queue_.empty(); }
+        bool idle() const noexcept override { return rows_.empty() && queue_.empty(); }
         /**
          * @brief Whether the next step can make progress.
          *
          * False while every request waits for a grant, for another request or
          * for disk work. A command or finished disk work changes that.
          */
-        bool hasRunnableWork() const;
-        ServingBatchOccupancy occupancy() const
+        bool hasRunnableWork() const override;
+        ServingBatchOccupancy occupancy() const override
         {
             const auto suspensions = executor_.seats().suspensions();
             return {static_cast<int>(rows_.size()), static_cast<int>(queue_.size()), suspensions.now, suspensions.total};
         }
         /** @brief Why the session sealed; empty while healthy. */
-        const std::string &failure() const noexcept { return failure_; }
+        const std::string &failure() const noexcept override { return failure_; }
 
         /** @brief Close: reset resident slots and release all state. */
-        void end();
+        void end() override;
 
-        void setTraceRecorder(std::shared_ptr<IServingTraceRecorder> recorder) { recorder_ = std::move(recorder); }
+        void setTraceRecorder(std::shared_ptr<IServingTraceRecorder> recorder) override { recorder_ = std::move(recorder); }
 
     private:
         /**
@@ -225,6 +226,8 @@ namespace llaminar2
         {
             ServingBatchRequest request;
             int slot = -1;
+            std::chrono::steady_clock::time_point started_at;
+            std::optional<std::chrono::steady_clock::time_point> prompt_ready_at;
             Sampler sampler;
             std::size_t prompt_consumed = 0; ///< Prompt tokens already in KV.
             int cached_tokens = 0;           ///< KV length of this slot.

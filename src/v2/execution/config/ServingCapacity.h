@@ -34,7 +34,6 @@
 
 namespace llaminar2
 {
-    class SerializedInferenceExecutor; // device-free executor binding (friend below)
     struct ServingCapacityTestIssuer;  // isolated device-free test authority (friend below)
 
     /** @brief Canonical preserved serving response pool (accepted including active and queued). */
@@ -262,7 +261,6 @@ namespace llaminar2
         static ResolvedServingCapacity fromComponentsChecked(int resident_slots,
                                                              int response_leases,
                                                              int queue_capacity);
-        friend class SerializedInferenceExecutor;
         friend struct ServingCapacityTestIssuer;
         /** @brief Only resolveServingCapacity may construct a resolved result. */
         constexpr explicit ResolvedServingCapacity(int resident_slots, int response_leases, int queue_capacity) noexcept

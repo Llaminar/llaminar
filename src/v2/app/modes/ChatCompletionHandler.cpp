@@ -367,13 +367,6 @@ namespace llaminar2
             return result;
         }
 
-        bool runChatMoERebalanceMaintenance(
-            IOrchestrationRunner &runner,
-            uint64_t committed_tokens)
-        {
-            return runner.maybeApplyMoERebalance(committed_tokens);
-        }
-
         /** @brief Validate the OpenAI function-name grammar before prompt insertion. */
         bool isValidToolFunctionName(const std::string &name)
         {
@@ -667,26 +660,6 @@ namespace llaminar2
     {
     }
 
-    bool ChatCompletionHandler::runMaintenanceOnRunnerThread(uint64_t committed_tokens)
-    {
-        // Continuous batching: the serving driver runs maintenance once per
-        // shared step on the runner's thread; no per-request round-trip.
-        if (lane_factory_)
-            return true;
-        bool ok = true;
-        withRunner([&](IOrchestrationRunner &runner) {
-            ok = runChatMoERebalanceMaintenance(runner, committed_tokens);
-        });
-        return ok;
-    }
-
-    std::unique_ptr<IRequestGenerationLane> ChatCompletionHandler::makeGenerationLane()
-    {
-        if (lane_factory_)
-            return lane_factory_();
-        return std::make_unique<DirectGenerationLane>(runner_);
-    }
-
     ChatCompletionRequest ChatCompletionHandler::withImagePlaceholders(const ChatCompletionRequest &request,
                                                                        const std::string &placeholder)
     {
@@ -708,19 +681,6 @@ namespace llaminar2
         const std::string &detail)
     {
         LOG_ERROR("[ChatCompletion] " << phase << " failed with unhandled exception: " << detail);
-        try
-        {
-            if (!lane_factory_)
-                runner_.clearCache();
-        }
-        catch (const std::exception &cleanup_error)
-        {
-            LOG_ERROR("[ChatCompletion] request cleanup failed: " << cleanup_error.what());
-        }
-        catch (...)
-        {
-            LOG_ERROR("[ChatCompletion] request cleanup failed with unknown exception");
-        }
 
         ChatCompletionResponse response;
         response.ok = false;
@@ -1354,7 +1314,7 @@ namespace llaminar2
         if (request.reasoning_effort && *request.reasoning_effort == "none")
             return false;
         return request.enable_thinking.value_or(
-            (metadata_ ? metadata_->default_thinking : runner_.getDefaultThinkingMode()) == ThinkingMode::Enabled);
+            metadata_.default_thinking == ThinkingMode::Enabled);
     }
 
     int ChatCompletionHandler::setupInference(
@@ -1372,10 +1332,8 @@ namespace llaminar2
         // and the same reasoning mode as the template: architecture-only defaults
         // incorrectly penalize Qwen3.8's thinking continuations.
         SamplingParams effective = request.sampling;
-        SamplingParams model_defaults = metadata_
-            ? (thinkingEnabled(request) ? metadata_->recommended_thinking : metadata_->recommended_plain)
-            : runner_.getRecommendedSamplingParams(
-                  thinkingEnabled(request) ? ThinkingMode::Enabled : ThinkingMode::Disabled);
+        const SamplingParams &model_defaults =
+            thinkingEnabled(request) ? metadata_.recommended_thinking : metadata_.recommended_plain;
         const auto &set_ = request.sampling_set;
 
         if (!set_.temperature)
@@ -1413,7 +1371,7 @@ namespace llaminar2
 
         try
         {
-            lane.setSamplingParams(effective);
+            requireSupportedMTPSamplingRequest(metadata_.device, metadata_.mtp, effective);
         }
         catch (const UnsupportedMTPSamplingRequest &error)
         {
@@ -1426,6 +1384,7 @@ namespace llaminar2
                 {"param", UnsupportedMTPSamplingRequest::parameter}}}});
             return -1;
         }
+        lane.setSamplingParams(effective);
         /*
          * Stop policy is part of request admission, just like sampling policy.
          * In particular, a captured MTP verifier must see ChatML terminators on
@@ -1537,13 +1496,7 @@ namespace llaminar2
                 error_out.json_body = dumpJsonForHttp(err);
                 return -1;
             }
-            if (!runner_.setNextPromptEmbeddingRows(std::move(expanded.rows)))
-            {
-                error_out.http_status = 500;
-                error_out.json_body = dumpJsonForHttp({{"error", {
-                    {"message", "Runner rejected image input: " + runner_.lastError()}, {"type", "server_error"}}}});
-                return -1;
-            }
+            lane.setPromptRows(std::move(expanded.rows));
         }
 
         int prompt_tokens = static_cast<int>(token_ids.size());
@@ -1576,16 +1529,15 @@ namespace llaminar2
         }
 
         const auto prefill_start = SteadyClock::now();
-        observation.prefillStarted(prefill_start);
         lane.setOutputBudget(outputBudget(request.max_tokens, max_context, prompt_tokens));
-        if (!lane.prefill(input_ids))
+        if (!lane.prefill(input_ids, {.started = [&](SteadyClock::time_point at) { observation.prefillStarted(at); },
+                .ready = [&](SteadyClock::time_point at) { observation.prefillFinished(at); }}))
         {
             error_out.http_status = 500;
             json err = {{"error", {{"message", std::string("Prefill failed: ") + lane.lastError()}, {"type", "server_error"}}}};
             error_out.json_body = dumpJsonForHttp(err);
             return -1;
         }
-        observation.prefillFinished();
         if (traceGeneratedTokensEnabled())
         {
             LOG_INFO("[ChatCompletion/trace] prefill_ms="
@@ -1616,7 +1568,7 @@ namespace llaminar2
             return response;
         }
         // The lane owns this request's generation state and retires it.
-        const auto lane_owner = makeGenerationLane();
+        const auto lane_owner = lane_factory_();
         IRequestGenerationLane &lane = *lane_owner;
         std::vector<int32_t> input_ids;
 
@@ -1658,7 +1610,7 @@ namespace llaminar2
             }
         }
         StreamingThinkSplitter splitter(thinking_end_tag, toolCallParsingEnabled(request)
-            ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{},
+            ? toolSectionReasoningExits(metadata_.tool_call_format) : std::vector<std::string>{},
             thinking_start_tag);
         const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
         {
@@ -1676,7 +1628,7 @@ namespace llaminar2
         // Pre-tokenize stop-thinking prompt if budget is active
         if (thinking_budget_active)
         {
-            std::string stop_prompt = (metadata_ ? metadata_->stop_thinking_prompt : runner_.getStopThinkingPrompt());
+            std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
             {
                 /*
@@ -1703,15 +1655,6 @@ namespace llaminar2
             if (injecting_stop_thinking)
                 in_thinking = false;
         }
-
-        auto rebalance_error = [&]() -> ChatCompletionResponse
-        {
-            response.http_status = 500;
-            json err = {{"error", {{"message", "MoE rebalance failed"}, {"type", "server_error"}}}};
-            response.json_body = dumpJsonForHttp(err);
-            observation.fail(response.http_status);
-            return response;
-        };
 
         bool stop_generation = false;
         while (completion_tokens < effective_max_tokens && !stop_generation)
@@ -1861,11 +1804,6 @@ namespace llaminar2
                 }
             }
 
-            if (!step_tokens.empty())
-            {
-                if (!runMaintenanceOnRunnerThread(step_tokens.size()))
-                    return rebalance_error();
-            }
             if (step_context_limit && !stop_generation)
             {
                 finish_reason = "length";
@@ -1889,7 +1827,7 @@ namespace llaminar2
         bool has_tool_calls = false;
         if (toolCallParsingEnabled(request))
         {
-            ToolCallFormat format = (metadata_ ? metadata_->tool_call_format : runner_.getToolCallFormat());
+            ToolCallFormat format = metadata_.tool_call_format;
             tool_result = parseToolCalls(content, format, admittedToolDefinitions(request));
             has_tool_calls = tool_result.hasToolCalls();
             if (has_tool_calls)
@@ -1952,7 +1890,7 @@ namespace llaminar2
             // This is an immutable, already-published ledger, not a request
             // reset or maintenance join. Keep it out of routine INFO logging:
             // only an explicit terminal representation pays the copy cost.
-            withRunner([&](IOrchestrationRunner &runner) {
+            runner_reads_([&](IOrchestrationRunner &runner) {
                 json_response["runtime_summary"]["expert_optimization"] =
                     moeOptimizationStatusJson(runner.moeOptimizationStatus());
                 json_response["runtime_summary"]["expert_movement"] =
@@ -2011,7 +1949,7 @@ namespace llaminar2
             return response;
         }
         // The lane owns this request's generation state and retires it.
-        const auto lane_owner = makeGenerationLane();
+        const auto lane_owner = lane_factory_();
         IRequestGenerationLane &lane = *lane_owner;
         std::vector<int32_t> input_ids;
 
@@ -2085,7 +2023,7 @@ namespace llaminar2
                         ? chat_template.thinkingStartTag()
                         : std::string{};
                 splitter = StreamingThinkSplitter(chat_template.thinkingEndTag(), toolCallParsingEnabled(request)
-                    ? toolSectionReasoningExits(runner_.getToolCallFormat()) : std::vector<std::string>{},
+                    ? toolSectionReasoningExits(metadata_.tool_call_format) : std::vector<std::string>{},
                     thinking_start_tag);
             }
             else
@@ -2105,7 +2043,7 @@ namespace llaminar2
         // only answer content can become an executable model-native call.
         const bool has_tools = toolCallParsingEnabled(request);
         const ToolCallFormat tool_format = has_tools
-            ? (metadata_ ? metadata_->tool_call_format : runner_.getToolCallFormat())
+            ? metadata_.tool_call_format
             : ToolCallFormat::NONE;
         StreamingToolCallSplitter tool_splitter(tool_format, admittedToolDefinitions(request));
         StreamingUtf8Text utf8_text;
@@ -2183,7 +2121,7 @@ namespace llaminar2
 
         if (thinking_budget_active)
         {
-            std::string stop_prompt = (metadata_ ? metadata_->stop_thinking_prompt : runner_.getStopThinkingPrompt());
+            std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
             {
                 /*
@@ -2208,19 +2146,6 @@ namespace llaminar2
             injecting_stop_thinking =
                 request.thinking_budget_tokens == 0 && !stop_thinking_tokens.empty();
         }
-
-        auto emit_rebalance_error = [&]() -> ChatCompletionResponse
-        {
-            json error_data = {{"error", "MoE rebalance failed"}};
-            emit_chunk(error_data, "stop");
-            chunk_cb("data: [DONE]\n\n");
-            response.ok = false;
-            response.http_status = 500;
-            json err = {{"error", {{"message", "MoE rebalance failed"}, {"type", "server_error"}}}};
-            response.json_body = dumpJsonForHttp(err);
-            observation.fail(response.http_status);
-            return response;
-        };
 
         bool stop_generation = false;
         while (completion_tokens < effective_max_tokens && !stop_generation)
@@ -2311,9 +2236,6 @@ namespace llaminar2
                 step_complete = result.is_complete;
                 step_context_limit = result.reached_context_limit;
             }
-
-            if (!runMaintenanceOnRunnerThread(step_tokens.size()))
-                return emit_rebalance_error();
 
             committed_tokens += static_cast<int>(step_tokens.size());
             for (size_t token_idx = 0;

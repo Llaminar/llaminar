@@ -83,6 +83,11 @@ namespace llaminar2::test
             }
             void endServingBatch() override { ended = true; }
             int servingBatchCapacity() const override { return resident_capacity; }
+            ServingBatchOccupancy servingBatchOccupancy() const override
+            {
+                std::lock_guard lock(mutex_);
+                return {.resident = static_cast<int>(resident_.size()), .queued = static_cast<int>(queue_.size())};
+            }
             const std::string &lastError() const override { return error_; }
             std::string servingBatchFailure() const override
             {
@@ -189,8 +194,11 @@ namespace llaminar2::test
                 }
                 for (auto it = resident_.begin(); it != resident_.end();)
                 {
+                    const bool starts = !it->started_at;
+                    if (starts) it->started_at = std::chrono::steady_clock::now();
                     ServingBatchEvent event;
                     event.id = it->request.id;
+                    event.started_at = event.prompt_ready_at = it->started_at;
                     event.prompt_tokens = static_cast<int>(it->request.prompt.size());
                     // Only this namespace and retention class have a warm prefix.
                     if ((it->request.prompt_cache_key == "warm" || it->request.prompt_cache_key == "exact") &&
@@ -219,7 +227,7 @@ namespace llaminar2::test
                         event.finish = ServingFinishReason::Length;
                         event.mtp = mtp;
                     }
-                    if (!event.tokens.empty() || event.finished())
+                    if (starts || !event.tokens.empty() || event.finished())
                         events.push_back(std::move(event));
                     if (it->produced >= it->request.max_new_tokens)
                         it = resident_.erase(it);
@@ -236,6 +244,7 @@ namespace llaminar2::test
                 int grant = 0;
                 int produced = 0;
                 std::vector<int32_t> forced;
+                std::optional<std::chrono::steady_clock::time_point> started_at;
             };
 
             Row *find(std::uint64_t id)
@@ -291,7 +300,7 @@ namespace llaminar2::test
         std::string error;
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
-        ASSERT_TRUE(lane->prefill(prompt(60))); // max_new = 64 - 60 = 4
+        ASSERT_TRUE(lane->prefill(prompt(60), {})); // max_new = 64 - 60 = 4
         std::vector<int32_t> tokens;
         bool complete = false;
         for (int i = 0; i < 8 && !complete; ++i)
@@ -309,6 +318,33 @@ namespace llaminar2::test
         EXPECT_TRUE(runner.ended);
     }
 
+    /** @test prefill() returns when the prompt is computed, and tells before when the
+     * request has left the queue. */
+    TEST(ServingBatchDriverLifecycle, PrefillReportsTheStartAndTheComputedPrompt)
+    {
+        FakeServingRunner runner;
+        runner.resident_capacity = 0;
+        ServingBatchDriver driver(runner, 4, kContext);
+        std::string error;
+        ASSERT_TRUE(driver.start(error)) << error;
+        auto lane = driver.makeLane();
+        using Clock = std::chrono::steady_clock;
+        std::optional<Clock::time_point> started, ready;
+        const auto submitted = Clock::now();
+        auto prefilled = std::async(std::launch::async, [&] {
+            return lane->prefill(prompt(4), {.started = [&](Clock::time_point at) { started = at; EXPECT_FALSE(ready); },
+                                             .ready = [&](Clock::time_point at) { ready = at; }});
+        });
+        EXPECT_EQ(prefilled.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout) << "it waits in the queue";
+        runner.resident_capacity = 1;
+        driver.call([](IOrchestrationRunner &) {}); // The loop looks again.
+        ASSERT_EQ(prefilled.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        ASSERT_TRUE(prefilled.get()) << lane->lastError();
+        ASSERT_TRUE(started && ready);
+        EXPECT_GE(*started, submitted + std::chrono::milliseconds(50));
+        EXPECT_LE(*started, *ready);
+    }
+
     TEST(ServingBatchDriverLifecycle, LaneReportsTheMTPRoundsOfItsRequest)
     {
         FakeServingRunner runner;
@@ -321,7 +357,7 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
         lane->beginRequest("24h", "exact");
-        ASSERT_TRUE(lane->prefill(prompt(60)));
+        ASSERT_TRUE(lane->prefill(prompt(60), {}));
         EXPECT_FALSE(lane->requestRuntimeSummary().mtp_request.enabled) << "nothing is known before it ends";
         while (!bounded([&] { return lane->decodeStep(2); }).reached_context_limit) {}
         const auto summary = lane->requestRuntimeSummary();
@@ -340,17 +376,16 @@ namespace llaminar2::test
         ServingBatchDriver driver(runner, 4, kContext);
         std::string error;
         ASSERT_TRUE(driver.start(error)) << error;
+        auto busy = driver.makeLane();
+        ASSERT_TRUE(busy->prefill(prompt(4), {}));
         // Hold the driver thread inside a step so the submission stays queued.
         runner.block_steps = true;
-        auto busy = driver.makeLane();
-        ASSERT_TRUE(busy->prefill(prompt(4)));
-        driver.grant(1, 1); // wake the loop into the blocked step
-        while (runner.steps.load() == 0 && !runner.block_steps.load())
-            std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        runner.in_step = false;
+        driver.grant(1, 1);
+        while (!runner.in_step) std::this_thread::yield();
 
         auto lane = driver.makeLane();
-        auto prefilled = std::async(std::launch::async, [&] { return lane->prefill(prompt(4)); });
+        auto prefilled = std::async(std::launch::async, [&] { return lane->prefill(prompt(4), {}); });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         auto stopped = std::async(std::launch::async, [&] { driver.stop(); });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -372,7 +407,7 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         driver.stop();
         auto lane = driver.makeLane();
-        EXPECT_FALSE(bounded([&] { return lane->prefill(prompt(4)); }));
+        EXPECT_FALSE(bounded([&] { return lane->prefill(prompt(4), {}); }));
         EXPECT_FALSE(lane->lastError().empty());
     }
 
@@ -384,7 +419,7 @@ namespace llaminar2::test
         std::string error;
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
-        EXPECT_FALSE(bounded([&] { return lane->prefill(prompt(4)); }));
+        EXPECT_FALSE(bounded([&] { return lane->prefill(prompt(4), {}); }));
         EXPECT_EQ(lane->lastError(), "fake rejection");
     }
 
@@ -401,14 +436,12 @@ namespace llaminar2::test
             ServingBatchDriver::RequestScope scope(cancellation);
             lane = driver.makeLane();
         }
-        ASSERT_TRUE(lane->prefill(prompt(4)));
-        auto pending = std::async(std::launch::async, [&] { return lane->decodeStep(4); });
+        auto pending = std::async(std::launch::async, [&] { return lane->prefill(prompt(4), {}); });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         cancellation->cancel(); // the client disconnected while queued
         ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-        const auto step = pending.get();
-        EXPECT_TRUE(step.tokens.empty());
-        EXPECT_NE(step.error.find("cancelled"), std::string::npos) << step.error;
+        EXPECT_FALSE(pending.get());
+        EXPECT_NE(lane->lastError().find("cancelled"), std::string::npos) << lane->lastError();
         EXPECT_EQ(runner.cancelled(), std::vector<std::uint64_t>{1});
     }
 
@@ -422,7 +455,7 @@ namespace llaminar2::test
         cancellation->cancel();
         ServingBatchDriver::RequestScope scope(cancellation);
         auto lane = driver.makeLane();
-        EXPECT_FALSE(lane->prefill(prompt(4)));
+        EXPECT_FALSE(lane->prefill(prompt(4), {}));
         EXPECT_NE(lane->lastError().find("cancelled"), std::string::npos);
     }
 
@@ -434,7 +467,7 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         {
             auto lane = driver.makeLane();
-            ASSERT_TRUE(lane->prefill(prompt(4)));
+            ASSERT_TRUE(lane->prefill(prompt(4), {}));
             const auto step = bounded([&] { return lane->decodeStep(1); });
             ASSERT_EQ(step.tokens.size(), 1u);
         }
@@ -451,8 +484,8 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         auto a = driver.makeLane();
         auto b = driver.makeLane();
-        ASSERT_TRUE(a->prefill(prompt(4)));
-        ASSERT_TRUE(b->prefill(prompt(4)));
+        ASSERT_TRUE(a->prefill(prompt(4), {}));
+        ASSERT_TRUE(b->prefill(prompt(4), {}));
         runner.throw_on_step = true;
         const auto step = bounded([&] { return a->decodeStep(1); });
         EXPECT_NE(step.error.find("fake step failure"), std::string::npos) << step.error;
@@ -460,7 +493,7 @@ namespace llaminar2::test
         EXPECT_FALSE(other.error.empty());
         EXPECT_TRUE(driver.closed());
         auto late = driver.makeLane();
-        EXPECT_FALSE(bounded([&] { return late->prefill(prompt(4)); }));
+        EXPECT_FALSE(bounded([&] { return late->prefill(prompt(4), {}); }));
     }
 
     TEST(ServingBatchDriverLifecycle, ForwardFailureErrorsResidentAndQueuedLanes)
@@ -472,16 +505,17 @@ namespace llaminar2::test
         ASSERT_TRUE(driver.start(error)) << error;
         auto resident = driver.makeLane();
         auto queued = driver.makeLane();
-        ASSERT_TRUE(resident->prefill(prompt(4)));
-        ASSERT_TRUE(queued->prefill(prompt(4)));
+        ASSERT_TRUE(resident->prefill(prompt(4), {}));
+        auto waiting = std::async(std::launch::async, [&] { return queued->prefill(prompt(4), {}); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // It waits behind the resident request.
         ASSERT_EQ(bounded([&] { return resident->decodeStep(1); }).tokens.size(), 1u);
-        auto waiting = std::async(std::launch::async, [&] { return queued->decodeStep(1); });
         runner.fail_forward = true;
         driver.grant(1, 1); // wake the driver
         const auto failed = bounded([&] { return resident->decodeStep(1); });
         EXPECT_EQ(failed.error, "fake forward failure");
         ASSERT_EQ(waiting.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-        EXPECT_EQ(waiting.get().error, "fake forward failure");
+        EXPECT_FALSE(waiting.get());
+        EXPECT_EQ(queued->lastError(), "fake forward failure");
         // The runner seal closes the driver: serving reports the failure and
         // admits nothing more.
         for (int i = 0; i < 200 && !driver.closed(); ++i)
@@ -489,22 +523,24 @@ namespace llaminar2::test
         EXPECT_TRUE(driver.closed());
         EXPECT_NE(driver.failure().find("fake forward failure"), std::string::npos) << driver.failure();
         auto late = driver.makeLane();
-        EXPECT_FALSE(bounded([&] { return late->prefill(prompt(4)); }));
+        EXPECT_FALSE(bounded([&] { return late->prefill(prompt(4), {}); }));
     }
 
     TEST(ServingBatchDriverLifecycle, ForcedTokenFailsFastWithAnOutstandingGrant)
     {
         FakeServingRunner runner;
-        runner.resident_capacity = 0; // grants never execute
         ServingBatchDriver driver(runner, 4, kContext);
         std::string error;
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
-        ASSERT_TRUE(lane->prefill(prompt(4)));
+        ASSERT_TRUE(lane->prefill(prompt(4), {}));
+        runner.block_steps = true; // the grant is not executed
+        runner.in_step = false;
         auto waiting = std::async(std::launch::async, [&] { return lane->decodeStep(3); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        while (!runner.in_step) std::this_thread::yield();
         const auto forced = lane->forceDecodeToken(42);
         EXPECT_NE(forced.error.find("outstanding"), std::string::npos) << forced.error;
+        runner.releaseSteps();
         driver.stop();
         EXPECT_EQ(waiting.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     }
@@ -516,7 +552,7 @@ namespace llaminar2::test
         std::string error;
         ASSERT_TRUE(driver.start(error)) << error;
         auto lane = driver.makeLane();
-        ASSERT_TRUE(lane->prefill(prompt(4)));
+        ASSERT_TRUE(lane->prefill(prompt(4), {}));
         const auto forced = bounded([&] { return lane->forceDecodeToken(42); });
         ASSERT_TRUE(forced.error.empty()) << forced.error;
         EXPECT_EQ(forced.tokens, std::vector<int32_t>{42});
@@ -555,7 +591,7 @@ namespace llaminar2::test
             std::string error;
             ASSERT_TRUE(driver.start(error)) << error;
             auto lane = driver.makeLane();
-            const auto request = std::async(std::launch::async, [&] { return lane->prefill(prompt(4)); });
+            const auto request = std::async(std::launch::async, [&] { return lane->prefill(prompt(4), {}); });
             while (!runner.in_step) std::this_thread::yield(); // The driver thread is busy from here on.
             auto calling = std::make_shared<std::atomic<bool>>(false);
             auto outcome = std::make_shared<std::promise<std::string>>();
@@ -613,39 +649,6 @@ namespace llaminar2::test
         EXPECT_EQ(runner.steps, 1);
     }
 
-    TEST(ServingBatchDriverLifecycle, MaintenanceRunsPerStepOnTheDriverAndFailureSeals)
-    {
-        FakeServingRunner runner;
-        std::atomic<std::uint64_t> maintained{0};
-        std::atomic<bool> fail{false};
-        ON_CALL(runner, maybeApplyMoERebalance(::testing::_))
-            .WillByDefault(::testing::Invoke([&](std::uint64_t tokens) {
-                maintained += tokens;
-                return !fail.load();
-            }));
-        ServingBatchDriver driver(runner, 4, kContext);
-        std::string error;
-        ASSERT_TRUE(driver.start(error)) << error;
-        auto lane = driver.makeLane();
-        ASSERT_TRUE(lane->prefill(prompt(4)));
-        // Dispatch precedes maintenance. Grant exactly one token, then
-        // fence the completed driver iteration before injecting failure.
-        // Otherwise a buffered second token can satisfy the next decode
-        // without ever running the failing maintenance call.
-        const auto first = bounded([&] { return lane->decodeStep(1); });
-        ASSERT_EQ(first.tokens.size(), 1u);
-        driver.call([](IOrchestrationRunner &) {});
-        EXPECT_EQ(maintained.load(), 1u);
-        fail = true;
-        const auto failed = bounded([&] { return lane->decodeStep(1); });
-        for (int i = 0; i < 200 && !driver.closed(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        EXPECT_TRUE(driver.closed());
-        EXPECT_NE(driver.failure().find("maintenance"), std::string::npos) << driver.failure();
-        EXPECT_EQ(maintained.load(), 2u);
-        (void)failed;
-    }
-
     TEST(ServingResponseLeasePool, ExecutionClaimsEndAtRowFinishResponsesAtPublication)
     {
         // S = 2, R = 4, Q = 0: two requests may execute; four responses may
@@ -691,7 +694,7 @@ namespace llaminar2::test
                 ServingBatchDriver::RequestScope scope(std::make_shared<ServingRequestCancellation>(), lease);
                 lane = driver.makeLane();
             }
-            ASSERT_TRUE(lane->prefill(prompt(4)));
+            ASSERT_TRUE(lane->prefill(prompt(4), {}));
             runner.block_steps = true; // the cancel cannot retire the row yet
             driver.grant(1, 1);
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -721,7 +724,7 @@ namespace llaminar2::test
             ServingBatchDriver::RequestScope scope(std::make_shared<ServingRequestCancellation>(), lease);
             lane = driver.makeLane();
         }
-        ASSERT_TRUE(lane->prefill(prompt(62))); // max_new = 2
+        ASSERT_TRUE(lane->prefill(prompt(62), {})); // max_new = 2
         EXPECT_FALSE(pool.tryAcquire()) << "executing";
         bool complete = false;
         for (int i = 0; i < 4 && !complete; ++i)
