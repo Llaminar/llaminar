@@ -21,13 +21,25 @@ namespace llaminar2::deepseek4::math
 DSV4_HD float ropeFrequency(const RopePolicy &policy, int pair)
 {
     const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(policy.ropeDim);
+#if defined(DSV4_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    // OCML powf can round to an adjacent float before the absolute position
+    // scales the error. Evaluate the power in FP64 and round the frequency
+    // once to the original FP32 boundary; keep the phase itself FP32.
+    float freq = static_cast<float>(pow(static_cast<double>(policy.base), static_cast<double>(exponent)));
+#else
     float freq = powf(policy.base, exponent);
+#endif
     if (policy.yarn)
     {
         float ramp = (static_cast<float>(pair) - policy.rampLow) / (policy.rampHigh - policy.rampLow);
         ramp = fminf(fmaxf(ramp, 0.0f), 1.0f);
         const float smooth = 1.0f - ramp;
+#if defined(DSV4_HIP) && defined(__HIP_DEVICE_COMPILE__)
+        // Match the reference numerator's FP32 product and final fused ramp.
+        freq = fmaf(freq / policy.factor, 1.0f - smooth, freq * smooth);
+#else
         freq = freq / policy.factor * (1.0f - smooth) + freq * smooth;
+#endif
     }
     return freq;
 }
@@ -90,18 +102,26 @@ DSV4_HD float halfToFloat(std::uint16_t h)
         bits = sign | 0x7F800000u | (mantissa << 13);
     else
         bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
+#endif
 }
 
 /** @brief BF16 payload to float. */
 DSV4_HD float bf16ToFloat(std::uint16_t v)
 {
     const std::uint32_t bits = static_cast<std::uint32_t>(v) << 16;
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
+#endif
 }
 
 /** @brief Bytes of one Q8_0 block (fp16 scale + 32 int8). */

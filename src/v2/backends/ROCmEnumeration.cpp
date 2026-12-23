@@ -18,6 +18,8 @@
 #include <hip/hip_runtime_api.h> // For hipDevicePrimaryCtxRelease, hipDevicePrimaryCtxGetState
 #include <vector>
 #include <string>
+#include <fstream>
+#include <optional>
 #include "../utils/NUMATopology.h"
 #include <cstring>
 #include <cstdio>
@@ -137,6 +139,18 @@ namespace llaminar2
             };
         }
 
+        namespace
+        {
+            /** @return amdgpu's boot-time VRAM reservation of one PCI function, or empty when not published. */
+            std::optional<std::size_t> reservedVRAMBytes(const std::string &pci_address)
+            {
+                std::ifstream file("/sys/bus/pci/devices/" + pci_address + "/mem_info_vram_total");
+                std::size_t bytes = 0;
+                if (!(file >> bytes) || bytes == 0) return std::nullopt;
+                return bytes;
+            }
+        }
+
         /** @return Observed devices with immutable UUIDs and current capacities. */
         std::vector<ComputeDevice> enumerate_rocm_devices()
         {
@@ -234,7 +248,7 @@ namespace llaminar2
                 if(memory_status!=hipSuccess)
                     throw std::runtime_error("ROCm capacity observation failed at ordinal "+std::to_string(i)+": "+hipGetErrorString(memory_status));
                 dev.free_memory_bytes=free_bytes;
-                dev.memory_backing=prop.integrated?PhysicalMemoryBacking::RankHostPool:PhysicalMemoryBacking::Dedicated;
+                dev.memory_backing=acceleratorMemoryBacking(prop.integrated,total_bytes,reservedVRAMBytes(prop.pci_address));
 
                 // Feature detection based on architecture
                 // gfx900+ supports FP16, gfx908+ supports BF16 and matrix cores

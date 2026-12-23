@@ -893,9 +893,8 @@ namespace llaminar
 
             /**
              * @brief Create the stateless DeepSeek-V4 primitive bundle for one participant.
-             * @param device Exact CPU or CUDA participant.
-             * @throws std::invalid_argument "DeepSeek V4: ROCm unimplemented" for ROCm and for
-             *         backends not compiled into this binary.
+             * @param device Exact CPU, CUDA or ROCm participant.
+             * @throws std::invalid_argument For a backend not compiled into this binary.
              */
             static std::unique_ptr<::llaminar2::deepseek4::IDeepSeekV4Kernels>
                 createDeepSeekV4(::llaminar2::DeviceId device);

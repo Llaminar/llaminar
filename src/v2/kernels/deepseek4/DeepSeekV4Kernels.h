@@ -535,14 +535,14 @@ public:
     /** @brief Pool completed blocks into the compressed pool. */
     virtual void compressorPool(const CompressorPoolArgs &args, void *stream) const = 0;
     /**
-     * @brief Publish a completed CUDA decode interval, then replace its one original carry row.
+     * @brief Publish a completed GPU decode interval, then replace its one original carry row.
      * @param args Original exact-row interval operands, including the read side of both carry aliases.
      * @param stateKV Writable original KV carry.
      * @param stateScore Writable original score carry.
-     * @param stream Explicit original CUDA stream.
+     * @param stream Explicit original GPU stream.
      */
     virtual void compressorCommitSingleRow(const CompressorPoolArgs &, float *, float *, void *) const
-    { throw std::logic_error("Single-row DeepSeek-V4 compressor commit requires CUDA"); }
+    { throw std::logic_error("Single-row DeepSeek-V4 compressor commit requires a GPU backend"); }
     /** @brief Store raw window rows in the ring. */
     virtual void rawStore(const RawStoreArgs &args, void *stream) const = 0;
     /** @brief Indexer scoring and top-k selection. */
@@ -565,7 +565,8 @@ public:
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels();
 /** @brief Construct the CUDA bundle outside captured execution. */
 std::unique_ptr<IDeepSeekV4Kernels> createCUDADeepSeekV4Kernels();
-
-/** @brief Diagnostic used whenever a ROCm participant is requested. */
-inline constexpr const char *kROCmUnimplemented = "DeepSeek V4: ROCm unimplemented";
+#ifdef HAVE_ROCM
+/** @brief Construct the HIP bundle outside captured execution. */
+std::unique_ptr<IDeepSeekV4Kernels> createROCmDeepSeekV4Kernels();
+#endif
 } // namespace llaminar2::deepseek4

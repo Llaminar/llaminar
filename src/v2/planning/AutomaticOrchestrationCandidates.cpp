@@ -1115,9 +1115,13 @@ namespace llaminar2
         if (unservable_cuda > 0)
             LOG_INFO("[Planning] " << model.memoryProfile().architecture << ": " << unservable_cuda
                      << " observed CUDA endpoint(s) excluded (" << caps.cuda_build_message << ")");
-        const auto pools = endpointPools(inventory, *policy, caps);
+        auto pools = endpointPools(inventory, *policy, caps);
+        const auto usesROCm = [](const Pool &pool) {
+            return std::ranges::any_of(pool, [](const auto &member) { return member.address.device_type == DeviceType::ROCm; });
+        };
         for (const auto &pool : pools)
         {
+            if (caps.rocm_whole_model_only && pool.size() > 1u && usesROCm(pool)) continue;
             const auto strategy = pool.size() == 1 ? OrchestrationStrategy::SingleDevice : OrchestrationStrategy::TensorParallel;
             if (!permitsPools(*policy, strategy, {pool})) continue;
             if (strategy == OrchestrationStrategy::TensorParallel &&
@@ -1162,6 +1166,8 @@ namespace llaminar2
             }
             publish({strategy, std::move(membership), std::move(config)});
         }
+        // Pipelines and overlays combine pools, so a whole-model-only backend leaves the search here.
+        if (caps.rocm_whole_model_only) std::erase_if(pools, usesROCm);
         const bool routed_model =
             model.memoryProfile().expert_count > 0 &&
             model.memoryProfile().architecture != "nemochonk";

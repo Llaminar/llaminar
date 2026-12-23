@@ -76,6 +76,8 @@ namespace llaminar2
             swiglu_limit_ = policy.operandLimit();
         }
         bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit) override;
+        /** @copydoc IMoEKernel::setRouterScoringPolicy */
+        void setRouterScoringPolicy(const MoERouterScoringPolicy &policy) override { router_scoring_ = policy; }
 
         /** @copydoc IResidentMoEFFNPreparation::prepareResidentMoEFFN */
         std::unique_ptr<PreparedResidentMoEFFN> prepareResidentMoEFFN(
@@ -1239,6 +1241,7 @@ namespace llaminar2
 
     private:
         float swiglu_limit_ = 0.0f;
+        MoERouterScoringPolicy router_scoring_; ///< Installed router scoring (Softmax by default).
         /**
          * @brief Shared fused decode implementation after route metadata is resolved.
          *
