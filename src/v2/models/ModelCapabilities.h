@@ -111,6 +111,13 @@ struct ModelCapabilities
     ModelBackendSupport compute{};
     /** @brief Admission diagnostic for a compute role on an unsupported backend. */
     std::string_view unsupported_backend_message = "Model architecture does not support this compute backend";
+    /**
+     * @brief A ROCm participant must be the only one: one GPU runs the whole
+     * model. Splits, expert tiers and hosted experts are rejected at admission.
+     */
+    bool rocm_whole_model_only = false;
+    /** @brief Admission diagnostic for a ROCm participant beside any other one. */
+    std::string_view rocm_whole_model_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -177,11 +184,13 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
-        // Scored owned-row routing (sqrt-softplus selection and router gather)
-        // has no ROCm implementation and every compute role needs it, expert
-        // tiers included. Flip `rocm` when the native ROCm series is qualified.
+        // The resident ROCm layer programs own complete, undivided layers.
+        // Shards, expert tiers and hosted experts have no ROCm program.
         caps.compute = {.cpu = true, .cuda = true, .rocm = true};
-        caps.unsupported_backend_message = "DeepSeek V4: ROCm unimplemented";
+        caps.unsupported_backend_message = "DeepSeek V4: this compute backend is unimplemented";
+        caps.rocm_whole_model_only = true;
+        caps.rocm_whole_model_message = "DeepSeek V4: ROCm runs the whole model on one GPU; splitting it or its experts "
+                                        "between devices is unimplemented";
         // The published Hopper policy includes the sm_90a members; a binary
         // without them must not serve capability 9.0 with the original chain.
         caps.cuda_build_requirement = ModelCUDABuildRequirement::DeepSeekV4HopperSplit;

@@ -401,42 +401,44 @@ std::string rejection(Action &&action)
 } // namespace
 
 /**
- * @test The capability record rejects every ROCm compute role at plan admission,
- * before any weight loads: a ROCm continuation and a ROCm expert tier beside a
- * CUDA or CPU continuation. The same placements stay admissible for a model
- * whose record admits ROCm (negative control).
+ * @test One ROCm GPU may run the whole model. Every plan that divides the model
+ * or its experts between a ROCm GPU and anything else is rejected at plan
+ * admission, before any weight loads. The control model admits the same tiers.
  */
-TEST(DeepSeekV4TopologyAdmission, ROCmComputeRolesAreRejectedAtPlanAdmission)
+TEST(DeepSeekV4TopologyAdmission, ROCmIsAdmittedOnlyAsOneWholeModelGPU)
 {
-    static_assert(!modelCapabilitiesOf(kDeepSeekV4Architecture).compute.rocm);
-    static_assert(modelCapabilitiesOf("qwen35moe").compute.rocm);
+    constexpr auto caps = modelCapabilitiesOf(kDeepSeekV4Architecture);
+    static_assert(caps.compute.rocm && caps.rocm_whole_model_only);
+    static_assert(!modelCapabilitiesOf("qwen35moe").rocm_whole_model_only);
+    ExecutionPlanBuilder builder;
+    const auto verdict = [&](const std::vector<std::string> &arguments, const ClusterInventory &cluster, bool deepseek = true) {
+        const auto config = parse(arguments);
+        return rejection([&] { (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(deepseek), cluster, builder, 0); });
+    };
     const auto cluster = withROCm(inventory(1, 1), 2);
-    const std::vector<std::vector<std::string>> cases{
-        {"--no-mtp", "--device", "rocm:0"},
+    EXPECT_EQ(verdict({"--no-mtp", "--device", "rocm:0"}, cluster), "");
+    EXPECT_EQ(verdict({"--no-mtp", "--device", "rocm:1"}, cluster), "");
+    const std::vector<std::vector<std::string>> divided{
         {"--no-mtp", "--expert-tier", "continuation=cuda:0;priority=0", "--expert-tier", "gpu=rocm:0;priority=10"},
         {"--no-mtp", "--expert-tier", "continuation=cpu:7;priority=0", "--expert-tier", "gpu=rocm:0,rocm:1;priority=10"},
     };
-    ExecutionPlanBuilder builder;
-    for (const auto &arguments : cases)
+    for (const auto &arguments : divided)
     {
         std::string label;
         for (const auto &argument : arguments) label += argument + " ";
         SCOPED_TRACE(label);
-        const auto config = parse(arguments);
-        EXPECT_EQ(rejection([&] { (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(), cluster, builder, 0); }),
-            "DeepSeek V4: ROCm unimplemented");
-        EXPECT_NE(rejection([&] { (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(false), cluster, builder, 0); }),
-            "DeepSeek V4: ROCm unimplemented");
+        EXPECT_EQ(verdict(arguments, cluster), caps.rocm_whole_model_message);
+        EXPECT_NE(verdict(arguments, cluster, false), caps.rocm_whole_model_message);
     }
 }
 
 /**
- * @test Automatic search excludes ROCm endpoints for DeepSeek-V4 and plans the
- * remaining backends; the control model's search proposes ROCm placements.
+ * @test Automatic search proposes each ROCm GPU alone for DeepSeek-V4 and never
+ * beside another device; the control model's search does combine them.
  */
-TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesExcludeUnsupportedBackends)
+TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesUseROCmOnlyAsOneWholeModelGPU)
 {
-    const auto cluster = withROCm(inventory(1, 1), 1);
+    const auto cluster = withROCm(inventory(1, 1), 2);
     const auto usesROCm = [](const OrchestrationConfig &config) {
         auto text = serializeOrchestrationConfig(config);
         std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -444,60 +446,19 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesExcludeUnsupportedBackends)
     };
     OrchestrationConfig request;
     request.mtp.enabled = false;
-    request.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{
-        OrchestrationStrategy::SingleDevice, OrchestrationStrategy::ExpertOverlay};
-    auto control_request = request;
-    control_request.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm, DeviceType::CPU};
-    std::size_t control = 0, deepseek = 0, deepseekROCm = 0;
-    visitAutomaticOrchestrationCandidates(control_request, deepSeekV4Metadata(false), cluster,
-        [&](auto candidate) { control += usesROCm(candidate.config); });
-    visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(), cluster, [&](auto candidate) {
-        ++deepseek;
-        deepseekROCm += usesROCm(candidate.config);
-    });
-    EXPECT_GT(control, 0u) << "control: the search space contains ROCm placements";
-    EXPECT_GT(deepseek, 0u);
-    EXPECT_EQ(deepseekROCm, 0u);
-}
-
-/**
- * @test Planning never replaces an unimplemented backend with another one: a
- * ROCm-only inventory, or any constraint or preference naming ROCm, fails with
- * the model's diagnostic instead of proposing CPU placements.
- */
-TEST(DeepSeekV4TopologyAdmission, AutomaticPlanningRejectsUnimplementedBackendInsteadOfCPU)
-{
-    const auto visitAll = [](const OrchestrationConfig &request, const ClusterInventory &cluster, bool deepseek) {
-        return rejection([&] {
-            visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(deepseek), cluster, [](auto) {});
+    request.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm, DeviceType::CPU};
+    const auto count = [&](bool deepseek) {
+        std::pair<std::size_t, std::size_t> found{}; // Alone, combined.
+        visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(deepseek), cluster, [&](auto candidate) {
+            if (!usesROCm(candidate.config)) return;
+            ++(candidate.strategy == OrchestrationStrategy::SingleDevice ? found.first : found.second);
         });
+        return found;
     };
-    OrchestrationConfig gpu_only;
-    gpu_only.mtp.enabled = false;
-    gpu_only.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm};
-    // ROCm-only host, no backend constraint: CPU must not silently replace ROCm.
-    const auto rocm_host = withROCm(inventory(1, 0), 2);
-    OrchestrationConfig unconstrained;
-    unconstrained.mtp.enabled = false;
-    unconstrained.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{
-        OrchestrationStrategy::SingleDevice, OrchestrationStrategy::TensorParallel};
-    std::size_t cpu_only = 0;
-    const auto verdict = rejection([&] {
-        visitAutomaticOrchestrationCandidates(unconstrained, deepSeekV4Metadata(), rocm_host,
-            [&](auto candidate) { cpu_only += candidate.membership.inventory().world_size > 0; });
-    });
-    EXPECT_EQ(verdict, "") << "CPU candidates remain; the exclusion is logged, not hidden";
-    EXPECT_GT(cpu_only, 0u);
-    auto rocm_only = unconstrained;
-    rocm_only.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::ROCm};
-    EXPECT_EQ(visitAll(rocm_only, rocm_host, true), "DeepSeek V4: ROCm unimplemented");
-    EXPECT_EQ(visitAll(rocm_only, rocm_host, false), "") << "control: ROCm is planned for other models";
-    // A constraint naming ROCm fails even when CUDA candidates exist.
-    EXPECT_EQ(visitAll(gpu_only, withROCm(inventory(1, 1), 1), true), "DeepSeek V4: ROCm unimplemented");
-    OrchestrationConfig preferred;
-    preferred.mtp.enabled = false;
-    preferred.automatic_planning.prefer_backend = DeviceType::ROCm;
-    EXPECT_EQ(visitAll(preferred, withROCm(inventory(1, 1), 1), true), "DeepSeek V4: ROCm unimplemented");
+    const auto deepseek = count(true), control = count(false);
+    EXPECT_EQ(deepseek.first, 2u);
+    EXPECT_EQ(deepseek.second, 0u);
+    EXPECT_GT(control.second, 0u) << "control: the search space combines ROCm with other devices";
 }
 
 /** @test Image support is declared per continuation backend; ROCm stays off independently of compute. */
