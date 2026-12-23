@@ -586,14 +586,14 @@ namespace
             const auto width = std::size_t(a_.heads) * a_.format.headDim, rowCount = std::size_t(extent().rows);
             if (i_)
             {
-                require(i_->scores && a_.selected && a_.selected->tensor == i_->selected.tensor &&
+                require(a_.selected && a_.selected->tensor == i_->selected.tensor &&
                     a_.selected->byteOffset == i_->selected.byteOffset && i_->poolRows == a_.poolRows && i_->topK == a_.topK,
                     "shortlist does not feed this attention");
                 requirePositions(i_->positions);
                 rowsView(i_->query, std::size_t(i_->heads) * i_->format.headDim, "indexer_query", Access::Read);
                 rowsView(i_->weights, i_->heads, "indexer_weights", Access::Read);
                 bankView(i_->pool, std::size_t(i_->poolRows) * i_->format.entryBytes(), "indexer_pool", Access::Read);
-                bankView(*i_->scores, std::size_t(i_->scoreRows) * i_->poolRows, "indexer_scores", Access::Write);
+                bankView(i_->scores, std::size_t(i_->scoreRows) * i_->poolRows, "indexer_scores", Access::Write);
                 bankView(i_->selected, rowCount * i_->topK * sizeof(std::int32_t), "shortlist", Access::Write);
             }
             rowsView(a_.query, width, "query", Access::Read);
@@ -626,7 +626,7 @@ namespace
                 scratchSpan<float>(AttentionScratch::kScores), scratchSpan<float>(AttentionScratch::kFolds)};
             if (i_)
                 b.indexer = IndexerTopKArgs{rows, i_->heads, i_->format, i_->ratio, i_->topK, i_->poolRows, i_->scoreRows, positions(),
-                    ptr(i_->query), ptr(i_->weights), i_->weightScale, ptr(i_->pool), ptr(*i_->scores),
+                    ptr(i_->query), ptr(i_->weights), i_->weightScale, ptr(i_->pool), ptr(i_->scores),
                     reinterpret_cast<std::int32_t *>(ptr(i_->selected))};
             program_.emplace(rocm::NativeAttentionProgram::prepare(device(), b, getWorkspace()->id()));
         }
