@@ -15383,12 +15383,13 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEMultiRowVerifierKeepsStrictPub
            "branch-local storage and must remain parallel with routed expert "
            "execution until their explicit publication join.";
     EXPECT_NE(compact_shared_dependency.find(
-                  "if(main_verifier_rows&&!mapped_cuda_retained_m1&&"
+                  "if(main_verifier_rows&&!mapped_cuda_retained_m1&&!mapped_post&&"
                   "!shared_verifier_owns_branch_local_math&&"
                   "!ffn_terminal.empty())"),
               std::string::npos)
-        << "The retained CUDA program already owns its shared-math edge. Other "
-           "routes should serialize only when they lack branch-local ownership.";
+        << "The retained CUDA program already owns its shared-math edge, and so does a "
+           "model's mapped post megakernel, which takes its producers from the service. "
+           "Other routes should serialize only when they lack branch-local ownership.";
 
     const auto canonical_rank_bank_section = sliceBetween(
         graph_source,
