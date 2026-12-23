@@ -993,22 +993,25 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
         // Each lane owns an ordered interval of source IDs. Scan counts once,
         // then scatter set bits only. At most 9216 per half, no carry between
         // fields. Dropped candidates may be strictly ABOVE the cutoff.
-        unsigned gt = 0, eq = 0, tailGt = 0, tailEq = 0;
-#pragma unroll 4
-        for (unsigned k = 0; k < 32; ++k)
+        // Integer arithmetic on purpose: ptxas 13.0 packs the predicates of an unrolled mask build and can lose comparisons.
+        std::uint64_t above = 0, equal = 0;
+#pragma unroll 1
+        for (unsigned base = 0; base < 36; base += 4)
         {
-            const unsigned v = s.keys[tid][k];
-            gt |= unsigned(k < live && v > prefix) << k;
-            eq |= unsigned(k < live && v == prefix) << k;
-        }
+            unsigned v[4];
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k)
-        {
-            const unsigned v = s.keys[tid][k + 32];
-            tailGt |= unsigned(32 + k < live && v > prefix) << k;
-            tailEq |= unsigned(32 + k < live && v == prefix) << k;
+            for (unsigned k = 0; k < 4; ++k) v[k] = s.keys[tid][base + k];
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k)
+            {
+                above |= ((std::uint64_t(prefix) - v[k]) >> 63) << (base + k);          // borrow: v > prefix
+                equal |= std::uint64_t(unsigned(__clz(v[k] ^ prefix)) >> 5) << (base + k); // 32 leading zeros: v == prefix
+            }
         }
-        unsigned counts = unsigned(__popc(gt) + __popc(tailGt)) + (unsigned(__popc(eq) + __popc(tailEq)) << 16);
+        const std::uint64_t alive = live ? ~std::uint64_t(0) >> (64u - live) : 0u;
+        above &= alive;
+        equal &= alive;
+        unsigned counts = unsigned(__popcll(above)) + (unsigned(__popcll(equal)) << 16);
         unsigned inclusive = counts;
 #pragma unroll
         for (int d = 1; d < 32; d *= 2)
@@ -1024,22 +1027,16 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
             if (w < warp) preceding += s.sums[w];
         const unsigned ties = preceding >> 16;
         unsigned dst = (preceding & 65535u) + min(ties, need), quota = need - min(ties, need);
-#pragma unroll
-        for (unsigned part = 0; part < 2; ++part)
+        while (quota && equal)
         {
-            unsigned more = part ? tailGt : gt, same = part ? tailEq : eq;
-            while (quota && same)
-            {
-                more |= same & -same;
-                same &= same - 1;
-                --quota;
-            }
-            while (more)
-            {
-                const unsigned k = __ffs(more) - 1u;
-                a.selected[dst++] = start + 32 * part + k;
-                more &= more - 1;
-            }
+            above |= equal & (~equal + 1u);
+            equal &= equal - 1u;
+            --quota;
+        }
+        while (above)
+        {
+            a.selected[dst++] = start + __ffsll(above) - 1;
+            above &= above - 1u;
         }
     }
 
