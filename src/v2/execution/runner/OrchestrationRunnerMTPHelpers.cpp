@@ -2832,7 +2832,7 @@ namespace llaminar2
                 result.error = "DeepSeek-V4 DSpark decode requires its original admitted request and an explicit publication boundary";
                 return result;
             }
-            if (runner_->get_position() == block->contextLimit())
+            if ((cuda ? cuda->committedDSparkCUDAFrontier() : native->get_position()) == block->contextLimit())
             {
                 prefill_logits_ready_ = false;
                 result.is_complete = true;

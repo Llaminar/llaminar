@@ -1448,6 +1448,7 @@ namespace llaminar2
         /** @brief DeepSeek-V4 speculation over every member of the local tensor-parallel domain. */
         [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
         [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
+        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
         void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
         [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
 

@@ -57,6 +57,7 @@ public:
     DeviceId primaryDeviceId() const override { return device_; }
     bool hasPreparedDSparkCUDAProgram() const noexcept override { return prepared; }
     bool hasAdmittedDSparkCUDARequest() const noexcept override { return admitted; }
+    int committedDSparkCUDAFrontier() const override { return position; }
     void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override
     {
         comparisons = request.comparisons;

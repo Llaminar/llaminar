@@ -348,6 +348,11 @@ ALLOWANCES: tuple[Allowance, ...] = (
         "host_dispatch",
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeDeviceGenerationDispatchTicket", "backend_event", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp", "DeviceGraphOrchestrator::observeDeviceMoERebalanceDispatchTicket", "backend_event", 1),
+        # DeepSeek-V4 speculation with CPU experts: the target forward is already cut at
+        # the declared CPU boundary, so the host reads the controller row and the selected
+        # width once per transaction to pick the next retained graph. All-GPU targets
+        # iterate in the device-controlled parent and never call this.
+        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTicket", "backend_event", 1),
     ),
     *reviewed(
         "host_result",

@@ -10178,9 +10178,9 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
             "graph.addDependency(kReleaseNode,leaf);"),
         std::string::npos);
     EXPECT_NE(
-        compact_builder.find("graph.setTerminalNode(kReleaseNode);"),
+        compact_builder.find("graph.advanceTerminal(prior_terminal,kReleaseNode);"),
         std::string::npos)
-        << "Release must be the sole graph terminal after every original leaf.";
+        << "Release must replace exactly the original terminal, after every original leaf.";
     EXPECT_NE(
         compact_build_forward.find(
             "appendCapturedMainForwardMoEOverlayEpochTransaction("),

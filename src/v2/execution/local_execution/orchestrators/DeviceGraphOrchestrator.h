@@ -1418,6 +1418,7 @@ namespace llaminar2
         [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
         /** @return Whether the program borrows the current request's immutable stop and sample policy. */
         [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
+        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
         /** @brief Bind the current request after its original prefill has retired. */
         void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
         /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
