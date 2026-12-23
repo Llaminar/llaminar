@@ -40,7 +40,7 @@ comparison also runs on the BF16 target for both methods, and the picture test f
 
 The `RealDrafter` checks also run on the tiny `public/` targets within seconds: `V2_Integration_DeepSeekV4TinyDrafter_cpu_*`
 passes. For the GPU placements there are `V2_Integration_CUDA_DeepSeekV4{Real,Tiny}Drafter_{cuda,cuda_tp2,cuda_tp2_cpu2}_*`. They
-fail until `ModelCapabilities.h` admits the placement, and none has run. The mixed cases skip the prefix requests.
+fail until `ModelCapabilities.h` admits the placement. The mixed cases skip the prefix requests.
 
 Device-free, in `ProductionTestPreflight`: `V2_Integration_DeepSeekV4SpeculativeDomainReplay` (members run together and
 must agree) and `V2_Integration_DeepSeekV4SpeculativeTicketReplay` (every accepted and rejected ticket sequence).
@@ -72,6 +72,60 @@ A simulation with these costs and invented confidences compared rules for the ad
 2.1%, so the simple rule stays. Against the best fixed depth for each case, the adaptive one was between 0.3% slower and 16% faster for
 DSpark, and between 7% slower and 17% faster for NextN, which has already paid for the proposal that it declines.
 
+## GPU runs, December 23
+
+Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed
+depth 3 unless noted. **Speculation is correct on two cards but much slower than ordinary decode, so the placements stay off.**
+
+Published weights, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*` with the test of `49910dfb4`: cold, fully cached and partly
+cached greedy requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats
+itself after a cache hit. The target-only run uses the exact routed prefill, as speculation does. Each request has 24 tokens:
+
+| Test | Requests | Transactions | Proposals accepted | Transactions with a rejection |
+|---|---|---|---|---|
+| `DSPARK_Text`, Vision-Exp | 6 | 64 | 78 of 180 | 44 |
+| `DSPARK_Vision`, Vision-Exp with a picture | 7 | 77 | 87 of 222 | 60 |
+| `NEXTN_Text`, V4-Flash | 6 | 70 | 72 of 196 | 56 |
+
+Speed of the Release server, four prompts of 128 output tokens per row, mean; both `off` and `3` were run twice with equal results:
+
+| Target and method | Proposals | Greedy | Top-k sampling | First token, greedy | Memory per card |
+|---|---:|---:|---:|---:|---:|
+| Vision-Exp | off | 128.6 tok/s | 119.8 tok/s | 0.20 s | 79.4 GiB |
+| with DSpark | 1 | 16.9 tok/s | 15.9 tok/s | 1.12 s | 90.3 GiB |
+| with DSpark | 3 | 22.0 tok/s | 19.7 tok/s | 0.69 s | 90.3 GiB |
+| V4-Flash | off | 38.9 tok/s | 38.1 tok/s | 0.65 s | 76.6 GiB |
+| with NextN | 1 | 27.8 tok/s | 27.7 tok/s | 0.82 s | 81.0 GiB |
+| with NextN | 3 | 29.1 tok/s | 26.4 tok/s | 0.68 s | 81.0 GiB |
+
+Another CPU job ran beside the DSpark row with one proposal; it was not repeated. In these runs NextN's greedy text equals ordinary
+decode for all four prompts. DSpark's differs for all four. The likely reason is that `off` used the default prefill here, which computes
+Vision-Exp differently from the exact one; these four prompts were not repeated with the exact prefill.
+
+GPU clock readings between the stages of a separate diagnostic build show where a transaction with three proposals spends its time:
+
+| Part | Vision-Exp with DSpark | V4-Flash with NextN |
+|---|---:|---:|
+| Verifier, first grid of all 43 layers | 72.8 ms | 38.3 ms |
+| Verifier, second grid of all 43 layers | 35.8 ms | 39.2 ms |
+| Proposals | 17.7 ms | 16.1 ms |
+| One ordinary token, for comparison | 7.8 ms | 25.7 ms |
+
+The verifier used the general projection tiles in these runs. Ordinary decode has faster ones for BF16 matrices and one row.
+
+Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifierReplay`, `ExactVerifierPublishedSharedReplay` and
+`PackedPrefillPostAttentionReplay` passed, as did all 13 one-card cases of `V2_Integration_CUDA_DeepSeekV4Speculation_*`.
+
+**Two cards with two CPU ranks: failed.** No mixed run with a drafter has passed. In the last one, on tiny models at
+`9eab0de7b`, both target-only controls passed, and both cases with a drafter (DSpark and NextN) ended with a driver fault (Xid 43). From reading the code, the verifier's second grid stopped the device on every route owned by a CPU expert.
+`20fee58bb` lets it skip those routes. A device-free test covers the route rule; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay`
+covers the kernel, but has not run yet, so neither the cause nor the fix is confirmed on a GPU.
+
+**Changed after these runs, never run on a GPU:** `e6a17b881` and `4e1ac6610` give the verifier's BF16 projections in both grids a tile that
+shares each weight read between up to four rows and needs no block join per step. An emulation of the tile on the CPU matches serial
+decode's sum in all 81,144 cells, and the kernels compile for sm_80, 86, 89, 90, 120 and 121 without spills. The gain is unknown.
+The correctness and speed results above do not cover these two commits.
+
 ## GPU runs, December 22
 
 All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
@@ -92,10 +146,5 @@ attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compressi
 projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
 sm_80, 86, 89, 90, 120 and 121 without spills.
 
-Compiled, not yet run on a GPU: that grid with its replay against serial decode (`V2_Integration_CUDA_DeepSeekV4VerifierPreSumReplay`),
-`V2_Integration_CUDA_DeepSeekV4DSparkParentReplay` (every loop iteration selects its own verifier width),
-`V2_Integration_CUDA_DeepSeekV4ExactVerifierPublishedSharedReplay` (BF16, FP16 and FP32 shared experts at the published two-card
-shape) and the `ShortPrefillChunk` and `NarrowPrefillChunks` cases of the tiny models.
-
-Open: the speed of whole models against `--no-mtp` on every backend. On GPUs also a cost table for the adaptive depth, equality on two
-cards and the mixed placement.
+Open: whole-model speed against `--no-mtp` on the CPU. On GPUs a faster verifier and drafter, a cost table for the adaptive depth and the
+mixed placement.
