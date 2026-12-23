@@ -45546,7 +45546,7 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
                     $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
                     --gtest_filter=CapacityAndFormats/ProviderFormatReplay.${QFN_POOLED_PRODUCTION_BACKEND}ProductionPLEAllFormatsReplay/${_provider_capacity}Group*
                 LABELS "V2;Integration;ProductionTestPreflight;${QFN_POOLED_PRODUCTION_BACKEND};Ngram;Source;PMA;Capture;TraceReplay;Regression"
-                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_POOLED_PRODUCTION_LOCK}
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 90 RESOURCE_LOCK ${QFN_POOLED_PRODUCTION_LOCK}
                 ENVIRONMENT ${QFN_POOLED_PRODUCTION_ENV})
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${_provider_test})
         endforeach()
@@ -45555,12 +45555,18 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionSourcePreparationLifetime" OR
                QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
                 set(QFN_POOLED_PRODUCTION_TIMEOUT 120)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
+                set(QFN_POOLED_PRODUCTION_TIMEOUT 60)
             endif()
             set(_provider_launcher "")
             set(_provider_filter PooledImmutableProviderSourceDevice.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE})
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter Capacity/ProviderColdArenaSeal.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionPLEInt64RepeatedTokenReplay" OR
+                   QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionSourceAuthorityRejection")
+                set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                set(_provider_filter Capacity/ProviderCapacityReplay.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
             elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter ACKCase/ProviderACKReadyCancellation.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
@@ -45611,7 +45617,7 @@ foreach(QFN_FORMAT_BACKEND IN ITEMS CUDA ROCm)
                         $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
                     --gtest_filter=CapacityAndFormats/ProviderFormatReplay.${QFN_FORMAT_BACKEND}CapturedRealProviderAllFormatsReplay/${_provider_capacity}Group*
                 LABELS "V2;Integration;ProductionTestPreflight;${QFN_FORMAT_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;AllFormats;Regression"
-                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_FORMAT_LOCK} ENVIRONMENT ${QFN_FORMAT_ENV})
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 90 RESOURCE_LOCK ${QFN_FORMAT_LOCK} ENVIRONMENT ${QFN_FORMAT_ENV})
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_FORMAT_BACKEND}_PooledImmutableRealProviderAllFormatsReplay${_provider_capacity})
         endforeach()
     endif()

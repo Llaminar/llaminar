@@ -102,13 +102,13 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
     const std::uint8_t out_cb = inv.ssm_out.weights.codebook_id;
 
     const bool inj_m1_ok =
-        (inv.injection_out == nullptr) ||
-        (inv.hc_injection.encoding == WeightEncoding::FP32) ||
-        (inv.hc_injection.encoding == WeightEncoding::FP16) ||
-        (inv.hc_injection.encoding == WeightEncoding::BF16) ||
-        (inv.hc_injection.encoding == WeightEncoding::NativeQuantised &&
-         inv.hc_injection_quant.weights.valid() &&
-         inv.hc_injection_quant.weights.codebook_id == 19u);
+        (inv.hc_injection.encoding == WeightEncoding::NativeQuantised)
+            ? (inv.hc_injection_quant.weights.valid() &&
+               inv.hc_injection_quant.weights.codebook_id == 19u)
+            : ((inv.injection_out == nullptr) ||
+               (inv.hc_injection.encoding == WeightEncoding::FP32) ||
+               (inv.hc_injection.encoding == WeightEncoding::FP16) ||
+               (inv.hc_injection.encoding == WeightEncoding::BF16));
     const bool ab_m1_ok =
         (inv.alpha_weights == nullptr) && (inv.beta_weights == nullptr) &&
         (inv.alpha_alt.encoding == WeightEncoding::FP32 ||

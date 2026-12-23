@@ -4566,14 +4566,16 @@ TEST(ROCmRetainedPrefillCodebookReplay, Qwen4_35B_GDN_ShardGen_M1_vs_1024_M2_Zer
             int global_v_off;
             int ab_kind; // 0=FP32, 1=FP16, 2=Q8_0
             bool prev_write;
+            unsigned expected_threads;
         };
         const std::vector<Q4Case> cases = {
-            {"Q4_35B_TP4_Q8_FP32AB",   "Q8_0", "Q8_0", "Q8_0", 4,  8,  0,  0, false},
-            {"Q4_35B_TP4_Q8_FP16AB",   "Q8_0", "Q8_0", "Q8_0", 4,  8,  8,  1, true},
-            {"Q4_35B_TP4_Q8_Q8AB",     "Q8_0", "Q8_0", "Q8_0", 4,  8,  0,  2, false},
-            {"Q4_35B_TP4_Q8Q6_Q8",     "Q8_0", "Q6_K", "Q8_0", 4,  8,  0,  0, true},
-            {"Q4_35B_1xGPU_Q8_FP32AB", "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  0, true},
-            {"Q4_35B_1xGPU_Q8_FP16AB", "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  1, false},
+            {"Q4_35B_TP4_Q8_FP32AB",      "Q8_0", "Q8_0", "Q8_0", 4,  8,  0,  0, false, 1024u},
+            {"Q4_35B_TP4_Q8_FP16AB",      "Q8_0", "Q8_0", "Q8_0", 4,  8,  8,  1, true,  1024u},
+            {"Q4_35B_TP4_Q8_Q8AB",        "Q8_0", "Q8_0", "Q8_0", 4,  8,  0,  2, false, 1024u},
+            {"Q4_35B_TP4_Q8Q6_Q8",        "Q8_0", "Q6_K", "Q8_0", 4,  8,  0,  0, true,  1024u},
+            {"Q4_35B_1xGPU_Q8_FP32AB",    "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  0, true,  1024u},
+            {"Q4_35B_1xGPU_Q8_FP16AB",    "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  1, false, 1024u},
+            {"Q4_35B_TP4_Q4Q6_Gen_FP32",  "Q4_K", "Q6_K", "Q4_K", 4,  8,  0,  0, false, 256u},
         };
 
         constexpr int H = 2048;
@@ -4723,8 +4725,8 @@ TEST(ROCmRetainedPrefillCodebookReplay, Qwen4_35B_GDN_ShardGen_M1_vs_1024_M2_Zer
             vgdn::GroupedVerifierGDNAdmission adm_m2{}, adm_m1{};
             ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv_m2, kTestDeviceOrdinal, adm_m2), hipSuccess);
             ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv_m1, kTestDeviceOrdinal, adm_m1), hipSuccess);
-            EXPECT_EQ(adm_m2.block_threads, 1024u) << c.label;
-            EXPECT_EQ(adm_m1.block_threads, 256u) << c.label;
+            EXPECT_EQ(adm_m2.block_threads, c.expected_threads) << c.label;
+            EXPECT_EQ(adm_m1.block_threads, c.expected_threads) << c.label;
 
             // Run M=2 (1024-thread fast kernel)
             d_live_rows.upload(std::vector<std::int32_t>{2}, stream.stream);

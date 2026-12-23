@@ -335,8 +335,8 @@ namespace llaminar2::rocm::grouped_verifier
                     {
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
-                            accumDecoded.template operator()<-1>(
-                                b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), {});
+                            accumDecoded.template operator()<0>(
+                                b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), {});
                     }
                 }
                 else
@@ -1211,8 +1211,8 @@ namespace llaminar2::rocm::grouped_verifier
                         const fast_cb::HoistedSuperblock dummy{};
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
-                            accumDecoded.template operator()<-1>(
-                                b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
+                            accumDecoded.template operator()<0>(
+                                b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
                     }
                 }
                 else
@@ -1390,8 +1390,8 @@ namespace llaminar2::rocm::grouped_verifier
                             const fast_cb::HoistedSuperblock dummy{};
 #pragma unroll 1
                             for (int b = b0; b < b1; ++b)
-                                accumDecoded.template operator()<-1>(
-                                    b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
+                                accumDecoded.template operator()<0>(
+                                    b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
                         }
                     }
                     else
