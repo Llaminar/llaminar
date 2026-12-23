@@ -1497,7 +1497,9 @@ namespace llaminar2
                 {memory->worldRank(),device},participant,core_.config().default_device);
             if(cpu_canonical_route_gpu_consumer && *cpu_canonical_route_gpu_consumer!=core_.config().default_device)
                 throw std::invalid_argument("CPU canonical publication consumer differs from its admitted controller");
-            arena_config.cpu_storage_layout=admission.envelope->projectLocal(prefill_rows,verifier_rows,
+            // A target-owned drafter has no recurrent MTP policy here; the admission alone names its verifier rows.
+            arena_config.cpu_storage_layout=admission.envelope->projectLocal(prefill_rows,
+                retainsMTPGraphCapacity(core_.config().mtp)?verifier_rows:admission.envelope->decodeRows(),
                 cpu_canonical_route_gpu_consumer);
             if(required_row_capacity>arena_config.cpu_storage_layout->maximumRows())
                 throw std::invalid_argument("CPU local expert requested rows outside its admitted storage declaration");

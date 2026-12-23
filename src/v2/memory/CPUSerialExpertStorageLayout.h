@@ -242,6 +242,8 @@ public:
     }
     /** @return Exact CPU allocator of this immutable declaration. */
     [[nodiscard]] DeviceId allocator() const noexcept { return allocator_; }
+    /** @return Admitted rows of one decode-family forward, including grouped verification. */
+    [[nodiscard]] int decodeRows() const noexcept { return decode_rows_; }
     /**
      * @brief Authenticate and project the final collective schedule into allocation roots.
      * @param prefill_rows Final common capacity, no larger than admitted.

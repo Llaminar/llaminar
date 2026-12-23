@@ -887,11 +887,12 @@ namespace llaminar2
                     std::max(1, config.activation_seq_len),
                     rank_plan.runtime.moe_routed_prefill
                         .overlay_segment_rows);
+                // Without a recurrent MTP policy a wider target forward can only come from a target-owned drafter.
+                const int routed_decode_rows =
+                    config.mtp_enabled ? config.mtp_target_query_rows : rank_plan.speculative_target_rows;
                 config.serial_routed_expert_compact_rows = std::max(
                     overlay_segment_rows,
-                    config.mtp_enabled
-                        ? config.mtp_target_query_rows
-                        : 1);
+                    routed_decode_rows);
                 if(device.is_cpu() && config.serial_routed_expert_participant_count>0)
                 {
                     const auto &capture=debugEnv().execution;
@@ -924,12 +925,12 @@ namespace llaminar2
                            admission->participant_ids.front()!=cpu_joint->cohort->participants()[*cpu_joint->member].participant_id)
                             throw std::invalid_argument("CPU joint fixed roots require their sole original local participant");
                         joint_routes.emplace(cpu_joint->cohort,*cpu_joint->member,
-                            static_cast<size_t>(std::max(overlay_segment_rows,config.mtp_enabled?config.mtp_target_query_rows:1)),profile.expert_used_count);
+                            static_cast<size_t>(std::max(overlay_segment_rows,routed_decode_rows)),profile.expert_used_count);
                     }
                     const bool canonical_routes=!joint_routes || joint_routes->isRoot();
                     const int local_intermediate=joint_routes?joint_routes->intermediate():profile.expert_feed_forward_length;
                     admission->envelope=std::make_shared<const CPUSerialExpertStorageEnvelope>(device,
-                        overlay_segment_rows,config.mtp_enabled?config.mtp_target_query_rows:1,
+                        overlay_segment_rows,routed_decode_rows,
                         profile.d_model,profile.expert_used_count,inventory,
                         exact ? 1 : capture.prefill_graph_min_seq,
                         limit-kExpertOverlayPrefillGraphIdentityReserve,
