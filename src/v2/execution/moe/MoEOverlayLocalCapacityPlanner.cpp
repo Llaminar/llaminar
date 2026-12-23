@@ -1229,7 +1229,6 @@ namespace llaminar2
             // Select one family for the entire cohort before pricing prepared weights
             // and arena planes. CPU experts, other source encodings and different
             // shard widths have their own original-weight execution contract.
-            // Retained verifier workspaces share the exact target's MXFP4 banks.
             if (profile.deepseek_v4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
                 !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
                 deepseek4::groupedRoutedModelGeometry(*profile.deepseek_v4) &&
@@ -1294,9 +1293,9 @@ namespace llaminar2
                         .routed_arithmetic = grouped}));
                 };
                 const auto nativeCount = static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard));
-                // Grouped BF16 prefill writes E4M3 index keys, which the grouped verifier cannot read. A speculative
-                // service keeps one key format and one arithmetic family for prefill, verification and serial decode.
-                const bool admitted = !rank_plan.speculation && !debugEnv().execution.deepseek_v4_exact_routed_prefill && nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
+                // A speculative service uses the same family: its verifier rows are then ordinary decode rows (DeepSeekV4VerifierUndo.h),
+                // which read the E4M3 index keys of grouped prefill. One arithmetic serves prefill, verification and serial decode.
+                const bool admitted = nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
                     std::all_of(configs.begin(), configs.end(), [&](const auto &cfg) {
                         if (!nativeShard(cfg)) return true;
                         if (!supportsGrouped(cfg)) return false;

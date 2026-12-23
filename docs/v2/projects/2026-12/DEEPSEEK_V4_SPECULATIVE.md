@@ -78,10 +78,15 @@ expert columns, and the two sums per layer use the FP32 rank order of ordinary d
 residual in the next layer's ingress, or in the head for the last layer. DSpark observes it there.
 
 `RankOrchestrator` runs all members at once, because their captured parents meet in those sums. It then compares
-tokens, counts and frontiers, and any difference is fatal. A speculative service keeps the exact Q8 arithmetic: the
-grouped BF16 prefill of two H100s writes index keys that the verifier cannot read. Vision-Exp without speculation does
-use grouped BF16 there, so its text can differ although neither is wrong. For a byte comparison run the control with
-`LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1`; for speed compare with the ordinary default. The experts must stay in place
+tokens, counts and frontiers, and any difference is fatal. A speculative service runs in the arithmetic family that
+planning resolves for ordinary serving, so a request without speculation is its control and no setting selects another
+family. Where that is grouped BF16 (Vision-Exp on two H100s), prefill writes E4M3 index keys and ordinary decode runs
+its dataflow programs. The verifier rows are then ordinary decode rows: row r runs the decode programs at position
+frontier + r on the committed attention state, in the order of serial decode. Before the first row a layer saves the
+ring entry and the compressor carries that each row will replace, and after the decision one launch restores them for
+the rows that the transaction does not commit (`DeepSeekV4VerifierUndo.h`). Everywhere else (exact Q8, for example
+V4-Flash with Q8_0 shared experts, and every other card) the rows read tentative banks beside the committed ones and
+the accepted prefix is published afterwards. The experts must stay in place
 (`--moe-residency-maintenance off`).
 
 **With CPU experts** the host has to arm the expert service before each target forward, so the request cannot run as one

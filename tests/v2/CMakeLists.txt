@@ -11608,7 +11608,7 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
             list(GET _case 1 _phase)
             set(_source "${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/public/${_method}")
             add_dsv4_drafter_test(V2_Integration_${_name}_${case}
-                "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${_source};${_startup};LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${_source};${_startup};LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
                     --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
                 LABELS "${_labels}"
@@ -11680,7 +11680,7 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                         set(_mpi "")
                     endif()
                     add_dsv4_drafter_test(V2_Integration_CUDA_DeepSeekV4RealDrafter_${topology}_${case}
-                        "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_EXACT_ROUTED_PREFILL=1;LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+                        "LLAMINAR_DSV4_SPECULATION_TOPOLOGY=${topology};LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY=${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
                         COMMAND $<TARGET_FILE:v2_test_deepseek4_real_drafter_cpu>
                             --gtest_filter=DeepSeekV4RealDrafterCPU${_phase}.SpeculationMatchesTargetOnlyColdAndRestored
                         LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"

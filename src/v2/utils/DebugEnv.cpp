@@ -955,7 +955,6 @@ namespace llaminar2
             executor_profiling = false;
             gpu_graphs = true;
             gpu_graph_verify = false;
-            deepseek_v4_exact_routed_prefill = false;
             gpu_graph_recapture = false;
             gpu_graph_max_stages = 0;
             gpu_graph_collective_segmented = false;
@@ -1018,8 +1017,6 @@ namespace llaminar2
                 gpu_graphs = (std::atoi(gpu_graphs_env) != 0);
             }
 
-            if (const char *exact_routed_prefill = std::getenv("LLAMINAR_DSV4_EXACT_ROUTED_PREFILL"))
-                deepseek_v4_exact_routed_prefill = std::atoi(exact_routed_prefill) != 0;
             const char *gpu_graph_verify_env = std::getenv("LLAMINAR_GPU_GRAPH_VERIFY");
             if (gpu_graph_verify_env)
             {
