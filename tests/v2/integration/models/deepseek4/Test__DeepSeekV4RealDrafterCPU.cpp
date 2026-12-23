@@ -13,6 +13,7 @@
  */
 #include "app/PromptImageEncoderFactory.h"
 #include "backends/BackendManager.h"
+#include "backends/GPUDeviceProcessLifetime.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "config/OrchestrationConfigParser.h"
@@ -325,6 +326,7 @@ TEST(DeepSeekV4RealDrafterCPUVision, SpeculationMatchesTargetOnlyColdAndRestored
 int main(int argc, char **argv)
 {
     if (const auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv)) return *terminal;
+    llaminar2::GPUDeviceProcessLifetime gpuLifetime;  // The CUDA placements admit native contexts; it probes nothing.
     int provided = 0;
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) return EXIT_FAILURE;
     int result = EXIT_FAILURE;
