@@ -124,10 +124,11 @@ namespace llaminar2
                 "MTP-capable participant runner requires a positive admitted draft depth");
         }
         if (!retains_mtp_graph_family &&
-            config_.max_mtp_draft_depth != 0)
+            config_.max_mtp_draft_depth != config_.max_decode_activation_rows - 1)
         {
+            // Without sidecars a depth can only come from a target-owned drafter, whose verifier rows are main-graph rows.
             throw std::invalid_argument(
-                "Main-only participant runner cannot advertise an MTP draft capacity");
+                "Main-only participant runner requires a draft capacity of its decode rows minus one");
         }
         if (config_.max_request_count <= 0)
         {

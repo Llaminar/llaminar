@@ -3633,21 +3633,22 @@ namespace llaminar2
                                 retains_mtp_capacity
                                     ? resolveMTPRetainedTargetQueryRows(
                                           active_mtp)
-                                    : 1),
+                                    : plan_.speculative_target_rows),
                         .prefill_graph_row_capacity = plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
                         .prefill_graph_row_shapes =
                             plan_.runtime.overlay_prefill_schedule.bucket_rows,
                         .max_decode_activation_rows =
                             retains_mtp_capacity
                                 ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                                : 1,
+                                : plan_.speculative_target_rows,
                         .mtp_graph_family_policy =
                             retains_mtp_capacity
                                 ? MoEOverlayMTPGraphFamilyPolicy::
                                       RetainModelSidecars
                                 : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
-                        .max_mtp_draft_depth =
-                            resolveMTPRetainedDraftCapacity(active_mtp),
+                        // A target-owned drafter runs on the continuation only; its followers see the verifier rows.
+                        .max_mtp_draft_depth = retains_mtp_capacity
+                            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1,
                         .max_request_count =
                             std::max(1, plan_.runtime.batch_size),
                         .cpu_joint_context=cpu_expert_shard_ctx_,
