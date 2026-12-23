@@ -74,6 +74,8 @@ struct DeepSeekV4VerifierBankProducers
  * @param frontier Borrowed native controller word, ordered by the enclosing graph.
  * @param inputs Original normalized activation and QAT-key graph inputs.
  * @param query Original normalized/rotary query and its graph dependencies.
+ * @param decodeRows Present on a CUDA participant whose verifier rows run as ordinary decode rows (DeepSeekV4VerifierDecodeRows.h): the
+ *        storage of the committed index keys. Then one stage names the committed state of the layer and no tentative bank stage exists.
  * @return Original-shape attention terminal and pending producer edges, not a durable publication receipt.
  */
 [[nodiscard]] inline DeepSeekV4VerifierBankProducers appendDeepSeekV4CPUVerifierBankAttention(
@@ -81,7 +83,8 @@ struct DeepSeekV4VerifierBankProducers
     const DeepSeekV4Config &model, int modelLayer, std::size_t participantLayer,
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
     PreparedWeightStore &store, int liveRows, NativeIntInput frontier,
-    const DeepSeekV4VerifierBankInputs &inputs, const DeepSeekV4VerifierQueryInputs &query)
+    const DeepSeekV4VerifierBankInputs &inputs, const DeepSeekV4VerifierQueryInputs &query,
+    std::optional<IndexerStorage> decodeRows = std::nullopt)
 {
     using Stage = DeepSeekV4VerifierBankStage;
     using Bank = DeepSeekV4PendingBank;
@@ -174,6 +177,62 @@ struct DeepSeekV4VerifierBankProducers
     const auto prefix = "dspark.target." + std::to_string(original.layer) + ".";
     const Stage::Frame frame{liveRows, banks.contextLimit(), banks.rawWindow(), frontier};
     const PackedKVEntryFormat format{model.headDim(), model.ropeDim()};
+    if (decodeRows)
+    {
+        // The rows write the committed ring, pools and carries themselves. Only the projections of the compressors remain as nodes.
+        require(device.is_cuda() && partial.has_value(), "decode rows exist on CUDA only");
+        DeepSeekV4VerifierBankProducers out{{}, prefix + "attention", std::nullopt, std::nullopt};
+        std::vector<std::string> ready{inputs.keyReady, query.queryReady};
+        const auto carryOf = [&](CompressedStream stream, const DeepSeekV4CompressorWeights<const WeightBinding *> &w, std::string previous) {
+            const bool indexer = stream == CompressedStream::Indexer;
+            const std::string stem = indexer ? "indexer_compressor" : "attn_compressor";
+            const auto kv = indexer ? Bank::IndexerKV : Bank::AttentionKV;
+            const auto score = indexer ? Bank::IndexerScoreWithAPE : Bank::AttentionScoreWithAPE;
+            CompressorGeometry geometry{.ratio = policy.ratio, .headDim = indexer ? model.indexerHeadDim() : model.headDim(),
+                .poolRows = banks.contextLimit() / policy.ratio, .stream = stream, .ropeDim = policy.rope.ropeDim};
+            if (indexer) geometry.indexerStorage = *decodeRows;
+            auto &edges = indexer ? out.indexerProjection : out.attentionProjection;
+            edges.emplace(DeepSeekV4VerifierBankProducers::ProjectionEdges{prefix + stem + ".kv", prefix + stem + ".gate"});
+            nodes.push_back({edges->kv, {std::move(previous)}, makeDeepSeekV4VerifierCarryProjection(arena, layout, participantLayer, original.layer,
+                kv, liveRows, inputs.normalized, weight(w.kv, std::string(verifierCarryProjectionSuffix(kv))), store)});
+            nodes.push_back({edges->score, {edges->kv}, makeDeepSeekV4VerifierCarryProjection(arena, layout, participantLayer, original.layer,
+                score, liveRows, inputs.normalized, weight(w.gate, std::string(verifierCarryProjectionSuffix(score))), store)});
+            ready.push_back(edges->score);
+            return Stage::DecodeRows::Carry{geometry, policy.rope, model.normEps(), pendingFloat(kv), pendingFloat(score),
+                ImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor), ImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
+                indexer ? carry(original.idxKV, BufferId::DSV4_IDX_RING_KV) : carry(original.compKV, BufferId::DSV4_COMP_RING_KV),
+                indexer ? carry(original.idxScore, BufferId::DSV4_IDX_RING_SCORE) : carry(original.compScore, BufferId::DSV4_COMP_RING_SCORE),
+                indexer ? records(original.idxPool, BufferId::DSV4_IDX_POOL) : records(original.compPool, BufferId::DSV4_COMP_POOL)};
+        };
+        Stage::DecodeRows state{.heads = layout.geometry().heads, .ratio = policy.ratio, .format = format,
+            .scale = 1.f / std::sqrt(static_cast<float>(model.headDim())), .rope = policy.rope, .query = query.query, .currentKeys = inputs.currentKey,
+            .sinks = ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor), .ring = records(original.ring, BufferId::DSV4_RAW_RING),
+            .attention = std::nullopt, .indexer = std::nullopt, .index = std::nullopt, .output = query.output, .partial = *partial};
+        if (policy.ratio != 0) state.attention = carryOf(CompressedStream::Attention, weights.compressor, inputs.normalizedReady);
+        if (policy.ratio == 4)
+        {
+            state.indexer = carryOf(CompressedStream::Indexer, weights.indexer_compressor, out.attentionProjection->score);
+            const auto &idx = *query.indexer;
+            require(arena.getTensor(idx.query.buffer) == idx.query.tensor && arena.getTensor(idx.weights.buffer) == idx.weights.tensor &&
+                    layout.geometry().indexerTopK == model.indexerTopK(), "foreign CSA query or top-k geometry");
+            constexpr auto ids = BufferId::DSPARK_VERIFY_IDX_SELECTED;
+            constexpr auto scratch = BufferId::DSPARK_VERIFY_IDX_SCORES;
+            state.index = Stage::DecodeRows::Index{model.indexerHeads(), layout.geometry().indexerTopK,
+                PackedIndexerKeyFormat{model.indexerHeadDim(), *decodeRows},
+                1.f / std::sqrt(static_cast<float>(model.indexerHeadDim()) * static_cast<float>(model.indexerHeads())), idx.query, idx.weights,
+                FloatBinding(tensor(scratch), scratch), IntBinding(tensor(ids), ids)};
+            ready.push_back(idx.queryReady);
+            ready.push_back(idx.weightsReady);
+        }
+        nodes.push_back({out.attention, std::move(ready), std::make_unique<Stage>(device, arena, frame, std::move(state))});
+        for (const auto &node : nodes) require(!graph.getNode(node.name), "duplicate verifier attention producer");
+        for (auto &node : nodes)
+        {
+            graph.addNode(node.name, std::move(node.stage), device);
+            for (const auto &dep : node.prerequisites) graph.addDependency(node.name, dep);
+        }
+        return out;
+    }
     const auto raw = pendingPacked(Bank::Raw, format.entryBytes());
     require(raw && banks.view(participantLayer, Bank::Raw).capacityRows >= liveRows, "raw pending interval is absent");
     DeepSeekV4VerifierBankProducers out{prefix + "raw_pack", prefix + "attention", std::nullopt, std::nullopt};

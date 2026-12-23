@@ -47,6 +47,7 @@
 #include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
 #include "DeepSeekV4VerifierBankPublicationStage.h"
+#include "DeepSeekV4VerifierUndoStage.h"
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include <span>
@@ -705,9 +706,16 @@ ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) c
 {
     const auto *counts = cudaAcceptedCounts();
     const auto device = core_.config().default_device;
-    auto stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
-        *core_.arena(), *core_.config().deepseek_v4_verifier, cache,
-        {device, cache.deviceSequenceCachedTokenCountPtr(), counts, counts + 1});
+    const deepseek4::DeepSeekV4VerifierBankReceipt receipt{device, cache.deviceSequenceCachedTokenCountPtr(), counts, counts + 1};
+    // Rows that ran as decode rows have written the committed banks already: the edge restores what the uncommitted ones replaced.
+    std::unique_ptr<IComputeStage> stage;
+    if (verifierDecodeRows())
+    {
+        if (!verifier_undo_) throw std::logic_error("DeepSeek-V4 accepted bank leaf was built before the verifier family that reports its layers");
+        stage = deepseek4::makeDeepSeekV4VerifierUndoStage(*core_.arena(), *core_.config().deepseek_v4_verifier, verifier_undo_, receipt);
+    }
+    else stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
+        *core_.arena(), *core_.config().deepseek_v4_verifier, cache, receipt);
     ComputeGraph graph;
     const auto name = stage->name();
     graph.addNode(name, std::move(stage), device);
@@ -1077,10 +1085,17 @@ deepseek4::CountedRoutedArithmetic DeepSeekV4Graph::countedRoutedArithmetic() co
 {
     const auto resolved = core_.config().deepseek_v4_routed_prefill_arithmetic;
     if (deepseek4::requiresGroupedRoutedPrefillWorkspace(resolved) &&
-        (core_.config().deepseek_v4_verifier || !hasDenseAttentionTP() || !core_.config().deepseek_v4 ||
-            !core_.config().deepseek_v4->groupedRoutedPrefillEncodings()))
+        (!hasDenseAttentionTP() || !core_.config().deepseek_v4 || !core_.config().deepseek_v4->groupedRoutedPrefillEncodings()))
         throw std::logic_error("DeepSeek-V4 grouped routed graph lost its admitted source or native TP owner");
     return resolved;
+}
+
+std::optional<deepseek4::IndexerStorage> DeepSeekV4Graph::verifierDecodeRows() const
+{
+    const auto &config = core_.config();
+    if (!config.deepseek_v4_verifier || !config.default_device.is_cuda() ||
+        !deepseek4::requiresGroupedRoutedPrefillWorkspace(config.deepseek_v4_routed_prefill_arithmetic)) return std::nullopt;
+    return deepseek4::indexerStorage(countedRoutedArithmetic());
 }
 
 std::vector<deepseek4::DeepSeekV4PrefillFacts>
@@ -1255,10 +1270,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             {device, positions_data, static_cast<std::size_t>(rows)},
             {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
              id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
-             id(BufferId::ATTN_PROJ)}, normalized);
+             id(BufferId::ATTN_PROJ)}, normalized, verifierDecodeRows());
         auto attended = projected.output;
         if (device.is_cuda())
+        {
             layer_frontiers_[layer_idx].verifier = std::make_shared<const deepseek4::DeepSeekV4VerifierAttentionLayerEdges>(projected);
+            layer_frontiers_[layer_idx].verifier_participant_layer = original->participantLayer;
+        }
         if (tp)
         {
             // Same FP32 rank-order sum as a sharded decode row. The HC write
@@ -1777,8 +1795,25 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         if (!declared) throw std::invalid_argument("DeepSeek-V4 verifier layer lost its declared members");
         const auto &edges = *declared;
         const auto &projection = edges.output;
+        // In the family of the decode dataflow the rows are ordinary decode rows. Their persistent memory is one admitted arena root.
+        std::optional<deepseek4::VerifierDecodeRows> firstRows;
+        std::optional<deepseek4::VerifierPostDecodeRows> secondRows;
+        if (verifierDecodeRows())
+        {
+            const auto &workspace = *core_.config().deepseek_v4_verifier;
+            const auto local = layer_frontiers_.at(layer.layer).verifier_participant_layer;
+            const auto replaced = workspace.replacedState(local);
+            auto *const root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(replaced.root));
+            if (!hasDenseAttentionTP() || !root || root->home_device() != layer.device)
+                throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need a tensor-parallel shard and their admitted arena root");
+            if (!verifier_undo_) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
+            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, verifier_undo_};
+            const auto arguments = workspace.postArguments(local), scratch = workspace.postScratch(), banks = workspace.postBanks();
+            secondRows = deepseek4::VerifierPostDecodeRows{root, arguments.byteOffset, arguments.bytes, scratch.byteOffset, scratch.bytes,
+                banks.byteOffset, banks.bytes};
+        }
         const auto joinFirstHalf = [&] {
-            deepseek4::joinDeepSeekV4VerifierFirstHalf(graph, layer.device, input.seq_len, edges);
+            deepseek4::joinDeepSeekV4VerifierFirstHalf(graph, layer.device, input.seq_len, edges, firstRows);
         };
         if (hasDenseAttentionTP())
         {
@@ -1800,7 +1835,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 frontiers.mapped = deepseek4::PostAttentionFrontier::Mapped{
                     composer.ref(recorded.local_fragments_node), composer.ref(recorded.shared_partial_node),
                     composer.ref(recorded.ordered_return_node), composer.ref(recorded.combine_node)};
-            deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len, frontiers, {});
+            deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len, frontiers, {}, secondRows);
             if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
                 lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, DeviceRowRange::fullyActive(input.seq_len));
             return;

@@ -39,7 +39,7 @@ namespace llaminar2
 {
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
-namespace deepseek4 { struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; }
+namespace deepseek4 { struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -201,6 +201,7 @@ private:
         std::string ordered_return_node;
         std::string combine_node;
         std::shared_ptr<const deepseek4::DeepSeekV4VerifierAttentionLayerEdges> verifier; ///< Members of the verifier's first-half grid.
+        std::size_t verifier_participant_layer = 0; ///< Index of the layer in the verifier's banks.
     };
 
     ParticipantForwardHooks makeForwardHooks();
@@ -211,6 +212,12 @@ private:
     [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchFamilyTopology(DeviceId device) const;
     [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchTopologyForForward(DeviceId device) const;
     [[nodiscard]] deepseek4::CountedRoutedArithmetic countedRoutedArithmetic() const;
+    /**
+     * @return For a CUDA verifier builder in the arithmetic family whose ordinary decode runs the dataflow programs: the storage of the
+     *         committed index keys. Its rows then run as ordinary decode rows on the committed attention state, and the accepted-bank leaf
+     *         restores what uncommitted rows replaced. Absent: the rows read tentative banks, and the leaf publishes the accepted prefix.
+     */
+    [[nodiscard]] std::optional<deepseek4::IndexerStorage> verifierDecodeRows() const;
     [[nodiscard]] std::vector<deepseek4::DeepSeekV4PrefillFacts> deepSeekV4PrefillArithmeticRosterFacts() const;
     [[nodiscard]] bool declaresResidentLocalWholeExpertsFamily(DeviceId device) const;
     [[nodiscard]] std::optional<deepseek4::PostAttentionBoundary> postAttentionBoundaryFamily(DeviceId device) const;
@@ -246,6 +253,7 @@ private:
      */
     [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> layerTape(int layer, const DeviceRowRange *rows = nullptr) const;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
+    std::shared_ptr<deepseek4::VerifierUndoRegistry> verifier_undo_; ///< Committed state that the layers of a decode-rows verifier report.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
     CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
