@@ -114,9 +114,9 @@ value decide whether it is tested, which changes the sampled distribution. Costs
 `DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. **The CPU
 table is provisional.** CUDA has no table yet, so planning asks for `--mtp-depth-policy fixed` there.
 
-A streamed response is published in windows of at most 16 tokens. A window that cannot hold another whole transaction
-ends early, so a seeded request gives the same text with and without `stream`. Only the request's own limit shortens a
-transaction.
+On the CPU the first token comes straight from the prompt's logits and every later step publishes one transaction. CUDA
+publishes windows of at most 16 tokens; one that cannot hold another whole transaction ends early. So a seeded request
+gives the same text with and without `stream`, and only the request's own limit shortens a transaction.
 
 NextN pairs the residual at position p with the token at p + 1. The last committed residual is therefore carried
 until its token is known, and prefix-cache endpoints store it with the context ring.
