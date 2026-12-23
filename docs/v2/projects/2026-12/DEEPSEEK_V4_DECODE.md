@@ -66,37 +66,33 @@ Hosted and mapped ticket paths are unchanged.
 
 ## Exclusive Release timing
 
-UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
-blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
-`ABBA` then `BAAB` (A = Window191, B = Stripe227). Three 32K prompts. Requests
-1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
-matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
+UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache blocks, greedy, MTP
+off. Fresh servers under exclusive CPU and GPU locks in balanced order, 18 requests each: three 32K
+prompts; requests 1, 11 and 18 are uncached, the others restore the whole prompt. Per server, subtract
+the median two-ID decode time from the median 130-ID time and divide by 128.
 
-Per server subtract median two-ID decode time (requests 12 and 15) from median
-130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
-Medians over four services per arm. PerfStats enabled: [diagnostic only](DEEPSEEK_V4_BENCHMARK.md).
+**Dec 22, `52804a963`**, PerfStats unset, four rounds. The router CTA resolves the placement epoch once
+and publishes checked expert descriptors with the routes. Four projection loops issue all loads of a
+step before the first store. No new arithmetic.
 
-| Metric | Window191 | Stripe227 |
-|---|---:|---:|
-| Sustained ms/token | 10.667250 | 10.770987 |
-| Ordinary forwards/s | 93.74 | 92.84 |
-| Useful burst bound / sustained | 23.23% | 23.00% |
-| Cold prefill, short / trail / narrative (s) | 1.9941 / 1.9970 / 2.0128 | 2.0000 / 2.0021 / 2.0201 |
-| HTTP TTFT, same order (s) | 2.0874 / 3.4040 / 4.7977 | 2.0941 / 3.4212 / 4.8312 |
+| Build | Services | ms/step (min–max) | Of 2.8085 ms |
+|---|---:|---:|---:|
+| Cache279 (control) | 8 | 10.754 (10.743–10.777) | 26.12% |
+| Loads before stores | 4 | 10.260 | 27.37% |
+| Route publication | 4 | 9.917 | 28.32% |
+| Both, as committed | 4 | 9.432 (9.415–9.446) | 29.78% |
 
-**Decode regressed 0.97%.** All four pairs slowed (+0.1063, +0.1057, +0.1003,
-+0.1007 ms/token). All three TTFT medians regressed (0.32–0.70%). These builds
-differ beyond fusion; no cause isolated. Narrative decode 10.692 → 10.799 ms.
-Results `f6fcac78bea4b9c2`, `83117827305c164e`; recount `199b59cf4dba7879`.
-Discarded a control-only run: KV geometry was mistaken for instrumentation.
-[Later TP2 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
+TTFT for 6 / 130 / 256 IDs: 2,086.8 / 3,416.4 / 4,821.8 → 2,087.1 / 3,248.8 / 4,477.9 ms. Cold prefill
+is unchanged (about 1,996 ms). The committed build passes 16 kernel replay cases and equals Cache279 on
+330 full-vocabulary rows including reset, at 512- and 16,384-row chunks. It returns the control's token
+IDs on 19 endpoints and on mixed 2 CUDA + 2 CPU (static and dynamic, 56 IDs each), with one pre-sum and
+one post grid per layer, and compiles for sm_80 to sm_121 without spills. Not measured: 2K and 64K,
+512-row timing, movement profit. Still 6.31 ms above the 90% limit.
 
-Earlier: TC8 → Pairs1601 19.7845 → 10.6425 ms/token; Pairs1601 → Merge186
-10.6422 → 10.6418.
-Non-streaming HTTP first observes a token after the device returns the
-batch. Admission fell from 98,804,104,720 to 98,294,497,040 B/card. This tests 32K
-at 1M capacity, not full-context performance or the full answer panel. Stripe227 grid
-visits were verified separately, without mixing inventory into these measurements.
+**Dec 21, Window191 → Stripe227**, PerfStats on, [diagnostic only](DEEPSEEK_V4_BENCHMARK.md): 10.667 →
+10.771 ms/token, slower in all four pairs, TTFT +0.32–0.70%, 144 completions equal (recount
+`199b59cf4dba7879`). [Later TP2 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21). Earlier:
+TC8 → Pairs1601 19.7845 → 10.6425 ms/token.
 
 ## Machine calibration and useful-work model
 

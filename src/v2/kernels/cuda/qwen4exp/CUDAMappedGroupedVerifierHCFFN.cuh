@@ -1750,6 +1750,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 if (detail::gv::readCtaIdFresh() == 0)
                     protocol::phaseMappedDispatchReleaseTimelines(inv.dispatch_lanes, inv.dispatch_lane_count);
             }
+            if (inv.ticket_publish != nullptr && detail::gv::readCtaIdFresh() == 0)
+            {
+                protocol::phaseMappedTicketPublishSingleCta(inv.ticket_publish, 0);
+            }
             if (inv.has_node_local_publish)
             {
                 auto *nl_state = reinterpret_cast<protocol::NodeLocalPublishSharedState *>(
@@ -3155,8 +3159,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     detail::gv::readLmFresh(sh.loop_meta, 7), &sh.proj);
                 cooperative_groups::this_grid().sync();
                 if (detail::gv::readCtaIdFresh() == 0)
+                {
                     protocol::phaseMappedDispatchReleaseTimelines(
                         inv.dispatch_lanes, inv.dispatch_lane_count);
+                }
             }
             else
             {
@@ -3204,7 +3210,14 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 inv.dispatch_lanes, inv.dispatch_lane_count, live_rows, &sh.proj);
             cooperative_groups::this_grid().sync();
             if (detail::gv::readCtaIdFresh() == 0)
+            {
                 protocol::phaseMappedDispatchReleaseTimelines(inv.dispatch_lanes, inv.dispatch_lane_count);
+            }
+        }
+        if (inv.ticket_publish != nullptr && detail::gv::readCtaIdFresh() == 0)
+        {
+            protocol::phaseMappedTicketPublishSingleCta(
+                inv.ticket_publish, kCompat ? live_rows : detail::gv::readLmFresh(sh.loop_meta, 7));
         }
 
         // ---------------------------------------------------------------------

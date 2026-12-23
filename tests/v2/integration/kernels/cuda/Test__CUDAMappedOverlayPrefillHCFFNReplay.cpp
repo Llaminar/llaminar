@@ -694,7 +694,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             h_weights[slot] = 0.125f * static_cast<float>(1u + slot % 5u);
 
         // Exact dyadic FP32 values for local/remote/peer slots + shared_output.
-        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        constexpr float kRootCpuSlotPoison = -999.25f;
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, kRootCpuSlotPoison);
         std::vector<float> h_peer_fp32(static_cast<std::size_t>(total_slots) * kH, 0.0f);
         std::vector<float> h_peer_wire(static_cast<std::size_t>(total_slots) * kH, 0.0f);
         std::vector<std::uint64_t> h_slot_epochs(total_slots, 0u);
@@ -2001,7 +2002,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectP2PBroadcastOverlap
 
         // Build deterministic host inputs on CUDA:0 (peer_count == 0 on route fold so this
         // test isolates the direct-P2P combined_output broadcast overlap & peer unpack path).
-        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        constexpr float kRootCpuSlotPoison = -999.25f;
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, kRootCpuSlotPoison);
         std::vector<float> h_norm_in(cap_elems, 0.0f);
         std::vector<float> h_sh_gate(kH, 0.0f); // exact sigmoid(0) == 0.5f
         std::vector<float> h_sh_out(cap_elems, 0.0f);
@@ -2583,4 +2585,451 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region1DirectPeerSharedDownAndFu
                 << "skip_nonlocal_zero=1 should leave non-local route_partials un-zeroed";
         }
     }
+}
+
+/**
+ * @test Proves Wave 3A `ContinuationCohort` `prefolded_cohort_rows` + `fast_direct_tk0_fold`
+ *       end-to-end inside captured CUDA graphs across M=1 (decode), M=8 (grouped verifier),
+ *       and M=32/live=13 (prefill FP32 and SuccessFixedPoint32Adaptive16 canonical tickets):
+ *       - Peer `launchCUDAMappedOverlayPeerPublish` pre-weights & folds GPU-cohort slots into `[M, H]`.
+ *       - Root `launchCUDAMappedOverlayReturnFoldGate` skips Phase-2 GDDR6X materialization,
+ *         folds local + direct `canonical_tickets[0]` + prefolded peer + fused peer shared gate,
+ *         and advances `consumed_sequence` + `consumed_epoch` cleanly across repeated replays.
+ *       - Proves strict `0-ULP` (`memcmp == 0`) parity against CPU reference AND exact M=1 vs M=8
+ *         serial-row byte equivalence.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, ContinuationCohortPrefoldedAndDirectTk0FoldZeroUlpReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    constexpr int kH = 2560;
+    constexpr int kTopK = 10;
+
+    struct CohortCase
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        bool fixed_point_tk0;
+        bool with_contributor_ticket;
+    };
+    const std::array<CohortCase, 5> cases = {{
+        {"M1_FP32_DirectTk0",                        1,  1, false, false},
+        {"M8_FP32_DirectTk0",                        8,  8, false, false},
+        {"M32_Live13_FP32_DirectTk0",               32, 13, false, false},
+        {"M32_Live13_Fixed16_DirectTk0",            32, 13, true,  false},
+        {"M32_Live13_Fixed16_MultiSocket_DirectTk1", 32, 13, true, true},
+    }};
+
+    std::vector<float> m1_row0_combined;
+    std::vector<float> m8_row0_combined;
+
+    for (std::size_t ci = 0u; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+
+        // Deterministic slot ownership: k % 3 == 2 -> external CPU (-1), else GPU cohort (>= 0).
+        std::vector<std::int32_t> h_parts(total_slots, -1);
+        std::vector<float> h_weights(total_slots, 0.0f);
+        constexpr float kRootCpuSlotPoison = -999.25f;
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, kRootCpuSlotPoison);
+        std::vector<float> h_peer_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_norm_in(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // dot == 0 -> exact sigmoid(0) == 0.5f (0-ULP)
+        std::vector<float> h_root_sh(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_peer_sh(static_cast<std::size_t>(M) * kH, 0.0f);
+
+        // Canonical ticket compact payload (CPU external slots).
+        std::vector<std::int32_t> h_tk_orig;
+        std::vector<std::int32_t> h_tk_comp;
+        std::vector<float> h_tk_rows(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+
+        std::vector<float> expected_routed(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> expected_combined(static_cast<std::size_t>(M) * kH, 0.0f);
+
+        std::size_t next_dest_row = 0u;
+        for (int r = 0; r < live_M; ++r)
+        {
+            // Keep row-0 inputs identical between M=1 and M=8 to prove serial-vs-grouped byte equality!
+            const std::uint32_t salt = (ci <= 1u) ? 777u : static_cast<std::uint32_t>(ci * 97u + 13u);
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 53 + c * 11 + salt) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] = (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                h_root_sh[static_cast<std::size_t>(r) * kH + c] = (static_cast<int>((h >> 6) & 0x3Fu) - 32) * 0.03125f;
+                h_peer_sh[static_cast<std::size_t>(r) * kH + c] = (static_cast<int>((h >> 12) & 0x3Fu) - 32) * 0.03125f;
+            }
+
+            std::vector<int> cpu_ks;
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const bool is_cpu = (k % 3 == 2);
+                h_parts[sl] = is_cpu ? -1 : ((k & 1) ? 1 : 0);
+                h_weights[sl] = 0.0625f * static_cast<float>((k % 4) + 1);
+                if (is_cpu)
+                {
+                    cpu_ks.push_back(k);
+                }
+                else
+                {
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const std::uint32_t h = static_cast<std::uint32_t>((sl * 131 + c * 17 + salt) * 2654435761u);
+                        h_root_slots[static_cast<std::size_t>(sl) * kH + c] = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                        h_peer_slots[static_cast<std::size_t>(sl) * kH + c] = (static_cast<int>((h >> 7) & 0x7Fu) - 64) * 0.015625f;
+                    }
+                }
+            }
+
+            // Build CPU canonical ticket rows & exact expected routed/combined output.
+            std::vector<float> cpu_row_contrib(static_cast<std::size_t>(kTopK) * kH, 0.0f);
+            if (!tc.fixed_point_tk0)
+            {
+                for (int k : cpu_ks)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    const std::size_t comp_idx = next_dest_row++;
+                    h_tk_orig.push_back(static_cast<std::int32_t>(sl));
+                    h_tk_comp.push_back(static_cast<std::int32_t>(comp_idx));
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const std::uint32_t h = static_cast<std::uint32_t>((sl * 193 + c * 23 + salt) * 2654435761u);
+                        const float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                        h_tk_rows[comp_idx * kH + c] = v;
+                        cpu_row_contrib[static_cast<std::size_t>(k) * kH + c] = v;
+                    }
+                }
+            }
+            else if (!cpu_ks.empty())
+            {
+                const std::size_t dest_row = next_dest_row++;
+                const bool make_wide = ((r & 1) == 1);
+                std::vector<std::int32_t> q_acc(kH, 0);
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((r * 211 + c * 29 + salt) * 2654435761u);
+                    float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                    if (make_wide && c == 7)
+                        v = 12.25f; // > 32767 / 4096 -> triggers adaptive wide int32 row!
+                    q_acc[c] = hostQuantizePrefillFixed32(v);
+                }
+                if (!make_wide)
+                {
+                    auto *dst16 = reinterpret_cast<std::int16_t *>(h_tk_rows.data() + dest_row * kH);
+                    for (int c = 0; c < kH; ++c)
+                        dst16[c] = static_cast<std::int16_t>(q_acc[c]);
+                }
+                else
+                {
+                    auto *dst32 = reinterpret_cast<std::int32_t *>(h_tk_rows.data() + dest_row * kH);
+                    for (int c = 0; c < kH; ++c)
+                        dst32[c] = q_acc[c];
+                }
+                for (std::size_t idx = 0u; idx < cpu_ks.size(); ++idx)
+                {
+                    const int k = cpu_ks[idx];
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    h_tk_orig.push_back(static_cast<std::int32_t>(sl));
+                    if (idx == 0u)
+                    {
+                        h_tk_comp.push_back(
+                            static_cast<std::int32_t>(dest_row) |
+                            (make_wide ? kMoEOverlayCanonicalTicketCompactWideFlag : 0));
+                        for (int c = 0; c < kH; ++c)
+                            cpu_row_contrib[static_cast<std::size_t>(k) * kH + c] =
+                                static_cast<float>(q_acc[c]) * (1.0f / 4096.0f);
+                    }
+                    else
+                    {
+                        h_tk_comp.push_back(kMoEOverlayCanonicalTicketZeroSlot);
+                    }
+                }
+            }
+
+            // Compute exact host reference matching strict ascending route order + peer prefold!
+            for (int c = 0; c < kH; ++c)
+            {
+                float peer_sum = 0.0f;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    if (h_parts[sl] >= 0)
+                        peer_sum = peer_sum + (h_peer_slots[static_cast<std::size_t>(sl) * kH + c] * h_weights[sl]);
+                }
+                float root_sum = 0.0f;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    if (h_parts[sl] >= 0)
+                        root_sum = root_sum + (h_root_slots[static_cast<std::size_t>(sl) * kH + c] * h_weights[sl]);
+                    else
+                        root_sum = root_sum + cpu_row_contrib[static_cast<std::size_t>(k) * kH + c];
+                }
+                const float routed = root_sum + peer_sum;
+                expected_routed[static_cast<std::size_t>(r) * kH + c] = routed;
+                const float sh_reduced = h_root_sh[static_cast<std::size_t>(r) * kH + c] +
+                                         h_peer_sh[static_cast<std::size_t>(r) * kH + c];
+                expected_combined[static_cast<std::size_t>(r) * kH + c] = routed + (0.5f * sh_reduced);
+            }
+        }
+
+        // Allocate device buffers for peer publish + root Region 2 + inline canonical_tickets[0].
+        DeviceArray<std::int32_t> d_parts(total_slots);
+        DeviceArray<float> d_weights(total_slots);
+        DeviceArray<float> d_root_slots(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_slots(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_route_payload(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_shared_payload(static_cast<std::size_t>(M) * kH);
+        DeviceArray<std::uint64_t> d_peer_slot_epochs(total_slots);
+        DeviceArray<MoENodeLocalRouteLaneControl> d_peer_ctrl(1);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> d_peer_binding(1);
+        DeviceArray<std::uint64_t> d_epoch_slot(2);
+        DeviceArray<std::int32_t> d_val_status(1);
+        DeviceArray<int> d_live_rows(1);
+
+        DeviceArray<MoEOverlayCanonicalRouteTicketControl> d_tk_ctrl(1);
+        DeviceArray<std::int32_t> d_tk_orig(std::max<std::size_t>(1u, total_slots));
+        DeviceArray<std::int32_t> d_tk_comp(std::max<std::size_t>(1u, total_slots));
+        DeviceArray<float> d_tk_rows(static_cast<std::size_t>(total_slots) * kH);
+
+        DeviceArray<float> d_norm_in(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_root_sh(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_peer_sh(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_routed_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_gate_scratch(M);
+
+        d_parts.upload(h_parts, s.stream);
+        d_weights.upload(h_weights, s.stream);
+        d_root_slots.upload(h_root_slots, s.stream);
+        d_peer_slots.upload(h_peer_slots, s.stream);
+        d_norm_in.upload(h_norm_in, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_peer_sh.upload(h_peer_sh, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_tk_orig.zero(s.stream);
+        d_tk_comp.zero(s.stream);
+        if (!h_tk_orig.empty())
+        {
+            requireCUDA(cudaMemcpyAsync(d_tk_orig.ptr, h_tk_orig.data(),
+                                        h_tk_orig.size() * sizeof(std::int32_t),
+                                        cudaMemcpyHostToDevice, s.stream), "upload tk_orig");
+            requireCUDA(cudaMemcpyAsync(d_tk_comp.ptr, h_tk_comp.data(),
+                                        h_tk_comp.size() * sizeof(std::int32_t),
+                                        cudaMemcpyHostToDevice, s.stream), "upload tk_comp");
+        }
+        d_tk_rows.upload(h_tk_rows, s.stream);
+
+        MoENodeLocalRoutePeerDeviceBinding peer_bind{};
+        peer_bind.control = d_peer_ctrl.ptr;
+        peer_bind.slot_epochs = d_peer_slot_epochs.ptr;
+        peer_bind.route_payload = d_peer_route_payload.ptr;
+        peer_bind.mapped_route_payload = d_peer_route_payload.ptr;
+        peer_bind.shared_payload = d_peer_shared_payload.ptr;
+        peer_bind.mapped_shared_payload = d_peer_shared_payload.ptr;
+        peer_bind.producer_participant = 1;
+        peer_bind.route_capacity = total_slots;
+        peer_bind.d_model = kH;
+        d_peer_binding.uploadOne(peer_bind, s.stream);
+
+        MoEDomainRouteAssignmentLedger assign{};
+        assign.participant_ids = d_parts.ptr;
+        assign.capacity = total_slots;
+
+        r2::MappedOverlayPeerPublishInvocation pub_inv{};
+        pub_inv.publish = MoENodeLocalRoutePublishLaunch{
+            .lane = peer_bind,
+            .canonical_route_contributions = d_peer_slots.ptr,
+            .domain_assignment = assign,
+            .live_route_slots = total_slots,
+            .ownership = MoENodeLocalRouteOwnership::ContinuationCohort,
+            .payload_precision = MoENodeLocalRoutePayloadPrecision::FP32,
+        };
+        pub_inv.peer_shared_output = d_peer_sh.ptr;
+        pub_inv.cohort_route_weights = d_weights.ptr;
+        pub_inv.live_rows = d_live_rows.ptr;
+        pub_inv.epoch_slot = d_epoch_slot.ptr;
+        pub_inv.row_capacity = M;
+        pub_inv.top_k = kTopK;
+        pub_inv.d_model = kH;
+        pub_inv.prefolded_cohort_rows = true;
+
+        DeviceArray<MoEOverlayCanonicalRouteTicketControl> d_contrib_ctrl(1u);
+        r2::MappedOverlayReturnFoldGateInvocation rfg_inv{};
+        rfg_inv.row_capacity = M;
+        rfg_inv.top_k = kTopK;
+        rfg_inv.d_model = kH;
+        rfg_inv.live_rows = d_live_rows.ptr;
+        const auto payload_tk = MoEOverlayCanonicalRouteTicketConsumeLaunch{
+            .control = d_tk_ctrl.ptr,
+            .original_route_slots = d_tk_orig.ptr,
+            .compact_route_slots = d_tk_comp.ptr,
+            .compact_preweighted_contributions_fp32 = d_tk_rows.ptr,
+            .canonical_route_contributions_fp32 = d_root_slots.ptr,
+            .route_capacity = total_slots,
+            .d_model = kH,
+            .payload = MoEOverlayCanonicalRouteTicketPayload::CanonicalRows,
+            .output_fixed_point_int32_bits = 0u,
+            .work = MoEOverlayCanonicalRouteTicketWork::OriginalProtocol,
+        };
+        if (tc.with_contributor_ticket)
+        {
+            // Place metadataOnly ContributorCompletion at index 0 and payload CanonicalRows at index 1
+            // to prove multi-socket CPU topologies activate fast_direct_tk0_fold regardless of ticket order.
+            rfg_inv.canonical_ticket_count = 2u;
+            rfg_inv.canonical_tickets[0] = MoEOverlayCanonicalRouteTicketConsumeLaunch{
+                .control = d_contrib_ctrl.ptr,
+                .original_route_slots = nullptr,
+                .compact_route_slots = nullptr,
+                .compact_preweighted_contributions_fp32 = nullptr,
+                .canonical_route_contributions_fp32 = nullptr,
+                .route_capacity = total_slots,
+                .d_model = kH,
+                .payload = MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion,
+                .output_fixed_point_int32_bits = 0u,
+                .work = MoEOverlayCanonicalRouteTicketWork::OriginalProtocol,
+            };
+            rfg_inv.canonical_tickets[1] = payload_tk;
+        }
+        else
+        {
+            rfg_inv.canonical_ticket_count = 1u;
+            rfg_inv.canonical_tickets[0] = payload_tk;
+        }
+        rfg_inv.has_route_fold = true;
+        rfg_inv.prefolded_cohort_rows = true;
+        rfg_inv.route_consume = MoENodeLocalRouteConsumeLaunch{
+            .peers = d_peer_binding.ptr,
+            .peer_count = 1u,
+            .root_canonical_route_contributions = d_root_slots.ptr,
+            .domain_assignment = assign,
+            .external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank,
+            .dense_output = d_routed_out.ptr,
+            .validation_status = d_val_status.ptr,
+            .root_participant = 0,
+            .physical_rows = static_cast<std::uint32_t>(M),
+            .top_k = static_cast<std::uint32_t>(kTopK),
+            .d_model = static_cast<std::uint32_t>(kH),
+            .ownership = MoENodeLocalRouteOwnership::ContinuationCohort,
+            .cohort_route_weights = d_weights.ptr,
+            .cohort_route_capacity = total_slots,
+            .gated_shared_residual = nullptr,
+            .payload_precision = MoENodeLocalRoutePayloadPrecision::FP32,
+        };
+        rfg_inv.has_shared_gate = true;
+        rfg_inv.fuse_peer_shared_reduce = true;
+        rfg_inv.normalized_input = d_norm_in.ptr;
+        rfg_inv.shared_gate_inp = d_sh_gate.ptr;
+        rfg_inv.shared_output = d_root_sh.ptr;
+        rfg_inv.combined_output = d_combined_out.ptr;
+        rfg_inv.gate_factors_scratch = d_gate_scratch.ptr;
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayPeerPublish(device, pub_inv, 1u));
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, rfg_inv, 1u));
+
+        // Capture PeerPublish + ReturnFoldGate in ONE CUDA graph and replay twice!
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "BeginCapture Cohort");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayPeerPublish(device, pub_inv, s.stream));
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, rfg_inv, s.stream));
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture Cohort");
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate Cohort");
+
+        MoENodeLocalRouteLaneControl h_peer_ctrl{};
+        h_peer_ctrl.producer_participant = 1;
+        h_peer_ctrl.root_participant = 0;
+        h_peer_ctrl.route_capacity = total_slots;
+        h_peer_ctrl.d_model = kH;
+        h_peer_ctrl.produced_epoch = 0u;
+        h_peer_ctrl.consumed_epoch = 0u;
+        d_peer_ctrl.uploadOne(h_peer_ctrl, s.stream);
+        d_peer_slot_epochs.zero(s.stream);
+
+        for (std::uint64_t replay = 1u; replay <= 2u; ++replay)
+        {
+            // Restore shared_output (in-place gated) and publish next canonical ticket sequence!
+            d_root_sh.upload(h_root_sh, s.stream);
+            d_routed_out.zero(s.stream);
+            d_combined_out.zero(s.stream);
+            MoEOverlayCanonicalRouteTicketControl h_tk_ctrl{};
+            h_tk_ctrl.workspace_generation = 1u;
+            h_tk_ctrl.published_sequence = replay;
+            h_tk_ctrl.consumed_sequence = replay - 1u;
+            h_tk_ctrl.live_entry_count = h_tk_orig.size();
+            h_tk_ctrl.residency_epoch = replay;
+            h_tk_ctrl.layer_idx = 0;
+            h_tk_ctrl.route_capacity = static_cast<std::int32_t>(total_slots);
+            h_tk_ctrl.d_model = kH;
+            h_tk_ctrl.publication_status = static_cast<std::int32_t>(
+                tc.fixed_point_tk0
+                    ? MoEOverlayCanonicalRouteTicketStatus::SuccessFixedPoint32Adaptive16
+                    : MoEOverlayCanonicalRouteTicketStatus::Success);
+            d_tk_ctrl.uploadOne(h_tk_ctrl, s.stream);
+            if (tc.with_contributor_ticket)
+            {
+                MoEOverlayCanonicalRouteTicketControl h_contrib_ctrl = h_tk_ctrl;
+                h_contrib_ctrl.live_entry_count = 0u;
+                h_contrib_ctrl.publication_status =
+                    static_cast<std::int32_t>(MoEOverlayCanonicalRouteTicketStatus::Success);
+                d_contrib_ctrl.uploadOne(h_contrib_ctrl, s.stream);
+            }
+
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch Cohort");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync Cohort");
+
+            // Verify ticket & peer protocol acknowledgement advanced cleanly!
+            const auto got_tk_ctrl = d_tk_ctrl.downloadOne(s.stream);
+            EXPECT_EQ(got_tk_ctrl.consumed_sequence, replay) << "tk payload not acknowledged on replay=" << replay;
+            if (tc.with_contributor_ticket)
+            {
+                const auto got_contrib_ctrl = d_contrib_ctrl.downloadOne(s.stream);
+                EXPECT_EQ(got_contrib_ctrl.consumed_sequence, replay)
+                    << "contributor completion ticket not acknowledged on replay=" << replay;
+            }
+            // Prove zero-copy fast_direct_tk0_fold bypassed Phase-2 materialization into d_root_slots!
+            const auto got_root_slots = d_root_slots.download(s.stream);
+            for (std::uint32_t sl = 0u; sl < static_cast<std::uint32_t>(live_M * kTopK); ++sl)
+            {
+                if (h_parts[sl] == -1)
+                {
+                    EXPECT_EQ(got_root_slots[static_cast<std::size_t>(sl) * kH], kRootCpuSlotPoison)
+                        << "fast_direct_tk0_fold should not materialize CPU slot " << sl << " into root VRAM!";
+                }
+            }
+            const auto got_peer_ctrl = d_peer_ctrl.downloadOne(s.stream);
+            EXPECT_EQ(got_peer_ctrl.produced_epoch, replay);
+            EXPECT_EQ(got_peer_ctrl.consumed_epoch, replay);
+            EXPECT_EQ(d_val_status.downloadOne(s.stream),
+                      static_cast<std::int32_t>(MoENodeLocalRouteExchangeCode::Success));
+
+            // Verify 0-ULP bit-exact routed & combined outputs (including zeroed padded tail rows)!
+            const auto got_routed = d_routed_out.download(s.stream);
+            const auto got_combined = d_combined_out.download(s.stream);
+            ASSERT_EQ(std::memcmp(got_routed.data(), expected_routed.data(),
+                                  expected_routed.size() * sizeof(float)), 0)
+                << "Routed 0-ULP mismatch on " << tc.label << " replay=" << replay;
+            ASSERT_EQ(std::memcmp(got_combined.data(), expected_combined.data(),
+                                  expected_combined.size() * sizeof(float)), 0)
+                << "Combined 0-ULP mismatch on " << tc.label << " replay=" << replay;
+
+            if (ci == 0u && replay == 1u)
+                m1_row0_combined.assign(got_combined.begin(), got_combined.begin() + kH);
+            if (ci == 1u && replay == 1u)
+                m8_row0_combined.assign(got_combined.begin(), got_combined.begin() + kH);
+        }
+    }
+
+    ASSERT_EQ(m1_row0_combined.size(), static_cast<std::size_t>(kH));
+    ASSERT_EQ(m8_row0_combined.size(), static_cast<std::size_t>(kH));
+    ASSERT_EQ(std::memcmp(m1_row0_combined.data(), m8_row0_combined.data(),
+                          static_cast<std::size_t>(kH) * sizeof(float)), 0)
+        << "Serial M=1 vs Grouped M=8 row-0 byte equivalence violated!";
 }

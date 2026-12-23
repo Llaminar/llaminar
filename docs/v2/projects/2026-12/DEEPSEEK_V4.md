@@ -599,8 +599,8 @@ a controlled estimate of net savings or a comparison to GPU-only throughput.
 
 ### ROCm, one whole-model GPU (2026-12-23)
 
-Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, Release, no prefix cache, no
-drafter, average of three rounds:
+Radeon 8065S (gfx1151 running gfx1100 code, 40 CUs, 160 GiB VRAM), `UD-Q8_K_XL`, no prefix cache, no drafter,
+average of three rounds, Release build of `ffd02727e` with CUDA and ROCm enabled:
 
 | Prompt | Prefill | Decode |
 |---|---:|---:|
@@ -610,6 +610,7 @@ drafter, average of three rounds:
 A decode token reads 17.1 GB of layer weights. The dense decode tile streams about 215 GB/s on this device, so layer
 weights alone take 80 ms; decode runs at about 85% of that bound. No equivalent bound was established for prefill.
 
+The accuracy checks below used a ROCm-only Integration build; their logits were byte-identical again at `b6179cda2`.
 First eight layers with original weights, three histories (6, 40 and 240 tokens, eight decode rows each), against the
 FP32 PyTorch reference: top-1 27 of 27, prefill mean KL 1.4e-4, decode mean KL 7.4e-3, byte-identical reset replay, and
 all 14 compared decode rows byte-identical to a prefill of the same tokens. One decode row carries KL 0.14: an expert

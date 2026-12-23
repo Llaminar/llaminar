@@ -962,7 +962,8 @@ namespace llaminar2
                             config.cuda_qfn_persistent_megakernels =
                                 device.is_cuda() &&
                                 profile.flash_next.has_value() &&
-                                hasStationaryTensorShardTopology(overlay_plan);
+                                (hasStationaryTensorShardTopology(overlay_plan) ||
+                                 hasMappedGPUCPUIntermediateShardTopology(overlay_plan));
                             config.rocm_qfn_persistent_megakernels =
                                 device.is_rocm() &&
                                 profile.flash_next.has_value() &&

@@ -669,18 +669,19 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             !continuation->participants.empty() &&
             std::all_of(continuation->participants.begin(), continuation->participants.end(),
                 [](const auto &member) { return member.local_device.is_rocm(); });
-        if (all_cuda_continuation && (stationary_tensor_shard || cuda_mapped_device_resident_overlay))
+        if (all_cuda_continuation &&
+            (stationary_tensor_shard || cuda_mapped_device_resident_overlay || mapped_gpu_cpu_overlay))
         {
             const std::size_t model_execs =
                 graph_identities * request.model_graph_topology_variant_count;
             const std::size_t micro_helper_slots =
                 captured.resident_executables.bounded_helper_executable_count;
-            if (stationary_tensor_shard)
+            if (stationary_tensor_shard || mapped_gpu_cpu_overlay)
             {
-                // Stationary TensorSharded CUDA QFN executes all routed layers
-                // locally in persistent megakernels and never instantiates overlay
-                // activation-channel transport graphs (`family_count`).
-                // 1L QFN MTP sidecars (Full/Chained/KVOnly) capture <= 40 flat kernel/copy
+                // Stationary TensorSharded and mapped GPU+CPU CUDA QFN execute all
+                // main routed layers in persistent megakernels (<= 448 nodes) and
+                // never instantiate follower activation-channel transport graphs (`family_count`).
+                // 1L QFN MTP sidecars (Full/Chained/KVOnly) capture 19-21 flat kernel/copy
                 // nodes with zero control/child nodes (measured 0.29 MiB/graph on sm_86)
                 // and are capture-enforced as BoundedFlatHelper (2 MiB/slot, 7x margin).
                 const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
@@ -691,8 +692,8 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             else
             {
                 // DeviceResident TieredOverlay CUDA QFN continuation executes all
-                // main forwards (prefill 325-377 nodes, verifier 275-307 nodes,
-                // decode/condition 267-314 nodes, all <= 448) as capture-enforced
+                // main forwards (prefill <= 441 nodes, verifier <= 441 nodes,
+                // decode/condition <= 373 nodes, all <= 448) as capture-enforced
                 // BoundedMegakernel graphs, and never instantiates follower
                 // activation-channel graphs (`family_count`). Keep sidecar_slots
                 // in General to match kv_cache_only capture class conservatively.

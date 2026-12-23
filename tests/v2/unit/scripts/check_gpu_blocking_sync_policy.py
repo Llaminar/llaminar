@@ -521,50 +521,28 @@ class Callsite:
     line: int
 
 
+_COMMENT_OR_LITERAL_PATTERN = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:\*/|$)"
+    r"|\"(?:\\[\s\S]?|[^\"\\])*(?:\"|$)"
+    r"|'(?:\\[\s\S]?|[^'\\])*(?:'|$)"
+)
+_NON_NEWLINE_PATTERN = re.compile(r"[^\n]+")
+
+
+def _blank_preserving_newlines(match: re.Match[str]) -> str:
+    """Replace matched comment/literal characters with spaces, keeping newlines."""
+
+    text = match.group(0)
+    if "\n" not in text:
+        return " " * len(text)
+    return _NON_NEWLINE_PATTERN.sub(lambda span: " " * len(span.group(0)), text)
+
+
 def strip_comments_and_literals(source: str) -> str:
     """Replace comments and literals with spaces while preserving newlines."""
 
-    out = list(source)
-    index = 0
-    size = len(source)
-    while index < size:
-        if source.startswith("//", index):
-            end = source.find("\n", index + 2)
-            if end < 0:
-                end = size
-            for cursor in range(index, end):
-                out[cursor] = " "
-            index = end
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            end = size if end < 0 else end + 2
-            for cursor in range(index, end):
-                if out[cursor] != "\n":
-                    out[cursor] = " "
-            index = end
-            continue
-        if source[index] in {'"', "'"}:
-            quote = source[index]
-            out[index] = " "
-            index += 1
-            while index < size:
-                if source[index] == "\\":
-                    out[index] = " "
-                    if index + 1 < size and source[index + 1] != "\n":
-                        out[index + 1] = " "
-                    index += 2
-                    continue
-                if source[index] == quote:
-                    out[index] = " "
-                    index += 1
-                    break
-                if source[index] != "\n":
-                    out[index] = " "
-                index += 1
-            continue
-        index += 1
-    return "".join(out)
+    return _COMMENT_OR_LITERAL_PATTERN.sub(_blank_preserving_newlines, source)
 
 
 def matching_braces(source: str) -> dict[int, int]:
@@ -583,7 +561,7 @@ def matching_braces(source: str) -> dict[int, int]:
 FUNCTION_PATTERN = re.compile(
     r"""
     (?P<name>
-        (?:[A-Za-z_~][A-Za-z0-9_:~<>]*::)*
+        (?:[A-Za-z_~][A-Za-z0-9_:~<>]*::)?
         (?:operator\s*[^\s(]+|[A-Za-z_~][A-Za-z0-9_~<>]*)
     )
     \s*\(

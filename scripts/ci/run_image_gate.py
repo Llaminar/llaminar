@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import uuid
 
 import docker_paths
@@ -350,7 +351,7 @@ def pull_and_authenticate_staged_test_runner(
     """Pull a cloud-staged PR test-runner by immutable digest and prove source/ISA labels."""
     if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", registry_ref):
         raise ValueError(f"staged PR test-runner must be a digest-pinned reference: {registry_ref!r}")
-    run(["docker", "pull", registry_ref], directory / "pull-test-runner.log")
+    run_registry_transfer(["docker", "pull", registry_ref], directory / "pull-test-runner.log")
     identity = image_identity(registry_ref)
     require_image(identity, source, isa, ImageRole.TEST_RUNNER,
                   test_inventory=pr_test_inventory(isa))
@@ -529,6 +530,89 @@ def run_pr_tests(images: dict, directory: Path,
     return report
 
 
+REGISTRY_TRANSFER_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0)
+_TRANSIENT_REGISTRY_ERROR_MARKERS: tuple[str, ...] = (
+    "unknown blob",
+    "blob unknown",
+    "unexpected eof",
+    "connection reset",
+    "broken pipe",
+    "i/o timeout",
+    "tls handshake timeout",
+    "too many requests",
+    "toomanyrequests",
+    "internal_error",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+)
+_PERMANENT_REGISTRY_ERROR_MARKERS: tuple[str, ...] = (
+    "unauthorized",
+    "denied",
+    "authentication required",
+    "manifest invalid",
+    "name invalid",
+    "repository does not exist",
+)
+
+
+def is_transient_registry_transfer_error(output: str) -> bool:
+    """Return True only when a failed attempt log shows a transient registry error."""
+    lowered = output.lower()
+    if any(marker in lowered for marker in _PERMANENT_REGISTRY_ERROR_MARKERS):
+        return False
+    return any(marker in lowered for marker in _TRANSIENT_REGISTRY_ERROR_MARKERS)
+
+
+def run_registry_transfer(
+    command: list[str],
+    log: Path,
+    *,
+    retry_delays: tuple[float, ...] = REGISTRY_TRANSFER_RETRY_DELAYS,
+    sleep=None,
+) -> None:
+    """Run one registry transfer with bounded retries on transient GHCR/transport failures.
+
+    Permanent errors (authentication, authorization, invalid tags/manifests) fail
+    immediately on the first attempt. Only newly appended log output from the
+    failing attempt is inspected so stale error lines from an earlier attempt can
+    never misclassify a subsequent failure.
+    """
+    sleep_fn = time.sleep if sleep is None else sleep
+    max_attempts = 1 + len(retry_delays)
+    for attempt in range(max_attempts):
+        log_offset = log.stat().st_size if log.exists() else 0
+        try:
+            run(command, log)
+            return
+        except subprocess.CalledProcessError:
+            attempt_output = ""
+            if log.exists():
+                raw = log.read_bytes()
+                attempt_output = raw[log_offset:].decode("utf-8", errors="replace")
+            if attempt >= len(retry_delays) or not is_transient_registry_transfer_error(attempt_output):
+                raise
+            delay = retry_delays[attempt]
+            notice = (
+                f"[image-gate] transient registry transfer failure "
+                f"(attempt {attempt + 1}/{max_attempts}); retrying in {delay:g}s: {command}\n"
+            )
+            print(notice, end="", file=sys.stderr, flush=True)
+            with log.open("ab") as stream:
+                stream.write(notice.encode("utf-8"))
+            sleep_fn(delay)
+
+
 def publish_runtime(images: dict, isa: str, base: str, revision: str,
                     directory: Path, extra_tags: list[str] | None = None) -> dict:
     """Publish an authenticated source-ref alias before moving its branch alias."""
@@ -547,12 +631,12 @@ def publish_runtime(images: dict, isa: str, base: str, revision: str,
             run(["docker", "tag", runtime["id"], alias], directory / "publish.log")
             if image_identity(alias)["id"] != runtime["id"]:
                 raise ValueError("master publication tag no longer names its admitted runtime image")
-            run(["docker", "push", alias], directory / "publish.log")
+            run_registry_transfer(["docker", "push", alias], directory / "publish.log")
     for alias in movable:
         run(["docker", "tag", runtime["id"], alias], directory / "publish.log")
         if image_identity(alias)["id"] != runtime["id"]:
             raise ValueError("master publication tag no longer names its admitted runtime image")
-        run(["docker", "push", alias], directory / "publish.log")
+        run_registry_transfer(["docker", "push", alias], directory / "publish.log")
     return {"tag": tag, "ref_tag": pinned, "image": runtime["id"]}
 
 
@@ -560,7 +644,7 @@ def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
     """Upload one admitted image to a rolling scratch tag and capture its manifest digest."""
     tag = runtime_tag(f"{base}-staging", isa)
     run(["docker", "tag", runtime, tag], directory / "stage.log")
-    run(["docker", "push", tag], directory / "stage.log")
+    run_registry_transfer(["docker", "push", tag], directory / "stage.log")
     manifest = json.loads(subprocess.check_output(
         ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest.Digest}}", tag],
         text=True))
@@ -608,7 +692,8 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path,
 
     # Keep the original single-platform manifest when copying a registry tag.
     def copy(ref: str, alias: str, runtime: str) -> None:
-        run(["docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", alias, ref], log)
+        run_registry_transfer(
+            ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", alias, ref], log)
         if remote_image_id(alias) != runtime:
             raise ValueError(f"master publication tag {alias} names unexpected image bytes")
 

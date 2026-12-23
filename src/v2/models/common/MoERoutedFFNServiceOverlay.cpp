@@ -5209,8 +5209,7 @@ namespace llaminar2
                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
                               fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
-                             fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
-                             !ctx.mapped_intermediate_shards);
+                             fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16);
                         const bool rocm_mapped_shared_phase_ok =
                             (fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
@@ -5223,7 +5222,7 @@ namespace llaminar2
                              fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16);
                         const bool cuda_mapped_shared_allowed =
                             device.is_cuda() && cuda_mapped_shared_phase_ok &&
-                            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope());
+                            (!mtp_sidecar_context || !ctx.mapped_intermediate_shards);
                         const bool rocm_mapped_shared_allowed =
                             device.is_rocm() && rocm_mapped_shared_phase_ok &&
                             (!mtp_sidecar_context || !ctx.mapped_intermediate_shards);
@@ -5568,17 +5567,15 @@ namespace llaminar2
                             .mapped_dense_publication_exchange =
                             core_.config().moe.node_local_route_exchange;
                     }
-                    else if (fused_shared_into_node_local_route_exchange &&
+                    else if ((!shared_expert_requires_tp_allreduce ||
+                              fused_shared_into_node_local_route_exchange) &&
                              device.is_cuda() &&
-                             !requiresHeterogeneousTicketSegmentation(
-                                 graph.nativeCaptureEnvelope()) &&
+                             !mtp_sidecar_context &&
                              core_.config().moe.node_local_route_exchange != nullptr &&
                              core_.config().moe.node_local_route_exchange
                                  ->allPeersDirectP2PFromRoot() &&
                              core_.config().moe.routed_expert_plan &&
                              hasCUDAMappedRetainedM1OverlayTopology(
-                                 *core_.config().moe.routed_expert_plan) &&
-                             !hasMappedGPUCPUIntermediateShardTopology(
                                  *core_.config().moe.routed_expert_plan))
                     {
                         broadcast_params.direct_p2p_overlapped_exchange =

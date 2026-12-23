@@ -1637,5 +1637,108 @@ esac
         self.assertEqual(promote["env"]["OCI_TAGS"], tags)
         self.assertIn("--extra-tags", promote["run"])
 
+    def test_registry_transfer_retries_transient_ghcr_unknown_blob_and_succeeds(self):
+        """stage_runtime retries GHCR unknown-blob push failures up to the bounded budget."""
+        runtime = "sha256:" + "1" * 64
+        manifest = "sha256:" + "2" * 64
+        base = "ghcr.io/llaminar/llaminar:pr-124"
+        push_attempts = 0
+        sleeps: list[float] = []
+
+        def fake_run(command: list[str], log: Path, **_kwargs) -> None:
+            nonlocal push_attempts
+            if command[:2] == ["docker", "push"]:
+                push_attempts += 1
+                if push_attempts <= 2:
+                    with log.open("ab") as stream:
+                        stream.write(
+                            b"5f70bf18a086: Layer already exists\n"
+                            b"75973102ab47: Pushed\n"
+                            b"unknown blob\n"
+                        )
+                    raise gate.subprocess.CalledProcessError(1, command)
+                with log.open("ab") as stream:
+                    stream.write(b"pr-124-staging-avx2: digest: sha256:2222 size: 42\n")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with patch.object(gate, "run", side_effect=fake_run), \
+                 patch.object(gate.time, "sleep", side_effect=sleeps.append), \
+                 patch.object(gate.subprocess, "check_output", return_value=json.dumps(manifest)), \
+                 patch.object(gate, "remote_image_id", return_value=runtime):
+                actual = gate.stage_runtime(runtime, "AVX2", base, directory)
+            self.assertEqual(actual, manifest)
+            self.assertEqual(push_attempts, 3)
+            self.assertEqual(sleeps, [5.0, 15.0])
+            stage_log = (directory / "stage.log").read_text()
+            self.assertIn("transient registry transfer failure (attempt 1/4)", stage_log)
+            self.assertIn("transient registry transfer failure (attempt 2/4)", stage_log)
+
+    def test_registry_transfer_fails_fast_on_permanent_auth_error(self):
+        """Permanent auth/denied push failures never retry."""
+        sleeps: list[float] = []
+        attempts = 0
+
+        def fake_run(command: list[str], log: Path, **_kwargs) -> None:
+            nonlocal attempts
+            attempts += 1
+            with log.open("ab") as stream:
+                stream.write(b"denied: permission_denied: write_package\n")
+            raise gate.subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "stage.log"
+            with patch.object(gate, "run", side_effect=fake_run):
+                with self.assertRaises(gate.subprocess.CalledProcessError):
+                    gate.run_registry_transfer(["docker", "push", "ghcr.io/llaminar/llaminar:pr-124-staging-avx2"],
+                                               log, sleep=sleeps.append)
+            self.assertEqual(attempts, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_registry_transfer_stops_after_bounded_attempts(self):
+        """Persistent transient failures stop cleanly once the bounded retry budget is exhausted."""
+        sleeps: list[float] = []
+        attempts = 0
+
+        def fake_run(command: list[str], log: Path, **_kwargs) -> None:
+            nonlocal attempts
+            attempts += 1
+            with log.open("ab") as stream:
+                stream.write(b"unknown blob\n")
+            raise gate.subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "stage.log"
+            with patch.object(gate, "run", side_effect=fake_run):
+                with self.assertRaises(gate.subprocess.CalledProcessError):
+                    gate.run_registry_transfer(["docker", "push", "ghcr.io/llaminar/llaminar:pr-124-staging-avx2"],
+                                               log, sleep=sleeps.append)
+            self.assertEqual(attempts, 1 + len(gate.REGISTRY_TRANSFER_RETRY_DELAYS))
+            self.assertEqual(sleeps, list(gate.REGISTRY_TRANSFER_RETRY_DELAYS))
+
+    def test_registry_transfer_ignores_stale_transient_text_from_prior_attempt(self):
+        """Only bytes appended by the failing attempt classify whether another retry is allowed."""
+        sleeps: list[float] = []
+        attempts = 0
+
+        def fake_run(command: list[str], log: Path, **_kwargs) -> None:
+            nonlocal attempts
+            attempts += 1
+            with log.open("ab") as stream:
+                if attempts == 1:
+                    stream.write(b"unknown blob\n")
+                else:
+                    stream.write(b"unauthorized: token expired\n")
+            raise gate.subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "stage.log"
+            with patch.object(gate, "run", side_effect=fake_run):
+                with self.assertRaises(gate.subprocess.CalledProcessError):
+                    gate.run_registry_transfer(["docker", "push", "ghcr.io/llaminar/llaminar:pr-124-staging-avx2"],
+                                               log, sleep=sleeps.append)
+            self.assertEqual(attempts, 2)
+            self.assertEqual(sleeps, [gate.REGISTRY_TRANSFER_RETRY_DELAYS[0]])
+
 if __name__ == "__main__":
     unittest.main()
