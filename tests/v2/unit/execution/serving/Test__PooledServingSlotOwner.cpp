@@ -1414,6 +1414,43 @@ TEST(PooledServingSlotOwner, HitEndsEarlierWhenRunningRequestsHoldTheFrames)
     }
 }
 
+/** @test Cache hits keep working however many different prompts a server has served.
+ * Every root that was ever hit used to keep a use record, so all hits failed once
+ * there had been as many of them as the page table has roots. */
+TEST(PooledServingSlotOwner, HitsKeepWorkingAfterManyDifferentPrompts)
+{
+    for (const bool cancelled : {false, true})
+    {
+        SCOPED_TRACE(cancelled);
+        SlotFixture fx(1, /*disk=*/false);
+        PooledServingSlotOwner owner(*fx.instance, 1, 42, 4, 4, fx.pool_frames);
+        std::string error;
+        int restored = -1;
+        const auto roots = static_cast<int>(fx.instance->table().bankCount());
+        for (int i = 0; i < 5 * roots; ++i)
+        {
+            const std::vector<int32_t> prompt(16, i + 1);
+            ASSERT_TRUE(owner.admitSlot(0, 2 * i + 1, "", prompt, restored, error)) << error;
+            ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 16, i)}, 0, 0));
+            ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+            ASSERT_TRUE(owner.admitSlot(0, 2 * i + 2, "", prompt, restored, error)) << "hit " << i << ": " << error;
+            ASSERT_EQ(restored, 15);
+            if (cancelled)
+            {
+                owner.releaseSlot(0);
+                continue;
+            }
+            auto &seat = *owner.bindingFor(0);
+            ASSERT_TRUE(seat.prepare(1));
+            std::array<float, 8> row{};
+            seat.writeLayer({0}, row, row);
+            ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &view) { return view.rows() == 16; }));
+            seat.commit();
+            ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+        }
+    }
+}
+
 /** @test A damaged extent fails the request that needed it, with the reason. The
  * record can never become valid again, so it leaves the index and the disk:
  * the next request for the same prompt computes it. */

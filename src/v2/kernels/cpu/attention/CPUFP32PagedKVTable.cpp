@@ -443,8 +443,9 @@ void CPUFP32PagedKVTable::clear(size_t bank) noexcept
     if (state.phase == Phase::Free || !occupied_banks_) std::terminate();
     releaseChunk(state.root, chunk_height_);
     releaseDescriptorSeat(state);
-    // The publication binding dies with the bank; touch leases retain their
-    // independent receipt identity and are not retired by recycling a bank.
+    // Nobody can touch a root that is gone. Its use record returns now, or with
+    // the last lease that is still open. There are only as many records as roots.
+    if (state.phase == Phase::Published) (void)effective_use_.retireReplica(state.version);
     state = Bank{.next_free = free_bank_};
     free_bank_ = static_cast<int>(bank);
     --occupied_banks_;
