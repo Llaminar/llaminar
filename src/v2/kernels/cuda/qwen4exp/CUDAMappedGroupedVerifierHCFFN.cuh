@@ -2530,11 +2530,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             if (l_loc == 0u) sh.router.warp_max[w_loc] = rmax;
                             __syncthreads();
                             float max_val = sh.router.warp_max[0];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #pragma unroll 1
-#else
-#pragma unroll
-#endif
                             for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
                             __syncthreads();
 
@@ -2551,11 +2547,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             if (l_loc == 0u) sh.router.warp_max[w_loc] = rsum;
                             __syncthreads();
                             float gs = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #pragma unroll 1
-#else
-#pragma unroll
-#endif
                             for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
                             const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
                             float p0 = (e0 < E) ? (v0 * inv_sum) : -2.0f;
@@ -2582,11 +2574,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                 __syncthreads();
                                 float gv = sh.router.warp_max_db[db][0];
                                 std::int32_t gi = sh.router.warp_idx_db[db][0];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #pragma unroll 1
-#else
-#pragma unroll
-#endif
                                 for (int w = 1; w < 8; ++w)
                                 {
                                     const float ov = sh.router.warp_max_db[db][w];
