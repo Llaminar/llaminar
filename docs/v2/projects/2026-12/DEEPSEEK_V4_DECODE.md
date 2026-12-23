@@ -32,7 +32,7 @@ Admission grows by 0.65 GB per card to 98,949,134,864 B (planes +1.71 GB, split 
 positions are still admitted. A server starts in 47 s instead of 37 s: the planes are packed on the
 CPU at load.
 
-Checks (timed build `effac48e2`; this commit builds a byte-identical `libllaminar2_core.so`): 18 kernel replay
+Checks (run on a local tree that builds the same `libllaminar2_core.so` as `72141030a`): 18 kernel replay
 cases and the capture identity test on one H100; 19 endpoints with the control's token IDs; 330
 full-vocabulary rows including reset equal to Cache279 at 512- and 16,384-row chunks; mixed 2 CUDA +
 2 CPU, static and dynamic, 56 completion IDs each as before, with 172 / 172 pre and post nodes in
