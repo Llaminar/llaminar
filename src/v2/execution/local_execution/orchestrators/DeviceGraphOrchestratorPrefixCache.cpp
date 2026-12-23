@@ -3238,6 +3238,21 @@ namespace llaminar2
                     "logits row",
                     terminal_logits->slice.byteOffset());
             }
+            else if (const auto &row = current_main_logits_publication_; prefix_layout_.terminal_logits_bytes == 0 &&
+                     row.valid && row.tensor && row.session_epoch == session_epoch_ && row.descriptor.supportsScalarMainConsumer())
+            {
+                // Without a prefix cache there is no archive width; this participant's own published row is the evidence.
+                hash_terminal_tensor(
+                    row.tensor,
+                    fp32LogitsRowBytes(row.tensor),
+                    &snapshot.terminal_logits_hash_available,
+                    &snapshot.terminal_logits_bytes,
+                    &snapshot.terminal_logits_hash,
+                    capture_policy.capture_terminal_logits_values
+                        ? &snapshot.terminal_logits_values
+                        : nullptr,
+                    "logits row");
+            }
 
             /*
              * The aggregate probe above is the durable correctness evidence.
