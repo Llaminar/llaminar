@@ -19,6 +19,7 @@
 #include "../../deepseek4/DeepSeekV4NextNKernels.h"
 #include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include "../gemm/CPUSerialColumnDot.h"
+#include "CPUResidualStreams.h"
 #include "../../../utils/OpenMPUtils.h"
 
 #include <algorithm>
@@ -338,20 +339,21 @@ class CPUDeepSeekV4Kernels final : public IDeepSeekV4Kernels
 public:
     void hcRead(const HCReadArgs &a, void *) const override
     {
-        require(a.trunk && a.mixes && a.scale && a.base && a.output && a.hidden > 0 && a.hc > 0,
+        require(a.trunk && a.mixes && a.scale && a.base && a.output && a.hidden > 0 && a.hc > 0 && a.hc <= cpu_streams::kMaxStreams,
                 "hcRead requires trunk, mixes, scale, base and output");
         require(a.head || (a.post && a.comb), "hcRead block site requires post and comb outputs");
         const int rows = liveRows(a.extent);
         const int hc = a.hc;
         const int width = hc * a.hidden;
         const int mixWidth = a.head ? hc : (2 + hc) * hc;
+        const auto isa = activeISALevel();
         forTasks(rows, [&](int r) {
             const float *x = a.trunk + static_cast<std::size_t>(r) * width;
             double ss = 0.0;
             for (int i = 0; i < width; ++i) ss += static_cast<double>(x[i]) * x[i];
             const float rs = 1.0f / sqrtf(static_cast<float>(ss / width) + a.normEps);
             const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
-            float pre[16];
+            float pre[cpu_streams::kMaxStreams];
             for (int j = 0; j < hc; ++j) pre[j] = sigmoid(m[j] * rs * a.scale[0] + a.base[j]) + a.hcEps;
             if (!a.head)
             {
@@ -364,12 +366,7 @@ public:
                 sinkhorn(comb, hc, a.sinkhornIters, a.hcEps);
             }
             float *out = a.output + static_cast<std::size_t>(r) * a.hidden;
-            for (int d = 0; d < a.hidden; ++d)
-            {
-                float y = 0.0f;
-                for (int j = 0; j < hc; ++j) y += pre[j] * x[static_cast<std::size_t>(j) * a.hidden + d];
-                out[d] = y;
-            }
+            cpu_streams::mix(isa, x, hc, a.hidden, pre, out);
             if (a.mixed)
                 std::copy(out, out + a.hidden, a.mixed + static_cast<std::size_t>(r) * a.hidden);
             if (a.gain)
@@ -384,26 +381,15 @@ public:
 
     void hcWrite(const HCWriteArgs &a, void *) const override
     {
-        require(a.block && a.post && a.comb && a.trunk && a.output && a.hc > 0 && a.hc <= 16,
+        require(a.block && a.post && a.comb && a.trunk && a.output && a.hc > 0 && a.hc <= cpu_streams::kMaxStreams,
                 "hcWrite requires block, post, comb, trunk and output");
         const int rows = liveRows(a.extent);
         const int hc = a.hc;
+        const auto isa = activeISALevel();
         forTasks(rows, [&](int r) {
-            const std::size_t base = static_cast<std::size_t>(r) * hc * a.hidden;
-            const float *post = a.post + static_cast<std::size_t>(r) * hc;
-            const float *comb = a.comb + static_cast<std::size_t>(r) * hc * hc;
-            const float *block = a.block + static_cast<std::size_t>(r) * a.hidden;
-            for (int d = 0; d < a.hidden; ++d)
-            {
-                float in[16];
-                for (int j = 0; j < hc; ++j) in[j] = a.trunk[base + static_cast<std::size_t>(j) * a.hidden + d];
-                for (int k = 0; k < hc; ++k)
-                {
-                    float y = post[k] * block[d];
-                    for (int j = 0; j < hc; ++j) y += comb[j * hc + k] * in[j];
-                    a.output[base + static_cast<std::size_t>(k) * a.hidden + d] = y;
-                }
-            }
+            const std::size_t row = static_cast<std::size_t>(r), base = row * hc * a.hidden;
+            cpu_streams::write(isa, a.trunk + base, hc, a.hidden, a.block + row * a.hidden, a.post + row * hc,
+                a.comb + row * hc * hc, a.output + base);
         });
     }
 

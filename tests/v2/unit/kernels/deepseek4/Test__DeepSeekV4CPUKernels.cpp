@@ -24,6 +24,7 @@
 #include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/cuda/deepseek4/CountedIndexerScoreLayout.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
+#include "kernels/cpu/deepseek4/CPUResidualStreams.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
 
@@ -207,6 +208,57 @@ TEST(DeepSeekV4CPUKernels, HyperConnectionReadWriteMatchesDefinition)
                 for (int j = 0; j < hc; ++j) y += comb[(r * hc + j) * hc + kk] * trunk[(r * hc + j) * H + d];
                 EXPECT_NEAR(written[(r * hc + kk) * H + d], y, 1e-5f);
             }
+}
+
+/** @brief Every element of a stream mix and a stream write has the bits of its own scalar chain, on every instruction set. */
+TEST(DeepSeekV4CPUKernels, ResidualStreamsRunTheScalarChainOfEveryElement)
+{
+    // Each product is rounded before it is added. The volatile copy keeps the compiler from fusing the reference.
+    const auto rounded = [](float x, float y) {
+        volatile float product = x * y;
+        return static_cast<float>(product);
+    };
+    const auto same = [](const std::vector<float> &a, const std::vector<float> &b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    for (const int count : {1, 2, 4, 5, cpu_streams::kMaxStreams})
+        for (const int hidden : {1, 7, 8, 16, 23, 31, 4096})
+        {
+            SCOPED_TRACE(::testing::Message() << count << " streams of " << hidden);
+            const auto cells = static_cast<std::size_t>(count) * hidden;
+            auto streams = randomVector(cells, 71), block = randomVector(hidden, 72), post = randomVector(count, 73),
+                 comb = randomVector(static_cast<std::size_t>(count) * count, 74), weights = randomVector(count, 75);
+            // Signed zeros and denormals must survive too: an element of negative zeros only stays negative.
+            for (int j = 0; j < count; ++j) streams[static_cast<std::size_t>(j) * hidden] = std::copysign(0.0f, -comb[j * count]);
+            block[0] = std::copysign(0.0f, -post[0]);
+            for (std::size_t i = hidden; i < cells; i += 11) streams[i] *= 1e-39f;
+            std::vector<float> mixed(hidden), written(cells);
+            for (int d = 0; d < hidden; ++d)
+            {
+                float sum = 0.0f;
+                for (int j = 0; j < count; ++j) sum = sum + rounded(weights[j], streams[static_cast<std::size_t>(j) * hidden + d]);
+                mixed[d] = sum;
+                for (int k = 0; k < count; ++k)
+                {
+                    sum = rounded(post[k], block[d]);
+                    for (int j = 0; j < count; ++j) sum = sum + rounded(comb[j * count + k], streams[static_cast<std::size_t>(j) * hidden + d]);
+                    written[static_cast<std::size_t>(k) * hidden + d] = sum;
+                }
+            }
+            EXPECT_TRUE(std::signbit(written[0])) << "the reference must contain a negative zero";
+            for (const auto isa : {llaminar2::ISALevel::Scalar, llaminar2::ISALevel::AVX2, llaminar2::ISALevel::AVX512})
+            {
+                if (isa > llaminar2::activeISALevel()) continue;
+                SCOPED_TRACE(::testing::Message() << "instruction set " << static_cast<int>(isa));
+                std::vector<float> out(hidden, 7.0f), apart(cells, 7.0f), inPlace(streams);
+                cpu_streams::mix(isa, streams.data(), count, hidden, weights.data(), out.data());
+                cpu_streams::write(isa, streams.data(), count, hidden, block.data(), post.data(), comb.data(), apart.data());
+                cpu_streams::write(isa, inPlace.data(), count, hidden, block.data(), post.data(), comb.data(), inPlace.data());
+                EXPECT_TRUE(same(out, mixed));
+                EXPECT_TRUE(same(apart, written));
+                EXPECT_TRUE(same(inPlace, written));
+            }
+        }
 }
 
 TEST(DeepSeekV4CPUKernels, CompressorChunkingMatchesWholeSequence)

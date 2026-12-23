@@ -696,6 +696,48 @@ namespace
 
 #if !defined(__aarch64__)
     // x86 cache-tiled prefill geometry; ARM native shared-row tiles have no tile config.
+    /** @brief One row gives the same bytes on one thread and on a team, on both sides of the size that selects between them. */
+    TEST(CPUQuantizedGemmParityRegression, OneRowOwnershipDoesNotChangeItsBytes)
+    {
+        using namespace llaminar2::cpu::native_quantised;
+        constexpr auto edge = kNativeQuantisedRowTeamBytes;
+        EXPECT_TRUE(nativeQuantisedRowStaysSerial(1, 32, 64 * edge)) << "one task cannot be shared";
+        EXPECT_TRUE(nativeQuantisedRowStaysSerial(16, 32, edge - 1));
+        EXPECT_FALSE(nativeQuantisedRowStaysSerial(16, 32, edge));
+        EXPECT_FALSE(nativeQuantisedRowStaysSerial(32, 32, 1)) << "a task for every worker is always shared";
+        EXPECT_FALSE(nativeQuantisedRowStaysSerial(1, 1, 1));
+
+        const int saved_threads = omp_get_max_threads();
+        bool below = false, above = false;
+        for (const auto &[N, K] : {std::pair{64, 4096}, std::pair{192, 1024}, std::pair{448, 1024}, std::pair{520, 2048}, std::pair{1024, 4096}})
+        {
+            SCOPED_TRACE(::testing::Message() << N << "x" << K);
+            const auto weights = TestTensorFactory::createQ8_0Random({static_cast<size_t>(N), static_cast<size_t>(K)});
+            const auto gemm = weights->createGemm();
+            auto *kernel = dynamic_cast<CPUNativeQuantisedGemmKernel *>(gemm.get());
+            ASSERT_NE(kernel, nullptr);
+            const auto &packed = kernel->packedWeights();
+            const auto input = TestTensorFactory::createFP32Random({1, static_cast<size_t>(K)});
+            std::vector<Q8_1Block> activation(static_cast<size_t>(K) / 32);
+            quantize_activations_to_q8_1(input->data(), activation.data(), 1, K, K / 32);
+            for (const int threads : {1, 2, 5, 16, 31})
+            {
+                omp_set_num_threads(threads);
+                // Without a K partition and with fewer blocks than threads, the size decides.
+                if (N / 64 >= 2 && (N + 63) / 64 < threads && serialTileConfigForPackedMatrix(packed, N, K, threads).k_tiles <= 1)
+                    (packed.native_interleaved.size() < edge ? below : above) = true;
+                NativeQuantisedTestPartialStorage partial(packed, 1);
+                std::vector<float> chosen(N, -1.f), team(N, -2.f);
+                gemv_native_quantised_preq(packed, activation.data(), chosen.data(), partial.span());
+#pragma omp parallel
+                gemv_native_quantised_preq(packed, activation.data(), team.data(), partial.span());
+                EXPECT_EQ(std::memcmp(chosen.data(), team.data(), team.size() * sizeof(float)), 0) << threads << " threads";
+            }
+        }
+        omp_set_num_threads(saved_threads);
+        EXPECT_TRUE(below && above) << "the shapes must reach the decision on both sides of the threshold";
+    }
+
     /**
      * @brief Prove ordinary prefill geometry is total for positive team sizes.
      *

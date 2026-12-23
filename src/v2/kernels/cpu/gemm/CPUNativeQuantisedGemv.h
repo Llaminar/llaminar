@@ -3169,6 +3169,24 @@ namespace llaminar2::cpu::native_quantised
             row[column] += bias[column];
     }
 
+    /** @brief Weight bytes from which one row is worth a team, even with fewer tasks than workers. */
+    inline constexpr std::size_t kNativeQuantisedRowTeamBytes = std::size_t{1} << 20;
+
+    /**
+     * @brief Whether the calling thread computes one row alone.
+     * @param tasks Independent output blocks of the row's schedule.
+     * @param workers Threads that a team would have.
+     * @param weight_bytes Prepared bytes that the row reads.
+     * @details Ownership only, the arithmetic is the same either way. A team costs about nine microseconds on 32 cores,
+     * more than a small product takes. A larger one is limited by how fast one core reads its weights. Cached weights
+     * break even at the threshold. Weights that come from memory, as in any large model, gain a factor of three there
+     * and of seven at 4 MiB.
+     */
+    [[nodiscard]] inline constexpr bool nativeQuantisedRowStaysSerial(int tasks, int workers, std::size_t weight_bytes) noexcept
+    {
+        return tasks < workers && (tasks < 2 || weight_bytes < kNativeQuantisedRowTeamBytes);
+    }
+
     // =========================================================================
     // Pre-quantized GEMV (M=1) — compute only, skips quantization
     // =========================================================================
@@ -3387,11 +3405,10 @@ namespace llaminar2::cpu::native_quantised
         // Standard N-parallel GEMV
         int total_blocks = (N_chunks + n_block_chunks - 1) / n_block_chunks;
 
-        // Serial fast path: when there are fewer tasks than threads and we're
-        // not already inside a parallel region, skip OMP entirely.  For MoE
-        // expert decode (N=512 → 8 tasks, N=2048 → 32 tasks with 28 threads)
-        // the fork/join overhead (~5-10µs) dominates the per-call compute.
-        bool serialize = !omp_in_parallel() && total_blocks < num_threads;
+        // Serial fast path for small products outside a team: the fork and
+        // join would take longer than the row itself.
+        const bool serialize = !omp_in_parallel() &&
+            nativeQuantisedRowStaysSerial(total_blocks, num_threads, packed.native_interleaved.size());
         if (serialize)
         {
             for (int block_idx = 0; block_idx < total_blocks; ++block_idx)

@@ -75,18 +75,24 @@ template <Weight W>
 
 namespace detail
 {
-/** @brief One scalar step. The empty statement keeps the compiler from fusing a separate product with the sum. */
+/** @brief One rounded product. The empty statement keeps the compiler from fusing it with a later sum. */
+inline float product(float x, float y) noexcept
+{
+    float result = x * y;
+#if defined(__x86_64__)
+    __asm__("" : "+x"(result));
+#elif defined(__aarch64__)
+    __asm__("" : "+w"(result));
+#endif
+    return result;
+}
+
+/** @brief One scalar step. */
 template <Step S>
 inline float advance(float x, float y, float sum) noexcept
 {
     if constexpr (S == Step::Fused) return std::fma(x, y, sum);
-    float product = x * y;
-#if defined(__x86_64__)
-    __asm__("" : "+x"(product));
-#elif defined(__aarch64__)
-    __asm__("" : "+w"(product));
-#endif
-    return sum + product;
+    return sum + product(x, y);
 }
 
 /** @brief The defining loop: one output, one activation row. */
@@ -130,14 +136,19 @@ struct AVX512
     static constexpr int groupBytes = 64; ///< Weight bytes per row and transposed step.
 
     static F zero() noexcept { return _mm512_setzero_ps(); }
+    static F product(F x, F y) noexcept
+    {
+        F result = _mm512_mul_ps(x, y);
+        __asm__("" : "+v"(result));
+        return result;
+    }
     template <Step S>
     static F advance(F x, F y, F sum) noexcept
     {
         if constexpr (S == Step::Fused) return _mm512_fmadd_ps(x, y, sum);
-        F product = _mm512_mul_ps(x, y);
-        __asm__("" : "+v"(product));
-        return _mm512_add_ps(sum, product);
+        return _mm512_add_ps(sum, product(x, y));
     }
+    static F load(const float *x) noexcept { return _mm512_loadu_ps(x); }
     static F broadcast(const float *x) noexcept { return _mm512_set1_ps(*x); }
     static void store(float *out, F x) noexcept { _mm512_storeu_ps(out, x); }
     static F asFloat(I x) noexcept { return _mm512_castsi512_ps(x); }
@@ -219,14 +230,19 @@ struct AVX2
     static constexpr int groupBytes = 32;
 
     static F zero() noexcept { return _mm256_setzero_ps(); }
+    static F product(F x, F y) noexcept
+    {
+        F result = _mm256_mul_ps(x, y);
+        __asm__("" : "+x"(result));
+        return result;
+    }
     template <Step S>
     static F advance(F x, F y, F sum) noexcept
     {
         if constexpr (S == Step::Fused) return _mm256_fmadd_ps(x, y, sum);
-        F product = _mm256_mul_ps(x, y);
-        __asm__("" : "+x"(product));
-        return _mm256_add_ps(sum, product);
+        return _mm256_add_ps(sum, product(x, y));
     }
+    static F load(const float *x) noexcept { return _mm256_loadu_ps(x); }
     static F broadcast(const float *x) noexcept { return _mm256_broadcast_ss(x); }
     static void store(float *out, F x) noexcept { _mm256_storeu_ps(out, x); }
     static F asFloat(I x) noexcept { return _mm256_castsi256_ps(x); }
