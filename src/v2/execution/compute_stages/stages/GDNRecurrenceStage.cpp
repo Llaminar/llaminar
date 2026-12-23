@@ -27,6 +27,7 @@
  */
 
 #include "GDNRecurrenceStage.h"
+#include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "transfer/TransferEngine.h"
 #include "backends/ExplicitGPUStream.h"
@@ -806,8 +807,18 @@ namespace llaminar2
             };
         }
 
-        const float *capture = cpuVerifierStateCaptureWorkspace();
-        if (!capture || !params_.recurrence_state)
+        if (!bound_workspace_ || !params_.recurrence_state)
+        {
+            return {
+                .status = CPUVerifierStateRestorePlanStatus::Invalid,
+            };
+        }
+        const std::string slots_name = speculativeStateSlotsBufferName();
+        const float *capture =
+            bound_workspace_->hasBuffer(slots_name)
+                ? static_cast<const float *>(bound_workspace_->getBuffer(slots_name))
+                : nullptr;
+        if (!capture)
         {
             return {
                 .status = CPUVerifierStateRestorePlanStatus::Invalid,
@@ -819,22 +830,29 @@ namespace llaminar2
         if (requests!=1) return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         const int width=verifier_capture_rows_bound_;
         const size_t span=CPUSharedGDNSnapshots::headFloats(layout,width);
-        const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
+        const size_t slot_bytes=bound_workspace_->getBufferSize(slots_name);
+        const size_t slots=slot_bytes/sizeof(float);
         if (span>slots/static_cast<size_t>(params_.n_heads))
             return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         const size_t state_bytes=static_cast<size_t>(layout.floats())*sizeof(float);
-        const size_t slot_bytes=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName());
         if (CPUSharedGDNSnapshots::buffersOverlap(params_.recurrence_state,state_bytes,capture,slot_bytes))
             return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         for(int head=0;head<params_.n_heads;++head)
             if (!CPUSharedGDNSnapshots(layout,const_cast<float *>(capture)+static_cast<size_t>(head)*span,width).validRow(row))
                 return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
+        const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
+        const float *preserved_initial_bank =
+            cpu_gdn ? cpu_gdn->sharedPreservedInitialBank(capture) : nullptr;
         CPUSharedGDNTransaction transaction{
             .slots=const_cast<float *>(capture),.slot_floats=slots,
             .width=width,.requests=1,
             .live_width=params_.request_seq_len>0 ? params_.request_seq_len : params_.seq_len,
             .heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
-            .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
+            .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_,
+            .immutable_initial_bank=
+                (preserved_initial_bank == params_.recurrence_state)
+                    ? params_.recurrence_state
+                    : nullptr};
         return {.status=CPUVerifierStateRestorePlanStatus::Ready,
             .destination=params_.recurrence_state,.source=capture,
             .bytes=static_cast<size_t>(layout.floats())*sizeof(float),
@@ -864,6 +882,9 @@ namespace llaminar2
         const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
         if(stride>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
         const size_t request_span=head_span*static_cast<size_t>(params_.n_heads);
+        const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
+        const float *preserved_bank_base =
+            cpu_gdn ? cpu_gdn->sharedPreservedInitialBank(capture) : nullptr;
         // The current owner supplies addresses only. Each request borrows its
         // own immutable checkpoint/log slice: flattened candidate rows are not
         // full state snapshots. The publisher validates every slice and all
@@ -879,21 +900,27 @@ namespace llaminar2
             for(int head=0;head<params_.n_heads;++head)
                 if(!CPUSharedGDNSnapshots(layout,selected+static_cast<size_t>(head)*head_span,width).validRow(local_row))
                     return false;
+            const auto bytes=std::size_t(bank.stateElements)*sizeof(float);
+            auto *destination=bank.storage.data()+std::size_t(request)*bank.stateElements;
             CPUSharedGDNTransaction transaction{
                 .slots=selected,.slot_floats=request_span,.width=width,.requests=1,
                 .live_width=live,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
-                .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
-            const auto bytes=std::size_t(bank.stateElements)*sizeof(float);
-            auto *destination=bank.storage.data()+std::size_t(request)*bank.stateElements;
+                .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_,
+                .immutable_initial_bank=
+                    (preserved_bank_base == bank.storage.data()) ? destination : nullptr};
             plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
                 .destination=destination,.source=selected,.bytes=bytes,
                 .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
                 .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
             if(request==0 && params_.recurrence_state!=destination)
+            {
+                CPUSharedGDNTransaction alias_transaction = transaction;
+                alias_transaction.immutable_initial_bank = nullptr;
                 plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
                     .destination=params_.recurrence_state,.source=selected,.bytes=bytes,
                     .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
-                    .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
+                    .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{alias_transaction,local_row}});
+            }
         }
         return true;
     }

@@ -665,6 +665,14 @@ namespace llaminar2
             !verify_sidecar_preserves_main_state &&
             !verify_commit_replay_check);
 
+        const bool use_cpu_terminal_hidden_only_verifier_checkpoint =
+            !use_device_publication_without_rollback_checkpoint &&
+            use_grouped_outcome_host_publication_verifier &&
+            !runner_->primaryDeviceId().is_gpu() &&
+            runner_->supportsMTPSidecarPreservesMainState() &&
+            !verify_sidecar_preserves_main_state &&
+            !verify_commit_replay_check;
+
         if (use_device_publication_without_rollback_checkpoint)
         {
             std::string position_error;
@@ -686,6 +694,61 @@ namespace llaminar2
                 "decode",
                 {},
                 {{"verifier_path", "grouped_decode_equivalent_outcome"}});
+        }
+        else if (use_cpu_terminal_hidden_only_verifier_checkpoint)
+        {
+            /*
+             * CPU grouped-outcome host publication proves that sidecar drafting
+             * preserves main state and publishes accepted KV/GDN state directly
+             * from verifier slots without ever restoring hybrid rollback state.
+             * Capture only cursor metadata, headroom validation, and the 8 KB
+             * terminal hidden row required for shifted MTP0 catchup.
+             */
+            {
+                PerfStatsCollector::ScopedTimer timer(
+                    "mtp",
+                    "capture_live_prefix_state",
+                    "decode");
+                if (!runner_->ensureMTPCheckpointTerminalHidden())
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "capture_live_prefix_terminal_hidden_failures",
+                        1.0,
+                        "decode");
+                    return fail_without_checkpoint(
+                        "MTP decode could not materialize terminal hidden for CPU checkpoint");
+                }
+                std::string position_error;
+                auto capture_request =
+                    current_checkpoint_capture_request(
+                        speculative_draft_count,
+                        (!use_ready_logits && !use_pending_condition_row) ? 1 : 0,
+                        "cpu terminal-hidden-only checkpoint capture",
+                        &position_error);
+                if (!capture_request)
+                    return fail_without_checkpoint(position_error);
+                capture_request->payload_policy =
+                    PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+                verifier_base_checkpoint =
+                    runner_->captureLivePrefixCheckpoint(*capture_request);
+            }
+            if (!verifier_base_checkpoint.valid)
+            {
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "capture_live_prefix_state_failures",
+                    1.0,
+                    "decode");
+                return fail_without_checkpoint(
+                    "MTP decode could not capture CPU terminal-hidden-only live prefix state");
+            }
+            transaction_base_cached_tokens = verifier_base_checkpoint.cached_tokens;
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "live_prefix_checkpoint_terminal_hidden_only",
+                1.0,
+                "decode");
         }
         else
         {
@@ -1432,7 +1495,7 @@ namespace llaminar2
                         "MTP decode could not materialize verifier base terminal hidden");
                 }
                 std::string position_error;
-                const auto capture_request =
+                auto capture_request =
                     current_checkpoint_capture_request(
                         speculative_draft_count,
                         /*preceding_condition_rows=*/0,
@@ -1440,6 +1503,11 @@ namespace llaminar2
                         &position_error);
                 if (!capture_request)
                     return fail_after_checkpoint(position_error);
+                if (use_cpu_terminal_hidden_only_verifier_checkpoint)
+                {
+                    capture_request->payload_policy =
+                        PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+                }
                 verifier_base_checkpoint =
                     runner_->captureLivePrefixCheckpoint(*capture_request);
             }
@@ -4306,6 +4374,58 @@ namespace llaminar2
             int shifted_publication_commit_count = 0;
             bool first_shifted_row_available_for_publication =
                 first_shifted_row_available_from_sidecar;
+            bool committed_batched_checkpoint_and_prefix_rows = false;
+            if (!first_shifted_row_available_for_publication &&
+                !first_token_is_stop &&
+                accepted_state_count > 1 &&
+                !runner_->primaryDeviceId().is_gpu())
+            {
+                if (accepted_state_count >
+                    static_cast<int>(catchup.accepted_tokens.size()))
+                {
+                    return fail_after_checkpoint(
+                        "All-position MTP verifier accepted-state publication exceeds committed outputs");
+                }
+                bool batched_shifted_commit_ok = false;
+                {
+                    PerfStatsCollector::ScopedTimer timer(
+                        "mtp",
+                        "all_position_batched_shifted_commit",
+                        "decode");
+                    /*
+                     * On CPU, row 0 (from verifier-base checkpoint terminal
+                     * hidden) and rows 1..accepted_state_count-1 (from verifier
+                     * forward hidden rows 0..accepted_state_count-2) are
+                     * independent KV-only depth-0 rows. Executing them in one
+                     * multi-row sidecar call halves weight reads, OpenMP
+                     * barriers, and TP collectives versus separate row-0 and
+                     * suffix commits.
+                     */
+                    batched_shifted_commit_ok =
+                        runner_->commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                            verifier_base_checkpoint,
+                            catchup.accepted_tokens.data(),
+                            accepted_state_count,
+                            catchup.main_forward_token_count,
+                            /*allow_speculative_discard=*/true,
+                            static_cast<int>(verifier_base_checkpoint.cached_tokens));
+                }
+                if (!batched_shifted_commit_ok)
+                {
+                    return fail_after_checkpoint(
+                        "All-position MTP verifier batched checkpoint+prefix shifted-cache commit failed");
+                }
+                first_shifted_row_available_for_publication = true;
+                committed_batched_checkpoint_and_prefix_rows = true;
+                shifted_publication_commit_count += accepted_state_count;
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "all_position_batched_shifted_commits",
+                    static_cast<double>(accepted_state_count),
+                    "decode",
+                    {},
+                    {{"source", "checkpoint_and_partial_forward"}});
+            }
             if (!first_shifted_row_available_for_publication &&
                 !first_token_is_stop &&
                 accepted_state_count > 0)
@@ -4359,7 +4479,8 @@ namespace llaminar2
             mutable_step.reuse_initial_mtp_shifted_kv_row =
                 first_shifted_row_available_for_publication;
             const MTPSpecStepPlan &step = mutable_step;
-            if (!first_token_is_stop &&
+            if (!committed_batched_checkpoint_and_prefix_rows &&
+                !first_token_is_stop &&
                 accepted_state_count > 1)
             {
                 if (accepted_state_count >

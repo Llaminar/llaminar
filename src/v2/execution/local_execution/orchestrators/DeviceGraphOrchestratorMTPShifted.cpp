@@ -4,8 +4,10 @@
  */
 #include "DeviceGraphOrchestratorInternal.h"
 #include <chrono>
+#include "kernels/CPUSharedGDNSnapshots.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
+#include "utils/OpenMPUtils.h"
 
 namespace llaminar2
 {
@@ -380,7 +382,7 @@ namespace llaminar2
         // buffers cover the full segment (avoiding N/16 mini-chunk graph calls and
         // extra ALLREDUCE collectives).
         int direct_cpu_prefill_width = 0;
-        if (!state_.device_id.is_gpu() && state_.hidden && logical_seq_len > 1)
+        if (state_.device_id.is_cpu() && state_.hidden && logical_seq_len > 1)
         {
             const int target_rows = logical_seq_len - 1;
             int min_rows = static_cast<int>(state_.hidden->rows());
@@ -2851,8 +2853,34 @@ namespace llaminar2
         // hidden. Copy only its live vocabulary, never the retained matrix or
         // its unused capacity. Canonical storage survives the next verifier's
         // reuse and keeps existing scalar samplers on a single-row authority.
-        const auto *bytes = static_cast<const uint8_t *>(source->raw_data());
-        std::memmove(destination->raw_mutable_data(), bytes + slice.byteOffset(), slice.byteCount());
+        const auto *src_bytes =
+            static_cast<const uint8_t *>(source->raw_data()) + slice.byteOffset();
+        auto *dst_bytes =
+            static_cast<uint8_t *>(destination->raw_mutable_data());
+        const size_t copy_bytes = slice.byteCount();
+        constexpr size_t kParallelLogitsCopyChunkBytes = 64u * 1024u;
+        if (copy_bytes >= kParallelLogitsCopyChunkBytes &&
+            !CPUSharedGDNSnapshots::buffersOverlap(dst_bytes, copy_bytes, src_bytes, copy_bytes))
+        {
+            const size_t chunks =
+                (copy_bytes + kParallelLogitsCopyChunkBytes - 1u) /
+                kParallelLogitsCopyChunkBytes;
+            auto copy_logits = [&]()
+            {
+#pragma omp for schedule(static)
+                for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(chunks); ++c)
+                {
+                    const size_t offset = static_cast<size_t>(c) * kParallelLogitsCopyChunkBytes;
+                    const size_t len = std::min(kParallelLogitsCopyChunkBytes, copy_bytes - offset);
+                    std::memcpy(dst_bytes + offset, src_bytes + offset, len);
+                }
+            };
+            OMP_WORKSHARE_REGION(copy_logits);
+        }
+        else
+        {
+            std::memmove(dst_bytes, src_bytes, copy_bytes);
+        }
         TransferEngine::publishHostWrite(destination);
         if (arena_ && arena_->isRegistered(BufferId::LOGITS))
             arena_->markWrittenFlagsOnly(BufferId::LOGITS, DeviceId::cpu());

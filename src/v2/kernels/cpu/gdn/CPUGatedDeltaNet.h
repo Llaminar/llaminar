@@ -75,6 +75,18 @@ namespace llaminar2
          * independently owned stage transactions retain their own generation authority.
          */
         void bindCPUSharedStateCapture(float *slots,size_t slot_floats,int rows) override;
+        /**
+         * @brief Return the exact initial recurrence bank preserved untouched by
+         *        the most recent shared verifier capture on @p slots, or nullptr
+         *        if the initial bank was mutated (e.g., PublishTerminalState) or
+         *        another capture/execution invalidated it.
+         */
+        const float *sharedPreservedInitialBank(const float *slots) const noexcept
+        {
+            return (shared_valid_ && slots && shared_preserved_slots_ == slots)
+                       ? shared_preserved_initial_bank_
+                       : nullptr;
+        }
 
         bool restoreVerifierStateCaptureRow(float *dst_state, int row, void *stream) override;
 
@@ -406,6 +418,14 @@ namespace llaminar2
         int shared_rows_ = 0, shared_heads_ = 0, shared_dk_ = 0, shared_dv_ = 0;
         int shared_width_ = 0, shared_requests_ = 0, shared_live_width_ = 0; ///< Published transaction identity.
         bool shared_valid_ = false;
+        const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
+        const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.
+        void invalidateSharedCaptureState() noexcept
+        {
+            shared_valid_ = false;
+            shared_preserved_initial_bank_ = nullptr;
+            shared_preserved_slots_ = nullptr;
+        }
         /**
          * @brief Authenticate a bound transaction before any recurrence output.
          * @param requests Fixed number of request partitions in this call.

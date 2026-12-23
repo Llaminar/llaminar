@@ -2427,6 +2427,13 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
         /**
          * @brief Append the initial shifted row from a device outcome/checkpoint.
          * @copydetails IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome
