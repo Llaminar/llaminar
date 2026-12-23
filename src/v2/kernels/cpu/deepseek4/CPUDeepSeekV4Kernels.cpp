@@ -18,6 +18,7 @@
 #include "../../deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "../../deepseek4/DeepSeekV4NextNKernels.h"
 #include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
+#include "../gemm/CPUSerialColumnDot.h"
 #include "../../../utils/OpenMPUtils.h"
 
 #include <algorithm>
@@ -306,6 +307,31 @@ private:
     std::int32_t *ids_;
     std::size_t capacity_, count_ = 0;
 };
+
+/**
+ * @brief Project every live row with the serial chain of one output, several outputs at a time.
+ * @details A task owns one tile of adjacent outputs of one group and computes it for all rows, so grouped verifier rows
+ * share one read of the weights. Every product is rounded before it is added, as in the loop this replaced.
+ */
+template <cpu_serial_columns::Weight Format>
+void projectGroups(const GroupedProjectionArgs &a)
+{
+    namespace columns = cpu_serial_columns;
+    const auto isa = activeISALevel();
+    const int rows = liveRows(a.extent), lanes = columns::lanes(isa), tiles = (a.rank + lanes - 1) / lanes;
+    if (rows == 0) return;
+    const auto outputs = static_cast<std::size_t>(a.groups) * a.rank;
+    const auto stride = columns::rowBytes<Format>(a.groupWidth);
+    forTasks(a.groups * tiles, [&](int task) {
+        const int group = task / tiles, first = (task % tiles) * lanes;
+        const auto output = static_cast<std::size_t>(group) * a.rank + first;
+        const auto *weights = static_cast<const std::uint8_t *>(a.weight) + output * stride;
+        for (int r = 0; r < rows; r += columns::kMaxRows)
+            columns::dot<Format, columns::Step::Separate>(isa, a.input + (static_cast<std::size_t>(r) * a.groups + group) * a.groupWidth,
+                static_cast<std::size_t>(a.groups) * a.groupWidth, std::min(columns::kMaxRows, rows - r), weights, stride,
+                std::min(lanes, a.rank - first), a.groupWidth, a.output + r * outputs + output, outputs);
+    });
+}
 
 class CPUDeepSeekV4Kernels final : public IDeepSeekV4Kernels
 {
@@ -664,47 +690,13 @@ public:
         require(a.weight && a.input && a.output && a.groups > 0 && a.rank > 0 && a.groupWidth > 0,
                 "groupedProjection requires operands");
         require(a.format != WeightFormat::Q8_0 || a.groupWidth % 32 == 0, "Q8_0 group width must be a multiple of 32");
-        const int rows = liveRows(a.extent);
-        const int outputs = a.groups * a.rank;
-        forTasks(rows * outputs, [&](int task) {
-            const int r = task / outputs;
-            const int o = task % outputs;
-            const int g = o / a.rank;
-            const float *x = a.input + (static_cast<std::size_t>(r) * a.groups + g) * a.groupWidth;
-            float acc = 0.0f;
-            switch (a.format)
-            {
-            case WeightFormat::FP32:
-            {
-                const float *w = static_cast<const float *>(a.weight) + static_cast<std::size_t>(o) * a.groupWidth;
-                for (int c = 0; c < a.groupWidth; ++c) acc += w[c] * x[c];
-                break;
-            }
-            case WeightFormat::BF16:
-            {
-                const auto *w = static_cast<const std::uint16_t *>(a.weight) + static_cast<std::size_t>(o) * a.groupWidth;
-                for (int c = 0; c < a.groupWidth; ++c) acc += bf16ToFloat(w[c]) * x[c];
-                break;
-            }
-            case WeightFormat::Q8_0:
-            {
-                const auto *row = static_cast<const std::uint8_t *>(a.weight) +
-                                  static_cast<std::size_t>(o) * (a.groupWidth / 32) * kQ8BlockBytes;
-                for (int blk = 0; blk < a.groupWidth / 32; ++blk)
-                {
-                    const std::uint8_t *b = row + static_cast<std::size_t>(blk) * kQ8BlockBytes;
-                    std::uint16_t dh;
-                    std::memcpy(&dh, b, 2);
-                    const auto *qs = reinterpret_cast<const std::int8_t *>(b + 2);
-                    float partial = 0.0f;
-                    for (int i = 0; i < 32; ++i) partial += static_cast<float>(qs[i]) * x[blk * 32 + i];
-                    acc += halfToFloat(dh) * partial;
-                }
-                break;
-            }
-            }
-            a.output[static_cast<std::size_t>(r) * outputs + o] = acc;
-        });
+        switch (a.format)
+        {
+        case WeightFormat::FP32: return projectGroups<cpu_serial_columns::Weight::FP32>(a);
+        case WeightFormat::BF16: return projectGroups<cpu_serial_columns::Weight::BF16>(a);
+        case WeightFormat::Q8_0: return projectGroups<cpu_serial_columns::Weight::Q8_0>(a);
+        }
+        require(false, "groupedProjection has an unknown weight format");
     }
 
     void route(const SqrtSoftplusRouteArgs &a, void *) const override

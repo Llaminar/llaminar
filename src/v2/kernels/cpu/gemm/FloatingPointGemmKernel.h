@@ -147,6 +147,7 @@ inline constexpr bool fmlalFpcrProfileAdmitted(std::uint64_t) noexcept { return 
 #include "../../common/FloatingExpertNumericalContract.h"
 #include "../../common/FloatingOutputPartitionScope.h"
 #include "../CPUInvocationWorkspace.h"
+#include "CPUSerialColumnDot.h"
 #include "../primitives/SwiGLUPrimitives.h"
 #include "../primitives/SoftmaxPrimitives_New.h"
 
@@ -910,15 +911,14 @@ namespace llaminar2
         }
 
         /**
-         * @brief Decode-equivalent small-M GEMM for FP32 activations and 16-bit weights.
+         * @brief Decode-equivalent GEMM for FP32 activations and 16-bit weights.
          *
-         * Floating FP16/BF16 model weights still commonly feed FP32 hidden rows
-         * in verifier publication code.  This helper is the CPU counterpart to
-         * the GPU fp32x16 verifier kernels: it keeps A in FP32, converts each
-         * 16-bit weight element inside the scalar K loop, and therefore gives
-         * M=1 and grouped runtime-M rows one shared reduction contract.
+         * Every output is one FMA chain in ascending K, for one row as for many, so grouped verifier rows have the
+         * bits of serial decode. Row-major weights run in column tiles (CPUSerialColumnDot.h): each vector lane owns
+         * the chain of one output, and one weight read serves up to four activation rows. The tile width follows the
+         * instruction set and never changes a result.
          */
-        template <typename DecodeFn>
+        template <cpu_serial_columns::Weight Format>
         inline bool run_fp32x16_skinny_matmul(const float *A,
                                               const uint16_t *B,
                                               float *C,
@@ -926,11 +926,11 @@ namespace llaminar2
                                               int N,
                                               int K,
                                               bool transpose_B,
-                                              DecodeFn decode,
                                               float alpha = 1.0f,
                                               float beta = 0.0f,
                                               const FloatingProjectionRows *selection = nullptr)
         {
+            static_assert(Format == cpu_serial_columns::Weight::BF16 || Format == cpu_serial_columns::Weight::FP16);
             if (!A || !B || !C || M < 0 || N < 0 || K < 0)
             {
                 LOG_ERROR("[FloatingPointGemmKernel] Invalid skinny FP32x16 matmul pointers/dims: "
@@ -949,48 +949,51 @@ namespace llaminar2
                 selection->validateHostPublications();
             }
 
-            /*
-             * Match the homogeneous 16-bit primitive above: a fixed four-row
-             * tile shares each decoded weight while preserving one independent
-             * scalar K reduction per verifier row.
-             */
-            constexpr int kVerifierRowTile = 4;
-            const int row_tiles =
-                selection ? selection->hostTiles(kVerifierRowTile) : (M + kVerifierRowTile - 1) / kVerifierRowTile;
+            constexpr int kRowTile = cpu_serial_columns::kMaxRows;
+            const int row_tiles = selection ? selection->hostTiles(kRowTile) : (M + kRowTile - 1) / kRowTile;
+            const auto isa = activeISALevel();
+            // Column-major weights have no contiguous row per output, so each of their columns stays a scalar chain.
+            const int lanes = transpose_B ? cpu_serial_columns::lanes(isa) : 1;
+            const int column_tiles = (N + lanes - 1) / lanes;
             auto work = [&]()
             {
+                // The rows of one column tile are adjacent tasks: they read its weights from cache.
 #pragma omp for collapse(2) schedule(static)
-                for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
+                for (int column_tile = 0; column_tile < column_tiles; ++column_tile)
                 {
-                    for (int col = 0; col < N; ++col)
+                    for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
                     {
-                        const auto span=selection ? selection->hostTileSpan(row_tile,kVerifierRowTile) :
-                                ProjectionRowSpan{row_tile*kVerifierRowTile,std::min(M,(row_tile+1)*kVerifierRowTile)};
-                            const int first_row=span.first;
-                            const int tile_rows=span.size();
-                            if(tile_rows==0)continue;
-                        float accumulators[kVerifierRowTile] = {};
-                        for (int kk = 0; kk < K; ++kk)
-                        {
-                            const uint16_t b_bits = transpose_B
-                                                        ? B[static_cast<size_t>(col) * K + kk]
-                                                        : B[static_cast<size_t>(kk) * N + col];
-                            const float b = decode(b_bits);
-                            for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
+                        const auto span = selection ? selection->hostTileSpan(row_tile, kRowTile)
+                                                    : ProjectionRowSpan{row_tile * kRowTile, std::min(M, (row_tile + 1) * kRowTile)};
+                        const int first_row = span.first, rows = span.size();
+                        if (rows == 0)
+                            continue;
+                        const int col = column_tile * lanes, columns = std::min(lanes, N - col);
+                        const float *a = A + static_cast<size_t>(first_row) * K;
+                        float sums[kRowTile * cpu_serial_columns::kMaxLanes];
+                        if (transpose_B)
+                            cpu_serial_columns::dot<Format, cpu_serial_columns::Step::Fused>(isa, a, K, rows,
+                                reinterpret_cast<const std::uint8_t *>(B + static_cast<size_t>(col) * K),
+                                cpu_serial_columns::rowBytes<Format>(K), columns, K, sums, lanes);
+                        else
+                            for (int row = 0; row < rows; ++row)
                             {
-                                const float *a_row =
-                                    A + static_cast<size_t>(first_row + tile_row) * K;
-                                accumulators[tile_row] = std::fma(a_row[kk], b, accumulators[tile_row]);
+                                float acc = 0.0f;
+                                for (int kk = 0; kk < K; ++kk)
+                                {
+                                    const uint16_t bits = B[static_cast<size_t>(kk) * N + col];
+                                    const float b = Format == cpu_serial_columns::Weight::BF16 ? simd::bf16_to_fp32(bits)
+                                                                                              : fp16_to_fp32(bits);
+                                    acc = std::fma(a[static_cast<size_t>(row) * K + kk], b, acc);
+                                }
+                                sums[row] = acc;
                             }
-                        }
-
-                        for (int tile_row = 0; tile_row < tile_rows; ++tile_row)
-                        {
-                            const size_t output_index =
-                                static_cast<size_t>(first_row + tile_row) * N + col;
-                            C[output_index] = completeSkinnyMatmulValue(
-                                accumulators[tile_row], alpha, beta, C + output_index);
-                        }
+                        for (int row = 0; row < rows; ++row)
+                            for (int j = 0; j < columns; ++j)
+                            {
+                                float *output = C + static_cast<size_t>(first_row + row) * N + col + j;
+                                *output = completeSkinnyMatmulValue(sums[row * lanes + j], alpha, beta, output);
+                            }
                     }
                 }
             };
@@ -1009,14 +1012,8 @@ namespace llaminar2
                                                 float beta = 0.0f,
                                                 const FloatingProjectionRows *selection = nullptr)
         {
-            return run_fp32x16_skinny_matmul(
-                A, B, C, M, N, K, transpose_B,
-                [](uint16_t value)
-                {
-                    return fp16_to_fp32(value);
-                },
-                alpha,
-                beta, selection);
+            return run_fp32x16_skinny_matmul<cpu_serial_columns::Weight::FP16>(
+                A, B, C, M, N, K, transpose_B, alpha, beta, selection);
         }
 
         inline bool run_fp32xbf16_skinny_matmul(const float *A,
@@ -1032,14 +1029,8 @@ namespace llaminar2
                                                 bool decode_equivalent = false)
         {
             (void)decode_equivalent;
-            return run_fp32x16_skinny_matmul(
-                A, B, C, M, N, K, transpose_B,
-                [](uint16_t value)
-                {
-                    return simd::bf16_to_fp32(value);
-                },
-                alpha,
-                beta, selection);
+            return run_fp32x16_skinny_matmul<cpu_serial_columns::Weight::BF16>(
+                A, B, C, M, N, K, transpose_B, alpha, beta, selection);
         }
 
         /**

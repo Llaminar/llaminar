@@ -1132,6 +1132,19 @@ add_v2_test(V2_Unit_DeepSeekV4CPUKernels
     NO_MODELS
     NO_MPI
 )
+# Column-parallel dot products of the CPU against the serial chain that decode defines.
+add_executable(v2_integration_cpu_serial_column_dot
+    integration/kernels/cpu/Test__CPUSerialColumnDotReplay.cpp)
+target_link_libraries(v2_integration_cpu_serial_column_dot PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_CPUSerialColumnDotReplay
+    COMMAND $<TARGET_FILE:v2_integration_cpu_serial_column_dot>
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeepSeekV4;MTP;BF16;FP16;FP32;Q8_0;ByteExact;Replay;DeviceFree"
+    MPI_PROCS 1
+    NO_MODELS
+    NO_MPI
+    TIMEOUT 120
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUSerialColumnDotReplay)
 # Device-free DeepSeek-V4 compact-KV invariants: official QAT hand values,
 # 584/68-byte record round trips, chunk-straddling compressor/window state,
 # bounded indexer scratch and the single admission inventory.

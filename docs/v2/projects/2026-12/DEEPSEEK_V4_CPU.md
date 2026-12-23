@@ -1,7 +1,8 @@
 # DeepSeek-V4 on CPU: findings and open proposals
 
-CPU-only results for DeepSeek-V4 and the proposals they support. None of the proposals is implemented. CPU
-optimization is deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
+CPU-only results for DeepSeek-V4 and the proposals they support. The dense and grouped products are implemented, see
+[below](#dense-products-implemented-without-packed-weights); the other proposals are not. Further CPU optimization is
+deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
 
 ## Test model and conditions
 
@@ -23,6 +24,9 @@ on top-1 (KL 9e-7 to 5.5e-3 nats; the disagreeing row has a 0.015 logit referenc
 exist for this model.
 
 ## Where the time goes
+
+All times in this section predate the dense kernel [below](#dense-products-implemented-without-packed-weights). It speeds
+up the LM head, the dense GEMMs, the shared expert and `wo_a`, which were most of both phases.
 
 | | Short prompt (882 tokens) | Long prompt (6,467 tokens) |
 |---|---|---|
@@ -73,42 +77,33 @@ shows a gain; (C) an explicit typed host page policy. All keep the exact-node `M
 `PhysicalMemoryAuthority` ledger unchanged. Unmeasured: hosts with plentiful free huge pages, GPU and mixed
 lanes, `MADV_NOHUGEPAGE` versus no hint.
 
-## Proposal: packed BF16 dense kernel
+## Dense products: implemented without packed weights
 
-Test-only benchmark `tests/v2/performance/kernels/cpu/gemm/Perf__DSV4DenseSkinnyByteExactCandidates.cpp`
-(`v2_perf_dsv4_dense_skinny_candidates`). A k-major 16-column BF16 layout with AVX-512 FMA lanes ("C3") keeps
-one ascending-K chain per output and the same epilogue, and is byte-equal to production on finite data
-(census ≥ 99% finite non-zero; an all-overflow set is kept as a labelled negative control):
+`src/v2/kernels/cpu/gemm/CPUSerialColumnDot.h` computes sixteen outputs at a time on AVX-512 and eight on AVX2. Every
+vector lane runs the ascending-K chain of one output, so no bit changes, and one weight read serves up to four activation
+rows. The row-major GGUF weights are transposed in registers: no matrix is stored twice and nothing is packed at load. It
+serves every product of FP32 activations with BF16 or FP16 weights (dense projections, LM head, floating shared experts)
+and the grouped `wo_a` projection in FP32, BF16 and Q8_0.
 
-| Shape | M | 32 threads: production → packed |
-|---|---:|---|
-| q_b (32768 × 1024) | 6,467 | 6,710 → 409 ms (16.4×) |
-| wo_b (4096 × 8192) | 6,467 | 6,971 → 395 ms (17.7×) |
-| q_b / wo_b | 882 | 15.0× / 15.6× |
-| LM head (129280 × 4096) | 1 | 40.3 → 5.0 ms (8.0×; the M=1 q_b/wo_b ratios are cache-hot) |
+`Perf__DSV4DenseSkinnyByteExactCandidates.cpp` with the previous and the present header, 32 cores of one socket, AVX-512,
+exclusive host lock, best of five, December 23. C3 is the packed layout of the earlier proposal:
 
-More scalar chains (4×4) or 16-row gathers gain 0.85–1.32× at prefill and are not candidates. Packing costs
-3 ms per 64 MiB matrix and 14 ms for the head at load; replace mode is memory-neutral (2.17 GiB on the test
-model, 9.79 GiB on the 43-layer model; coexistence would double it). Every prefill call with ≥ 4 rows and
-every decode head call pays it back.
+| Product (N × K) | Rows | Before | Now | C3 |
+|---|---:|---:|---:|---:|
+| q_b, 32768 × 1024 | 1 | 2.2–2.8 ms | 0.18 ms | 0.16–0.17 ms |
+| wo_b, 4096 × 8192 | 1 | 2.0–2.1 ms | 0.16–0.19 ms | 0.15–0.16 ms |
+| LM head, 129280 × 4096 | 1 | 32.0–32.2 ms | 4.1–4.5 ms | 4.5–5.0 ms |
+| q_b | 882 | 928 ms | 60 ms | 55–66 ms |
+| wo_b | 882 | 927 ms | 63 ms | 53–55 ms |
 
-Binding audit (source only): on the CPU-only lane the per-layer q_a, q_b, kv, wo_b, compressor and indexer
-projections, the head and the shared expert have no original-layout reader besides their own kernel, so the
-packed layout can replace the original per binding. The head is also read, through the same kernel, by the
-DSpark CPU proposal graph. Routed experts are native-quantized and out of scope; DSpark draft bindings, the
-Qwen family and the Qwen4Exp retained megakernel are not migrated (the retained megakernel shares only the
-K-chain body). Proposed column tail: groups padded to 16 with zero-filled slots and masked stores, no
-per-call allocation. The pack is a per-element scatter at the single store preparation boundary, covering
-both preparation entries. The smallest slice is one binding (`attn_q_b`) on the ordinary `GEMMStage` path
-with MTP off.
+A packed copy would gain nothing at decode and at most 15% at prefill, for 9.79 GiB of moved weights and a new typed
+binding, so that proposal is withdrawn.
 
-Open owner decisions: the typed representation of a packed binding (a distinct owner with no
-`binding.tensor`, or a layout-tagged tensor type; an `[N][K]` BF16 tensor holding packed bytes is rejected);
-whether export of a packed binding fails hard; packed head and grouped verifier rows while MTP/DSpark is on
-(their byte gates never ran); placement as a standalone leaf versus the megakernels' dense body. CPU
-floating TP row slices have no factory path, so the slice is TP=1 only. NaN payload equality is outside the
-byte contract. AVX2 and NEON forms are unmeasured. A follow-up test-only milestone (M11) was not delivered:
-its process aborted on heap corruption of unknown origin, so it produced no evidence.
+Evidence that the bits are unchanged: the complete logits of a V4-Flash Q8_0 and a Vision-Exp Q8_K_XL slice (six layers,
+three frozen histories, original and after a reset) equal the previous build's. `V2_Integration_CPUSerialColumnDotReplay`
+compares every format, partial tile and instruction set with the scalar chain. The chain's rounding is part of the contract:
+the 16-bit products use a fused step, `wo_a` rounds each product before adding it. Unmeasured: AVX2 speed. NEON still runs
+the scalar chain.
 
 ## Proposal: indexer top-k at decode
 

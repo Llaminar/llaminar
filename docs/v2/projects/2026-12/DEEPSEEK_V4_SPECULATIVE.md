@@ -149,7 +149,7 @@ llama.cpp at `15fcfc7357f8de73671d39e7d8c594e1beb3052d`, and the weights are dra
 
 ## Evidence
 
-The CPU results are from one NUMA node (32 cores, AVX-512). The GPU results are at the end of this section.
+The CPU results are from one NUMA node (32 cores, AVX-512).
 
 Published weights, greedy, 48 tokens after "Binary search on a sorted array works by", adaptive depth:
 
@@ -158,21 +158,23 @@ Published weights, greedy, 48 tokens after "Binary search on a sorted array work
 | V4-Flash `60d8d707` with its embedded NextN layer | Identical | 20 | 28 of 28 |
 | Vision-Exp UD-Q8_K_XL with its embedded DSpark stages | Identical | 22 | 26 of 26 |
 
-That is one easy prompt per model. It shows that the exported drafters work with their targets. It is no estimate of the
-usual acceptance rate, and it contains no rejection.
+That is one easy prompt per model, without a rejection. It is no estimate of the usual acceptance rate.
 
 `V2_Integration_DeepSeekV4RealDrafterCPU_*` on the same weights at `152a4c8b7`: cold, fully cached and partly cached
 requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats itself after a
-cache hit. Six requests of 24 tokens each:
+cache hit. Six requests of 24 tokens each, seven with a picture:
 
 | Test | Transactions | Proposals accepted | Transactions with a rejection |
 |---|---|---|---|
 | `DSPARK_Text`, Vision-Exp | 70 | 74 of 82 | 8 |
+| `DSPARK_Vision`, Vision-Exp with a picture | 103 | 63 of 76 | 13 |
 | `NEXTN_Text`, V4-Flash | 78 | 64 of 76 | 10 |
 
-`V2_Integration_DeepSeekV4FrozenVerifier_DSPARK` passed at `152a4c8b7` on the three histories of the accuracy panel: for
-every width from one to three rows and every number of committed rows, the grouped logits over the whole vocabulary and all
-committed banks equal serial decode bit for bit.
+`V2_Integration_DeepSeekV4FrozenVerifier_{DSPARK,NEXTN}` passed at `152a4c8b7` on the three histories of the accuracy
+panel: for every width from one to three rows and every number of committed rows, the grouped logits over the whole
+vocabulary and all committed banks equal serial decode bit for bit. Against CPU/FP32 PyTorch on the same GGUF, their
+prompt-balanced prefill / decode KL is 0.0159 / 0.0129 nats for Vision-Exp and 0.0250 / 0.0206 for V4-Flash, with the
+same top token on 9 of 10 rows each.
 
 Tiny fixtures, both methods (`V2_Integration_DeepSeekV4CPUSpeculation_*`): grouped target logits and all committed
 banks equal serial decode bit for bit at the same history, for every width from one to six rows and every number of
