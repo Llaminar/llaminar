@@ -56,6 +56,9 @@ Both `4×MI50 TP=4` and `1×MI50` clear the **`>= 80%` linear prefill scaling re
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `1×MI50` (`rocm_1x_mi50_ud_q4_k_xl`) | **PASS** | **True** | `1.452e-02` | `100.00%` / `92.50%` | `9.788e-03` | `96.88%` / `95.21%` | `0.0%` |
 | `4×MI50 TP=4` (`rocm_4x_mi50_tp4_ud_q4_k_xl`) | **PASS** | **True** | `3.621e-02` | `93.75%` / `91.25%` | `8.627e-03` | `97.92%` / `95.00%` | `6.2%` / `0.0%` |
+| `4×MI50 TP=4` (`Q8_0`, 5/5 consecutive cross-run byte-identical) | **PASS** | **True** | `1.848e-02` | `93.75%` / `95.00%` | `1.453e-02` | `93.75%` / `93.54%` | `0.0%` |
+| `4×MI50 TP=4` (`UD-Q6_K_XL`) | **PASS** | **True** | `2.221e-02` | `93.75%` / `91.25%` | `1.121e-02` | `96.88%` / `94.38%` | `0.0%` |
+| `1×MI50` (`UD-Q5_K_M`) | **PASS** | **True** | `2.322e-02` | `87.50%` / `91.25%` | `8.169e-03` | `96.88%` / `94.38%` | `0.0%` |
 
 ## 4. Roofline Optimizations, Root-Cause Fixes & Verification Gates
 
@@ -66,7 +69,7 @@ Both `4×MI50 TP=4` and `1×MI50` clear the **`>= 80%` linear prefill scaling re
    - Kept `ROCmRetainedPrefillSPHC.hip` `!QsaContract` `down_sk = 6` (reverting an experimental `down_sk = 11` that broke `4×MI50` Split-K parity) and kept `DownCB == 8` (`Q6_K`) on exact `runColStream`/`1Col` (preventing `1×MI50` `UD-Q4_K_XL`/`UD-Q5_K_M` `wide_bpr` prefill drift).
    - Fixed `ROCmNativeQuantisedGemmShardImpl.hip.inc` `Q6_K` `full_tiles` gating under `d_live_rows != nullptr` for `blk.40` `UD-Q5_K_M`.
 3. **Verification & Policy Gates (Integration build `/tmp/build-feat-qwen4-35b-integration`):**
-   - `V2_Integration_ROCmQwen435BMegakernelReplay` (**10/10 PASS**, registered in `V2_PRODUCTION_TEST_PREFLIGHT_TESTS`): GDN `Compact1` & `Compact8`, `HCHead`, `HCFFN` `M1TP4`/`M1Single` & `MixedQ8_HalfIntegerBoundary`, `QSA_Post_Compact8`, `Prefill_Q6K_LiveRows_FullTileAligned`, `Prefill_HCFFN_Fr512_And_Fr128_OracleReplay` (`route_partials_internal_fp16=true`, hot+cold experts), `FP32x16_K2048_M1_And_M8_BitExactReplay`, and `Prefill_SPHC_TP4_LocalLive107_OracleReplay`.
+   - `V2_Integration_ROCmQwen435BMegakernelReplay` (**11/11 PASS**, registered in `V2_PRODUCTION_TEST_PREFLIGHT_TESTS`): GDN `Compact1` & `Compact8`, `HCHead`, `HCFFN` `M1TP4`/`M1Single` & `MixedQ8_HalfIntegerBoundary`, `QSA_Post_Compact8`, `Prefill_Q6K_LiveRows_FullTileAligned`, `Prefill_HCFFN_Fr512_And_Fr128_OracleReplay` (`route_partials_internal_fp16=true`, hot+cold experts), `FP32x16_K2048_M1_And_M8_BitExactReplay`, `Prefill_SPHC_TP4_LocalLive107_OracleReplay`, and `GDN_Compact1_TP4_Nv8_RaceStressReplay` (100-iter captured-graph stress replay fixing the `Nv==8` cross-CTA `attn_output` race + two `drain_vm` hardens).
    - `V2_Integration_ROCmRetainedQSAQ81Replay` (**3/3 PASS**, registered in `V2_PRODUCTION_TEST_PREFLIGHT_TESTS`).
    - `StaticAnalysis|SourcePolicy` (**66/66 PASS**), `V2_Unit_RankOrchestrator*` (**5/5 PASS**), `V2_Unit_Qwen4Exp*` + `TULineLimitPolicy` + `ProductionTestPreflight` (**6/6 PASS**).
    - `0 B` spills + `0 B` private mem across `gfx906;gfx1100`, unmodified `cmake/gpu_kernel_text_budgets.json`, all modified TUs `< 6,000` lines.
