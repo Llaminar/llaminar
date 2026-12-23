@@ -1,68 +1,64 @@
-# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 21
+# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 23
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Peer236 (`f30e1b318`)
-matched TC8 on [all 1,152 answers](DEEPSEEK_V4_ACCURACY.md), 7,905 completion IDs
-and every finish reason. Each H100 committed 6,753 ordinary forwards.
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 5.06 ms per step, 39.3% of
+the sustained bound for the bytes it now reads.
 
-## Fixed-row TP decode checkpoint
+## Decode dataflows with exact FP8 projections (Dec 23)
 
-General216: [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
-contracts ingress through Wo-B outside the Hopper BF16 specialization too.
-SM80 spilled 252 B stores/256 B loads in the sparse loop. The joined grid
-now lends one dead score row to the 16 key indices between two CTA barriers
-on SM80 only. SM80/86/89/90/121: 208/240/240/226/164 registers/thread,
-zero stack/local. Linked SM90a: 732,160 B, at most one CTA/SM by registers.
-Stripe227: H100 general replays passed. 215 pairs/GPU per five commits.
+Each layer still runs one pre-sum and one post grid per card. No arithmetic changed:
 
-Fold215: mixed M1 sums raw GPU slots. Next HC write or terminal head weights,
-folds and broadcasts before adding the shared sum. SM90a pre-sums: 80 registers;
-head: 232; zero stack/local.
+- Both grids are dataflows: a block waits for the named results it needs instead of a whole-grid
+  barrier, and the grids carry the FFN sum. The decode graphs have 98 to 100 nodes per card.
+- Decode reads the attention projections as FP8 planes. In the Vision-Exp file these BF16 matrices
+  are exactly E4M3 codes times one power of two per 128 × 128 block (q_a, q_b, kv, Wo-A, Wo-B in 43
+  of 43 layers; indexer q_b in 21 of 21). The load fails for a BF16
+  matrix that is not, as it already did for q_b and the shared experts on SM90. Useful reads fall
+  from 8.891 to 6.295 GB per card and step.
+- The vocabulary head is split across the two cards by default and streams its one-row projections.
+- `ptxas` 13.0 dropped comparisons in the last step of the shortlist cutoff in one build; the source
+  now keeps them in every context.
 
-Shards1381 core `beeaeac017ae1e71`: three entries, 80 registers, no spills,
-≤295,424 bytes including helpers. Pre/post replay passed (`6a5319a4ea660951`).
-Pre-sum compared four reference compute nodes with one cooperative node at 8, 16,
-24 and 32 heads, both alignments, one/two score rows, resets and the 1M frontier.
+One exclusive round, two services per build, protocol as [below](#exclusive-release-timing):
 
-104 TP2 and 38 static mixed FP32 vocabulary rows matched TC8 including resets
-(`b9bcc03078606ca1`, `23fa78bbadb207f0`). Dynamic mixed replay matched 32K → 307
-twice and retired 86 promotion/demotion pairs in 17 waves (`3359cf0aae04274b`).
-This tests movement, not profit.
+| Build | ms/step | Of 2.8085 ms (BF16 reads) | Of 1.988 ms (FP8 reads) |
+|---|---:|---:|---:|
+| Branch before (`93760d55f`) | 9.441 (9.424, 9.457) | 29.75% | n/a |
+| Dataflows, FP8 planes | 5.060 (5.076, 5.044) | 55.51% | 39.30% |
 
-## Transport checkpoint
+The bound follows the bytes read: 6.295 GB at the sustained 3,165.8 GB/s is 1.988 ms (90%: ≤2.209 ms);
+at the burst rate it is 1.754 ms (34.7%). TTFT for 6 / 130 / 256 IDs: 2,074.9 /
+3,234.5 / 4,478.6 → 2,053.6 / 2,671.2 / 3,367.7 ms. Cold 32K prefill is unchanged (1,982–1,996 ms).
+Admission grows by 0.65 GB per card to 98,949,134,864 B (planes +1.71 GB, split head −1.06 GB); 1M
+positions are still admitted. A server starts in 47 s instead of 37 s: the planes are packed on the
+CPU at load.
 
-Small FP32 peer sums issue both tagged system-scope 64-bit loads before checking
-either epoch. A partial lane polls only its live word. Both accumulators start at
-rank zero and add in ascending rank order with explicit FP32 rounding.
+Checks (timed build `effac48e2`; this commit builds a byte-identical `libllaminar2_core.so`): 18 kernel replay
+cases and the capture identity test on one H100; 19 endpoints with the control's token IDs; 330
+full-vocabulary rows including reset equal to Cache279 at 512- and 16,384-row chunks; mixed 2 CUDA +
+2 CPU, static and dynamic, 56 completion IDs each as before, with 172 / 172 pre and post nodes in
+decode and 1,118 / 1,118 in prefill per card; both flows in an emulator that faults on misaligned
+accesses, buffers shifted by 4 and 16 bytes; all 193 CUDA objects compile for sm_80, 86, 89, 90,
+120 and 121 without spills.
 
-- Two H100s: eight sum/gather frames per rank, two banks, epoch wrap and repeated
-  ragged sequences. TC8, receiver-only and composed builds emitted identical logs:
-  `6f7df49f2dc2c797`, `d34509cbbba319ab`.
-- CPU receive emulation checked 2,625 cases, 4,662,350 exact FP32 values and delayed
-  arrivals. Negative controls rejected stale second tags, tail overreads, a wrong addend
-  and an altered abort cadence. SM90 and SM90a disassembly shows adjacent independent
-  `LDG.E.64.STRONG.SYS` reads before the two tag comparisons. Recompiling the committed
-  TU with the Release spill guard reproduced the tested SM90 instructions.
+Rejected: the same flows with the projections on tensor cores (each input as two E4M3 limbs).
+−2.9% in one round beside a compile, but decode mean KL 0.0155 and top-1 0.95 against Cache279
+on 160 frozen-history rows; rounding exchanges shortlist entries.
 
-## Hopper post-attention checkpoint
+Limits: with `--mtp-terminal-head-policy mirrored-full-vocabulary` the 16,384-row prefill graph no
+longer fits beside the planes (largest graph 4,096 rows, logits identical). Not measured: 2K, 64K,
+512-row timing, movement profit. The step is 2.85 ms above the 90% limit: about 0.4 ms lie between
+the last and the first layer (12 small kernels and the head), and a layer takes about 108 µs where
+90% needs about 41.
 
-The SM90a reduced-HC path with prepared shared FP8 weights and local packed routes
-loads router weight pairs while the HC row is formed. It overlaps route selection,
-the remaining HC matrix and shared Gate/Up. After the grid join, each CTA binds its
-route descriptors once. The same CTA owns shared Down and the routed 16-column
-stripe, so the final FP32 fold needs no additional grid join. The cold binding checks
-live scratch ranges, including the Gate bank temporarily reused for aligned FP8 bytes.
-Hosted and mapped ticket paths are unchanged.
+## Earlier checkpoints (Dec 21)
 
-- Regional replay vs TC8: 23 formats × four intermediate widths (256–1024), 368
-  frames including reset, 117,082,880 identical bytes per arm (`7f64419bb1188990`).
-  H100 admission changed from 134 to 128 registers and one to two resident CTAs/SM
-  **maximum**, not measured occupancy. With one SM reserved the new grid was 258 × 256.
-- Both CUDA TUs compiled with the Release spill guard. An isolated SM90a link matched
-  all eight code sections of the tested entry and helpers (498,688 bytes, 17 calls,
-  zero stack/local storage). The new `HopperPostReplay` preflight compiled against
-  branch headers and passed on the ABI-matched Width89 build (`5dff77f19d22b78b`).
-  It checks shifted FP32 buffers, rejected overlaps, tie ordering, six- and seven-route
-  panels, standalone routed arithmetic, shared one-hot weights and repeated capture replay.
+Peer236 (`f30e1b318`) matched TC8 on [all 1,152 answers](DEEPSEEK_V4_ACCURACY.md). General216
+contracts ingress through Wo-B for [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
+outside the Hopper specialization. Small FP32 peer sums issue both tagged 64-bit loads before
+checking either epoch and add in ascending rank order. The reduced-HC post path overlaps route
+selection, the remaining HC matrix and shared Gate/Up; its regional replay equals TC8 on 23 formats
+× four widths. Dynamic mixed replay retired 86 promotion/demotion pairs in 17
+waves, which tests movement, not profit.
 
 ## Exclusive Release timing
 
@@ -120,7 +116,8 @@ compressed keys (584 bytes/record), 132-byte index keys, six routed expert shard
 as useful even when mirrored. Exclude padding, extra representations, reloads,
 intermediate activations and protocol overhead. These are **not observed DRAM bytes**.
 Add BF16 and E4M3 times on the shared tensor engines; take the maximum across resources,
-not their sum. The useful bound is 2.47777 ms; 90% requires **≤2.75308 ms/token**.
+not their sum. The useful bound is 2.47777 ms; 90% requires **≤2.75308 ms/token**. With the FP8
+planes of Dec 23 the HBM row is 6.295 GB and the bound 1.754 ms (90%: ≤1.949 ms).
 Small dependent operations cannot necessarily attain a streaming bound.
 
 ## Where TC8 spends the time

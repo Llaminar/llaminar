@@ -1,4 +1,4 @@
-# DeepSeek-V4 CUDA performance targets — Dec 21
+# DeepSeek-V4 CUDA performance targets — Dec 23
 
 Two H100 NVLs, local TP2, `UD-Q8_K_XL`, text only, 1,048,576 positions, no MTP.
 For each phase divide useful resource time by exclusive Release wall time. Neither
@@ -6,11 +6,12 @@ reaches 90%. See [sustained rates](#the-same-resources-held-for-1530-s) and
 [Peer236 trials and gaps](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
 Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSEEK_V4_BENCHMARK.md).
 
-| Phase | Useful time | 90% requires | Stripe227 | Fraction |
+| Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
 | Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,000.001 ms | 21.69% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.77099 ms/step | 23.00% |
+| Sustained ordinary decode, 128 marginal forwards | 1.754 ms/step | ≤1.949 ms/step | 5.060 ms/step | 34.67% |
 
+Prefill row: Stripe227. Decode row: Dec 23, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
@@ -184,12 +185,12 @@ power setting touched) shows that the tensor and HBM figures are burst rates:
 The first tensor batches reproduce the burst figures (796 and 1,575 TFLOP/s). With the
 same useful work divided by the rates a run of that length can hold, the bounds become:
 
-| Phase | Useful time | 90% requires | Stripe227 fraction |
+| Phase | Useful time | 90% requires | Fraction |
 |---|---:|---:|---:|
 | Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.22% |
-| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.07% |
+| Sustained decode, tail HBM rate | 1.988 ms/step | ≤2.209 ms/step | 39.30% |
 
-Even using these sustained rates the gap is 1,372.9 ms and 7.650 ms/step.
+Even using these sustained rates the gap is 1,372.9 ms and 2.851 ms/step.
 The headline keeps the stricter burst bounds.
 
 ## Cold prefill: tensor engines limit useful work
