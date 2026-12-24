@@ -8,6 +8,7 @@
  * lists, counts, untouched rows and the carry are compared exactly.
  */
 #include "backends/cuda/CUDAGraphCapture.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
 #include "kernels/cuda/ops/CUDANextNInput.h"
 #include "kernels/deepseek4/DeepSeekV4NextNKernels.h"
 
@@ -15,7 +16,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -125,6 +128,60 @@ TEST(CUDADeepSeekV4NextNInputReplay, CommittedAppendMatchesCPUAcrossLiveCounts)
             ASSERT_NEAR(gotJoint[i], expected[i], i < expectedRows * 2 * width ? 2e-5f : 0.f) << i;
         if (live) std::copy_n(residuals.host.data() + (live - 1) * width, width, carry.host.data());
         ASSERT_EQ(gotCarry, carry.host) << "the carry must be the last committed residual, or unchanged";
+    }
+}
+
+/** @test The captured context read has the bits of the general projection and read for every live count, and leaves the other rows alone. */
+TEST(CUDADeepSeekV4NextNInputReplay, ContextReadEqualsGeneralKernelsAcrossLiveCounts)
+{
+    Lane lane;
+    const auto s = lane.stream;
+    const auto general = createCUDADeepSeekV4Kernels();
+    ASSERT_NE(general, nullptr);
+    constexpr int rows = 40; // More than two tiles of the general projection.
+    const auto width = static_cast<std::size_t>(kHC) * kHidden;
+    std::mt19937 random(23);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    const auto fill = [&](std::vector<float> &v, float scale) { std::ranges::generate(v, [&] { return scale * normal(random); }); };
+    Bank<float> weights(kHC * width), trunk(rows * width), scale(3, 0.5f), base(kHC), gain(kHidden);
+    Bank<std::uint16_t> narrow(kHC * width);
+    fill(weights.host, 0.02f); fill(trunk.host, 1.f); fill(base.host, 0.1f); fill(gain.host, 1.f);
+    std::ranges::generate(narrow.host, [&] { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(0.02f * normal(random)) >> 16); });
+    for (auto *b : {&weights, &trunk, &scale, &base, &gain}) b->push(s);
+    narrow.push(s);
+    Bank<std::int32_t> count(1);
+    for (const auto format : {WeightFormat::FP32, WeightFormat::BF16})
+    {
+        SCOPED_TRACE(static_cast<int>(format));
+        Bank<float> mixes(rows * kHC, kPoison), output(rows * kHidden, kPoison), wantedMixes(rows * kHC, kPoison), wantedOutput(rows * kHidden, kPoison);
+        const auto projection = [&](Bank<float> &to) {
+            return GroupedProjectionArgs{.extent = {rows, count.device}, .groups = 1, .rank = kHC, .groupWidth = static_cast<int>(width), .format = format,
+                .weight = format == WeightFormat::FP32 ? static_cast<const void *>(weights.device) : narrow.device, .input = trunk.device, .output = to.device};
+        };
+        const auto read = [&](Bank<float> &mixed, Bank<float> &to) {
+            return HCReadArgs{.extent = {rows, count.device}, .hc = kHC, .hidden = kHidden, .head = true, .normEps = kEps, .hcEps = kEps, .sinkhornIters = 5,
+                .trunk = trunk.device, .mixes = mixed.device, .scale = scale.device, .base = base.device, .gain = gain.device, .outputEps = kEps, .output = to.device};
+        };
+        CUDAGraphCapture graph(s, 0);
+        ASSERT_TRUE(graph.beginCapture());
+        recordCUDADeepSeekV4NextNContextRead(projection(mixes), read(mixes, output), s);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_TRUE(graph.instantiate());
+        for (const int live : {40, 1, 0, 2, 6, 16, 17, 3})
+        {
+            SCOPED_TRACE(live);
+            count.host[0] = live;
+            count.push(s);
+            for (auto *b : {&mixes, &output, &wantedMixes, &wantedOutput}) b->push(s);
+            ASSERT_TRUE(graph.launch());
+            general->groupedProjection(projection(wantedMixes), s);
+            general->hcRead(read(wantedMixes, wantedOutput), s);
+            const auto gotMixes = mixes.pull(s), gotOutput = output.pull(s), expectedMixes = wantedMixes.pull(s), expectedOutput = wantedOutput.pull(s);
+            ASSERT_EQ(std::memcmp(gotMixes.data(), expectedMixes.data(), gotMixes.size() * sizeof(float)), 0);
+            ASSERT_EQ(std::memcmp(gotOutput.data(), expectedOutput.data(), gotOutput.size() * sizeof(float)), 0);
+            for (std::size_t i = 0; i < gotMixes.size(); ++i) ASSERT_EQ(gotMixes[i] == kPoison, i >= std::size_t(live) * kHC) << i;
+            for (std::size_t i = 0; i < gotOutput.size(); ++i) ASSERT_EQ(gotOutput[i] == kPoison, i >= std::size_t(live) * kHidden) << i;
+        }
     }
 }
 
