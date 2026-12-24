@@ -150,12 +150,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     {
         const unsigned t = threadIdx.x;
         const float chain = packets.square[t];
-        float v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) v[i] = packets.collapsed[16u * t + i];
+        float gain[16], v[16];
+        held_panel::loadInputs(read.gain, gain);
+        held_panel::loadInputs(packets.collapsed, v);
         const float inverse = residual::inverseRMS(read, chain, s.sum);
 #pragma unroll
-        for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * read.gain[16u * t + i];
+        for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * gain[i];
         const float y = held_panel::project<4096>(v, exponent, held_panel::kRows, s);
         if (t < 16u) output[t] = y;
         return inverse;
@@ -164,8 +164,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     __device__ __forceinline__ float projectStoredRow(const float *row, unsigned exponent, unsigned codeRows, Panel &s)
     {
         float v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) v[i] = row[16u * threadIdx.x + i];
+        held_panel::loadInputs(row, v);
         return held_panel::project<4096>(v, exponent, codeRows, s);
     }
     /**
