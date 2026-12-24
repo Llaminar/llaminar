@@ -2141,7 +2141,6 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         .single_gpu_compute = single_gpu ? std::optional<MoEExpertComputeStage::Params>(single_gpu->compute) : std::nullopt,
         .single_gpu_routed_out = single_gpu ? single_gpu->routed_out : nullptr,
         .single_gpu_routed_out_buffer_id = single_gpu ? single_gpu->routed_out_buffer_id : BufferId::MOE_COMBINED_OUTPUT,
-        .single_gpu_routed_floating = single_gpu ? single_gpu->has_floating_experts : false,
     };
 
     std::vector<std::string> member_names{
