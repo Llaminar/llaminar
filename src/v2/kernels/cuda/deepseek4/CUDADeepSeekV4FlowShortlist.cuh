@@ -27,7 +27,7 @@ namespace llaminar2::deepseek4::cuda::shortlist
     {
         alignas(16) unsigned key[kMaxKeys]; ///< Arrives as scores and stays as ordered keys. Zero: no key.
         unsigned long long order[kMaxInside]; ///< [key | ~identifier]: a larger word wins. Zero where there is no candidate.
-        unsigned count[kBuckets], chosen[kMaxWords], inside[kMaxWords], low[8], high[8], sums[8], bucket, need, held;
+        unsigned count[kBuckets], chosen[kMaxWords], inside[kMaxWords], low[8], high[8], sums[8], bucket, need, held, filled;
     };
 
     /** @return Exclusive sum over the threads before this one, and the total in @p total. */
@@ -62,6 +62,7 @@ namespace llaminar2::deepseek4::cuda::shortlist
 #pragma unroll
         for (unsigned k = 0; k < kBuckets / kThreads; ++k) s.count[t + kThreads * k] = 0u;
         s.order[t] = 0ull;
+        if (!t) s.filled = 0u;
         __syncthreads();
     }
 
@@ -165,7 +166,6 @@ namespace llaminar2::deepseek4::cuda::shortlist
             __syncthreads();
         }
         const bool ranked = held <= kMaxInside;
-        unsigned own = 0u;
         const unsigned width = top - lo;
         if (rows < kPerThread)
 #pragma unroll 1
@@ -173,7 +173,8 @@ namespace llaminar2::deepseek4::cuda::shortlist
         eachKey([&](unsigned row, unsigned key) {
             const bool within = key - lo <= width;
             const unsigned above = __ballot_sync(full, key > top), ties = __ballot_sync(full, within);
-            own += unsigned(within);
+            // The place in the list is a matter of chance. The ranks below do not depend on it.
+            if (within && ranked) s.order[atomicAdd(&s.filled, 1u)] = (static_cast<unsigned long long>(key) << 32) | static_cast<unsigned>(~(t + kThreads * row));
             if (!lane)
             {
                 s.chosen[warp + 8u * row] = above;
@@ -182,10 +183,6 @@ namespace llaminar2::deepseek4::cuda::shortlist
         });
         if (ranked)
         {
-            unsigned at = prefix(own, s.sums, total);
-            eachKey([&](unsigned row, unsigned key) {
-                if (key - lo <= width) s.order[at++] = (static_cast<unsigned long long>(key) << 32) | static_cast<unsigned>(~(t + kThreads * row));
-            });
             __syncthreads();
             if (t < held)
             {
