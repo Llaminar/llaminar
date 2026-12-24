@@ -129,6 +129,13 @@ namespace llaminar2::deepseek4::cuda
         std::shared_ptr<const Impl> impl_;
     };
 
+    /** @brief What the rows of one launch may see and write. */
+    enum class PreAttentionRowsKind
+    {
+        Verifier,  ///< Decode rows at consecutive positions: a row sees the rows before it, and all commit their attention state.
+        DraftBlock ///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
+    };
+
     /**
      * @brief One launch of the pre-attention dataflow for all rows of a grouped target forward (CUDADeepSeekV4PreAttentionRowsFlow.cuh).
      * It holds the weights once for all rows. Every result and the committed state are those of one launch per row in the order of the positions.
@@ -141,7 +148,7 @@ namespace llaminar2::deepseek4::cuda
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
         [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows, std::uint64_t workspaceGeneration,
-            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;

@@ -80,10 +80,11 @@ namespace llaminar2::deepseek4::cuda::held_panel
      * @brief Write both limbs of the row.
      * @param v Inputs 16t .. 16t + 15 of thread t. Only the first Width / 16 threads have any.
      * @param exponent factor() of these inputs.
+     * @param pair Input rows 2 pair and 2 pair + 1 get the limbs of the first quarter. Rows with Width 1024 can share a product this way.
      * @return S, the power of two that multiplies the products.
      */
     template <unsigned Width>
-    __device__ __forceinline__ float stage(float (&v)[16], unsigned exponent, Panel &s)
+    __device__ __forceinline__ float stage(float (&v)[16], unsigned exponent, Panel &s, unsigned pair = 0u)
     {
         const unsigned t = thread(), warp = t >> 5;
         const bool live = t < Width / 16u;
@@ -124,7 +125,7 @@ namespace llaminar2::deepseek4::cuda::held_panel
                     b[i] |= encodePair(x - back.x, y - back.y) << 16u * j; // The differences are exact.
                 }
             }
-            const unsigned quarter = t >> 6, piece = t & 63u;
+            const unsigned quarter = (t >> 6) + pair, piece = t & 63u;
             *reinterpret_cast<uint4 *>(s.input[0] + place(2u * quarter, piece)) = make_uint4(a[0], a[1], a[2], a[3]);
             *reinterpret_cast<uint4 *>(s.input[0] + place(2u * quarter + 1u, piece)) = make_uint4(b[0], b[1], b[2], b[3]);
         }
@@ -173,6 +174,21 @@ namespace llaminar2::deepseek4::cuda::held_panel
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) q[j] = s.part[0][4u * t + j] + s.part[1][4u * t + j];
         return ((q[0] + q[1]) + (q[2] + q[3])) * scale;
+    }
+    /** @brief fold<1024>() for two rows that share a product. @return Thread n < 128: column n % 64 of row n / 64. */
+    __device__ __forceinline__ float foldRows(const float (&c)[4], const float (&scale)[2], Panel &s)
+    {
+        const unsigned t = thread(), warp = t >> 5, pair = t & 3u;
+        float (&part)[2][2][kRows] = *reinterpret_cast<float (*)[2][2][kRows]>(s.sum);
+        if (pair < 2u)
+        {
+            float *const to = part[pair][warp >> 2] + (warp & 3u) * 16u + (t >> 2 & 7u);
+            to[0] = c[0] + c[1];
+            to[8] = c[2] + c[3];
+        }
+        __syncthreads();
+        const float *const own = part[t >> 6 & 1u][0] + (t & 63u);
+        return t < 128u ? (own[0] + own[kRows]) * (t < 64u ? scale[0] : scale[1]) : 0.f; // Indexed, the factors would go to the stack.
     }
     /** @brief The whole product. @param rows Code rows that hold() was asked for. @return See fold(). */
     template <unsigned Width>

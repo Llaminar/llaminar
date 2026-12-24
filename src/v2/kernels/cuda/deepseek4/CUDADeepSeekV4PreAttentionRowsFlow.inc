@@ -8,7 +8,7 @@ namespace llaminar2::deepseek4::cuda
     static_assert(sizeof(DecodeIngressArgs) + sizeof(ResidentSparseDecode) + sizeof(DecodeOutputArgs) + sizeof(decode_flow::PreAttentionWeights) +
                   sizeof(PreAttentionRowTable) + 32u < 32764u);
     /** Shared memory of one block: the slab of the one-row program and the launch numbers of the rows. */
-    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 64u;
+    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 96u;
 
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowCSA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
@@ -36,6 +36,20 @@ namespace llaminar2::deepseek4::cuda
         backend::invalidDeviceState();
 #endif
     }
+    /** @brief The rows of a DSpark draft block: committed context and the whole block, nothing committed. */
+    extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowDraftBlock(
+        const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionRowTable table,
+        decode_flow::PreAttentionBank *banks, unsigned rows)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        extern __shared__ __align__(16) std::uint8_t storage[];
+        visitGrid<GridRegion::PreSum>(a.visit, 1);
+        pre_attention_rows::execute<false, true>(before, a, after, exact, table, banks, rows, storage);
+#else
+        backend::invalidDeviceState();
+#endif
+    }
 }
 
 namespace llaminar2::deepseek4::cuda
@@ -55,7 +69,7 @@ namespace llaminar2::deepseek4::cuda
     };
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-        std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+        std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -112,10 +126,13 @@ namespace llaminar2::deepseek4::cuda
                     (!row.scores || (other.scores != row.scores && other.selected != row.selected)), "two rows of one launch share a buffer");
             }
         }
-        const auto function = first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
+        const bool draft = kind == PreAttentionRowsKind::DraftBlock;
+        require(!draft || (!first.indexed && first.attention.access == CompressedAccess::None && !base.ingress.compressedAttention.pool.pool),
+            "a draft block has a raw window only");
+        const auto function = draft ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowDraftBlock) : first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
                                             : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowWindowOrHCA);
         const auto admitted = Native::prepare(device, function, backend::kThreads, kRowsSharedBytes, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
-        const auto roles = decode_flow::PreAttentionSchedule::of(first.liveOutputBlocks, first.indexed ? 64u : 0u, 1024u);
+        const auto roles = decode_flow::PreAttentionSchedule::of(first.liveOutputBlocks, first.indexed ? 64u : 0u);
         require(admitted.maximumGrid() >= first.liveOutputBlocks && roles.query >= 32u * count, "the device does not keep a block resident for every job");
         return NativeAttentionRowsGrid(std::make_shared<const Impl>(Impl{admitted, base.ingress,
             ResidentSparseDecode{first.attention, first.raw, first.indexed.value_or(CompetitiveShortlist{}), first.rows.groups, first.admittedContext, first.visit},
