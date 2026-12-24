@@ -728,14 +728,22 @@ build before them bit for bit on 330 full-vocabulary rows; the traced one passed
 | Attention blocks read weights ahead | event trace only | CSA grid 76.6 / 77.3 µs, before 76.4 / 76.9 (card 0 / 1) |
 | The scorers report the bound from which the selection counts | event trace only | CSA grid 77.7 / 76.9 µs, before 76.4 / 76.9 |
 | The selection starts to count at a key from the layer's previous token | event trace only | CSA grid 77.6 / 76.4 µs, before 76.4 / 76.9 |
+| The selection counts scores instead of their bits, and all its threads send | event trace only | CSA grid 76.0 / 76.1 µs, before 76.4 / 76.9 |
+| Key blocks instead of value blocks on both SMs of the selecting block's TPC | event trace only | CSA grid 77.3 / 76.8 µs, before 76.4 / 76.9 |
+| Both of these | event trace only | CSA grid 76.2 / 76.4 µs, before 76.4 / 76.9 |
 | Output blocks project the entry state in CSA layers, and idle blocks read three probable experts into the L2 | 16 services per build | 4.600 against 4.593 ms, +0.16% (standard error 0.019 ms) |
 
 The rule for the second and third timed trial was fixed before each run: publish only if the pooled
 mean is lower by more than one standard error. The last trial needed two. All three missed. In the
-traces its two parts had shortened the CSA grid by about 1 µs and the post grid by about 0.7 µs. Alone on a card the selection takes 6.2 µs in
-the new form, against 7.3; inside the CSA grid it still takes about 10 µs. Why is open: neither cold
-code nor the value block that shared its SM explains it, polling neighbours cost nothing in a
-benchmark, and the compiler emits practically the same loops in both places.
+traces its two parts had shortened the CSA grid by about 1 µs and the post grid by about 0.7 µs. Alone on a card the published selection takes 10.0 to 10.5 µs on nine real score rows of a 32K prompt. Earlier isolated
+figures of 6 to 7 µs came from random scores: real rows put up to 250 keys into the last counter, and
+about a third of the recent ones need a second round. Counting the scores themselves instead of their bits, with all
+threads sending, takes 7.2 µs on the same rows and gives the same identifiers in 137 cases on both cards.
+
+Inside the CSA grid this form still takes about 10.3 µs. One step, which only touches shared memory,
+takes 4.4 to 4.6 µs there against 1.9 alone. Why is open. The compiler emits practically the same loops
+in both places. Large programs on the other SM of the TPC slow the selection down in a benchmark (6.7 to
+8.3 / 9.0 µs), but in the grid the step stays as slow when all blocks on both SMs wait.
 
 **Experts of the previous token.** On a 32K prompt a layer chooses 2.28 of its six experts again for the
 next token (7,582 pairs; chance alone would give 0.14). The expert of rank one returns in 53% of the
@@ -743,7 +751,8 @@ cases, that of rank six in 23%. This is too little to load whole expert tiles be
 
 **Clock during a run** (`nvidia-smi` every 20 ms, one service of `c36ae0bdc`). Decode runs at 1,785 MHz
 without a power limit, at about 280 to 335 W. Cold prefill is at the 400 W limit in about 90% of the
-samples, with a mean of 1,500 to 1,560 MHz. Samples this far apart cannot show the clock inside a grid.
+samples, with a mean of 1,500 to 1,560 MHz. Samples this far apart cannot show the clock inside a grid. The
+cycle counters of the SMs do: in the decode grids of a traced run the median block ran at 1,664 to 1,691 MHz.
 
 **What runs between two tokens.** A diagnostic image stamps the small kernels after the vocabulary
 projection. Two gaps per card; the image contains the first two trials and the value-block change:
