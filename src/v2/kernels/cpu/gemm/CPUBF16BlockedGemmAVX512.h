@@ -138,6 +138,28 @@ namespace llaminar2::gemm::bf16_avx512
         return _mm_cvtss_f32(s1);
     }
 
+    /**
+     * @brief Reduce 4x 16-lane FP32 vectors in exact binary-tree order (`stride = 8, 4, 2, 1`).
+     *
+     * Every floating-point addition preserves the exact left/right operand pairing of
+     * `reduce16ExactBinaryTree` (`0-ULP`, bit-identical including signed zero), while collapsing
+     * 4 independent horizontal reductions into 11 AVX-512 instructions returning `[r0, r1, r2, r3]`.
+     */
+    [[gnu::always_inline]] inline __m128 reduce4x16ExactBinaryTreeAVX512(
+        __m512 v0, __m512 v1, __m512 v2, __m512 v3) noexcept
+    {
+        const __m512 s8_01 = _mm512_add_ps(
+            _mm512_shuffle_f32x4(v0, v1, 0x44), _mm512_shuffle_f32x4(v0, v1, 0xEE));
+        const __m512 s8_23 = _mm512_add_ps(
+            _mm512_shuffle_f32x4(v2, v3, 0x44), _mm512_shuffle_f32x4(v2, v3, 0xEE));
+        const __m512 s4 = _mm512_add_ps(
+            _mm512_shuffle_f32x4(s8_01, s8_23, 0x88), _mm512_shuffle_f32x4(s8_01, s8_23, 0xDD));
+        const __m512 s2 = _mm512_add_ps(s4, _mm512_permute_ps(s4, 0x4E));
+        const __m512 s1 = _mm512_add_ps(s2, _mm512_permute_ps(s2, 0xB1));
+        const __m512i idx = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        return _mm512_castps512_ps128(_mm512_permutexvar_ps(idx, s1));
+    }
+
     /** @brief Reduce 16 ZMM partial vectors (`256` FP32 lanes) in exact binary-tree order (`128..1`). */
     [[gnu::always_inline]] inline float reduce256ExactBinaryTree(
         __m512 a0, __m512 a1, __m512 a2, __m512 a3,
@@ -309,38 +331,32 @@ namespace llaminar2::gemm::bf16_avx512
         const __m512 a13 = loadAct16Full<HalfRNE, HalfStorage>(activations, 208);
         const __m512 a14 = loadAct16Full<HalfRNE, HalfStorage>(activations, 224);
         const __m512 a15 = loadAct16Full<HalfRNE, HalfStorage>(activations, 240);
+#pragma GCC unroll 1
         for (int c = 0; c < 4; ++c)
         {
             const std::size_t r = first_weight_row + static_cast<std::size_t>(c) * 256u;
-            const __m512 s0 = _mm512_add_ps(
-                _mm512_fmadd_ps(a0, loadWeight16Full<WeightType>(weights, r +   0u), z),
-                _mm512_fmadd_ps(a8, loadWeight16Full<WeightType>(weights, r + 128u), z));
-            const __m512 s4 = _mm512_add_ps(
-                _mm512_fmadd_ps(a4,  loadWeight16Full<WeightType>(weights, r +  64u), z),
-                _mm512_fmadd_ps(a12, loadWeight16Full<WeightType>(weights, r + 192u), z));
-            const __m512 t0 = _mm512_add_ps(s0, s4);
-            const __m512 s1 = _mm512_add_ps(
-                _mm512_fmadd_ps(a1, loadWeight16Full<WeightType>(weights, r +  16u), z),
-                _mm512_fmadd_ps(a9, loadWeight16Full<WeightType>(weights, r + 144u), z));
-            const __m512 s5 = _mm512_add_ps(
-                _mm512_fmadd_ps(a5,  loadWeight16Full<WeightType>(weights, r +  80u), z),
-                _mm512_fmadd_ps(a13, loadWeight16Full<WeightType>(weights, r + 208u), z));
-            const __m512 t1 = _mm512_add_ps(s1, s5);
-            const __m512 s2 = _mm512_add_ps(
-                _mm512_fmadd_ps(a2,  loadWeight16Full<WeightType>(weights, r +  32u), z),
-                _mm512_fmadd_ps(a10, loadWeight16Full<WeightType>(weights, r + 160u), z));
-            const __m512 s6 = _mm512_add_ps(
-                _mm512_fmadd_ps(a6,  loadWeight16Full<WeightType>(weights, r +  96u), z),
-                _mm512_fmadd_ps(a14, loadWeight16Full<WeightType>(weights, r + 224u), z));
-            const __m512 t2 = _mm512_add_ps(s2, s6);
-            const __m512 s3 = _mm512_add_ps(
-                _mm512_fmadd_ps(a3,  loadWeight16Full<WeightType>(weights, r +  48u), z),
-                _mm512_fmadd_ps(a11, loadWeight16Full<WeightType>(weights, r + 176u), z));
-            const __m512 s7 = _mm512_add_ps(
-                _mm512_fmadd_ps(a7,  loadWeight16Full<WeightType>(weights, r + 112u), z),
-                _mm512_fmadd_ps(a15, loadWeight16Full<WeightType>(weights, r + 240u), z));
-            const __m512 t3 = _mm512_add_ps(s3, s7);
-            reduced[c] = reduce16ExactBinaryTree(_mm512_add_ps(_mm512_add_ps(t0, t2), _mm512_add_ps(t1, t3)));
+            const __m512 t0 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a0, loadWeight16Full<WeightType>(weights, r +   0u), z),
+                              _mm512_fmadd_ps(a8, loadWeight16Full<WeightType>(weights, r + 128u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a4, loadWeight16Full<WeightType>(weights, r +  64u), z),
+                              _mm512_fmadd_ps(a12, loadWeight16Full<WeightType>(weights, r + 192u), z)));
+            const __m512 t2 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a2,  loadWeight16Full<WeightType>(weights, r +  32u), z),
+                              _mm512_fmadd_ps(a10, loadWeight16Full<WeightType>(weights, r + 160u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a6,  loadWeight16Full<WeightType>(weights, r +  96u), z),
+                              _mm512_fmadd_ps(a14, loadWeight16Full<WeightType>(weights, r + 224u), z)));
+            const __m512 u0 = _mm512_add_ps(t0, t2);
+            const __m512 t1 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a1,  loadWeight16Full<WeightType>(weights, r +  16u), z),
+                              _mm512_fmadd_ps(a9,  loadWeight16Full<WeightType>(weights, r + 144u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a5,  loadWeight16Full<WeightType>(weights, r +  80u), z),
+                              _mm512_fmadd_ps(a13, loadWeight16Full<WeightType>(weights, r + 208u), z)));
+            const __m512 t3 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a3,  loadWeight16Full<WeightType>(weights, r +  48u), z),
+                              _mm512_fmadd_ps(a11, loadWeight16Full<WeightType>(weights, r + 176u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a7,  loadWeight16Full<WeightType>(weights, r + 112u), z),
+                              _mm512_fmadd_ps(a15, loadWeight16Full<WeightType>(weights, r + 240u), z)));
+            reduced[c] = reduce16ExactBinaryTree(_mm512_add_ps(u0, _mm512_add_ps(t1, t3)));
         }
     }
 
@@ -358,6 +374,7 @@ namespace llaminar2::gemm::bf16_avx512
         float reduced[4][4]) noexcept
     {
         const __m512 z = _mm512_setzero_ps();
+#pragma GCC unroll 1
         for (int c = 0; c < 4; ++c)
         {
             const std::size_t wr = first_weight_row + static_cast<std::size_t>(c) * 256u;
@@ -377,38 +394,32 @@ namespace llaminar2::gemm::bf16_avx512
             const __m512 w13 = loadWeight16Full<WeightType>(weights, wr + 208u);
             const __m512 w14 = loadWeight16Full<WeightType>(weights, wr + 224u);
             const __m512 w15 = loadWeight16Full<WeightType>(weights, wr + 240u);
+#pragma GCC unroll 1
             for (int r = 0; r < 4; ++r)
             {
                 const auto *ar = activations + static_cast<std::size_t>(r) * 256u;
-                const __m512 s0 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,   0), w0, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 128), w8, z));
-                const __m512 s4 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  64), w4, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 192), w12, z));
-                const __m512 t0 = _mm512_add_ps(s0, s4);
-                const __m512 s1 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  16), w1, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 144), w9, z));
-                const __m512 s5 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  80), w5, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 208), w13, z));
-                const __m512 t1 = _mm512_add_ps(s1, s5);
-                const __m512 s2 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  32), w2, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 160), w10, z));
-                const __m512 s6 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  96), w6, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 224), w14, z));
-                const __m512 t2 = _mm512_add_ps(s2, s6);
-                const __m512 s3 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  48), w3, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 176), w11, z));
-                const __m512 s7 = _mm512_add_ps(
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 112), w7, z),
-                    _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 240), w15, z));
-                const __m512 t3 = _mm512_add_ps(s3, s7);
-                reduced[r][c] = reduce16ExactBinaryTree(_mm512_add_ps(_mm512_add_ps(t0, t2), _mm512_add_ps(t1, t3)));
+                const __m512 t0 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,   0), w0, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 128), w8, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  64), w4, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 192), w12, z)));
+                const __m512 t2 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  32), w2, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 160), w10, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  96), w6, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 224), w14, z)));
+                const __m512 u0 = _mm512_add_ps(t0, t2);
+                const __m512 t1 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  16), w1, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 144), w9, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  80), w5, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 208), w13, z)));
+                const __m512 t3 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar,  48), w3, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 176), w11, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 112), w7, z),
+                                  _mm512_fmadd_ps(loadAct16Full<HalfRNE, HalfStorage>(ar, 240), w15, z)));
+                reduced[r][c] = reduce16ExactBinaryTree(_mm512_add_ps(u0, _mm512_add_ps(t1, t3)));
             }
         }
     }
@@ -1352,6 +1363,1294 @@ namespace llaminar2::gemm::bf16_avx512
             };
             OMP_WORKSHARE_REGION(team_work);
         }
+        return true;
+    }
+
+    // =========================================================================
+    // Exact 0-ULP GPUAlignedExpert Floating-Point Routed MoE Engine (BF16/FP16)
+    // =========================================================================
+
+    /**
+     * @brief Exact 0-ULP GPUAlignedExpert SwiGLU row helper (clamped or unclamped).
+     */
+    inline void applyExactGPUAlignedSwiGLURow(
+        const float *gate,
+        const float *up,
+        float *dst,
+        int intermediate,
+        float clamp_limit) noexcept
+    {
+        if (clamp_limit > 0.0f)
+        {
+            for (int c = 0; c < intermediate; ++c)
+                dst[c] = device_swiglu_contract::swigluValue(gate[c], up[c], clamp_limit);
+        }
+        else
+        {
+            primitives::compute_swiglu_gpu_aligned_expert_serial(gate, up, dst, intermediate);
+        }
+    }
+
+    /**
+     * @brief Single-pass 1x4 sequential 16-ZMM dot for thread-private L1d activations (`0` spills, `0` stack).
+     *
+     * Used ONLY when `activations` lives in a thread-private L1d buffer (`local_a`) where 4x
+     * L1d reads of `a` cost ~0 cycles while sequential single-row DRAM weight streaming hits
+     * peak hardware prefetcher bandwidth (`115–167 GB/s/socket`).
+     */
+    template <TensorType WeightType>
+    __attribute__((noinline)) void dot1x4Exact256PrivateAAVX512(
+        const float *activations,
+        const std::uint16_t *weights,
+        std::size_t first_weight_row,
+        int k,
+        float reduced[4],
+        bool prefetch_next_quad = false) noexcept
+    {
+        constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+        if (k == kLanes)
+        {
+            dot1x4Exact256K256HoldAAVX512<WeightType, false, false>(activations, weights, first_weight_row, reduced);
+            return;
+        }
+        const std::size_t stride_k = static_cast<std::size_t>(k);
+        const auto *wb = reinterpret_cast<const char *>(weights);
+        for (int c = 0; c < 4; ++c)
+        {
+            const std::size_t wr = first_weight_row + static_cast<std::size_t>(c) * stride_k;
+            const bool has_pf = (c + 1 < 4) || prefetch_next_quad;
+            const std::size_t pf_row = wr + stride_k;
+            __m512 a0  = _mm512_setzero_ps(), a1  = _mm512_setzero_ps(), a2  = _mm512_setzero_ps(), a3  = _mm512_setzero_ps();
+            __m512 a4  = _mm512_setzero_ps(), a5  = _mm512_setzero_ps(), a6  = _mm512_setzero_ps(), a7  = _mm512_setzero_ps();
+            __m512 a8  = _mm512_setzero_ps(), a9  = _mm512_setzero_ps(), a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+            __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps(), a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
+            for (int base = 0; base < k; base += kLanes)
+            {
+                const std::size_t wo = wr + static_cast<std::size_t>(base);
+                if (base + 2 * kLanes <= k)
+                {
+                    const std::size_t pf = wo + static_cast<std::size_t>(2 * kLanes);
+                    _mm_prefetch(wb + (pf +   0u) * 2u, _MM_HINT_T0);
+                    _mm_prefetch(wb + (pf + 128u) * 2u, _MM_HINT_T0);
+                }
+                else if (has_pf && base + kLanes == k)
+                {
+                    _mm_prefetch(wb + (pf_row +   0u) * 2u, _MM_HINT_T0);
+                    _mm_prefetch(wb + (pf_row + 128u) * 2u, _MM_HINT_T0);
+                }
+                a0  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +   0), loadWeight16Full<WeightType>(weights, wo +   0u), a0);
+                a1  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  16), loadWeight16Full<WeightType>(weights, wo +  16u), a1);
+                a2  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  32), loadWeight16Full<WeightType>(weights, wo +  32u), a2);
+                a3  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  48), loadWeight16Full<WeightType>(weights, wo +  48u), a3);
+                a4  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  64), loadWeight16Full<WeightType>(weights, wo +  64u), a4);
+                a5  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  80), loadWeight16Full<WeightType>(weights, wo +  80u), a5);
+                a6  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base +  96), loadWeight16Full<WeightType>(weights, wo +  96u), a6);
+                a7  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 112), loadWeight16Full<WeightType>(weights, wo + 112u), a7);
+                a8  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 128), loadWeight16Full<WeightType>(weights, wo + 128u), a8);
+                a9  = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 144), loadWeight16Full<WeightType>(weights, wo + 144u), a9);
+                a10 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 160), loadWeight16Full<WeightType>(weights, wo + 160u), a10);
+                a11 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 176), loadWeight16Full<WeightType>(weights, wo + 176u), a11);
+                a12 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 192), loadWeight16Full<WeightType>(weights, wo + 192u), a12);
+                a13 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 208), loadWeight16Full<WeightType>(weights, wo + 208u), a13);
+                a14 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 224), loadWeight16Full<WeightType>(weights, wo + 224u), a14);
+                a15 = _mm512_fmadd_ps(_mm512_loadu_ps(activations + base + 240), loadWeight16Full<WeightType>(weights, wo + 240u), a15);
+            }
+            reduced[c] = reduce256ExactBinaryTree(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP K=256 contiguous column-slice Hold-A kernel (`0` spills, `1.0x` DRAM W).
+     *
+     * Loads `activations[0..255]` ONCE into 16 ZMM registers across an entire contiguous range
+     * `[col_begin, col_end)` (`4`-column multiples) of weight rows, streaming `weights` linearly
+     * with software prefetching and 4-way vectorized exact binary-tree reductions.
+     */
+    template <TensorType WeightType>
+    __attribute__((noinline)) void runDownK256HoldASliceAVX512(
+        const float *activations,
+        const std::uint16_t *weights,
+        int col_begin,
+        int col_end,
+        int n_cols,
+        float *dst) noexcept
+    {
+        const __m512 z = _mm512_setzero_ps();
+        const __m512 a0  = _mm512_loadu_ps(activations +   0);
+        const __m512 a1  = _mm512_loadu_ps(activations +  16);
+        const __m512 a2  = _mm512_loadu_ps(activations +  32);
+        const __m512 a3  = _mm512_loadu_ps(activations +  48);
+        const __m512 a4  = _mm512_loadu_ps(activations +  64);
+        const __m512 a5  = _mm512_loadu_ps(activations +  80);
+        const __m512 a6  = _mm512_loadu_ps(activations +  96);
+        const __m512 a7  = _mm512_loadu_ps(activations + 112);
+        const __m512 a8  = _mm512_loadu_ps(activations + 128);
+        const __m512 a9  = _mm512_loadu_ps(activations + 144);
+        const __m512 a10 = _mm512_loadu_ps(activations + 160);
+        const __m512 a11 = _mm512_loadu_ps(activations + 176);
+        const __m512 a12 = _mm512_loadu_ps(activations + 192);
+        const __m512 a13 = _mm512_loadu_ps(activations + 208);
+        const __m512 a14 = _mm512_loadu_ps(activations + 224);
+        const auto *wb = reinterpret_cast<const char *>(weights);
+
+        auto eval_col = [&](std::size_t r) noexcept -> __m512
+        {
+            const __m512 t0 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a0,  loadWeight16Full<WeightType>(weights, r +   0u), z),
+                              _mm512_fmadd_ps(a8,  loadWeight16Full<WeightType>(weights, r + 128u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a4,  loadWeight16Full<WeightType>(weights, r +  64u), z),
+                              _mm512_fmadd_ps(a12, loadWeight16Full<WeightType>(weights, r + 192u), z)));
+            const __m512 t2 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a2,  loadWeight16Full<WeightType>(weights, r +  32u), z),
+                              _mm512_fmadd_ps(a10, loadWeight16Full<WeightType>(weights, r + 160u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a6,  loadWeight16Full<WeightType>(weights, r +  96u), z),
+                              _mm512_fmadd_ps(a14, loadWeight16Full<WeightType>(weights, r + 224u), z)));
+            const __m512 u0 = _mm512_add_ps(t0, t2);
+            const __m512 t1 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a1,  loadWeight16Full<WeightType>(weights, r +  16u), z),
+                              _mm512_fmadd_ps(a9,  loadWeight16Full<WeightType>(weights, r + 144u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a5,  loadWeight16Full<WeightType>(weights, r +  80u), z),
+                              _mm512_fmadd_ps(a13, loadWeight16Full<WeightType>(weights, r + 208u), z)));
+            const __m512 t3 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a3,  loadWeight16Full<WeightType>(weights, r +  48u), z),
+                              _mm512_fmadd_ps(a11, loadWeight16Full<WeightType>(weights, r + 176u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a7,  loadWeight16Full<WeightType>(weights, r + 112u), z),
+                              _mm512_fmadd_ps(_mm512_loadu_ps(activations + 240), loadWeight16Full<WeightType>(weights, r + 240u), z)));
+            return _mm512_add_ps(u0, _mm512_add_ps(t1, t3));
+        };
+
+#pragma GCC unroll 1
+        for (int col = col_begin; col < col_end; ++col)
+        {
+            if (col + 8 < n_cols)
+            {
+                const std::size_t pf = static_cast<std::size_t>(col + 8) * 256u;
+                _mm_prefetch(wb + (pf +   0u) * 2u, _MM_HINT_T0);
+                _mm_prefetch(wb + (pf + 128u) * 2u, _MM_HINT_T0);
+            }
+            const std::size_t wr = static_cast<std::size_t>(col) * 256u;
+            dst[col] = reduce16ExactBinaryTree(eval_col(wr));
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP `Rows x 4` K=256 Hold-W kernel (`Rows in {2, 3, 4}`, `1.0x` DRAM W, `0` spills).
+     */
+    template <TensorType WeightType, int Rows>
+    __attribute__((noinline)) void dotRx4Exact256K256HoldWPtrsAVX512(
+        const float *const *act_rows,
+        const std::uint16_t *weights,
+        std::size_t first_weight_row,
+        float reduced[Rows][4]) noexcept
+    {
+        static_assert(Rows >= 2 && Rows <= 4);
+        const __m512 z = _mm512_setzero_ps();
+#pragma GCC unroll 1
+        for (int c = 0; c < 4; ++c)
+        {
+            const std::size_t wr = first_weight_row + static_cast<std::size_t>(c) * 256u;
+            const __m512 w0  = loadWeight16Full<WeightType>(weights, wr +   0u);
+            const __m512 w1  = loadWeight16Full<WeightType>(weights, wr +  16u);
+            const __m512 w2  = loadWeight16Full<WeightType>(weights, wr +  32u);
+            const __m512 w3  = loadWeight16Full<WeightType>(weights, wr +  48u);
+            const __m512 w4  = loadWeight16Full<WeightType>(weights, wr +  64u);
+            const __m512 w5  = loadWeight16Full<WeightType>(weights, wr +  80u);
+            const __m512 w6  = loadWeight16Full<WeightType>(weights, wr +  96u);
+            const __m512 w7  = loadWeight16Full<WeightType>(weights, wr + 112u);
+            const __m512 w8  = loadWeight16Full<WeightType>(weights, wr + 128u);
+            const __m512 w9  = loadWeight16Full<WeightType>(weights, wr + 144u);
+            const __m512 w10 = loadWeight16Full<WeightType>(weights, wr + 160u);
+            const __m512 w11 = loadWeight16Full<WeightType>(weights, wr + 176u);
+            const __m512 w12 = loadWeight16Full<WeightType>(weights, wr + 192u);
+            const __m512 w13 = loadWeight16Full<WeightType>(weights, wr + 208u);
+            const __m512 w14 = loadWeight16Full<WeightType>(weights, wr + 224u);
+#pragma GCC unroll 1
+            for (int r = 0; r < Rows; ++r)
+            {
+                const float *ar = act_rows[r];
+                const __m512 t0 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +   0), w0, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 128), w8, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  64), w4, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 192), w12, z)));
+                const __m512 t2 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  32), w2, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 160), w10, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  96), w6, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 224), w14, z)));
+                const __m512 u0 = _mm512_add_ps(t0, t2);
+                const __m512 t1 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  16), w1, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 144), w9, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  80), w5, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 208), w13, z)));
+                const __m512 t3 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  48), w3, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 176), w11, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar + 112), w7, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 240), loadWeight16Full<WeightType>(weights, wr + 240u), z)));
+                reduced[r][c] = reduce16ExactBinaryTree(_mm512_add_ps(u0, _mm512_add_ps(t1, t3)));
+            }
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP `Rows x 4` general-K (`K >= 512`, `K % 256 == 0`) direct-pointer kernel (`Rows in {2, 3, 4}`).
+     *
+     * Eliminates both 2x/3x DRAM weight re-reads on `row_count = 2, 3` in MTP verifier batches AND
+     * the 16 KiB `partials` stack-clash probe via a compact `<= 4 KiB` `kTreeOrder16` fold stack.
+     * Keeps all `Rows*4` accumulators strictly in ZMM registers (`0` FMA-loop spills).
+     */
+    template <TensorType WeightType, int Rows>
+    __attribute__((noinline)) void dotRx4Exact256GeneralPtrsAVX512(
+        const float *const *act_rows,
+        const std::uint16_t *weights,
+        std::size_t first_weight_row,
+        int k,
+        float reduced[Rows][4]) noexcept
+    {
+        static_assert(Rows >= 2 && Rows <= 4);
+        constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+        constexpr int kTreeOrder16[16] = {
+            0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        const std::size_t k_stride = static_cast<std::size_t>(k);
+        alignas(64) float fold_levels[4][Rows * 4][16];
+
+        for (int step_idx = 0; step_idx < 16; ++step_idx)
+        {
+            const int lane_offset = kTreeOrder16[step_idx] * 16;
+            const int fl = __builtin_ctz(~static_cast<unsigned>(step_idx));
+            __m512 acc[Rows][4];
+#pragma GCC unroll 4
+            for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                for (int c = 0; c < 4; ++c)
+                    acc[r][c] = _mm512_setzero_ps();
+
+            for (int base = 0; base < k; base += kLanes)
+            {
+                const int fk = base + lane_offset;
+                const std::size_t wo = first_weight_row + static_cast<std::size_t>(fk);
+                const __m512 w0 = loadWeight16Full<WeightType>(weights, wo + 0u * k_stride);
+                const __m512 w1 = loadWeight16Full<WeightType>(weights, wo + 1u * k_stride);
+                const __m512 w2 = loadWeight16Full<WeightType>(weights, wo + 2u * k_stride);
+                const __m512 w3 = loadWeight16Full<WeightType>(weights, wo + 3u * k_stride);
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                {
+                    const __m512 ar = _mm512_loadu_ps(act_rows[r] + fk);
+                    acc[r][0] = _mm512_fmadd_ps(ar, w0, acc[r][0]);
+                    acc[r][1] = _mm512_fmadd_ps(ar, w1, acc[r][1]);
+                    acc[r][2] = _mm512_fmadd_ps(ar, w2, acc[r][2]);
+                    acc[r][3] = _mm512_fmadd_ps(ar, w3, acc[r][3]);
+                }
+            }
+
+            if (fl == 0)
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        _mm512_store_ps(fold_levels[0][r * 4 + c], acc[r][c]);
+            }
+            else if (fl == 1)
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        _mm512_store_ps(fold_levels[1][r * 4 + c],
+                                        _mm512_add_ps(_mm512_load_ps(fold_levels[0][r * 4 + c]), acc[r][c]));
+            }
+            else if (fl == 2)
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        const __m512 t = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        _mm512_store_ps(fold_levels[2][s], _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), t));
+                    }
+            }
+            else if (fl == 3)
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        __m512 t = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        t = _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), t);
+                        _mm512_store_ps(fold_levels[3][s], _mm512_add_ps(_mm512_load_ps(fold_levels[2][s]), t));
+                    }
+            }
+            else
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                {
+                    __m512 v[4];
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        __m512 cur = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        cur = _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), cur);
+                        cur = _mm512_add_ps(_mm512_load_ps(fold_levels[2][s]), cur);
+                        v[c] = _mm512_add_ps(_mm512_load_ps(fold_levels[3][s]), cur);
+                    }
+                    _mm_storeu_ps(reduced[r], reduce4x16ExactBinaryTreeAVX512(v[0], v[1], v[2], v[3]));
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP `M x 16` (`K == 256`) register-resident hold-W kernel (`0` spills, `1.0x` DRAM W).
+     *
+     * Loads all 16 weight vectors of each column `c` ONCE into 16 ZMM registers and sweeps all `live_rows`
+     * (`1 <= live_rows <= 48`) 4 rows at a time via `reduce4x16ExactBinaryTreeAVX512` (`3.3x` fewer
+     * horizontal reductions) before emitting contiguous 64-byte stores directly to `dst_rows[r] + col0`.
+     */
+    template <TensorType WeightType>
+    __attribute__((noinline)) void dotMx16Exact256K256HoldWScatterAVX512(
+        const float *act_rows,
+        int live_rows,
+        const std::uint16_t *weights,
+        int col0,
+        int n_cols,
+        float *const *dst_rows) noexcept
+    {
+        alignas(64) float out_tile[48][16];
+        const int live_c = std::min(16, n_cols - col0);
+        const auto *wb = reinterpret_cast<const char *>(weights);
+
+#pragma GCC unroll 1
+        for (int c = 0; c < live_c; ++c)
+        {
+            const std::size_t wr = static_cast<std::size_t>(col0 + c) * 256u;
+            if (col0 + c + 16 < n_cols)
+            {
+                const std::size_t pf = static_cast<std::size_t>(col0 + c + 16) * 256u;
+                _mm_prefetch(wb + (pf +   0u) * 2u, _MM_HINT_T0);
+                _mm_prefetch(wb + (pf +  64u) * 2u, _MM_HINT_T0);
+                _mm_prefetch(wb + (pf + 128u) * 2u, _MM_HINT_T0);
+                _mm_prefetch(wb + (pf + 192u) * 2u, _MM_HINT_T0);
+            }
+            const __m512 w0  = loadWeight16Full<WeightType>(weights, wr +   0u);
+            const __m512 w1  = loadWeight16Full<WeightType>(weights, wr +  16u);
+            const __m512 w2  = loadWeight16Full<WeightType>(weights, wr +  32u);
+            const __m512 w3  = loadWeight16Full<WeightType>(weights, wr +  48u);
+            const __m512 w4  = loadWeight16Full<WeightType>(weights, wr +  64u);
+            const __m512 w5  = loadWeight16Full<WeightType>(weights, wr +  80u);
+            const __m512 w6  = loadWeight16Full<WeightType>(weights, wr +  96u);
+            const __m512 w7  = loadWeight16Full<WeightType>(weights, wr + 112u);
+            const __m512 w8  = loadWeight16Full<WeightType>(weights, wr + 128u);
+            const __m512 w9  = loadWeight16Full<WeightType>(weights, wr + 144u);
+            const __m512 w10 = loadWeight16Full<WeightType>(weights, wr + 160u);
+            const __m512 w11 = loadWeight16Full<WeightType>(weights, wr + 176u);
+            const __m512 w12 = loadWeight16Full<WeightType>(weights, wr + 192u);
+            const __m512 w13 = loadWeight16Full<WeightType>(weights, wr + 208u);
+            const __m512 w14 = loadWeight16Full<WeightType>(weights, wr + 224u);
+#pragma GCC unroll 1
+            for (int r = 0; r < live_rows; ++r)
+            {
+                const __m512 z = _mm512_setzero_ps();
+                const float *ar = act_rows + static_cast<std::size_t>(r) * 256u;
+                const __m512 t0 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +   0), w0, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 128), w8, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  64), w4, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 192), w12, z)));
+                const __m512 t2 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  32), w2, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 160), w10, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  96), w6, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 224), w14, z)));
+                const __m512 u0 = _mm512_add_ps(t0, t2);
+                const __m512 t1 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  16), w1, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 144), w9, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  80), w5, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 208), w13, z)));
+                const __m512 t3 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar +  48), w3, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 176), w11, z)),
+                    _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(ar + 112), w7, z),
+                                  _mm512_fmadd_ps(_mm512_loadu_ps(ar + 240), loadWeight16Full<WeightType>(weights, wr + 240u), z)));
+                out_tile[r][c] = reduce16ExactBinaryTree(_mm512_add_ps(u0, _mm512_add_ps(t1, t3)));
+            }
+        }
+        if (live_c == 16)
+        {
+            for (int r = 0; r < live_rows; ++r)
+                _mm512_storeu_ps(dst_rows[r] + col0, _mm512_load_ps(out_tile[r]));
+        }
+        else
+        {
+            const __mmask16 m = static_cast<__mmask16>((std::uint32_t{1} << live_c) - 1u);
+            for (int r = 0; r < live_rows; ++r)
+                _mm512_mask_storeu_ps(dst_rows[r] + col0, m, _mm512_load_ps(out_tile[r]));
+        }
+    }
+
+    /**
+     * @brief Zero-spill compile-time `Rows x 4` exact 256-lane full-tree tile (`Rows in {1..6}`).
+     *
+     * Executes all 16 `kTreeOrder16` `lg` groups inside one function call (eliminating 16x call
+     * overhead and keeping `Rows*4` accumulators strictly in ZMM registers with `0` stack spills
+     * because `Rows` is a compile-time constant — zero runtime array indexing on `acc`!).
+     */
+    template <int Rows>
+    __attribute__((noinline)) void runExactRx4ColQuadAVX512(
+        const float *a_mt,
+        std::size_t a_lg_stride,
+        const float *b_pack,
+        std::size_t b_lg_stride,
+        int k_steps,
+        float *out_row0,
+        std::size_t out_ldc,
+        float *const *scatter_dsts,
+        int col0) noexcept
+    {
+        static_assert(Rows >= 1 && Rows <= 6);
+        constexpr int kTreeOrder16[16] = {
+            0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        alignas(64) float fold_levels[4][Rows * 4][16];
+
+        for (int step_idx = 0; step_idx < 16; ++step_idx)
+        {
+            const int lg = kTreeOrder16[step_idx];
+            const int fl = __builtin_ctz(~static_cast<unsigned>(step_idx));
+            const float *const a_lg = a_mt + static_cast<std::size_t>(lg) * a_lg_stride;
+            const float *const b_lg = b_pack + static_cast<std::size_t>(lg) * b_lg_stride;
+
+            __m512 acc[Rows][4];
+#pragma GCC unroll 6
+            for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                for (int c = 0; c < 4; ++c)
+                    acc[r][c] = _mm512_setzero_ps();
+
+            for (int step = 0; step < k_steps; ++step)
+            {
+                const float *const a_step = a_lg + static_cast<std::size_t>(step) * (6u * 16u);
+                const float *const b_step = b_lg + static_cast<std::size_t>(step) * (4u * 16u);
+                const __m512 w0 = _mm512_load_ps(b_step +  0);
+                const __m512 w1 = _mm512_load_ps(b_step + 16);
+                const __m512 w2 = _mm512_load_ps(b_step + 32);
+                const __m512 w3 = _mm512_load_ps(b_step + 48);
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+                {
+                    const __m512 ar = _mm512_load_ps(a_step + static_cast<std::size_t>(r) * 16u);
+                    acc[r][0] = _mm512_fmadd_ps(ar, w0, acc[r][0]);
+                    acc[r][1] = _mm512_fmadd_ps(ar, w1, acc[r][1]);
+                    acc[r][2] = _mm512_fmadd_ps(ar, w2, acc[r][2]);
+                    acc[r][3] = _mm512_fmadd_ps(ar, w3, acc[r][3]);
+                }
+            }
+
+            if (fl == 0)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        _mm512_store_ps(fold_levels[0][r * 4 + c], acc[r][c]);
+            }
+            else if (fl == 1)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        _mm512_store_ps(fold_levels[1][r * 4 + c],
+                                        _mm512_add_ps(_mm512_load_ps(fold_levels[0][r * 4 + c]), acc[r][c]));
+            }
+            else if (fl == 2)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        const __m512 t = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        _mm512_store_ps(fold_levels[2][s], _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), t));
+                    }
+            }
+            else if (fl == 3)
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        __m512 t = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        t = _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), t);
+                        _mm512_store_ps(fold_levels[3][s], _mm512_add_ps(_mm512_load_ps(fold_levels[2][s]), t));
+                    }
+            }
+            else
+            {
+#pragma GCC unroll 6
+                for (int r = 0; r < Rows; ++r)
+                {
+                    float *dst = scatter_dsts ? (scatter_dsts[r] + col0)
+                                              : (out_row0 + static_cast<std::size_t>(r) * out_ldc + col0);
+                    __m512 v[4];
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int s = r * 4 + c;
+                        __m512 cur = _mm512_add_ps(_mm512_load_ps(fold_levels[0][s]), acc[r][c]);
+                        cur = _mm512_add_ps(_mm512_load_ps(fold_levels[1][s]), cur);
+                        cur = _mm512_add_ps(_mm512_load_ps(fold_levels[2][s]), cur);
+                        v[c] = _mm512_add_ps(_mm512_load_ps(fold_levels[3][s]), cur);
+                    }
+                    _mm_storeu_ps(dst, reduce4x16ExactBinaryTreeAVX512(v[0], v[1], v[2], v[3]));
+                }
+            }
+        }
+    }
+
+    inline void dispatchExactRx4ColQuadAVX512(
+        int live_r,
+        const float *a_mt,
+        std::size_t a_lg_stride,
+        const float *b_pack,
+        std::size_t b_lg_stride,
+        int k_steps,
+        float *out_row0,
+        std::size_t out_ldc,
+        float *const *scatter_dsts,
+        int col0) noexcept
+    {
+        switch (live_r)
+        {
+        case 6: runExactRx4ColQuadAVX512<6>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        case 5: runExactRx4ColQuadAVX512<5>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        case 4: runExactRx4ColQuadAVX512<4>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        case 3: runExactRx4ColQuadAVX512<3>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        case 2: runExactRx4ColQuadAVX512<2>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        default: runExactRx4ColQuadAVX512<1>(a_mt, a_lg_stride, b_pack, b_lg_stride, k_steps, out_row0, out_ldc, scatter_dsts, col0); break;
+        }
+    }
+
+    /**
+     * @brief Exact 0-ULP GPUAlignedExpert projection for one core-owned chunk (`2 <= M_chunk <= 24`).
+     *
+     * Streams each of the 4 weight rows ONCE in strict contiguous ascending cache-line order
+     * (`c=0..3`, `0..K-1`, zero 4 KiB L1d conflict misses, full hardware prefetcher DRAM bandwidth)
+     * into L2-hot padded `b_pack[16 lg][k_steps][4][16]` (`33.8 KiB` for `K=2048`), then sweeps all
+     * `m_tiles` with zero-spill compile-time `Rows x 4` kernels (`0` wasted padding FMAs).
+     */
+    template <TensorType WeightType>
+    inline void runCoreOwnedExact6x4ProjectionAVX512(
+        const float *a_pack,
+        std::size_t a_lg_stride,
+        std::size_t a_mt_floats,
+        int m_chunk,
+        const std::uint16_t *weights,
+        int N,
+        int K,
+        float *out_dense,
+        float *const *scatter_dsts) noexcept
+    {
+        constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+        const int k_steps = K / kLanes;
+        const std::size_t k_stride = static_cast<std::size_t>(K);
+        const int m_tiles = (m_chunk + 5) / 6;
+
+        const std::size_t b_lg_stride = static_cast<std::size_t>(k_steps) * 4u * 16u + 16u;
+        const std::size_t need_b = 16u * b_lg_stride + 16u;
+        thread_local std::vector<float> b_pack_storage;
+        if (b_pack_storage.size() < need_b)
+            b_pack_storage.resize(need_b);
+        float *const b_pack = reinterpret_cast<float *>(
+            (reinterpret_cast<std::uintptr_t>(b_pack_storage.data()) + 63u) & ~std::uintptr_t(63u));
+        const auto *wb = reinterpret_cast<const char *>(weights);
+
+        for (int col0 = 0; col0 < N; col0 += 4)
+        {
+            // 1.0x contiguous linear streaming per weight row (eliminates 16x striding & 4 KiB aliasing!).
+            for (int c = 0; c < 4; ++c)
+            {
+                const std::size_t wr = static_cast<std::size_t>(col0 + c) * k_stride;
+                const bool has_next_row = (col0 + c + 4 < N);
+                const std::size_t pf_wr = static_cast<std::size_t>(col0 + c + 4) * k_stride;
+                for (int step = 0; step < k_steps; ++step)
+                {
+                    const std::size_t base = wr + static_cast<std::size_t>(step) * kLanes;
+                    if (has_next_row)
+                    {
+                        const std::size_t pbase = pf_wr + static_cast<std::size_t>(step) * kLanes;
+                        _mm_prefetch(wb + (pbase +   0u) * 2u, _MM_HINT_T0);
+                        _mm_prefetch(wb + (pbase + 128u) * 2u, _MM_HINT_T0);
+                    }
+                    const std::size_t step_off = static_cast<std::size_t>(step) * (4u * 16u) + static_cast<std::size_t>(c) * 16u;
+#pragma GCC unroll 4
+                    for (int lg = 0; lg < 16; ++lg)
+                    {
+                        _mm512_store_ps(
+                            b_pack + static_cast<std::size_t>(lg) * b_lg_stride + step_off,
+                            loadWeight16Full<WeightType>(weights, base + static_cast<std::size_t>(lg) * 16u));
+                    }
+                }
+            }
+
+            for (int mt = 0; mt < m_tiles; ++mt)
+            {
+                const int r0 = mt * 6;
+                const int lr = std::min(6, m_chunk - r0);
+                dispatchExactRx4ColQuadAVX512(
+                    lr,
+                    a_pack + static_cast<std::size_t>(mt) * a_mt_floats,
+                    a_lg_stride,
+                    b_pack,
+                    b_lg_stride,
+                    k_steps,
+                    out_dense ? (out_dense + static_cast<std::size_t>(r0) * static_cast<std::size_t>(N)) : nullptr,
+                    static_cast<std::size_t>(N),
+                    scatter_dsts ? (scatter_dsts + r0) : nullptr,
+                    col0);
+            }
+        }
+    }
+
+    struct FloatingMoEOneRowExpertDesc
+    {
+        const std::uint16_t *w_gate = nullptr;
+        const std::uint16_t *w_up = nullptr;
+        const std::uint16_t *w_down = nullptr;
+        float *gate_out = nullptr;
+        float *up_out = nullptr;
+        float *down_dst = nullptr;
+    };
+
+    /**
+     * @brief Single-OMP exact 0-ULP M=1 decode fused FFN across all active BF16/FP16 routed experts.
+     *
+     * Collapses `24` per-layer OpenMP forks (`16` gate/up + `8` down) into ONE single OpenMP team
+     * with private L1d `local_a` streaming, fused Gate+Up+SwiGLU (zero `gate_out`/`up_out` traffic),
+     * and contiguous per-thread slice `K=256` Hold-A down (`sw` loaded ONCE per expert slice),
+     * preserving exact 0-ULP `GPUAlignedExpert` arithmetic bit-for-bit.
+     */
+    template <TensorType WeightType>
+    inline bool run_floating_moe_one_row_fused_ffn_avx512(
+        const float *input_row,
+        const FloatingMoEOneRowExpertDesc *experts,
+        int num_active,
+        int d_model,
+        int intermediate,
+        float clamp_limit) noexcept
+    {
+        static_assert(WeightType == TensorType::BF16 || WeightType == TensorType::FP16);
+        constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+        if (!input_row || !experts || num_active <= 0 ||
+            d_model <= 0 || intermediate <= 0 ||
+            (d_model % kLanes) != 0 || (intermediate % kLanes) != 0 ||
+            (d_model % 4) != 0 || (intermediate % 4) != 0)
+            return false;
+
+        const int gu_quads_per_exp = intermediate / 4;
+        const int total_gu_quads = num_active * gu_quads_per_exp;
+        const int dn_quads_per_exp = d_model / 4;
+        const int total_dn_quads = num_active * dn_quads_per_exp;
+        const bool use_private_a = (d_model <= 8192);
+        const std::size_t i_stride = static_cast<std::size_t>(intermediate);
+
+        thread_local std::vector<float> shared_swiglu_buf;
+        const std::size_t need_sw = static_cast<std::size_t>(num_active) * i_stride + 16u;
+        if (shared_swiglu_buf.size() < need_sw)
+            shared_swiglu_buf.resize(need_sw);
+        float *const shared_swiglu_ptr = reinterpret_cast<float *>(
+            (reinterpret_cast<std::uintptr_t>(shared_swiglu_buf.data()) + 63u) & ~std::uintptr_t(63u));
+
+        auto team_work = [=]()
+        {
+            alignas(64) float local_a[8192];
+            const float *a_ptr = input_row;
+            if (use_private_a)
+            {
+                std::memcpy(local_a, input_row, static_cast<std::size_t>(d_model) * sizeof(float));
+                a_ptr = local_a;
+            }
+
+            // Phase 1: fused Gate + Up + exact SwiGLU directly into shared_swiglu_ptr.
+#pragma omp for schedule(static)
+            for (int q = 0; q < total_gu_quads; ++q)
+            {
+                const int e = q / gu_quads_per_exp;
+                const int col0 = (q - e * gu_quads_per_exp) * 4;
+                const auto &exp = experts[e];
+                const std::size_t wo = static_cast<std::size_t>(col0) * static_cast<std::size_t>(d_model);
+                const bool has_next = (col0 + 4 < intermediate);
+                float g4[4], u4[4];
+                if (use_private_a)
+                {
+                    dot1x4Exact256PrivateAAVX512<WeightType>(a_ptr, exp.w_gate, wo, d_model, g4, has_next);
+                    dot1x4Exact256PrivateAAVX512<WeightType>(a_ptr, exp.w_up, wo, d_model, u4, has_next);
+                }
+                else
+                {
+                    dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(a_ptr, exp.w_gate, wo, d_model, g4);
+                    dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(a_ptr, exp.w_up, wo, d_model, u4);
+                }
+                applyExactGPUAlignedSwiGLURow(
+                    g4, u4,
+                    shared_swiglu_ptr + static_cast<std::size_t>(e) * i_stride + col0,
+                    4, clamp_limit);
+            }
+            // Implicit barrier publishes exact SwiGLU activations across all active experts.
+
+            // Phase 2: contiguous per-thread slice down projection.
+            if (intermediate == kLanes)
+            {
+                const int tid = omp_get_thread_num();
+                const int nt = std::max(1, omp_get_num_threads());
+                const int q_base = total_dn_quads / nt;
+                const int q_rem = total_dn_quads % nt;
+                int q_cur = tid * q_base + std::min(tid, q_rem);
+                const int q_end = q_cur + q_base + (tid < q_rem ? 1 : 0);
+                while (q_cur < q_end)
+                {
+                    const int e = q_cur / dn_quads_per_exp;
+                    const int exp_end_q = (e + 1) * dn_quads_per_exp;
+                    const int slice_end_q = std::min(q_end, exp_end_q);
+                    const int col_begin = (q_cur - e * dn_quads_per_exp) * 4;
+                    const int col_end = (slice_end_q - e * dn_quads_per_exp) * 4;
+                    runDownK256HoldASliceAVX512<WeightType>(
+                        shared_swiglu_ptr + static_cast<std::size_t>(e) * i_stride,
+                        experts[e].w_down, col_begin, col_end, d_model, experts[e].down_dst);
+                    q_cur = slice_end_q;
+                }
+            }
+            else
+            {
+                const bool use_local_sw = (intermediate <= 4096);
+                alignas(64) float sw_local[4096];
+                int cached_e = -1;
+#pragma omp for schedule(static)
+                for (int q = 0; q < total_dn_quads; ++q)
+                {
+                    const int e = q / dn_quads_per_exp;
+                    const int col0 = (q - e * dn_quads_per_exp) * 4;
+                    const float *sw_ptr = shared_swiglu_ptr + static_cast<std::size_t>(e) * i_stride;
+                    if (use_local_sw)
+                    {
+                        if (e != cached_e)
+                        {
+                            std::memcpy(sw_local, sw_ptr, i_stride * sizeof(float));
+                            cached_e = e;
+                        }
+                        sw_ptr = sw_local;
+                    }
+                    float out4[4];
+                    if (use_local_sw)
+                    {
+                        dot1x4Exact256PrivateAAVX512<WeightType>(
+                            sw_ptr, experts[e].w_down,
+                            static_cast<std::size_t>(col0) * i_stride,
+                            intermediate, out4, col0 + 4 < d_model);
+                    }
+                    else
+                    {
+                        dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(
+                            sw_ptr, experts[e].w_down,
+                            static_cast<std::size_t>(col0) * i_stride,
+                            intermediate, out4);
+                    }
+                    std::memcpy(experts[e].down_dst + col0, out4, 4u * sizeof(float));
+                }
+            }
+        };
+        OMP_WORKSHARE_REGION(team_work);
+        return true;
+    }
+
+    struct FloatingMoEGroupedExpertDesc
+    {
+        const std::uint16_t *w_gate = nullptr;
+        const std::uint16_t *w_up = nullptr;
+        const std::uint16_t *w_down = nullptr;
+        int row_begin = 0;
+        int row_count = 0;
+    };
+
+    /**
+     * @brief Single-OMP exact 0-ULP GPUAlignedExpert grouped FFN for BF16/FP16 prefill & MTP verifier.
+     *
+     * Eliminates `600+` per-layer OpenMP forks, per-expert `gatherTokenBatch`, duplicate `A` packing,
+     * SwiGLU DRAM round-trips, and post-down `std::copy_n` scatters while preserving exact 0-ULP
+     * 256-lane CPU/CUDA/ROCm `GPUAlignedExpert` arithmetic bit-for-bit across all regimes:
+     *  - Task-split expert-parallel (prefill: `num_active_experts >= 2 * workers && avg_rows >= 3`):
+     *    Splits heavy experts (`row_count > 48`) into balanced `<= 48`-row tasks sharing hot weights in
+     *    shared L3 cache, LPT-sorts descending by task row count (`0` tail imbalance!), and runs each
+     *    task end-to-end in ONE pass (`1.0x` DRAM W, `6x4` zero-spill gate+up, L1d SwiGLU, 4-row
+     *    vectorized `dotMx16` Hold-W scatter down).
+     *  - Zero-gather 2-barrier tile-parallel (MTP verifier / small-M batches):
+     *    Fuses Gate + Up + SwiGLU directly from `input_rows` via `expert_token_rows` with `1.0x`-DRAM
+     *    `dotRx4` (`Rows=1..4`) -> single barrier -> `1.0x`-DRAM pooled Hold-A / Hold-W down directly
+     *    into final canonical/grouped destinations.
+     */
+    template <TensorType WeightType>
+    inline bool run_floating_moe_grouped_fused_ffn_avx512(
+        const float *input_rows,
+        const FloatingMoEGroupedExpertDesc *experts,
+        int num_active_experts,
+        const int *expert_token_rows,
+        float *const *expert_down_dsts,
+        int local_route_rows,
+        int d_model,
+        int intermediate,
+        float clamp_limit) noexcept
+    {
+        static_assert(WeightType == TensorType::BF16 || WeightType == TensorType::FP16);
+        constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+        if (!input_rows || !experts || !expert_token_rows || !expert_down_dsts ||
+            num_active_experts <= 0 || local_route_rows <= 0 ||
+            d_model <= 0 || intermediate <= 0 ||
+            (d_model % kLanes) != 0 || (intermediate % kLanes) != 0 ||
+            (d_model % 4) != 0 || (intermediate % 4) != 0)
+            return false;
+
+        const int workers = std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
+        const bool expert_parallel =
+            (num_active_experts >= workers * 2) && (local_route_rows >= num_active_experts * 3);
+
+        if (expert_parallel)
+        {
+            constexpr int kMaxTaskRows = 48; // <= 8 tiles of 6 rows -> 1.0x DRAM W & <= 400 KiB L2 a_pack!
+            struct ExpertTask
+            {
+                int expert_idx;
+                int row_off;
+                int row_count;
+            };
+            thread_local std::vector<ExpertTask> tasks;
+            tasks.clear();
+            tasks.reserve(static_cast<std::size_t>(num_active_experts) + 32u);
+            for (int i = 0; i < num_active_experts; ++i)
+            {
+                const int total_r = experts[i].row_count;
+                if (total_r <= 0)
+                    continue;
+                if (total_r <= kMaxTaskRows)
+                {
+                    tasks.push_back({i, 0, total_r});
+                }
+                else
+                {
+                    const int n_splits = (total_r + kMaxTaskRows - 1) / kMaxTaskRows;
+                    const int base_r = total_r / n_splits;
+                    const int rem_r = total_r % n_splits;
+                    int off = 0;
+                    for (int s = 0; s < n_splits; ++s)
+                    {
+                        const int rc = base_r + (s < rem_r ? 1 : 0);
+                        tasks.push_back({i, off, rc});
+                        off += rc;
+                    }
+                }
+            }
+            std::sort(tasks.begin(), tasks.end(), [](const ExpertTask &a, const ExpertTask &b) {
+                return a.row_count > b.row_count;
+            });
+            const int num_tasks = static_cast<int>(tasks.size());
+            const ExpertTask *const task_ptr = tasks.data();
+            const std::size_t d_stride = static_cast<std::size_t>(d_model);
+            const std::size_t i_stride = static_cast<std::size_t>(intermediate);
+            const int k_steps_gu = d_model / kLanes;
+            const int k_steps_dn = intermediate / kLanes;
+
+            auto ep_work = [=]()
+            {
+                constexpr int kMaxMTiles = (kMaxTaskRows + 5) / 6;
+                const std::size_t a_lg_stride_gu = static_cast<std::size_t>(k_steps_gu) * 6u * 16u + 16u;
+                const std::size_t a_mt_floats_gu = 16u * a_lg_stride_gu;
+                const std::size_t a_lg_stride_dn = static_cast<std::size_t>(k_steps_dn) * 6u * 16u + 16u;
+                const std::size_t a_mt_floats_dn = 16u * a_lg_stride_dn;
+
+                thread_local std::vector<float> a_pack_vec;
+                thread_local std::vector<float> gate_vec;
+                thread_local std::vector<float> up_vec;
+                thread_local std::vector<float> sw_vec;
+                const std::size_t need_ap =
+                    static_cast<std::size_t>(kMaxMTiles) * std::max(a_mt_floats_gu, a_mt_floats_dn) + 16u;
+                if (a_pack_vec.size() < need_ap) a_pack_vec.resize(need_ap);
+                const std::size_t need_inter = static_cast<std::size_t>(kMaxTaskRows) * i_stride + 16u;
+                if (gate_vec.size() < need_inter) gate_vec.resize(need_inter);
+                if (up_vec.size() < need_inter) up_vec.resize(need_inter);
+                if (sw_vec.size() < need_inter) sw_vec.resize(need_inter);
+
+                float *const a_pack = reinterpret_cast<float *>(
+                    (reinterpret_cast<std::uintptr_t>(a_pack_vec.data()) + 63u) & ~std::uintptr_t(63u));
+                float *const gate_buf = reinterpret_cast<float *>(
+                    (reinterpret_cast<std::uintptr_t>(gate_vec.data()) + 63u) & ~std::uintptr_t(63u));
+                float *const up_buf = reinterpret_cast<float *>(
+                    (reinterpret_cast<std::uintptr_t>(up_vec.data()) + 63u) & ~std::uintptr_t(63u));
+                float *const sw_buf = reinterpret_cast<float *>(
+                    (reinterpret_cast<std::uintptr_t>(sw_vec.data()) + 63u) & ~std::uintptr_t(63u));
+
+#pragma omp for schedule(dynamic, 1)
+                for (int ti = 0; ti < num_tasks; ++ti)
+                {
+                    const auto &tk = task_ptr[ti];
+                    const auto &exp = experts[tk.expert_idx];
+                    const int mc = tk.row_count;
+                    const int *const tok_rows = expert_token_rows + exp.row_begin + tk.row_off;
+                    float *const *const dst_rows = expert_down_dsts + exp.row_begin + tk.row_off;
+
+                    // Step 1: Gate + Up (1.0x linear DRAM B-streaming for mc >= 2; private-A 1x4 for mc == 1).
+                    if (mc == 1)
+                    {
+                        const float *ar = input_rows + static_cast<std::size_t>(tok_rows[0]) * d_stride;
+                        alignas(64) float local_a1[8192];
+                        const float *a1 = ar;
+                        if (d_model <= 8192)
+                        {
+                            std::memcpy(local_a1, ar, d_stride * sizeof(float));
+                            a1 = local_a1;
+                        }
+                        for (int col0 = 0; col0 < intermediate; col0 += 4)
+                        {
+                            const std::size_t wo = static_cast<std::size_t>(col0) * d_stride;
+                            const bool hn = (col0 + 4 < intermediate);
+                            if (d_model <= 8192)
+                            {
+                                dot1x4Exact256PrivateAAVX512<WeightType>(a1, exp.w_gate, wo, d_model, gate_buf + col0, hn);
+                                dot1x4Exact256PrivateAAVX512<WeightType>(a1, exp.w_up, wo, d_model, up_buf + col0, hn);
+                            }
+                            else
+                            {
+                                dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(
+                                    a1, exp.w_gate, wo, d_model, gate_buf + col0);
+                                dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(
+                                    a1, exp.w_up, wo, d_model, up_buf + col0);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const int m_tiles = (mc + 5) / 6;
+                        for (int mt = 0; mt < m_tiles; ++mt)
+                        {
+                            const int r0 = mt * 6;
+                            const float *rptrs[6];
+                            for (int r = 0; r < 6; ++r)
+                                rptrs[r] = input_rows + static_cast<std::size_t>(tok_rows[std::min(r0 + r, mc - 1)]) * d_stride;
+                            float *const dst_mt = a_pack + static_cast<std::size_t>(mt) * a_mt_floats_gu;
+                            for (int lg = 0; lg < 16; ++lg)
+                            {
+                                const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                float *const dst_lg = dst_mt + static_cast<std::size_t>(lg) * a_lg_stride_gu;
+                                for (int step = 0; step < k_steps_gu; ++step)
+                                {
+                                    const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
+                                    float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (6u * 16u);
+#pragma GCC unroll 6
+                                    for (int r = 0; r < 6; ++r)
+                                        _mm512_store_ps(dst_step + static_cast<std::size_t>(r) * 16u,
+                                                        _mm512_loadu_ps(rptrs[r] + k_off));
+                                }
+                            }
+                        }
+                        runCoreOwnedExact6x4ProjectionAVX512<WeightType>(
+                            a_pack, a_lg_stride_gu, a_mt_floats_gu, mc,
+                            exp.w_gate, intermediate, d_model, gate_buf, nullptr);
+                        runCoreOwnedExact6x4ProjectionAVX512<WeightType>(
+                            a_pack, a_lg_stride_gu, a_mt_floats_gu, mc,
+                            exp.w_up, intermediate, d_model, up_buf, nullptr);
+                    }
+
+                    // Step 2: Exact GPUAlignedExpert SwiGLU in private L1d/L2.
+                    for (int r = 0; r < mc; ++r)
+                    {
+                        applyExactGPUAlignedSwiGLURow(
+                            gate_buf + static_cast<std::size_t>(r) * i_stride,
+                            up_buf + static_cast<std::size_t>(r) * i_stride,
+                            sw_buf + static_cast<std::size_t>(r) * i_stride,
+                            intermediate, clamp_limit);
+                    }
+
+                    // Step 3: Down projection writing directly to final route destinations.
+                    if (intermediate == kLanes)
+                    {
+                        if (mc == 1)
+                        {
+                            runDownK256HoldASliceAVX512<WeightType>(
+                                sw_buf, exp.w_down, 0, d_model, d_model, dst_rows[0]);
+                        }
+                        else
+                        {
+                            for (int col0 = 0; col0 < d_model; col0 += 16)
+                            {
+                                dotMx16Exact256K256HoldWScatterAVX512<WeightType>(
+                                    sw_buf, mc, exp.w_down, col0, d_model, dst_rows);
+                            }
+                        }
+                    }
+                    else if (mc == 1)
+                    {
+                        for (int col0 = 0; col0 < d_model; col0 += 4)
+                        {
+                            dot1x4Exact256PrivateAAVX512<WeightType>(
+                                sw_buf, exp.w_down, static_cast<std::size_t>(col0) * i_stride,
+                                intermediate, dst_rows[0] + col0, col0 + 4 < d_model);
+                        }
+                    }
+                    else
+                    {
+                        const int m_tiles = (mc + 5) / 6;
+                        for (int mt = 0; mt < m_tiles; ++mt)
+                        {
+                            const int r0 = mt * 6;
+                            const float *rptrs[6];
+                            for (int r = 0; r < 6; ++r)
+                                rptrs[r] = sw_buf + static_cast<std::size_t>(std::min(r0 + r, mc - 1)) * i_stride;
+                            float *const dst_mt = a_pack + static_cast<std::size_t>(mt) * a_mt_floats_dn;
+                            for (int lg = 0; lg < 16; ++lg)
+                            {
+                                const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                float *const dst_lg = dst_mt + static_cast<std::size_t>(lg) * a_lg_stride_dn;
+                                for (int step = 0; step < k_steps_dn; ++step)
+                                {
+                                    const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
+                                    float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (6u * 16u);
+#pragma GCC unroll 6
+                                    for (int r = 0; r < 6; ++r)
+                                        _mm512_store_ps(dst_step + static_cast<std::size_t>(r) * 16u,
+                                                        _mm512_loadu_ps(rptrs[r] + k_off));
+                                }
+                            }
+                        }
+                        runCoreOwnedExact6x4ProjectionAVX512<WeightType>(
+                            a_pack, a_lg_stride_dn, a_mt_floats_dn, mc,
+                            exp.w_down, d_model, intermediate, nullptr, dst_rows);
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(ep_work);
+            return true;
+        }
+
+        // Zero-gather 2-barrier tile-parallel regime (MTP verifier / small-M batches).
+        thread_local std::vector<float> sw_all_vec;
+        const std::size_t d_stride = static_cast<std::size_t>(d_model);
+        const std::size_t i_stride = static_cast<std::size_t>(intermediate);
+        const std::size_t need_i = static_cast<std::size_t>(local_route_rows) * i_stride + 16u;
+        if (sw_all_vec.size() < need_i) sw_all_vec.resize(need_i);
+        float *const sw_all = reinterpret_cast<float *>(
+            (reinterpret_cast<std::uintptr_t>(sw_all_vec.data()) + 63u) & ~std::uintptr_t(63u));
+
+        const int gu_quads_per_exp = intermediate / 4;
+        const int total_gu_quads = num_active_experts * gu_quads_per_exp;
+        const int dn_quads_per_exp = d_model / 4;
+        const int total_dn_quads = num_active_experts * dn_quads_per_exp;
+        const bool can_private_a = (d_model <= 8192);
+
+        auto tp_work = [=]()
+        {
+            // Step 1: Fused Gate + Up + exact SwiGLU directly from input_rows (1.0x DRAM W for all M_e!).
+            alignas(64) float local_a[8192];
+            int cached_tok = -1;
+#pragma omp for schedule(static)
+            for (int q = 0; q < total_gu_quads; ++q)
+            {
+                const int e = q / gu_quads_per_exp;
+                const int col0 = (q - e * gu_quads_per_exp) * 4;
+                const auto &exp = experts[e];
+                const std::size_t wo = static_cast<std::size_t>(col0) * d_stride;
+                const bool has_next = (col0 + 4 < intermediate);
+                const int *const tok_rows = expert_token_rows + exp.row_begin;
+                float *const sw_exp = sw_all + static_cast<std::size_t>(exp.row_begin) * i_stride;
+
+                int r = 0;
+                while (r < exp.row_count)
+                {
+                    const int chunk = std::min(4, exp.row_count - r);
+                    if (chunk == 1)
+                    {
+                        const int trow = tok_rows[r];
+                        const float *a_ptr = input_rows + static_cast<std::size_t>(trow) * d_stride;
+                        if (can_private_a)
+                        {
+                            if (trow != cached_tok)
+                            {
+                                std::memcpy(local_a, a_ptr, d_stride * sizeof(float));
+                                cached_tok = trow;
+                            }
+                            a_ptr = local_a;
+                        }
+                        float g4[4], u4[4];
+                        if (can_private_a)
+                        {
+                            dot1x4Exact256PrivateAAVX512<WeightType>(a_ptr, exp.w_gate, wo, d_model, g4, has_next);
+                            dot1x4Exact256PrivateAAVX512<WeightType>(a_ptr, exp.w_up, wo, d_model, u4, has_next);
+                        }
+                        else
+                        {
+                            dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(
+                                a_ptr, exp.w_gate, wo, d_model, g4);
+                            dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, false, false>(
+                                a_ptr, exp.w_up, wo, d_model, u4);
+                        }
+                        applyExactGPUAlignedSwiGLURow(
+                            g4, u4, sw_exp + static_cast<std::size_t>(r) * i_stride + col0, 4, clamp_limit);
+                    }
+                    else
+                    {
+                        const float *rptrs[4];
+                        for (int rr = 0; rr < chunk; ++rr)
+                            rptrs[rr] = input_rows + static_cast<std::size_t>(tok_rows[r + rr]) * d_stride;
+                        if (chunk == 2)
+                        {
+                            alignas(16) float g[2][4], u[2][4];
+                            if (d_model == kLanes)
+                            {
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 2>(rptrs, exp.w_gate, wo, g);
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 2>(rptrs, exp.w_up, wo, u);
+                            }
+                            else
+                            {
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 2>(rptrs, exp.w_gate, wo, d_model, g);
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 2>(rptrs, exp.w_up, wo, d_model, u);
+                            }
+                            for (int rr = 0; rr < 2; ++rr)
+                                applyExactGPUAlignedSwiGLURow(
+                                    g[rr], u[rr], sw_exp + static_cast<std::size_t>(r + rr) * i_stride + col0, 4, clamp_limit);
+                        }
+                        else if (chunk == 3)
+                        {
+                            alignas(16) float g[3][4], u[3][4];
+                            if (d_model == kLanes)
+                            {
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 3>(rptrs, exp.w_gate, wo, g);
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 3>(rptrs, exp.w_up, wo, u);
+                            }
+                            else
+                            {
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 3>(rptrs, exp.w_gate, wo, d_model, g);
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 3>(rptrs, exp.w_up, wo, d_model, u);
+                            }
+                            for (int rr = 0; rr < 3; ++rr)
+                                applyExactGPUAlignedSwiGLURow(
+                                    g[rr], u[rr], sw_exp + static_cast<std::size_t>(r + rr) * i_stride + col0, 4, clamp_limit);
+                        }
+                        else
+                        {
+                            alignas(16) float g[4][4], u[4][4];
+                            if (d_model == kLanes)
+                            {
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 4>(rptrs, exp.w_gate, wo, g);
+                                dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 4>(rptrs, exp.w_up, wo, u);
+                            }
+                            else
+                            {
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 4>(rptrs, exp.w_gate, wo, d_model, g);
+                                dotRx4Exact256GeneralPtrsAVX512<WeightType, 4>(rptrs, exp.w_up, wo, d_model, u);
+                            }
+                            for (int rr = 0; rr < 4; ++rr)
+                                applyExactGPUAlignedSwiGLURow(
+                                    g[rr], u[rr], sw_exp + static_cast<std::size_t>(r + rr) * i_stride + col0, 4, clamp_limit);
+                        }
+                    }
+                    r += chunk;
+                }
+            }
+            // Single implicit barrier publishes exact SwiGLU activations across all active experts.
+
+            // Step 2: Pooled 1.0x-DRAM down directly into final route destinations.
+            const int tid = omp_get_thread_num();
+            const int nt = std::max(1, omp_get_num_threads());
+            const int q_base = total_dn_quads / nt;
+            const int q_rem = total_dn_quads % nt;
+            int q_cur = tid * q_base + std::min(tid, q_rem);
+            const int q_end = q_cur + q_base + (tid < q_rem ? 1 : 0);
+            while (q_cur < q_end)
+            {
+                const int e = q_cur / dn_quads_per_exp;
+                const int exp_end_q = (e + 1) * dn_quads_per_exp;
+                const int slice_end_q = std::min(q_end, exp_end_q);
+                const int col_begin = (q_cur - e * dn_quads_per_exp) * 4;
+                const int col_end = (slice_end_q - e * dn_quads_per_exp) * 4;
+                const auto &exp = experts[e];
+                const float *const sw_base = sw_all + static_cast<std::size_t>(exp.row_begin) * i_stride;
+                float *const *const dst_rows = expert_down_dsts + exp.row_begin;
+
+                if (intermediate == kLanes && exp.row_count == 1)
+                {
+                    runDownK256HoldASliceAVX512<WeightType>(
+                        sw_base, exp.w_down, col_begin, col_end, d_model, dst_rows[0]);
+                }
+                else
+                {
+                    for (int col0 = col_begin; col0 < col_end; col0 += 4)
+                    {
+                        const std::size_t wo = static_cast<std::size_t>(col0) * i_stride;
+                        int r = 0;
+                        while (r < exp.row_count)
+                        {
+                            const int chunk = std::min(4, exp.row_count - r);
+                            if (chunk == 1)
+                            {
+                                float out4[4];
+                                dot1x4Exact256PrivateAAVX512<WeightType>(
+                                    sw_base + static_cast<std::size_t>(r) * i_stride,
+                                    exp.w_down, wo, intermediate, out4, col0 + 4 < d_model);
+                                std::memcpy(dst_rows[r] + col0, out4, 16u);
+                            }
+                            else
+                            {
+                                const float *rptrs[4];
+                                for (int rr = 0; rr < chunk; ++rr)
+                                    rptrs[rr] = sw_base + static_cast<std::size_t>(r + rr) * i_stride;
+                                if (chunk == 2)
+                                {
+                                    alignas(16) float out2[2][4];
+                                    if (intermediate == kLanes)
+                                        dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 2>(rptrs, exp.w_down, wo, out2);
+                                    else
+                                        dotRx4Exact256GeneralPtrsAVX512<WeightType, 2>(rptrs, exp.w_down, wo, intermediate, out2);
+                                    for (int rr = 0; rr < 2; ++rr)
+                                        std::memcpy(dst_rows[r + rr] + col0, out2[rr], 16u);
+                                }
+                                else if (chunk == 3)
+                                {
+                                    alignas(16) float out3[3][4];
+                                    if (intermediate == kLanes)
+                                        dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 3>(rptrs, exp.w_down, wo, out3);
+                                    else
+                                        dotRx4Exact256GeneralPtrsAVX512<WeightType, 3>(rptrs, exp.w_down, wo, intermediate, out3);
+                                    for (int rr = 0; rr < 3; ++rr)
+                                        std::memcpy(dst_rows[r + rr] + col0, out3[rr], 16u);
+                                }
+                                else
+                                {
+                                    alignas(16) float out44[4][4];
+                                    if (intermediate == kLanes)
+                                        dotRx4Exact256K256HoldWPtrsAVX512<WeightType, 4>(rptrs, exp.w_down, wo, out44);
+                                    else
+                                        dotRx4Exact256GeneralPtrsAVX512<WeightType, 4>(rptrs, exp.w_down, wo, intermediate, out44);
+                                    for (int rr = 0; rr < 4; ++rr)
+                                        std::memcpy(dst_rows[r + rr] + col0, out44[rr], 16u);
+                                }
+                            }
+                            r += chunk;
+                        }
+                    }
+                }
+                q_cur = slice_end_q;
+            }
+        };
+        OMP_WORKSHARE_REGION(tp_work);
         return true;
     }
 } // namespace llaminar2::gemm::bf16_avx512

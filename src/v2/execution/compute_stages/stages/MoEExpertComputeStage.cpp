@@ -3,6 +3,9 @@
  * @brief MoEExpertComputeStage core lifecycle, trace authority, and primary execution paths.
  */
 #include "MoEExpertComputeStageInternal.h"
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#include "kernels/cpu/gemm/CPUBF16BlockedGemmAVX512.h"
+#endif
 #include <chrono>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -3416,13 +3419,91 @@ namespace llaminar2
                             << params_.layer_idx << ")");
                         return false;
                     }
-                    projected = batch_projections_[0].kernel->multiply_fused_tensor(
-                        input_tensor,
-                        batch_projections_,
-                        /*m=*/1,
-                        d_model,
-                        nullptr,
-                        getWorkspace());
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (activeISALevel() >= ISALevel::AVX512 &&
+                        input_tensor && input_tensor->native_type() == TensorType::FP32 &&
+                        (d_model % 256) == 0 && (intermediate % 256) == 0 &&
+                        (d_model % 4) == 0 && (intermediate % 4) == 0 &&
+                        (cpu_canonical_rows != nullptr || static_cast<int>(scratch_down_batch_.size()) >= num_active))
+                    {
+                        thread_local std::vector<gemm::bf16_avx512::FloatingMoEOneRowExpertDesc> fp_descs;
+                        fp_descs.resize(static_cast<size_t>(num_active));
+                        TensorType common_wt = TensorType::FP32;
+                        bool all_fp16_bf16 = true;
+                        for (int i = 0; i < num_active; ++i)
+                        {
+                            const auto &info = active_experts[i];
+                            ITensorGemm *g = activeGateGemm(info.expert_id);
+                            ITensorGemm *u = activeUpGemm(info.expert_id);
+                            ITensorGemm *d = activeDownGemm(info.expert_id);
+                            ContiguousFloatingPointWeightDescriptor gd{}, ud{}, dd{};
+                            if (!g || !u || !d ||
+                                !g->exportContiguousFloatingPointWeights(gd) ||
+                                !u->exportContiguousFloatingPointWeights(ud) ||
+                                !d->exportContiguousFloatingPointWeights(dd) ||
+                                (gd.type != TensorType::BF16 && gd.type != TensorType::FP16) ||
+                                ud.type != gd.type || dd.type != gd.type ||
+                                gd.n != intermediate || gd.k != d_model ||
+                                ud.n != intermediate || ud.k != d_model ||
+                                dd.n != d_model || dd.k != intermediate ||
+                                g->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                                u->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                                d->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
+                            {
+                                all_fp16_bf16 = false;
+                                break;
+                            }
+                            if (i == 0)
+                                common_wt = gd.type;
+                            else if (gd.type != common_wt)
+                            {
+                                all_fp16_bf16 = false;
+                                break;
+                            }
+                            float *down_dst = cpu_canonical_rows
+                                ? canonical_destination(info)
+                                : scratch_down_batch_[i]->mutable_data();
+                            float *g_out = scratch_gate_batch_[info.batch_idx]->mutable_data();
+                            float *u_out = scratch_up_batch_[info.batch_idx]->mutable_data();
+                            if (!down_dst || !g_out || !u_out)
+                            {
+                                all_fp16_bf16 = false;
+                                break;
+                            }
+                            fp_descs[static_cast<size_t>(i)] = {
+                                static_cast<const uint16_t *>(gd.data),
+                                static_cast<const uint16_t *>(ud.data),
+                                static_cast<const uint16_t *>(dd.data),
+                                g_out, u_out, down_dst};
+                        }
+                        if (all_fp16_bf16)
+                        {
+                            const float clamp_lim = params_.swiglu_activation.clampsOperands()
+                                ? params_.swiglu_activation.operandLimit()
+                                : 0.0f;
+                            const bool ok = (common_wt == TensorType::BF16)
+                                ? gemm::bf16_avx512::run_floating_moe_one_row_fused_ffn_avx512<TensorType::BF16>(
+                                      input_tensor->data(), fp_descs.data(), num_active, d_model, intermediate, clamp_lim)
+                                : gemm::bf16_avx512::run_floating_moe_one_row_fused_ffn_avx512<TensorType::FP16>(
+                                      input_tensor->data(), fp_descs.data(), num_active, d_model, intermediate, clamp_lim);
+                            if (ok)
+                            {
+                                cpu_prepared_decode_completed = true;
+                                projected = true;
+                            }
+                        }
+                    }
+#endif
+                    if (!projected)
+                    {
+                        projected = batch_projections_[0].kernel->multiply_fused_tensor(
+                            input_tensor,
+                            batch_projections_,
+                            /*m=*/1,
+                            d_model,
+                            nullptr,
+                            getWorkspace());
+                    }
                 }
             }
             else
@@ -4872,6 +4953,102 @@ namespace llaminar2
         }
         else
         {
+            bool handled_floating_fused = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            const float *floating_input_rows = borrowed_transport_hidden
+                ? sparse_overlay_cpu_hidden_source_
+                : (params_.input && params_.input->native_type() == TensorType::FP32 ? params_.input->data() : nullptr);
+            if (activeISALevel() >= ISALevel::AVX512 &&
+                floating_input_rows != nullptr &&
+                !(borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_) &&
+                (d_model % 256) == 0 && (intermediate % 256) == 0 &&
+                (d_model % 4) == 0 && (intermediate % 4) == 0 &&
+                !cpu_grouped_active_experts_.empty())
+            {
+                thread_local std::vector<gemm::bf16_avx512::FloatingMoEGroupedExpertDesc> fp_experts;
+                thread_local std::vector<float *> fp_down_dsts;
+                fp_experts.resize(cpu_grouped_active_experts_.size());
+                fp_down_dsts.resize(static_cast<size_t>(local_route_rows));
+                TensorType common_wt = TensorType::FP32;
+                bool all_fp16_bf16 = true;
+                for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
+                {
+                    const int expert_id = cpu_grouped_active_experts_[idx];
+                    const int expert_begin = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
+                    const int expert_end = cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id) + 1u];
+                    ITensorGemm *g = activeGateGemm(expert_id);
+                    ITensorGemm *u = activeUpGemm(expert_id);
+                    ITensorGemm *d = activeDownGemm(expert_id);
+                    ContiguousFloatingPointWeightDescriptor gd{}, ud{}, dd{};
+                    if (!g || !u || !d ||
+                        !g->exportContiguousFloatingPointWeights(gd) ||
+                        !u->exportContiguousFloatingPointWeights(ud) ||
+                        !d->exportContiguousFloatingPointWeights(dd) ||
+                        (gd.type != TensorType::BF16 && gd.type != TensorType::FP16) ||
+                        ud.type != gd.type || dd.type != gd.type ||
+                        gd.n != intermediate || gd.k != d_model ||
+                        ud.n != intermediate || ud.k != d_model ||
+                        dd.n != d_model || dd.k != intermediate ||
+                        g->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                        u->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE ||
+                        d->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
+                    {
+                        all_fp16_bf16 = false;
+                        break;
+                    }
+                    if (idx == 0)
+                        common_wt = gd.type;
+                    else if (gd.type != common_wt)
+                    {
+                        all_fp16_bf16 = false;
+                        break;
+                    }
+                    fp_experts[idx] = {
+                        static_cast<const uint16_t *>(gd.data),
+                        static_cast<const uint16_t *>(ud.data),
+                        static_cast<const uint16_t *>(dd.data),
+                        expert_begin,
+                        expert_end - expert_begin};
+                }
+                if (all_fp16_bf16)
+                {
+                    for (int ep = 0; ep < local_route_rows; ++ep)
+                    {
+                        const int local_slot = cpu_grouped_expert_local_slots_[static_cast<size_t>(ep)];
+                        float *destination = nullptr;
+                        if (packed_canonical_records)
+                        {
+                            destination = canonical_moe_route_record::record(
+                                canonical_routes, static_cast<size_t>(local_slot), d_model);
+                        }
+                        else if (canonical_routes)
+                        {
+                            const auto &slot = cpu_grouped_route_slots_[static_cast<size_t>(local_slot)];
+                            const auto flat_slot = static_cast<size_t>(slot.row) * top_k + slot.route;
+                            destination = canonical_routes + flat_slot * d_model;
+                        }
+                        else
+                        {
+                            destination = grouped_route_outputs.data() + static_cast<size_t>(local_slot) * d_model;
+                        }
+                        fp_down_dsts[static_cast<size_t>(ep)] = destination;
+                    }
+                    const float clamp_lim = params_.swiglu_activation.clampsOperands()
+                        ? params_.swiglu_activation.operandLimit()
+                        : 0.0f;
+                    handled_floating_fused = (common_wt == TensorType::BF16)
+                        ? gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::BF16>(
+                              floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
+                              cpu_grouped_token_indices_.data(), fp_down_dsts.data(),
+                              local_route_rows, d_model, intermediate, clamp_lim)
+                        : gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::FP16>(
+                              floating_input_rows, fp_experts.data(), static_cast<int>(fp_experts.size()),
+                              cpu_grouped_token_indices_.data(), fp_down_dsts.data(),
+                              local_route_rows, d_model, intermediate, clamp_lim);
+                }
+            }
+#endif
+            if (!handled_floating_fused)
             for (int expert_id : cpu_grouped_active_experts_)
             {
                 const int expert_begin =
