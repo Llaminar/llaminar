@@ -1369,7 +1369,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
         core_.activeForwardInputConstruction() && core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
         core_.modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
-    const bool standaloneFrontier = kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier;
+    // The programs and the arithmetic of the last layer follow its place alone. A drafter only moves the cache frontier behind its
+    // own context; if it also changed this layer's sum, the same prompt would get other logits with a drafter than without.
+    const bool terminalLayer = kv_cache && device.is_gpu() && layer_idx == terminal_layer;
+    const bool standaloneFrontier = terminalLayer && !pairedFrontier;
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     const GraphComposer composer(graph);
     std::optional<deepseek4::DecodeIngressRegion> ingress;
@@ -1397,7 +1400,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         });
         return formats;
     };
-    const bool interiorWo = splitWo && !standaloneFrontier;
+    const bool interiorWo = splitWo && !terminalLayer;
     if (countedTP)
     {
         const auto family = countedRoutedArithmetic();
@@ -1432,7 +1435,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 // The original stripe consumes FP32 heads even on an interior
                 // grouped layer. No BF16 sum or rank-major shortlist is bound.
                 if (!splitWo) return Cut::JoinedNativeGrouped;
-                if (standaloneFrontier) return policy.ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow;
+                if (terminalLayer) return policy.ratio ? Cut::JoinedDecoded : Cut::JoinedTerminalWindow;
                 return policy.ratio ? Cut::JoinedInteriorDecoded : Cut::JoinedWindow;
             }
             if (direct)
