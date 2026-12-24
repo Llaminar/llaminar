@@ -46,7 +46,7 @@ on 160 frozen-history rows; rounding exchanges shortlist entries.
 
 Limits: with `--mtp-terminal-head-policy mirrored-full-vocabulary` the 16,384-row prefill graph no
 longer fits beside the planes (largest graph 4,096 rows, logits identical). Not measured: 2K, 64K,
-512-row timing. Movement was [timed and does not yet pay](DEEPSEEK_V4.md#expert-movement-on-mixed-placement-timed-2026-12-23).
+512-row timing. Movement: [timed, test not passed](DEEPSEEK_V4.md#expert-movement-on-mixed-placement-timed-2026-12-23).
 The step is 2.85 ms above the 90% limit.
 
 ## Where a step spends its time (Dec 23)
