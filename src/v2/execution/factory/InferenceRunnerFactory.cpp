@@ -2162,7 +2162,7 @@ namespace llaminar2
             }
             else
             {
-                const std::string tied_lm_head_source = tp_config ? "output.weight" : "token_embd.weight";
+                const std::string tied_lm_head_source = tp_config && !device.is_cpu() ? "output.weight" : "token_embd.weight";
                 plan.add(makeSingleDeviceRequirement(
                     weight_mgr,
                     "output.weight",
