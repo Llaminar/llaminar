@@ -241,6 +241,12 @@ namespace llaminar2::deepseek4::decode_flow
         DSV4_FLOW_HD unsigned firstJob() const noexcept { return attention > early + kRowBlocks ? attention : early + kRowBlocks; }
         static constexpr unsigned kFoldBlocks = 128, kJobs = 5u + kFoldBlocks;
         /**
+         * Output blocks behind the single jobs. Without a shortlist nothing on the critical path reads the state of the compressors. These blocks project it
+         * after query B, while they would wait for the merged heads. With a shortlist the row blocks do it at once, because the scores need the head weights.
+         */
+        static constexpr unsigned kStateBlocks = kOutputBlocks - kJobs;
+        static_assert(kStateBlocks >= kRowBlocks); // The rings are sized for this many.
+        /**
          * @return Columns of the output projection for block @p b. The attention blocks are idle while the low-rank row is formed and load a whole panel in that
          * time. The output blocks can only start to load when their share of that row is done, so they get half a panel or nothing.
          */
