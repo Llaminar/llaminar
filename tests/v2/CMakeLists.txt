@@ -11244,7 +11244,8 @@ if(HAVE_CUDA)
 endif()
 
 add_executable(v2_test_deepseek4_drafter_manifest_contract
-    unit/models/deepseek4/Test__DeepSeekV4DrafterManifestContract.cpp)
+    unit/models/deepseek4/Test__DeepSeekV4DrafterManifestContract.cpp
+    unit/kernels/deepseek4/Test__DeepSeekV4DrafterHalfPlanes.cpp)
 target_link_libraries(v2_test_deepseek4_drafter_manifest_contract PRIVATE llaminar2_core GTest::gtest_main)
 add_v2_test(V2_Integration_DeepSeekV4DrafterManifestContract
     COMMAND $<TARGET_FILE:v2_test_deepseek4_drafter_manifest_contract>
