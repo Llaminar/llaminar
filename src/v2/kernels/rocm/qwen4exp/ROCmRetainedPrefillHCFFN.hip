@@ -40,6 +40,15 @@ const void *prefillHCFFNShardHomB2Function(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardIQ1Function(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardFlexIQ12Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardFlexIQ23Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardFlexQ4Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardFlexQ58Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardFloatFunction(bool short_chunk, bool floating_routed) noexcept;
 const void *prefillHCFFNShardGenFunction(bool short_chunk) noexcept;
 
 namespace
@@ -110,12 +119,13 @@ std::size_t retainedROCmPrefillHCFFNScratchBytes(
     int num_experts,
     int top_k,
     int routed_intermediate,
-    int shared_intermediate) noexcept
+    int shared_intermediate,
+    bool floating_routed) noexcept
 {
     return computeScratchLayout(
         row_capacity, hidden, low_rank, num_experts,
         top_k, routed_intermediate, shared_intermediate,
-        deviceNeedsRoutedFP32GateUpScratch(-1)).total_bytes;
+        deviceNeedsRoutedFP32GateUpScratch(-1), floating_routed).total_bytes;
 }
 
 hipError_t prepareROCmRetainedPrefillHCFFN(
@@ -152,9 +162,21 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
         return hipErrorInvalidValue;
 
-    if (!invocation.runtime_layer &&
-        (!invocation.direct_gate_descs || !invocation.direct_up_descs || !invocation.direct_down_descs))
-        return hipErrorInvalidValue;
+    const bool floating_routed = deviceMoEWeightFormatIsFloating(invocation.routed_weight_format);
+    if (!invocation.runtime_layer)
+    {
+        if (floating_routed)
+        {
+            if (!invocation.direct_floating_gate_descs ||
+                !invocation.direct_floating_up_descs ||
+                !invocation.direct_floating_down_descs)
+                return hipErrorInvalidValue;
+        }
+        else if (!invocation.direct_gate_descs || !invocation.direct_up_descs || !invocation.direct_down_descs)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
 
     // 32-bit saddr byte offsets require each single activation/weight matrix span <= UINT32_MAX.
     const auto fitsU32 = [](std::size_t a, std::size_t b) noexcept {
@@ -171,11 +193,11 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
 
     const int H = invocation.hidden;
     const int R = invocation.low_rank;
-    if (!isQuantisedOperandValid(invocation.hc_down, R, 4 * H) ||
-        !isQuantisedOperandValid(invocation.hc_up, 4 * H, R) ||
-        !isQuantisedOperandValid(invocation.shared_gate, invocation.shared_intermediate, H) ||
-        !isQuantisedOperandValid(invocation.shared_up, invocation.shared_intermediate, H) ||
-        !isQuantisedOperandValid(invocation.shared_down, H, invocation.shared_intermediate) ||
+    if (!isFloatingOrQuantisedValid(invocation.hc_down, R, 4 * H, false) ||
+        !isFloatingOrQuantisedValid(invocation.hc_up, 4 * H, R, false) ||
+        !isFloatingOrQuantisedValid(invocation.shared_gate, invocation.shared_intermediate, H, false) ||
+        !isFloatingOrQuantisedValid(invocation.shared_up, invocation.shared_intermediate, H, false) ||
+        !isFloatingOrQuantisedValid(invocation.shared_down, H, invocation.shared_intermediate, false) ||
         !isFloatingOrQuantisedValid(invocation.hc_injection, 4, 4 * H, true))
         return hipErrorInvalidValue;
 
@@ -205,7 +227,7 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     const ScratchLayout L = computeScratchLayout(
         invocation.row_capacity, H, R, invocation.num_experts,
         invocation.top_k, invocation.routed_intermediate, invocation.shared_intermediate,
-        deviceNeedsRoutedFP32GateUpScratch(device));
+        deviceNeedsRoutedFP32GateUpScratch(device), floating_routed);
     if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
         return hipErrorInvalidValue;
 
@@ -245,22 +267,48 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     const bool short_chunk = (sealed.row_capacity <= 128);
     const std::uint64_t gu_mask = sealed.routed_gate_up_codebook_mask;
     const std::uint64_t dn_mask = sealed.routed_down_codebook_mask;
-    const PrefillHCFFNCodebookShard shard = selectPrefillHCFFNCodebookShard(
-        sealed.hc_down.quantised.codebook_id,
-        sealed.hc_up.quantised.codebook_id,
-        sealed.shared_gate.quantised.codebook_id,
-        sealed.shared_up.quantised.codebook_id,
-        sealed.shared_down.quantised.codebook_id,
-        gu_mask,
-        dn_mask,
-        (!sealed.skip_hc_prefix && sealed.hc_injection.encoding == WeightEncoding::NativeQuantised),
-        sealed.router_weights.encoding == WeightEncoding::NativeQuantised,
-        sealed.router_weights.encoding == WeightEncoding::NativeQuantised
-            ? sealed.router_weights.quantised.codebook_id
-            : 19,
-        sealed.hc_injection.encoding == WeightEncoding::NativeQuantised
-            ? sealed.hc_injection.quantised.codebook_id
-            : -1);
+    const bool has_floating_main =
+        floating_routed ||
+        (sealed.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+        (sealed.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+        (!sealed.hc_up_two_term) ||
+        (sealed.shared_gate.encoding != WeightEncoding::NativeQuantised) ||
+        (sealed.shared_up.encoding != WeightEncoding::NativeQuantised) ||
+        (sealed.shared_down.encoding != WeightEncoding::NativeQuantised);
+    const auto isQ8OrFloat = [](const MatrixOperand &op) noexcept {
+        return op.encoding != WeightEncoding::NativeQuantised || op.quantised.codebook_id == 19;
+    };
+    const bool float_shard_ok =
+        has_floating_main &&
+        isQ8OrFloat(sealed.hc_down) &&
+        isQ8OrFloat(sealed.hc_up) &&
+        isQ8OrFloat(sealed.hc_injection) &&
+        isQ8OrFloat(sealed.router_weights) &&
+        isQ8OrFloat(sealed.shared_gate) &&
+        isQ8OrFloat(sealed.shared_up) &&
+        isQ8OrFloat(sealed.shared_down) &&
+        (floating_routed || (gu_mask == (std::uint64_t{1} << 19) && dn_mask == (std::uint64_t{1} << 19)));
+    if (has_floating_main && !float_shard_ok)
+        return hipErrorInvalidValue;
+
+    const PrefillHCFFNCodebookShard shard = float_shard_ok
+        ? PrefillHCFFNCodebookShard::ShardFloat
+        : selectPrefillHCFFNCodebookShard(
+              sealed.hc_down.quantised.codebook_id,
+              sealed.hc_up.quantised.codebook_id,
+              sealed.shared_gate.quantised.codebook_id,
+              sealed.shared_up.quantised.codebook_id,
+              sealed.shared_down.quantised.codebook_id,
+              gu_mask,
+              dn_mask,
+              (!sealed.skip_hc_prefix && sealed.hc_injection.encoding == WeightEncoding::NativeQuantised),
+              sealed.router_weights.encoding == WeightEncoding::NativeQuantised,
+              sealed.router_weights.encoding == WeightEncoding::NativeQuantised
+                  ? sealed.router_weights.quantised.codebook_id
+                  : 19,
+              sealed.hc_injection.encoding == WeightEncoding::NativeQuantised
+                  ? sealed.hc_injection.quantised.codebook_id
+                  : -1);
 
     const void *fn = nullptr;
     switch (shard)
@@ -303,6 +351,21 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         break;
     case PrefillHCFFNCodebookShard::ShardIQ1:
         fn = prefillHCFFNShardIQ1Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardFlexIQ12:
+        fn = prefillHCFFNShardFlexIQ12Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardFlexIQ23:
+        fn = prefillHCFFNShardFlexIQ23Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardFlexQ4:
+        fn = prefillHCFFNShardFlexQ4Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardFlexQ58:
+        fn = prefillHCFFNShardFlexQ58Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardFloat:
+        fn = prefillHCFFNShardFloatFunction(short_chunk, floating_routed);
         break;
     case PrefillHCFFNCodebookShard::GeneralCompat:
         break;

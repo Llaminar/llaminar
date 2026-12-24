@@ -42,8 +42,6 @@
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
-#include <hip/hip_runtime_api.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -182,6 +180,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         GDNProjectionStage::Params gdn_proj;
@@ -252,6 +251,12 @@ namespace
             {
                 addOut(decl_.hc_up.hc_residual_down->activated,
                     decl_.hc_up.hc_residual_down->buffer, m * R * sizeof(float));
+            }
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor &&
+                     decl_.hc_activation->output.tensor != decl_.hc_down.C)
+            {
+                addOut(decl_.hc_activation->output.tensor,
+                    decl_.hc_activation->output.buffer, m * R * sizeof(float));
             }
             addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, m * 4u * H * sizeof(float));
             addOut(decl_.read.output.tensor, decl_.read.output.buffer, m * H * sizeof(float));
@@ -592,27 +597,31 @@ namespace
                 inv.hc.injection_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.injection->C)->gpu_data_ptr());
             }
             require(exportVerifierOperand(eng_down_, decl_.low_rank, decl_.low_rank, 4 * decl_.hidden,
-                        false, std::nullopt, inv.hc.hc_down),
+                        true, std::nullopt, inv.hc.hc_down),
                 "RetainedROCmGroupedVerifierGDN unsupported hc_down operand");
+            const bool two_term_up = decl_.hc_up.hc_residual_down.has_value();
+            require(exportVerifierOperand(eng_up_, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank,
+                        true, std::nullopt, inv.hc.hc_up, two_term_up),
+                "RetainedROCmGroupedVerifierGDN unsupported hc_up operand");
+            inv.hc.two_term_up = two_term_up &&
+                (inv.hc.hc_up.encoding == common::WeightEncoding::NativeQuantised);
             inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
             inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
-                ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-                       ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-                       : inv.hc.raw_down_out)
+                ? (decl_.hc_activation
+                       ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+                       : ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                              ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                              : inv.hc.raw_down_out))
                 : nullptr;
-
-            require(exportVerifierOperand(eng_up_, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank,
-                        false, std::nullopt, inv.hc.hc_up, true),
-                "RetainedROCmGroupedVerifierGDN unsupported hc_up operand");
             inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
             inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
             inv.hc.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
             require(exportVerifierOperand(eng_qkv_, decl_.gdn_proj.n_qkv, decl_.gdn_proj.n_qkv, decl_.hidden,
-                        false, std::nullopt, inv.w_qkv),
+                        true, std::nullopt, inv.w_qkv),
                 "RetainedROCmGroupedVerifierGDN unsupported w_qkv operand");
             require(exportVerifierOperand(eng_z_, decl_.gdn_proj.n_z, decl_.gdn_proj.n_z, decl_.hidden,
-                        false, std::nullopt, inv.w_z),
+                        true, std::nullopt, inv.w_z),
                 "RetainedROCmGroupedVerifierGDN unsupported w_z operand");
             require(exportVerifierOperand(eng_a_, decl_.gdn_proj.n_a, decl_.gdn_proj.n_a, decl_.hidden,
                         true, std::nullopt, inv.w_a),
@@ -652,7 +661,7 @@ namespace
             inv.use_qk_l2norm = decl_.rec.use_qk_l2norm;
 
             require(exportVerifierOperand(eng_out_, decl_.hidden, decl_.hidden, decl_.gdn_proj.n_z,
-                        false, std::nullopt, inv.w_out),
+                        true, std::nullopt, inv.w_out),
                 "RetainedROCmGroupedVerifierGDN unsupported ssm_out operand");
             inv.attn_proj_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.out_proj.C)->gpu_data_ptr());
             if (decl_.inline_out_peer_push)
@@ -776,6 +785,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                info.addOutput("hc_activated_down", decl_.hc_activation->output.tensor,
+                               static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
             if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
                 info.addOutput("hc_read_logits", up_t,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(4 * decl_.hidden));
@@ -809,6 +821,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
                         decl_.hc_up.hc_residual_down->buffer);
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_activation->output.tensor,
+                        decl_.hc_activation->output.buffer);
             if (decl_.hc_up.c_buffer_id)
                 addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
             auto obs = FullNativeHCFFNOutputDemand::none();
@@ -918,12 +933,13 @@ namespace
         std::string previous_write;
         std::string branch_norm;
         std::string down;
+        std::string activation;
         std::string up;
         std::string read;
         std::string injection;
     };
 
-    /** @brief Discover a verifier HC read region (allows force_decode_equivalent_verifier_prefill). */
+    /** @brief Discover a verifier HC read region (allows force_decode_equivalent_verifier_prefill and FloatingNative read_activation). */
     bool discoverVerifierHCReadRegion(
         const ComputeGraph &graph,
         const std::string &previous_write,
@@ -936,9 +952,10 @@ namespace
         const auto *read_op = read_prim ? std::get_if<Primitive::ResidualRead>(&read_prim->getParams().operation) : nullptr;
         if (!read_op) return false;
 
-        std::string norm_name, up_name, down_name, inj_name;
+        std::string norm_name, up_name, act_name, down_name, inj_name;
         const Primitive *norm_prim = nullptr;
         const GEMMStage *up_stage = nullptr;
+        const Primitive *act_prim = nullptr;
         const GEMMStage *down_stage = nullptr;
         for (const auto &dep : read_node->dependencies)
         {
@@ -968,12 +985,39 @@ namespace
         for (const auto &dep : up_node->dependencies)
         {
             const auto *node = graph.getNode(dep);
-            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
-            if (gemm && gemm->getParams().C == up_stage->getParams().A)
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
             {
-                if (down_stage) return false;
+                if (down_stage || act_prim) return false;
                 down_stage = gemm;
                 down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<Primitive::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<Primitive::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
             }
         }
         if (!down_stage) return false;
@@ -992,7 +1036,7 @@ namespace
                 inj_name = name;
             }
         }
-        out = {previous_write, norm_name, down_name, up_name, read_name, inj_name};
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
         return true;
     }
 
@@ -1064,9 +1108,23 @@ bool lowerRetainedROCmGroupedVerifierGDN(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != pp.m ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != pp.m || up.m != pp.m || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * pp.k || up.n != 4 * pp.k || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -1251,14 +1309,14 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         return false;
     }
 
-    // Verify all prepared weight operands have canonical serial-M1 schedules
-    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, 4 * pp.k, false) ||
-        !isSupportedEngine(up.prepared_store, up.prepared_ref, pp.device_id, 4 * pp.k, dp.n, false, true) ||
-        !isSupportedEngine(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, false) ||
-        !isSupportedEngine(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, false) ||
+    // Verify all prepared weight operands have canonical serial-M1 schedules (or BF16/FP16/FP32)
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, 4 * pp.k, true) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, pp.device_id, 4 * pp.k, dp.n, true, two_term_up) ||
+        !isSupportedEngine(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, true) ||
+        !isSupportedEngine(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, true) ||
         !isSupportedEngine(pp.prepared_store, pp.prepared_ref_a, pp.device_id, pp.n_a, pp.k, true) ||
         !isSupportedEngine(pp.prepared_store, pp.prepared_ref_b, pp.device_id, pp.n_b, pp.k, true) ||
-        !isSupportedEngine(op.prepared_store, op.prepared_ref, pp.device_id, pp.k, pp.n_z, false))
+        !isSupportedEngine(op.prepared_store, op.prepared_ref, pp.device_id, pp.k, pp.n_z, true))
     {
         return false;
     }
@@ -1292,6 +1350,7 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         .branch_norm = *norm_op,
         .injection = std::move(inj_params),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .gdn_proj = pp,
@@ -1326,33 +1385,69 @@ bool lowerRetainedROCmGroupedVerifierGDN(
         common::VerifierMatrixOperand op_hcd{}, op_hcu{}, op_qkv{}, op_z{}, op_a{}, op_b{}, op_out{}, op_inj{};
         bool inj_ok = !inj_params.has_value();
         if (inj_params && expOp(inj_params->prepared_store, inj_params->prepared_ref, 4, 4 * pp.k, true, false, op_inj))
-            inj_ok = (op_inj.encoding == common::WeightEncoding::FP32);
+            inj_ok = (op_inj.encoding == common::WeightEncoding::FP32 ||
+                      op_inj.encoding == common::WeightEncoding::BF16 ||
+                      op_inj.encoding == common::WeightEncoding::FP16 ||
+                      (op_inj.encoding == common::WeightEncoding::NativeQuantised &&
+                       op_inj.quantised.codebook_id == 19));
+        auto isFloatEnc = [](common::WeightEncoding e) noexcept {
+            return e == common::WeightEncoding::BF16 || e == common::WeightEncoding::FP16 ||
+                   e == common::WeightEncoding::FP32;
+        };
+        auto isQ8OrFloat = [&](const common::VerifierMatrixOperand &o) noexcept {
+            return isFloatEnc(o.encoding) ||
+                   (o.encoding == common::WeightEncoding::NativeQuantised && o.quantised.codebook_id == 19);
+        };
         if (inj_ok &&
-            expOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * pp.k, false, false, op_hcd) &&
-            expOp(up.prepared_store, up.prepared_ref, 4 * pp.k, dp.n, false, true, op_hcu) &&
-            expOp(pp.prepared_store, pp.prepared_ref_qkv, pp.n_qkv, pp.k, false, false, op_qkv) &&
-            expOp(pp.prepared_store, pp.prepared_ref_z, pp.n_z, pp.k, false, false, op_z) &&
+            expOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * pp.k, true, false, op_hcd) &&
+            expOp(up.prepared_store, up.prepared_ref, 4 * pp.k, dp.n, true, two_term_up, op_hcu) &&
+            expOp(pp.prepared_store, pp.prepared_ref_qkv, pp.n_qkv, pp.k, true, false, op_qkv) &&
+            expOp(pp.prepared_store, pp.prepared_ref_z, pp.n_z, pp.k, true, false, op_z) &&
             expOp(pp.prepared_store, pp.prepared_ref_a, pp.n_a, pp.k, true, false, op_a) &&
             expOp(pp.prepared_store, pp.prepared_ref_b, pp.n_b, pp.k, true, false, op_b) &&
-            expOp(op.prepared_store, op.prepared_ref, pp.k, pp.n_z, false, false, op_out) &&
-            op_hcd.quantised.codebook_id == 19 && op_hcd.k_partitions == 16 &&
-            op_hcu.quantised.codebook_id == 19 && op_hcu.k_partitions == 1 &&
-            op_qkv.k_partitions == 16 && op_z.k_partitions == 16 && op_out.k_partitions == 16 &&
-            op_a.encoding == op_b.encoding)
+            expOp(op.prepared_store, op.prepared_ref, pp.k, pp.n_z, true, false, op_out))
         {
-            const bool ab_float = (op_a.encoding == common::WeightEncoding::FP16 || op_a.encoding == common::WeightEncoding::FP32);
-            const bool ab_q8 = (op_a.encoding == common::WeightEncoding::NativeQuantised && op_a.quantised.codebook_id == 19);
-            const int qcb = op_qkv.quantised.codebook_id;
-            const int zcb = op_z.quantised.codebook_id;
-            const int ocb = op_out.quantised.codebook_id;
-            const bool cb_ok = (pp.k == 2048)
-                ? ((ab_float && ((qcb == 19 && zcb == 19 && ocb == 19) || (qcb == 8 && zcb == 8 && ocb == 19))) ||
-                   (ab_q8 && ((qcb == 19 && zcb == 19 && ocb == 19) || (qcb == 8 && zcb == 8 && ocb == 19))))
-                : ((ab_float && ((qcb == 19 && zcb == 19 && (ocb == 19 || ocb == 8)) ||
-                                 (qcb == 8 && zcb == 8 && (ocb == 19 || ocb == 8)) ||
-                                 (qcb == 19 && zcb == 8 && ocb == 19) ||
-                                 (qcb == 7 && zcb == 8 && (ocb == 19 || ocb == 7)))) ||
-                   (ab_q8 && qcb == 19 && zcb == 19 && ocb == 19));
+            const bool any_float_main =
+                isFloatEnc(op_hcd.encoding) || isFloatEnc(op_hcu.encoding) ||
+                isFloatEnc(op_qkv.encoding) || isFloatEnc(op_z.encoding) || isFloatEnc(op_out.encoding);
+            const bool float_shard_ok =
+                (pp.k == 2048) && any_float_main &&
+                isQ8OrFloat(op_hcd) && isQ8OrFloat(op_hcu) &&
+                isQ8OrFloat(op_qkv) && isQ8OrFloat(op_z) && isQ8OrFloat(op_out) &&
+                isQ8OrFloat(op_a) && isQ8OrFloat(op_b);
+            bool quant_shard_ok = false;
+            if (!any_float_main && two_term_up &&
+                op_hcd.encoding == common::WeightEncoding::NativeQuantised &&
+                op_hcu.encoding == common::WeightEncoding::NativeQuantised &&
+                op_qkv.encoding == common::WeightEncoding::NativeQuantised &&
+                op_z.encoding == common::WeightEncoding::NativeQuantised &&
+                op_out.encoding == common::WeightEncoding::NativeQuantised &&
+                op_hcd.quantised.codebook_id == 19 && op_hcd.k_partitions == 16 &&
+                (op_hcu.quantised.codebook_id == 19 ||
+                 (pp.k == 2048 &&
+                  (op_hcu.quantised.codebook_id == 5 || op_hcu.quantised.codebook_id == 7 ||
+                   op_hcu.quantised.codebook_id == 8))) &&
+                op_hcu.k_partitions == 1 &&
+                op_qkv.k_partitions == 16 && op_z.k_partitions == 16 && op_out.k_partitions == 16 &&
+                op_a.encoding == op_b.encoding)
+            {
+                const bool ab_float = (op_a.encoding == common::WeightEncoding::FP16 || op_a.encoding == common::WeightEncoding::FP32);
+                const bool ab_q8 = (op_a.encoding == common::WeightEncoding::NativeQuantised && op_a.quantised.codebook_id == 19);
+                const int qcb = op_qkv.quantised.codebook_id;
+                const int zcb = op_z.quantised.codebook_id;
+                const int ocb = op_out.quantised.codebook_id;
+                const auto isQ4568 = [](int cb) noexcept {
+                    return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+                };
+                quant_shard_ok = (pp.k == 2048)
+                    ? ((ab_float || ab_q8) && isQ4568(qcb) && isQ4568(zcb) && isQ4568(ocb))
+                    : ((ab_float && ((qcb == 19 && zcb == 19 && (ocb == 19 || ocb == 8)) ||
+                                     (qcb == 8 && zcb == 8 && (ocb == 19 || ocb == 8)) ||
+                                     (qcb == 19 && zcb == 8 && ocb == 19) ||
+                                     (qcb == 7 && zcb == 8 && (ocb == 19 || ocb == 7)))) ||
+                       (ab_q8 && qcb == 19 && zcb == 19 && ocb == 19));
+            }
+            const bool cb_ok = float_shard_ok || quant_shard_ok;
             if (cb_ok)
             {
                 const auto consumers = graph.directConsumersOf(out_proj_name);
@@ -1412,6 +1507,7 @@ bool lowerRetainedROCmGroupedVerifierGDN(
     if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
     members.push_back(composer.ref(region.branch_norm));
     members.push_back(composer.ref(region.down));
+    if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
     members.push_back(composer.ref(region.up));
     members.push_back(composer.ref(region.read));
     if (!region.injection.empty()) members.push_back(composer.ref(region.injection));

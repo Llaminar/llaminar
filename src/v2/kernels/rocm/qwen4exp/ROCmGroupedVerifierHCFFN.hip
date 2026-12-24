@@ -37,7 +37,17 @@ namespace detail
     const void *getHCFFNVerifierM1TP4Qwen4KernelFast(bool router_fp16, int r_gu, int r_dn) noexcept;
     const void *getHCFFNVerifierM1SingleQwen4KernelFast(bool router_fp16, int r_gu, int r_dn) noexcept;
     bool isHCFFNVerifierM1TP4Qwen4KernelFast(const void *fn) noexcept;
+    const void *getHCFFNVerifierM1Qwen4FlexLowKernel(int fr, int r_gu, int r_dn) noexcept;
+    bool isHCFFNVerifierM1TP4Qwen4FlexLowKernel(const void *fn) noexcept;
+    const void *getHCFFNVerifierM1Qwen4FlexMidAKernel(int fr, int r_gu, int r_dn) noexcept;
+    bool isHCFFNVerifierM1TP4Qwen4FlexMidAKernel(const void *fn) noexcept;
+    const void *getHCFFNVerifierM1Qwen4FlexMidBKernel(int fr, int r_gu, int r_dn) noexcept;
+    bool isHCFFNVerifierM1TP4Qwen4FlexMidBKernel(const void *fn) noexcept;
+    const void *getHCFFNVerifierKernelShardFlexIQ12(int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardFlexIQ23(int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardFlexQ48(int r_gu, int r_dn) noexcept;
     const void *getHCFFNVerifierM1Q4KernelFast() noexcept;
+    const void *getHCFFNVerifierKernelShardFloat(bool floating_routed) noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
@@ -62,6 +72,20 @@ namespace
     {
         needs_iq = false;
         uses_compat = false;
+        const bool floating_routed = deviceMoEWeightFormatIsFloating(inv.routed_weight_format);
+        const bool has_floating_main =
+            floating_routed ||
+            (inv.hc.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.hc.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+            (!inv.hc.two_term_up) ||
+            (inv.shared_gate.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.shared_up.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.shared_down.encoding != WeightEncoding::NativeQuantised);
+        if (has_floating_main)
+        {
+            needs_iq = true;
+            return detail::getHCFFNVerifierKernelShardFloat(floating_routed);
+        }
         const bool inj_ok =
             inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
             inv.hc.injection.quantised.codebook_id == 19;
@@ -140,10 +164,13 @@ namespace
              inv.hc.injection.k_partitions == 16) ||
             (inv.hc.injection.encoding == WeightEncoding::FP32 &&
              inv.hc.injection.n == 4 && inv.hc.injection.k == 8192);
+        const auto isQ4568 = [](int cb) noexcept {
+            return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+        };
         if (arch_major == 9 && warp_size == 64 && cu_count == 60 &&
             inv.row_capacity == 1 &&
             inv.hc.hidden == 2048 && inv.hc.low_rank == 256 &&
-            hcd == 19 && hcu == 19 &&
+            hcd == 19 && isQ4568(hcu) &&
             inv.hc.hc_down.k_partitions == 16 && inv.hc.hc_up.k_partitions == 1 &&
             inj_m1q4_ok &&
             inv.num_experts == 256 && inv.top_k == 8 &&
@@ -151,7 +178,7 @@ namespace
              inv.router_weights.encoding == WeightEncoding::FP32) &&
             inv.router_weights.n == 256 && inv.router_weights.k == 2048 &&
             inv.shared_gate_inp != nullptr &&
-            sh_g == 19 && sh_u == 19 && sh_d == 19 &&
+            isQ4568(sh_g) && isQ4568(sh_u) && isQ4568(sh_d) &&
             ((inv.routed_intermediate == 128 && inv.shared_intermediate == 128 &&
               (inv.routed_down_k_partitions == 1 || inv.routed_down_k_partitions >= 4) &&
               (inv.shared_down.k_partitions == 1 || inv.shared_down.k_partitions >= 4)) ||
@@ -162,12 +189,24 @@ namespace
             inv.routed_gate_k_partitions == 16 && inv.routed_up_k_partitions == 16 &&
             inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16)
         {
-            const bool rfp16 = (inv.router_weights.encoding == WeightEncoding::FP16);
-            if (const void *q4_fn = (inv.routed_intermediate == 128)
-                    ? detail::getHCFFNVerifierM1TP4Qwen4KernelFast(rfp16, r_gu, r_dn)
-                    : detail::getHCFFNVerifierM1SingleQwen4KernelFast(rfp16, r_gu, r_dn))
+            if (hcu == 19 && sh_g == 19 && sh_u == 19 && sh_d == 19)
             {
-                return q4_fn;
+                const bool rfp16 = (inv.router_weights.encoding == WeightEncoding::FP16);
+                if (const void *q4_fn = (inv.routed_intermediate == 128)
+                        ? detail::getHCFFNVerifierM1TP4Qwen4KernelFast(rfp16, r_gu, r_dn)
+                        : detail::getHCFFNVerifierM1SingleQwen4KernelFast(rfp16, r_gu, r_dn))
+                {
+                    return q4_fn;
+                }
+            }
+            const int fr = inv.routed_intermediate;
+            const void *flex_m1 = detail::getHCFFNVerifierM1Qwen4FlexLowKernel(fr, r_gu, r_dn);
+            if (!flex_m1) flex_m1 = detail::getHCFFNVerifierM1Qwen4FlexMidAKernel(fr, r_gu, r_dn);
+            if (!flex_m1) flex_m1 = detail::getHCFFNVerifierM1Qwen4FlexMidBKernel(fr, r_gu, r_dn);
+            if (flex_m1)
+            {
+                needs_iq = true;
+                return flex_m1;
             }
         }
 
@@ -262,6 +301,23 @@ namespace
                 }
             }
         }
+        const bool inj_flex_ok =
+            inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+            isQ4568(inv.hc.injection.quantised.codebook_id);
+        if (inj_flex_ok &&
+            isQ4568(hcd) && isQ4568(hcu) &&
+            isQ4568(sh_g) && isQ4568(sh_u) && isQ4568(sh_d) &&
+            r_gu >= 0 && r_dn >= 0)
+        {
+            const void *flex_fn = detail::getHCFFNVerifierKernelShardFlexIQ12(r_gu, r_dn);
+            if (!flex_fn) flex_fn = detail::getHCFFNVerifierKernelShardFlexIQ23(r_gu, r_dn);
+            if (!flex_fn) flex_fn = detail::getHCFFNVerifierKernelShardFlexQ48(r_gu, r_dn);
+            if (flex_fn)
+            {
+                needs_iq = true;
+                return flex_fn;
+            }
+        }
         needs_iq = true;
         uses_compat = true;
         return detail::getHCFFNVerifierKernelShardGen();
@@ -273,7 +329,12 @@ bool isROCmHCFFNM1TP4InlinePeerPushKernel(const void *fn) noexcept
     return fn != nullptr &&
            (fn == detail::getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() ||
             fn == detail::getHCFFNVerifierM1TP4FP32RouterQ8KernelFast() ||
-            detail::isHCFFNVerifierM1TP4Qwen4KernelFast(fn));
+            fn == detail::getHCFFNVerifierKernelShardFloat(false) ||
+            fn == detail::getHCFFNVerifierKernelShardFloat(true) ||
+            detail::isHCFFNVerifierM1TP4Qwen4KernelFast(fn) ||
+            detail::isHCFFNVerifierM1TP4Qwen4FlexLowKernel(fn) ||
+            detail::isHCFFNVerifierM1TP4Qwen4FlexMidAKernel(fn) ||
+            detail::isHCFFNVerifierM1TP4Qwen4FlexMidBKernel(fn));
 }
 
 const void *resolveROCmGroupedVerifierHCFFNKernel(
@@ -294,7 +355,9 @@ std::size_t groupedVerifierHCFFNScratchBytes(
     int num_experts,
     int top_k,
     int routed_intermediate,
-    int shared_intermediate) noexcept
+    int shared_intermediate,
+    bool floating_routed,
+    bool floating_shared) noexcept
 {
     const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
     const std::size_t h = static_cast<std::size_t>(hidden > 0 ? hidden : 64);
@@ -319,6 +382,10 @@ std::size_t groupedVerifierHCFFNScratchBytes(
     off += align64(m * fs * sizeof(std::int8_t));
     off += align64(m * (fs / 32u) * sizeof(float2));
     off += align64(m * h * sizeof(float));
+    if (floating_routed)
+        off += align64(slots * fr * sizeof(float));
+    if (floating_shared)
+        off += align64(m * fs * sizeof(float));
     return off;
 }
 
@@ -339,7 +406,9 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
         invocation.scratch_bytes < groupedVerifierHCFFNScratchBytes(
             invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank,
             invocation.num_experts, invocation.top_k,
-            invocation.routed_intermediate, invocation.shared_intermediate))
+            invocation.routed_intermediate, invocation.shared_intermediate,
+            deviceMoEWeightFormatIsFloating(invocation.routed_weight_format),
+            invocation.shared_down.encoding != WeightEncoding::NativeQuantised))
     {
         return hipErrorInvalidValue;
     }
@@ -408,6 +477,7 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
 
     GroupedVerifierHCFFNInvocation bound = invocation;
     if (bound.hc.optional_read_logits_omittable && !uses_compat &&
+        bound.hc.hc_up.encoding == WeightEncoding::NativeQuantised &&
         (bound.hc.hc_up.quantised.codebook_id == 19 || bound.hc.hc_up.quantised.codebook_id == 4) &&
         (bound.hc.low_rank >> 5) <= 10)
     {

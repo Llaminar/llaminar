@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/rocm/moe/ROCmMappedOverlayDeviceHelpers.cuh"
@@ -98,7 +99,8 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         MatrixOperand hc_down{};                    ///< [R, 4H] NativeQuantised (all 18 codebooks).
         float *hc_raw_down_out = nullptr;           ///< [M, R] FP32 raw down output.
         float *hc_activated_down_out = nullptr;     ///< [M, R] FP32 /4-SiLU down output.
-        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 18 codebooks).
+        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 18 codebooks) or FP16/BF16/FP32.
+        bool hc_up_two_term = true;                 ///< True for TwoTermQ8 quantised hc_up; false for SingleQ8 / FloatingNative.
         float *hc_read_logits_out = nullptr;        ///< [M, 4H] FP32 HC up logits.
         float *hc_mixed_out = nullptr;              ///< [M, H] FP32 branch-mixed FFN input.
         const float *ffn_norm_gain = nullptr;       ///< [H] FP32 FFN RMSNorm gain.
@@ -122,6 +124,10 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         const DeviceNativeQuantisedMatrixDesc *direct_gate_descs = nullptr; ///< Optional when runtime_layer == nullptr.
         const DeviceNativeQuantisedMatrixDesc *direct_up_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_down_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_gate_descs = nullptr; ///< Optional floating direct descriptors.
+        const DeviceMoEFloatingMatrixDesc *direct_floating_up_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_down_descs = nullptr;
+        DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised; ///< NativeQuantised or FP16/BF16/FP32.
         std::uint64_t routed_gate_up_codebook_mask = 0; ///< Bitmask of codebooks present in routed gate/up.
         std::uint64_t routed_down_codebook_mask = 0;    ///< Bitmask of codebooks present in routed down.
 
@@ -176,6 +182,11 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         ShardHomB1,        ///< Homogeneous (Q3_K, Q3_K), (IQ3_S, IQ3_S), (IQ3_XXS, IQ3_XXS), hc=Q8_0, sh in {Q8_0,Q6_K}
         ShardHomB2,        ///< Homogeneous (IQ2_S, IQ2_S), (IQ2_XS, IQ2_XS), (IQ2_XXS, IQ2_XXS), hc=Q8_0, sh in {Q8_0,Q6_K}
         ShardIQ1,          ///< Homogeneous (Q2_K, Q2_K), (IQ1_S, IQ1_S), (IQ1_M, IQ1_M), hc=Q8_0, sh in {Q8_0,Q6_K}
+        ShardFlexIQ12,     ///< Flex HC/Shared {Q4_K,Q5_K,Q6_K,Q8_0} + low-bit asymmetric (IQ1/IQ2) routed pairs
+        ShardFlexIQ23,     ///< Flex HC/Shared {Q4_K,Q5_K,Q6_K,Q8_0} + mid-bit IQ2/IQ3 routed pairs
+        ShardFlexQ4,       ///< Flex HC/Shared {Q4_K,Q5_K,Q6_K,Q8_0} + IQ4_XS/Q4_K routed pairs
+        ShardFlexQ58,      ///< Flex HC/Shared {Q4_K,Q5_K,Q6_K,Q8_0} + Q5_K/Q6_K/Q8_0 routed pairs
+        ShardFloat,        ///< Floating BF16/FP16/FP32 mixed with Q8_0 across HC, Shared, and/or Routed MoE
         GeneralCompat,     ///< Guarded all-19-codebook compatibility shard (ShardGen; warns + PerfStats)
     };
 
@@ -193,11 +204,11 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         int router_cb = 19,
         int hc_injection_cb = -1) noexcept
     {
+        if (router_quantised && router_cb != 19)
+            return PrefillHCFFNCodebookShard::GeneralCompat;
         const bool inj_fast_ok = !hc_injection_quantised ||
             (hc_injection_cb == 19 && routed_gate_up_mask == (std::uint64_t{1} << 19)) ||
             (hc_injection_cb == 4 && routed_gate_up_mask == (std::uint64_t{1} << 4));
-        if (!inj_fast_ok || (router_quantised && router_cb != 19))
-            return PrefillHCFFNCodebookShard::GeneralCompat;
 
         const bool hc_q8 = (hc_down_cb == 19 && hc_up_cb == 19);
         const bool hc_iq4nl_ok = (hc_down_cb == 19 || hc_down_cb == 4) && (hc_up_cb == 19 || hc_up_cb == 4);
@@ -225,60 +236,92 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         const std::uint64_t gu = routed_gate_up_mask;
         const std::uint64_t dn = routed_down_mask;
 
-        if (hc_q8 && sh_q8_only)
+        if (inj_fast_ok)
         {
-            if (gu == bit(5) && (dn == bit(7) || dn == bit(19)))
-                return PrefillHCFFNCodebookShard::ShardQ45a;
-            if ((gu == bit(7) && (dn == bit(7) || dn == bit(19))) ||
-                (gu == bit(19) && dn == bit(19)))
-                return PrefillHCFFNCodebookShard::ShardQ45b;
-        }
-        if (hc_q8 && sh_gu_q86_dn_q8)
-        {
-            if (gu == bit(12) && (dn == bit(6) || dn == bit(4)))
-                return PrefillHCFFNCodebookShard::ShardIQa;
-            if (gu == bit(24) && (dn == bit(6) || dn == bit(4)))
-                return PrefillHCFFNCodebookShard::ShardIQb;
-            if (gu == bit(13) && (dn == bit(26) || dn == bit(4)))
-                return PrefillHCFFNCodebookShard::ShardIQc;
-        }
-        if (hc_q8 && sh_q86)
-        {
-            if ((gu == bit(8) && (dn == bit(19) || dn == bit(8))) ||
-                ((gu == bit(5) || gu == bit(7)) && dn == bit(8)))
-                return PrefillHCFFNCodebookShard::ShardQ6;
-            if ((gu == bit(13) && dn == bit(6)) || (gu == bit(12) && dn == bit(26)))
+            if (hc_q8 && sh_q8_only)
+            {
+                if (gu == bit(5) && (dn == bit(7) || dn == bit(19)))
+                    return PrefillHCFFNCodebookShard::ShardQ45a;
+                if ((gu == bit(7) && (dn == bit(7) || dn == bit(19))) ||
+                    (gu == bit(19) && dn == bit(19)))
+                    return PrefillHCFFNCodebookShard::ShardQ45b;
+            }
+            if (hc_q8 && sh_gu_q86_dn_q8)
+            {
+                if (gu == bit(12) && (dn == bit(6) || dn == bit(4)))
+                    return PrefillHCFFNCodebookShard::ShardIQa;
+                if (gu == bit(24) && (dn == bit(6) || dn == bit(4)))
+                    return PrefillHCFFNCodebookShard::ShardIQb;
+                if (gu == bit(13) && (dn == bit(26) || dn == bit(4)))
+                    return PrefillHCFFNCodebookShard::ShardIQc;
+            }
+            if (hc_q8 && sh_q86)
+            {
+                if ((gu == bit(8) && (dn == bit(19) || dn == bit(8))) ||
+                    ((gu == bit(5) || gu == bit(7)) && dn == bit(8)))
+                    return PrefillHCFFNCodebookShard::ShardQ6;
+                if ((gu == bit(13) && dn == bit(6)) || (gu == bit(12) && dn == bit(26)))
+                    return PrefillHCFFNCodebookShard::ShardIQd;
+                if ((gu == bit(15) && (dn == bit(26) || dn == bit(4))) ||
+                    (gu == bit(14) && dn == bit(26)) ||
+                    (gu == (bit(13) | bit(15)) && dn == bit(26)))
+                    return PrefillHCFFNCodebookShard::ShardIQ2;
+            }
+            if (hc_iq4nl_ok && sh_q864 && gu == bit(4) && dn == bit(4))
                 return PrefillHCFFNCodebookShard::ShardIQd;
-            if ((gu == bit(15) && (dn == bit(26) || dn == bit(4))) ||
-                (gu == bit(14) && dn == bit(26)) ||
-                (gu == (bit(13) | bit(15)) && dn == bit(26)))
-                return PrefillHCFFNCodebookShard::ShardIQ2;
+            if (hc_q8 && sh_q8645 &&
+                ((gu == bit(0) && dn == bit(0)) ||
+                 (gu == bit(5) && dn == bit(5)) ||
+                 (gu == bit(6) && dn == bit(6))))
+                return PrefillHCFFNCodebookShard::ShardHomA1;
+            if (hc_q8 && sh_q86)
+            {
+                if ((gu == bit(24) && dn == bit(24)) ||
+                    (gu == bit(25) && dn == bit(25)) ||
+                    (gu == bit(26) && dn == bit(26)))
+                    return PrefillHCFFNCodebookShard::ShardHomA2;
+                if ((gu == bit(9) && dn == bit(9)) ||
+                    (gu == bit(11) && dn == bit(11)) ||
+                    (gu == bit(12) && dn == bit(12)))
+                    return PrefillHCFFNCodebookShard::ShardHomB1;
+                if ((gu == bit(13) && dn == bit(13)) ||
+                    (gu == bit(14) && dn == bit(14)) ||
+                    (gu == bit(15) && dn == bit(15)))
+                    return PrefillHCFFNCodebookShard::ShardHomB2;
+                if ((gu == bit(10) && dn == bit(10)) ||
+                    (gu == bit(16) && dn == bit(16)) ||
+                    (gu == bit(17) && dn == bit(17)))
+                    return PrefillHCFFNCodebookShard::ShardIQ1;
+            }
         }
-        if (hc_iq4nl_ok && sh_q864 && gu == bit(4) && dn == bit(4))
-            return PrefillHCFFNCodebookShard::ShardIQd;
-        if (hc_q8 && sh_q8645 &&
-            ((gu == bit(0) && dn == bit(0)) ||
-             (gu == bit(5) && dn == bit(5)) ||
-             (gu == bit(6) && dn == bit(6))))
-            return PrefillHCFFNCodebookShard::ShardHomA1;
-        if (hc_q8 && sh_q86)
+        const bool hc_q8645 = isQ8645(hc_down_cb) && isQ8645(hc_up_cb);
+        const bool inj_q8645 = !hc_injection_quantised || isQ8645(hc_injection_cb);
+        if (hc_q8645 && sh_q8645 && inj_q8645)
         {
-            if ((gu == bit(24) && dn == bit(24)) ||
-                (gu == bit(25) && dn == bit(25)) ||
-                (gu == bit(26) && dn == bit(26)))
-                return PrefillHCFFNCodebookShard::ShardHomA2;
-            if ((gu == bit(9) && dn == bit(9)) ||
-                (gu == bit(11) && dn == bit(11)) ||
-                (gu == bit(12) && dn == bit(12)))
-                return PrefillHCFFNCodebookShard::ShardHomB1;
-            if ((gu == bit(13) && dn == bit(13)) ||
-                (gu == bit(14) && dn == bit(14)) ||
-                (gu == bit(15) && dn == bit(15)))
-                return PrefillHCFFNCodebookShard::ShardHomB2;
-            if ((gu == bit(10) && dn == bit(10)) ||
-                (gu == bit(16) && dn == bit(16)) ||
-                (gu == bit(17) && dn == bit(17)))
-                return PrefillHCFFNCodebookShard::ShardIQ1;
+            if ((gu == bit(16) && dn == bit(15)) ||
+                (gu == bit(17) && dn == bit(15)) ||
+                (gu == bit(15) && dn == bit(14)) ||
+                (gu == bit(15) && dn == bit(13)) ||
+                (gu == bit(14) && dn == bit(13)))
+                return PrefillHCFFNCodebookShard::ShardFlexIQ12;
+            if ((gu == bit(13) && dn == bit(12)) ||
+                (gu == bit(13) && dn == bit(11)) ||
+                (gu == bit(12) && dn == bit(11)) ||
+                (gu == bit(12) && dn == bit(24)) ||
+                (gu == bit(11) && dn == bit(24)) ||
+                (gu == bit(11) && dn == bit(5)))
+                return PrefillHCFFNCodebookShard::ShardFlexIQ23;
+            if ((gu == bit(24) && dn == bit(5)) ||
+                (gu == bit(24) && dn == bit(7)) ||
+                (gu == bit(5) && dn == bit(5)) ||
+                (gu == bit(5) && dn == bit(7)) ||
+                (gu == bit(5) && dn == bit(8)))
+                return PrefillHCFFNCodebookShard::ShardFlexQ4;
+            if ((gu == bit(7) && dn == bit(7)) ||
+                (gu == bit(7) && dn == bit(8)) ||
+                (gu == bit(8) && dn == bit(8)) ||
+                (gu == bit(19) && dn == bit(19)))
+                return PrefillHCFFNCodebookShard::ShardFlexQ58;
         }
         return PrefillHCFFNCodebookShard::GeneralCompat;
     }
@@ -307,6 +350,11 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         case PrefillHCFFNCodebookShard::ShardHomB1: return "ShardHomB1";
         case PrefillHCFFNCodebookShard::ShardHomB2: return "ShardHomB2";
         case PrefillHCFFNCodebookShard::ShardIQ1: return "ShardIQ1";
+        case PrefillHCFFNCodebookShard::ShardFlexIQ12: return "ShardFlexIQ12";
+        case PrefillHCFFNCodebookShard::ShardFlexIQ23: return "ShardFlexIQ23";
+        case PrefillHCFFNCodebookShard::ShardFlexQ4: return "ShardFlexQ4";
+        case PrefillHCFFNCodebookShard::ShardFlexQ58: return "ShardFlexQ58";
+        case PrefillHCFFNCodebookShard::ShardFloat: return "ShardFloat";
         case PrefillHCFFNCodebookShard::GeneralCompat: return "ShardGenCompat";
         }
         return "ShardGenCompat";
@@ -331,7 +379,8 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         int num_experts,
         int top_k,
         int routed_intermediate,
-        int shared_intermediate) noexcept;
+        int shared_intermediate,
+        bool floating_routed = false) noexcept;
 
     /** @brief Validate geometry/codebooks, query resident occupancy, and seal the spill-free admission. */
     hipError_t prepareROCmRetainedPrefillHCFFN(

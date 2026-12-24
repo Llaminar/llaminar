@@ -42,6 +42,16 @@ namespace
                cb == kNativeQuantisedQ2_0Codebook;
     }
 
+    bool isSupportedQuantisedOrFloat(const PrefillProjectionOperand &op) noexcept
+    {
+        if (op.encoding == WeightEncoding::NativeQuantised)
+            return isSupportedQuantised(op);
+        return op.floating_weights != nullptr &&
+               (op.encoding == WeightEncoding::FP16 ||
+                op.encoding == WeightEncoding::BF16 ||
+                op.encoding == WeightEncoding::FP32);
+    }
+
     const void *resolveGDNKernelFn(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept
     {
         switch (mode)
@@ -58,6 +68,8 @@ namespace
         case PrefillGDNCodebookMode::Q5Q6_Q5: return detail::getGDNKernelFnQ65(mode, short_chunk, skip_hc);
         case PrefillGDNCodebookMode::Q4_Q8:
         case PrefillGDNCodebookMode::Q4_Q4:  return detail::getGDNKernelFnQ4(mode, short_chunk, skip_hc);
+        case PrefillGDNCodebookMode::MixQ4568: return detail::getGDNKernelFnMix(short_chunk, skip_hc);
+        case PrefillGDNCodebookMode::FloatMix: return detail::getGDNKernelFnFloat(short_chunk, skip_hc);
         case PrefillGDNCodebookMode::GeneralCompat:
         default:                             return detail::getGDNKernelFnGen(short_chunk, skip_hc);
         }
@@ -97,9 +109,11 @@ hipError_t prepareROCmRetainedPrefillGDN(
     {
         return hipErrorInvalidValue;
     }
-    if (!isSupportedQuantised(invocation.hc_down) || !isSupportedQuantised(invocation.hc_up) ||
-        !isSupportedQuantised(invocation.w_qkv) || !isSupportedQuantised(invocation.w_z) ||
-        !isSupportedQuantised(invocation.ssm_out))
+    if (!isSupportedQuantisedOrFloat(invocation.hc_down) ||
+        !isSupportedQuantisedOrFloat(invocation.hc_up) ||
+        !isSupportedQuantisedOrFloat(invocation.w_qkv) ||
+        !isSupportedQuantisedOrFloat(invocation.w_z) ||
+        !isSupportedQuantisedOrFloat(invocation.ssm_out))
     {
         return hipErrorInvalidValue;
     }
@@ -120,7 +134,31 @@ hipError_t prepareROCmRetainedPrefillGDN(
         !fitsU32(static_cast<std::size_t>(invocation.w_z.n), uH))
         return hipErrorInvalidValue;
 
+    const bool has_floating_main =
+        (invocation.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+        (invocation.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+        (!invocation.hc_up_two_term) ||
+        (invocation.w_qkv.encoding != WeightEncoding::NativeQuantised) ||
+        (invocation.w_z.encoding != WeightEncoding::NativeQuantised) ||
+        (invocation.ssm_out.encoding != WeightEncoding::NativeQuantised);
+    const auto isQ8OrFloat = [](const PrefillProjectionOperand &op) noexcept {
+        return op.encoding != WeightEncoding::NativeQuantised || op.quantised.codebook_id == 19u;
+    };
+    const bool float_mix_ok =
+        has_floating_main &&
+        isQ8OrFloat(invocation.hc_down) &&
+        isQ8OrFloat(invocation.hc_up) &&
+        isQ8OrFloat(invocation.injection) &&
+        isQ8OrFloat(invocation.w_qkv) &&
+        isQ8OrFloat(invocation.w_z) &&
+        isQ8OrFloat(invocation.w_a) &&
+        isQ8OrFloat(invocation.w_b) &&
+        isQ8OrFloat(invocation.ssm_out);
+    if (has_floating_main && !float_mix_ok)
+        return hipErrorInvalidValue;
+
     const bool is_q8_all =
+        !has_floating_main &&
         (invocation.w_qkv.quantised.codebook_id == 19u &&
          invocation.w_z.quantised.codebook_id == 19u &&
          invocation.ssm_out.quantised.codebook_id == 19u);
@@ -135,13 +173,40 @@ hipError_t prepareROCmRetainedPrefillGDN(
          invocation.injection.encoding == WeightEncoding::FP32) &&
         isFastSmallMat(invocation.w_a) &&
         isFastSmallMat(invocation.w_b);
-    const PrefillGDNCodebookMode cb_mode = selectPrefillGDNCodebookMode(
-        invocation.hc_down.quantised.codebook_id,
-        invocation.hc_up.quantised.codebook_id,
-        invocation.w_qkv.quantised.codebook_id,
-        invocation.w_z.quantised.codebook_id,
-        invocation.ssm_out.quantised.codebook_id,
-        common_fast_ok);
+    const auto isQ4568Op = [](const PrefillProjectionOperand &op) noexcept {
+        if (op.encoding != WeightEncoding::NativeQuantised)
+            return false;
+        const int cb = op.quantised.codebook_id;
+        return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+    };
+    const auto isMixSmallMat = [](const PrefillProjectionOperand &op) noexcept {
+        return op.encoding != WeightEncoding::NativeQuantised || op.quantised.codebook_id == 19u;
+    };
+    const bool mix_fast_ok =
+        !has_floating_main &&
+        (invocation.hidden % 64) == 0 &&
+        (invocation.skip_hc_prefix ||
+         invocation.injection.encoding == WeightEncoding::Absent ||
+         invocation.injection.encoding == WeightEncoding::FP32 ||
+         isQ4568Op(invocation.injection)) &&
+        isMixSmallMat(invocation.w_a) &&
+        isMixSmallMat(invocation.w_b) &&
+        isQ4568Op(invocation.hc_down) &&
+        isQ4568Op(invocation.hc_up) &&
+        isQ4568Op(invocation.w_qkv) &&
+        isQ4568Op(invocation.w_z) &&
+        isQ4568Op(invocation.ssm_out);
+    PrefillGDNCodebookMode cb_mode = float_mix_ok
+        ? PrefillGDNCodebookMode::FloatMix
+        : selectPrefillGDNCodebookMode(
+              invocation.hc_down.quantised.codebook_id,
+              invocation.hc_up.quantised.codebook_id,
+              invocation.w_qkv.quantised.codebook_id,
+              invocation.w_z.quantised.codebook_id,
+              invocation.ssm_out.quantised.codebook_id,
+              common_fast_ok);
+    if (cb_mode == PrefillGDNCodebookMode::GeneralCompat && mix_fast_ok)
+        cb_mode = PrefillGDNCodebookMode::MixQ4568;
     const bool is_general = isPrefillGDNCompatCodebookMode(cb_mode);
     if (is_general)
     {
@@ -186,6 +251,8 @@ hipError_t prepareROCmRetainedPrefillGDN(
         return err != hipSuccess ? err : hipErrorInvalidConfiguration;
 
     PrefillGDNInvocation bound = invocation;
+    if (bound.ssm_out.encoding != WeightEncoding::NativeQuantised)
+        bound.skip_attn_output_store = false;
     const ScratchLayout L = computeScratchLayout(
         bound.row_capacity, bound.hidden, bound.low_rank, bound.n_k_heads, bound.n_v_heads);
     bound.scratch_off[kOffMixedQ8] = L.mixed_q8_off;

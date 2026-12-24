@@ -1682,6 +1682,23 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if (inv.inline_out_peer_push_enabled && live == 1 && (H == 2048 || H == 2560))
+        {
+            if (inline_pp::rocmRetireLastCTA(
+                    bar + inline_pp::kRetireCounterWordOffset,
+                    reinterpret_cast<std::uint32_t *>(lds_raw + inline_pp::kRetireLdsFlagByteOffset),
+                    grid_size, tid))
+            {
+                if (H == 2048)
+                    inline_pp::rocmInlinePeerPushP4Small<true, 2048u>(
+                        inv.inline_out_peer_push, inv.attn_proj_out, inv.attn_proj_out, lds_raw);
+                else
+                    inline_pp::rocmInlinePeerPushP4Small<true, 2560u>(
+                        inv.inline_out_peer_push, inv.attn_proj_out, inv.attn_proj_out, lds_raw);
+            }
+        }
+#endif
     }
 
     /**
@@ -4487,6 +4504,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 #endif
     }
 
+#if !defined(LLAMINAR_QSA_SKIP_DENSEFA_M1_KERNELS)
     __global__ __launch_bounds__(1024, 1)
     void groupedVerifierDenseFAM1Kernel(GroupedVerifierQSAPreInvocation inv)
     {
@@ -4854,5 +4872,6 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         __builtin_trap();
 #endif
     }
+#endif // !defined(LLAMINAR_QSA_SKIP_DENSEFA_M1_KERNELS)
 
 } // namespace llaminar2::rocm::grouped_verifier_qsa::detail

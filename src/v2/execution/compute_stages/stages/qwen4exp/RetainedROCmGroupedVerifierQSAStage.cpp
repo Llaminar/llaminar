@@ -276,6 +276,7 @@ namespace
         std::string previous_write;
         std::string branch_norm;
         std::string down;
+        std::string activation;
         std::string up;
         std::string read;
         std::string injection;
@@ -293,9 +294,10 @@ namespace
         const auto *read_op = read_prim ? std::get_if<Primitive::ResidualRead>(&read_prim->getParams().operation) : nullptr;
         if (!read_op) return false;
 
-        std::string norm_name, up_name, down_name, inj_name;
+        std::string norm_name, up_name, act_name, down_name, inj_name;
         const Primitive *norm_prim = nullptr;
         const GEMMStage *up_stage = nullptr;
+        const Primitive *act_prim = nullptr;
         const GEMMStage *down_stage = nullptr;
         for (const auto &dep : read_node->dependencies)
         {
@@ -325,12 +327,39 @@ namespace
         for (const auto &dep : up_node->dependencies)
         {
             const auto *node = graph.getNode(dep);
-            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
-            if (gemm && gemm->getParams().C == up_stage->getParams().A)
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
             {
-                if (down_stage) return false;
+                if (down_stage || act_prim) return false;
                 down_stage = gemm;
                 down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<Primitive::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<Primitive::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
             }
         }
         if (!down_stage) return false;
@@ -349,7 +378,7 @@ namespace
                 inj_name = name;
             }
         }
-        out = {previous_write, norm_name, down_name, up_name, read_name, inj_name};
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
         return true;
     }
 
@@ -368,6 +397,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         FusedQKVGEMMStage::Params qkv;
@@ -453,6 +483,12 @@ namespace
             {
                 addOut(decl_.hc_up.hc_residual_down->activated,
                     decl_.hc_up.hc_residual_down->buffer, 0, m * R * sizeof(float));
+            }
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor &&
+                     decl_.hc_activation->output.tensor != decl_.hc_down.C)
+            {
+                addOut(decl_.hc_activation->output.tensor,
+                    decl_.hc_activation->output.buffer, 0, m * R * sizeof(float));
             }
             addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, m * 4u * H * sizeof(float));
             addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, m * H * sizeof(float));
@@ -872,7 +908,7 @@ namespace
                 inv.mtp_mix.concat_out = mix.concat_out ? static_cast<float *>(mix.concat_out->gpu_data_ptr()) : nullptr;
                 inv.mtp_mix.projected_out = static_cast<float *>(mix.projected_out->gpu_data_ptr());
                 auto *efc = resolveEngineFromParams(mix.fc_store, mix.fc_ref, std::nullopt, mix.fc_weight, device());
-                require(exportVerifierOperand(efc, decl_.hidden, decl_.hidden, 2 * decl_.hidden, false, std::nullopt, inv.mtp_mix.fc),
+                require(exportVerifierOperand(efc, decl_.hidden, decl_.hidden, 2 * decl_.hidden, true, std::nullopt, inv.mtp_mix.fc),
                     "RetainedROCmGroupedVerifierQSAPre unsupported MTP InputMix fc operand");
                 inv.hc.has_previous_write = false;
                 inv.hc.trunk_out = inv.mtp_mix.projected_out;
@@ -904,16 +940,21 @@ namespace
             {
                 auto *eng_d = resolveEngineFromParams(decl_.hc_down.prepared_store, decl_.hc_down.prepared_ref, std::nullopt, decl_.hc_down.B, device());
                 auto *eng_u = resolveEngineFromParams(decl_.hc_up.prepared_store, decl_.hc_up.prepared_ref, std::nullopt, decl_.hc_up.B, device());
-                require(exportVerifierOperand(eng_d, decl_.low_rank, decl_.low_rank, 4 * decl_.hidden, false, std::nullopt, inv.hc.hc_down),
+                const bool two_term_up = decl_.hc_up.hc_residual_down.has_value();
+                require(exportVerifierOperand(eng_d, decl_.low_rank, decl_.low_rank, 4 * decl_.hidden, true, std::nullopt, inv.hc.hc_down),
                     "RetainedROCmGroupedVerifierQSAPre unsupported hc_down");
-                require(exportVerifierOperand(eng_u, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank, false, std::nullopt, inv.hc.hc_up, true),
+                require(exportVerifierOperand(eng_u, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank, true, std::nullopt, inv.hc.hc_up, two_term_up),
                     "RetainedROCmGroupedVerifierQSAPre unsupported hc_up");
+                inv.hc.two_term_up = two_term_up &&
+                    (inv.hc.hc_up.encoding == common::WeightEncoding::NativeQuantised);
             }
             inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
             inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
-                ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-                       ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-                       : inv.hc.raw_down_out)
+                ? (decl_.hc_activation
+                       ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+                       : ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                              ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                              : inv.hc.raw_down_out))
                 : nullptr;
             inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
             inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
@@ -925,11 +966,11 @@ namespace
                 auto *ek = resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, device());
                 auto *ev = resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, device());
                 require(exportVerifierOperand(eq, qkv.n_q, qkv.original_output_slice_q ? qkv.original_output_slice_q->policyColumns() : qkv.n_q,
-                            decl_.hidden, false, qkv.original_output_slice_q, inv.wq) &&
+                            decl_.hidden, true, qkv.original_output_slice_q, inv.wq) &&
                         exportVerifierOperand(ek, qkv.n_k, qkv.original_output_slice_k ? qkv.original_output_slice_k->policyColumns() : qkv.n_k,
-                            decl_.hidden, false, qkv.original_output_slice_k, inv.wk) &&
+                            decl_.hidden, true, qkv.original_output_slice_k, inv.wk) &&
                         exportVerifierOperand(ev, qkv.n_v, qkv.original_output_slice_v ? qkv.original_output_slice_v->policyColumns() : qkv.n_v,
-                            decl_.hidden, false, qkv.original_output_slice_v, inv.wv),
+                            decl_.hidden, true, qkv.original_output_slice_v, inv.wv),
                     "RetainedROCmGroupedVerifierQSAPre unsupported QKV operands");
             }
 
@@ -1237,6 +1278,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                info.addOutput("hc_activated_down", decl_.hc_activation->output.tensor,
+                               static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
             if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
                 info.addOutput("hc_read_logits", up_t,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(4 * decl_.hidden));
@@ -1269,6 +1313,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
                         decl_.hc_up.hc_residual_down->buffer);
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_activation->output.tensor,
+                        decl_.hc_activation->output.buffer);
             if (decl_.hc_up.c_buffer_id)
                 addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
             auto obs = FullNativeHCFFNOutputDemand::none();
@@ -1580,7 +1627,7 @@ namespace
             inv.feature_dim = decl_.feature_dim;
             inv.attn_in_out = static_cast<float *>(attn_tensor_->gpu_data_ptr());
             inv.fa_gate = static_cast<const float *>(gate_tensor_->gpu_data_ptr());
-            require(exportVerifierOperand(eng_wo, decl_.hidden, decl_.hidden, decl_.feature_dim, false, std::nullopt, inv.wo),
+            require(exportVerifierOperand(eng_wo, decl_.hidden, decl_.hidden, decl_.feature_dim, true, std::nullopt, inv.wo),
                 "RetainedROCmGroupedVerifierQSAPost unsupported Wo operand");
             inv.attn_proj_out = static_cast<float *>(out_tensor_->gpu_data_ptr());
             if (decl_.attn_stage)
@@ -1941,9 +1988,23 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
@@ -1952,11 +2013,11 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     }
 
     const DeviceId dev = qkv.device_id;
-    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false, true) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false) ||
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true, two_term_up) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true) ||
         !isSupportedEngine(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev, 128, H, true))
     {
         return false;
@@ -2086,6 +2147,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -2109,6 +2171,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -2157,7 +2220,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true))
         {
             const bool densefa_m1_post_geom =
                 M == 1 &&
@@ -2165,15 +2228,29 @@ bool lowerRetainedROCmGroupedVerifierQSA(
                  (H == 2048 && (gp.feature_dim == 4096 || gp.feature_dim == 2048 || gp.feature_dim == 1024))) &&
                 native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal);
             bool densefa_m1_post_q8_ok = false;
+            bool post_inline_pp_wo_ok = false;
             if (densefa_m1_post_geom)
             {
                 common::VerifierMatrixOperand wo_op{};
-                densefa_m1_post_q8_ok =
-                    exportVerifierOperand(
+                if (exportVerifierOperand(
                         resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
-                        H, H, gp.feature_dim, false, std::nullopt, wo_op) &&
-                    wo_op.encoding == common::WeightEncoding::NativeQuantised &&
-                    wo_op.quantised.codebook_id == 19 && wo_op.k_partitions == 16;
+                        H, H, gp.feature_dim, true, std::nullopt, wo_op))
+                {
+                    if (wo_op.encoding == common::WeightEncoding::NativeQuantised)
+                    {
+                        const int wcb = wo_op.quantised.codebook_id;
+                        densefa_m1_post_q8_ok = (wcb == 19 && wo_op.k_partitions == 16);
+                        post_inline_pp_wo_ok = (wcb == 19 || wcb == 8 || wcb == 7 || wcb == 5);
+                    }
+                    else
+                    {
+                        post_inline_pp_wo_ok =
+                            (H == 2048) &&
+                            (wo_op.encoding == common::WeightEncoding::BF16 ||
+                             wo_op.encoding == common::WeightEncoding::FP16 ||
+                             wo_op.encoding == common::WeightEncoding::FP32);
+                    }
+                }
             }
             std::optional<QwenSparseAttentionStage::Params> absorbed_attn;
             std::optional<QwenSparseAttentionStage::CommitPartial> absorbed_commit;
@@ -2216,7 +2293,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
             }
             std::optional<PeerPushBinding> inline_wo_pp;
             std::string inline_wo_ar_name;
-            if (densefa_m1_post_q8_ok && !post_live_rows_input.has_value() && post_live_rows_fallback == nullptr)
+            if (post_inline_pp_wo_ok && !post_live_rows_input.has_value() && post_live_rows_fallback == nullptr)
             {
                 const auto consumers = graph.directConsumersOf(wo_name);
                 if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
@@ -2368,9 +2445,23 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
@@ -2379,11 +2470,11 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     }
 
     const DeviceId dev = qkv.device_id;
-    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false, true) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false))
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true, two_term_up) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true))
     {
         return false;
     }
@@ -2505,7 +2596,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                     mix->projected_out == norm_op->input.tensor &&
                     mix->projected_out_id == norm_op->input.buffer &&
                     norm_op->input.byteOffset == 0 &&
-                    isSupportedEngine(mix->fc_store, mix->fc_ref, std::nullopt, mix->fc_weight, dev, H, 2 * H, false))
+                    isSupportedEngine(mix->fc_store, mix->fc_ref, std::nullopt, mix->fc_weight, dev, H, 2 * H, true))
                 {
                     if (!live_rows_fallback)
                         live_rows_fallback = mix->live_rows_fallback;
@@ -2598,6 +2689,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -2623,6 +2715,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -2672,7 +2765,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true))
         {
             std::optional<PeerPushBinding> inline_wo_pp;
             std::string inline_wo_ar_name;
@@ -2683,11 +2776,26 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                 native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
             {
                 common::VerifierMatrixOperand wo_op{};
+                bool wo_pp_ok = false;
                 if (exportVerifierOperand(
                         resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
-                        H, H, gp.feature_dim, false, std::nullopt, wo_op) &&
-                    wo_op.encoding == common::WeightEncoding::NativeQuantised &&
-                    wo_op.quantised.codebook_id == 19 && wo_op.k_partitions == 16)
+                        H, H, gp.feature_dim, true, std::nullopt, wo_op))
+                {
+                    if (wo_op.encoding == common::WeightEncoding::NativeQuantised)
+                    {
+                        const int wcb = wo_op.quantised.codebook_id;
+                        wo_pp_ok = (wcb == 19 || wcb == 8 || wcb == 7 || wcb == 5);
+                    }
+                    else
+                    {
+                        wo_pp_ok =
+                            (H == 2048) &&
+                            (wo_op.encoding == common::WeightEncoding::BF16 ||
+                             wo_op.encoding == common::WeightEncoding::FP16 ||
+                             wo_op.encoding == common::WeightEncoding::FP32);
+                    }
+                }
+                if (wo_pp_ok)
                 {
                     const auto consumers = graph.directConsumersOf(wo_name);
                     if (consumers.size() == 1u && consumers.front() != graph.terminalNode())

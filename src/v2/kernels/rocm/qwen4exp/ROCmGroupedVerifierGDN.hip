@@ -58,6 +58,8 @@ namespace detail
     const void *getGDNVerifierCompact8Q6KFastQ8AB2048SingleKernel(int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
+    const void *getGDNVerifierKernelShardMix() noexcept;
+    const void *getGDNVerifierKernelShardFloat() noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
@@ -80,6 +82,18 @@ namespace
         const GroupedVerifierGDNInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
+        const bool has_floating_main =
+            (inv.hc.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.hc.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+            (!inv.hc.two_term_up) ||
+            (inv.w_qkv.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.w_z.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.w_out.encoding != WeightEncoding::NativeQuantised);
+        if (has_floating_main)
+        {
+            needs_iq = true;
+            return detail::getGDNVerifierKernelShardFloat();
+        }
         const bool a_q8 = (inv.w_a.encoding == WeightEncoding::NativeQuantised &&
                            inv.w_a.quantised.codebook_id == 19);
         const bool b_q8 = (inv.w_b.encoding == WeightEncoding::NativeQuantised &&
@@ -119,6 +133,19 @@ namespace
             {
                 if (const void *fn = detail::getGDNVerifierKernelShardQ4(qkv, out)) return fn;
             }
+        }
+        const auto isQ4568 = [](int cb) noexcept {
+            return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+        };
+        const bool inj_mix_ok =
+            inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+            isQ4568(inv.hc.injection.quantised.codebook_id);
+        if (ab_ok && inj_mix_ok &&
+            isQ4568(hc_d) && isQ4568(hc_u) &&
+            isQ4568(qkv) && isQ4568(z) && isQ4568(out) &&
+            inv.hc.hidden <= 20480 && (inv.n_v_heads * 128) <= 20480)
+        {
+            return detail::getGDNVerifierKernelShardMix();
         }
         needs_iq = true;
         return detail::getGDNVerifierKernelShardGen();
@@ -215,8 +242,10 @@ hipError_t prepareROCmGroupedVerifierGDN(
         st = hipErrorInvalidDevice;
     }
 
+    const bool uses_float = (fn == detail::getGDNVerifierKernelShardFloat());
     GroupedVerifierGDNInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
+    if (bound.hc.optional_read_logits_omittable && !uses_gen && !uses_float &&
+        bound.hc.hc_up.encoding == WeightEncoding::NativeQuantised &&
         bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
@@ -267,7 +296,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
         bound.hc.injection.n == 4 && bound.hc.injection.k == 8192 &&
         bound.hc.injection.k_partitions == 16;
 
-    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+    if (st == hipSuccess && !uses_gen && !uses_float && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 1 && bound.row_capacity <= 8 &&
         (is_compact_2560 || is_compact1_2048 || is_compact8_2048) &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
@@ -461,6 +490,38 @@ hipError_t prepareROCmGroupedVerifierGDN(
             fn = fast16_fn;
     }
 
+    // If inline PeerPush AR is requested on Qwen4 M=1 (H=2048) and the selected non-Compact1 Q4/Q5/Q8
+    // shard lacks inline PeerPush (e.g., UD-Q2_K_XL hc=(19,19) qkv=7 z=7 out=19 -> ShardQ5), route to
+    // ShardMix (which supports all {5,7,8,19} + 2-barrier M=1 HC prefix + inline PeerPush AR!).
+    if (bound.inline_out_peer_push_enabled && !uses_gen && !uses_float &&
+        bound.row_capacity == 1 && bound.hc.hidden == 2048)
+    {
+        const bool already_inline_pp =
+            (fn == detail::getGDNVerifierCompact1Q8Fast2048Kernel(true) ||
+             fn == detail::getGDNVerifierCompact1Q8Fast2048Kernel(false) ||
+             fn == detail::getGDNVerifierCompact1Q8FastQ8AB2048Kernel() ||
+             fn == detail::getGDNVerifierCompact1Q6KFast2048Kernel(19, true) ||
+             fn == detail::getGDNVerifierCompact1Q6KFast2048Kernel(19, false) ||
+             fn == detail::getGDNVerifierCompact1Q6KFastQ8AB2048Kernel(19) ||
+             fn == detail::getGDNVerifierKernelShardMix());
+        const auto isQ4568 = [](int cb) noexcept { return cb == 5 || cb == 7 || cb == 8 || cb == 19; };
+        const bool mix_ok =
+            bound.hc.hc_down.encoding == WeightEncoding::NativeQuantised &&
+            bound.hc.hc_up.encoding == WeightEncoding::NativeQuantised &&
+            bound.w_qkv.encoding == WeightEncoding::NativeQuantised &&
+            bound.w_z.encoding == WeightEncoding::NativeQuantised &&
+            bound.w_out.encoding == WeightEncoding::NativeQuantised &&
+            isQ4568(bound.hc.hc_down.quantised.codebook_id) &&
+            isQ4568(bound.hc.hc_up.quantised.codebook_id) &&
+            isQ4568(bound.w_qkv.quantised.codebook_id) &&
+            isQ4568(bound.w_z.quantised.codebook_id) &&
+            isQ4568(bound.w_out.quantised.codebook_id) &&
+            (bound.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+             isQ4568(bound.hc.injection.quantised.codebook_id));
+        if (!already_inline_pp && mix_ok)
+            fn = detail::getGDNVerifierKernelShardMix();
+    }
+
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
         st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
@@ -509,7 +570,9 @@ hipError_t prepareROCmGroupedVerifierGDN(
              fn == detail::getGDNVerifierCompact1Q5Q6FastKernel(19, true) ||
              fn == detail::getGDNVerifierCompact1Q5Q6FastKernel(19, false) ||
              fn == detail::getGDNVerifierCompact1Q5Q6FastKernel(7, true) ||
-             fn == detail::getGDNVerifierCompact1Q5Q6FastKernel(7, false));
+             fn == detail::getGDNVerifierCompact1Q5Q6FastKernel(7, false) ||
+             (fn == detail::getGDNVerifierKernelShardMix() && bound.hc.hidden == 2048) ||
+             (fn == detail::getGDNVerifierKernelShardFloat() && bound.hc.hidden == 2048));
         if (!fn_supports_inline_pp ||
             resident != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
             launch_threads != 1024 ||
