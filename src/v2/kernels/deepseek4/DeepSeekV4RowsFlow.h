@@ -59,12 +59,6 @@ namespace llaminar2::deepseek4::decode_flow
 
         /** @return Whether a device that keeps @p blocks blocks resident can run @p rows rows. */
         DSV4_ROWS_HD static bool admits(unsigned blocks, unsigned rows) noexcept { return blocks >= kGrid && rows >= 1u && rows <= kMaxRows; }
-        /** @return Half-tile jobs of worker @p worker for @p rows rows. Its jobs are worker, worker + kWorkers, ... */
-        DSV4_ROWS_HD static unsigned jobsOf(unsigned worker, unsigned rows) noexcept
-        {
-            const unsigned jobs = rows * kJobsPerRow;
-            return worker < jobs ? (jobs - worker + kWorkers - 1u) / kWorkers : 0u;
-        }
     };
 
     /** @brief The pre-attention dataflow for several rows uses the grid and the block ranges of PreAttentionSchedule, see CUDADeepSeekV4PreAttentionRowsFlow.cuh. */
